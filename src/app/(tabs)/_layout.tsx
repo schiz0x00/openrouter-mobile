@@ -1,0 +1,77 @@
+/**
+ * Tab layout.
+ *
+ * Uses `NativeTabs`, so the tab bar is a real `UITabBarController` on iOS and
+ * Material BottomNavigationView on Android rather than a JS reimplementation.
+ * Three iOS-26-native behaviours are enabled and each was chosen for a reason:
+ *
+ *   minimizeBehavior: 'onScrollDown' — the bar shrinks while the user is
+ *     reading down a chart and returns on the way up. This is the single
+ *     behaviour that makes a dense data app feel native rather than web-ish,
+ *     and it gives back the vertical space the content actually wants.
+ *
+ *   blurEffect — the bar picks up the content scrolling beneath it, which is
+ *     what makes the material read as *floating chrome* rather than a solid
+ *     strip glued to the bottom. It is confined to this one element; the rest
+ *     of the app uses solid surfaces, so the glass means something.
+ *
+ *   indicatorColor — the Android active indicator, tinted to the accent.
+ *
+ * Icons are SF Symbols on iOS and Material Symbols on Android, so each platform
+ * reads as itself. Every glyph name below was verified against the shipped
+ * symbol tables; an unknown name is a silent blank at runtime, not a type
+ * error, so the check has to happen when the list is written.
+ */
+
+import { NativeTabs } from 'expo-router/unstable-native-tabs';
+import { Platform } from 'react-native';
+
+import { useTheme } from '../../theme/ThemeProvider';
+
+export default function TabsLayout() {
+  const theme = useTheme();
+  const isDark = theme.name === 'dark';
+
+  return (
+    <NativeTabs
+      backgroundColor={theme.colors.background}
+      tintColor={theme.colors.accent}
+      iconColor={{ default: theme.colors.textTertiary, selected: theme.colors.accent }}
+      labelStyle={{
+        default: { color: theme.colors.textTertiary, fontSize: 10, fontWeight: '500' },
+        selected: { color: theme.colors.accent, fontSize: 10, fontWeight: '600' },
+      }}
+      indicatorColor={theme.colors.accentSubtle}
+      rippleColor={theme.colors.accentSubtle}
+      // iOS 26: shrink on scroll-down, restore on scroll-up.
+      minimizeBehavior={Platform.OS === 'ios' ? 'onScrollDown' : 'never'}
+      blurEffect={isDark ? 'systemChromeMaterialDark' : 'systemChromeMaterial'}
+      shadowColor="transparent"
+    >
+      <NativeTabs.Trigger name="index">
+        <NativeTabs.Trigger.Label>Overview</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf="house.fill" md="home" />
+      </NativeTabs.Trigger>
+
+      <NativeTabs.Trigger name="usage">
+        <NativeTabs.Trigger.Label>Usage</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf="chart.bar.fill" md="bar_chart" />
+      </NativeTabs.Trigger>
+
+      <NativeTabs.Trigger name="models">
+        <NativeTabs.Trigger.Label>Models</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf="cube.fill" md="inventory_2" />
+      </NativeTabs.Trigger>
+
+      <NativeTabs.Trigger name="keys">
+        <NativeTabs.Trigger.Label>Keys</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf="key.fill" md="key" />
+      </NativeTabs.Trigger>
+
+      <NativeTabs.Trigger name="settings">
+        <NativeTabs.Trigger.Label>Settings</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Icon sf="gearshape.fill" md="settings" />
+      </NativeTabs.Trigger>
+    </NativeTabs>
+  );
+}
