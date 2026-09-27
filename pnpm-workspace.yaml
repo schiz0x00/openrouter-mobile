@@ -1,0 +1,21 @@
+# pnpm 11 reads project settings from here, not from .npmrc.
+#
+# `nodeLinker: hoisted` gives a flat node_modules. Metro's resolver and Jest's
+# transformIgnorePatterns both assume a flat tree: with pnpm's default isolated
+# layout a package's real path is
+# node_modules/.pnpm/<name>@<version>/node_modules/<name>/...
+# and Jest's "is this inside node_modules?" check matches the *first*
+# `node_modules/` segment, so React Native's own ESM preset never gets
+# transformed and the whole suite fails to boot.
+nodeLinker: hoisted
+
+strictPeerDependencies: false
+autoInstallPeers: true
+
+# Native modules that need their postinstall build step to run.
+#   @parcel/watcher  - Metro's file watcher; without it, dev reloads silently
+#                      stop working.
+#   unrs-resolver    - eslint-plugin-import's resolver, used by `expo lint`.
+allowBuilds:
+  '@parcel/watcher': true
+  unrs-resolver: true
