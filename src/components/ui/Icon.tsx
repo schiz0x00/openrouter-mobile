@@ -110,7 +110,14 @@ const TONE_MAP: Record<string, (t: ReturnType<typeof useTheme>) => string> = {
   muted: (t) => t.colors.textTertiary,
 };
 
-export function Icon({ name, size = 20, tone = 'secondary', color, style, accessibilityLabel }: IconProps) {
+export function Icon({
+  name,
+  size = 20,
+  tone = 'secondary',
+  color,
+  style,
+  accessibilityLabel,
+}: IconProps) {
   const theme = useTheme();
   const spec = ICONS[name];
   const resolved = color ?? TONE_MAP[tone]?.(theme) ?? theme.colors.textSecondary;

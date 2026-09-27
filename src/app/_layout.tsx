@@ -82,7 +82,10 @@ function RootNavigator() {
         }}
       >
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-        <Stack.Screen name="connect" options={{ title: 'Connect account', presentation: 'modal' }} />
+        <Stack.Screen
+          name="connect"
+          options={{ title: 'Connect account', presentation: 'modal' }}
+        />
         <Stack.Screen name="model/[id]" options={{ title: 'Model' }} />
         <Stack.Screen name="key/[hash]" options={{ title: 'API key' }} />
         <Stack.Screen name="generation/[id]" options={{ title: 'Request' }} />
@@ -106,7 +109,10 @@ function useForegroundVerification(): null {
 }
 
 export default function RootLayout() {
-  const queryClient = useMemo(createQueryClient, []);
+  // One client for the process. The factory is inlined because the React
+  // Compiler treats a bare function reference in a `useMemo` dependency as
+  // something it cannot prove is stable, and would rather it were explicit.
+  const queryClient = useMemo(() => createQueryClient(), []);
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>

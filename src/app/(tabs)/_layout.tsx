@@ -38,8 +38,18 @@ export default function TabsLayout() {
       tintColor={theme.colors.accent}
       iconColor={{ default: theme.colors.textTertiary, selected: theme.colors.accent }}
       labelStyle={{
-        default: { color: theme.colors.textTertiary, fontSize: 10, fontWeight: '500' },
-        selected: { color: theme.colors.accent, fontSize: 10, fontWeight: '600' },
+        // Tab labels are set from the type scale rather than a literal, so a
+        // change to `micro` moves them with everything else.
+        default: {
+          color: theme.colors.textTertiary,
+          fontSize: theme.type.micro.fontSize,
+          fontWeight: '500',
+        },
+        selected: {
+          color: theme.colors.accent,
+          fontSize: theme.type.micro.fontSize,
+          fontWeight: '600',
+        },
       }}
       indicatorColor={theme.colors.accentSubtle}
       rippleColor={theme.colors.accentSubtle}

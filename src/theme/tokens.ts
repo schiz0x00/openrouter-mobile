@@ -121,19 +121,91 @@ export const Radius = {
  * figures and must not jitter as digits change.
  */
 export const TypeScale = {
-  display: { fontSize: 40, lineHeight: 44, fontWeight: '700' as const, letterSpacing: -0.8, tabular: true },
-  title1: { fontSize: 30, lineHeight: 36, fontWeight: '700' as const, letterSpacing: -0.5, tabular: false },
-  title2: { fontSize: 24, lineHeight: 30, fontWeight: '700' as const, letterSpacing: -0.4, tabular: true },
-  headline: { fontSize: 18, lineHeight: 24, fontWeight: '600' as const, letterSpacing: -0.2, tabular: false },
-  body: { fontSize: 16, lineHeight: 22, fontWeight: '400' as const, letterSpacing: -0.1, tabular: false },
-  bodyStrong: { fontSize: 16, lineHeight: 22, fontWeight: '600' as const, letterSpacing: -0.1, tabular: false },
-  callout: { fontSize: 15, lineHeight: 20, fontWeight: '500' as const, letterSpacing: -0.1, tabular: false },
-  caption: { fontSize: 13, lineHeight: 18, fontWeight: '500' as const, letterSpacing: 0, tabular: false },
-  captionStrong: { fontSize: 13, lineHeight: 18, fontWeight: '600' as const, letterSpacing: 0, tabular: false },
-  micro: { fontSize: 11, lineHeight: 14, fontWeight: '600' as const, letterSpacing: 0.3, tabular: false },
+  display: {
+    fontSize: 40,
+    lineHeight: 44,
+    fontWeight: '700' as const,
+    letterSpacing: -0.8,
+    tabular: true,
+  },
+  title1: {
+    fontSize: 30,
+    lineHeight: 36,
+    fontWeight: '700' as const,
+    letterSpacing: -0.5,
+    tabular: false,
+  },
+  title2: {
+    fontSize: 24,
+    lineHeight: 30,
+    fontWeight: '700' as const,
+    letterSpacing: -0.4,
+    tabular: true,
+  },
+  headline: {
+    fontSize: 18,
+    lineHeight: 24,
+    fontWeight: '600' as const,
+    letterSpacing: -0.2,
+    tabular: false,
+  },
+  body: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '400' as const,
+    letterSpacing: -0.1,
+    tabular: false,
+  },
+  bodyStrong: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '600' as const,
+    letterSpacing: -0.1,
+    tabular: false,
+  },
+  callout: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '500' as const,
+    letterSpacing: -0.1,
+    tabular: false,
+  },
+  caption: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '500' as const,
+    letterSpacing: 0,
+    tabular: false,
+  },
+  captionStrong: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '600' as const,
+    letterSpacing: 0,
+    tabular: false,
+  },
+  micro: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600' as const,
+    letterSpacing: 0.3,
+    tabular: false,
+  },
   /** Section headers, all-caps. */
-  overline: { fontSize: 11, lineHeight: 14, fontWeight: '700' as const, letterSpacing: 0.7, tabular: false },
-  mono: { fontSize: 13, lineHeight: 18, fontWeight: '400' as const, letterSpacing: 0, tabular: true },
+  overline: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700' as const,
+    letterSpacing: 0.7,
+    tabular: false,
+  },
+  mono: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '400' as const,
+    letterSpacing: 0,
+    tabular: true,
+  },
 } as const;
 
 export type TypeStyle = keyof typeof TypeScale;
@@ -186,10 +258,14 @@ const lightColors: ThemeColors = {
   textTertiary: '#71717A',
   textDisabled: '#A1A1AA',
 
-  accent: '#627406',
-  accentPressed: '#4E5D05',
+  // #5C7500 is the design-system source value, 5.12:1 on the light ground and
+  // the darkest of the near-equivalent candidates against the near-black text,
+  // so it has the best contrast on BOTH ends of the ramp. onAccent stays
+  // white: pairing it with #09090B measures only 3.79:1 and fails.
+  accent: '#5C7500',
+  accentPressed: '#465C00',
   onAccent: '#FFFFFF',
-  accentSubtle: '#F1F5E0',
+  accentSubtle: '#F1F5E4',
   accentMuted: '#E4EBC2',
 
   success: '#0E7A4E',
@@ -215,7 +291,7 @@ export const darkTheme: Theme = {
 export const lightTheme: Theme = {
   name: 'light',
   colors: lightColors,
-  series: ['#627406', '#0B6E99', '#A14A00', '#00705A', '#8C4A6B', '#5B4BC4', '#6E6E73'],
+  series: ['#5C7500', '#0B6E99', '#A14A00', '#00705A', '#8C4A6B', '#5B4BC4', '#6E6E73'],
   spacing: Spacing,
   radius: Radius,
   type: TypeScale,
@@ -223,6 +299,14 @@ export const lightTheme: Theme = {
 };
 
 export const themes: Record<ThemeName, Theme> = { dark: darkTheme, light: lightTheme };
+
+/**
+ * The colour a categorical series falls back to when a caller hands in an empty
+ * palette. It lives here, not in a chart, because a hex literal inside a
+ * component is a colour no theme switch can reach — and a grey that reads on
+ * both grounds is the one value a categorical ramp can always fall back to.
+ */
+export const SERIES_FALLBACK = '#8A9799';
 
 /**
  * A diverging ramp for change (up/down), centred on the ground colour so that

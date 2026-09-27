@@ -12,7 +12,12 @@
 
 import React, { useMemo } from 'react';
 import { StyleSheet, View } from 'react-native';
-import Animated, { Easing, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import Svg, { Path } from 'react-native-svg';
 
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
@@ -21,7 +26,7 @@ import { linearPath } from './geometry';
 const AnimatedView = Animated.createAnimatedComponent(View);
 
 export interface SparklineProps {
-  values: ReadonlyArray<number>;
+  values: readonly number[];
   width?: number;
   height?: number;
   color?: string;
@@ -79,7 +84,13 @@ export function Sparkline({
 
   if (!geometry) {
     // Reserve the box so a list does not reflow as rows finish loading.
-    return <View style={{ width, height }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" />;
+    return (
+      <View
+        style={{ width, height }}
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+      />
+    );
   }
 
   return (

@@ -28,7 +28,7 @@ import { Text } from '../ui/Text';
 const AnimatedView = Animated.createAnimatedComponent(View);
 
 export interface RankedBarsProps {
-  items: ReadonlyArray<RankedItem>;
+  items: readonly RankedItem[];
   /** Formats the direct-labelled value. */
   formatValue: (value: number) => string;
   /** Formats the secondary line under the value, e.g. the share. */
@@ -56,10 +56,7 @@ export function RankedBars({
   const reduceMotion = useReduceMotion();
 
   const rows = useMemo(() => items.slice(0, maxRows), [items, maxRows]);
-  const max = useMemo(
-    () => rows.reduce((m, item) => (item.value > m ? item.value : m), 0),
-    [rows]
-  );
+  const max = useMemo(() => rows.reduce((m, item) => (item.value > m ? item.value : m), 0), [rows]);
 
   return (
     <View style={{ gap: 14 }}>
@@ -138,7 +135,12 @@ function RankedBar({
           ) : null}
         </View>
       </View>
-      <View style={[styles.track, { backgroundColor: theme.colors.track, borderRadius: BAR_HEIGHT / 2 }]}>
+      <View
+        style={[
+          styles.track,
+          { backgroundColor: theme.colors.track, borderRadius: BAR_HEIGHT / 2 },
+        ]}
+      >
         {ratio > 0 ? (
           <AnimatedView
             style={[

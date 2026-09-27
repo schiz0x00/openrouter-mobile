@@ -37,7 +37,7 @@ export function readString(row: AnalyticsRow, column: string): string | null {
 }
 
 /** Sums a column across rows, ignoring absent cells. */
-export function sumColumn(rows: ReadonlyArray<AnalyticsRow>, column: string): number {
+export function sumColumn(rows: readonly AnalyticsRow[], column: string): number {
   let total = 0;
   for (const row of rows) total += readNumberOrZero(row, column);
   return total;
@@ -46,15 +46,19 @@ export function sumColumn(rows: ReadonlyArray<AnalyticsRow>, column: string): nu
 /**
  * Finds the time-bucket column in a row.
  *
- * The API names it `date__<unit>` where `<unit>` matches the requested
- * granularity (`date__hour`, `date__day`, `date__week`). Probing by prefix
- * rather than by name keeps the app working across granularities, and handles
- * the `date` fallback for responses that omit the suffix.
+ * The API uses `date__<unit>` where `<unit>` is the requested granularity
+ * (`date__hour`, `date__day`, `date__week`) — but different metrics resolve
+ * against different backing tables, and some come back as
+ * `created_at__<unit>` instead. Probing for both prefixes, rather than
+ * hardcoding one, is what keeps every chart working across metrics.
  */
 export function findBucketColumn(row: AnalyticsRow): string | null {
-  const prefixed = Object.keys(row).find((k) => k.startsWith('date__'));
-  if (prefixed) return prefixed;
-  return Object.prototype.hasOwnProperty.call(row, 'date') ? 'date' : null;
+  const keys = Object.keys(row);
+  return (
+    keys.find((k) => k.startsWith('date__')) ??
+    keys.find((k) => k.startsWith('created_at__')) ??
+    (Object.prototype.hasOwnProperty.call(row, 'date') ? 'date' : null)
+  );
 }
 
 /**
@@ -83,21 +87,37 @@ export function parseBucket(value: string | number | null | undefined): Date | n
  * The metric names this app asks for, kept in one place so the query builder
  * and the column readers can never drift apart.
  *
- * These are the names OpenRouter's `/analytics/meta` advertises. The app reads
- * the live metric list at runtime and falls back to these when meta is
- * unavailable, so a renamed metric degrades to "this chart is empty" rather
- * than a crash.
+ * Names come from `/analytics/meta`, which is an open `string[]` in the
+ * request schema and the only authority on what exists. The app fetches the
+ * live list and uses these as the fallback and as the default metric set, so
+ * a metric added upstream shows up without a release and a metric renamed
+ * upstream degrades to an empty chart rather than a crash.
  */
 export const METRICS = {
-  cost: 'cost',
-  usage: 'usage',
+  /** Spend. This — not `cost`, not `usage` — is the cost metric. */
+  totalUsage: 'total_usage',
+  /** Spend charged to OpenRouter credits, as opposed to BYOK. */
+  openrouterUsage: 'openrouter_usage',
+  byokUsage: 'byok_usage',
+  creditsUsage: 'credits_usage',
+  upstreamUsage: 'usage_upstream',
+  cacheUsage: 'usage_cache',
   requestCount: 'request_count',
-  promptTokens: 'prompt_tokens',
-  completionTokens: 'completion_tokens',
+  tokensTotal: 'tokens_total',
+  tokensPrompt: 'tokens_prompt',
+  tokensCompletion: 'tokens_completion',
   reasoningTokens: 'reasoning_tokens',
-  latency: 'latency',
-  throughput: 'throughput',
-  errorRate: 'error_rate',
+  cachedTokens: 'cached_tokens',
+  avgLatency: 'avg_latency',
+  p50Latency: 'p50_latency',
+  p90Latency: 'p90_latency',
+  p99Latency: 'p99_latency',
+  avgThroughput: 'avg_throughput',
+  p50Throughput: 'p50_throughput',
+  p90Throughput: 'p90_throughput',
+  p99Throughput: 'p99_throughput',
+  cacheHitRate: 'cache_hit_rate',
+  responseCachedRate: 'response_cached_rate',
 } as const;
 
 export type MetricName = (typeof METRICS)[keyof typeof METRICS];
@@ -111,6 +131,53 @@ export const DIMENSIONS = {
 } as const;
 
 export type DimensionName = (typeof DIMENSIONS)[keyof typeof DIMENSIONS];
+
+/* --------------------------------------------------------- column naming -- */
+
+/** Copies `row[from]` onto `row[to]`, but only when the target is still empty. */
+function alias(row: AnalyticsRow, from: string, to: string): void {
+  const value = row[from];
+  if (value !== undefined && row[to] === undefined) row[to] = value;
+}
+
+/**
+ * Normalises the API's column names onto the ones the analytics helpers read.
+ *
+ * `/analytics/query` names money `total_usage` and tokens `tokens_prompt` /
+ * `tokens_completion`; the summary and ranking helpers speak in `cost`,
+ * `prompt_tokens` and `completion_tokens`. Without this bridge the helpers
+ * read a column that is not there and every figure on the screen is a
+ * confident zero — which is why it lives here, once, rather than in each
+ * screen that queries analytics.
+ *
+ * The time bucket is normalised for the same reason: rows grouped by a
+ * per-generation metric can come back as `created_at__<unit>` rather than
+ * `date__<unit>`, and `findBucketColumn` probes the `date__` prefix first.
+ *
+ * Every change is a copy of a cell that is already present, so no value moves
+ * and a row that already carries the canonical name is left untouched.
+ */
+export function adaptRows(rows: readonly AnalyticsRow[]): AnalyticsRow[] {
+  return rows.map((row) => {
+    const out: AnalyticsRow = { ...row };
+    alias(out, 'total_usage', 'cost');
+    alias(out, 'total_usage', 'usage');
+    alias(out, 'tokens_prompt', 'prompt_tokens');
+    alias(out, 'tokens_completion', 'completion_tokens');
+
+    if (!Object.keys(row).some((k) => k.startsWith('date__'))) {
+      const source =
+        Object.keys(row).find((k) => k.startsWith('created_at__')) ??
+        (Object.prototype.hasOwnProperty.call(row, 'created_at') ? 'created_at' : null);
+      if (source) {
+        const suffix = source.startsWith('created_at__') ? source.slice('created_at__'.length) : '';
+        const value = row[source];
+        if (value !== undefined) out[suffix ? `date__${suffix}` : 'date'] = value;
+      }
+    }
+    return out;
+  });
+}
 
 /**
  * Maps a dimension to the label the app shows. `/analytics/query` enriches

@@ -8,11 +8,8 @@
  * Both are pure and both are defensive about a truncated or partial response.
  */
 
-import {
-  fillTimeBuckets,
-  granularityToMs,
-  type TimeRange,
-} from '../format/dates';
+import { fillTimeBuckets, granularityToMs, type TimeRange } from '../format/dates';
+import { SERIES_FALLBACK } from '../../theme/tokens';
 import {
   findBucketColumn,
   parseBucket,
@@ -61,7 +58,7 @@ export interface RankedItem {
  * handled: buckets are summed, and the whole range is zero-filled.
  */
 export function buildTimeSeries(
-  rows: ReadonlyArray<AnalyticsRow>,
+  rows: readonly AnalyticsRow[],
   options: {
     valueColumn: string;
     range: TimeRange;
@@ -70,7 +67,7 @@ export function buildTimeSeries(
   const { valueColumn, range } = options;
   const step = granularityToMs(range.granularity);
 
-  const collected: Array<{ bucketStart: Date; value: number }> = [];
+  const collected: { bucketStart: Date; value: number }[] = [];
   let bucketColumn: string | null = null;
 
   for (const row of rows) {
@@ -123,7 +120,7 @@ export function buildTimeSeries(
  * server's `group_limit` is a soft maximum.
  */
 export function buildRanked(
-  rows: ReadonlyArray<AnalyticsRow>,
+  rows: readonly AnalyticsRow[],
   options: {
     dimension: DimensionName;
     valueColumn: string;
@@ -134,7 +131,10 @@ export function buildRanked(
 ): RankedItem[] {
   const { dimension, valueColumn, limit, collapseRest = true } = options;
 
-  const totals = new Map<string, { label: string; value: number; requestCount: number; tokens: number }>();
+  const totals = new Map<
+    string,
+    { label: string; value: number; requestCount: number; tokens: number }
+  >();
 
   for (const row of rows) {
     const key = readString(row, dimension) ?? 'unknown';
@@ -142,7 +142,11 @@ export function buildRanked(
     const existing = totals.get(key);
     const value = readNumberOrZero(row, valueColumn);
     const requestCount = readNumberOrZero(row, 'request_count');
-    const tokens = readNumberOrZero(row, 'prompt_tokens') + readNumberOrZero(row, 'completion_tokens');
+    // Both the API's `tokens_*` names and the ones `adaptRows` normalises to,
+    // so the token total is right whether or not the caller adapted first.
+    const tokens =
+      (readNumberOrZero(row, 'tokens_prompt') || readNumberOrZero(row, 'prompt_tokens')) +
+      (readNumberOrZero(row, 'tokens_completion') || readNumberOrZero(row, 'completion_tokens'));
     if (existing) {
       existing.value += value;
       existing.requestCount += requestCount;
@@ -186,8 +190,8 @@ export function buildRanked(
 
 /** Palette assignment: index 0 is the brand accent, then the series ramp. */
 export function seriesColor(themeSeries: readonly string[], index: number): string {
-  if (themeSeries.length === 0) return '#888888';
-  return themeSeries[index % themeSeries.length] ?? themeSeries[0] ?? '#888888';
+  if (themeSeries.length === 0) return SERIES_FALLBACK;
+  return themeSeries[index % themeSeries.length] ?? themeSeries[0] ?? SERIES_FALLBACK;
 }
 
 /**
@@ -204,7 +208,7 @@ export function percentChange(current: number, previous: number): number | null 
 }
 
 /** Nearest-rank percentile over a numeric sample. `p` is 0..1. */
-export function percentile(values: ReadonlyArray<number>, p: number): number | null {
+export function percentile(values: readonly number[], p: number): number | null {
   const sorted = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
   if (sorted.length === 0) return null;
   if (sorted.length === 1) return sorted[0] ?? null;

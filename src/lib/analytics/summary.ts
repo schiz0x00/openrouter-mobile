@@ -49,7 +49,7 @@ export interface ActivitySummary {
  * `reasoning_tokens` is a **subset of** `completion_tokens` (confirmed by
  * OpenRouter's activity-export docs), so it is never added on top.
  */
-export function summarizeActivity(rows: ReadonlyArray<ActivityItem>): ActivitySummary {
+export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummary {
   const modelTotals = new Map<string, number>();
   const providerTotals = new Map<string, number>();
   const days = new Set<string>();
@@ -126,7 +126,7 @@ export interface RowSummary {
 }
 
 /** Summarises `/analytics/query` rows, which carry a subset of the metrics. */
-export function summarizeRows(rows: ReadonlyArray<AnalyticsRow>): RowSummary {
+export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
   let totalCost = 0;
   let requests = 0;
   let promptTokens = 0;
@@ -134,10 +134,22 @@ export function summarizeRows(rows: ReadonlyArray<AnalyticsRow>): RowSummary {
   let reasoningTokens = 0;
 
   for (const row of rows) {
-    totalCost += readNumberOrZero(row, 'cost') || readNumberOrZero(row, 'usage');
+    // The analytics engine's cost metric is `total_usage`. `usage` is the
+    // /activity field name and `cost` appears on chat-completion responses;
+    // accepting all three keeps one summary working across both sources.
+    totalCost +=
+      readNumberOrZero(row, 'total_usage') ||
+      readNumberOrZero(row, 'usage') ||
+      readNumberOrZero(row, 'cost');
     requests += readNumberOrZero(row, 'request_count');
-    promptTokens += readNumberOrZero(row, 'prompt_tokens');
-    completionTokens += readNumberOrZero(row, 'completion_tokens');
+    // `tokens_prompt` / `tokens_completion` are the names the API uses;
+    // `prompt_tokens` / `completion_tokens` are what `adaptRows` normalises
+    // them to. Both are read so a screen that forgets to adapt still totals
+    // correctly instead of reporting zero.
+    promptTokens +=
+      readNumberOrZero(row, 'tokens_prompt') || readNumberOrZero(row, 'prompt_tokens');
+    completionTokens +=
+      readNumberOrZero(row, 'tokens_completion') || readNumberOrZero(row, 'completion_tokens');
     reasoningTokens += readNumberOrZero(row, 'reasoning_tokens');
   }
 
@@ -208,17 +220,22 @@ export interface KeyUsageSummary {
  * distinction drives the whole "Your key has no spend cap" warning, so it is
  * resolved here rather than in the view.
  */
-export function summarizeKeyUsage(key: {
-  usage?: number;
-  usage_daily?: number;
-  usage_weekly?: number;
-  usage_monthly?: number;
-  byok_usage?: number;
-  limit?: number | null;
-  limit_remaining?: number | null;
-  free_model_daily_requests?: { limit: number; remaining: number; used: number } | null;
-  is_free_tier?: boolean;
-} | null): KeyUsageSummary {
+export function summarizeKeyUsage(
+  key:
+    | {
+        usage?: number | null;
+        usage_daily?: number | null;
+        usage_weekly?: number | null;
+        usage_monthly?: number | null;
+        byok_usage?: number | null;
+        limit?: number | null;
+        limit_remaining?: number | null;
+        free_model_daily_requests?: { limit: number; remaining: number; used: number } | null;
+        is_free_tier?: boolean | null;
+      }
+    | null
+    | undefined
+): KeyUsageSummary {
   const usage = key?.usage ?? 0;
   const limit = key?.limit ?? null;
   const limitRemaining = key?.limit_remaining ?? null;
@@ -262,7 +279,7 @@ export function projectDailySpend(dailySpend: number, now: Date = new Date()): n
 }
 
 /** Latency distribution, from a sample of per-generation latencies in ms. */
-export function summarizeLatency(samples: ReadonlyArray<number>): {
+export function summarizeLatency(samples: readonly number[]): {
   p50: number | null;
   p95: number | null;
   min: number | null;

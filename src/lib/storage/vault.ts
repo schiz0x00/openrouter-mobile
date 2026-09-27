@@ -44,12 +44,28 @@ export interface CredentialProfile {
   verifiedAt?: number;
 }
 
+interface SecureStoreWriteOptions {
+  /**
+   * Namespaces the entry in the iOS Keychain. Set on every write and omitted
+   * on no write, because an entry written with a service cannot be read back
+   * without one.
+   */
+  keychainService?: string;
+  keychainAccessible?: unknown;
+}
+
 interface SecureStoreLike {
   isAvailableAsync?: () => Promise<boolean>;
-  getItemAsync: (key: string) => Promise<string | null>;
-  setItemAsync: (key: string, value: string) => Promise<void>;
-  deleteItemAsync: (key: string) => Promise<void>;
+  getItemAsync: (key: string, options?: SecureStoreWriteOptions) => Promise<string | null>;
+  setItemAsync: (key: string, value: string, options?: SecureStoreWriteOptions) => Promise<void>;
+  deleteItemAsync: (key: string, options?: SecureStoreWriteOptions) => Promise<void>;
 }
+
+/**
+ * The Keychain service this app writes under. It must be identical on every
+ * call: iOS will not return an entry written under a different service.
+ */
+const KEYCHAIN_SERVICE = 'ai.openrouter.mobile.credential';
 
 /**
  * On web `expo-secure-store` has no backend. We refuse to store the credential
@@ -107,7 +123,14 @@ export async function saveCredential(secret: string, profile: CredentialProfile)
   memorySecret = secret;
   memoryProfile = sanitiseProfile(profile);
   if (store) {
-    await store.setItemAsync(SECRET_KEY, secret);
+    await store.setItemAsync(SECRET_KEY, secret, {
+      keychainService: KEYCHAIN_SERVICE,
+      // Readable only while the device is unlocked, and never migrated to a
+      // new device by a backup restore. A credential that rides a backup onto
+      // another phone is a credential the user never meant to share.
+      keychainAccessible: (SecureStore as unknown as { WHEN_UNLOCKED_THIS_DEVICE_ONLY?: unknown })
+        .WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+    });
   }
   try {
     await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)));
@@ -121,7 +144,9 @@ export async function loadCredential(): Promise<string | null> {
   const store = secureStore();
   if (!store) return null;
   try {
-    const value = await store.getItemAsync(SECRET_KEY);
+    const value = await store.getItemAsync(SECRET_KEY, {
+      keychainService: KEYCHAIN_SERVICE,
+    });
     if (value) memorySecret = value;
     return value;
   } catch {
@@ -157,7 +182,7 @@ export async function clearCredential(): Promise<void> {
   const store = secureStore();
   if (store) {
     try {
-      await store.deleteItemAsync(SECRET_KEY);
+      await store.deleteItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE });
     } catch {
       /* nothing else to do — the in-memory copy is already gone */
     }

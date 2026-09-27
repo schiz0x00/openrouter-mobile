@@ -21,7 +21,8 @@
 import type { CredentialTier } from '../storage/vault';
 
 export const MANAGEMENT_KEYS_URL = 'https://openrouter.ai/settings/management-keys';
-export const CREDITS_URL = 'https://openrouter.ai/credits';
+// /credits 308-redirects; the settings path is the stable one.
+export const CREDITS_URL = 'https://openrouter.ai/settings/credits';
 export const KEYS_URL = 'https://openrouter.ai/settings/keys';
 export const LOGS_URL = 'https://openrouter.ai/logs';
 

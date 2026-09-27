@@ -10,7 +10,7 @@
 import React from 'react';
 import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { haptics, useTheme } from '../../theme/ThemeProvider';
 import { Text, type TextTone } from './Text';
 
 export interface ListRowProps {
@@ -85,7 +85,12 @@ export function ListRow({
       {value !== undefined || detail ? (
         <View style={styles.trailingValue}>
           {value !== undefined ? (
-            <Text variant="callout" tone={disabled ? 'disabled' : valueTone} tabular numberOfLines={1}>
+            <Text
+              variant="callout"
+              tone={disabled ? 'disabled' : valueTone}
+              tabular
+              numberOfLines={1}
+            >
               {value}
             </Text>
           ) : null}
@@ -124,9 +129,19 @@ export function ListRow({
 }
 
 function Chevron() {
+  const theme = useTheme();
   return (
     <View style={styles.trailing}>
-      <Text variant="body" tone="tertiary" style={{ fontSize: 18, lineHeight: 20 }}>
+      {/* The glyph is set on the headline metrics, not a literal, so the
+          chevron cannot drift away from the type scale. */}
+      <Text
+        variant="body"
+        tone="tertiary"
+        style={{
+          fontSize: theme.type.headline.fontSize,
+          lineHeight: theme.type.headline.lineHeight,
+        }}
+      >
         ›
       </Text>
     </View>
@@ -134,7 +149,7 @@ function Chevron() {
 }
 
 export interface SegmentedProps<T extends string> {
-  options: ReadonlyArray<{ value: T; label: string }>;
+  options: readonly { value: T; label: string }[];
   value: T;
   onChange: (value: T) => void;
   disabled?: boolean;

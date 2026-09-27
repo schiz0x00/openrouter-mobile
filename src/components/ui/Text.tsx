@@ -10,7 +10,13 @@
  * tell of a cheap dashboard. Proportional digits are reserved for prose.
  */
 
-import { StyleSheet, Text as RNText, type StyleProp, type TextProps, type TextStyle } from 'react-native';
+import {
+  StyleSheet,
+  Text as RNText,
+  type StyleProp,
+  type TextProps,
+  type TextStyle,
+} from 'react-native';
 
 import { useTheme } from '../../theme/ThemeProvider';
 import type { ThemeColors, TypeStyle } from '../../theme/tokens';
@@ -24,6 +30,7 @@ export type TextTone =
   | 'danger'
   | 'success'
   | 'warning'
+  | 'info'
   | 'onAccent';
 
 const TONE_COLOR: Record<TextTone, keyof ThemeColors> = {
@@ -35,6 +42,7 @@ const TONE_COLOR: Record<TextTone, keyof ThemeColors> = {
   danger: 'danger',
   success: 'success',
   warning: 'warning',
+  info: 'info',
   onAccent: 'onAccent',
 };
 

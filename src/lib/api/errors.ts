@@ -41,7 +41,8 @@ const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string 
   unauthorized: { retryable: false, remedy: 'Your API key is missing, invalid, or expired.' },
   forbidden_management_key: {
     retryable: false,
-    remedy: 'This screen needs a Management API key, which is created on openrouter.ai/settings/management-keys.',
+    remedy:
+      'This screen needs a Management API key, which is created on openrouter.ai/settings/management-keys.',
   },
   insufficient_credits: { retryable: false, remedy: 'Add credits at openrouter.ai/credits.' },
   rate_limited: { retryable: true, remedy: 'Wait a moment before retrying.' },
@@ -105,10 +106,9 @@ export function errorFromResponse(status: number, body: unknown): ApiError {
       kind: 'unauthorized',
       status,
       code: envelope?.code,
-      message:
-        /cookie/i.test(msg)
-          ? 'OpenRouter did not accept the stored key.'
-          : 'Your OpenRouter API key was rejected.',
+      message: /cookie/i.test(msg)
+        ? 'OpenRouter did not accept the stored key.'
+        : 'Your OpenRouter API key was rejected.',
       cause: body,
     });
   }
@@ -216,7 +216,11 @@ export function toApiError(err: unknown): ApiError {
         cause: err,
       });
     }
-    return new ApiError({ kind: 'unknown', message: err.message || 'Something went wrong.', cause: err });
+    return new ApiError({
+      kind: 'unknown',
+      message: err.message || 'Something went wrong.',
+      cause: err,
+    });
   }
   return new ApiError({ kind: 'unknown', message: 'Something went wrong.', cause: err });
 }

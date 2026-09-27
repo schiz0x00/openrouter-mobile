@@ -80,7 +80,12 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         verifiedAt: Date.now(),
       };
       await saveCredential(secret, profile);
-      set({ status: 'connected', profile, error: null, lastVerifiedAt: profile.verifiedAt ?? null });
+      set({
+        status: 'connected',
+        profile,
+        error: null,
+        lastVerifiedAt: profile.verifiedAt ?? null,
+      });
     } catch (err) {
       const error = toApiError(err);
       set({ status: 'invalid', profile: null, error });
@@ -105,7 +110,12 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         userId: info.creator_user_id ?? previous?.userId ?? null,
         verifiedAt: Date.now(),
       };
-      set({ status: 'connected', profile, error: null, lastVerifiedAt: profile.verifiedAt ?? null });
+      set({
+        status: 'connected',
+        profile,
+        error: null,
+        lastVerifiedAt: profile.verifiedAt ?? null,
+      });
     } catch (err) {
       const error = toApiError(err);
       // A rejected key is terminal: clear it so the app does not keep

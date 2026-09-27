@@ -97,7 +97,7 @@ export function Button({
           {leading}
           <Text
             variant={size === 'sm' ? 'caption' : 'bodyStrong'}
-            style={{ color: colors.fg }}
+            style={[styles.label, { color: colors.fg }]}
             numberOfLines={1}
           >
             {label}
@@ -115,7 +115,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
   },
   block: { alignSelf: 'stretch' },
-  content: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  content: { flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1, minWidth: 0 },
+  // A long label ("Delete permanently" in a half-width sheet row) must
+  // ellipsize inside its button rather than push past it — a 320pt phone has
+  // about 138pt for each half of a two-button row, and `bodyStrong` needs
+  // more than that for the longest labels in the app.
+  label: { flexShrink: 1, minWidth: 0 },
 });
 
 /**

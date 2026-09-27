@@ -13,9 +13,17 @@
  * never blurs and `GlassSurface` is opt-in at a small number of call sites.
  */
 
+import { BlurView } from 'expo-blur';
 import { GlassView, isLiquidGlassAvailable } from 'expo-glass-effect';
 import React from 'react';
-import { Platform, StyleSheet, View, type StyleProp, type ViewProps, type ViewStyle } from 'react-native';
+import {
+  Platform,
+  StyleSheet,
+  View,
+  type StyleProp,
+  type ViewProps,
+  type ViewStyle,
+} from 'react-native';
 
 import { useTheme } from '../../theme/ThemeProvider';
 
@@ -62,9 +70,7 @@ export function Surface({
           borderRadius,
           padding,
         },
-        shouldBorder
-          ? { borderWidth: theme.hairline, borderColor: theme.colors.border }
-          : null,
+        shouldBorder ? { borderWidth: theme.hairline, borderColor: theme.colors.border } : null,
         style,
       ]}
     >
@@ -125,7 +131,6 @@ export function GlassSurface({
 
   // Fallback: an opaque-tinted blur. Android's BlurView is not a true
   // backdrop filter, so it needs a solid base to read correctly over content.
-  const { BlurView } = require('expo-blur') as typeof import('expo-blur');
   return (
     <View {...rest} style={[base, { backgroundColor: theme.colors.background }]}>
       <BlurView

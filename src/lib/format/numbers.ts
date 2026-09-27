@@ -57,13 +57,20 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
     return `${sign}${symbol}${compactNumber(abs)}${withUnit ? ` ${USD}` : ''}`;
   }
 
-  // Below one cent: show real precision rather than a lie.
+  // Below one cent: show exactly enough precision to represent the value,
+  // never a rounded-up lie and never a trail of padding zeros. A single
+  // cached prompt token (~$0.0000002) has to survive this intact.
   if (abs > 0 && abs < 0.01) {
-    const digits = Math.min(10, Math.ceil(-Math.log10(abs)) + 2);
-    return `${sign}${symbol}${abs.toFixed(digits)}${withUnit ? ` ${USD}` : ''}`;
+    // `ceil(-log10(x))` is the count of significant digits, which is one short
+    // of the decimal places x actually occupies (4.2e-6 needs 7, not 6), so
+    // round up and then drop the padding zeros it introduces.
+    const digits = Math.min(12, Math.max(4, Math.ceil(-Math.log10(abs)) + 1));
+    const text = abs.toFixed(digits).replace(/0+$/, '').replace(/\.$/, '');
+    return `${sign}${symbol}${text}${withUnit ? ` ${USD}` : ''}`;
   }
 
-  const fractionDigits = abs < 1 ? 4 : 2;
+  // Zero is not a sub-cent value; it is zero.
+  const fractionDigits = abs === 0 ? 2 : abs < 1 ? 4 : 2;
   return `${sign}${symbol}${abs.toLocaleString('en-US', {
     minimumFractionDigits: fractionDigits,
     maximumFractionDigits: fractionDigits,
@@ -74,7 +81,7 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
 export function compactNumber(value: number): string {
   const abs = Math.abs(value);
   if (abs < 1000) return String(value);
-  const units: Array<[number, string]> = [
+  const units: [number, string][] = [
     [1e12, 'T'],
     [1e9, 'B'],
     [1e6, 'M'],
@@ -83,8 +90,10 @@ export function compactNumber(value: number): string {
   for (const [threshold, suffix] of units) {
     if (abs >= threshold) {
       const scaled = value / threshold;
-      const digits = Math.abs(scaled) < 10 ? 1 : 0;
-      return `${scaled.toFixed(digits)}${suffix}`;
+      // Keep one decimal while it carries information (12.5K must not become
+      // 13K), then drop it once the number is wide enough not to need it.
+      const digits = Math.abs(scaled) < 100 ? 1 : 0;
+      return `${Number(scaled.toFixed(digits))}${suffix}`;
     }
   }
   return String(value);
@@ -108,13 +117,24 @@ export function formatPercent(
   ratio: number | null | undefined,
   options: { decimals?: number; withSign?: boolean } = {}
 ): string {
-  const { decimals = ratio !== null && ratio !== undefined && Math.abs(ratio) < 0.01 ? 2 : 1, withSign = false } =
-    options;
+  const { withSign = false } = options;
   if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return '—';
+
   const pct = ratio * 100;
   const sign = withSign && pct > 0 ? '+' : '';
-  if (pct !== 0 && Math.abs(pct) < 0.1) return `${sign}<0.1%`;
-  return `${sign}${pct.toFixed(decimals)}%`;
+  const abs = Math.abs(pct);
+
+  // The bound is only for values that would otherwise round to a flat "0.0%".
+  // A real 0.01% must survive as 0.01%, not be flattened into "<0.1%".
+  if (abs > 0 && abs < 0.01) return `${sign}<0.01%`;
+
+  if (options.decimals !== undefined) {
+    return `${sign}${pct.toFixed(options.decimals)}%`;
+  }
+  if (abs === 0) return `${sign}0%`;
+  if (abs < 1) return `${sign}${pct.toFixed(2)}%`;
+  if (abs < 100) return `${sign}${pct.toFixed(1)}%`;
+  return `${sign}${pct.toFixed(0)}%`;
 }
 
 /** A ratio already expressed 0..100. */
@@ -141,7 +161,10 @@ export function formatThroughput(count: number, windowSeconds: number): string {
   if (perSecond >= 1) return `${perSecond.toFixed(perSecond < 10 ? 1 : 0)}/s`;
   const perMinute = perSecond * 60;
   if (perMinute >= 1) return `${perMinute.toFixed(perMinute < 10 ? 1 : 0)}/min`;
-  return `${(perMinute * 60).toFixed(0)}/hr`;
+  const perHour = perMinute * 60;
+  if (perHour >= 1) return `${perHour.toFixed(perHour < 10 ? 1 : 0)}/hr`;
+  // Below one per hour, rounding to "0/hr" would be a false zero.
+  return '<1/hr';
 }
 
 /** `sk-or-v1-0e6…1c96`, or a passthrough for already-redacted labels. */

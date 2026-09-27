@@ -57,9 +57,9 @@ const TICK_LABEL_WIDTH = 48;
 
 export interface TimeSeriesChartProps {
   /** X values as epoch ms, ascending. */
-  timestamps: ReadonlyArray<number>;
+  timestamps: readonly number[];
   /** Y values, same length. */
-  values: ReadonlyArray<number>;
+  values: readonly number[];
   granularity: 'hour' | 'day' | 'week';
   /** `money` for spend, `count` for requests or tokens. */
   valueKind?: 'money' | 'count';
@@ -135,7 +135,10 @@ export function TimeSeriesChart({
     const baseline = PADDING_TOP + plotHeight;
     const firstX = points[0]?.x ?? 0;
     const lastX = points[points.length - 1]?.x ?? 0;
-    const area = hasData && points.length > 1 ? `${line} L ${lastX} ${baseline} L ${firstX} ${baseline} Z` : '';
+    const area =
+      hasData && points.length > 1
+        ? `${line} L ${lastX} ${baseline} L ${firstX} ${baseline} Z`
+        : '';
 
     return { line, area, xs, ys, baseline, ticks: yScale.ticks };
   }, [width, timestamps, values, plotWidth, plotHeight, yScale, hasData]);
@@ -166,7 +169,14 @@ export function TimeSeriesChart({
         .onFinalize(() => {
           scrubActive.value = withTiming(0, { duration: 180 });
         }),
-    [scrubbable, timestamps.length, xsRef, scrubActive, scrubX]
+    // The two shared values are deliberately absent from the dependency list.
+    // A `useSharedValue` is a stable ref for the life of the component, and
+    // naming it as a dependency is what makes `react-hooks/immutability` treat
+    // it as frozen — which is exactly the opposite of what a gesture callback
+    // is for. Adding them here to satisfy `exhaustive-deps` reintroduces that
+    // error, so the rule is suppressed on this one call with this reason.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [scrubbable, timestamps.length, xsRef]
   );
 
   const crosshairProps = useAnimatedProps(() => ({
@@ -207,7 +217,11 @@ export function TimeSeriesChart({
   const activeValue = activeIndex !== null ? values[activeIndex] : undefined;
 
   const tickIndices = useMemo(
-    () => selectTickIndices(timestamps.length, Math.max(2, Math.floor(plotWidth / (TICK_LABEL_WIDTH + 16)))),
+    () =>
+      selectTickIndices(
+        timestamps.length,
+        Math.max(2, Math.floor(plotWidth / (TICK_LABEL_WIDTH + 16)))
+      ),
     [timestamps.length, plotWidth]
   );
 
@@ -347,7 +361,12 @@ export function TimeSeriesChart({
                 // being justified across the full width.
                 style={[
                   styles.tick,
-                  { left: Math.max(0, Math.min(x - TICK_LABEL_WIDTH / 2, plotWidth - TICK_LABEL_WIDTH)) },
+                  {
+                    left: Math.max(
+                      0,
+                      Math.min(x - TICK_LABEL_WIDTH / 2, plotWidth - TICK_LABEL_WIDTH)
+                    ),
+                  },
                 ]}
               >
                 {formatBucketLabel(new Date(t), granularity)}

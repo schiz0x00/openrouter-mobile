@@ -22,7 +22,7 @@ export interface TimeRange {
   shortLabel: string;
 }
 
-export const RANGE_OPTIONS: ReadonlyArray<{ key: RangeKey; label: string; shortLabel: string }> = [
+export const RANGE_OPTIONS: readonly { key: RangeKey; label: string; shortLabel: string }[] = [
   { key: '24h', label: 'Last 24 hours', shortLabel: '24H' },
   { key: '7d', label: 'Last 7 days', shortLabel: '7D' },
   { key: '30d', label: 'Last 30 days', shortLabel: '30D' },
@@ -123,8 +123,8 @@ export function fillTimeBuckets(
   start: Date,
   end: Date,
   granularity: TimeRange['granularity'],
-  rows: ReadonlyArray<{ bucketStart: Date; value: number }>
-): Array<{ bucketStart: Date; value: number }> {
+  rows: readonly { bucketStart: Date; value: number }[]
+): { bucketStart: Date; value: number }[] {
   const step = granularityToMs(granularity);
   const startMs = start.getTime();
   const endMs = end.getTime();
@@ -136,7 +136,7 @@ export function fillTimeBuckets(
     byBucket.set(String(snapped), (byBucket.get(String(snapped)) ?? 0) + row.value);
   }
 
-  const out: Array<{ bucketStart: Date; value: number }> = [];
+  const out: { bucketStart: Date; value: number }[] = [];
   for (let t = startMs; t < endMs; t += step) {
     out.push({ bucketStart: new Date(t), value: byBucket.get(String(t)) ?? 0 });
   }
@@ -145,7 +145,11 @@ export function fillTimeBuckets(
 
 const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const DAY_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
-const DAY_YEAR_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+const DAY_YEAR_FMT = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
 const FULL_FMT = new Intl.DateTimeFormat(undefined, {
   month: 'short',
   day: 'numeric',
@@ -180,7 +184,9 @@ export function formatDayLabel(value: string | Date, now: Date = new Date()): st
   const dayMs = DAY_MS;
   if (date.getTime() === today.getTime()) return 'Today';
   if (date.getTime() === today.getTime() - dayMs) return 'Yesterday';
-  return date.getUTCFullYear() === today.getUTCFullYear() ? DAY_FMT.format(date) : DAY_YEAR_FMT.format(date);
+  return date.getUTCFullYear() === today.getUTCFullYear()
+    ? DAY_FMT.format(date)
+    : DAY_YEAR_FMT.format(date);
 }
 
 const RELATIVE_FMT = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
@@ -198,7 +204,10 @@ export function formatRelative(value: number | null | undefined, now: number = D
 }
 
 /** `4 min ago` — the standard "data is from" line under a screen title. */
-export function formatLastUpdated(timestamp: number | null | undefined, now: number = Date.now()): string {
+export function formatLastUpdated(
+  timestamp: number | null | undefined,
+  now: number = Date.now()
+): string {
   if (!timestamp) return 'Not loaded yet';
   return `Updated ${formatRelative(timestamp, now)}`;
 }

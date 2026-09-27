@@ -13,7 +13,15 @@
  */
 
 import React from 'react';
-import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import {
+  ActivityIndicator,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  View,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -54,10 +62,7 @@ export function Skeleton({
       return;
     }
     opacity.value = withRepeat(
-      withSequence(
-        withTiming(0.9, { duration: 750 }),
-        withTiming(0.55, { duration: 750 })
-      ),
+      withSequence(withTiming(0.9, { duration: 750 }), withTiming(0.55, { duration: 750 })),
       -1,
       false
     );
@@ -124,10 +129,16 @@ export function SkeletonChart({ height = 180 }: { height?: number }) {
 }
 
 /** Full-screen initial load, for when there is nothing else on screen yet. */
-export function LoadingState({ label = 'Loading' }: { label?: string }) {
+export function LoadingState({
+  label = 'Loading',
+  fill = true,
+}: {
+  label?: string;
+  fill?: boolean;
+}) {
   const theme = useTheme();
   return (
-    <View style={styles.centered} accessibilityLabel={label} accessible>
+    <View style={[styles.centered, fill ? styles.fill : null]} accessibilityLabel={label} accessible>
       <ActivityIndicator color={theme.colors.accent} />
       <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
         {label}
@@ -153,7 +164,13 @@ export function EmptyState({
 }) {
   const theme = useTheme();
   return (
-    <View style={[styles.centered, { paddingVertical: compact ? theme.spacing.xxl : theme.spacing.huge }, style]}>
+    <View
+      style={[
+        styles.centered,
+        { paddingVertical: compact ? theme.spacing.xxl : theme.spacing.huge },
+        style,
+      ]}
+    >
       <Text variant="headline" center>
         {title}
       </Text>
@@ -182,11 +199,14 @@ export function ErrorState({
   error,
   onRetry,
   compact = false,
+  fill = false,
   style,
 }: {
   error: ApiError;
   onRetry?: () => void;
   compact?: boolean;
+  /** Grow to fill the parent. Off by default, so nesting works. */
+  fill?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
@@ -194,6 +214,7 @@ export function ErrorState({
     <View
       style={[
         styles.centered,
+        fill ? styles.fill : null,
         { paddingVertical: compact ? theme.spacing.xl : theme.spacing.huge },
         style,
       ]}
@@ -213,7 +234,12 @@ export function ErrorState({
         </Text>
       ) : null}
       {onRetry && error.retryable ? (
-        <Button label="Try again" variant="secondary" onPress={onRetry} style={{ marginTop: theme.spacing.xl }} />
+        <Button
+          label="Try again"
+          variant="secondary"
+          onPress={onRetry}
+          style={{ marginTop: theme.spacing.xl }}
+        />
       ) : null}
     </View>
   );
@@ -285,7 +311,14 @@ export interface ScreenProps {
  * Safe-area top inset is *not* applied here — the navigation header owns the
  * top of the screen and has already reserved it.
  */
-export function Screen({ children, scroll = true, onRefresh, refreshing = false, contentStyle, testID }: ScreenProps) {
+export function Screen({
+  children,
+  scroll = true,
+  onRefresh,
+  refreshing = false,
+  contentStyle,
+  testID,
+}: ScreenProps) {
   const theme = useTheme();
   const pad = { paddingHorizontal: theme.spacing.lg, paddingBottom: theme.spacing.huge };
 
@@ -323,7 +356,12 @@ export function Screen({ children, scroll = true, onRefresh, refreshing = false,
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  centered: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
+  // No `flex: 1` here. These states are routinely rendered INSIDE a Section,
+  // which is an auto-height column; a flex:1 child of one resolves to zero
+  // height and the message silently disappears. Callers that want to fill the
+  // screen opt in with `fill` instead.
+  centered: { alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
+  fill: { flex: 1 },
   skeletonRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   skeletonText: { flex: 1 },
   skeletonStats: { flexDirection: 'row', justifyContent: 'space-between' },

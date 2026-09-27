@@ -19,13 +19,17 @@ import {
   apiKeySchema,
   createdApiKeySchema,
   creditsSchema,
+  deleteKeyResponseSchema,
   generationContentSchema,
   generationSchema,
   keyInfoSchema,
-  modelEndpointListSchema,
+  modelEndpointsEnvelopeSchema,
   modelListSchema,
   modelSchema,
   normalizeOAuthExchange,
+  organizationMemberListSchema,
+  providerListSchema,
+  zdrEndpointListSchema,
   type ActivityItem,
   type AnalyticsMeta,
   type AnalyticsQueryResponse,
@@ -38,6 +42,9 @@ import {
   type KeyInfo,
   type Model,
   type ModelEndpoint,
+  type OrganizationMember,
+  type Provider,
+  type ZdrEndpoint,
 } from './schemas';
 
 /* --------------------------------------------------------- key / account -- */
@@ -69,7 +76,7 @@ export async function fetchAnalyticsMeta(signal?: AbortSignal): Promise<Analytic
 export interface AnalyticsFilter {
   field: string;
   operator: string;
-  value: string | number | Array<string | number>;
+  value: string | number | (string | number)[];
   include_unset?: boolean;
 }
 
@@ -160,19 +167,27 @@ export async function fetchUserModels(signal?: AbortSignal): Promise<Model[]> {
   return res.data;
 }
 
-/** `GET /api/v1/models/{author}/{slug}`. */
+/**
+ * `GET /api/v1/model/{author}/{slug}` — **singular**. The plural `/models/`
+ * form 404s live; only the `/endpoints` sub-route keeps its plural. Verified
+ * 2026-09-28 against the live API.
+ */
 export async function fetchModel(modelId: string, signal?: AbortSignal): Promise<Model> {
-  const res = await requestTyped(
-    { path: `/models/${encodeModelId(modelId)}`, auth: false, signal },
+  return requestTyped(
+    { path: `/model/${encodeModelId(modelId)}`, auth: false, signal },
     modelSchema
   );
-  return res;
 }
 
 /**
- * `GET /api/v1/models/{author}/{slug}/endpoints` — the per-provider endpoint
- * list, which is what makes "which provider is cheapest and fastest for this
- * model" answerable at all.
+ * `GET /api/v1/models/{author}/{slug}/endpoints` — **plural**, and the only
+ * sub-route that keeps it. This is the per-provider endpoint list, which is
+ * what makes "which provider is cheapest and fastest for this model"
+ * answerable at all.
+ *
+ * The response wraps the model *and* its endpoints: `{ data: { id, name,
+ * architecture, endpoints: [...] } }`. The per-endpoint fields differ from
+ * the top-level model pricing block, so they get their own schema.
  */
 export async function fetchModelEndpoints(
   modelId: string,
@@ -180,9 +195,9 @@ export async function fetchModelEndpoints(
 ): Promise<ModelEndpoint[]> {
   const res = await requestTyped(
     { path: `/models/${encodeModelId(modelId)}/endpoints`, auth: false, signal },
-    modelEndpointListSchema.nullable()
+    modelEndpointsEnvelopeSchema
   );
-  return res ?? [];
+  return res.data.endpoints ?? [];
 }
 
 /** Model ids are `author/slug`; the author segment may carry a colon variant. */
@@ -220,19 +235,52 @@ export async function fetchGenerationContent(
 
 /* ------------------------------------------------------------------ keys -- */
 
-/** `GET /api/v1/keys` — **Management key required.** */
-export async function fetchApiKeys(signal?: AbortSignal): Promise<ApiKey[]> {
-  const res = await requestTyped({ path: '/keys', signal }, apiKeyListSchema);
+/**
+ * `GET /api/v1/keys` — **Management key required.**
+ *
+ * Pagination here is offset-only: there is no `limit`, no cursor, and no total
+ * count. Disabling a key removes it from the default listing, so the UI has to
+ * ask for them explicitly or a key the user disabled will simply vanish.
+ */
+export async function fetchApiKeys(
+  params: { offset?: number; includeDisabled?: boolean; workspaceId?: string } = {},
+  signal?: AbortSignal
+): Promise<ApiKey[]> {
+  const res = await requestTyped(
+    {
+      path: '/keys',
+      query: {
+        offset: params.offset,
+        include_disabled: params.includeDisabled ? 'true' : undefined,
+        workspace_id: params.workspaceId,
+      },
+      signal,
+    },
+    apiKeyListSchema
+  );
   return res.data;
 }
 
+/**
+ * Body for `POST /api/v1/keys` and `PATCH /api/v1/keys/{hash}`.
+ *
+ * The field names here are the ones the API actually accepts. Two that read
+ * naturally do not exist and were being sent silently ignored:
+ * `include_usage` is really `include_byok_in_limit`, and `blocked` is really
+ * `disabled`. An ignored field on a spend cap is worse than a type error,
+ * because the UI would report a limit the server never stored.
+ */
 export interface KeyMutationInput {
   name?: string;
   /** USD spend cap. `null` means unlimited. */
   limit?: number | null;
   limit_reset?: 'daily' | 'weekly' | 'monthly' | null;
-  include_usage?: boolean;
-  blocked?: boolean;
+  include_byok_in_limit?: boolean;
+  disabled?: boolean;
+  /** Unix seconds. Only honoured on create; cannot be changed afterwards. */
+  expires_at?: number | null;
+  workspace_id?: string;
+  external_user?: string;
 }
 
 function toKeyBody(input: KeyMutationInput): Record<string, unknown> {
@@ -240,8 +288,13 @@ function toKeyBody(input: KeyMutationInput): Record<string, unknown> {
   if (input.name !== undefined) body.name = input.name;
   if (input.limit !== undefined) body.limit = input.limit;
   if (input.limit_reset !== undefined) body.limit_reset = input.limit_reset;
-  if (input.include_usage !== undefined) body.include_usage = input.include_usage;
-  if (input.blocked !== undefined) body.blocked = input.blocked;
+  if (input.include_byok_in_limit !== undefined) {
+    body.include_byok_in_limit = input.include_byok_in_limit;
+  }
+  if (input.disabled !== undefined) body.disabled = input.disabled;
+  if (input.expires_at !== undefined) body.expires_at = input.expires_at;
+  if (input.workspace_id !== undefined) body.workspace_id = input.workspace_id;
+  if (input.external_user !== undefined) body.external_user = input.external_user;
   return body;
 }
 
@@ -280,9 +333,50 @@ export async function updateApiKey(
   return res;
 }
 
-/** `DELETE /api/v1/keys/{hash}` — **Management key required.** Irreversible. */
+/**
+ * `DELETE /api/v1/keys/{hash}` — **Management key required.** Irreversible.
+ * The whole response body is `{ deleted: true }`; a `200` with `deleted:
+ * false` is treated as a failure, because a key the user believes they deleted
+ * is worse than an error they can retry.
+ */
 export async function deleteApiKey(hash: string, signal?: AbortSignal): Promise<void> {
-  await request({ method: 'DELETE', path: `/keys/${encodeURIComponent(hash)}`, signal });
+  const res = await request({
+    method: 'DELETE',
+    path: `/keys/${encodeURIComponent(hash)}`,
+    signal,
+  });
+  const parsed = deleteKeyResponseSchema.safeParse(res);
+  if (parsed.success && parsed.data.deleted === false) {
+    throw new ApiError({
+      kind: 'bad_request',
+      message: 'OpenRouter did not delete that key.',
+      remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/keys.',
+    });
+  }
+}
+
+/* ------------------------------------------------- catalog metadata ------ */
+
+/** `GET /api/v1/providers` — public. Always use `slug`, never a derived one. */
+export async function fetchProviders(signal?: AbortSignal): Promise<Provider[]> {
+  const res = await requestTyped({ path: '/providers', auth: false, signal }, providerListSchema);
+  return res.data;
+}
+
+/** `GET /api/v1/endpoints/zdr` — public, flat, and one call for every model. */
+export async function fetchZdrEndpoints(signal?: AbortSignal): Promise<ZdrEndpoint[]> {
+  return requestTyped({ path: '/endpoints/zdr', auth: false, signal }, zdrEndpointListSchema);
+}
+
+/** `GET /api/v1/organization/members` — **Management key required.** */
+export async function fetchOrganizationMembers(
+  signal?: AbortSignal
+): Promise<OrganizationMember[]> {
+  const res = await requestTyped(
+    { path: '/organization/members', signal },
+    organizationMemberListSchema
+  );
+  return res.data;
 }
 
 /* ----------------------------------------------------------------- oauth -- */

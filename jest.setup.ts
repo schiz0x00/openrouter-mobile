@@ -16,7 +16,6 @@ jest.mock('expo-secure-store', () => {
     deleteItemAsync: jest.fn(async (k: string) => {
       store.delete(k);
     }),
-    getAllKeysAsync: jest.fn(async () => Array.from(store.keys())),
   };
 });
 

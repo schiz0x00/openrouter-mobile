@@ -69,7 +69,11 @@ export function linearScale(domain: [number, number], range: [number, number]): 
  * chart's first and last buckets are always labelled even when the tick
  * algorithm would skip them.
  */
-export function timeScale(domain: [number, number], range: [number, number], targetCount = 4): Scale {
+export function timeScale(
+  domain: [number, number],
+  range: [number, number],
+  targetCount = 4
+): Scale {
   const scale = linearScale(domain, range);
   const [t0, t1] = domain;
   const step = (t1 - t0) / Math.max(1, targetCount);
@@ -97,7 +101,7 @@ export function selectTickIndices(count: number, maxLabels: number): number[] {
 }
 
 /** Catmull-Rom → cubic Bézier. Produces a smooth line without overshoot. */
-export function smoothPath(points: ReadonlyArray<Point>, tension = 0.2): string {
+export function smoothPath(points: readonly Point[], tension = 0.2): string {
   if (points.length === 0) return '';
   if (points.length === 1) {
     const p = points[0]!;
@@ -126,7 +130,7 @@ export function smoothPath(points: ReadonlyArray<Point>, tension = 0.2): string 
 }
 
 /** Straight polyline. Used where smoothing would imply data that isn't there. */
-export function linearPath(points: ReadonlyArray<Point>): string {
+export function linearPath(points: readonly Point[]): string {
   if (points.length === 0) return '';
   return points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${round(p.x)} ${round(p.y)}`).join(' ');
 }
@@ -134,7 +138,7 @@ export function linearPath(points: ReadonlyArray<Point>): string {
 const round = (n: number) => Number(n.toFixed(2));
 
 /** Closes a line path down to the baseline so it can be filled. */
-export function closeToBaseline(path: string, points: ReadonlyArray<Point>, baselineY: number): string {
+export function closeToBaseline(path: string, points: readonly Point[], baselineY: number): string {
   if (points.length === 0) return '';
   const first = points[0]!;
   const last = points[points.length - 1]!;
@@ -178,7 +182,7 @@ export function arcPath(
 }
 
 /** Nearest point to an x position, for the scrubber. */
-export function nearestIndex(xs: ReadonlyArray<number>, target: number): number {
+export function nearestIndex(xs: readonly number[], target: number): number {
   if (xs.length === 0) return -1;
   let best = 0;
   let bestDistance = Math.abs((xs[0] ?? 0) - target);

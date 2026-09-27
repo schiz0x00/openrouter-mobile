@@ -1,0 +1,1506 @@
+/**
+ * Generation detail — one request, in full.
+ *
+ * `GET /api/v1/generation?id=` returns 44 fields and 38 of them are *required
+ * but nullable*. That is the whole design constraint of this screen: a null
+ * latency is not "0 ms" and a null provider is not "OpenAI", so every field
+ * that arrives null renders an explicit `Not reported` rather than a blank or
+ * a zero, and the fields that arrive set are never rounded into a neighbour.
+ *
+ * Two figures in particular must never be conflated:
+ *
+ *   `total_cost`               what the user is charged
+ *   `upstream_inference_cost`  what the provider billed OpenRouter
+ *
+ * They differ by OpenRouter's margin and by anything the provider discounts.
+ * Putting them in one undifferentiated list is how a spend dashboard starts
+ * lying, so the Cost section names each one and says which side of the
+ * transaction it is on.
+ *
+ * The same discipline applies to tokens: `tokens_prompt` / `tokens_completion`
+ * are OpenRouter's normalised accounting figures and are what you are billed
+ * on, while `native_tokens_*` are the provider's own count. They legitimately
+ * disagree, and the screen says so rather than picking one.
+ *
+ * The provider waterfall is the genuinely interesting part — `provider_responses`
+ * is the full fallback/retry chain, and knowing that three providers were tried
+ * before the fourth answered explains latency and cost that nothing else on
+ * this screen accounts for. `provider_name` is an open enum (OpenRouter ships
+ * `x-speakeasy-unknown-values: allow`), so it is rendered verbatim and never
+ * switched over exhaustively.
+ */
+
+import * as Clipboard from 'expo-clipboard';
+import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import React, { useCallback, useMemo, useState } from 'react';
+import { Linking, StyleSheet, View } from 'react-native';
+
+import {
+  Button,
+  Chip,
+  EmptyState,
+  ErrorState,
+  MoneyDisplay,
+  Screen,
+  Section,
+  SectionHeader,
+  Skeleton,
+  Stat,
+  Surface,
+  Text,
+} from '../../components/ui';
+import { useGeneration, useGenerationContent } from '../../hooks/queries';
+import { ApiError, toApiError } from '../../lib/api/errors';
+import type { Generation, GenerationContent } from '../../lib/api/schemas';
+import { formatLastUpdated, formatRelative, formatTimestamp } from '../../lib/format/dates';
+import { formatDuration, formatInteger, formatMoney, formatTokens } from '../../lib/format/numbers';
+import { haptics, useTheme } from '../../theme/ThemeProvider';
+import { useCan } from '../../state/credential';
+
+/* ------------------------------------------------------------ placeholders -- */
+
+/**
+ * The one string that means "OpenRouter did not report this". Used wherever a
+ * null could otherwise be misread as a real zero, a real empty string, or a
+ * bug in the app.
+ */
+const NOT_REPORTED = 'Not reported';
+
+/** Same idea, for the stored-content surface, where nothing was recorded. */
+const NOT_RECORDED = 'Not recorded';
+
+/** Real public OpenRouter pages, opened when the API cannot answer something. */
+const LOGS_URL = 'https://openrouter.ai/logs';
+const DOCS_URL = 'https://openrouter.ai/docs/api-reference/generation/get-generation';
+
+/**
+ * Opens a public page in the system browser. A device with no browser
+ * configured rejects the promise; there is nothing meaningful to recover from,
+ * so it is swallowed rather than surfaced as an app error.
+ */
+function openExternal(url: string): void {
+  void Linking.openURL(url).catch(() => {});
+}
+
+function text(value: string | null | undefined, fallback = NOT_REPORTED): string {
+  if (value === null || value === undefined) return fallback;
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? fallback : trimmed;
+}
+
+function num(
+  value: number | null | undefined,
+  format: (n: number) => string,
+  fallback = NOT_REPORTED
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return fallback;
+  return format(value);
+}
+
+/** Money, with a named fallback so a nulled cost never reads as `$0.00`. */
+function money(value: number | null | undefined, fallback = NOT_REPORTED): string {
+  return num(value, (n) => formatMoney(n), fallback);
+}
+
+/** Never truncate silently: say so, and say how much was dropped. */
+function truncate(value: string, limit = 1200): { text: string; clipped: boolean; total: number } {
+  if (value.length <= limit) return { text: value, clipped: false, total: value.length };
+  return { text: value.slice(0, limit), clipped: true, total: value.length };
+}
+
+/* ------------------------------------------------------------- primitives -- */
+
+/**
+ * A label/value pair. `unavailable` renders the value in the tertiary tone so
+ * `Not reported` reads as an absence rather than as a figure.
+ */
+function Field({
+  label,
+  value,
+  unavailable = false,
+  tone = 'primary',
+  mono = false,
+  note,
+}: {
+  label: string;
+  value: string;
+  unavailable?: boolean;
+  tone?: 'primary' | 'secondary' | 'accent' | 'success' | 'warning' | 'danger';
+  mono?: boolean;
+  note?: string;
+}) {
+  return (
+    <View
+      style={styles.field}
+      accessible
+      accessibilityLabel={`${label}: ${value}${note ? `. ${note}` : ''}`}
+    >
+      <Text variant="callout" tone="secondary" style={styles.fieldLabel}>
+        {label}
+      </Text>
+      <View style={styles.fieldValueWrap}>
+        <Text
+          variant={mono ? 'mono' : 'callout'}
+          tone={unavailable ? 'tertiary' : tone}
+          tabular={!mono}
+          style={styles.fieldValue}
+        >
+          {value}
+        </Text>
+        {note ? (
+          <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
+            {note}
+          </Text>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+/** Label above, value below — for long values that must wrap (ids, agents). */
+function StackedField({
+  label,
+  value,
+  unavailable = false,
+  note,
+}: {
+  label: string;
+  value: string;
+  unavailable?: boolean;
+  note?: string;
+}) {
+  return (
+    <View style={styles.stacked} accessible accessibilityLabel={`${label}: ${value}`}>
+      <Text variant="overline" tone="tertiary">
+        {label}
+      </Text>
+      <Text
+        variant="mono"
+        tone={unavailable ? 'tertiary' : 'secondary'}
+        selectable
+        style={{ marginTop: 4 }}
+      >
+        {value}
+      </Text>
+      {note ? (
+        <Text variant="caption" tone="tertiary" style={{ marginTop: 3 }}>
+          {note}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function Divider() {
+  const theme = useTheme();
+  return <View style={{ height: theme.hairline, backgroundColor: theme.colors.separator }} />;
+}
+
+/** A calm, non-error note. Never styled like a failure. */
+function Note({
+  title,
+  body,
+  tone = 'neutral',
+}: {
+  title?: string;
+  body: string;
+  tone?: 'neutral' | 'warning';
+}) {
+  const theme = useTheme();
+  return (
+    <Surface level="sunken" padding={theme.spacing.lg} bordered={false}>
+      {title ? (
+        <Text variant="bodyStrong" tone={tone === 'warning' ? 'warning' : 'primary'}>
+          {title}
+        </Text>
+      ) : null}
+      <Text variant="callout" tone="secondary" style={{ marginTop: title ? theme.spacing.xs : 0 }}>
+        {body}
+      </Text>
+    </Surface>
+  );
+}
+
+/** A monospace block for stored content, selectable and length-honest. */
+function ContentBlock({
+  label,
+  body,
+  limit = 1600,
+}: {
+  label: string;
+  body: string;
+  limit?: number;
+}) {
+  const theme = useTheme();
+  const { text: shown, clipped, total } = truncate(body, limit);
+  return (
+    <View style={styles.block}>
+      <Text variant="overline" tone="tertiary">
+        {label}
+        <Text variant="overline" tone="tertiary">
+          {`  ${total.toLocaleString('en-US')} characters`}
+        </Text>
+      </Text>
+      <Surface level="sunken" padding={theme.spacing.md} style={{ marginTop: theme.spacing.xs }}>
+        <Text variant="mono" selectable>
+          {shown}
+        </Text>
+        {clipped ? (
+          <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.sm }}>
+            {`Showing the first ${limit.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} characters. Select and copy the rest from the OpenRouter logs page.`}
+          </Text>
+        ) : null}
+      </Surface>
+    </View>
+  );
+}
+
+/* --------------------------------------------------------------- waterfall -- */
+
+type Attempt = NonNullable<Generation['provider_responses']>[number];
+
+/** `status` is a required-but-nullable numeric, so it is nullable here too. */
+function isSuccess(status: number | null | undefined): boolean {
+  return typeof status === 'number' && status >= 200 && status < 300;
+}
+
+function statusLabel(status: number | null | undefined): string {
+  return status === null || status === undefined ? 'no status' : String(status);
+}
+
+function statusTone(
+  status: number | null | undefined
+): 'success' | 'warning' | 'danger' | 'neutral' {
+  if (isSuccess(status)) return 'success';
+  if (status === 408 || status === 429) return 'warning';
+  if (status !== null && status !== undefined && status >= 400) return 'danger';
+  return 'neutral';
+}
+
+function AttemptRow({ attempt, index, total }: { attempt: Attempt; index: number; total: number }) {
+  const theme = useTheme();
+  const position = `${index + 1} of ${total}`;
+  const provider = text(attempt.provider_name, 'Unnamed provider');
+  const model = text(attempt.model_permaslug, 'Model not reported');
+  const latency = num(attempt.latency, (n) => formatDuration(n), 'Latency not reported');
+  const ok = isSuccess(attempt.status);
+
+  const details = [
+    `attempt ${position}`,
+    provider,
+    `status ${statusLabel(attempt.status)}`,
+    latency,
+    model,
+    attempt.endpoint_id ? `endpoint ${attempt.endpoint_id}` : null,
+    attempt.is_byok ? 'your own key' : null,
+    attempt.routed_service_tier ? `${attempt.routed_service_tier} tier` : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
+
+  return (
+    <View
+      style={[
+        styles.attempt,
+        {
+          // A failed attempt is a sunken well so the chain reads as a funnel;
+          // the success is the one that sits on the page surface.
+          borderColor: ok ? theme.colors.borderStrong : theme.colors.border,
+          backgroundColor: ok ? 'transparent' : theme.colors.surfaceSunken,
+        },
+      ]}
+      accessible
+      accessibilityLabel={details}
+    >
+      <View style={styles.attemptHead}>
+        <View style={styles.attemptIndex}>
+          <Text variant="captionStrong" tone="tertiary" tabular>
+            {String(index + 1).padStart(2, '0')}
+          </Text>
+        </View>
+        <Text variant="bodyStrong" style={styles.attemptProvider} numberOfLines={2}>
+          {provider}
+        </Text>
+        <Chip label={statusLabel(attempt.status)} tone={statusTone(attempt.status)} />
+      </View>
+
+      <View style={styles.attemptMeta}>
+        <Text variant="caption" tone="tertiary" tabular style={styles.attemptMetaCell}>
+          {latency}
+        </Text>
+        <Text variant="caption" tone="tertiary" numberOfLines={1} style={styles.attemptModel}>
+          {model}
+        </Text>
+      </View>
+
+      {attempt.endpoint_id || attempt.is_byok || attempt.routed_service_tier ? (
+        <View style={styles.attemptTags}>
+          {attempt.endpoint_id ? <Chip label={attempt.endpoint_id} /> : null}
+          {attempt.is_byok ? <Chip label="BYOK" tone="info" /> : null}
+          {attempt.routed_service_tier ? (
+            <Chip label={`${attempt.routed_service_tier} tier`} />
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/* ---------------------------------------------------------------- content -- */
+
+type ResolvedInput =
+  | { kind: 'prompt'; body: string }
+  | { kind: 'messages'; items: unknown[] }
+  | { kind: 'other'; body: string };
+
+/**
+ * `input` is a union of `{ prompt }` and `{ messages }` and both are
+ * `looseObject`s, so the discriminator is a runtime feature-detection, never a
+ * cast. An unrecognised shape is rendered as JSON rather than being dropped —
+ * on a debugging surface an unrendered field is a lie about what came back.
+ */
+function resolveInput(input: GenerationContent['input']): ResolvedInput | null {
+  if (input === null || input === undefined) return null;
+  if (typeof input !== 'object') return { kind: 'other', body: safeJson(input) };
+
+  const record = input as Record<string, unknown>;
+
+  if (typeof record.prompt === 'string') {
+    return { kind: 'prompt', body: record.prompt };
+  }
+  if (Array.isArray(record.messages)) {
+    return { kind: 'messages', items: record.messages };
+  }
+  return { kind: 'other', body: safeJson(record) };
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** One message from a `messages[]` array. Shape is detected, never assumed. */
+function MessageItem({ index, message }: { index: number; message: unknown }) {
+  const theme = useTheme();
+  const record =
+    message !== null && typeof message === 'object' ? (message as Record<string, unknown>) : null;
+  const role = record && typeof record.role === 'string' ? record.role : null;
+  const content = record ? record.content : message;
+  const body = typeof content === 'string' ? content : safeJson(content);
+  const { text: shown, clipped, total } = truncate(body, 900);
+
+  return (
+    <View style={[styles.message, { borderColor: theme.colors.border }]}>
+      <View style={styles.messageHead}>
+        <Text variant="overline" tone="tertiary">
+          {role ? `Message ${index + 1} · ${role}` : `Message ${index + 1}`}
+        </Text>
+        <Text variant="caption" tone="tertiary" tabular>
+          {`${total.toLocaleString('en-US')} chars`}
+        </Text>
+      </View>
+      <Text variant="mono" selectable style={{ marginTop: 4 }}>
+        {shown}
+      </Text>
+      {clipped ? (
+        <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.xs }}>
+          {`Clipped for display (${total.toLocaleString('en-US')} characters total).`}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+/* ----------------------------------------------------------------- loading -- */
+
+function RequestSkeleton() {
+  const theme = useTheme();
+  return (
+    <Section gap={theme.spacing.xl}>
+      <Surface level="base" padding={theme.spacing.lg}>
+        <Skeleton width="60%" height={22} />
+        <View style={styles.skeletonChips}>
+          <Skeleton width={78} height={22} radius={theme.radius.pill} />
+          <Skeleton width={64} height={22} radius={theme.radius.pill} />
+        </View>
+        <Skeleton width="42%" height={40} style={{ marginTop: theme.spacing.xl }} />
+        <Skeleton width="55%" height={12} style={{ marginTop: theme.spacing.md }} />
+      </Surface>
+      {[0, 1, 2, 3].map((i) => (
+        <View key={i} style={{ gap: theme.spacing.md }}>
+          <Skeleton width={96} height={11} />
+          <Surface level="base" padding={theme.spacing.lg}>
+            {[0, 1, 2].map((j) => (
+              <View key={j} style={{ marginTop: j === 0 ? 0 : theme.spacing.md }}>
+                <Skeleton width="100%" height={15} />
+              </View>
+            ))}
+          </Surface>
+        </View>
+      ))}
+    </Section>
+  );
+}
+
+/* ------------------------------------------------------------------- error -- */
+
+function GenerationErrorCard({ error, onRetry }: { error: ApiError; onRetry: () => void }) {
+  const router = useRouter();
+
+  if (error.kind === 'not_found') {
+    return (
+      <EmptyState
+        title="That request is not visible to this key"
+        body="OpenRouter returned nothing for this id. A generation is only readable by the key that made it — switching keys, or reading one made by a key you no longer hold, will not resolve it."
+        action={
+          <Button
+            label="Open your logs on openrouter.ai"
+            variant="secondary"
+            onPress={() => openExternal(LOGS_URL)}
+          />
+        }
+      />
+    );
+  }
+
+  if (error.kind === 'unauthorized') {
+    return (
+      <EmptyState
+        title="This key cannot read the request"
+        body="OpenRouter rejected the credential for this generation. Reconnect the account and try again."
+        action={
+          <Button
+            label="Reconnect account"
+            variant="primary"
+            onPress={() => router.push('/connect')}
+          />
+        }
+      />
+    );
+  }
+
+  return <ErrorState error={error} onRetry={onRetry} />;
+}
+
+/* ------------------------------------------------------------------ screen -- */
+
+export default function GenerationDetailScreen() {
+  const router = useRouter();
+
+  const params = useLocalSearchParams<{ id?: string | string[] }>();
+  const rawId = Array.isArray(params.id) ? params.id[0] : params.id;
+  const id = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null;
+
+  const allowed = useCan('generation.detail');
+  const query = useGeneration(allowed ? id : null);
+  const generation = query.data ?? null;
+
+  const [copied, setCopied] = useState(false);
+
+  const onCopy = useCallback(() => {
+    if (!generation) return;
+    void Clipboard.setStringAsync(buildDebugSummary(generation));
+    setCopied(true);
+    void haptics.success();
+    setTimeout(() => setCopied(false), 2200);
+  }, [generation]);
+
+  const title = generation?.model ?? 'Request';
+
+  if (!allowed) {
+    return (
+      <Screen testID="generation-detail">
+        <Stack.Screen options={{ title }} />
+        <EmptyState
+          title="Connect an account to read a request"
+          body="Generation details are per-request data and OpenRouter only returns them to the key that made the request. Connect a key to continue."
+          action={<Button label="Connect account" onPress={() => router.push('/connect')} />}
+        />
+      </Screen>
+    );
+  }
+
+  if (!id) {
+    return (
+      <Screen testID="generation-detail">
+        <Stack.Screen options={{ title }} />
+        <EmptyState
+          title="No request id"
+          body="This screen reads a single request by its gen-… id. OpenRouter's public API has no endpoint that lists requests, so the id has to come from the response of the call that made it, or from the id in the generation URL."
+          action={
+            <Button
+              label="Read the generation docs"
+              variant="secondary"
+              onPress={() => openExternal(DOCS_URL)}
+            />
+          }
+        />
+      </Screen>
+    );
+  }
+
+  return (
+    <Screen
+      testID="generation-detail"
+      onRefresh={() => {
+        void query.refetch();
+      }}
+      refreshing={query.isFetching && !query.isPending}
+    >
+      <Stack.Screen options={{ title }} />
+
+      {query.isPending ? <RequestSkeleton /> : null}
+
+      {query.isError ? (
+        <GenerationErrorCard error={toApiError(query.error)} onRetry={() => void query.refetch()} />
+      ) : null}
+
+      {generation ? (
+        <GenerationBody
+          generation={generation}
+          onCopy={onCopy}
+          copied={copied}
+          fetchedAt={query.dataUpdatedAt || null}
+        />
+      ) : null}
+    </Screen>
+  );
+}
+
+/* ------------------------------------------------------------------- body -- */
+
+function GenerationBody({
+  generation: g,
+  onCopy,
+  copied,
+  fetchedAt,
+}: {
+  generation: Generation;
+  onCopy: () => void;
+  copied: boolean;
+  fetchedAt: number | null;
+}) {
+  const theme = useTheme();
+  const content = useGenerationContent(g.id);
+
+  const createdMs = g.created_at ? new Date(g.created_at).getTime() : null;
+  const validCreated = createdMs !== null && Number.isFinite(createdMs) ? createdMs : null;
+
+  return (
+    <Section gap={theme.spacing.xl}>
+      {/* 1 — header */}
+      <Surface level="base" padding={theme.spacing.lg}>
+        <Text variant="overline" tone="tertiary">
+          Model
+        </Text>
+        <Text variant="title1" style={{ marginTop: 4 }} selectable>
+          {text(g.model, 'Model not reported')}
+        </Text>
+
+        <View style={styles.chips}>
+          <Chip label={text(g.provider_name, 'No provider')} tone="accent" />
+          {g.is_byok ? <Chip label="BYOK" tone="info" /> : null}
+          {g.streamed ? <Chip label="Streamed" /> : null}
+          {g.cancelled ? <Chip label="Cancelled" tone="warning" /> : null}
+          {g.service_tier ? <Chip label={g.service_tier} /> : null}
+          {g.router ? <Chip label={`Router: ${g.router}`} /> : null}
+        </View>
+
+        <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
+          {[
+            formatTimestamp(g.created_at),
+            validCreated ? formatRelative(validCreated) : null,
+            formatLastUpdated(fetchedAt),
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+        </Text>
+
+        <View style={{ marginTop: theme.spacing.xl }}>
+          <MoneyDisplay amount={g.total_cost} caption="Charged to your account · USD" />
+        </View>
+
+        <Divider />
+        <Text
+          variant="caption"
+          tone="tertiary"
+          selectable
+          numberOfLines={1}
+          style={{ marginTop: theme.spacing.md }}
+        >
+          {g.id}
+        </Text>
+      </Surface>
+
+      {/* 2 — cost */}
+      <CostSection g={g} />
+
+      {/* 3 — tokens */}
+      <TokenSection g={g} />
+
+      {/* 4 — performance */}
+      <PerformanceSection g={g} />
+
+      {/* 5 + identifiers + tools */}
+      <RoutingSection g={g} />
+
+      {/* 6 — provider waterfall */}
+      <WaterfallSection g={g} />
+
+      {/* 7 — stored content */}
+      <ContentSection query={content} />
+
+      {/* 8 — error, when the generation itself failed */}
+      {content.data?.error ? <GenerationErrorSection content={content.data} /> : null}
+
+      <Button
+        label={copied ? 'Debug summary copied' : 'Copy debug summary'}
+        variant={copied ? 'secondary' : 'primary'}
+        onPress={onCopy}
+        accessibilityHint="Copies every reported field of this request as plain text."
+      />
+    </Section>
+  );
+}
+
+/* ------------------------------------------------------------------- cost -- */
+
+function CostSection({ g }: { g: Generation }) {
+  const theme = useTheme();
+
+  const costAndUsageAgree = Math.abs(g.total_cost - g.usage) < 1e-12;
+  const upstream = g.upstream_inference_cost;
+  const hasUpstream = upstream !== null && upstream !== undefined;
+  const spread = hasUpstream && upstream > 0 ? g.total_cost - upstream : null;
+
+  return (
+    <View>
+      <SectionHeader title="Cost" />
+      <Surface level="base" padding={theme.spacing.lg}>
+        <Field
+          label="Charged to you"
+          value={money(g.total_cost)}
+          note="total_cost — the figure on your OpenRouter invoice"
+        />
+        <Field
+          label="Accounted usage"
+          value={money(g.usage)}
+          note={
+            costAndUsageAgree
+              ? 'usage — documented as equal to total_cost, and it is here'
+              : 'usage — differs from total_cost on this request'
+          }
+          tone={costAndUsageAgree ? 'primary' : 'warning'}
+        />
+
+        <View style={{ height: theme.spacing.md }} />
+        <Divider />
+        <View style={{ height: theme.spacing.md }} />
+
+        <Text
+          variant="caption"
+          tone={costAndUsageAgree ? 'tertiary' : 'warning'}
+          style={styles.explain}
+        >
+          {costAndUsageAgree
+            ? 'The two figures above are the same number: OpenRouter documents `usage` and `total_cost` as equal, and on this request they are.'
+            : 'OpenRouter documents `usage` and `total_cost` as equal, but they differ here. The cost charged is the one above them — `usage` is shown as reported, not corrected.'}
+        </Text>
+
+        <Field
+          label="Upstream provider cost"
+          value={upstream === null || upstream === undefined ? NOT_REPORTED : money(upstream)}
+          unavailable={upstream === null || upstream === undefined}
+          note="upstream_inference_cost — what the provider billed OpenRouter. Not charged to you."
+        />
+
+        {spread !== null ? (
+          <Field
+            label="Difference"
+            value={formatMoney(Math.abs(spread))}
+            note={
+              spread >= 0
+                ? 'You paid this much more than the provider charged OpenRouter — OpenRouter margin, before any cache discount.'
+                : 'You paid this much less than the provider charged OpenRouter.'
+            }
+          />
+        ) : null}
+
+        {g.cache_discount === null || g.cache_discount === undefined ? (
+          <Field
+            label="Cache discount"
+            value={NOT_REPORTED}
+            unavailable
+            note="cache_discount is only sent when prompt caching applied to this request."
+          />
+        ) : g.cache_discount === 0 ? (
+          <Field
+            label="Cache discount"
+            value="$0.00"
+            note="No cache discount applied — this request was not served from a provider cache."
+          />
+        ) : (
+          <Field
+            label="Cache discount"
+            value={money(g.cache_discount)}
+            note="Amount discounted for cached prompt tokens — already reflected in the cost above."
+          />
+        )}
+      </Surface>
+    </View>
+  );
+}
+
+/* ----------------------------------------------------------------- tokens -- */
+
+function TokenSection({ g }: { g: Generation }) {
+  const theme = useTheme();
+
+  const hasOpenRouterPrompt = g.tokens_prompt !== null && g.tokens_prompt !== undefined;
+  const hasOpenRouterCompletion = g.tokens_completion !== null && g.tokens_completion !== undefined;
+  const openRouterTotal =
+    hasOpenRouterPrompt && hasOpenRouterCompletion
+      ? (g.tokens_prompt ?? 0) + (g.tokens_completion ?? 0)
+      : null;
+
+  const hasNativePrompt = g.native_tokens_prompt !== null && g.native_tokens_prompt !== undefined;
+  const hasNativeCompletion =
+    g.native_tokens_completion !== null && g.native_tokens_completion !== undefined;
+  const nativeTotal =
+    hasNativePrompt && hasNativeCompletion
+      ? (g.native_tokens_prompt ?? 0) + (g.native_tokens_completion ?? 0)
+      : null;
+
+  const nativeExtras: { label: string; value: number | null | undefined; note: string }[] = [
+    {
+      label: 'Native reasoning tokens',
+      value: g.native_tokens_reasoning,
+      note: 'Subset of the provider’s native completion count.',
+    },
+    {
+      label: 'Native cached tokens',
+      value: g.native_tokens_cached,
+      note: 'Prompt tokens the provider served from its own cache.',
+    },
+    {
+      label: 'Native image tokens',
+      value: g.native_tokens_completion_images,
+      note: 'Image tokens in the provider’s completion count.',
+    },
+  ];
+  const presentExtras = nativeExtras.filter((e) => e.value !== null && e.value !== undefined);
+
+  return (
+    <View>
+      <SectionHeader title="Tokens" />
+      <Surface level="base" padding={theme.spacing.lg}>
+        <Text variant="overline" tone="tertiary">
+          OpenRouter accounted
+        </Text>
+        <Text variant="caption" tone="tertiary" style={styles.explain}>
+          The normalised counts OpenRouter bills on.
+        </Text>
+
+        <View style={styles.tokenStats}>
+          <Stat
+            label="Prompt"
+            value={num(g.tokens_prompt, (n) => formatTokens(n, false))}
+            detail="tokens"
+            style={styles.tokenStat}
+          />
+          <Stat
+            label="Completion"
+            value={num(g.tokens_completion, (n) => formatTokens(n, false))}
+            detail="tokens"
+            style={styles.tokenStat}
+          />
+          <Stat
+            label="Total"
+            value={openRouterTotal === null ? NOT_REPORTED : formatTokens(openRouterTotal, false)}
+            detail="tokens"
+            style={styles.tokenStat}
+          />
+        </View>
+
+        {openRouterTotal === null ? (
+          <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.sm }}>
+            A total is only shown when both counts were reported — it is not derived from a partial
+            pair.
+          </Text>
+        ) : null}
+
+        <View style={{ height: theme.spacing.lg }} />
+        <Divider />
+        <View style={{ height: theme.spacing.lg }} />
+
+        <Text variant="overline" tone="tertiary">
+          Native provider count
+        </Text>
+
+        {hasNativePrompt || hasNativeCompletion ? (
+          <View style={styles.tokenStats}>
+            <Stat
+              label="Prompt"
+              value={num(g.native_tokens_prompt, (n) => formatTokens(n, false))}
+              detail="tokens"
+              style={styles.tokenStat}
+            />
+            <Stat
+              label="Completion"
+              value={num(g.native_tokens_completion, (n) => formatTokens(n, false))}
+              detail="tokens"
+              style={styles.tokenStat}
+            />
+            <Stat
+              label="Total"
+              value={nativeTotal === null ? NOT_REPORTED : formatTokens(nativeTotal, false)}
+              detail="tokens"
+              style={styles.tokenStat}
+            />
+          </View>
+        ) : (
+          <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xs }}>
+            {NOT_REPORTED} — this provider sent no native token counts.
+          </Text>
+        )}
+
+        {presentExtras.length > 0 ? (
+          <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.md }}>
+            {presentExtras.map((extra) => (
+              <Field
+                key={extra.label}
+                label={extra.label}
+                value={num(extra.value, (n) => formatTokens(n, false))}
+                note={extra.note}
+              />
+            ))}
+          </View>
+        ) : (
+          <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
+            No reasoning, cached, or image token breakdown was sent for this request.
+          </Text>
+        )}
+
+        <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.lg }}>
+          OpenRouter normalises the counts for billing; the provider counts natively. The two
+          disagree whenever a provider merges, truncates, or adds tokens of its own — the accounted
+          figure above is the one you are charged on.
+        </Text>
+      </Surface>
+    </View>
+  );
+}
+
+/* ------------------------------------------------------------ performance -- */
+
+function PerformanceSection({ g }: { g: Generation }) {
+  const theme = useTheme();
+
+  const speed =
+    g.generation_time !== null &&
+    g.generation_time !== undefined &&
+    g.generation_time > 0 &&
+    g.tokens_completion !== null &&
+    g.tokens_completion !== undefined &&
+    g.tokens_completion > 0
+      ? g.tokens_completion / (g.generation_time / 1000)
+      : null;
+
+  return (
+    <View>
+      <SectionHeader title="Performance" />
+      <Surface level="base" padding={theme.spacing.lg}>
+        <Field
+          label="Latency"
+          value={num(g.latency, (n) => formatDuration(n))}
+          note="Total request time as OpenRouter measured it."
+        />
+        <Field
+          label="Time to first byte"
+          value={num(g.first_byte_time, (n) => formatDuration(n))}
+          note="Queue plus provider time before the first token."
+        />
+        <Field
+          label="Generation time"
+          value={num(g.generation_time, (n) => formatDuration(n))}
+          note="Streaming window — first byte to last token."
+        />
+        {g.moderation_latency === null || g.moderation_latency === undefined ? null : (
+          <Field
+            label="Moderation latency"
+            value={formatDuration(g.moderation_latency)}
+            note="Only sent when the request went through moderation."
+          />
+        )}
+        {speed === null ? null : (
+          <Field
+            label="Output speed"
+            value={`${speed.toFixed(1)} tokens/s`}
+            note="Completion tokens ÷ generation time. Derived on-device, not reported."
+            tone="accent"
+          />
+        )}
+
+        <View style={{ height: theme.spacing.md }} />
+        <Divider />
+        <View style={{ height: theme.spacing.md }} />
+
+        <Field
+          label="Finish reason"
+          value={text(g.finish_reason)}
+          unavailable={g.finish_reason === null || g.finish_reason === undefined}
+          note="OpenRouter’s normalised value."
+        />
+        <Field
+          label="Native finish reason"
+          value={text(g.native_finish_reason)}
+          unavailable={g.native_finish_reason === null || g.native_finish_reason === undefined}
+          note="The provider’s own value, verbatim. `tool_calls` and `stop` map onto different normalised names."
+        />
+      </Surface>
+    </View>
+  );
+}
+
+/* --------------------------------------------------------------- routing -- */
+
+function RoutingSection({ g }: { g: Generation }) {
+  const theme = useTheme();
+
+  const simple: { label: string; value: string | null | undefined; note?: string }[] = [
+    { label: 'Data region', value: g.data_region, note: 'Where this request was processed.' },
+    { label: 'Service tier', value: g.service_tier },
+    { label: 'Router', value: g.router },
+    { label: 'API type', value: g.api_type },
+    { label: 'Origin', value: g.origin },
+    { label: 'Workspace', value: g.workspace_id },
+    { label: 'Session', value: g.session_id },
+    { label: 'External user', value: g.external_user },
+    { label: 'App', value: g.app_id === null || g.app_id === undefined ? null : String(g.app_id) },
+    { label: 'Preset', value: g.preset_id },
+    {
+      label: 'Response cache',
+      value: g.response_cache_source_id,
+      note: 'Set when OpenRouter served this from its own response cache.',
+    },
+  ];
+  const present = simple.filter((entry) => text(entry.value, '') !== '');
+
+  const long: { label: string; value: string | null | undefined; note?: string }[] = [
+    { label: 'Request id', value: g.request_id, note: 'OpenRouter’s per-request trace id.' },
+    { label: 'User agent', value: g.user_agent },
+    { label: 'HTTP referer', value: g.http_referer },
+    {
+      label: 'Upstream id',
+      value: g.upstream_id,
+      note: 'The provider’s own id for this completion.',
+    },
+  ];
+  const presentLong = long.filter((entry) => text(entry.value, '') !== '');
+
+  return (
+    <View>
+      <SectionHeader title="Routing" />
+      <Surface level="base" padding={theme.spacing.lg}>
+        {present.length === 0 && presentLong.length === 0 ? (
+          <Text variant="callout" tone="tertiary">
+            OpenRouter reported no routing metadata for this request.
+          </Text>
+        ) : null}
+
+        {present.length > 0
+          ? present.map((entry, i) => (
+              <View key={entry.label} style={i === 0 ? undefined : { marginTop: theme.spacing.md }}>
+                <Field
+                  label={entry.label}
+                  value={text(entry.value)}
+                  tone="secondary"
+                  note={entry.note}
+                />
+              </View>
+            ))
+          : null}
+
+        {presentLong.length > 0 ? (
+          <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.lg }}>
+            <Divider />
+            {presentLong.map((entry) => (
+              <StackedField
+                key={entry.label}
+                label={entry.label}
+                value={text(entry.value)}
+                note={entry.note}
+              />
+            ))}
+          </View>
+        ) : null}
+      </Surface>
+
+      <MediaSection g={g} />
+    </View>
+  );
+}
+
+/** The non-text modality counters. Shown only when something was sent. */
+function MediaSection({ g }: { g: Generation }) {
+  const theme = useTheme();
+  const rows: { label: string; value: number | null | undefined; unit: string }[] = [
+    { label: 'Media in prompt', value: g.num_media_prompt, unit: 'items' },
+    { label: 'Audio in prompt', value: g.num_input_audio_prompt, unit: 'items' },
+    { label: 'Media in completion', value: g.num_media_completion, unit: 'items' },
+    { label: 'Search results', value: g.num_search_results, unit: 'results' },
+    { label: 'Fetches', value: g.num_fetches, unit: 'fetches' },
+  ];
+  const present = rows.filter((r) => r.value !== null && r.value !== undefined);
+  const engine = text(g.web_search_engine, '');
+
+  if (present.length === 0 && engine === '') return null;
+
+  return (
+    <View style={{ marginTop: theme.spacing.xl }}>
+      <SectionHeader title="Tools & media" />
+      <Surface level="base" padding={theme.spacing.lg}>
+        {engine === '' ? null : <Field label="Web search engine" value={engine} tone="secondary" />}
+        {present.map((row, i) => (
+          <View
+            key={row.label}
+            style={i === 0 && engine === '' ? undefined : { marginTop: theme.spacing.md }}
+          >
+            <Field
+              label={row.label}
+              value={num(row.value, (n) => formatInteger(n))}
+              tone="secondary"
+              note={row.unit}
+            />
+          </View>
+        ))}
+      </Surface>
+    </View>
+  );
+}
+
+/* ------------------------------------------------------------- waterfall -- */
+
+function WaterfallSection({ g }: { g: Generation }) {
+  const theme = useTheme();
+  const chain = g.provider_responses ?? null;
+
+  /**
+   * Distinguishes *attempts* from *providers*: OpenRouter may retry the same
+   * provider before falling back, so "3 providers were tried" is a different
+   * and more useful fact from "3 attempts were made", and conflating them
+   * would overstate the fallback.
+   */
+  const summary = useMemo(() => {
+    if (!chain || chain.length === 0) return null;
+
+    let successIndex = -1;
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      const entry = chain[i];
+      if (entry && isSuccess(entry.status)) {
+        successIndex = i;
+        break;
+      }
+    }
+
+    const before = successIndex >= 0 ? chain.slice(0, successIndex) : chain;
+    const failedProviders = new Set<string>();
+    for (const entry of before) {
+      const name = text(entry?.provider_name, '');
+      if (name !== '') failedProviders.add(name);
+    }
+
+    const allProviders = new Set<string>();
+    for (const entry of chain) {
+      const name = text(entry?.provider_name, '');
+      if (name !== '') allProviders.add(name);
+    }
+
+    return {
+      successIndex,
+      attemptsBefore: before.length,
+      failedProviderCount: failedProviders.size,
+      providerCount: allProviders.size,
+    };
+  }, [chain]);
+
+  if (!chain || chain.length === 0) {
+    return (
+      <View>
+        <SectionHeader title="Provider waterfall" />
+        <Note body="OpenRouter did not send an upstream attempt chain for this request. It is populated once a provider was actually contacted, and stays empty for a request rejected before routing." />
+      </View>
+    );
+  }
+
+  const total = chain.length;
+  const succeeded = summary ? summary.successIndex : -1;
+  const attemptsBefore = summary ? summary.attemptsBefore : 0;
+  const failedProviders = summary ? summary.failedProviderCount : 0;
+  const providerCount = summary ? summary.providerCount : 0;
+  const winner = succeeded >= 0 ? chain[succeeded] : undefined;
+
+  const headline =
+    succeeded < 0
+      ? `No attempt in the chain returned a success status. All ${total} ${
+          total === 1 ? 'attempt' : 'attempts'
+        } failed.`
+      : attemptsBefore === 0
+        ? total === 1
+          ? 'Served on the first attempt — no fallback was needed.'
+          : `Served on the first of ${total} attempts.`
+        : `${attemptsBefore} ${
+            attemptsBefore === 1 ? 'attempt' : 'attempts'
+          } across ${failedProviders} ${
+            failedProviders === 1 ? 'provider' : 'providers'
+          } failed before ${text(winner?.provider_name, 'this one')} answered${
+            providerCount > failedProviders + 1 ? `, ${providerCount} providers in total.` : '.'
+          }`;
+
+  const a11y = [
+    `Provider waterfall, ${total} ${total === 1 ? 'attempt' : 'attempts'}.`,
+    headline,
+    ...chain.map(
+      (entry, i) =>
+        `Attempt ${i + 1}: ${text(entry?.provider_name, 'unnamed provider')}, status ${statusLabel(
+          entry?.status
+        )}, ${
+          entry?.latency === null || entry?.latency === undefined
+            ? 'latency not reported'
+            : formatDuration(entry.latency)
+        }`
+    ),
+  ].join(' ');
+
+  return (
+    <View>
+      <SectionHeader title="Provider waterfall" />
+      <View accessible accessibilityLabel={a11y}>
+        <Text variant="callout" tone="secondary" style={{ marginBottom: theme.spacing.md }}>
+          {headline}
+        </Text>
+        <View style={{ gap: theme.spacing.sm }}>
+          {chain.map((entry, i) =>
+            entry ? (
+              <AttemptRow
+                key={`${i}-${entry.id ?? entry.endpoint_id ?? 'attempt'}`}
+                attempt={entry}
+                index={i}
+                total={total}
+              />
+            ) : null
+          )}
+        </View>
+      </View>
+    </View>
+  );
+}
+
+/* --------------------------------------------------------------- content -- */
+
+function ContentSection({ query }: { query: ReturnType<typeof useGenerationContent> }) {
+  const theme = useTheme();
+
+  const error = query.isError ? toApiError(query.error) : null;
+  const unavailable = error !== null && isContentUnavailable(error);
+  const nothingStored =
+    !query.isPending &&
+    !query.isError &&
+    query.data !== undefined &&
+    query.data.input === null &&
+    query.data.output === null &&
+    (query.data.error === null || query.data.error === undefined);
+
+  const resolved = query.data ? resolveInput(query.data.input) : null;
+
+  return (
+    <View>
+      <SectionHeader title="Stored content" />
+
+      {query.isPending ? (
+        <Surface level="base" padding={theme.spacing.lg}>
+          <Skeleton width="40%" height={11} />
+          <Skeleton width="100%" height={64} style={{ marginTop: theme.spacing.md }} />
+          <Skeleton width="100%" height={64} style={{ marginTop: theme.spacing.md }} />
+        </Surface>
+      ) : null}
+
+      {unavailable ? (
+        <Note
+          title="Not logged for this request"
+          body="OpenRouter only stores a request’s prompt and completion when Input & Output Logging is enabled on the account at the moment the generation runs. There is no backfill — turning logging on now cannot recover this one. Nothing is wrong with the request; the content simply was never kept."
+        />
+      ) : null}
+
+      {error && !unavailable ? (
+        <ErrorState error={error} onRetry={() => void query.refetch()} compact />
+      ) : null}
+
+      {nothingStored ? (
+        <Note
+          body={`${NOT_RECORDED}. This generation carries no stored prompt, completion, or error — either logging was off when it ran, or the response was an error with nothing retained.`}
+        />
+      ) : null}
+
+      {query.data && (resolved || query.data.output) ? (
+        <View style={{ gap: theme.spacing.lg }}>
+          {resolved?.kind === 'prompt' ? (
+            <ContentBlock label="Prompt" body={resolved.body} />
+          ) : null}
+
+          {resolved?.kind === 'messages' ? (
+            <View style={{ gap: theme.spacing.sm }}>
+              <Text variant="overline" tone="tertiary">
+                {`Messages · ${resolved.items.length}`}
+              </Text>
+              {resolved.items.map((message, i) => (
+                <MessageItem key={i} index={i} message={message} />
+              ))}
+            </View>
+          ) : null}
+
+          {resolved?.kind === 'other' ? (
+            <ContentBlock label="Input (unrecognised shape)" body={resolved.body} />
+          ) : null}
+
+          {query.data.output?.completion ? (
+            <ContentBlock label="Completion" body={query.data.output.completion} />
+          ) : null}
+
+          {query.data.output?.reasoning ? (
+            <ContentBlock label="Reasoning" body={query.data.output.reasoning} limit={1200} />
+          ) : null}
+
+          {!resolved && !query.data.output?.completion && !query.data.output?.reasoning ? (
+            <Note body={NOT_RECORDED} />
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * A 404/403 here means "logging was off", not "something broke". Those two
+ * outcomes must not share a visual treatment: one is a calm explanation, the
+ * other is a retry.
+ */
+function isContentUnavailable(error: ApiError): boolean {
+  return error.kind === 'not_found' || error.kind === 'forbidden_management_key';
+}
+
+/* --------------------------------------------------------- error history -- */
+
+function GenerationErrorSection({ content }: { content: GenerationContent }) {
+  const theme = useTheme();
+  const error = content.error;
+  if (!error) return null;
+
+  const history = error.previous_errors ?? [];
+  const summary = `${error.provider_name ? `${error.provider_name}, ` : ''}status ${error.status}`;
+
+  return (
+    <View>
+      <SectionHeader title="Generation error" />
+      <Surface level="base" padding={theme.spacing.lg}>
+        <View style={styles.errorHead}>
+          <Chip label={`HTTP ${error.status}`} tone="danger" />
+          {error.provider_name ? <Chip label={error.provider_name} tone="warning" /> : null}
+        </View>
+
+        <Text variant="bodyStrong" tone="danger" selectable style={{ marginTop: theme.spacing.md }}>
+          {text(error.message, 'OpenRouter recorded the failure without a message.')}
+        </Text>
+
+        {error.raw ? (
+          <View style={{ marginTop: theme.spacing.md }}>
+            <ContentBlock label="Raw provider response" body={error.raw} limit={900} />
+          </View>
+        ) : null}
+
+        {history.length > 0 ? (
+          <View style={{ marginTop: theme.spacing.lg }}>
+            <Divider />
+            <Text variant="overline" tone="tertiary" style={{ marginTop: theme.spacing.lg }}>
+              {`Retry history · ${history.length} earlier ${history.length === 1 ? 'attempt' : 'attempts'}`}
+            </Text>
+            <Text variant="caption" tone="tertiary" style={{ marginTop: 4 }}>
+              Providers OpenRouter tried before the one that produced this failure.
+            </Text>
+            <View style={{ marginTop: theme.spacing.md, gap: theme.spacing.md }}>
+              {history.map((attempt, i) => (
+                <View
+                  key={`${i}-${attempt.code}`}
+                  style={[styles.attempt, { borderColor: theme.colors.border }]}
+                  accessible
+                  accessibilityLabel={[
+                    `Earlier attempt ${i + 1}`,
+                    attempt.provider_name ?? 'unnamed provider',
+                    `code ${attempt.code}`,
+                    attempt.message ?? 'no message',
+                  ].join(', ')}
+                >
+                  <View style={styles.attemptHead}>
+                    <View style={styles.attemptIndex}>
+                      <Text variant="captionStrong" tone="tertiary" tabular>
+                        {String(i + 1).padStart(2, '0')}
+                      </Text>
+                    </View>
+                    <Text variant="bodyStrong" style={styles.attemptProvider} numberOfLines={2}>
+                      {text(attempt.provider_name, 'Unnamed provider')}
+                    </Text>
+                    <Chip label={String(attempt.code)} tone="warning" />
+                  </View>
+                  {attempt.message ? (
+                    <Text variant="caption" tone="secondary" style={{ marginTop: 4 }} selectable>
+                      {attempt.message}
+                    </Text>
+                  ) : null}
+                </View>
+              ))}
+            </View>
+          </View>
+        ) : (
+          <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
+            No earlier attempts were recorded — this was the only provider contacted.
+          </Text>
+        )}
+
+        <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.lg }}>
+          {`${summary}. A non-2xx here is the reason the request may still be billed — OpenRouter charges for provider time already spent.`}
+        </Text>
+      </Surface>
+    </View>
+  );
+}
+
+/* ------------------------------------------------------------- clipboard -- */
+
+/**
+ * A plain-text digest of everything the app can see about this request. Built
+ * for pasting into an issue: it is the same data the screen shows, with nulls
+ * written as `null` rather than dropped, so a report never implies a field was
+ * present when it was not.
+ */
+function buildDebugSummary(g: Generation): string {
+  const line = (key: string, value: unknown): string => `${key}: ${value ?? 'null'}`;
+
+  const lines: string[] = [
+    'OpenRouter — generation debug summary',
+    '',
+    '— header —',
+    line('id', g.id),
+    line('upstream_id', g.upstream_id),
+    line('model', g.model),
+    line('provider_name', g.provider_name),
+    line('created_at', g.created_at),
+    line('app_id', g.app_id),
+    line('streamed', g.streamed),
+    line('cancelled', g.cancelled),
+    line('is_byok', g.is_byok),
+    '',
+    '— cost (USD) —',
+    line('total_cost', g.total_cost),
+    line('usage', g.usage),
+    line('cache_discount', g.cache_discount),
+    line('upstream_inference_cost', g.upstream_inference_cost),
+    '',
+    '— tokens (OpenRouter accounted) —',
+    line('tokens_prompt', g.tokens_prompt),
+    line('tokens_completion', g.tokens_completion),
+    '',
+    '— tokens (provider native) —',
+    line('native_tokens_prompt', g.native_tokens_prompt),
+    line('native_tokens_completion', g.native_tokens_completion),
+    line('native_tokens_reasoning', g.native_tokens_reasoning),
+    line('native_tokens_cached', g.native_tokens_cached),
+    line('native_tokens_completion_images', g.native_tokens_completion_images),
+    '',
+    '— performance (ms) —',
+    line('latency', g.latency),
+    line('first_byte_time', g.first_byte_time),
+    line('generation_time', g.generation_time),
+    line('moderation_latency', g.moderation_latency),
+    line('finish_reason', g.finish_reason),
+    line('native_finish_reason', g.native_finish_reason),
+    '',
+    '— routing —',
+    line('data_region', g.data_region),
+    line('service_tier', g.service_tier),
+    line('router', g.router),
+    line('origin', g.origin),
+    line('user_agent', g.user_agent),
+    line('http_referer', g.http_referer),
+    line('workspace_id', g.workspace_id),
+    line('request_id', g.request_id),
+    line('session_id', g.session_id),
+    line('api_type', g.api_type),
+    line('preset_id', g.preset_id),
+    line('external_user', g.external_user),
+    line('response_cache_source_id', g.response_cache_source_id),
+    '',
+    '— tools & media —',
+    line('num_media_prompt', g.num_media_prompt),
+    line('num_input_audio_prompt', g.num_input_audio_prompt),
+    line('num_media_completion', g.num_media_completion),
+    line('num_search_results', g.num_search_results),
+    line('num_fetches', g.num_fetches),
+    line('web_search_engine', g.web_search_engine),
+    '',
+    '— provider waterfall —',
+  ];
+
+  const chain = g.provider_responses ?? [];
+  if (chain.length === 0) {
+    lines.push('(no upstream attempts recorded)');
+  } else {
+    chain.forEach((entry, i) => {
+      lines.push(
+        [
+          `attempt ${i + 1}`,
+          `status=${entry.status}`,
+          `provider=${entry.provider_name ?? 'null'}`,
+          `latency_ms=${entry.latency ?? 'null'}`,
+          `model=${entry.model_permaslug ?? 'null'}`,
+          `endpoint_id=${entry.endpoint_id ?? 'null'}`,
+          `id=${entry.id ?? 'null'}`,
+          `is_byok=${entry.is_byok ?? 'null'}`,
+          `routed_service_tier=${entry.routed_service_tier ?? 'null'}`,
+        ].join('  ')
+      );
+    });
+  }
+
+  return lines.join('\n');
+}
+
+const styles = StyleSheet.create({
+  field: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
+  fieldLabel: { flex: 1 },
+  fieldValueWrap: { flex: 1, alignItems: 'flex-end' },
+  fieldValue: { textAlign: 'right' },
+  stacked: {},
+  explain: { marginTop: 4 },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
+  skeletonChips: { flexDirection: 'row', gap: 8, marginTop: 12 },
+  // Three token counts side by side do not fit a 320pt phone — `formatTokens`
+  // can return eight digits. The row wraps and each cell takes a basis, so a
+  // narrow screen reflows to two-and-one instead of running off the edge.
+  tokenStats: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 12 },
+  tokenStat: { flexGrow: 1, flexBasis: 96, minWidth: 0 },
+  attempt: { borderWidth: 0.5, borderRadius: 12, padding: 12 },
+  attemptHead: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  attemptIndex: { width: 20 },
+  attemptProvider: { flex: 1 },
+  attemptMeta: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 8 },
+  attemptMetaCell: { minWidth: 76 },
+  attemptModel: { flex: 1 },
+  attemptTags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 },
+  block: {},
+  message: { borderWidth: 0.5, borderRadius: 12, padding: 12 },
+  messageHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  errorHead: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+});

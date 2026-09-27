@@ -27,12 +27,10 @@ const numeric = z
     return Number.isFinite(n) ? n : null;
   });
 
-const numericRequired = z
-  .union([z.number(), z.string()])
-  .transform((v) => {
-    const n = typeof v === 'number' ? v : Number(v);
-    return Number.isFinite(n) ? n : 0;
-  });
+const numericRequired = z.union([z.number(), z.string()]).transform((v) => {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : 0;
+});
 
 const count = numeric.nullable().transform((v) => v ?? 0);
 
@@ -107,7 +105,10 @@ export const apiKeySchema = z.looseObject({
   limit: numeric,
   limit_remaining: numeric,
   limit_reset: limitResetSchema,
-  include_usage: z.boolean().nullish(),
+  // There is no `include_usage` on this route. The flag is
+  // `include_byok_in_limit`, and it is optional: a key that does not carry it
+  // is *unspecified*, not "off". Declaring the field that does not exist is
+  // what let a screen render a confident "Off" for a value nobody reported.
   usage: count,
   usage_daily: count,
   usage_weekly: count,
@@ -115,7 +116,13 @@ export const apiKeySchema = z.looseObject({
   is_free_tier: z.boolean().nullish(),
   is_provisioning_key: z.boolean().nullish(),
   is_management_key: z.boolean().nullish(),
-  blocked: z.boolean().nullish(),
+  /** The real field name. There is no `blocked`; sending it is silently ignored. */
+  disabled: z.boolean().nullish(),
+  include_byok_in_limit: z.boolean().nullish(),
+  external_user: strOrNull,
+  creator_user_id: strOrNull,
+  workspace_id: strOrNull,
+  expires_at: strOrNull,
   created_at: strOrNull,
   updated_at: strOrNull,
 });
@@ -134,7 +141,7 @@ export const createdApiKeySchema = envelope(
     label: strOrNull,
     limit: numeric,
     limit_reset: limitResetSchema,
-    include_usage: z.boolean().nullish(),
+    include_byok_in_limit: z.boolean().nullish(),
     is_free_tier: z.boolean().nullish(),
     created_at: strOrNull,
   })
@@ -168,9 +175,7 @@ export const activitySchema = envelope(z.array(activityItemSchema));
 
 export const analyticsMetaSchema = envelope(
   z.looseObject({
-    dimensions: z
-      .array(z.looseObject({ name: z.string(), display_label: strOrNull }))
-      .nullish(),
+    dimensions: z.array(z.looseObject({ name: z.string(), display_label: strOrNull })).nullish(),
     metrics: z
       .array(
         z.looseObject({
@@ -181,7 +186,8 @@ export const analyticsMetaSchema = envelope(
         })
       )
       .nullish(),
-    granularities: z.array(z.looseObject({ name: z.string() })).nullish(),
+    granularities: z.array(z.looseObject({ name: z.string(), display_label: strOrNull })).nullish(),
+    operators: z.array(z.looseObject({ name: z.string(), value_type: strOrNull })).nullish(),
   })
 );
 
@@ -285,28 +291,104 @@ export const modelSchema = z.looseObject({
 
 export const modelListSchema = envelope(z.array(modelSchema));
 
+/**
+ * A per-provider endpoint from `/models/{author}/{slug}/endpoints`.
+ *
+ * These are NOT the same shape as the top-level `pricing` block: an endpoint
+ * carries its own price, its own limits, live uptime/latency/throughput
+ * samples, and a `tag` which is the provider routing slug you actually put in
+ * a request. That tag is the field that makes "route to this provider"
+ * answerable rather than merely "this provider exists".
+ */
 export const modelEndpointSchema = z.looseObject({
-  endpoint_id: strOrNull,
   name: strOrNull,
   provider_name: strOrNull,
-  model_permaslug: strOrNull,
+  /** The provider routing slug, e.g. `openai`, `fireworks`, `together`. */
+  tag: strOrNull,
+  model_id: strOrNull,
+  model_name: strOrNull,
+  context_length: numeric,
+  max_prompt_tokens: numeric,
+  max_completion_tokens: numeric,
+  pricing: modelPricingSchema.nullish(),
+  quantization: strOrNull,
+  supported_parameters: z.array(z.string()).nullish(),
+  supports_tool_choice: z.boolean().nullish(),
+  supports_implicit_caching: z.boolean().nullish(),
+  status: strOrNull,
+  uptime_last_5m: numeric,
+  uptime_last_30m: numeric,
+  uptime_last_1d: numeric,
+  latency_last_30m: numeric,
+  throughput_last_30m: numeric,
+  /** Present only on authenticated requests. */
+  perf_last_30m_by_workload: z.record(z.string(), z.unknown()).nullish(),
+});
+
+/**
+ * The route returns the model *and* its endpoints together:
+ * `{ data: { id, name, description, architecture, endpoints: [...] } }`.
+ */
+export const modelEndpointsEnvelopeSchema = envelope(
+  z.looseObject({
+    id: strOrNull,
+    name: strOrNull,
+    description: strOrNull,
+    architecture: z.record(z.string(), z.unknown()).nullish(),
+    endpoints: z.array(modelEndpointSchema).nullish(),
+  })
+);
+
+/* ----------------------------------------------------- catalog metadata -- */
+
+/** `GET /api/v1/models/count`. Honors only `output_modalities`. */
+export const modelCountSchema = envelope(z.looseObject({ count: count }));
+
+/** `GET /api/v1/providers`. Use `slug`, never a slug derived from `name`. */
+export const providerSchema = z.looseObject({
+  name: strOrNull,
+  slug: z.string(),
+  privacy_policy_url: strOrNull,
+  terms_of_service_url: strOrNull,
+  status_page_url: strOrNull,
+  headquarters: strOrNull,
+  datacenters: z.array(z.string()).nullish(),
+});
+
+export const providerListSchema = envelope(z.array(providerSchema));
+
+/** `GET /api/v1/endpoints/zdr` — a flat list, with no `{id, endpoints}` wrapper. */
+export const zdrEndpointSchema = z.looseObject({
+  id: strOrNull,
+  name: strOrNull,
+  provider_name: strOrNull,
+  tag: strOrNull,
+  model_id: strOrNull,
+  quantization: strOrNull,
   context_length: numeric,
   max_completion_tokens: numeric,
   pricing: modelPricingSchema.nullish(),
-  quantizations: z.array(z.string()).nullish(),
-  quantization_level: strOrNull,
   status: strOrNull,
-  is_real_provider: z.boolean().nullish(),
-  is_default: z.boolean().nullish(),
-  context_limit: numeric,
   uptime_last_30m: numeric,
-  supports_implicit_caching: z.boolean().nullish(),
-  supports_caching: z.boolean().nullish(),
-  throughput: numeric,
-  latency: numeric,
 });
 
-export const modelEndpointListSchema = z.array(modelEndpointSchema);
+export const zdrEndpointListSchema = z.array(zdrEndpointSchema);
+
+/** `GET /api/v1/organization/members` — the only source of member email. */
+export const organizationMemberSchema = z.looseObject({
+  id: strOrNull,
+  first_name: strOrNull,
+  last_name: strOrNull,
+  email: strOrNull,
+  role: strOrNull,
+});
+
+export const organizationMemberListSchema = envelope(z.array(organizationMemberSchema)).or(
+  z.looseObject({
+    data: z.array(organizationMemberSchema),
+    total_count: count,
+  })
+);
 
 /* ---------------------------------------------------------- /generation -- */
 
@@ -419,6 +501,9 @@ export const generationContentSchema = envelope(
   })
 );
 
+/** `DELETE /api/v1/keys/{hash}` — the whole body is `{ deleted: true }`. */
+export const deleteKeyResponseSchema = z.looseObject({ deleted: z.boolean().nullish() });
+
 /* ----------------------------------------------------------------- oauth -- */
 
 /**
@@ -454,6 +539,9 @@ export type AnalyticsRow = Record<string, string | number | null>;
 export type Model = z.infer<typeof modelSchema>;
 export type ModelPricing = z.infer<typeof modelPricingSchema>;
 export type ModelEndpoint = z.infer<typeof modelEndpointSchema>;
+export type Provider = z.infer<typeof providerSchema>;
+export type ZdrEndpoint = z.infer<typeof zdrEndpointSchema>;
+export type OrganizationMember = z.infer<typeof organizationMemberSchema>;
 export type Generation = z.infer<typeof generationSchema>['data'];
 export type GenerationContent = z.infer<typeof generationContentSchema>['data'];
 export type OAuthExchange = { key: string; user_id?: string | null };

@@ -14,7 +14,12 @@
 
 import React, { useMemo } from 'react';
 import { StyleSheet, View } from 'react-native';
-import Animated, { Easing, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import Svg, { Circle, Path } from 'react-native-svg';
 
 import type { RankedItem } from '../../lib/analytics/series';
@@ -28,7 +33,7 @@ import { arcPath } from './geometry';
 const AnimatedView = Animated.createAnimatedComponent(View);
 
 export interface DonutChartProps {
-  items: ReadonlyArray<RankedItem>;
+  items: readonly RankedItem[];
   size?: number;
   thickness?: number;
   colors?: readonly string[];
@@ -62,7 +67,9 @@ export function DonutChart({
 
   const progress = useSharedValue(reduceMotion ? 1 : 0);
   React.useEffect(() => {
-    progress.value = reduceMotion ? 1 : withTiming(1, { duration: 560, easing: Easing.out(Easing.cubic) });
+    progress.value = reduceMotion
+      ? 1
+      : withTiming(1, { duration: 560, easing: Easing.out(Easing.cubic) });
   }, [progress, reduceMotion, total]);
 
   const sweepStyle = useAnimatedStyle(() => {
@@ -76,9 +83,7 @@ export function DonutChart({
 
   const a11y = useMemo(() => {
     if (slices.length === 0) return 'No spending to break down';
-    const parts = slices
-      .map((s) => `${s.label} ${Math.round(s.share * 100)}%`)
-      .join(', ');
+    const parts = slices.map((s) => `${s.label} ${Math.round(s.share * 100)}%`).join(', ');
     return `Spend by ${slices.length} ${slices.length === 1 ? 'category' : 'categories'}: ${parts}`;
   }, [slices]);
 
@@ -160,7 +165,7 @@ interface Slice extends RankedItem {
 }
 
 /** Collapses a long tail into one neutral slice so nothing is dropped. */
-function prepareSlices(items: ReadonlyArray<RankedItem>, maxSlices: number): Slice[] {
+function prepareSlices(items: readonly RankedItem[], maxSlices: number): Slice[] {
   const withValue = items.filter((i) => i.value > 0);
   if (withValue.length === 0) return [];
 

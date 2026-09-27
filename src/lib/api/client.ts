@@ -82,7 +82,15 @@ async function parseBody(response: Response): Promise<unknown> {
  * `request`, which adds retry.
  */
 export async function attempt(options: RequestOptions): Promise<unknown> {
-  const { method = 'GET', path, query, body, auth = true, timeoutMs = DEFAULT_TIMEOUT_MS, signal } = options;
+  const {
+    method = 'GET',
+    path,
+    query,
+    body,
+    auth = true,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    signal,
+  } = options;
 
   const url = `${API_BASE_URL}${path}${buildQueryString(query)}`;
 

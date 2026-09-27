@@ -42,23 +42,36 @@ export function Stat({
   align = 'left',
   style,
 }: StatProps) {
-  const theme = useTheme();
   return (
-    <View style={[{ alignItems: align === 'left' ? 'flex-start' : align === 'right' ? 'flex-end' : 'center' }, style]}>
-      <Text variant="overline" tone="tertiary">
+    <View
+      style={[
+        { alignItems: align === 'left' ? 'flex-start' : align === 'right' ? 'flex-end' : 'center' },
+        style,
+      ]}
+    >
+      <Text variant="overline" tone="tertiary" numberOfLines={1}>
         {label}
       </Text>
+      {/* `numberOfLines` on every line: a stat is a figure that can be eight
+          digits wide ("$1,234,567"), and a column of them has to survive a
+          320pt phone without spilling into its neighbour. The accessible
+          label still carries the full value. */}
       <Text
         variant="title2"
         tone={tone}
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.7}
         style={{ marginTop: 6, textAlign: align }}
         accessibilityLabel={`${label}: ${value}${detail ? `, ${detail}` : ''}`}
       >
         {value}
       </Text>
-      {delta !== undefined && delta !== null && <Delta ratio={delta} higherIsBetter={higherIsBetter} />}
+      {delta !== undefined && delta !== null && (
+        <Delta ratio={delta} higherIsBetter={higherIsBetter} />
+      )}
       {detail ? (
-        <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
+        <Text variant="caption" tone="tertiary" numberOfLines={2} style={{ marginTop: 2 }}>
           {detail}
         </Text>
       ) : null}
@@ -98,7 +111,11 @@ export function Delta({
   const arrow = flat ? '→' : rising ? '↑' : '↓';
 
   return (
-    <Text variant={size} style={{ color, marginTop: 2 }} accessibilityLabel={`${arrow} ${formatPercent(Math.abs(ratio))} versus the previous period`}>
+    <Text
+      variant={size}
+      style={{ color, marginTop: 2 }}
+      accessibilityLabel={`${arrow} ${formatPercent(Math.abs(ratio))} versus the previous period`}
+    >
       {arrow} {formatPercent(Math.abs(ratio))}
     </Text>
   );
@@ -136,16 +153,22 @@ export function ProgressMeter({
     <View style={style}>
       {caption ? (
         <View style={styles.meterCaption}>
-          <Text variant="caption" tone="tertiary">
+          {/* Captions carry two money figures ("$1,234.56 of $2,000"), which is
+              the widest text on a 320pt phone. It shrinks and ellipsizes
+              rather than pushing the percentage off the edge. */}
+          <Text variant="caption" tone="tertiary" numberOfLines={1} style={styles.meterCaptionText}>
             {caption}
           </Text>
-          <Text variant="caption" tone="secondary" tabular>
+          <Text variant="caption" tone="secondary" tabular numberOfLines={1}>
             {clamped === null ? '—' : formatPercent(clamped, { decimals: 0 })}
           </Text>
         </View>
       ) : null}
       <View
-        style={[styles.track, { height, borderRadius: height / 2, backgroundColor: theme.colors.track }]}
+        style={[
+          styles.track,
+          { height, borderRadius: height / 2, backgroundColor: theme.colors.track },
+        ]}
         accessibilityRole="progressbar"
         accessibilityValue={{ min: 0, max: 100, now: Math.round((clamped ?? 0) * 100) }}
       >
@@ -195,7 +218,12 @@ export function Chip({
 
   if (!onPress) return body;
   return (
-    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={label} style={style}>
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      style={style}
+    >
       {body}
     </Pressable>
   );
@@ -309,6 +337,7 @@ export { Surface };
 
 const styles = StyleSheet.create({
   meterCaption: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
+  meterCaptionText: { flexShrink: 1, marginRight: 8 },
   track: { overflow: 'hidden', width: '100%' },
   chip: { paddingHorizontal: 8, paddingVertical: 4, alignSelf: 'flex-start' },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
