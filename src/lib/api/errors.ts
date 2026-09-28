@@ -11,8 +11,17 @@
 export type ApiErrorKind =
   | 'offline'
   | 'timeout'
+  /**
+   * The caller aborted — the user left the screen, or a query was cancelled.
+   * Distinct from `timeout` on purpose: a cancellation is a fact about *this*
+   * app's lifecycle, and replaying the request would keep an unmounted
+   * screen's request chain alive for the length of the whole backoff.
+   */
+  | 'cancelled'
   | 'unauthorized'
   | 'forbidden_management_key'
+  /** 403 that is not about the credential class. */
+  | 'forbidden'
   | 'insufficient_credits'
   | 'rate_limited'
   | 'not_found'
@@ -32,17 +41,32 @@ export interface ApiErrorOptions {
   remedy?: string;
   /** Whether retrying the identical request could plausibly succeed. */
   retryable?: boolean;
+  /**
+   * Milliseconds the server asked us to wait (`Retry-After`), when it sent one.
+   * Carried on the error so the retry loop can decide whether the wait is short
+   * enough to sit through, and the UI can say "try again in 60s" instead of the
+   * vague "wait a moment".
+   */
+  retryAfterMs?: number;
   cause?: unknown;
 }
 
 const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string }> = {
   offline: { retryable: true, remedy: 'Check your connection and try again.' },
   timeout: { retryable: true, remedy: 'The request took too long. Try again.' },
+  // No remedy: a cancellation is never user-facing — the user is the one who
+  // caused it, and react-query discards the error rather than rendering it.
+  cancelled: { retryable: false },
   unauthorized: { retryable: false, remedy: 'Your API key is missing, invalid, or expired.' },
   forbidden_management_key: {
     retryable: false,
     remedy:
       'This screen needs a Management API key, which is created on openrouter.ai/settings/management-keys.',
+  },
+  forbidden: {
+    retryable: false,
+    remedy:
+      'This key cannot see this record. OpenRouter returns a request to the key that made it.',
   },
   insufficient_credits: { retryable: false, remedy: 'Add credits at openrouter.ai/credits.' },
   rate_limited: { retryable: true, remedy: 'Wait a moment before retrying.' },
@@ -59,6 +83,7 @@ export class ApiError extends Error {
   readonly code?: number | string;
   readonly remedy?: string;
   readonly retryable: boolean;
+  readonly retryAfterMs?: number;
 
   constructor(options: ApiErrorOptions) {
     super(options.message);
@@ -68,6 +93,7 @@ export class ApiError extends Error {
     this.code = options.code;
     this.remedy = options.remedy ?? KIND_DEFAULTS[options.kind].remedy;
     this.retryable = options.retryable ?? KIND_DEFAULTS[options.kind].retryable;
+    if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
     if (options.cause !== undefined) this.cause = options.cause;
   }
 
@@ -78,7 +104,7 @@ export class ApiError extends Error {
 
   /** True when a retry of the same request should be attempted automatically. */
   get shouldAutoRetry(): boolean {
-    return this.retryable && this.kind !== 'unauthorized';
+    return this.retryable && this.kind !== 'unauthorized' && this.kind !== 'cancelled';
   }
 }
 
@@ -135,7 +161,11 @@ export function errorFromResponse(status: number, body: unknown): ApiError {
       });
     }
     return new ApiError({
-      kind: 'forbidden_management_key',
+      // Not `forbidden_management_key`: this 403 is about *this record*, not
+      // about the credential class. `GET /generation` is available to a regular
+      // key, so telling the reader to create a Management key is both false
+      // advice and, here, a class change that would not fix it.
+      kind: 'forbidden',
       status,
       code: envelope?.code,
       message: 'Your key is not allowed to perform this operation.',
@@ -207,7 +237,11 @@ export function toApiError(err: unknown): ApiError {
   if (isApiError(err)) return err;
   if (err instanceof Error) {
     if (err.name === 'AbortError') {
-      return new ApiError({ kind: 'timeout', message: 'The request was cancelled.', cause: err });
+      // The client's own deadline firing looks identical to an abort from here,
+      // so it resolves this as a cancellation too. `attempt` distinguishes the
+      // two before it gets this far: it checks whether the *caller's* signal is
+      // the one that aborted, and a genuine deadline stays a `timeout`.
+      return new ApiError({ kind: 'cancelled', message: 'The request was cancelled.', cause: err });
     }
     if (/network request failed|failed to fetch|networkerror/i.test(err.message)) {
       return new ApiError({

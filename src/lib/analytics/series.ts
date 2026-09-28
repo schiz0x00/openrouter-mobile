@@ -9,7 +9,7 @@
  */
 
 import { fillTimeBuckets, granularityToMs, type TimeRange } from '../format/dates';
-import { SERIES_FALLBACK } from '../../theme/tokens';
+import { seriesFallback } from '../../theme/tokens';
 import {
   findBucketColumn,
   parseBucket,
@@ -33,6 +33,20 @@ export interface Series {
   total: number;
   peak: number;
   mean: number;
+  /**
+   * Request-weighted mean, when a weight column was supplied. For a *rate*
+   * metric (`is_rate: true`, e.g. `avg_latency`) this is the only correct
+   * headline: `mean` is a mean of per-bucket means, which is not the account's
+   * average latency. `null` when no weight was available — unavailable, not 0.
+   */
+  weightedMean: number | null;
+  /**
+   * True when at least one returned row actually carried a value for this
+   * column. `/analytics/query` omits a metric it has no data for, so a metric
+   * the account does not report reads back as all-zero buckets; without this
+   * the UI cannot tell that from a real "0 ms" and would show a confident zero.
+   */
+  hasValue: boolean;
   /** 0..1, for "how spiky is this" judgement in the UI. */
   peakShare: number;
   granularity: TimeRange['granularity'];
@@ -56,19 +70,26 @@ export interface RankedItem {
  * The server may return fewer buckets than the range covers, and may return
  * more than one row per bucket (one row per dimension combination). Both are
  * handled: buckets are summed, and the whole range is zero-filled.
+ *
+ * `weightColumn` opts into a request-weighted mean for rate metrics. Weighting
+ * happens *per bucket, before* the bucket sum, because a sum of two averages
+ * is not an average.
  */
 export function buildTimeSeries(
   rows: readonly AnalyticsRow[],
   options: {
     valueColumn: string;
     range: TimeRange;
+    /** Column carrying the observation count each value is an average over. */
+    weightColumn?: string;
   }
 ): Series {
   const { valueColumn, range } = options;
   const step = granularityToMs(range.granularity);
 
-  const collected: { bucketStart: Date; value: number }[] = [];
+  const collected: { bucketStart: Date; value: number; weight: number }[] = [];
   let bucketColumn: string | null = null;
+  let hasValue = false;
 
   for (const row of rows) {
     bucketColumn ??= findBucketColumn(row);
@@ -76,25 +97,31 @@ export function buildTimeSeries(
     // A row with no usable timestamp cannot be placed on the axis. Dropping it
     // is correct: guessing a bucket would put spend on the wrong day.
     if (!date) continue;
-    collected.push({ bucketStart: date, value: readNumberOrZero(row, valueColumn) });
+    const value = readNumber(row, valueColumn);
+    // Presence is tracked *after* the date guard: a row we cannot place on the
+    // axis must not claim the metric was reported.
+    if (value !== null) hasValue = true;
+    collected.push({
+      bucketStart: date,
+      value: value ?? 0,
+      weight: options.weightColumn ? readNumberOrZero(row, options.weightColumn) : 0,
+    });
   }
 
   const filled = fillTimeBuckets(range.start, range.end, range.granularity, collected);
 
   const points: SeriesPoint[] = filled.map((b) => ({ t: b.bucketStart.getTime(), v: b.value }));
 
-  // A trailing partial bucket would render as a half-height bar, reading as a
-  // spend cliff. Drop it unless it is the only bucket we have.
+  // A trailing partial bucket renders as a bar for a period that has not fully
+  // elapsed, which reads as a spend cliff that never happened. Drop it on the
+  // basis of *time*, not of its value: the old value-based test kept exactly
+  // the bucket it existed to suppress whenever that bucket happened to carry
+  // spend, which is the interesting case.
   let usable = points;
   if (points.length > 1) {
     const last = points[points.length - 1];
-    if (!last) {
-      usable = points;
-    } else {
-      const lastBucketStart = Math.floor(last.t / step) * step;
-      if (last.v === 0 && lastBucketStart > range.end.getTime() - step) {
-        usable = points.slice(0, -1);
-      }
+    if (last && last.t + step > range.end.getTime()) {
+      usable = points.slice(0, -1);
     }
   }
 
@@ -102,11 +129,40 @@ export function buildTimeSeries(
   const peak = usable.reduce((max, p) => (p.v > max ? p.v : max), 0);
   const mean = usable.length ? total / usable.length : 0;
 
+  // Weights are accumulated per bucket *before* the trim, then read back off
+  // the surviving points, so a trailing partial bucket contributes neither its
+  // value nor its weight.
+  let weightedTotal = 0;
+  let weightSum = 0;
+  if (options.weightColumn) {
+    const byBucket = new Map<number, { v: number; w: number }>();
+    for (const row of collected) {
+      const t = row.bucketStart.getTime();
+      const existing = byBucket.get(t);
+      if (existing) {
+        existing.v += row.value * row.weight;
+        existing.w += row.weight;
+      } else {
+        byBucket.set(t, { v: row.value * row.weight, w: row.weight });
+      }
+    }
+    for (const p of usable) {
+      const acc = byBucket.get(p.t);
+      if (acc) {
+        weightedTotal += acc.v;
+        weightSum += acc.w;
+      }
+    }
+  }
+  const weightedMean = weightSum > 0 ? weightedTotal / weightSum : null;
+
   return {
     points: usable,
     total,
     peak,
     mean,
+    weightedMean,
+    hasValue,
     peakShare: total > 0 ? peak / total : 0,
     granularity: range.granularity,
   };
@@ -188,10 +244,21 @@ export function buildRanked(
   return items;
 }
 
-/** Palette assignment: index 0 is the brand accent, then the series ramp. */
-export function seriesColor(themeSeries: readonly string[], index: number): string {
-  if (themeSeries.length === 0) return SERIES_FALLBACK;
-  return themeSeries[index % themeSeries.length] ?? themeSeries[0] ?? SERIES_FALLBACK;
+/**
+ * Palette assignment: index 0 is the brand accent, then the series ramp.
+ *
+ * `themeName` selects the fallback rather than taking a whole theme, so a
+ * caller cannot pass a light-mode series list and get a fallback that fails
+ * contrast on the dark ground.
+ */
+export function seriesColor(
+  themeSeries: readonly string[],
+  index: number,
+  themeName: 'dark' | 'light' = 'dark'
+): string {
+  const fallback = seriesFallback[themeName];
+  if (themeSeries.length === 0) return fallback;
+  return themeSeries[index % themeSeries.length] ?? themeSeries[0] ?? fallback;
 }
 
 /**

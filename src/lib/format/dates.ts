@@ -51,9 +51,17 @@ export function lastCompletedUtcDay(now: Date = new Date()): Date {
 }
 
 /**
- * Builds a range ending at `now`, floored to the bucket boundary so the
- * partial bucket at the top of the chart is either complete or absent — a
- * half-height final bar reads as a data drop that never happened.
+ * Builds a range ending at `now`.
+ *
+ * Both ends sit on the same bucket grid `fillTimeBuckets` walks. That matters
+ * more than it looks: if the requested window is not grid-aligned, the leading
+ * (or trailing) bucket is partial, and the *lookup* misses — the chart shows
+ * `$0.00` on an account with a full day of traffic. `24h` is a rolling window
+ * by design, so its start is floored to the hour; the day and week ranges are
+ * floored to whole days and whole (epoch-anchored) weeks, and their end is
+ * floored to the start of the current bucket so the in-progress period is
+ * neither queried nor plotted. `buildTimeSeries` trims any remaining trailing
+ * partial bucket as a second line of defence.
  */
 const RANGE_META: Record<RangeKey, { label: string; shortLabel: string }> = RANGE_OPTIONS.reduce(
   (acc, option) => {
@@ -63,6 +71,11 @@ const RANGE_META: Record<RangeKey, { label: string; shortLabel: string }> = RANG
   {} as Record<RangeKey, { label: string; shortLabel: string }>
 );
 
+/** Snaps an instant down to the bucket grid `fillTimeBuckets` uses. */
+function floorToStep(date: Date, step: number): Date {
+  return new Date(Math.floor(date.getTime() / step) * step);
+}
+
 export function buildTimeRange(key: RangeKey, now: Date = new Date()): TimeRange {
   const end = new Date(now);
 
@@ -70,7 +83,7 @@ export function buildTimeRange(key: RangeKey, now: Date = new Date()): TimeRange
     case '24h':
       return {
         key,
-        start: new Date(end.getTime() - DAY_MS),
+        start: floorToStep(new Date(end.getTime() - DAY_MS), HOUR_MS),
         end,
         granularity: 'hour',
         ...RANGE_META['24h'],
@@ -79,7 +92,10 @@ export function buildTimeRange(key: RangeKey, now: Date = new Date()): TimeRange
       return {
         key,
         start: startOfUtcDay(new Date(end.getTime() - 7 * DAY_MS)),
-        end,
+        // The in-progress UTC day is neither queried nor plotted: it would be a
+        // bar for a day that has not finished, and it cannot be compared with
+        // the six complete days beside it.
+        end: startOfUtcDay(now),
         granularity: 'day',
         ...RANGE_META['7d'],
       };
@@ -87,15 +103,15 @@ export function buildTimeRange(key: RangeKey, now: Date = new Date()): TimeRange
       return {
         key,
         start: startOfUtcDay(new Date(end.getTime() - 30 * DAY_MS)),
-        end,
+        end: startOfUtcDay(now),
         granularity: 'day',
         ...RANGE_META['30d'],
       };
     case '90d':
       return {
         key,
-        start: startOfUtcDay(new Date(end.getTime() - 90 * DAY_MS)),
-        end,
+        start: floorToStep(new Date(end.getTime() - 90 * DAY_MS), 7 * DAY_MS),
+        end: floorToStep(now, 7 * DAY_MS),
         granularity: 'week',
         ...RANGE_META['90d'],
       };
@@ -118,6 +134,12 @@ export function granularityToMs(granularity: TimeRange['granularity']): number {
  * Zero-fills a sparse time series across the whole range, so a day with no
  * traffic plots as zero rather than being skipped — a gap and a zero are
  * different facts, and only the second one is true here.
+ *
+ * Rows are snapped to the *range start*'s grid, and the output grid walks from
+ * that same start. Anchoring both to `start` rather than to the Unix epoch is
+ * what guarantees the two sequences are identical: epoch-anchored day and week
+ * steps land on boundaries the emit grid never visits, and every non-zero value
+ * silently drops out.
  */
 export function fillTimeBuckets(
   start: Date,
@@ -128,33 +150,57 @@ export function fillTimeBuckets(
   const step = granularityToMs(granularity);
   const startMs = start.getTime();
   const endMs = end.getTime();
-  const byBucket = new Map<string, number>();
+  const byBucket = new Map<number, number>();
   for (const row of rows) {
-    const t = row.bucketStart.getTime();
-    // Snap to the grid so a server bucket of 00:00:00Z matches ours exactly.
-    const snapped = Math.floor(t / step) * step;
-    byBucket.set(String(snapped), (byBucket.get(String(snapped)) ?? 0) + row.value);
+    // Clamped at 0: a server bucket that begins slightly before the requested
+    // start belongs in the first bucket, not in the bin.
+    const k = Math.max(0, Math.floor((row.bucketStart.getTime() - startMs) / step));
+    const key = startMs + k * step;
+    byBucket.set(key, (byBucket.get(key) ?? 0) + row.value);
   }
 
   const out: { bucketStart: Date; value: number }[] = [];
   for (let t = startMs; t < endMs; t += step) {
-    out.push({ bucketStart: new Date(t), value: byBucket.get(String(t)) ?? 0 });
+    out.push({ bucketStart: new Date(t), value: byBucket.get(t) ?? 0 });
   }
   return out;
 }
 
 const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-const DAY_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
-const DAY_YEAR_FMT = new Intl.DateTimeFormat(undefined, {
-  month: 'short',
-  day: 'numeric',
-  year: 'numeric',
-});
 const FULL_FMT = new Intl.DateTimeFormat(undefined, {
   month: 'short',
   day: 'numeric',
   hour: 'numeric',
   minute: '2-digit',
+});
+
+/**
+ * Calendar-day formatters, pinned to UTC.
+ *
+ * Every day and week in this app is a *UTC calendar day*, not an instant: the
+ * bucket starting at `2026-09-28T00:00:00Z` holds that day's whole traffic.
+ * Formatting it in a `UTC-11` device's zone yields "Sep 27", so the axis label
+ * contradicts the data it labels — and contradicts `formatDayLabel` on the same
+ * screen, which already compares in UTC. Instants (hourly buckets, a
+ * generation's `created_at`) stay on the local-zone formatters above, because
+ * those genuinely are moments.
+ */
+const UTC_DAY_FMT = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  timeZone: 'UTC',
+});
+const UTC_DAY_YEAR_FMT = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+  timeZone: 'UTC',
+});
+const LOCAL_DAY_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const LOCAL_DAY_YEAR_FMT = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
 });
 
 /** Axis label for a bucket, at a granularity-appropriate precision. */
@@ -164,7 +210,7 @@ export function formatBucketLabel(date: Date, granularity: TimeRange['granularit
       return TIME_FMT.format(date);
     case 'day':
     case 'week':
-      return DAY_FMT.format(date);
+      return UTC_DAY_FMT.format(date);
   }
 }
 
@@ -176,17 +222,38 @@ export function formatTimestamp(value: string | number | Date | null | undefined
   return FULL_FMT.format(date);
 }
 
-/** `Today`, `Yesterday`, `Mar 4`, or `Mar 4, 2024` if outside this year. */
+/**
+ * `Today`, `Yesterday`, `Mar 4`, or `Mar 4, 2024` if outside this year.
+ *
+ * The two overloads are not interchangeable. A **string** is a calendar date
+ * from the API (`"2026-09-27"`, from the `/activity` rollup): it is anchored to
+ * UTC midnight and rendered in UTC, because building a local-zone `Date` from
+ * it and formatting that shifted every row of the 30-day list one day
+ * backwards for anyone west of UTC. A **Date** is an instant and is rendered,
+ * and compared, in the device's zone.
+ */
 export function formatDayLabel(value: string | Date, now: Date = new Date()): string {
-  const date = value instanceof Date ? value : new Date(`${value}T00:00:00Z`);
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return '—';
+    const localToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (value.toDateString() === localToday.toDateString()) return 'Today';
+    if (value.toDateString() === new Date(localToday.getTime() - DAY_MS).toDateString()) {
+      return 'Yesterday';
+    }
+    return value.getFullYear() === localToday.getFullYear()
+      ? LOCAL_DAY_FMT.format(value)
+      : LOCAL_DAY_YEAR_FMT.format(value);
+  }
+
+  if (value === 'unknown') return '—';
+  const date = new Date(`${value}T00:00:00Z`);
   if (Number.isNaN(date.getTime())) return '—';
   const today = startOfUtcDay(now);
-  const dayMs = DAY_MS;
   if (date.getTime() === today.getTime()) return 'Today';
-  if (date.getTime() === today.getTime() - dayMs) return 'Yesterday';
+  if (date.getTime() === today.getTime() - DAY_MS) return 'Yesterday';
   return date.getUTCFullYear() === today.getUTCFullYear()
-    ? DAY_FMT.format(date)
-    : DAY_YEAR_FMT.format(date);
+    ? UTC_DAY_FMT.format(date)
+    : UTC_DAY_YEAR_FMT.format(date);
 }
 
 const RELATIVE_FMT = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
@@ -214,8 +281,12 @@ export function formatLastUpdated(
 
 /** `Mar 4 – Mar 11` or `Mar 4 – Apr 2, 2026` for a range header. */
 export function formatRangeLabel(start: Date, end: Date): string {
-  const sameYear = start.getFullYear() === end.getFullYear();
-  const left = DAY_FMT.format(start);
-  const right = sameYear ? DAY_FMT.format(end) : DAY_YEAR_FMT.format(end);
+  // Both ends of a range boundary are UTC calendar days, so both are rendered
+  // and compared in UTC — `getFullYear()` on a UTC-midnight instant in a
+  // negative-offset zone can read as the *previous* year and force the
+  // with-year form on a same-year range.
+  const sameYear = start.getUTCFullYear() === end.getUTCFullYear();
+  const left = UTC_DAY_FMT.format(start);
+  const right = sameYear ? UTC_DAY_FMT.format(end) : UTC_DAY_YEAR_FMT.format(end);
   return `${left} – ${right}`;
 }

@@ -1,0 +1,79 @@
+{
+  "cli": {
+    "version": ">= 12.0.0"
+  },
+  "build": {
+    "base": {
+      "node": "20.18.0",
+      "pnpm": "11.21.0"
+    },
+    "development": {
+      "extends": "base",
+      "distribution": "internal",
+      "env": {
+        "APP_VARIANT": "development"
+      },
+      "ios": {
+        "simulator": true,
+        "resourceClass": "medium"
+      },
+      "android": {
+        "buildType": "apk",
+        "withoutCredentials": true,
+        "resourceClass": "medium"
+      }
+    },
+    "preview": {
+      "extends": "base",
+      "distribution": "internal",
+      "env": {
+        "APP_VARIANT": "preview"
+      },
+      "ios": {
+        "resourceClass": "medium"
+      },
+      "android": {
+        "buildType": "apk",
+        "withoutCredentials": true,
+        "resourceClass": "medium"
+      }
+    },
+    "production": {
+      "extends": "base",
+      "autoIncrement": true,
+      "env": {
+        "APP_VARIANT": "production"
+      },
+      "ios": {
+        "resourceClass": "medium"
+      },
+      "android": {
+        "buildType": "app-bundle",
+        "resourceClass": "medium"
+      }
+    }
+  },
+  "submit": {
+    "production": {
+      "ios": {
+        "_comment": [
+          "Shell-variable expansion, not literals. The previous REPLACE_WITH_*",
+          "placeholders meant `eas submit` failed the moment it was run, and the",
+          "alternative — inlining real values — would have put an Apple ID and a",
+          "Team ID in a committed file. Set these in the EAS environment",
+          "(`eas env:create --environment production --name APPLE_ID --value ...`),",
+          "or export them in the shell that runs the submit. `.env*` and",
+          "*.xcconfig are gitignored for the same reason."
+        ],
+        "appleId": "$APPLE_ID",
+        "ascAppId": "$ASC_APP_ID",
+        "appleTeamId": "$APPLE_TEAM_ID",
+        "language": "en-US"
+      },
+      "android": {
+        "track": "internal",
+        "releaseStatus": "draft"
+      }
+    }
+  }
+}

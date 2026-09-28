@@ -42,13 +42,18 @@ export type Capability =
   | 'analytics.query'
   /** `GET/POST/PATCH/DELETE /api/v1/keys[/{hash}]`. Management only. */
   | 'keys.manage'
-  /** `GET /api/v1/byok` — bring-your-own-key credentials. Management only. */
-  | 'byok.manage'
-  /** `GET /api/v1/organization/members`. Management only. */
+  /**
+   * `GET /api/v1/organization/members`. Management only. The endpoint wrapper
+   * exists (`fetchOrganizationMembers`); no screen gates on it yet, so it
+   * unlocks nothing the user can reach today.
+   */
   | 'organization.members'
-  /** `GET /api/v1/workspaces`. Management only. */
-  | 'workspaces'
-  /** `POST /api/v1/chat/completions` — regular keys only. */
+  /**
+   * `POST /api/v1/chat/completions` — regular keys only. This is a property of
+   * the *credential*, not of the app: this app has no completions surface. It
+   * appears only in the Settings capability table, which is titled as a
+   * description of what the key can do on OpenRouter's API.
+   */
   | 'completions.send';
 
 const REGULAR: ReadonlySet<Capability> = new Set<Capability>([
@@ -58,6 +63,11 @@ const REGULAR: ReadonlySet<Capability> = new Set<Capability>([
   'completions.send',
 ]);
 
+/**
+ * Note what is *absent*: a Management key cannot run inference, so
+ * `completions.send` is not in this set even though it is in `REGULAR`. The
+ * two sets are not nested and the app must not imply otherwise.
+ */
 const MANAGEMENT: ReadonlySet<Capability> = new Set<Capability>([
   'key.introspect',
   'models.catalog',
@@ -66,9 +76,7 @@ const MANAGEMENT: ReadonlySet<Capability> = new Set<Capability>([
   'activity.rollup',
   'analytics.query',
   'keys.manage',
-  'byok.manage',
   'organization.members',
-  'workspaces',
 ]);
 
 /** No credential connected at all. */
@@ -84,8 +92,23 @@ export function can(tier: CredentialTier | null | undefined, capability: Capabil
   return capabilitiesFor(tier).has(capability);
 }
 
+/**
+ * Capabilities a `GatedState` can ever be rendered for: the ones whose absence
+ * is fixed by *upgrading the credential*. `key.introspect`, `models.catalog`
+ * and `generation.detail` work with any key, and `completions.send` is the
+ * mirror case — a Management key lacks it, and no screen would be fixed by
+ * asking for a Management key instead.
+ *
+ * Typing the record this way means a misspelled or newly-added capability is a
+ * compile error rather than a `GatedState` that silently renders nothing.
+ */
+export type GatedCapability = Exclude<
+  Capability,
+  'key.introspect' | 'models.catalog' | 'generation.detail' | 'completions.send'
+>;
+
 /** A short, screen-level summary of why a Management key is being asked for. */
-export const MANAGEMENT_REQUIRED_COPY: Record<string, { title: string; body: string }> = {
+export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; body: string }> = {
   'credits.balance': {
     title: 'Account balance needs a Management key',
     body: 'OpenRouter only exposes total credits and total spend to Management API keys. A regular key can see its own usage and limits, but not the account balance behind it.',
@@ -102,17 +125,9 @@ export const MANAGEMENT_REQUIRED_COPY: Record<string, { title: string; body: str
     title: 'Key management needs a Management key',
     body: 'Creating, editing and deleting API keys is the account-admin surface, which is exactly what a Management key is for.',
   },
-  'byok.manage': {
-    title: 'Bring-your-own-key needs a Management key',
-    body: 'BYOK credential records live on the account-admin surface.',
-  },
   'organization.members': {
     title: 'Members need a Management key',
     body: 'Organization membership is account-admin data.',
-  },
-  workspaces: {
-    title: 'Workspaces need a Management key',
-    body: 'Workspace listing and switching is account-admin data.',
   },
 };
 

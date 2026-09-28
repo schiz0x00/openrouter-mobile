@@ -1,0 +1,219 @@
+# Google Play — Data Safety form answers
+
+Status: ready to transcribe into Play Console → **App content → Data safety**.
+Every claim below was verified against the code on 2026-09-28. Sources are listed at the bottom.
+
+---
+
+## 0. Correction to the brief: there is no "credentials" data type
+
+The task asked for a "credentials" data type. **Google Play's Data safety form does not have one.**
+I pulled the current data-type table from Google's own help page
+(<https://support.google.com/googleplay/android-developer/answer/10787469>) and the complete set is:
+
+| Category | Data types |
+|---|---|
+| Location | Approximate location, Precise location |
+| **Personal info** | Name, Email address, **User IDs**, Address, Phone number, Race and ethnicity, Political or religious beliefs, Sexual orientation, Other info |
+| Financial info | User payment info, Purchase history, Credit score, Other financial info |
+| Health and fitness | Health info, Fitness info |
+| Messages | Emails, SMS or MMS, Other in-app messages |
+| Photos and videos | Photos, Videos |
+| Audio files | Voice or sound recordings, Music files, Other audio files |
+| Files and docs | Files and docs |
+| Calendar | Calendar events |
+| Contacts | Contacts |
+| App activity | App interactions, In-app search history, Installed apps, Other user-generated content, Other actions |
+| Web browsing | Web browsing history |
+| App info and performance | Crash logs, Diagnostics, Other app performance data |
+| **Device or other IDs** | Device or other IDs |
+
+There is no "Credentials", no "Passwords", and no "Sensitive info" category. Searching the page
+returns the word "credentials" exactly once, in an unrelated example about *verifying* credentials.
+
+**The correct declaration for this app is `Personal info → User IDs`**, whose definition is
+*"Identifiers that relate to an identifiable person. For example, an account ID, account number, or
+account name."* An OpenRouter API key is precisely that: the bearer form of the account's key
+identifier, and `GET /api/v1/key` resolves it to an account id. Do not invent a category, and do not
+reach for `Device or other IDs` — that category is for *hardware/app* identifiers (IMEI, GAID,
+installation IDs), which this app never touches.
+
+---
+
+## 1. What the code actually does (the audit this form is asserting)
+
+| Fact | Evidence |
+|---|---|
+| The only network destination is `https://openrouter.ai/api/v1` | `src/lib/api/client.ts:32` — `API_BASE_URL` is a hard-coded constant; no base-URL setting exists anywhere in `src/` |
+| The user's OpenRouter API key is sent there as a bearer token | `src/lib/api/client.ts:193`, `headers.Authorization = \`Bearer ${secret}\`` |
+| The key is stored in the Android Keystore | `src/lib/storage/vault.ts:140-147` — `expo-secure-store` `setItemAsync`, with `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` |
+| The Keystore entry is excluded from backup | `app.json` sets `configureAndroidBackup: true`; the plugin writes `secure_store_backup_rules.xml` / `secure_store_data_extraction_rules.xml`, both of which contain `<exclude domain="sharedpref" path="SecureStore"/>` |
+| Theme preference goes to AsyncStorage and stays on the device | `src/theme/ThemeProvider.tsx:32,63` — key `or.theme.v1`. Never transmitted. |
+| The credential *profile* (redacted label, tier, user id) goes to AsyncStorage | `src/lib/storage/vault.ts:154`, key `or.credentialProfile.v1`. Contains the **masked** key (`sk-or-v1-0e6f…1c96`) via `maskSecret`, never the raw secret, plus `creator_user_id` from `GET /api/v1/key`. That identifier is the "User ID" declared below. |
+| The raw key also lives in a module-level in-memory variable | `src/lib/storage/vault.ts` `memorySecret` — never serialised, cleared on disconnect and on credential change |
+| Nothing is logged | `grep -rn "console\." src/` returns **zero** matches outside tests; `no-console` is an ESLint error-grade guard across `src/` |
+| The Zustand credential store is not persisted | `src/state/credential.ts` — no `persist` middleware, no AsyncStorage backing |
+| There is no analytics, crash-reporting, or ad SDK | No such package in `package.json`; the 23 autolinked native modules are all Expo first-party UI/crypto modules |
+| The only external links open the system browser at openrouter.ai | `Linking.openURL(...)` in `connect.tsx`, `settings.tsx`, `activity.tsx`, `generation/[id].tsx` — these are open-web navigation, not an app-controlled webview |
+| OAuth/PKCE is implemented and tested but **not reachable from the UI** | `src/lib/auth/pkce.ts` — the module documents that no callback domain is available, so the Connect screen offers paste-a-key only. |
+
+### What this means for the form
+
+- **Collection exists**: Play defines *"Collect" = "transmitting data from your app off a user's
+  device."* The key is transmitted off the device. This counts.
+- **On-device data is out of scope**: Play states *"User data accessed by your app that is only
+  processed locally on the user's device and not sent off device does not need to be disclosed."*
+  The theme preference and the credential profile therefore need no declaration at all. Do **not**
+  declare them.
+- **Data fetched *from* OpenRouter is not collection.** The analytics payload is read, not
+  transmitted. Nothing you render is sent anywhere.
+
+---
+
+## 2. The answers
+
+### Section 1 — Overview
+**Q: Does your app collect or share any of the required user data types?**
+> **Yes**
+
+(You must answer Yes to continue; the key is transmitted off the device.)
+
+### Section 2 — Data types and purposes
+
+| Field | Answer |
+|---|---|
+| Data type | **Personal info → User IDs** |
+| Is this data collected? | **Yes** |
+| Is this data shared? | **Yes** — see the note below |
+| Purpose | **App functionality** |
+| Is collection optional or required? | **Required** |
+| Where is it stored, and for how long? | On the user's device in the Android Keystore (the key) and in app storage (the redacted label and account id), until the user deletes all local data, disconnects, or uninstalls. The copy held by OpenRouter is subject to OpenRouter's own retention. |
+| Data encryption in transit | **Yes** |
+| Can the user request deletion? | **No** — see *Note on the deletion question*. The app has an in-app wipe, but no developer-held account to delete on request. |
+
+Nothing else is ticked. Every other row — Location, Financial info, Health and fitness, Messages,
+Photos and videos, Audio files, Files and docs, Calendar, Contacts, App activity, Web browsing,
+App info and performance, Device or other IDs — is left blank.
+
+#### Note on the "shared" answer (make this call deliberately)
+
+OpenRouter is a third party relative to *you*, the Play developer, so on a plain reading of
+*"Sharing refers to transferring user data collected from your app to a third party"* the key **is**
+shared. There is a counter-argument — Play exempts *"User-initiated action… where the user
+reasonably expects the data to be shared"* — and a user pasting their OpenRouter key into an
+OpenRouter client does reasonably expect exactly that.
+
+**Recommendation: answer Yes.** Over-declaring is never a policy violation; a mismatched
+declaration is (see *User Data policy*: *"Don't under-declare"*). Declaring Yes also forces the
+privacy policy to name OpenRouter as a recipient, which it must do anyway. If the publisher
+documents OpenRouter in the privacy policy as a processor acting on the user's instruction, the
+"user-initiated action" exemption becomes a defensible alternative — but make that call on the
+record, not by omission.
+
+If you do answer Yes, the "shared with" field should name **OpenRouter** as the third party.
+
+#### Note on "required" vs "optional"
+
+The app *is* usable without a credential — it falls back to the public model catalogue. But Play
+says: *"If your app's primary functionality requires the data type, you should declare that data as
+'required'."* The app's primary functionality is showing **your** OpenRouter balance, spend,
+per-model analytics and key inventory. Without a key there is no such thing. **Required** is the
+honest answer.
+
+### Section 3 — Data handling and security
+
+| Question | Answer | Why |
+|---|---|---|
+| **Is the data encrypted in transit?** | **Yes** | Every request goes to `https://openrouter.ai` over TLS. There is no `http://` endpoint and no cleartext fallback anywhere in `src/`. |
+| **Do you provide a way for users to request that their data be deleted?** | **No** | Read this one carefully — see below. |
+| Have you committed to follow the Play Families Policy? | **No** | The app is not directed at children (target audience: 18 and over). See `play-content-rating.md`. |
+| Has your app been independently validated against a global security standard (MASA)? | **No** | Optional and paid. Nothing to claim. |
+| Do you offer the UPI badge? | **No** | Not applicable. |
+
+#### Note on the deletion question
+
+The app has two in-app controls that delete local data. **Settings → Privacy → Delete all
+local data** is the complete wipe — keychain entry, every `or.*` app-storage key, and the
+query and mutation caches (`clearAllLocalData()` in `src/lib/storage/clearAll.ts`), reporting
+per-surface success. **Settings → Disconnect** is the narrower one: the keychain entry and the
+cached profile (`clearCredential()` in `src/lib/storage/vault.ts`). Neither is in the DATA
+section of the Settings screen; DATA holds "Refresh account data".
+
+Both are *deleting local data*, not a *deletion request mechanism*, and neither can reach the
+copy OpenRouter holds — the app has no account with the developer to delete.
+
+**Answer No.** The app holds no user accounts and no server-side data, so there is nothing for the
+developer to delete on request. The privacy policy says so in plain words and points the user at
+`openrouter.ai/settings/keys` to revoke a key, which is the only real deletion path. (The
+Settings screen already links there.) This is a genuine judgement call, not an oversight: the
+control exists and is stronger than most apps that answer Yes.
+
+### Section 4 — Prominent disclosure and consent (what must be true in the app, not just here)
+
+Play's User Data policy requires a prominent in-app disclosure *before* the data leaves the device,
+where "prominent" means it is in normal app usage and not buried in a menu or a privacy policy.
+
+The app satisfies this: `src/app/connect.tsx` is a dedicated, first-run screen that states, before
+the key is entered, exactly what the key is, where it will be sent, and what it can do (including
+an explicit warning that a Management key can create and delete every key on the account). The
+pasting of the key is the affirmative action. Keep that screen text intact — it is a policy
+artifact, not decoration.
+
+**This form and the Apple App Privacy label now agree.** An earlier draft of this file answered
+"Collected: Yes, Shared: Yes" while `privacy-nutrition-label.md` answered "No data collected".
+Both are defensible readings of two different definitions, but two store declarations from one
+codebase that contradict each other are a worse position than either alone. The Apple label has
+been brought round to this form's answer — one data type, app functionality, not tracking — and
+the privacy policy and review notes were updated with it. **Re-answer both together if the app's
+network behaviour ever changes.**
+
+---
+
+## 3. The privacy policy URL you must supply
+
+The Data safety form cannot be completed without a live privacy policy URL, and the **store listing
+requires one regardless of data handling** (Google: *"even apps that do not access any personal or
+sensitive user data must still submit a privacy policy"*). It must be publicly reachable at an
+active HTTPS URL, must be specific to this app, and must name the parties data is shared with —
+i.e. OpenRouter.
+
+The app currently has **no in-app privacy-policy link and no `app.json` link** pointing to one. That
+is a gap, tracked separately from this form. It is not strictly blocking if the target audience is
+18+ and the build requests no sensitive permissions (see `android-permissions.md`), but it is the
+first thing a reviewer looks for.
+
+---
+
+## 4. Checklist before you hit Save
+
+- [ ] `Personal info → User IDs` is the **only** data type ticked.
+- [ ] **Collected: Yes**, **Shared: Yes**, **Purpose: App functionality**, **Required**.
+- [ ] Third party named under sharing: **OpenRouter**.
+- [ ] Theme preference and credential profile are **not** declared (on-device only).
+- [ ] No `Device or other IDs` — no advertising ID, no installation ID, no IMEI is read anywhere.
+- [ ] No `App activity` — the app reads analytics *from* OpenRouter; it does not send usage anywhere.
+- [ ] **Encryption in transit: Yes.**
+- [ ] **Deletion request mechanism: No**, and the privacy policy explains why.
+- [ ] Families Policy badge: No. MASA badge: No. UPI badge: No.
+- [ ] Re-answer this form whenever the code changes its network behaviour. It is a standing
+      declaration, and Play treats drift from it as a policy violation.
+
+---
+
+## Sources
+
+Retrieved 2026-09-28 by direct HTTP (the WebFetch tool was unavailable; pages were fetched and
+text-extracted locally).
+
+- Data safety form, data types, collection/sharing/ephemeral definitions, encryption in transit,
+  deletion mechanism, security practices —
+  <https://support.google.com/googleplay/android-developer/answer/10787469>
+- App content page, privacy policy requirement (including the "even apps that access no personal or
+  sensitive user data must still submit a privacy policy" line) —
+  <https://support.google.com/googleplay/android-developer/answer/9859455>
+- User Data policy: prominent disclosure and consent, account deletion, security measures —
+  <https://support.google.com/googleplay/android-developer/answer/10144311>
+- Permissions and APIs that Access Sensitive Information (restricted permissions) —
+  <https://support.google.com/googleplay/android-developer/answer/16558241>
+- Target API level requirement —
+  <https://developer.android.com/google/play/requirements/target-sdk>

@@ -208,7 +208,17 @@ export function Segmented<T extends string>({
             accessibilityLabel={option.label}
             style={{
               flex: 1,
-              height: 32,
+              // 44pt, the house minimum for every interactive control. This is
+              // the app's primary range picker, so a 32pt segment means a user
+              // aiming at "30d" has a good chance of landing on a neighbour and
+              // silently re-querying a different window. `minHeight` rather
+              // than `height` so a longer label or a larger Dynamic Type
+              // setting grows the target instead of clipping it.
+              //
+              // `hitSlop` would *not* work here: a Pressable's touch area never
+              // extends past its parent, and the track is only 36pt tall, so a
+              // vertical hitSlop would be clipped back to the track.
+              minHeight: 44,
               alignItems: 'center',
               justifyContent: 'center',
               borderRadius: theme.radius.xs,

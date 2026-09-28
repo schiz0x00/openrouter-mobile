@@ -55,16 +55,23 @@ export function Button({
   const colors = palette[variant];
 
   const dimensions: Record<ButtonSize, { height: number; px: number }> = {
-    // 44pt is Apple's minimum comfortable touch target; nothing goes below it.
+    // md and lg meet the 44pt touch minimum outright. sm renders at 36pt for
+    // inline and secondary actions beside body text, and is brought up to a
+    // 44pt *effective* target by the `hitSlop` below — the same trick
+    // `IconButton` uses. The visual box stays 36pt because the four sm call
+    // sites (connect footer, key detail, keys sheet, GatedState) depend on the
+    // compact inline rhythm, and 44pt would visibly break it.
     sm: { height: 36, px: theme.spacing.md },
     md: { height: 44, px: theme.spacing.lg },
     lg: { height: 52, px: theme.spacing.xl },
   };
   const sizeStyle = dimensions[size];
+  const hitSlop = Math.max(0, Math.round((44 - sizeStyle.height) / 2));
 
   return (
     <Pressable
       testID={testID}
+      hitSlop={hitSlop}
       onPress={() => {
         if (isDisabled) return;
         void (variant === 'destructive' ? haptics.warning() : haptics.light());

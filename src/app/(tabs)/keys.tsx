@@ -23,7 +23,7 @@
 
 import * as Clipboard from 'expo-clipboard';
 import { router } from 'expo-router';
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Linking,
@@ -63,7 +63,7 @@ import type { ApiKey, CreatedApiKey } from '../../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent } from '../../lib/format/numbers';
 import { useCan, useCredentialTier } from '../../state/credential';
-import { haptics, useTheme } from '../../theme/ThemeProvider';
+import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import type { Theme } from '../../theme/tokens';
 
 /* --------------------------------------------------------------- helpers -- */
@@ -138,7 +138,12 @@ function capPercent(used: number | null): string {
  */
 function sortBySpend(keys: ApiKey[]): ApiKey[] {
   return [...keys].sort((a, b) => {
-    if (b.usage !== a.usage) return b.usage - a.usage;
+    // Unreported usage sorts last rather than first: `null` is unavailable,
+    // not "spent the least", and ranking it as zero puts the keys we know
+    // nothing about at the top of a spend-sorted list.
+    const au = a.usage ?? Number.NEGATIVE_INFINITY;
+    const bu = b.usage ?? Number.NEGATIVE_INFINITY;
+    if (bu !== au) return bu - au;
     const at = a.created_at ? Date.parse(a.created_at) : Number.POSITIVE_INFINITY;
     const bt = b.created_at ? Date.parse(b.created_at) : Number.POSITIVE_INFINITY;
     return (
@@ -160,6 +165,10 @@ function KeyRow({ apiKey, onPress }: { apiKey: ApiKey; onPress: () => void }) {
   const used = capUsed(apiKey);
   const isDisabledKey = apiKey.disabled === true;
   const uncapped = apiKey.limit === null;
+  // Without a hash there is no detail screen to open, so the row must not
+  // present itself as one. A `Pressable` whose handler returns immediately is
+  // a dead control: it looks live, it takes the tap, and nothing happens.
+  const manageable = typeof apiKey.hash === 'string' && apiKey.hash.length > 0;
 
   const a11y = [
     displayName(apiKey),
@@ -167,20 +176,20 @@ function KeyRow({ apiKey, onPress }: { apiKey: ApiKey; onPress: () => void }) {
     `${formatMoney(apiKey.usage)} spent`,
     uncapped ? 'no spend cap' : `${capPercent(used)} of a ${formatMoney(apiKey.limit)} cap`,
     `created ${formatTimestamp(apiKey.created_at)}`,
+    manageable ? null : 'not manageable in this app',
   ]
     .filter(Boolean)
     .join(', ');
 
-  return (
-    <PressableCard
-      onPress={onPress}
-      accessibilityLabel={a11y}
-      accessibilityHint="Opens this key's details, where it can be edited or deleted"
-      style={{ opacity: isDisabledKey ? 0.72 : 1 }}
-    >
+  const row = (
+    <>
       <ListRow
         title={displayName(apiKey)}
-        subtitle={`${apiKey.label ?? 'No label'} · ${formatTimestamp(apiKey.created_at)}`}
+        subtitle={
+          manageable
+            ? `${apiKey.label ?? 'No label'} · ${formatTimestamp(apiKey.created_at)}`
+            : 'Manage this key at openrouter.ai/settings/keys'
+        }
         value={formatMoney(apiKey.usage)}
         detail={uncapped ? 'Uncapped' : `${capPercent(used)} of cap`}
         valueTone={isDisabledKey ? 'disabled' : 'primary'}
@@ -200,6 +209,27 @@ function KeyRow({ apiKey, onPress }: { apiKey: ApiKey; onPress: () => void }) {
       >
         <ProgressMeter value={used} tone={meterTone(used)} caption={meterCaption(apiKey)} />
       </View>
+    </>
+  );
+
+  if (!manageable) {
+    return (
+      <Surface level="base" style={{ opacity: isDisabledKey ? 0.72 : 1 }}>
+        <View accessible accessibilityLabel={a11y}>
+          {row}
+        </View>
+      </Surface>
+    );
+  }
+
+  return (
+    <PressableCard
+      onPress={onPress}
+      accessibilityLabel={a11y}
+      accessibilityHint="Opens this key's details, where it can be edited or deleted"
+      style={{ opacity: isDisabledKey ? 0.72 : 1 }}
+    >
+      {row}
     </PressableCard>
   );
 }
@@ -249,32 +279,42 @@ function Notice({
 function Sheet({
   visible,
   onRequestClose,
+  dismissible = true,
   title,
   subtitle,
   children,
 }: {
   visible: boolean;
   onRequestClose: () => void;
+  /**
+   * When false the scrim, the X and the Android back button stop dismissing.
+   * Used while a `POST /keys` is in flight, where a dismissal would drop the
+   * only copy of the raw key with the server-side key still created.
+   */
+  dismissible?: boolean;
   title: string;
   subtitle?: string;
   children: React.ReactNode;
 }) {
   const theme = useTheme();
+  const reduceMotion = useReduceMotion();
 
   return (
     <Modal
       visible={visible}
       transparent
-      animationType="slide"
+      animationType={reduceMotion ? 'none' : 'slide'}
       statusBarTranslucent
-      onRequestClose={onRequestClose}
+      onRequestClose={dismissible ? onRequestClose : () => {}}
     >
       <View style={styles.sheetRoot}>
         <Pressable
           style={[StyleSheet.absoluteFill, { backgroundColor: theme.colors.scrim }]}
-          onPress={onRequestClose}
+          onPress={dismissible ? onRequestClose : undefined}
           accessibilityRole="button"
           accessibilityLabel="Close"
+          accessibilityState={{ disabled: !dismissible }}
+          disabled={!dismissible}
         />
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -395,6 +435,16 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // `resetForm` clears the timer on the normal dismissal path, but this sheet
+  // is mounted for the lifetime of the tab, so leaving the tab with the timer
+  // still armed would fire it at a component that is going away.
+  useEffect(
+    () => () => {
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+    },
+    []
+  );
+
   const parsedCap = useMemo(() => {
     const cleaned = capText.replace(/[^0-9.]/g, '');
     if (cleaned === '') return null;
@@ -426,6 +476,15 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   }, []);
 
   const handleClose = useCallback(() => {
+    // A `POST /keys` in flight is the only unrepeatable operation in the app:
+    // the raw key comes back exactly once. Closing now would drop that response
+    // on the floor with the server-side key already created, leaving a live
+    // credential nobody has ever seen. Every dismissal path — scrim, X, the
+    // Cancel button, the Android back button — funnels through here, so one
+    // guard covers all of them. `isPending` flips false on success or error, and
+    // at that point the sheet is showing the key or the error, and closing is
+    // safe again.
+    if (createKey.isPending) return;
     // The secret dies with the sheet. It was never written anywhere else.
     resetForm();
     // …except in the mutation cache. `POST /keys` returns the only copy of the
@@ -475,6 +534,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     <Sheet
       visible={visible}
       onRequestClose={handleClose}
+      dismissible={!createKey.isPending}
       title={created ? 'Your new key' : 'Create a key'}
       subtitle={
         created
@@ -504,8 +564,15 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="off"
+                importantForAutofill="no"
                 spellCheck={false}
-                textContentType="password"
+                // Explicit "none", not the absence of a value: RN only falls
+                // back to `autoComplete`'s mapping when `textContentType` is
+                // null/undefined, and `autoComplete` is Android-only. Left as
+                // "password" on iOS this offers to write the raw key into the
+                // user's iCloud Keychain, which is exactly the copy-outside-
+                // the-app the app's own privacy copy denies exists.
+                textContentType="none"
                 accessibilityLabel="The new API key"
                 accessibilityHint="Hidden. Activate the show or hide button to read it."
                 style={[
@@ -657,7 +724,9 @@ export default function KeysScreen() {
   const [creating, setCreating] = useState(false);
 
   const keys = useMemo(() => (query.data ? sortBySpend(query.data) : []), [query.data]);
-  const totalSpend = useMemo(() => keys.reduce((sum, key) => sum + key.usage, 0), [keys]);
+  // A key that reported no usage contributes nothing to a *sum*; the list
+  // itself renders a dash for it via `formatMoney(null)`.
+  const totalSpend = useMemo(() => keys.reduce((sum, key) => sum + (key.usage ?? 0), 0), [keys]);
   const uncappedCount = useMemo(() => keys.filter((key) => key.limit === null).length, [keys]);
   const disabledCount = useMemo(() => keys.filter((key) => key.disabled === true).length, [keys]);
 
@@ -745,6 +814,8 @@ export default function KeysScreen() {
                 if (!key.hash) return;
                 router.push({ pathname: '/key/[hash]', params: { hash: key.hash } });
               }}
+              // The row is a plain surface when there is no hash to open; the
+              // handler above is then unreachable by construction.
             />
           ))}
         </Section>

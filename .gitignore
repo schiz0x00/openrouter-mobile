@@ -15,3 +15,14 @@ coverage/
 *.orig.*
 /ios
 /android
+
+# Local workflow harness output. Not part of the app, and formatting or
+# committing it would add tooling noise to every review.
+.gauntlet-compliance.js
+
+# Credentials. eas.json references $APPLE_ID / $ASC_APP_ID / $APPLE_TEAM_ID
+# rather than inlining them; this keeps a stray local export out of git.
+.env
+.env.*
+*.xcconfig
+!default.xcconfig

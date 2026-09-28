@@ -1,0 +1,287 @@
+/**
+ * Time-series construction.
+ *
+ * The failures here were all invisible on a hand-aligned fixture and only
+ * appeared on a real one: a range whose start is not already on the bucket
+ * grid made every server bucket miss the lookup, so 24H and 90D rendered a flat
+ * zero line and "$0.00" on an account with a full day of traffic. The tests
+ * below deliberately use an *off-boundary* clock, which is what exposed it.
+ */
+
+import { buildTimeRange, fillTimeBuckets, RANGE_OPTIONS, type RangeKey } from '../../format/dates';
+import { buildTimeSeries } from '../series';
+import { readNumber } from '../rows';
+import { summarizeBalance } from '../summary';
+
+/** A "now" deliberately off every bucket boundary: 14:37:00Z on a Monday. */
+const NOW = new Date('2026-09-28T14:37:00.000Z');
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const WEEK_MS = 7 * DAY_MS;
+
+/**
+ * One unit per bucket across a range, the way the server would return it if
+ * every bucket had a single unit of the metric in it.
+ */
+function hourlyRows(range: ReturnType<typeof buildTimeRange>): Record<string, unknown>[] {
+  const rows: Record<string, unknown>[] = [];
+  for (let t = range.start.getTime(); t < range.end.getTime(); t += HOUR_MS) {
+    rows.push({ date__hour: new Date(t).toISOString(), total_usage: 1 });
+  }
+  return rows;
+}
+
+function weeklyRows(range: ReturnType<typeof buildTimeRange>): Record<string, unknown>[] {
+  const rows: Record<string, unknown>[] = [];
+  for (let t = range.start.getTime(); t < range.end.getTime(); t += WEEK_MS) {
+    rows.push({ date__week: new Date(t).toISOString(), total_usage: 1 });
+  }
+  return rows;
+}
+
+describe('buildTimeRange: the window is grid-aligned', () => {
+  it.each(RANGE_OPTIONS.map((o) => o.key))(
+    'produces a start already on the %s bucket grid',
+    (key: RangeKey) => {
+      const range = buildTimeRange(key, NOW);
+      const step =
+        range.granularity === 'hour' ? HOUR_MS : range.granularity === 'day' ? DAY_MS : WEEK_MS;
+      // A start off the grid is the whole defect: the emit loop and the row
+      // lookup then walk two different sequences and nothing ever matches.
+      expect(range.start.getTime() % step).toBe(0);
+      expect(range.end.getTime()).toBeLessThanOrEqual(NOW.getTime());
+    }
+  );
+
+  it('excludes the in-progress UTC day from the day ranges', () => {
+    // 7d yields exactly seven complete days, not eight with a half-finished
+    // one at the right that reads as a spend cliff.
+    const range = buildTimeRange('7d', NOW);
+    expect(range.end.getTime()).toBe(new Date('2026-09-28T00:00:00.000Z').getTime());
+    const buckets = (range.end.getTime() - range.start.getTime()) / DAY_MS;
+    expect(buckets).toBe(7);
+  });
+
+  it('ends 90d on the start of the current week', () => {
+    const range = buildTimeRange('90d', NOW);
+    expect(range.end.getTime() % WEEK_MS).toBe(0);
+    expect(range.end.getTime()).toBeLessThanOrEqual(NOW.getTime());
+  });
+});
+
+describe('buildTimeSeries: the grid and the lookup share an anchor', () => {
+  it('reads every hour bucket of a 24h range at an off-boundary clock', () => {
+    const range = buildTimeRange('24h', NOW);
+    const series = buildTimeSeries(hourlyRows(range), {
+      valueColumn: 'total_usage',
+      range,
+    });
+    expect(series.total).toBeGreaterThan(0);
+    for (const point of series.points) {
+      expect(point.t % HOUR_MS).toBe(0);
+    }
+  });
+
+  it('reads every week bucket of a 90d range at an off-boundary clock', () => {
+    const range = buildTimeRange('90d', NOW);
+    const series = buildTimeSeries(weeklyRows(range), {
+      valueColumn: 'total_usage',
+      range,
+    });
+    expect(series.total).toBeGreaterThan(0);
+    for (const point of series.points) {
+      expect(point.t % WEEK_MS).toBe(0);
+    }
+  });
+
+  it('drops the trailing partial bucket rather than plotting a spend cliff', () => {
+    // The guard used to be value-based (`last.v === 0`), which kept exactly
+    // the bucket it existed to suppress whenever that bucket carried spend —
+    // which is the interesting case.
+    const range = buildTimeRange('24h', NOW);
+    const series = buildTimeSeries(hourlyRows(range), {
+      valueColumn: 'total_usage',
+      range,
+    });
+    const last = series.points[series.points.length - 1];
+    expect(last).toBeDefined();
+    if (last) {
+      expect(last.t + HOUR_MS).toBeLessThanOrEqual(range.end.getTime());
+    }
+  });
+});
+
+describe('fillTimeBuckets', () => {
+  it('walks the same grid the rows are keyed on, whatever the start is', () => {
+    // Deliberately unaligned. The old epoch-anchored snap keyed every row on
+    // a boundary the emit loop never visited, so the whole series read zero.
+    // Anchoring the lookup to `start` instead means the 15:00 row lands in the
+    // 14:37 bucket that covers it, and the next bucket is empty.
+    const start = new Date('2026-09-28T14:37:00.000Z');
+    const end = new Date(start.getTime() + 4 * HOUR_MS);
+    const filled = fillTimeBuckets(start, end, 'hour', [
+      { bucketStart: new Date('2026-09-28T15:00:00.000Z'), value: 7 },
+    ]);
+    expect(filled).toHaveLength(4);
+    expect(filled[0]?.value).toBe(7);
+    expect(filled[1]?.value).toBe(0);
+    // Every emitted instant is the start plus a whole number of steps.
+    for (const bucket of filled) {
+      expect((bucket.bucketStart.getTime() - start.getTime()) % HOUR_MS).toBe(0);
+    }
+  });
+
+  it('lands a row that begins slightly before the start in the first bucket', () => {
+    const start = new Date('2026-09-28T14:00:00.000Z');
+    const end = new Date(start.getTime() + 2 * HOUR_MS);
+    const filled = fillTimeBuckets(start, end, 'hour', [
+      { bucketStart: new Date(start.getTime() - 60_000), value: 3 },
+    ]);
+    expect(filled[0]?.value).toBe(3);
+  });
+});
+
+describe('Series: unavailable is not zero', () => {
+  it('reports hasValue false when the column is absent entirely', () => {
+    // `/analytics/query` omits a metric it has no data for. Every point reads
+    // 0, and without a presence flag the UI renders a confident "0 ms" for an
+    // account that simply does not report latency.
+    const range = buildTimeRange('7d', NOW);
+    const series = buildTimeSeries(hourlyRows(range), { valueColumn: 'avg_latency', range });
+    expect(series.total).toBe(0);
+    expect(series.hasValue).toBe(false);
+  });
+
+  it('reports hasValue true when the column is present and zero', () => {
+    const range = buildTimeRange('7d', NOW);
+    const series = buildTimeSeries(
+      hourlyRows(range).map((r) => ({ ...r, avg_latency: 0 })),
+      { valueColumn: 'avg_latency', range }
+    );
+    expect(series.hasValue).toBe(true);
+  });
+
+  it('does not claim a value from a row it could not place on the axis', () => {
+    const range = buildTimeRange('7d', NOW);
+    const series = buildTimeSeries([{ date__day: 'not-a-date', avg_latency: 1200 }], {
+      valueColumn: 'avg_latency',
+      range,
+    });
+    expect(series.hasValue).toBe(false);
+  });
+});
+
+describe('Series: the rate metric is weighted, not averaged twice', () => {
+  it('weights per-bucket averages by their request counts', () => {
+    // Day 1: one request at 5,000 ms. Day 2: 1,000 requests at 100 ms.
+    // The unweighted mean-of-means reads ~2,550 ms; the account's actual
+    // average latency is ~135 ms. A 19x overstatement on a headline number.
+    const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
+    const rows = [
+      { date__day: '2026-09-01T00:00:00.000Z', avg_latency: 5000, request_count: 1 },
+      { date__day: '2026-09-02T00:00:00.000Z', avg_latency: 100, request_count: 1000 },
+    ];
+    const series = buildTimeSeries(rows, {
+      valueColumn: 'avg_latency',
+      weightColumn: 'request_count',
+      range,
+    });
+    expect(series.weightedMean).toBeCloseTo((5000 * 1 + 100 * 1000) / 1001, 5);
+    // The unweighted mean is retained, and is genuinely a different quantity.
+    expect(series.mean).not.toBeCloseTo(series.weightedMean ?? 0, 1);
+  });
+
+  it('weights inside a bucket before summing it', () => {
+    // Two rows in one bucket: a sum of two averages is not an average.
+    const range = buildTimeRange('7d', new Date('2026-09-02T00:00:00.000Z'));
+    const rows = [
+      { date__day: '2026-09-01T00:00:00.000Z', avg_latency: 1000, request_count: 1 },
+      { date__day: '2026-09-01T00:00:00.000Z', avg_latency: 100, request_count: 9 },
+    ];
+    const series = buildTimeSeries(rows, {
+      valueColumn: 'avg_latency',
+      weightColumn: 'request_count',
+      range,
+    });
+    // (1000 ms x 1 request + 100 ms x 9 requests) / 10 requests.
+    expect(series.weightedMean).toBeCloseTo(190, 5);
+  });
+
+  it('is null, not zero, when no weight was reported', () => {
+    const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
+    const series = buildTimeSeries([{ date__day: '2026-09-01T00:00:00.000Z', avg_latency: 250 }], {
+      valueColumn: 'avg_latency',
+      range,
+    });
+    // An account with no requests has no average latency. Zero is a
+    // measurement; this is the absence of one.
+    expect(series.weightedMean).toBeNull();
+  });
+});
+
+describe('readNumber', () => {
+  it('treats a whitespace-only cell as absent, like readString does', () => {
+    // `Number('  ')` is 0, so a blank cell used to become a real measurement
+    // while readString correctly called the same cell empty.
+    expect(readNumber({ total_usage: '   ' }, 'total_usage')).toBeNull();
+    expect(readNumber({ total_usage: '' }, 'total_usage')).toBeNull();
+    expect(readNumber({ total_usage: ' 1.5 ' }, 'total_usage')).toBe(1.5);
+  });
+});
+
+describe('summarizeBalance', () => {
+  /**
+   * The hero figure on the Overview tab. It used to coerce both sides with
+   * `?? 0`, so an account whose `/credits` response simply omitted
+   * `total_usage` rendered "$0.00 of $100.00 used" and a full remaining-balance
+   * meter — a confident zero for a quantity nobody reported, on the one number
+   * the app leads with.
+   */
+  it('computes the difference when both sides are reported', () => {
+    const balance = summarizeBalance({ total_credits: 100, total_usage: 37.5 });
+    expect(balance.purchased).toBe(100);
+    expect(balance.used).toBe(37.5);
+    expect(balance.remaining).toBe(62.5);
+    expect(balance.utilisation).toBeCloseTo(0.375, 10);
+  });
+
+  it('keeps an unreported side absent rather than inventing a zero', () => {
+    const noUsage = summarizeBalance({ total_credits: 100, total_usage: null });
+    expect(noUsage.used).toBeNull();
+    // A difference needs two figures. Reporting $100 remaining would be a
+    // claim that nothing was ever spent.
+    expect(noUsage.remaining).toBeNull();
+    expect(noUsage.utilisation).toBeNull();
+    expect(noUsage.isEmpty).toBe(false);
+  });
+
+  it('does not compute a remaining balance from one reported side', () => {
+    const balance = summarizeBalance({ total_credits: null, total_usage: 12 });
+    expect(balance.purchased).toBeNull();
+    expect(balance.used).toBe(12);
+    expect(balance.remaining).toBeNull();
+    expect(balance.utilisation).toBeNull();
+  });
+
+  it('reports a genuine zero as a measurement, not as an absence', () => {
+    const balance = summarizeBalance({ total_credits: 100, total_usage: 0 });
+    expect(balance.used).toBe(0);
+    expect(balance.remaining).toBe(100);
+    expect(balance.utilisation).toBe(0);
+  });
+
+  it('floors a negative server-side sign change rather than showing it', () => {
+    const balance = summarizeBalance({ total_credits: 100, total_usage: -5 });
+    expect(balance.used).toBe(0);
+    expect(balance.remaining).toBe(100);
+  });
+
+  it('treats an absent response as empty with every figure unavailable', () => {
+    for (const input of [null, undefined]) {
+      const balance = summarizeBalance(input);
+      expect(balance.isEmpty).toBe(true);
+      expect(balance.remaining).toBeNull();
+      expect(balance.utilisation).toBeNull();
+    }
+  });
+});

@@ -31,7 +31,7 @@ import Animated, {
 } from 'react-native-reanimated';
 
 import type { ApiError } from '../../lib/api/errors';
-import { MANAGEMENT_REQUIRED_COPY } from '../../lib/api/capabilities';
+import { MANAGEMENT_REQUIRED_COPY, type GatedCapability } from '../../lib/api/capabilities';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Button } from './Button';
 import { Surface } from './GlassSurface';
@@ -138,7 +138,11 @@ export function LoadingState({
 }) {
   const theme = useTheme();
   return (
-    <View style={[styles.centered, fill ? styles.fill : null]} accessibilityLabel={label} accessible>
+    <View
+      style={[styles.centered, fill ? styles.fill : null]}
+      accessibilityLabel={label}
+      accessible
+    >
       <ActivityIndicator color={theme.colors.accent} />
       <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
         {label}
@@ -259,11 +263,19 @@ export function GatedState({
   onRequestManagementKey,
   style,
 }: {
-  capability: keyof typeof MANAGEMENT_REQUIRED_COPY;
+  /**
+   * Typed as the *gated* subset, so a capability no regular key has and no
+   * `GatedState` copy exists for is a compile error at the call site rather
+   * than a component that renders `null`.
+   */
+  capability: GatedCapability;
   onRequestManagementKey?: () => void;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
+  // Total by construction: `GatedCapability` is derived from the record's own
+  // keys. The guard stays as a runtime backstop rather than a cast, so a
+  // caller that reaches this through `any` still gets a real state.
   const copy = MANAGEMENT_REQUIRED_COPY[capability];
   if (!copy) return null;
 

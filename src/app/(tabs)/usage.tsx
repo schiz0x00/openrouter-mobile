@@ -130,7 +130,8 @@ const METRIC_DEFS: Record<MetricKey, MetricDef> = {
     candidates: ['avg_latency', 'latency'],
     format: (v) => formatDuration(v),
     aggregate: 'mean',
-    explain: 'Mean time to a result in each bucket. An average, not a total.',
+    explain:
+      'Average time to a result, weighted by how many requests each bucket held. An average, not a total.',
   },
 };
 
@@ -139,6 +140,15 @@ const METRIC_OPTIONS: readonly { value: MetricKey; label: string }[] = (
 ).map((key) => ({ value: key, label: METRIC_DEFS[key].label }));
 
 const RANGE_SEGMENTS = RANGE_OPTIONS.map((r) => ({ value: r.key, label: r.shortLabel }));
+
+/**
+ * Bars drawn before `buildRanked` folds the remainder into a single "N more"
+ * row. That collapsed row is what makes the bars' shares add up to 100%, so a
+ * renderer that caps at `BAR_LIMIT` silently drops the honest total and shows
+ * bars summing to less than the period. Every call site therefore passes
+ * `maxRows={BAR_LIMIT + 1}`.
+ */
+const BAR_LIMIT = 8;
 
 /**
  * `/analytics/meta` calls the per-key dimension `api_key_id` — and filters on it
@@ -254,9 +264,15 @@ export default function UsageScreen() {
 
   /* ------------------------------------------------------------- queries -- */
 
+  // `timeRange` — not `range` — is passed to every query. Passing the key made
+  // the hook build its *own* range with `new Date()`, so the window the
+  // server was asked about and the window `buildTimeSeries` zero-fills drifted
+  // apart by the elapsed milliseconds on every range change, and on every
+  // refetch. One frozen object, used by both, is the fix.
   const seriesQuery = useAnalytics({
     tier,
     range,
+    timeRange,
     metrics: seriesMetrics,
     enabled: canQuery,
     limit: 2000,
@@ -265,6 +281,7 @@ export default function UsageScreen() {
   const modelQuery = useAnalytics({
     tier,
     range,
+    timeRange,
     metrics: [columns.spend, columns.requests, columns.tokens],
     dimensions: [DIMENSIONS.model],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
@@ -275,6 +292,7 @@ export default function UsageScreen() {
   const providerQuery = useAnalytics({
     tier,
     range,
+    timeRange,
     metrics: [columns.spend, columns.requests],
     dimensions: [DIMENSIONS.provider],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
@@ -285,6 +303,7 @@ export default function UsageScreen() {
   const keyQuery = useAnalytics({
     tier,
     range,
+    timeRange,
     metrics: [columns.spend, columns.requests],
     dimensions: [API_KEY_DIMENSION],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
@@ -316,9 +335,25 @@ export default function UsageScreen() {
   const metricColumn = columns[metric];
 
   const series = useMemo(
-    () => buildTimeSeries(seriesRows, { valueColumn: metricColumn, range: timeRange }),
-    [seriesRows, metricColumn, timeRange]
+    () =>
+      buildTimeSeries(seriesRows, {
+        valueColumn: metricColumn,
+        range: timeRange,
+        // Only a *rate* metric needs weighting; for a total the weight would
+        // be 1 anyway, and this keeps the additive path untouched.
+        weightColumn:
+          def.aggregate === 'mean' && columns.requests.length > 0 ? columns.requests : undefined,
+      }),
+    [seriesRows, metricColumn, timeRange, def.aggregate, columns.requests]
   );
+
+  /*
+   * See the note on Overview: the chart memoises its path, its accessibility
+   * summary and its pan gesture on these two arrays, and inline `.map()`
+   * allocated new ones on every render, so none of those memos ever hit.
+   */
+  const chartTimestamps = useMemo(() => series.points.map((p) => p.t), [series]);
+  const chartValues = useMemo(() => series.points.map((p) => p.v), [series]);
 
   const seriesSummary = useMemo(() => summarizeRows(seriesRows), [seriesRows]);
 
@@ -338,7 +373,7 @@ export default function UsageScreen() {
       buildRanked(modelRows, {
         dimension: DIMENSIONS.model,
         valueColumn: columns.spend,
-        limit: 8,
+        limit: BAR_LIMIT,
         collapseRest: true,
       }),
     [modelRows, columns.spend]
@@ -362,7 +397,7 @@ export default function UsageScreen() {
       buildRanked(providerRows, {
         dimension: DIMENSIONS.provider,
         valueColumn: columns.spend,
-        limit: 8,
+        limit: BAR_LIMIT,
         collapseRest: true,
       }),
     [providerRows, columns.spend]
@@ -373,7 +408,7 @@ export default function UsageScreen() {
       buildRanked(keyRows, {
         dimension: API_KEY_DIMENSION,
         valueColumn: columns.spend,
-        limit: 8,
+        limit: BAR_LIMIT,
         collapseRest: true,
       }),
     [keyRows, columns.spend]
@@ -392,16 +427,29 @@ export default function UsageScreen() {
 
   /* ------------------------------------------------------------ headline -- */
 
-  const headlineValue = def.aggregate === 'mean' ? series.mean : series.total;
+  /**
+   * The headline for a rate metric is the *request-weighted* mean, not
+   * `series.mean`. `series.mean` divides the sum of per-bucket averages by the
+   * number of calendar buckets, so a range with one 5,000 ms request on one day
+   * and 1,000 fast requests on another reports a number an order of magnitude
+   * too high — and `buildTimeSeries` zero-fills every quiet day, which dilutes
+   * it further. `weightedMean` is `null` when no weight was available, which
+   * renders as a dash rather than a fabricated average.
+   */
+  const latencyMean = series.weightedMean;
+  const headlineValue = def.aggregate === 'mean' ? latencyMean : series.total;
   // A metric the account does not report is not the same fact as a metric that
   // reported zero, so it never renders as "$0.00".
-  const headline = metricColumn.length === 0 ? '—' : def.format(headlineValue);
+  const latencyUnavailable = metric === 'latency' && !within31Days;
+  const metricUnavailable = metricColumn.length === 0 || !series.hasValue || latencyUnavailable;
+  const headline = metricUnavailable ? '—' : def.format(headlineValue ?? 0);
   const hasData = series.peak > 0;
   const unit = bucketWord(timeRange.granularity);
   const peak = peakPoint(series);
 
   const chartA11y = useMemo(() => {
-    if (metricColumn.length === 0)
+    if (latencyUnavailable) return 'Latency is not available over 90 days';
+    if (metricColumn.length === 0 || !series.hasValue)
       return `This account does not report a ${def.label.toLowerCase()} metric`;
     if (series.points.length === 0)
       return `No ${def.label.toLowerCase()} data in the ${timeRange.label.toLowerCase()}`;
@@ -410,11 +458,11 @@ export default function UsageScreen() {
     const aggregate = def.aggregate === 'mean' ? 'mean' : 'total';
     return [
       `${def.label} across ${series.points.length} ${plural(unit, series.points.length)}`,
-      `${aggregate} ${def.format(headlineValue)}`,
+      `${aggregate} ${headline}`,
       `peak ${def.format(series.peak)}`,
       describeShape(series),
     ].join(', ');
-  }, [metricColumn, def, series, timeRange.label, hasData, headlineValue, unit]);
+  }, [metricColumn, def, series, timeRange.label, hasData, headline, unit, latencyUnavailable]);
 
   const openModel = useCallback(
     (item: RankedItem) => {
@@ -474,10 +522,18 @@ export default function UsageScreen() {
           {headline}
         </Text>
         <Text variant="caption" tone="secondary">
-          {def.explain}
+          {latencyUnavailable
+            ? 'OpenRouter only reports latency for windows of 31 days or less, so it is not fetched over 90 days.'
+            : def.explain}
         </Text>
         <Text variant="caption" tone="tertiary">
-          {`${formatLastUpdated(seriesQuery.dataUpdatedAt)} · ${unit} buckets · ${def.aggregate === 'mean' ? 'mean per bucket' : 'total across buckets'}`}
+          {`${formatLastUpdated(seriesQuery.dataUpdatedAt)} · ${unit} buckets · ${
+            def.aggregate === 'mean'
+              ? latencyMean !== null
+                ? 'mean across every request'
+                : 'no request counts reported, so the mean is per bucket'
+              : 'total across buckets'
+          }`}
         </Text>
       </View>
 
@@ -489,11 +545,21 @@ export default function UsageScreen() {
       />
 
       <Surface level="base" padding={theme.spacing.lg}>
-        {metricColumn.length === 0 ? (
+        {latencyUnavailable ? (
           <EmptyState
             compact
-            title={`${def.label} is not available`}
-            body="This account's analytics metadata does not list the metric this chart reads, so there is nothing to plot. The other metrics are unaffected."
+            title="Not available over 90 days"
+            body="OpenRouter exposes latency only for windows of 31 days or less. Switch to 30D or 7D to see how long requests take."
+          />
+        ) : metricColumn.length === 0 || !series.hasValue ? (
+          <EmptyState
+            compact
+            title={`No ${def.label.toLowerCase()} data in this range`}
+            body={
+              metricColumn.length === 0
+                ? "This account's analytics metadata does not list the metric this chart reads, so there is nothing to plot. The other metrics are unaffected."
+                : `This account reported no ${def.label.toLowerCase()} in this range. That is a measurement, not a zero.`
+            }
           />
         ) : seriesQuery.isLoading ? (
           <SkeletonChart height={200} />
@@ -505,8 +571,8 @@ export default function UsageScreen() {
           />
         ) : (
           <TimeSeriesChart
-            timestamps={series.points.map((p) => p.t)}
-            values={series.points.map((p) => p.v)}
+            timestamps={chartTimestamps}
+            values={chartValues}
             granularity={timeRange.granularity}
             valueKind={metric === 'spend' ? 'money' : 'count'}
             formatValue={def.format}
@@ -611,6 +677,8 @@ export default function UsageScreen() {
         ) : (
           <RankedBars
             items={modelBars}
+            maxRows={BAR_LIMIT + 1}
+            accessibilityLabel="Spend by model"
             color={theme.colors.accent}
             formatValue={(v) => formatMoney(v)}
             formatDetail={(item) => {
@@ -654,6 +722,8 @@ export default function UsageScreen() {
           ) : (
             <RankedBars
               items={providerBars}
+              maxRows={BAR_LIMIT + 1}
+              accessibilityLabel="Spend by provider"
               colors={theme.series}
               formatValue={(v) => formatMoney(v)}
               formatDetail={(item) => formatPercent(item.share, { decimals: 0 })}
@@ -695,6 +765,8 @@ export default function UsageScreen() {
           <>
             <RankedBars
               items={keyBars}
+              maxRows={BAR_LIMIT + 1}
+              accessibilityLabel="Spend by API key"
               color={theme.colors.info}
               formatValue={(v) => formatMoney(v)}
               formatDetail={(item) =>

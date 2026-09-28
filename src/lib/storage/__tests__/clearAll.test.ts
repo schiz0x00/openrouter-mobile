@@ -1,0 +1,258 @@
+/**
+ * "Delete all local data" — the test that has to keep holding.
+ *
+ * The contract being defended is the one printed on the confirmation dialog:
+ * after this runs, nothing derived from the connected OpenRouter account is on
+ * the device. A regression here is not a cosmetic bug — it is a false promise
+ * in an App Store submission, and the failure mode is silent (the user believes
+ * they are signed out and the balance and key list are still in memory).
+ *
+ * So this seeds every surface the app writes, runs the wipe, and then reads
+ * each surface back *through the app's own accessors* rather than through the
+ * raw mocks, because the accessors are the thing that has to be right.
+ */
+
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { QueryClient } from '@tanstack/query-core';
+import * as SecureStore from 'expo-secure-store';
+
+import { clearAllLocalData, PERSISTED_STORAGE_KEYS } from '../clearAll';
+import { loadCredential, loadProfile, peekCredential, saveCredential } from '../vault';
+
+const RAW_KEY = 'sk-or-v1-aaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb';
+const PROFILE = { label: 'sk-or-v1-aaaa…bbbb', tier: 'management' as const, userId: 'user_1' };
+
+/**
+ * The mocks in jest.setup.ts expose their backing Maps, which is the point:
+ * asserting against the raw store is the only way to prove a delete actually
+ * removed bytes, rather than merely stopped the app from reading them.
+ */
+const asyncStorageMock = AsyncStorage as unknown as {
+  __store: Map<string, string>;
+  removeMany?: (keys: string[]) => Promise<void>;
+};
+const secureStoreMock = SecureStore as unknown as {
+  __store: Map<string, string>;
+  deleteItemAsync: jest.Mock;
+};
+
+/**
+ * jest.setup.ts mocks AsyncStorage with its v2 method name, `multiRemove`.
+ * AsyncStorage 3.x (the version this app pins) renamed it to `removeMany`, so
+ * the app calls `removeMany` and the shared mock needs the alias to keep up.
+ * The guard makes this a no-op once the setup file is updated to the v3 name,
+ * which is the fix it is standing in for.
+ */
+if (typeof asyncStorageMock.removeMany !== 'function') {
+  asyncStorageMock.removeMany = async (keys: string[]) => {
+    for (const key of keys) asyncStorageMock.__store.delete(key);
+  };
+}
+
+function rawStores() {
+  return { secure: secureStoreMock.__store, async: asyncStorageMock.__store };
+}
+
+const openClients: QueryClient[] = [];
+
+/**
+ * `gcTime: 0` is not a test shortcut — a real `QueryClient` schedules a GC
+ * timer per query, and those timers outlive the test and keep Jest's event
+ * loop alive. Collecting the clients and unmounting them in `afterEach` is
+ * what makes the suite exit cleanly.
+ */
+function makeClient() {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: 0 },
+      // Mutations schedule the same 5-minute GC timer, and a mutation left
+      // un-collected is enough to keep the process alive after the run.
+      mutations: { gcTime: 0 },
+    },
+  });
+  openClients.push(client);
+  return client;
+}
+
+afterEach(() => {
+  while (openClients.length > 0) {
+    const client = openClients.pop();
+    client?.clear();
+    client?.unmount();
+  }
+});
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  const { secure, async: asyncStorage } = rawStores();
+  secure.clear();
+  asyncStorage.clear();
+});
+
+describe('clearAllLocalData', () => {
+  it('leaves nothing behind when the app has been used', async () => {
+    // --- seed: keychain, AsyncStorage, and a cache full of account data ----
+    await saveCredential(RAW_KEY, PROFILE);
+    const { secure, async: asyncStorage } = rawStores();
+    asyncStorage.set('or.theme.v1', 'dark');
+    asyncStorage.set('or.someFutureKey.v1', JSON.stringify({ note: 'added by a later module' }));
+    asyncStorage.set('third-party.library.key', 'not ours');
+
+    const client = makeClient();
+    client.setQueryData(['credits'], { total_credits: 42.5, total_usage: 12.25 });
+    client.setQueryData(['activity'], [{ date: '2026-09-27', requests: 3 }]);
+    client.setQueryData(['analytics', 'spend'], [{ date: '2026-09-27', spend: 9.99 }]);
+    client
+      .getMutationCache()
+      .build(client, {
+        mutationFn: async () => undefined,
+      })
+      .execute({ key: RAW_KEY });
+
+    expect(secure.size).toBe(1);
+    expect(asyncStorage.size).toBeGreaterThan(0);
+    expect(client.getQueryCache().getAll().length).toBeGreaterThan(0);
+
+    // --- act ---------------------------------------------------------------
+    const result = await clearAllLocalData(client);
+
+    // --- assert, through the app's own accessors ---------------------------
+    expect(result.ok).toBe(true);
+    expect(result.errors).toEqual([]);
+
+    // The secret is gone from the keychain, from memory, and from every
+    // accessor the app could use to recover it.
+    expect(secure.size).toBe(0);
+    expect(peekCredential()).toBeNull();
+    expect(await loadCredential()).toBeNull();
+    expect(await loadProfile()).toBeNull();
+
+    // The mirrored profile and every namespaced key are gone.
+    expect(asyncStorage.has('or.credentialProfile.v1')).toBe(false);
+    expect(asyncStorage.has('or.theme.v1')).toBe(false);
+    expect(asyncStorage.has('or.someFutureKey.v1')).toBe(false);
+
+    // No account-derived data survives in memory.
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+    expect(client.getMutationCache().getAll()).toHaveLength(0);
+    expect(client.getQueryData(['credits'])).toBeUndefined();
+    expect(client.getQueryData(['analytics', 'spend'])).toBeUndefined();
+
+    // Reported honestly: what was removed, and that the keychain went.
+    expect(result.keychainCleared).toBe(true);
+    expect(result.cacheCleared).toBe(true);
+    expect(result.queriesDiscarded).toBe(3);
+    expect(result.storageKeysRemoved).toEqual(
+      expect.arrayContaining([...PERSISTED_STORAGE_KEYS, 'or.someFutureKey.v1'])
+    );
+  });
+
+  it('removes the raw key from the keychain, not just the memory copy', async () => {
+    await saveCredential(RAW_KEY, PROFILE);
+    const { secure } = rawStores();
+    expect(secure.get('or.credential.v1')).toBe(RAW_KEY);
+
+    const client = makeClient();
+    await clearAllLocalData(client);
+
+    // The in-memory copy is the easy half. This is the one that matters: a
+    // key still in the keychain after the user deleted their data is exactly
+    // the leak this control exists to prevent.
+    expect(secure.has('or.credential.v1')).toBe(false);
+    expect(Array.from(secure.values())).not.toContain(RAW_KEY);
+  });
+
+  it('cancels in-flight requests before the cache is emptied', async () => {
+    const client = makeClient();
+
+    // A request that is still running when the user hits delete, and which
+    // resolves to account data. If the wipe cleared the cache without
+    // cancelling first, this response would land *after* the clear and
+    // repopulate it — the exact silent-failure race the ordering prevents.
+    let release: (value: { balance: number }) => void = () => {};
+    client.setQueryData(['credits'], undefined);
+    const inFlight = client
+      .fetchQuery({
+        queryKey: ['credits'],
+        queryFn: () => new Promise<{ balance: number }>((resolve) => (release = resolve)),
+      })
+      .catch(() => undefined);
+
+    const result = await clearAllLocalData(client);
+
+    // The in-flight query is gone, not merely emptied.
+    expect(result.queriesCancelled).toBe(1);
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+
+    // The response arrives late, as a real one would. It must change nothing.
+    release({ balance: 99 });
+    await inFlight;
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+    expect(client.getQueryData(['credits'])).toBeUndefined();
+  });
+
+  it('works with nothing stored — the control must not require a key', async () => {
+    // A user who has already disconnected must still be able to run this.
+    const client = makeClient();
+    client.setQueryData(['models'], [{ id: 'openai/gpt-4o' }]);
+
+    const result = await clearAllLocalData(client);
+
+    expect(result.ok).toBe(true);
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+    // Nothing was stored, so nothing was removed — and the report has to say
+    // so. This used to assert that the enumerated keys came back regardless,
+    // which is precisely how a wipe that deleted nothing could claim it had
+    // deleted two settings.
+    expect(result.storageKeysRemoved).toEqual([]);
+  });
+
+  it('reports only the keys that were actually present', async () => {
+    // The real-app case: one key present, one enumerated but absent. The
+    // count the user reads back must match what was on the device.
+    const { async: asyncStorage } = rawStores();
+    asyncStorage.set(PERSISTED_STORAGE_KEYS[0]!, '{\"tier\":\"regular\"}');
+
+    const result = await clearAllLocalData(makeClient());
+
+    expect(result.storageKeysRemoved).toEqual([PERSISTED_STORAGE_KEYS[0]]);
+  });
+
+  it('leaves storage it does not own alone', async () => {
+    // AsyncStorage is shared with any dependency. A truthful delete removes
+    // this app's keys and does not reach into someone else's namespace.
+    const { async: asyncStorage } = rawStores();
+    asyncStorage.set('third-party.library.key', 'not ours');
+
+    await clearAllLocalData(makeClient());
+
+    expect(asyncStorage.get('third-party.library.key')).toBe('not ours');
+  });
+
+  it('reports failure instead of claiming a clean sweep', async () => {
+    // The worst outcome for a compliance control is a green check over a wipe
+    // that did not happen. A throwing keychain must surface as an error, not
+    // be swallowed into a cheerful `ok: true`.
+    secureStoreMock.deleteItemAsync.mockRejectedValueOnce(new Error('keychain locked'));
+
+    const result = await clearAllLocalData(makeClient());
+
+    expect(result.ok).toBe(false);
+    expect(result.keychainCleared).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/keychain/i);
+    // The other surfaces are still wiped, even though one of them failed.
+    expect(result.cacheCleared).toBe(true);
+    // Nothing was ever stored here, so the honest count is zero. Asserting a
+    // non-zero one is how a wipe that removed nothing could report that it had
+    // removed something.
+    expect(result.storageKeysRemoved).toEqual([]);
+  });
+
+  it('flags a missing query cache rather than silently passing', async () => {
+    const result = await clearAllLocalData(null);
+
+    expect(result.ok).toBe(false);
+    expect(result.cacheCleared).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/in memory/i);
+  });
+});

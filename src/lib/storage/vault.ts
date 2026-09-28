@@ -102,6 +102,15 @@ function sanitiseProfile(profile: CredentialProfile): CredentialProfile {
   };
 }
 
+/**
+ * Whether a platform secure store is reachable.
+ *
+ * **Not surfaced.** The app's approach is to *refuse* the connection rather than
+ * degrade: on web `secureStore()` is null, `isEphemeralStorage()` reports it, and
+ * the Settings screen says the key is memory-only. A probe that gates a "your
+ * device is secure" claim would be a stronger claim than the app can make on
+ * every platform, so nothing consumes it.
+ */
 export async function isVaultAvailable(): Promise<boolean> {
   const store = secureStore();
   if (!store) return false;
@@ -118,10 +127,24 @@ export function isEphemeralStorage(): boolean {
   return secureStore() === null;
 }
 
+/**
+ * Stores the credential, then mirrors it in memory.
+ *
+ * The order is load-bearing. `memorySecret` is what `loadCredential()`
+ * short-circuits on, so publishing it *before* the keychain write means a
+ * `setItemAsync` rejection (keychain unavailable, entry limit reached, device
+ * locked at the moment of the write) leaves a live secret that every request
+ * keeps authenticating with, while the store reports the connect as failed and
+ * nothing in the session ever clears it. Committing the mirror only after the
+ * durable write resolves means "the app holds a credential" and "the app
+ * believes it holds a credential" can never disagree.
+ *
+ * The profile write moves down with it: persisting a profile for a credential
+ * that was never stored survives a relaunch and makes `loadProfile()` disagree
+ * with `loadCredential()` across sessions.
+ */
 export async function saveCredential(secret: string, profile: CredentialProfile): Promise<void> {
   const store = secureStore();
-  memorySecret = secret;
-  memoryProfile = sanitiseProfile(profile);
   if (store) {
     await store.setItemAsync(SECRET_KEY, secret, {
       keychainService: KEYCHAIN_SERVICE,
@@ -132,6 +155,10 @@ export async function saveCredential(secret: string, profile: CredentialProfile)
         .WHEN_UNLOCKED_THIS_DEVICE_ONLY,
     });
   }
+  // Only now is the credential actually stored (or, on web, deliberately
+  // session-only). Nothing above this line may mutate the mirror.
+  memorySecret = secret;
+  memoryProfile = sanitiseProfile(profile);
   try {
     await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)));
   } catch {
@@ -167,6 +194,13 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
   }
 }
 
+/**
+ * Rewrites the mirrored profile without touching the secret.
+ *
+ * **Not surfaced.** The credential store owns every profile mutation and writes
+ * the profile through `saveCredential` in the same pass that persists the key.
+ * A second writer would be a way for the two to disagree across a restart.
+ */
 export async function updateProfile(profile: CredentialProfile): Promise<void> {
   memoryProfile = sanitiseProfile(profile);
   try {
@@ -176,25 +210,47 @@ export async function updateProfile(profile: CredentialProfile): Promise<void> {
   }
 }
 
-export async function clearCredential(): Promise<void> {
+/**
+ * Removes the credential from memory, the keychain, and the mirrored profile.
+ *
+ * Returns whether the *keychain* entry is gone. `true` covers the two honest
+ * "nothing left behind" cases: the delete succeeded, or there is no keychain
+ * at all (web, where the vault never persisted one). `false` means the delete
+ * call itself threw, so a secret may still be sitting in the OS keychain.
+ *
+ * Disconnect ignores the return value — it has nothing else to tell the user.
+ * The "delete all local data" path does not: a compliance action that quietly
+ * half-fails while reporting success is worse than no action at all, so it
+ * surfaces this flag as an error.
+ */
+export async function clearCredential(): Promise<boolean> {
   memorySecret = null;
   memoryProfile = null;
   const store = secureStore();
+  let keychainCleared = true;
   if (store) {
     try {
       await store.deleteItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE });
     } catch {
-      /* nothing else to do — the in-memory copy is already gone */
+      // The in-memory copy is already gone, but the keychain entry may not be.
+      keychainCleared = false;
     }
   }
   try {
     await AsyncStorage.removeItem(PROFILE_KEY);
   } catch {
-    /* non-fatal */
+    /* non-fatal — the profile holds no secret, and the wipe sweeps it anyway */
   }
+  return keychainCleared;
 }
 
-/** Synchronous peek, for the rare path that cannot await. Returns the secret. */
+/**
+ * Synchronous peek, for the rare path that cannot await. Returns the secret.
+ *
+ * Only the test suite calls it today, deliberately: the async `loadCredential`
+ * is the only way any request reads the key, and a second, synchronous door to
+ * the secret is a door that will eventually be used on a render path.
+ */
 export function peekCredential(): string | null {
   return memorySecret;
 }

@@ -144,13 +144,43 @@ export function formatPercentValue(pct: number | null | undefined, decimals = 1)
   return `${pct.toFixed(decimals)}%`;
 }
 
+/**
+ * A chart axis tick, in the fewest characters that still identify the value.
+ *
+ * Lives here, not in the chart, for the same reason every other number does: a
+ * second formatter is how the same figure comes to render two ways on one
+ * screen. Zero and sub-cent are special-cased because an axis runs them into
+ * the top-left corner, where `$0.0000042` is a collision rather than a fact.
+ */
+export function formatTickValue(value: number, kind: 'money' | 'count' = 'count'): string {
+  if (kind === 'money') {
+    const abs = Math.abs(value);
+    if (abs === 0) return '$0';
+    if (abs < 0.01) return '<$0.01';
+    return formatMoney(value, { compact: true });
+  }
+  if (value === 0) return '0';
+  return compactNumber(value);
+}
+
 /** `1.2 s`, `840 ms`, `2 m 05 s`. Latency is stored in milliseconds. */
 export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
   if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`;
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
+
+  // Round to whole seconds *first*, then decompose. Rounding the components
+  // independently let 59_999 ms decompose to "1 m 60 s", and made 9_999 ms
+  // print "10.0 s" while 10_000 ms printed "10 s".
+  const totalSeconds = Math.round(ms / 1000);
+  if (totalSeconds < 60) {
+    // A decimal only while the sub-second remainder is actually carrying
+    // information: "1.5 s" is a measurement, "42.0 s" is padding.
+    return totalSeconds < 10 && ms % 1000 !== 0
+      ? `${(ms / 1000).toFixed(1)} s`
+      : `${totalSeconds} s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
   return `${minutes} m ${String(seconds).padStart(2, '0')} s`;
 }
 
@@ -167,14 +197,15 @@ export function formatThroughput(count: number, windowSeconds: number): string {
   return '<1/hr';
 }
 
-/** `sk-or-v1-0e6…1c96`, or a passthrough for already-redacted labels. */
-export function formatKeyLabel(label: string | null | undefined): string {
-  if (!label) return '—';
-  return label;
-}
-
-/** Guards against `null`/`undefined`/`NaN` in arithmetic-heavy display paths. */
-export function num(value: unknown): number {
-  const n = typeof value === 'number' ? value : Number(value);
-  return Number.isFinite(n) ? n : 0;
+/**
+ * A rate with a unit, e.g. `42.5 tok/s` or `12.0 tps`.
+ *
+ * Never renders a non-zero rate as `0.0`: a tenth of a second is a real
+ * measurement, and a fixed `toFixed(1)` reports it as nothing happened.
+ */
+export function formatRate(value: number | null | undefined, unit: string): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
+  if (abs > 0 && abs < 0.05) return `<0.1 ${unit}`;
+  return `${value.toFixed(abs < 10 ? 1 : 0)} ${unit}`;
 }

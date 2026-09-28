@@ -6,9 +6,15 @@
  *
  *   - The path, its gradient fill and the gridlines are static per data
  *     change, so they are plain `Path`/`Line` elements, never animated ones.
- *   - The draw-on reveal clips a group rather than animating
+ *   - The draw-on reveal clips a *sibling* view rather than animating
  *     `strokeDashoffset` along a 90-point path, which is not reliably
- *     UI-thread drivable on Fabric and visibly stutters.
+ *     UI-thread drivable on Fabric and visibly stutters. The clip has to be a
+ *     plain `View` around a second `Svg`: React Native does not clip a
+ *     `View` nested inside an `<Svg>` (react-native-svg has no such
+ *     structure), and it does not clip an animated node unless `overflow:
+ *     'hidden'` is set on something above it. The `tsFill` gradient is defined
+ *     inside the overlay's own `Svg` because a `fill="url(#id)"` reference
+ *     resolves within one SVG document.
  *   - The scrubber runs entirely on the UI thread. The pan gesture writes a
  *     shared value; the crosshair and handle read it through
  *     `useAnimatedProps` (SVG attributes, not `style`, which react-native-svg
@@ -29,21 +35,23 @@ import Animated, {
   useSharedValue,
   withTiming,
 } from 'react-native-reanimated';
-import Svg, { Circle, Defs, Line, LinearGradient, Path, Rect, Stop } from 'react-native-svg';
+import Svg, {
+  Circle,
+  Defs,
+  Line,
+  LinearGradient,
+  Path,
+  Rect,
+  Stop,
+  Text as SvgText,
+} from 'react-native-svg';
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { formatBucketLabel } from '../../lib/format/dates';
-import { formatMoney, formatTokens } from '../../lib/format/numbers';
+import { formatMoney, formatTickValue, formatTokens } from '../../lib/format/numbers';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Text } from '../ui/Text';
-import {
-  formatTick,
-  linearPath,
-  linearScale,
-  nearestIndex,
-  selectTickIndices,
-  timeScale,
-} from './geometry';
+import { linearPath, linearScale, nearestIndex, selectTickIndices, timeScale } from './geometry';
 
 const AnimatedRect = Animated.createAnimatedComponent(Rect);
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
@@ -51,7 +59,9 @@ const AnimatedView = Animated.createAnimatedComponent(View);
 
 const PADDING_TOP = 12;
 const PADDING_BOTTOM = 22;
-const PADDING_LEFT = 8;
+/** Gutter for the y-axis labels, so the gridlines advertise a readable scale. */
+const AXIS_WIDTH = 40;
+const PADDING_LEFT = AXIS_WIDTH + 4;
 const PADDING_RIGHT = 8;
 const TICK_LABEL_WIDTH = 48;
 
@@ -147,6 +157,21 @@ export function TimeSeriesChart({
 
   const scrubX = useSharedValue(0);
   const scrubActive = useSharedValue(0);
+  /**
+   * The bucket index most recently handed to JS. Lives on the UI thread so
+   * `onUpdate` can read and write it without a round trip.
+   *
+   * The gesture fires at display rate — 60 to 120 times a second — but the
+   * readout only changes when the finger crosses a bucket boundary. Over the
+   * default 30-day range that is ~30 distinct values across ~340pt of plot, so
+   * roughly nine of every ten pan frames were scheduling a `setState` that
+   * produced a byte-identical readout: a bridge hop, a React render pass, and a
+   * reconciliation of the chart's SVG subtree, to write the same two strings.
+   * At hourly granularity (168 buckets) the buckets are ~2pt wide and the
+   * de-dup helps much less — which is correct, because there the index really
+   * is changing nearly every frame.
+   */
+  const bridgedIndex = useSharedValue(-1);
   const [scrubIndex, setScrubIndex] = useState<number | null>(null);
 
   const xsRef = geometry.xs;
@@ -160,17 +185,30 @@ export function TimeSeriesChart({
         .onBegin((e) => {
           scrubActive.value = withTiming(1, { duration: 120 });
           scrubX.value = e.x;
+          // Cleared so the first `onUpdate` of this gesture always bridges,
+          // even if it lands on the bucket the previous gesture ended on.
+          bridgedIndex.value = -1;
         })
         .onUpdate((e) => {
           scrubX.value = e.x;
           const idx = nearestIndex(xsRef, e.x);
+          if (idx === bridgedIndex.value) return;
+          bridgedIndex.value = idx;
           scheduleOnRN(setScrubIndex, idx >= 0 ? idx : null);
         })
         .onFinalize(() => {
-          scrubActive.value = withTiming(0, { duration: 180 });
+          // The crosshair takes SCRUB_FADE_MS to disappear, so the bridged
+          // index is dropped from the *animation's* completion callback rather
+          // than synchronously: clearing it here would snap the readout back
+          // to the "N days / peak X" summary while the crosshair was still
+          // visible, and never clearing it left the readout pinned to one
+          // bucket for the rest of the screen's life, crosshair invisible.
+          scrubActive.value = withTiming(0, { duration: SCRUB_FADE_MS }, (finished) => {
+            if (finished) scheduleOnRN(setScrubIndex, null);
+          });
         }),
-    // The two shared values are deliberately absent from the dependency list.
-    // A `useSharedValue` is a stable ref for the life of the component, and
+    // The shared values are deliberately absent from the dependency list. A
+    // `useSharedValue` is a stable ref for the life of the component, and
     // naming it as a dependency is what makes `react-hooks/immutability` treat
     // it as frozen — which is exactly the opposite of what a gesture callback
     // is for. Adding them here to satisfy `exhaustive-deps` reintroduces that
@@ -259,7 +297,7 @@ export function TimeSeriesChart({
           <>
             <Text variant="caption" tone="tertiary">{`${values.length} ${unitWord}`}</Text>
             <Text variant="caption" tone="tertiary" tabular>
-              peak {formatTick(maxValue, valueKind)}
+              peak {valueFormatter(maxValue)}
             </Text>
           </>
         ) : null}
@@ -271,6 +309,10 @@ export function TimeSeriesChart({
           onTouchEnd={(e) => {
             if (scrubbable && geometry.xs.length > 0) {
               const idx = nearestIndex(geometry.xs, e.nativeEvent.locationX);
+              // Kept in step with the pan handler, so the invariant is simply
+              // "this is the last bucket JS was told about" no matter which
+              // path delivered it.
+              bridgedIndex.value = idx;
               setScrubIndex(idx >= 0 ? idx : null);
             }
           }}
@@ -285,36 +327,32 @@ export function TimeSeriesChart({
               </Defs>
 
               {/* Horizontal gridlines only — vertical ones on a dense time
-                  axis are pure noise. */}
+                  axis are pure noise. Each is labelled: an unlabelled gridline
+                  advertises a scale the reader cannot read a single value off,
+                  which is the difference between a chart and decoration. */}
               {showAxis
                 ? geometry.ticks.map((t) => (
-                    <Line
-                      key={`grid-${t}`}
-                      x1={PADDING_LEFT}
-                      x2={PADDING_LEFT + plotWidth}
-                      y1={yScale(t)}
-                      y2={yScale(t)}
-                      stroke={theme.colors.separator}
-                      strokeWidth={1}
-                    />
+                    <React.Fragment key={`grid-${t}`}>
+                      <Line
+                        x1={PADDING_LEFT}
+                        x2={PADDING_LEFT + plotWidth}
+                        y1={yScale(t)}
+                        y2={yScale(t)}
+                        stroke={theme.colors.separator}
+                        strokeWidth={1}
+                      />
+                      <SvgText
+                        x={AXIS_WIDTH - 4}
+                        y={yScale(t) + 4}
+                        fill={theme.colors.textTertiary}
+                        fontSize={11}
+                        textAnchor="end"
+                      >
+                        {formatTickValue(t, valueKind)}
+                      </SvgText>
+                    </React.Fragment>
                   ))
                 : null}
-
-              {hasData && geometry.line ? (
-                <AnimatedView style={[StyleSheet.absoluteFill, revealStyle]} pointerEvents="none">
-                  <Svg width={width} height={height}>
-                    {geometry.area ? <Path d={geometry.area} fill="url(#tsFill)" /> : null}
-                    <Path
-                      d={geometry.line}
-                      stroke={accent}
-                      strokeWidth={2}
-                      fill="none"
-                      strokeLinejoin="round"
-                      strokeLinecap="round"
-                    />
-                  </Svg>
-                </AnimatedView>
-              ) : null}
 
               {!hasData ? (
                 <Line
@@ -340,6 +378,45 @@ export function TimeSeriesChart({
                 </>
               ) : null}
             </Svg>
+          ) : null}
+
+          {/* The draw-on reveal, as a *sibling* of the outer Svg rather than a
+              child of it. Inside the Svg it was an RN View in a structure
+              react-native-svg does not support, and with no `overflow: 'hidden'`
+              anywhere above it the inner Svg painted at full width on frame one —
+              so the 520ms animation cost a UI-thread frame per tick and changed
+              nothing. The clip lives on this static wrapper so the animated node
+              grows *inside* a fixed box, and the gradient is redefined here
+              because a `url(#tsFill)` reference resolves within one SVG
+              document. The overlay is the data layer only: gridlines and the
+              crosshair stay un-clipped and fully visible during the reveal. */}
+          {width > 0 && hasData && geometry.line ? (
+            <View
+              style={[StyleSheet.absoluteFill, styles.revealClip]}
+              pointerEvents="none"
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+            >
+              <AnimatedView style={[StyleSheet.absoluteFill, revealStyle]}>
+                <Svg width={width} height={height}>
+                  <Defs>
+                    <LinearGradient id="tsFill" x1="0" y1="0" x2="0" y2="1">
+                      <Stop offset="0" stopColor={accent} stopOpacity={0.28} />
+                      <Stop offset="1" stopColor={accent} stopOpacity={0.02} />
+                    </LinearGradient>
+                  </Defs>
+                  {geometry.area ? <Path d={geometry.area} fill="url(#tsFill)" /> : null}
+                  <Path
+                    d={geometry.line}
+                    stroke={accent}
+                    strokeWidth={2}
+                    fill="none"
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                  />
+                </Svg>
+              </AnimatedView>
+            </View>
           ) : null}
         </View>
       </GestureDetector>
@@ -379,7 +456,11 @@ export function TimeSeriesChart({
   );
 }
 
+/** How long the crosshair takes to fade, and so how long the readout holds. */
+const SCRUB_FADE_MS = 180;
+
 const styles = StyleSheet.create({
+  revealClip: { overflow: 'hidden' },
   readout: { flexDirection: 'row', alignItems: 'baseline', gap: 8, minHeight: 22 },
   axis: { position: 'relative' },
   tick: { position: 'absolute', width: TICK_LABEL_WIDTH, textAlign: 'center' },

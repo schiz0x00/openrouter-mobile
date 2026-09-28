@@ -43,6 +43,7 @@ type IconName =
   | 'speed'
   | 'category'
   | 'key'
+  | 'check'
   | 'close';
 
 interface IconSpec {
@@ -80,6 +81,9 @@ const ICONS: Record<IconName, IconSpec> = {
   speed: { ios: 'gauge.with.dots.needle.50percent', android: 'speed' },
   category: { ios: 'square.grid.2x2.fill', android: 'category' },
   key: { ios: 'key.horizontal.fill', android: 'key' },
+  // Verified in both shipped symbol tables: sf-symbols-typescript 2.2.0 and
+  // expo-symbols' symbols.json.
+  check: { ios: 'checkmark', android: 'check' },
   close: { ios: 'xmark', android: 'close' },
 };
 

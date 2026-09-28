@@ -223,7 +223,10 @@ const darkColors: ThemeColors = {
 
   text: '#DFE1E2',
   textSecondary: '#8A9799',
-  textTertiary: '#74807F',
+  // #7E8A89 clears 4.5:1 on every surface it can land on (4.84 on
+  // `surfacePressed`, 5.12 on `surfaceElevated`, 5.74 on `surfaceSunken`).
+  // The previous #74807F measured 4.23 on `surfacePressed` — below AA.
+  textTertiary: '#7E8A89',
   textDisabled: '#4A5354',
 
   accent: '#C8FF00',
@@ -255,7 +258,11 @@ const lightColors: ThemeColors = {
 
   text: '#09090B',
   textSecondary: '#52525B',
-  textTertiary: '#71717A',
+  // #686871 clears 4.5:1 on every surface it can land on (5.02 on
+  // `surfaceSunken`, 4.81 on `surfacePressed`). The previous #71717A measured
+  // 4.21 on `surfacePressed` — below AA. The hierarchy gap to
+  // `textSecondary` (7.03) is preserved.
+  textTertiary: '#686871',
   textDisabled: '#A1A1AA',
 
   // #5C7500 is the design-system source value, 5.12:1 on the light ground and
@@ -303,10 +310,14 @@ export const themes: Record<ThemeName, Theme> = { dark: darkTheme, light: lightT
 /**
  * The colour a categorical series falls back to when a caller hands in an empty
  * palette. It lives here, not in a chart, because a hex literal inside a
- * component is a colour no theme switch can reach — and a grey that reads on
- * both grounds is the one value a categorical ramp can always fall back to.
+ * component is a colour no theme switch can reach.
+ *
+ * Theme-keyed, because a single value cannot serve both grounds: the dark
+ * theme's #8A9799 reads at 5.7:1 on its own near-black surface and only 3.0:1
+ * on white. The light value is picked to clear 4.5:1 there (5.05:1 on
+ * `surface`, 4.60:1 on `surfaceSunken`).
  */
-export const SERIES_FALLBACK = '#8A9799';
+export const seriesFallback = { dark: '#8A9799', light: '#6E6E76' } as const;
 
 /**
  * A diverging ramp for change (up/down), centred on the ground colour so that
@@ -315,6 +326,8 @@ export const SERIES_FALLBACK = '#8A9799';
  * with deuteranopia. Amber for positive, a desaturated blue for negative.
  */
 export const deltaRamp = {
-  dark: { negative: '#FF6B6B', neutral: '#74807F', positive: '#3DD68C' },
-  light: { negative: '#C42B2B', neutral: '#71717A', positive: '#0E7A4E' },
+  // The neutral is `textTertiary`: "no measurable change" is a de-emphasised
+  // fact, and each value clears 4.5:1 on its own theme's pressed surface.
+  dark: { negative: '#FF6B6B', neutral: '#7E8A89', positive: '#3DD68C' },
+  light: { negative: '#C42B2B', neutral: '#686871', positive: '#0E7A4E' },
 } as const;

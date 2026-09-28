@@ -7,6 +7,29 @@
  * explicitly cannot run inference, and a regular key is an *inference*
  * credential that cannot read your balance. Screens gate on `lib/api/capabilities.ts`
  * rather than discovering this via a 403 at runtime.
+ *
+ * ## Wrappers that no screen calls
+ *
+ * A function existing here is not a capability the app has. Five of these are
+ * complete, correct, and **unreachable from any screen**; the store
+ * documentation asserts the reachable set explicitly:
+ *
+ *   - `exchangeAuthorizationCode` — OAuth PKCE sign-in. Unwired on purpose: the
+ *     callback URL needs a universal-link domain the app does not have.
+ *   - `fetchOrganizationMembers` — no member screen exists. `organization.members`
+ *     is in the capability matrix and unlocks nothing today.
+ *   - `fetchProviders`, `fetchZdrEndpoints` — public catalogue metadata with no
+ *     surface. The per-model provider list on the model screen comes from
+ *     `/models/{id}/endpoints`, not from either of these.
+ *   - `fetchApiKey` — the key detail screen reads the `useApiKeys` list cache
+ *     rather than fetching per hash, so there is no N+1 for this to prevent.
+ *   - `fetchUserModels` (and `useUserModels` in `hooks/queries.ts`) — `/models/user`
+ *     adds per-user playground data that no screen renders.
+ *
+ * They are kept because each is a spec-verified wrapper and deleting one means
+ * re-deriving its field names from the published spec. They must never be
+ * counted as features. If a screen is added, the corresponding row in
+ * `app-store/app-store-review-notes.md` §3 changes with it.
  */
 
 import { request, requestTyped } from './client';
@@ -24,8 +47,8 @@ import {
   generationSchema,
   keyInfoSchema,
   modelEndpointsEnvelopeSchema,
+  modelDetailSchema,
   modelListSchema,
-  modelSchema,
   normalizeOAuthExchange,
   organizationMemberListSchema,
   providerListSchema,
@@ -113,7 +136,9 @@ export async function queryAnalytics(
   if (input.limit !== undefined) body.limit = input.limit;
 
   return requestTyped(
-    { method: 'POST', path: '/analytics/query', body, signal },
+    // A pure read over POST, so it keeps its retries even though the method is
+    // not idempotent by default. Replaying it cannot change server state.
+    { method: 'POST', path: '/analytics/query', body, signal, idempotent: true },
     analyticsQuerySchema
   );
 }
@@ -173,17 +198,22 @@ export async function fetchUserModels(signal?: AbortSignal): Promise<Model[]> {
  * 2026-09-28 against the live API.
  */
 export async function fetchModel(modelId: string, signal?: AbortSignal): Promise<Model> {
-  return requestTyped(
+  const res = await requestTyped(
     { path: `/model/${encodeModelId(modelId)}`, auth: false, signal },
-    modelSchema
+    modelDetailSchema
   );
+  return res.data;
 }
 
 /**
  * `GET /api/v1/models/{author}/{slug}/endpoints` — **plural**, and the only
  * sub-route that keeps it. This is the per-provider endpoint list, which is
- * what makes "which provider is cheapest and fastest for this model"
+ * what makes "which provider serves this model, and at what price and uptime"
  * answerable at all.
+ *
+ * Speed is *not* on offer here: `latency_last_30m` and `throughput_last_30m`
+ * were null on all 99 endpoints sampled across 40 models on 2026-09-28, so the
+ * screen this feeds compares price and uptime and says so.
  *
  * The response wraps the model *and* its endpoints: `{ data: { id, name,
  * architecture, endpoints: [...] } }`. The per-endpoint fields differ from
@@ -308,11 +338,12 @@ export async function createApiKey(
   input: KeyMutationInput,
   signal?: AbortSignal
 ): Promise<CreatedApiKey> {
-  const res = await requestTyped(
+  // No `idempotent` flag: this is the one POST whose replay would mint a
+  // second live key. The client fails fast on a transient error instead.
+  return requestTyped(
     { method: 'POST', path: '/keys', body: toKeyBody(input), signal },
     createdApiKeySchema
   );
-  return res.data;
 }
 
 /** `GET /api/v1/keys/{hash}` — **Management key required.** */
@@ -335,9 +366,11 @@ export async function updateApiKey(
 
 /**
  * `DELETE /api/v1/keys/{hash}` — **Management key required.** Irreversible.
- * The whole response body is `{ deleted: true }`; a `200` with `deleted:
- * false` is treated as a failure, because a key the user believes they deleted
- * is worse than an error they can retry.
+ *
+ * Asserted *positively*: only `{ deleted: true }` counts as success. Testing
+ * for an explicit `false` would report a 2xx carrying an unexpected body — a
+ * 204, an empty object, a shape change — as a successful deletion, and a key
+ * the user believes they deleted is worse than an error they can retry.
  */
 export async function deleteApiKey(hash: string, signal?: AbortSignal): Promise<void> {
   const res = await request({
@@ -346,10 +379,10 @@ export async function deleteApiKey(hash: string, signal?: AbortSignal): Promise<
     signal,
   });
   const parsed = deleteKeyResponseSchema.safeParse(res);
-  if (parsed.success && parsed.data.deleted === false) {
+  if (!parsed.success || parsed.data.deleted !== true) {
     throw new ApiError({
       kind: 'bad_request',
-      message: 'OpenRouter did not delete that key.',
+      message: 'OpenRouter did not confirm that key was deleted.',
       remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/keys.',
     });
   }
@@ -365,7 +398,11 @@ export async function fetchProviders(signal?: AbortSignal): Promise<Provider[]> 
 
 /** `GET /api/v1/endpoints/zdr` — public, flat, and one call for every model. */
 export async function fetchZdrEndpoints(signal?: AbortSignal): Promise<ZdrEndpoint[]> {
-  return requestTyped({ path: '/endpoints/zdr', auth: false, signal }, zdrEndpointListSchema);
+  const res = await requestTyped(
+    { path: '/endpoints/zdr', auth: false, signal },
+    zdrEndpointListSchema
+  );
+  return res.data;
 }
 
 /** `GET /api/v1/organization/members` — **Management key required.** */
@@ -384,6 +421,11 @@ export async function fetchOrganizationMembers(
 /**
  * `POST /api/v1/auth/keys` — exchanges a PKCE authorization code for a real,
  * long-lived inference key. Unauthenticated by design: the code is the proof.
+ *
+ * **Not wired into any screen.** The PKCE half lives in `lib/auth/pkce.ts`,
+ * which is tested and correct, but no screen in this build offers browser
+ * sign-in: `callback_url` needs a verified universal-link domain the app does
+ * not have. Left in place so wiring one up is a config change, not a rewrite.
  */
 export async function exchangeAuthorizationCode(input: {
   code: string;

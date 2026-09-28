@@ -1,0 +1,54 @@
+/**
+ * Legal and attribution.
+ *
+ * Two hard requirements meet here.
+ *
+ * **App Store Review Guideline 5.1.1(i)** requires the privacy policy to be
+ * *in the app*, not only on a website. So the policy is surfaced on the
+ * Settings screen, and this module is where its URL lives.
+ *
+ * **Non-affiliation.** This is an independent client, not OpenRouter's own
+ * app. That matters for two reasons: the store listing must not read as if
+ * OpenRouter published it, and the app populates OpenRouter's own app-ranking
+ * surface via `HTTP-Referer`. The disclosure is therefore stated in the app
+ * itself, not only in the listing, so it cannot be separated from the product.
+ *
+ * `LEGAL_DOMAIN` is the one thing a developer must own. It is empty here on
+ * purpose: shipping a placeholder that 404s is a guaranteed review rejection,
+ * and shipping a link to someone else's domain would be worse. `isLegalConfigured`
+ * drives an in-app fallback that shows the policy's substance rather than a
+ * dead link, so the app is honest about the gap instead of hiding it.
+ */
+
+const LEGAL_DOMAIN = '';
+
+/** `true` once a developer has hosted the policies and set LEGAL_DOMAIN. */
+export const isLegalConfigured = LEGAL_DOMAIN.length > 0;
+
+function url(path: string): string {
+  return `https://${LEGAL_DOMAIN}/${path}`;
+}
+
+export const PRIVACY_POLICY_URL = isLegalConfigured ? url('privacy') : '';
+export const TERMS_OF_SERVICE_URL = isLegalConfigured ? url('terms') : '';
+
+/** Where the user actually manages and revokes their key. */
+export const OPENROUTER_KEYS_URL = 'https://openrouter.ai/settings/keys';
+
+/**
+ * The one-line relationship statement. Shown on the About screen and in the
+ * store listing. It is a factual disclaimer of affiliation, not marketing.
+ */
+export const AFFILIATION_NOTICE =
+  'OpenRouter Mobile is an independent, unofficial client. It is not affiliated with, endorsed by, or published by OpenRouter. The OpenRouter name and trademarks belong to OpenRouter.';
+
+/**
+ * What this app does with the credential, in the user's own terms. Shown on
+ * the About screen so it travels with the app rather than living only in a
+ * document the user has to find.
+ */
+export const DATA_SUMMARY = [
+  'Your API key is stored in this device’s secure keystore (iOS Keychain / Android Keystore). It is never sent anywhere except to OpenRouter’s API, and never written to a log.',
+  'The app makes requests only to openrouter.ai. It embeds no analytics, no crash reporting, no advertising, and no third-party tracking.',
+  'Your OpenRouter account, usage and billing are governed by OpenRouter’s own terms and privacy policy, not this app’s.',
+].join('\n');

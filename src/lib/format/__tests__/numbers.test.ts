@@ -15,7 +15,6 @@ import {
   formatPercent,
   formatThroughput,
   formatTokens,
-  num,
 } from '../numbers';
 
 describe('formatMoney', () => {
@@ -154,15 +153,6 @@ describe('formatThroughput', () => {
     // A daily-average rate must never round to a false zero.
     expect(formatThroughput(1, 86400)).toBe('<1/hr');
     expect(formatThroughput(60, 86400)).toBe('2.5/hr');
-  });
-});
-
-describe('num', () => {
-  it('coerces junk to zero instead of NaN', () => {
-    expect(num('12.5')).toBe(12.5);
-    expect(num(null)).toBe(0);
-    expect(num('abc')).toBe(0);
-    expect(num(undefined)).toBe(0);
   });
 });
 

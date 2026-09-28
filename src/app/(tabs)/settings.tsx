@@ -40,6 +40,14 @@ import { Icon } from '../../components/ui/Icon';
 import { KEYS_URL, MANAGEMENT_KEYS_URL, can, type Capability } from '../../lib/api/capabilities';
 import { ApiError } from '../../lib/api/errors';
 import { formatLastUpdated } from '../../lib/format/dates';
+import {
+  AFFILIATION_NOTICE,
+  DATA_SUMMARY,
+  isLegalConfigured,
+  PRIVACY_POLICY_URL,
+  TERMS_OF_SERVICE_URL,
+} from '../../lib/legal';
+import { clearAllLocalData, type ClearAllResult } from '../../lib/storage/clearAll';
 import { isEphemeralStorage, type CredentialTier } from '../../lib/storage/vault';
 import { useCredentialStore } from '../../state/credential';
 import {
@@ -79,12 +87,28 @@ const TIER_COPY: Record<CredentialTier, TierCopy> = {
   },
 };
 
-/** The capability set, spelled out so a locked screen is never a surprise. */
+/**
+ * What the connected **key** can do on OpenRouter's API — not what this app
+ * does with it.
+ *
+ * The distinction is load-bearing for one row. `completions.send` is a real
+ * capability of a regular inference key and a real impossibility for a
+ * Management key, but this app has no completions surface at all, so "Run
+ * completions · Unlocked" under a heading about what the API can tell *this
+ * app* reads as a promise the app cannot keep. The heading below is therefore
+ * about the credential, the row's note says plainly that no screen here calls
+ * it, and a closing line repeats the distinction so the table cannot be
+ * skimmed into a claim about the product.
+ */
 const CAPABILITY_ROWS: readonly { capability: Capability; label: string; note: string }[] = [
   { capability: 'key.introspect', label: 'Your key usage and limits', note: 'GET /key' },
   { capability: 'models.catalog', label: 'Model catalog', note: 'GET /models' },
   { capability: 'generation.detail', label: 'One generation, by id', note: 'GET /generation' },
-  { capability: 'completions.send', label: 'Run completions', note: 'POST /chat/completions' },
+  {
+    capability: 'completions.send',
+    label: 'Run completions',
+    note: 'POST /chat/completions — no screen in this app',
+  },
   { capability: 'credits.balance', label: 'Account balance', note: 'GET /credits' },
   { capability: 'activity.rollup', label: '30-day activity rollup', note: 'GET /activity' },
   {
@@ -116,6 +140,10 @@ export default function SettingsScreen() {
   const [dataNote, setDataNote] = useState<{ text: string; tone: TextTone } | null>(null);
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [showLegalDetail, setShowLegalDetail] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteResult, setDeleteResult] = useState<ClearAllResult | null>(null);
 
   const tier: CredentialTier | null = profile?.tier ?? null;
   const checking = status === 'checking';
@@ -155,6 +183,45 @@ export default function SettingsScreen() {
       setDisconnecting(false);
     }
   }, [disconnect, queryClient]);
+
+  /**
+   * The compliance wipe. Three surfaces, one action, and no silent partial
+   * failure: `clearAllLocalData` reports what it could not remove, and that
+   * report is shown rather than smoothed over.
+   *
+   * Deliberately does not navigate. Disconnecting flips the account card at
+   * the top of this same screen to "No key connected", which is clearer
+   * feedback than a redirect, and it leaves the result note readable.
+   */
+  const onDeleteAll = useCallback(async () => {
+    setDeleting(true);
+    try {
+      const result = await clearAllLocalData(queryClient);
+      setDeleteResult(result);
+      // Reconcile on the *keychain* result, not the aggregate one.
+      // `clearAllLocalData` always calls `clearCredential()` and reports
+      // whether the keychain delete threw; gating the store update on
+      // `result.ok` meant a failure in some unrelated step (AsyncStorage, the
+      // query cache) left Settings asserting a connected key that had just
+      // been deleted from the device — with the account card, the unlocked
+      // capability rows and the Disconnect button all still live for it.
+      if (result.keychainCleared) {
+        // Idempotent second delete; it cannot throw, the keychain catch is
+        // internal, so this adds no failure path.
+        await useCredentialStore.getState().disconnect();
+      }
+      // Theme is the app's own default, not account data. Reset either way.
+      setPreference('system');
+      if (result.ok) {
+        setConfirmingDelete(false);
+        void haptics.success();
+      } else {
+        void haptics.warning();
+      }
+    } finally {
+      setDeleting(false);
+    }
+  }, [queryClient, setPreference]);
 
   return (
     <Screen
@@ -477,6 +544,225 @@ export default function SettingsScreen() {
         </Surface>
       </Section>
 
+      {/* ------------------------------------------------------- privacy -- */}
+      {/*
+        App Store Review Guideline 5.1.1(v) obliges an app to provide "a
+        mechanism to revoke social network credentials and disable data access
+        between the app and social network from within the app". This app never
+        creates an OpenRouter account, so the "supports account creation →
+        must offer account deletion" clause is not what binds it; the
+        credential clause is, and it is unconditional. Hence a real wipe —
+        and hence copy that states outright what it cannot do.
+
+        The caveat is deliberately *not* inside the confirmation panel. The
+        panel is dismissed after one tap, and "revoke the key at openrouter.ai"
+        is a standing fact the user needs to read after the wipe, not before
+        it.
+      */}
+      <Section gap={theme.spacing.md}>
+        <SectionHeader title="PRIVACY" />
+        <Surface padding={theme.spacing.lg}>
+          <View style={styles.recommendHeader}>
+            <Icon name="delete" size={18} tone="danger" />
+            <Text variant="bodyStrong" style={{ marginLeft: theme.spacing.sm, flex: 1 }}>
+              Delete all local data
+            </Text>
+          </View>
+          <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
+            Removes every trace of your OpenRouter account from this device: the stored key, the
+            settings saved beside it, and the account data this app keeps in memory. It works
+            whether or not a key is connected.
+          </Text>
+
+          <View style={[styles.rule, { backgroundColor: theme.colors.separator }]} />
+
+          <Text variant="captionStrong" tone="danger">
+            What this cannot delete
+          </Text>
+          <Text variant="caption" tone="tertiary" style={{ marginTop: 4 }}>
+            Your OpenRouter account, and the API key itself. The key stays on your account and stays
+            usable by anything else holding it until you delete it at openrouter.ai. This app can
+            remove the copy on this device; only you can revoke the key.
+          </Text>
+          <ListRow
+            title="Revoke the key at openrouter.ai"
+            subtitle="openrouter.ai/settings/keys"
+            navigates
+            onPress={() => {
+              void Linking.openURL(KEYS_URL);
+            }}
+            style={{ paddingHorizontal: 0 }}
+            accessibilityHint="Opens openrouter.ai in your browser so you can delete the key"
+          />
+
+          {deleteResult ? (
+            <Surface
+              level="sunken"
+              padding={theme.spacing.md}
+              style={{ marginTop: theme.spacing.md }}
+            >
+              <Text variant="caption" tone={deleteResult.ok ? 'success' : 'danger'}>
+                {deleteResult.ok
+                  ? `Deleted. ${describeWipe(deleteResult)} No key is connected.`
+                  : `Could not delete everything. ${
+                      deleteResult.keychainCleared
+                        ? 'The API key has been removed from this device and no key is connected.'
+                        : 'The key may still be on this device.'
+                    } ${deleteResult.errors.join(' ')}`}
+              </Text>
+            </Surface>
+          ) : null}
+
+          {confirmingDelete ? (
+            <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.sm }}>
+              <Text variant="bodyStrong" tone="danger">
+                Delete all local data on this device?
+              </Text>
+              <Text variant="caption" tone="tertiary">
+                This cannot be undone. You will need to paste a key again to reconnect.
+              </Text>
+
+              <Text variant="captionStrong" style={{ marginTop: theme.spacing.sm }}>
+                This removes
+              </Text>
+              <FactList
+                ok
+                text="The API key from this device's keychain — the only copy this app holds."
+              />
+              <FactList ok text="The saved key label, key type and account id from app storage." />
+              <FactList
+                ok
+                text="Every cached response in memory: your balance, the 30-day activity rollup, analytics, and the list of keys on the account."
+              />
+              <FactList ok text="Your theme preference, which resets to System." />
+              <FactList
+                ok={false}
+                text="Not your OpenRouter account, and not the key itself — both live at openrouter.ai. Revoke the key there if you want it dead."
+              />
+
+              <View style={styles.confirmRow}>
+                <Button
+                  label="Cancel"
+                  variant="secondary"
+                  onPress={() => setConfirmingDelete(false)}
+                  style={styles.confirmButton}
+                />
+                <Button
+                  label="Delete everything"
+                  variant="destructive"
+                  onPress={() => {
+                    void onDeleteAll();
+                  }}
+                  loading={deleting}
+                  style={styles.confirmButton}
+                  accessibilityHint="Erases the key, app storage, and cached account data from this device"
+                />
+              </View>
+            </View>
+          ) : (
+            <Button
+              label="Delete all local data"
+              variant="destructive"
+              onPress={() => {
+                void haptics.warning();
+                setConfirmingDelete(true);
+              }}
+              block
+              style={{ marginTop: theme.spacing.lg }}
+              accessibilityHint="Asks for confirmation, then erases the key, app storage, and cached account data from this device"
+            />
+          )}
+        </Surface>
+      </Section>
+
+      {/* --------------------------------------------------------- legal -- */}
+      {/*
+        App Store Review Guideline 5.1.1(i) requires the privacy policy to be
+        available *in the app*, not only on a website. So the policy is a row
+        here rather than a URL buried in a listing.
+
+        When no policy host is configured the row does not open a 404: it
+        expands to the policy's substance in-app, which satisfies the spirit of
+        the guideline and is honest about the gap. A link that 404s on review
+        day is a rejection; a stated policy is not.
+      */}
+      <Section gap={theme.spacing.md}>
+        <SectionHeader title="LEGAL" />
+        <Surface padding={theme.spacing.lg}>
+          <Text variant="caption" tone="secondary">
+            {AFFILIATION_NOTICE}
+          </Text>
+
+          <View style={[styles.rule, { backgroundColor: theme.colors.separator }]} />
+
+          <ListRow
+            title="Privacy policy"
+            subtitle={
+              isLegalConfigured
+                ? PRIVACY_POLICY_URL
+                : 'Shown below — no policy host configured yet'
+            }
+            navigates={isLegalConfigured}
+            onPress={
+              isLegalConfigured
+                ? () => {
+                    void Linking.openURL(PRIVACY_POLICY_URL);
+                  }
+                : () => setShowLegalDetail((v) => !v)
+            }
+            style={{ paddingHorizontal: 0 }}
+            accessibilityHint={
+              isLegalConfigured
+                ? 'Opens the full privacy policy in your browser'
+                : 'Shows what this app stores and where, without leaving the app'
+            }
+          />
+          <ListRow
+            title="Terms of service"
+            subtitle={
+              isLegalConfigured
+                ? TERMS_OF_SERVICE_URL
+                : 'Shown below — no policy host configured yet'
+            }
+            navigates={isLegalConfigured}
+            onPress={
+              isLegalConfigured
+                ? () => {
+                    void Linking.openURL(TERMS_OF_SERVICE_URL);
+                  }
+                : () => setShowLegalDetail((v) => !v)
+            }
+            style={{ paddingHorizontal: 0 }}
+            accessibilityHint={
+              isLegalConfigured
+                ? 'Opens the full terms of service in your browser'
+                : 'Shows the terms without leaving the app'
+            }
+          />
+
+          {showLegalDetail ? (
+            <View style={{ marginTop: theme.spacing.md }}>
+              <Text variant="bodyStrong">What this app stores</Text>
+              {DATA_SUMMARY.split('\n').map((line, i) => (
+                <View key={i} style={styles.bulletRow}>
+                  <View style={styles.bulletIcon}>
+                    <Icon name="check" size={12} tone="tertiary" />
+                  </View>
+                  <Text variant="caption" tone="secondary" style={styles.bulletText}>
+                    {line}
+                  </Text>
+                </View>
+              ))}
+              <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
+                OpenRouter&apos;s own terms and privacy policy govern your account, your usage and
+                your billing. This app is a read-only client over OpenRouter&apos;s public API and
+                does not mediate any of that.
+              </Text>
+            </View>
+          ) : null}
+        </Surface>
+      </Section>
+
       {/* ---------------------------------------------------------- about -- */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="ABOUT" />
@@ -490,25 +776,28 @@ export default function SettingsScreen() {
           <View
             style={[styles.rule, { backgroundColor: theme.colors.separator, marginVertical: 12 }]}
           />
-          <Text variant="bodyStrong">What the OpenRouter API can tell this app</Text>
+          <Text variant="bodyStrong">What your key can do on OpenRouter&apos;s API</Text>
           <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
-            Everything here comes from OpenRouter&apos;s public API. There are no estimates, no
-            scraped dashboards, and no invented screens.
+            This table describes the credential you connected, not the screens in this app. Two rows
+            are properties of the key alone: it can run completions, which this app has no screen
+            for, and OpenRouter may add capabilities this build does not know about. Everything the
+            app does show comes from OpenRouter&apos;s public API — no estimates, no scraped
+            dashboards, no invented screens.
           </Text>
 
-          <AboutItem
+          <FactList
             ok={false}
             text="There is no endpoint that lists individual requests. This app cannot show a request history — only the 30-day activity rollup a Management key can read, and a single generation when you have its id."
           />
-          <AboutItem
+          <FactList
             ok={false}
             text="Prompts and completions are stored only when Input & Output Logging was on when the request ran. If it was off, the content is simply not there to read."
           />
-          <AboutItem
+          <FactList
             ok={false}
             text="Analytics and the activity rollup cover completed UTC days. Today is never included, so the newest bucket is always yesterday."
           />
-          <AboutItem
+          <FactList
             ok
             text="With a Management key, this app can create, edit and delete API keys. That is the only thing it changes on your account — nothing is ever written to your usage."
           />
@@ -530,6 +819,29 @@ export default function SettingsScreen() {
 }
 
 /* ------------------------------------------------------------ fragments -- */
+
+/**
+ * Reports what the wipe actually removed, in the user's terms rather than in
+ * storage-key names. Counts are real, so "3 cached responses" means three
+ * queries were dropped — a wipe that quietly removed nothing must not be able
+ * to say the same sentence.
+ */
+function describeWipe(result: ClearAllResult): string {
+  // Deliberately says "the key", not "the keychain entry": on the web build
+  // there is no keychain and never was, and a message that named one would be
+  // false there.
+  const stored = result.storageKeysRemoved.length;
+  const parts = [
+    `The key and ${stored} stored app ${stored === 1 ? 'setting' : 'settings'} removed`,
+    `${result.queriesDiscarded} cached ${
+      result.queriesDiscarded === 1 ? 'response' : 'responses'
+    } cleared from memory`,
+  ];
+  if (result.mutationsDiscarded > 0) {
+    parts.push(`${result.mutationsDiscarded} pending request discarded`);
+  }
+  return `${parts.join('. ')}.`;
+}
 
 /**
  * Where the key actually is, read from the vault rather than asserted. On web
@@ -581,7 +893,13 @@ function SecurityFact({ title, body }: { title: string; body: string }) {
   );
 }
 
-function AboutItem({ ok, text }: { ok: boolean; text: string }) {
+/**
+ * A bulleted yes/no line. `ok` reads as a check ("this happens"), so the
+ * privacy list and the about list can share one implementation — the about
+ * list passes `ok={false}` for the capabilities this app does *not* have, and
+ * the privacy list passes `ok={false}` for the one thing the wipe cannot do.
+ */
+function FactList({ ok, text }: { ok: boolean; text: string }) {
   return (
     <View style={styles.aboutItem}>
       <View style={styles.bulletIcon}>
@@ -604,4 +922,6 @@ const styles = {
   aboutItem: { flexDirection: 'row', marginTop: 12 },
   aboutText: { flex: 1 },
   bulletIcon: { width: 18, paddingTop: 2 },
+  bulletRow: { flexDirection: 'row', gap: 8, marginTop: 6 },
+  bulletText: { flex: 1 },
 } as const;

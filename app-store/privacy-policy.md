@@ -1,0 +1,193 @@
+# Privacy Policy — OpenRouter Mobile
+
+**Last updated:** 28 September 2026
+**Applies to:** OpenRouter Mobile for iOS and Android (bundle id / package `ai.openrouter.mobile`)
+**Contact:** makan.midyaty@gmail.com
+
+---
+
+## The short version
+
+This app has no server, and the person who made it never receives any of your data.
+It talks to one service — `openrouter.ai` — using a credential you supply yourself, and
+it keeps that credential in your device's own keychain. There is no analytics, no crash
+reporting, no advertising, and no tracking of any kind.
+
+---
+
+## 1. Who this app is
+
+OpenRouter Mobile is an **unofficial** third-party client. It is not affiliated with,
+endorsed by, or operated by OpenRouter. It is a native app that calls OpenRouter's
+public API so you can view your own account information — balance, spend, analytics,
+API keys and the model catalog — on your phone.
+
+You must already have an OpenRouter account. The app cannot create one, cannot use one
+without your credential, and has no account of its own.
+
+## 2. What the app collects
+
+**The developer of this app collects no personal data of any kind.** There is no backend,
+no server, and no channel through which anything could reach the developer.
+
+What the app *does* transmit is covered in section 3: your OpenRouter API key and your
+OpenRouter account identifier, both sent to `openrouter.ai` — your own service — and to
+nowhere else. Because an account identifier does leave the device, the app's store
+listing declares it, as **Identifiers → User ID, for app functionality, linked to you,
+not used to track you**. Declaring it is the honest description of what the app does; the
+developer still receives none of it.
+
+Category by category:
+
+- **No data is collected by the developer.** The app has no backend. There is no server
+  operated by the developer that your usage, your balance, or your keys pass through.
+- **No analytics or telemetry.** The app contains no analytics SDK, no crash reporter,
+  no error-reporting service and no session-recording tool. Nothing measures how you
+  use the app, how often you open it, or which screens you visit. The app logs nothing:
+  there is not a single log statement in it.
+- **No advertising and no advertising identifiers.** The app contains no advertising
+  SDK, does not display ads, and never reads the device advertising identifier (IDFA).
+  Because it does not track, it never shows an App Tracking Transparency prompt and
+  does not need one.
+- **No contacts, photos, location, microphone, camera, health, or Bluetooth access.**
+  The app requests none of these permissions and declares none of them. It also does not
+  use Face ID or any other biometric prompt, and asks for no protected-resource usage
+  description.
+
+## 3. What the app sends, and to whom
+
+The app contacts exactly one host: **`https://openrouter.ai/api/v1`**, using the API
+key you provide. That is your own OpenRouter account, reached with your own credential.
+It is not the developer's service, and the developer has no access to it.
+
+Every request sends your OpenRouter API key in the `Authorization` header, because
+that is how OpenRouter authenticates you. Alongside it the app sends three fixed
+attribution headers, which contain no information about you:
+
+| Header | Value | Why |
+| --- | --- | --- |
+| `HTTP-Referer` | `https://openrouter.ai/settings/keys` | OpenRouter attributes public app rankings. It points at an OpenRouter page, not at the developer. |
+| `X-OpenRouter-Title` | `OpenRouter Mobile` | The app's display name. |
+| `X-OpenRouter-Categories` | `cli-agent` | The app category OpenRouter records for rankings. |
+
+Nothing else is transmitted. The app does not send your device model, your IP-derived
+location, your contacts, or any identifier of its own. Your OpenRouter account
+identifier, which OpenRouter returns when it reports on your key, is stored on the
+device and goes back to OpenRouter as part of that same credential; it is never sent
+anywhere else.
+
+Your balance, spend, activity rows, analytics and generation records are **read** from
+OpenRouter at your request and rendered. They are never transmitted onward by this app.
+
+**OpenRouter's own privacy policy governs that data.** Once your key leaves the device
+it is handled by OpenRouter under their terms. See
+<https://openrouter.ai/privacy>. This policy covers only what this app does on your
+device, and the developer is not a party to that exchange.
+
+## 4. What the app stores on your device
+
+Only three things, all local:
+
+| What | Where | Notes |
+| --- | --- | --- |
+| Your OpenRouter API key | iOS Keychain / Android Keystore, via the system secure store | The only secret. Marked *this device only*, so it is readable only while your device is unlocked and is not carried over by a backup to another device. |
+| A redacted key label, key type, and your OpenRouter account id | On-device app storage (`AsyncStorage`) | For example `sk-or-v1-au7…890`, whether it is a regular or a Management key, and the account id OpenRouter reports. No secret material. This is the account identifier the app's store listing declares. |
+| Your light / dark / system theme choice | On-device app storage (`AsyncStorage`) | Not account data, and not declared. |
+
+Account figures you see — balance, spend, activity — are **not** stored to disk. They
+are held in memory for the life of the app process and are gone when the app closes or
+is terminated.
+
+**No biometric gate.** The app does not use Face ID, Touch ID or any other biometric
+prompt, and asks for no protected-resource permission. The key is protected by the
+platform keychain and by the device lock, nothing more.
+
+**The web build is different, on purpose.** If you run the web version in a browser,
+there is no system keychain available, so the app refuses to persist your key at all and
+holds it in memory for that browsing session only. It does not fall back to
+`localStorage`, because any script on the page could read that.
+
+## 5. Third parties
+
+No third-party analytics, advertising, attribution or crash-reporting company receives
+anything from this app. There are none in it.
+
+OpenRouter is the one service your data reaches. It is a service **you** chose and
+already have an account with, not a third party the developer added to the app. The
+developer has no relationship with, and no visibility into, that traffic.
+
+## 6. How to delete your data
+
+**Delete everything the app holds on this device (recommended):**
+Open the app, go to **Settings → Privacy → Delete all local data**, and confirm. This is
+the complete wipe. It removes the key from your device's keychain, removes the stored
+key label and account id, clears every cached account figure from memory, resets your
+theme preference, and then tells you exactly what it removed. If any part of that fails,
+the app says so rather than reporting a clean sweep.
+
+**Delete just the key from this app:**
+**Settings → Disconnect** does the same thing to the key and the cached account data,
+but leaves your theme preference alone.
+
+**Revoke the key entirely:**
+Neither of the above cancels the key at OpenRouter. To make it genuinely dead, delete
+or revoke it at <https://openrouter.ai/settings/keys>.
+
+**Delete your OpenRouter account:**
+That is an OpenRouter action, not an app action. See
+<https://openrouter.ai/settings>.
+
+**What stays behind:** after Disconnect, the only thing left on the device is your theme
+preference (light / dark / system). It is not account data, it is not linked to you, and
+you can change or clear it at any time in **Settings → Appearance**. The full wipe in
+Settings → Privacy resets it too.
+
+**On iOS specifically:** the Keychain can survive deleting and reinstalling the app
+under the same bundle identifier, because the keychain entry belongs to the bundle
+identifier rather than to the app. "Delete the app" is therefore not always a revoke.
+Use **Settings → Privacy → Delete all local data** first, or revoke the key at
+OpenRouter, if you want to be certain it is gone.
+
+## 7. Children
+
+The app is not directed at children and is not intended for users under 13. The
+developer collects no data from anyone, of any age, because the developer collects no
+data at all. It does display a user's own financial figures, which is why the store
+listings target an adult audience.
+
+## 8. Your rights
+
+Depending on where you live you may have rights to access, correct, export, erase or
+port your personal data, or to object to its processing. Because **the developer of this
+app holds none of your data**, there is nothing for the developer to access, correct,
+export or erase. Requests about your OpenRouter account data should go to OpenRouter,
+who are the party that actually hold it: <https://openrouter.ai/privacy>.
+
+To have the app forget everything it has on your device, use
+**Settings → Privacy → Delete all local data** and then delete the app.
+
+## 9. Security
+
+The API key is stored in the platform's secure store (iOS Keychain / Android
+Keystore) and never written to app storage, a log line, or a URL. It is held in memory
+only for the life of the app process. The app makes no request to any host other than
+`openrouter.ai`, over HTTPS.
+
+Two further facts, because a security section that only reassures is not a security
+section. There is no biometric prompt: the key is protected by the keychain and the
+device lock, so anyone who can unlock the device can read it. And the app logs nothing —
+there is no log statement anywhere in it — so a crash report from the OS cannot carry
+your key.
+
+## 10. Changes to this policy
+
+If this policy changes, the "Last updated" date at the top changes with it, and the new
+version is published at the URL recorded in the app's App Store Connect listing before
+the app is updated. Material changes will be described in the app's release notes.
+
+## 11. Contact
+
+Questions about this policy: **makan.midyaty@gmail.com**
+
+This app is provided as-is, with no warranty. See `terms-of-service.md`, which is
+incorporated here by reference.

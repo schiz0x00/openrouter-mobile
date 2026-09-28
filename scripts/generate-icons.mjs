@@ -24,15 +24,17 @@ const CHARTREUSE_DIM = [0x7a, 0x9c, 0x1f];
 
 function crc32(buf) {
   let c;
-  const table = crc32.table ?? (crc32.table = (() => {
-    const t = new Int32Array(256);
-    for (let n = 0; n < 256; n++) {
-      c = n;
-      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-      t[n] = c;
-    }
-    return t;
-  })());
+  const table =
+    crc32.table ??
+    (crc32.table = (() => {
+      const t = new Int32Array(256);
+      for (let n = 0; n < 256; n++) {
+        c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        t[n] = c;
+      }
+      return t;
+    })());
   let crc = -1;
   for (let i = 0; i < buf.length; i++) crc = table[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
   return (crc ^ -1) >>> 0;
@@ -115,7 +117,8 @@ const over = (dst, src, alpha) => [
  */
 function renderIcon(size, opts = {}) {
   const { inset = 0, background = GROUND, transparent = false } = opts;
-  const SS = 3; // supersampling factor for anti-aliasing
+  // Subsamples per axis, accumulated and composited ONCE per pixel.
+  const SS = 3;
   const px = new Uint8Array(size * size * 4);
 
   // Mark geometry, in normalised units relative to the full canvas.
@@ -157,6 +160,16 @@ function renderIcon(size, opts = {}) {
         }
       }
 
+      // Supersampling, done properly: each shape's coverage is ACCUMULATED
+      // across the SS x SS block and composited once, at the block's mean
+      // coverage. Compositing each sub-sample straight onto the destination
+      // instead dilates every edge by up to a whole sub-pixel — three times
+      // over — which is not anti-aliasing, it is a blur, and it makes the
+      // small ring nodes read fatter at 40px than they are.
+      const samples = SS * SS;
+      let covLink = 0;
+      const covNodes = nodes.map(() => 0);
+
       for (let sy = 0; sy < SS; sy++) {
         for (let sx = 0; sx < SS; sx++) {
           const u = (x + (sx + 0.5) / SS) / size;
@@ -164,21 +177,27 @@ function renderIcon(size, opts = {}) {
 
           // Link
           const dLink = segmentSdf(u, v, linkA.x, linkA.y, linkA.x2, linkA.y2) - linkWidth / 2;
-          const covLink = coverage(dLink, 1.2 / size);
-          if (covLink > 0) [r, g, b] = over([r, g, b], CHARTREUSE_DIM, covLink);
+          covLink += coverage(dLink, 1.2 / size);
 
           // Nodes, drawn as rings so the link reads as passing through them.
           // `max`, not `min`: a point outside both circles must land OUTSIDE the
           // ring, which is what keeps the plate from flooding.
-          for (const n of nodes) {
+          for (let i = 0; i < nodes.length; i++) {
+            const n = nodes[i];
             const dOuter = circleSdf(u, v, n.x, n.y, n.r);
             const dInner = circleSdf(u, v, n.x, n.y, n.r * 0.5);
             const ring = Math.max(dOuter, -dInner);
-            const covRing = coverage(ring, 1.2 / size);
-            if (covRing > 0) [r, g, b] = over([r, g, b], n.colour, covRing);
+            covNodes[i] += coverage(ring, 1.2 / size);
           }
         }
       }
+
+      covLink /= samples;
+      for (let i = 0; i < nodes.length; i++) {
+        const mean = covNodes[i] / samples;
+        if (mean > 0) [r, g, b] = over([r, g, b], nodes[i].colour, mean);
+      }
+      if (covLink > 0) [r, g, b] = over([r, g, b], CHARTREUSE_DIM, covLink);
 
       const o = (y * size + x) * 4;
       px[o] = Math.round(r);

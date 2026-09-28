@@ -4,14 +4,11 @@
  * Pure maths, no rendering. Kept separate from the components so the scale
  * maths — which is where chart bugs actually live — can be unit-tested without
  * mounting anything.
+ *
+ * Every export here is used by a chart. Axis *label* formatting deliberately
+ * does not live in this file: it belongs to `src/lib/format`, and a second
+ * formatter is how the same figure comes to render two ways on one screen.
  */
-
-export interface Rect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
 
 export interface Point {
   x: number;
@@ -100,35 +97,6 @@ export function selectTickIndices(count: number, maxLabels: number): number[] {
   return out;
 }
 
-/** Catmull-Rom → cubic Bézier. Produces a smooth line without overshoot. */
-export function smoothPath(points: readonly Point[], tension = 0.2): string {
-  if (points.length === 0) return '';
-  if (points.length === 1) {
-    const p = points[0]!;
-    return `M ${p.x} ${p.y}`;
-  }
-  if (points.length === 2) {
-    const [a, b] = points as [Point, Point];
-    return `M ${a.x} ${a.y} L ${b.x} ${b.y}`;
-  }
-
-  let d = `M ${points[0]!.x} ${points[0]!.y}`;
-  for (let i = 0; i < points.length - 1; i++) {
-    const p0 = points[i - 1] ?? points[i]!;
-    const p1 = points[i]!;
-    const p2 = points[i + 1]!;
-    const p3 = points[i + 2] ?? p2;
-
-    const c1x = p1.x + ((p2.x - p0.x) / 6) * (tension * 6);
-    const c1y = p1.y + ((p2.y - p0.y) / 6) * (tension * 6);
-    const c2x = p2.x - ((p3.x - p1.x) / 6) * (tension * 6);
-    const c2y = p2.y - ((p3.y - p1.y) / 6) * (tension * 6);
-
-    d += ` C ${round(c1x)} ${round(c1y)}, ${round(c2x)} ${round(c2y)}, ${round(p2.x)} ${round(p2.y)}`;
-  }
-  return d;
-}
-
 /** Straight polyline. Used where smoothing would imply data that isn't there. */
 export function linearPath(points: readonly Point[]): string {
   if (points.length === 0) return '';
@@ -136,14 +104,6 @@ export function linearPath(points: readonly Point[]): string {
 }
 
 const round = (n: number) => Number(n.toFixed(2));
-
-/** Closes a line path down to the baseline so it can be filled. */
-export function closeToBaseline(path: string, points: readonly Point[], baselineY: number): string {
-  if (points.length === 0) return '';
-  const first = points[0]!;
-  const last = points[points.length - 1]!;
-  return `${path} L ${round(last.x)} ${round(baselineY)} L ${round(first.x)} ${round(baselineY)} Z`;
-}
 
 /**
  * Arc path for a donut segment.
@@ -194,37 +154,4 @@ export function nearestIndex(xs: readonly number[], target: number): number {
     }
   }
   return best;
-}
-
-/**
- * Truncates a label to fit, keeping the tail for model ids (where the
- * distinguishing part is at the end) and the head for everything else.
- */
-export function truncateLabel(label: string, maxChars: number, keepTail = false): string {
-  if (label.length <= maxChars) return label;
-  if (maxChars <= 1) return label.slice(0, Math.max(1, maxChars));
-  return keepTail ? `…${label.slice(-(maxChars - 1))}` : `${label.slice(0, maxChars - 1)}…`;
-}
-
-/** Formats an axis tick compactly, matching the app's number conventions. */
-export function formatTick(value: number, kind: 'money' | 'count' = 'count'): string {
-  if (kind === 'money') {
-    const abs = Math.abs(value);
-    if (abs === 0) return '$0';
-    if (abs < 0.01) return `<$0.01`;
-    if (abs < 1) return `$${value.toFixed(2)}`;
-    if (abs < 1000) return `$${value.toFixed(0)}`;
-    return `$${compact(value)}`;
-  }
-  if (value === 0) return '0';
-  if (Math.abs(value) >= 1000) return compact(value);
-  return String(Number(value.toFixed(1)));
-}
-
-function compact(n: number): string {
-  const abs = Math.abs(n);
-  if (abs >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
-  if (abs >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  if (abs >= 1e3) return `${(n / 1e3).toFixed(abs >= 1e4 ? 0 : 1)}K`;
-  return n.toFixed(0);
 }

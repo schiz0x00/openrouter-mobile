@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "OpenRouter",
+    "name": "OpenRouter Mobile",
     "slug": "openrouter-mobile",
     "scheme": "openrouter",
     "version": "1.0.0",
@@ -26,8 +26,12 @@
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#03080A"
       },
-      "edgeToEdgeEnabled": true,
-      "predictiveBackGestureEnabled": true
+      "predictiveBackGestureEnabled": true,
+      "blockedPermissions": [
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE"
+      ]
     },
     "web": {
       "bundler": "metro",
@@ -37,6 +41,7 @@
     "plugins": [
       "expo-router",
       "expo-web-browser",
+      "./plugins/withPrivacyManifest",
       [
         "expo-splash-screen",
         {
@@ -50,7 +55,7 @@
         "expo-secure-store",
         {
           "configureAndroidBackup": true,
-          "faceIDPermission": "Allow OpenRouter to unlock your stored API key."
+          "faceIDPermission": false
         }
       ],
       "expo-font"

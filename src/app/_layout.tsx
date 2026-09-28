@@ -26,9 +26,16 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ApiError, toApiError } from '../lib/api/errors';
-import { useCredentialStore } from '../state/credential';
+import { setQueryClient, useCredentialStore } from '../state/credential';
 import { ThemeProvider, useTheme } from '../theme/ThemeProvider';
 
+/**
+ * The splash is pinned here, before the first render, so the user never sees a
+ * white flash between the launch screen and the app's own background.
+ * `RootNavigator` hides it as soon as the first frame is committed — not when
+ * hydration or the network check finishes, because the screens behind it are
+ * already rendering their skeletons and a held splash is just a delay.
+ */
 void SplashScreen.preventAutoHideAsync().catch(() => {
   // Already hidden, or unsupported on this platform. Nothing to recover from.
 });
@@ -45,8 +52,17 @@ function createQueryClient(): QueryClient {
           // user's rate limit for a guaranteed identical answer.
           if (apiError.kind === 'unauthorized') return false;
           if (apiError.kind === 'forbidden_management_key') return false;
+          if (apiError.kind === 'forbidden') return false;
           if (apiError.kind === 'not_found') return false;
           if (apiError.kind === 'parse') return false;
+          // A cancellation is not a failure to retry, at all, ever.
+          if (apiError.kind === 'cancelled') return false;
+          // …and neither is a rate limit the server has already told us to
+          // wait out. The inner client decided not to replay inside the named
+          // window; replaying it one layer up would recreate exactly the
+          // request storm that decision exists to prevent, and would do it
+          // across the whole burst of parallel analytics queries at once.
+          if (apiError.kind === 'rate_limited' && apiError.retryAfterMs !== undefined) return false;
           return failureCount < 2;
         },
         refetchOnWindowFocus: false,
@@ -63,6 +79,13 @@ function RootNavigator() {
   const theme = useTheme();
   const hydrate = useCredentialStore((s) => s.hydrate);
   useForegroundVerification();
+
+  useEffect(() => {
+    void SplashScreen.hideAsync().catch(() => {
+      // Already hidden, or unsupported on this platform. `hideAsync` is
+      // idempotent, so an empty dependency list is all the guard this needs.
+    });
+  }, []);
 
   useEffect(() => {
     void hydrate();
@@ -113,6 +136,16 @@ export default function RootLayout() {
   // Compiler treats a bare function reference in a `useMemo` dependency as
   // something it cannot prove is stable, and would rather it were explicit.
   const queryClient = useMemo(() => createQueryClient(), []);
+
+  // The credential store owns *when* the account changes; it needs a way to
+  // reach the cache to drop every response that was fetched with the previous
+  // key. This layout is the only place that owns the client, so this is the
+  // one place the handoff happens. A subscribe-and-clear effect here would be
+  // the same guarantee by a longer road — this one cannot be forgotten by the
+  // next `disconnect()` caller.
+  useEffect(() => {
+    setQueryClient(queryClient);
+  }, [queryClient]);
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>

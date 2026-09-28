@@ -15,11 +15,19 @@ import type { AnalyticsRow } from '../api/schemas';
 
 export type { AnalyticsRow };
 
-/** Coerces a cell to a finite number, or `null` when it is absent/blank. */
+/**
+ * Coerces a cell to a finite number, or `null` when it is absent or blank.
+ *
+ * The trim matters: a whitespace-only cell is *absent*, not zero. Without it
+ * `Number('  ')` is 0, so a blank cell became a real measurement while
+ * `readString` correctly called the same cell empty — the two readers
+ * disagreed about what the same value meant.
+ */
 export function readNumber(row: AnalyticsRow, column: string): number | null {
   const raw = row[column];
-  if (raw === null || raw === undefined || raw === '') return null;
-  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const n = typeof raw === 'number' ? raw : Number(typeof raw === 'string' ? raw.trim() : raw);
   return Number.isFinite(n) ? n : null;
 }
 
@@ -34,6 +42,18 @@ export function readString(row: AnalyticsRow, column: string): string | null {
   if (raw === null || raw === undefined) return null;
   const s = String(raw).trim();
   return s === '' ? null : s;
+}
+
+/** Reads a cell as a boolean, or `null` when it is absent or not boolean-ish. */
+export function readBoolean(row: AnalyticsRow, column: string): boolean | null {
+  const raw = row[column];
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string') {
+    const s = raw.trim().toLowerCase();
+    if (s === 'true') return true;
+    if (s === 'false') return false;
+  }
+  return null;
 }
 
 /** Sums a column across rows, ignoring absent cells. */
@@ -69,7 +89,7 @@ export function findBucketColumn(row: AnalyticsRow): string | null {
  * is anchored to UTC midnight, never local midnight — bucketing is a UTC
  * concept throughout this app.
  */
-export function parseBucket(value: string | number | null | undefined): Date | null {
+export function parseBucket(value: unknown): Date | null {
   if (value === null || value === undefined || value === '') return null;
   if (typeof value === 'number' && Number.isFinite(value)) {
     // Heuristic: seconds vs milliseconds.

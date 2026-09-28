@@ -8,6 +8,17 @@
  *   - map transport/HTTP failures to `ApiError`
  *   - validate the body with the caller's zod schema
  *
+ * Two rules govern the retry loop, and both exist because a wrong retry here
+ * is not a slower screen — it is a wrong side effect:
+ *
+ *   - **Only idempotent requests are replayed.** `POST /keys` mints a live
+ *     credential whose raw secret is returned exactly once; replaying it after
+ *     a timeout leaves an orphan nobody can revoke. Non-idempotent calls fail
+ *     fast and the user decides.
+ *   - **`Retry-After` decides whether to retry, not just when.** A wait longer
+ *     than `MAX_HONOURED_RETRY_AFTER_MS` ends the request instead of burning
+ *     three more against a limit the server just named.
+ *
  * It holds no state beyond an optional credential getter, so the same client
  * serves the public (unauthenticated) model catalog and the authenticated
  * analytics routes.
@@ -37,6 +48,28 @@ const BASE_BACKOFF_MS = 400;
 /** Jitter so a burst of parallel queries does not retry in lockstep. */
 const jitter = (ms: number) => ms * (0.7 + Math.random() * 0.6);
 
+/**
+ * The longest server-requested wait we will sit through before giving up
+ * instead of replaying. A `Retry-After: 60` is an instruction, not a
+ * suggestion: honouring it by *not* firing is correct on a phone, where
+ * blocking a request for a minute is indistinguishable from a hang.
+ */
+const MAX_HONOURED_RETRY_AFTER_MS = 5_000;
+
+/**
+ * Methods that are safe to replay: the request has no effect beyond producing
+ * its own response. PATCH belongs here because `PATCH /keys/{hash}` sets
+ * fields to a value the caller already knows, so a duplicate application is a
+ * no-op. POST is excluded by default — a replayed `POST /keys` mints a *second*
+ * live credential whose secret the app can never show or revoke, because the
+ * raw key is returned exactly once.
+ */
+const IDEMPOTENT_METHODS = new Set(['GET', 'DELETE', 'PATCH']);
+
+function isIdempotentMethod(method: 'GET' | 'POST' | 'PATCH' | 'DELETE'): boolean {
+  return IDEMPOTENT_METHODS.has(method);
+}
+
 export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   path: string;
@@ -47,6 +80,12 @@ export interface RequestOptions {
   /** Override the per-attempt timeout. */
   timeoutMs?: number;
   signal?: AbortSignal;
+  /**
+   * Safe to replay: the request has no side effect beyond the response.
+   * Defaults to a method-based inference, so this only needs setting to opt a
+   * POST (`/analytics/query` is a pure read) *into* retrying.
+   */
+  idempotent?: boolean;
 }
 
 export function buildQueryString(
@@ -61,10 +100,49 @@ export function buildQueryString(
   return parts.length ? `?${parts.join('&')}` : '';
 }
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/**
+ * Sleeps, but gives up immediately if the caller's signal aborts first.
+ * Without this a cancelled request still sat through the full backoff before
+ * discovering it had nothing left to do.
+ */
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApiError({ kind: 'cancelled', message: 'The request was cancelled.' }));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ApiError({ kind: 'cancelled', message: 'The request was cancelled.' }));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+/**
+ * `Retry-After` is either delta-seconds or an HTTP-date (RFC 9110). Returns
+ * milliseconds to wait, or `undefined` when the header is absent, malformed, or
+ * already in the past.
+ */
+export function parseRetryAfter(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds)) return seconds > 0 ? seconds * 1000 : undefined;
+  const at = Date.parse(raw);
+  if (Number.isNaN(at)) return undefined;
+  const delta = at - Date.now();
+  return delta > 0 ? delta : undefined;
+}
 
 function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+function cancelled(): ApiError {
+  return new ApiError({ kind: 'cancelled', message: 'The request was cancelled.' });
 }
 
 async function parseBody(response: Response): Promise<unknown> {
@@ -92,6 +170,10 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
     signal,
   } = options;
 
+  // Before the keychain round-trip, not after: there is no reason to unlock the
+  // Keychain for a request that is already known to be dead.
+  if (signal?.aborted) throw cancelled();
+
   const url = `${API_BASE_URL}${path}${buildQueryString(query)}`;
 
   const headers: Record<string, string> = {
@@ -113,10 +195,15 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
 
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
+  // The signal may have aborted during the credential read above, in which
+  // case the listener is registered too late to ever fire.
+  if (signal?.aborted) throw cancelled();
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const onOuterAbort = () => controller.abort();
-  signal?.addEventListener('abort', onOuterAbort);
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', onOuterAbort);
 
   let response: Response;
   try {
@@ -128,8 +215,11 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
     });
   } catch (err) {
     if (signal?.aborted) {
-      throw new ApiError({ kind: 'timeout', message: 'The request was cancelled.', cause: err });
+      // The *caller* cancelled. Not a timeout: retrying would keep an
+      // unmounted screen's request chain alive through the whole backoff.
+      throw new ApiError({ kind: 'cancelled', message: 'The request was cancelled.', cause: err });
     }
+    // The internal deadline fired with the outer signal intact — a real timeout.
     throw toApiError(err);
   } finally {
     clearTimeout(timeout);
@@ -140,18 +230,19 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
 
   if (!response.ok) {
     const err = errorFromResponse(response.status, parsed);
-    // A `Retry-After` header is an explicit server instruction to come back, so
-    // it overrides the status-derived retryability. Re-wrap rather than mutate,
-    // because `ApiError` is immutable by design.
-    const retryAfter = Number(response.headers.get('retry-after'));
-    if (Number.isFinite(retryAfter) && retryAfter > 0) {
+    // `Retry-After` is an explicit instruction about *when* to come back. The
+    // old code used it only to flip a boolean and then retried in 400ms, which
+    // burned three requests against a limit the server had named. Carry the
+    // value so the retry loop can respect it — and so the UI can say so.
+    const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+    if (retryAfterMs !== undefined) {
       throw new ApiError({
         kind: err.kind,
         status: err.status,
         code: err.code,
         message: err.message,
         remedy: err.remedy,
-        retryable: true,
+        retryAfterMs,
         cause: err.cause,
       });
     }
@@ -164,18 +255,30 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
 /** Performs a request with bounded exponential backoff on transient failures. */
 export async function request(options: RequestOptions): Promise<unknown> {
   let lastError: ApiError | null = null;
+  const idempotent = options.idempotent ?? isIdempotentMethod(options.method ?? 'GET');
 
   for (let n = 0; n < MAX_ATTEMPTS; n++) {
+    // A signal aborted during the backoff sleep must not start another attempt.
+    if (options.signal?.aborted) throw cancelled();
     try {
       return await attempt(options);
     } catch (err) {
       const apiError = toApiError(err);
+      // A non-idempotent call fails fast: the user decides whether a timed-out
+      // `POST /keys` is worth repeating, because only they know whether the
+      // first one landed.
       const status = apiError.status;
       const retryable =
-        apiError.shouldAutoRetry && (status === undefined || isRetryableStatus(status));
+        idempotent &&
+        apiError.shouldAutoRetry &&
+        (status === undefined || isRetryableStatus(status));
       if (!retryable || n === MAX_ATTEMPTS - 1) throw apiError;
+      const delay = Math.max(apiError.retryAfterMs ?? 0, jitter(BASE_BACKOFF_MS * 2 ** n));
+      // The server named a wait longer than we will sit through. Replaying
+      // inside that window is a guaranteed failure, so say so instead.
+      if (delay > MAX_HONOURED_RETRY_AFTER_MS) throw apiError;
       lastError = apiError;
-      await sleep(jitter(BASE_BACKOFF_MS * 2 ** n));
+      await sleep(delay, options.signal);
     }
   }
 

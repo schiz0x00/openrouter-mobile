@@ -27,12 +27,23 @@ const numeric = z
     return Number.isFinite(n) ? n : null;
   });
 
-const numericRequired = z.union([z.number(), z.string()]).transform((v) => {
+/**
+ * A quantity the spec marks *required and numeric* — `metadata.row_count`, a
+ * free-tier quota's `limit`, an override's `min_prompt_tokens`.
+ *
+ * Unlike `numeric` this does not invent a 0 for a value it could not read. A
+ * block that reports "2 rows" as a non-number is malformed, and rendering it as
+ * zero rows would make a truncated response look like an empty account — the
+ * one failure the "unavailable is not zero" rule exists to prevent.
+ */
+const numericRequired = z.union([z.number(), z.string()]).transform((v, ctx) => {
   const n = typeof v === 'number' ? v : Number(v);
-  return Number.isFinite(n) ? n : 0;
+  if (!Number.isFinite(n)) {
+    ctx.addIssue({ code: 'custom', message: 'Expected a number' });
+    return z.NEVER;
+  }
+  return n;
 });
-
-const count = numeric.nullable().transform((v) => v ?? 0);
 
 const strOrNull = z.string().nullable().optional();
 
@@ -40,7 +51,20 @@ const envelope = <T extends z.ZodType>(inner: T) => z.looseObject({ data: inner 
 
 /* ------------------------------------------------------- GET /api/v1/key -- */
 
-export const limitResetSchema = z.enum(['daily', 'weekly', 'monthly']).nullish();
+/**
+ * `limit_reset` is an OPEN string on the wire, not a closed enum. The spec
+ * declares `{"type":["string","null"]}` for the read routes and puts
+ * `x-speakeasy-unknown-values: allow` on the write enum, so a fourth cadence
+ * ("yearly", say) would make a closed `z.enum` fail the *entire* `/key` and
+ * `/generation` response — and because `/key` is how the app discovers which
+ * credential class it holds, that locks every screen out until an update.
+ *
+ * Deliberately not `.catch(undefined)`: `undefined` here means "never resets",
+ * so swallowing an unknown cadence would render a spend cap as "Never".
+ * Unknown values are narrowed at the display/edit boundary instead
+ * (`asResetChoice` in `app/key/[hash].tsx`) and surfaced verbatim alongside it.
+ */
+export const limitResetSchema = z.string().nullish();
 
 export const freeModelQuotaSchema = z
   .looseObject({
@@ -62,14 +86,14 @@ export const keyInfoSchema = envelope(
     limit_remaining: numeric,
     limit_reset: limitResetSchema,
     include_byok_in_limit: z.boolean().nullish(),
-    usage: count,
-    usage_daily: count,
-    usage_weekly: count,
-    usage_monthly: count,
-    byok_usage: count,
-    byok_usage_daily: count,
-    byok_usage_weekly: count,
-    byok_usage_monthly: count,
+    usage: numeric,
+    usage_daily: numeric,
+    usage_weekly: numeric,
+    usage_monthly: numeric,
+    byok_usage: numeric,
+    byok_usage_daily: numeric,
+    byok_usage_weekly: numeric,
+    byok_usage_monthly: numeric,
     is_free_tier: z.boolean().nullish(),
     is_management_key: z.boolean().nullish(),
     is_provisioning_key: z.boolean().nullish(),
@@ -91,8 +115,8 @@ export const keyInfoSchema = envelope(
  */
 export const creditsSchema = envelope(
   z.looseObject({
-    total_credits: count,
-    total_usage: count,
+    total_credits: numeric,
+    total_usage: numeric,
   })
 );
 
@@ -109,10 +133,10 @@ export const apiKeySchema = z.looseObject({
   // `include_byok_in_limit`, and it is optional: a key that does not carry it
   // is *unspecified*, not "off". Declaring the field that does not exist is
   // what let a screen render a confident "Off" for a value nobody reported.
-  usage: count,
-  usage_daily: count,
-  usage_weekly: count,
-  usage_monthly: count,
+  usage: numeric,
+  usage_daily: numeric,
+  usage_weekly: numeric,
+  usage_monthly: numeric,
   is_free_tier: z.boolean().nullish(),
   is_provisioning_key: z.boolean().nullish(),
   is_management_key: z.boolean().nullish(),
@@ -132,20 +156,23 @@ export const apiKeyListSchema = envelope(z.array(apiKeySchema));
 /**
  * `POST /api/v1/keys` — the ONLY place a raw key is ever returned. The type
  * marks it so that `secret` cannot be logged or persisted by accident.
+ *
+ * The 201 body puts the secret at the **top level**, as a sibling of `data`:
+ * `{"data": {…key record, NO `key` field…}, "key": "sk-or-v1-…"}` with
+ * `required: ["data","key"]`. Reading it from inside `data` made every
+ * successful create a parse error, which orphaned a live, write-only
+ * credential the app could neither show nor revoke.
+ *
+ * The record is flattened out of the envelope so the screen keeps reading
+ * `created.name` / `created.created_at` off one flat object, and so the field
+ * list is not duplicated from `apiKeySchema` (which is the same record).
  */
-export const createdApiKeySchema = envelope(
-  z.looseObject({
+export const createdApiKeySchema = z
+  .looseObject({
     key: z.string(),
-    hash: strOrNull,
-    name: strOrNull,
-    label: strOrNull,
-    limit: numeric,
-    limit_reset: limitResetSchema,
-    include_byok_in_limit: z.boolean().nullish(),
-    is_free_tier: z.boolean().nullish(),
-    created_at: strOrNull,
+    data: apiKeySchema,
   })
-);
+  .transform((res) => ({ ...res.data, key: res.key }));
 
 /* -------------------------------------------------------- GET /activity -- */
 
@@ -160,12 +187,12 @@ export const activityItemSchema = z.looseObject({
   model_permaslug: strOrNull,
   endpoint_id: strOrNull,
   provider_name: strOrNull,
-  usage: count,
-  byok_usage_inference: count,
-  requests: count,
-  prompt_tokens: count,
-  completion_tokens: count,
-  reasoning_tokens: count,
+  usage: numeric,
+  byok_usage_inference: numeric,
+  requests: numeric,
+  prompt_tokens: numeric,
+  completion_tokens: numeric,
+  reasoning_tokens: numeric,
   workspace_id: strOrNull,
 });
 
@@ -199,7 +226,13 @@ export const analyticsMetaSchema = envelope(
  */
 export const analyticsQuerySchema = z.looseObject({
   data: z.looseObject({
-    data: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.null()]))),
+    // A row cell is declared as an unconstrained object by the spec, and the
+    // values really do arrive as strings ("1.25") or numbers depending on the
+    // metric. Narrowing at the edge is the wrong place: one unexpected cell
+    // type would fail *every* analytics screen at once. `readNumber` /
+    // `readString` in `lib/analytics/rows.ts` already coerce safely at read
+    // time, which is the layer this file's own header says coercion belongs in.
+    data: z.array(z.record(z.string(), z.unknown())),
     metadata: z.looseObject({
       query_time_ms: numericRequired,
       row_count: numericRequired,
@@ -227,7 +260,14 @@ const priceString = z
     return n;
   });
 
-export const modelPricingSchema = z.looseObject({
+/**
+ * A conditional price: "at or above `min_prompt_tokens` prompt tokens, these
+ * rates apply instead". Present on 76 of 458 live models, so ignoring it means
+ * showing a long-context request at *half* its real price with no indication
+ * that a different rate exists.
+ */
+const priceOverrideSchema = z.looseObject({
+  min_prompt_tokens: numericRequired,
   prompt: priceString,
   completion: priceString,
   request: priceString,
@@ -243,6 +283,23 @@ export const modelPricingSchema = z.looseObject({
   input_audio_cache: priceString,
 });
 
+export const modelPricingSchema = z.looseObject({
+  prompt: priceString,
+  completion: priceString,
+  request: priceString,
+  image: priceString,
+  image_output: priceString,
+  audio: priceString,
+  audio_output: priceString,
+  web_search: priceString,
+  internal_reasoning: priceString,
+  input_cache_read: priceString,
+  input_cache_write: priceString,
+  input_cache_write_1h: priceString,
+  input_audio_cache: priceString,
+  overrides: z.array(priceOverrideSchema).nullish(),
+});
+
 export const modelSchema = z.looseObject({
   id: z.string(),
   canonical_slug: strOrNull,
@@ -250,7 +307,7 @@ export const modelSchema = z.looseObject({
   name: strOrNull,
   created: numeric,
   description: strOrNull,
-  context_length: count,
+  context_length: numeric,
   architecture: z
     .looseObject({
       modality: strOrNull,
@@ -283,13 +340,35 @@ export const modelSchema = z.looseObject({
       default_effort: strOrNull,
     })
     .nullish(),
-  alias_target: z.array(z.string()).nullish(),
+  /**
+   * `alias_target` is an OBJECT `{ name, slug }`, not an array. It appears on
+   * the `~`-prefixed redirect rows of the public list (verified 2026-09-28:
+   * 18 of 458) and is absent entirely from `GET /models/user`. Declaring it as
+   * an array failed the whole 458-row catalog on 4% of it, which rendered the
+   * entire Models tab as a red error state.
+   *
+   * The array branch is kept only as a defensive fallback; nothing in the wire
+   * format shows it today. `name` stays nullable — only `slug` was non-null on
+   * every observed row.
+   */
+  alias_target: z
+    .union([z.array(z.string()), z.looseObject({ name: strOrNull, slug: z.string() })])
+    .nullish(),
   /** Present on `GET /api/v1/models/user`, absent from the public list. */
   endpoints: z.array(z.unknown()).nullish(),
   playground_settings: z.record(z.string(), z.unknown()).nullish(),
 });
 
 export const modelListSchema = envelope(z.array(modelSchema));
+
+/**
+ * `GET /api/v1/model/{author}/{slug}` — **singular** — returns `{ data: Model }`,
+ * unlike `/models` which returns an array of them under the same `data` key.
+ * Exported as its own schema so the detail fetcher cannot be pointed at a bare
+ * `modelSchema` again: that reads `id` off a `{ data: … }` wrapper and fails
+ * every model-detail load with a parse error.
+ */
+export const modelDetailSchema = envelope(modelSchema);
 
 /**
  * A per-provider endpoint from `/models/{author}/{slug}/endpoints`.
@@ -313,9 +392,53 @@ export const modelEndpointSchema = z.looseObject({
   pricing: modelPricingSchema.nullish(),
   quantization: strOrNull,
   supported_parameters: z.array(z.string()).nullish(),
-  supports_tool_choice: z.boolean().nullish(),
+  /**
+   * The wire sends an OBJECT of per-mode flags, never a bare boolean:
+   * `{"none":true,"auto":true,"required":true,"function":true}`. Declaring
+   * `z.boolean()` failed all 99 sampled endpoints and took the whole Providers
+   * section down for every model.
+   *
+   * `none: true` means the mode is NOT supported, so it is deliberately not
+   * counted toward the summary boolean. `null` is preserved as unavailable
+   * rather than collapsed to `false`, so a caller can distinguish "cannot" from
+   * "OpenRouter did not say".
+   */
+  supports_tool_choice: z
+    .union([
+      z.boolean(),
+      z.looseObject({
+        none: z.boolean().nullish(),
+        auto: z.boolean().nullish(),
+        required: z.boolean().nullish(),
+        function: z.boolean().nullish(),
+      }),
+    ])
+    .nullish()
+    .transform((v) => {
+      if (v === null || v === undefined) return null;
+      if (typeof v === 'boolean') return v;
+      return v.auto === true || v.required === true || v.function === true;
+    }),
   supports_implicit_caching: z.boolean().nullish(),
-  status: strOrNull,
+  /**
+   * The wire sends an undocumented INTEGER code (0, -2 and -5 all observed
+   * live on 2026-09-28), never the string the spec's `strOrNull` implied.
+   *
+   * The code is not documented, so this does not assert a meaning for every
+   * value: 0 becomes `live` and negatives become `degraded` (both of which the
+   * model screen's chip already matches on), and anything else stays `null` —
+   * unavailable — rather than rendering a bare "3" as if it were a label.
+   */
+  status: z
+    .union([z.string(), z.number()])
+    .nullish()
+    .transform((v) => {
+      if (v === null || v === undefined) return null;
+      if (typeof v === 'string') return v.length > 0 ? v : null;
+      if (v === 0) return 'live';
+      if (v < 0) return 'degraded';
+      return null;
+    }),
   uptime_last_5m: numeric,
   uptime_last_30m: numeric,
   uptime_last_1d: numeric,
@@ -342,7 +465,7 @@ export const modelEndpointsEnvelopeSchema = envelope(
 /* ----------------------------------------------------- catalog metadata -- */
 
 /** `GET /api/v1/models/count`. Honors only `output_modalities`. */
-export const modelCountSchema = envelope(z.looseObject({ count: count }));
+export const modelCountSchema = envelope(z.looseObject({ count: numeric }));
 
 /** `GET /api/v1/providers`. Use `slug`, never a slug derived from `name`. */
 export const providerSchema = z.looseObject({
@@ -357,7 +480,7 @@ export const providerSchema = z.looseObject({
 
 export const providerListSchema = envelope(z.array(providerSchema));
 
-/** `GET /api/v1/endpoints/zdr` — a flat list, with no `{id, endpoints}` wrapper. */
+/** `GET /api/v1/endpoints/zdr` — a flat list of endpoints, one per provider. */
 export const zdrEndpointSchema = z.looseObject({
   id: strOrNull,
   name: strOrNull,
@@ -372,7 +495,11 @@ export const zdrEndpointSchema = z.looseObject({
   uptime_last_30m: numeric,
 });
 
-export const zdrEndpointListSchema = z.array(zdrEndpointSchema);
+/**
+ * `/endpoints/zdr` is enveloped like every other OpenRouter route — a bare
+ * array schema could only ever throw a parse error against the real body.
+ */
+export const zdrEndpointListSchema = envelope(z.array(zdrEndpointSchema));
 
 /** `GET /api/v1/organization/members` — the only source of member email. */
 export const organizationMemberSchema = z.looseObject({
@@ -386,7 +513,7 @@ export const organizationMemberSchema = z.looseObject({
 export const organizationMemberListSchema = envelope(z.array(organizationMemberSchema)).or(
   z.looseObject({
     data: z.array(organizationMemberSchema),
-    total_count: count,
+    total_count: numeric,
   })
 );
 
@@ -404,7 +531,13 @@ export const providerResponseSchema = z.looseObject({
    * this stays a plain string and the UI renders unknown providers verbatim.
    */
   provider_name: strOrNull,
-  routed_service_tier: z.enum(['flex', 'priority']).nullish(),
+  /**
+   * Also an open string: the spec declares `enum: ["flex","priority"]` with
+   * `x-speakeasy-unknown-values: allow`, so a new tier would fail the whole
+   * generation response. The only consumer renders the value verbatim as
+   * `${tier} tier`, so it needs no narrowing.
+   */
+  routed_service_tier: strOrNull,
 });
 
 /**
@@ -416,8 +549,8 @@ export const generationSchema = envelope(
   z.looseObject({
     id: z.string(),
     upstream_id: strOrNull,
-    total_cost: count,
-    usage: count,
+    total_cost: numeric,
+    usage: numeric,
     cache_discount: numeric,
     upstream_inference_cost: numeric,
     created_at: strOrNull,
@@ -502,7 +635,7 @@ export const generationContentSchema = envelope(
 );
 
 /** `DELETE /api/v1/keys/{hash}` — the whole body is `{ deleted: true }`. */
-export const deleteKeyResponseSchema = z.looseObject({ deleted: z.boolean().nullish() });
+export const deleteKeyResponseSchema = z.looseObject({ deleted: z.literal(true) });
 
 /* ----------------------------------------------------------------- oauth -- */
 
@@ -531,11 +664,11 @@ export function normalizeOAuthExchange(raw: unknown): { key: string; user_id?: s
 export type KeyInfo = z.infer<typeof keyInfoSchema>['data'];
 export type Credits = z.infer<typeof creditsSchema>['data'];
 export type ApiKey = z.infer<typeof apiKeySchema>;
-export type CreatedApiKey = z.infer<typeof createdApiKeySchema>['data'];
+export type CreatedApiKey = z.infer<typeof createdApiKeySchema>;
 export type ActivityItem = z.infer<typeof activityItemSchema>;
 export type AnalyticsMeta = z.infer<typeof analyticsMetaSchema>['data'];
 export type AnalyticsQueryResponse = z.infer<typeof analyticsQuerySchema>;
-export type AnalyticsRow = Record<string, string | number | null>;
+export type AnalyticsRow = Record<string, unknown>;
 export type Model = z.infer<typeof modelSchema>;
 export type ModelPricing = z.infer<typeof modelPricingSchema>;
 export type ModelEndpoint = z.infer<typeof modelEndpointSchema>;
@@ -546,4 +679,15 @@ export type Generation = z.infer<typeof generationSchema>['data'];
 export type GenerationContent = z.infer<typeof generationContentSchema>['data'];
 export type OAuthExchange = { key: string; user_id?: string | null };
 export type ModelEndpointList = ModelEndpoint[];
-export type LimitReset = 'daily' | 'weekly' | 'monthly' | null | undefined;
+/**
+ * The *read* side of `limit_reset` is an open string (see `limitResetSchema`),
+ * so an unreported cadence has to stay representable. The *write* side in
+ * `KeyMutationInput` stays a closed union: that enum really is closed, and the
+ * write path must not send a value the server will reject.
+ */
+export type LimitReset = string | null | undefined;
+
+/** The closed set the `POST`/`PATCH /keys` body accepts. */
+export type LimitResetChoice = 'daily' | 'weekly' | 'monthly';
+
+export type ModelPricingOverride = NonNullable<ModelPricing['overrides']>[number];

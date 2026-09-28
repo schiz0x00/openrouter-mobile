@@ -81,17 +81,32 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
 
   const toRanked = (totals: Map<string, number>, limit: number): RankedItem[] => {
     const grand = [...totals.values()].reduce((s, v) => s + v, 0);
-    return [...totals.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, limit)
-      .map(([key, value]) => ({
-        key,
-        label: key,
-        value,
-        share: grand > 0 ? value / grand : 0,
+    const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1]);
+    const head = sorted.slice(0, limit);
+    const tail = sorted.slice(limit);
+    const items: RankedItem[] = head.map(([key, value]) => ({
+      key,
+      label: key,
+      value,
+      share: grand > 0 ? value / grand : 0,
+      requestCount: 0,
+      tokens: 0,
+    }));
+    // Shares are computed against the *grand* total, so dropping the tail
+    // without accounting for it renders bars whose shares sum to less than
+    // 100% with nothing saying why. One collapsed row makes the picture honest.
+    if (tail.length > 0) {
+      const rest = tail.reduce((s, [, v]) => s + v, 0);
+      items.push({
+        key: '__other__',
+        label: `${tail.length} more`,
+        value: rest,
+        share: grand > 0 ? rest / grand : 0,
         requestCount: 0,
         tokens: 0,
-      }));
+      });
+    }
+    return items;
   };
 
   return {
@@ -167,41 +182,64 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
 }
 
 export interface BalanceSummary {
-  /** Credits purchased, USD. */
-  purchased: number;
-  /** Credits used, USD. */
-  used: number;
-  /** purchased - used, floored at 0 so a transient server-side sign change
-   *  cannot show a negative balance on a spending dashboard. */
-  remaining: number;
-  /** used / purchased, 0..1. `null` when nothing was purchased. */
+  /**
+   * Credits purchased, USD. `null` when `/credits` did not report the field —
+   * unavailable, not zero. The previous version coerced it to 0 here and
+   * claimed in a comment that the *rendered* figure would still show a dash
+   * "because `formatMoney` renders null"; the coercion had already happened by
+   * then, so a balance whose `total_usage` was simply absent rendered as a
+   * confident "$0.00 of $100.00 used".
+   */
+  purchased: number | null;
+  /** Credits used, USD. `null` when unreported. */
+  used: number | null;
+  /**
+   * `purchased - used`, floored at 0 so a transient server-side sign change
+   * cannot show a negative balance on a spending dashboard.
+   *
+   * `null` unless *both* sides are known: a difference is only computable from
+   * two figures, and treating an unreported side as 0 is the same substitution
+   * that made a half-priced model report a plausible blended rate.
+   */
+  remaining: number | null;
+  /** used / purchased, 0..1. `null` when either side is unreported or nothing was purchased. */
   utilisation: number | null;
   isEmpty: boolean;
 }
 
 export function summarizeBalance(
-  credits: { total_credits: number; total_usage: number } | null | undefined
+  credits: { total_credits?: number | null; total_usage?: number | null } | null | undefined
 ): BalanceSummary {
   if (!credits) {
-    return { purchased: 0, used: 0, remaining: 0, utilisation: null, isEmpty: true };
+    return { purchased: null, used: null, remaining: null, utilisation: null, isEmpty: true };
   }
-  const purchased = Math.max(0, credits.total_credits ?? 0);
-  const used = Math.max(0, credits.total_usage ?? 0);
-  const remaining = Math.max(0, purchased - used);
+  // `Math.max(0, …)` is arithmetic, not display: a transient server-side sign
+  // change must not make the dashboard show a negative spend. Absent is kept
+  // absent; a value that is present and negative is clamped, and one that is
+  // not present stays `null` so the UI renders a dash.
+  const purchased = credits.total_credits == null ? null : Math.max(0, credits.total_credits);
+  const used = credits.total_usage == null ? null : Math.max(0, credits.total_usage);
+  const known = purchased !== null && used !== null;
   return {
     purchased,
     used,
-    remaining,
-    utilisation: purchased > 0 ? Math.min(1, used / purchased) : null,
-    isEmpty: purchased === 0 && used === 0,
+    remaining: known ? Math.max(0, purchased - used) : null,
+    utilisation: known && purchased > 0 ? Math.min(1, used / purchased) : null,
+    isEmpty: (purchased === null || purchased === 0) && (used === null || used === 0),
   };
 }
 
 export interface KeyUsageSummary {
   usage: number;
-  daily: number;
-  weekly: number;
-  monthly: number;
+  /**
+   * Period spend, `null` when `/key` did not report it. These are the three
+   * figures a user most wants and the three most often absent, and a
+   * confident `$0.00` for "not reported" is exactly the confusion the null
+   * rule exists to prevent.
+   */
+  daily: number | null;
+  weekly: number | null;
+  monthly: number | null;
   byokUsage: number;
   limit: number | null;
   limitRemaining: number | null;
@@ -251,9 +289,9 @@ export function summarizeKeyUsage(
 
   return {
     usage,
-    daily: key?.usage_daily ?? 0,
-    weekly: key?.usage_weekly ?? 0,
-    monthly: key?.usage_monthly ?? 0,
+    daily: key?.usage_daily ?? null,
+    weekly: key?.usage_weekly ?? null,
+    monthly: key?.usage_monthly ?? null,
     byokUsage: key?.byok_usage ?? 0,
     limit,
     limitRemaining,
@@ -270,6 +308,10 @@ export function summarizeKeyUsage(
  * day. Returns `null` before enough of the day has elapsed for the estimate to
  * mean anything — a 6am extrapolation off one request is noise, and a
  * confident wrong number is worse than no number.
+ *
+ * **Not surfaced.** No screen renders this, so the app makes no end-of-day
+ * forecast claim. It is kept because the arithmetic is the non-obvious part and
+ * re-deriving it later is how the `hoursElapsed < 3` guard gets lost.
  */
 export function projectDailySpend(dailySpend: number, now: Date = new Date()): number | null {
   const hoursElapsed = now.getUTCHours() + now.getUTCMinutes() / 60;
@@ -278,7 +320,14 @@ export function projectDailySpend(dailySpend: number, now: Date = new Date()): n
   return (dailySpend / hoursElapsed) * 24;
 }
 
-/** Latency distribution, from a sample of per-generation latencies in ms. */
+/**
+ * Latency distribution, from a sample of per-generation latencies in ms.
+ *
+ * **Not surfaced.** The app has no per-request latency log to sample — OpenRouter
+ * exposes no list endpoint for generations — and the analytics screen shows a
+ * request-weighted mean instead. Kept for the case where a per-generation
+ * latency series becomes available.
+ */
 export function summarizeLatency(samples: readonly number[]): {
   p50: number | null;
   p95: number | null;

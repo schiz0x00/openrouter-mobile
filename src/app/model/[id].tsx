@@ -9,10 +9,13 @@
  *      single blended number. A model whose price comes back as the `-1`
  *      "not priced" sentinel says so; it never renders as $0.
  *   2. **Capabilities**, as the facts a request would be built against.
- *   3. **Providers**, ranked cheapest first. This is the genuinely
- *      differentiating section and the reason the screen exists — nothing else
- *      in the app can tell you which of the four providers behind a model is
- *      both the cheapest and the fastest right now.
+ *   3. **Providers**, ranked cheapest first, with live uptime. This is the
+ *      genuinely differentiating section and the reason the screen exists:
+ *      nothing else in the app can tell you which of the providers behind a
+ *      model is cheapest and how reliable each one has been. Speed is *not*
+ *      offered here — `latency_last_30m` and `throughput_last_30m` were null
+ *      on all 99 endpoints sampled across 40 models on 2026-09-28, so a "fastest"
+ *      claim would be a claim about a number the app can never display.
  *
  * Both endpoints (`/models/{id}` and `/models/{id}/endpoints`) are public, so
  * nothing here is gated on a credential — a Management key would add exactly
@@ -54,9 +57,11 @@ import { toApiError } from '../../lib/api/errors';
 import type { ModelEndpoint, Model } from '../../lib/api/schemas';
 import { formatDayLabel, formatLastUpdated } from '../../lib/format/dates';
 import {
+  compactNumber,
   formatDuration,
   formatMoney,
   formatPercentValue,
+  formatRate,
   formatTokens,
 } from '../../lib/format/numbers';
 import { useTheme } from '../../theme/ThemeProvider';
@@ -83,18 +88,26 @@ function decodeModelId(value: string): string {
  * Only non-zero entries are rendered — a wall of `$0.00` rows is noise, and the
  * absence of a row is what "this model does not charge for X" looks like.
  */
-const PRICE_EXTRAS: readonly { key: string; label: string }[] = [
-  { key: 'input_cache_read', label: 'Cache read' },
-  { key: 'input_cache_write', label: 'Cache write' },
-  { key: 'input_cache_write_1h', label: 'Cache write, 1h TTL' },
-  { key: 'input_audio_cache', label: 'Audio cache read' },
-  { key: 'internal_reasoning', label: 'Reasoning tokens' },
-  { key: 'image', label: 'Image input' },
-  { key: 'image_output', label: 'Image output' },
-  { key: 'audio', label: 'Audio input' },
-  { key: 'audio_output', label: 'Audio output' },
-  { key: 'web_search', label: 'Web search' },
+const PRICE_EXTRAS: readonly { key: string; label: string; unit: ExtraUnit }[] = [
+  // Per-token surcharges — these are USD/token and render per 1M.
+  { key: 'input_cache_read', label: 'Cache read', unit: 'token' },
+  { key: 'input_cache_write', label: 'Cache write', unit: 'token' },
+  { key: 'input_cache_write_1h', label: 'Cache write, 1h TTL', unit: 'token' },
+  { key: 'input_audio_cache', label: 'Audio cache read', unit: 'token' },
+  { key: 'internal_reasoning', label: 'Reasoning tokens', unit: 'token' },
+  // Verified live as USD/token (e.g. image 5e-08 -> $0.05 per 1M), not per call.
+  { key: 'image', label: 'Image input', unit: 'token' },
+  { key: 'image_output', label: 'Image output', unit: 'token' },
+  { key: 'audio', label: 'Audio input', unit: 'token' },
+  { key: 'audio_output', label: 'Audio output', unit: 'token' },
+  // Per-call, flat US dollars (live values 0.0025-0.018). Multiplying this by
+  // 1e6 printed "$10,000.00" for a $0.01 search under a "per 1M tokens"
+  // heading, on 173 of 458 models. The unit is carried on the entry so a
+  // future pricing key cannot silently inherit the wrong one.
+  { key: 'web_search', label: 'Web search, per call', unit: 'call' },
 ];
+
+type ExtraUnit = 'token' | 'call';
 
 /**
  * Reads one pricing field by name. `pricing` is a loose object, so the safe
@@ -152,8 +165,15 @@ function humanizeKey(key: string): string {
     .join(' ');
 }
 
+/**
+ * A benchmark index, e.g. `72` or `72.4`.
+ *
+ * Routed through `src/lib/format` like every other number in the app; a local
+ * `toFixed` is how two hand-rolled formatters end up disagreeing with the
+ * shared one on the same screen.
+ */
 function formatIndex(value: number): string {
-  return Math.abs(value) >= 100 ? value.toFixed(0) : value.toFixed(1);
+  return compactNumber(Math.abs(value) >= 100 ? Math.round(value) : value);
 }
 
 /**
@@ -196,6 +216,14 @@ function benchmarkRows(
 interface ProviderRow {
   key: string;
   name: string;
+  /**
+   * The provider routing slug, e.g. `google-vertex/eu`. The *name* is not an
+   * identity: `google/gemini-2.5-flash` has seven endpoints of which four are
+   * called "Google" and three "Google AI Studio", at two different prices, with
+   * no visible way to tell them apart. The tag is the slug you actually put in
+   * a request, so it is the only thing that disambiguates them.
+   */
+  tag: string | null;
   quantization: string | null;
   latency: number | null;
   throughput: number | null;
@@ -203,18 +231,44 @@ interface ProviderRow {
   contextLength: number | null;
   maxCompletionTokens: number | null;
   implicitCaching: boolean;
-  toolChoice: boolean;
+  /** `null` when OpenRouter did not report it; `false` only on a real "no". */
+  toolChoice: boolean | null;
+  /** True when this endpoint charges a different rate above a token threshold. */
+  hasOverride: boolean;
   /** 0..1 uptime over the trailing 30 minutes (1 day as a fallback), or `null`. */
   uptime: number | null;
   uptimeWindow: '30m' | '1d' | null;
   input: number | null;
   output: number | null;
+  /**
+   * Input + output per 1M. `null` unless **both** are priced.
+   *
+   * It used to be `input === null && output === null ? null : (input ?? 0) + (output ?? 0)`,
+   * which is the substitution `blendedPerMillion` above documents as a bug: a
+   * half-priced endpoint reported a total that silently omitted the missing
+   * side, and — because `byPrice` sorts on this — an endpoint with no
+   * published input price could sort as the *cheapest* provider on the screen
+   * and earn a "Cheapest" chip. Requiring both sides sends a half-priced
+   * endpoint to the bottom with the unpriced ones, which is the honest place
+   * for a figure the API did not give.
+   */
   blended: number | null;
 }
 
-/** A positive finite metric, or `null` — the payload pads with zeros and nulls. */
+/** A positive finite metric, or `null` — for latency/throughput, 0 means "no data". */
 function positive(value: number | null | undefined): number | null {
   if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return null;
+  return value;
+}
+
+/**
+ * A finite non-negative metric, or `null`. Unlike `positive`, a real `0`
+ * survives — for uptime, 0 is the one value the field exists to report, and
+ * mapping it to "unknown" made a provider that has been down for the window
+ * indistinguishable from one OpenRouter did not measure.
+ */
+function nonNegative(value: number | null | undefined): number | null {
+  if (value === null || value === undefined || !Number.isFinite(value) || value < 0) return null;
   return value;
 }
 
@@ -222,10 +276,11 @@ function positive(value: number | null | undefined): number | null {
  * Uptime is returned inconsistently across the endpoint payload — sometimes a
  * 0..1 fraction, sometimes a 0..100 percentage. Values at or below 1 are read
  * as a fraction, which is the only reading under which a lone `1` means "100%
- * up" rather than "1% up".
+ * up" rather than "1% up". `null` — not `0` — is OpenRouter's "not measured"
+ * sentinel: verified live, unmeasured providers send `uptime_last_30m: null`.
  */
 function normalizeUptime(value: number | null | undefined): number | null {
-  const n = positive(value);
+  const n = nonNegative(value);
   if (n === null) return null;
   return n <= 1 ? n : n / 100;
 }
@@ -239,6 +294,7 @@ function toProviderRow(endpoint: ModelEndpoint, index: number): ProviderRow {
   return {
     key: endpoint.tag ?? endpoint.name ?? `${endpoint.provider_name ?? 'provider'}-${index}`,
     name: endpoint.provider_name ?? endpoint.name ?? 'Unnamed provider',
+    tag: endpoint.tag ?? null,
     quantization:
       endpoint.quantization && endpoint.quantization.length > 0 ? endpoint.quantization : null,
     latency: positive(endpoint.latency_last_30m),
@@ -247,21 +303,29 @@ function toProviderRow(endpoint: ModelEndpoint, index: number): ProviderRow {
     contextLength: positive(endpoint.context_length),
     maxCompletionTokens: positive(endpoint.max_completion_tokens),
     implicitCaching: endpoint.supports_implicit_caching === true,
-    toolChoice: endpoint.supports_tool_choice === true,
+    toolChoice: endpoint.supports_tool_choice,
+    hasOverride: (endpoint.pricing?.overrides?.length ?? 0) > 0,
     uptime: uptime30m ?? uptime1d,
     uptimeWindow: uptime30m !== null ? '30m' : uptime1d !== null ? '1d' : null,
     input,
     output,
-    blended: input === null && output === null ? null : (input ?? 0) + (output ?? 0),
+    blended: input !== null && output !== null ? input + output : null,
   };
 }
 
-/** Cheapest first; an endpoint with no published price sorts last, not first. */
+/**
+ * Cheapest first; an endpoint with no complete published price sorts last, not
+ * first. `Infinity - Infinity` is `NaN`, so the comparison is direct rather
+ * than a subtraction.
+ */
 function byPrice(a: ProviderRow, b: ProviderRow): number {
   const left = a.blended ?? Number.POSITIVE_INFINITY;
   const right = b.blended ?? Number.POSITIVE_INFINITY;
-  if (left === right) return a.name.localeCompare(b.name);
-  return left - right;
+  // Tiebreak on the routing slug, not the display name: four endpoints can
+  // share a name *and* a price, and comparing names returns 0 for all of them,
+  // leaving the rows in whatever order the server happened to send.
+  if (left === right) return a.key.localeCompare(b.key);
+  return left < right ? -1 : 1;
 }
 
 function statusTone(status: string): 'success' | 'warning' | 'danger' | 'neutral' {
@@ -345,11 +409,42 @@ export default function ModelDetailScreen() {
   const outputModalities = model.architecture?.output_modalities ?? [];
   const parameters = model.supported_parameters ?? [];
   const efforts = model.reasoning?.supported_efforts ?? [];
-  const requestPricing = pricePerMillion(model.pricing?.request);
+  // A flat per-request price is already US dollars *per call*. Running it
+  // through `pricePerMillion` turned a $0.0005/request fee into "$500.00" on a
+  // row whose own caption said the value was per call. (0 of 458 live models
+  // set one today, so this is latent — but it is the same wrong-unit class as
+  // the web-search bug and it would fire the moment OpenRouter ships one.)
+  const requestPrice = readPriceField(model, 'request');
   const extraPrices = PRICE_EXTRAS.flatMap((extra) => {
     const perToken = readPriceField(model, extra.key);
-    return perToken !== null && perToken > 0 ? [{ label: extra.label, perToken }] : [];
+    return perToken !== null && perToken > 0
+      ? [{ label: extra.label, unit: extra.unit, value: perToken }]
+      : [];
   });
+
+  // Conditional long-context rates. 76 of 458 models ship them, and the base
+  // rate is then *half* the real price for any request over the threshold —
+  // so this is not a footnote, it is the price for the requests that hurt.
+  const overrides = (model.pricing?.overrides ?? []).filter((o) => o.min_prompt_tokens > 0);
+  const overrideRows = overrides.flatMap((o) => {
+    const inPrice = pricePerMillion(o.prompt);
+    const outPrice = pricePerMillion(o.completion);
+    if (inPrice === null && outPrice === null) return [];
+    return [
+      {
+        label: `At or above ${formatTokens(o.min_prompt_tokens)} prompt tokens`,
+        // A missing side is dropped rather than rendered "$0.00 out".
+        value: [
+          inPrice === null ? null : `in ${formatMoney(inPrice)}`,
+          outPrice === null ? null : `out ${formatMoney(outPrice)}`,
+        ]
+          .filter((part): part is string => part !== null)
+          .join(' · '),
+        tone: 'secondary' as TextTone,
+      },
+    ];
+  });
+  const lowestThreshold = overrides[0]?.min_prompt_tokens ?? null;
   const prompt = pricePerMillion(model.pricing?.prompt);
   const completion = pricePerMillion(model.pricing?.completion);
   const blended = blendedPerMillion(model);
@@ -406,23 +501,32 @@ export default function ModelDetailScreen() {
               value: completion === null ? 'Not priced' : formatMoney(completion),
               tone: completion === null ? 'tertiary' : 'primary',
             },
+            ...overrideRows,
             ...extraPrices.map((row) => ({
               label: row.label,
-              value: formatPerMillion(row.perToken),
+              // The unit travels with the row, so a per-call fee is never
+              // multiplied by a million on its way to a "per 1M tokens" card.
+              value:
+                row.unit === 'call'
+                  ? formatMoney(row.value, { decimals: 4 })
+                  : formatPerMillion(row.value),
             })),
             {
               label: 'Blended, 1M in + 1M out',
               value: blended === null ? 'Not priced' : formatMoney(blended),
               tone: 'secondary' as TextTone,
             },
-            ...(requestPricing !== null && requestPricing !== 0
-              ? [{ label: 'Flat rate, per request', value: formatMoney(requestPricing) }]
+            ...(requestPrice !== null && requestPrice > 0
+              ? [{ label: 'Flat rate, per call', value: formatMoney(requestPrice) }]
               : []),
           ]}
         />
         <Text variant="caption" tone="tertiary">
-          List rates, before provider routing. A flat per-request price, where one exists, is in US
-          dollars per call, not per token.
+          {lowestThreshold !== null
+            ? `Base rate, for requests under ${formatTokens(lowestThreshold)} prompt tokens; a higher rate applies at or above it. `
+            : 'List rates, before provider routing. '}
+          Web search is a flat fee per call. The figures OpenRouter actually bills may differ — a
+          listed rate is a list price, and your account rate is what is charged.
         </Text>
       </Section>
 
@@ -433,7 +537,10 @@ export default function ModelDetailScreen() {
           items={[
             {
               label: 'Context window',
-              value: model.context_length > 0 ? formatTokens(model.context_length) : 'Not stated',
+              value:
+                model.context_length !== null && model.context_length > 0
+                  ? formatTokens(model.context_length)
+                  : 'Not stated',
             },
             {
               label: 'Max output tokens',
@@ -498,8 +605,10 @@ export default function ModelDetailScreen() {
       <Section gap={theme.spacing.sm}>
         <SectionHeader title="Providers" />
         <Text variant="caption" tone="tertiary">
-          Cheapest first. OpenRouter picks one of these at request time — price, latency and uptime
-          here are what routing is actually choosing between.
+          Cheapest first, by list price, with any endpoint that has no complete published price
+          last. OpenRouter picks one of these at request time — the price and recent uptime here are
+          what routing is choosing between. Rates are base rates: a provider that charges more above
+          a prompt-token threshold is marked.
         </Text>
         {endpointsQuery.isPending ? (
           <SkeletonList rows={3} />
@@ -598,20 +707,26 @@ function ProviderCard({
   provider: ProviderRow;
   rank: number;
   cheapest: boolean;
-  modelContext: number;
+  modelContext: number | null;
 }) {
   const theme = useTheme();
 
+  // Routed through `src/lib/format`, not `.toFixed(0)` — a positive rate must
+  // never round to a false "0 tok/s", and the house rule is that no number is
+  // formatted outside this module.
   const meta = [
     provider.latency !== null ? formatDuration(provider.latency) : null,
-    provider.throughput !== null ? `${provider.throughput.toFixed(0)} tok/s` : null,
+    provider.throughput !== null ? formatRate(provider.throughput, 'tok/s') : null,
     provider.quantization,
   ].filter((part): part is string => part !== null);
 
   // An endpoint that accepts fewer tokens than the model advertises is a real
   // reason to route elsewhere, so it is called out rather than buried.
   const truncated =
-    provider.contextLength !== null && modelContext > 0 && provider.contextLength < modelContext;
+    provider.contextLength !== null &&
+    modelContext !== null &&
+    modelContext > 0 &&
+    provider.contextLength < modelContext;
 
   return (
     <Surface level="base" padding={0} bordered>
@@ -619,7 +734,12 @@ function ProviderCard({
         style={[styles.provider, { padding: theme.spacing.lg, gap: theme.spacing.sm }]}
         accessible
         accessibilityLabel={[
-          `${rank + 1}. ${provider.name}`,
+          // The routing slug is the actionable fact — it is what goes in the
+          // request — and it is the only thing distinguishing four endpoints
+          // that all display as "Google".
+          provider.tag
+            ? `${rank + 1}. ${provider.name}, route ${provider.tag}`
+            : `${rank + 1}. ${provider.name}`,
           provider.blended === null
             ? 'price not published'
             : `${formatMoney(provider.blended)} for 1M input and 1M output tokens`,
@@ -642,6 +762,14 @@ function ProviderCard({
             <Text variant="bodyStrong" numberOfLines={1}>
               {provider.name}
             </Text>
+            {provider.tag ? (
+              // On its own line, not folded into `meta`: `meta` is
+              // single-line and mostly latency/quantization, and the tag is the
+              // one field that must always be readable.
+              <Text variant="mono" tone="tertiary" numberOfLines={1}>
+                {provider.tag}
+              </Text>
+            ) : null}
             {meta.length > 0 ? (
               <Text variant="caption" tone="tertiary" numberOfLines={1}>
                 {meta.join(' · ')}
@@ -666,17 +794,25 @@ function ProviderCard({
             <Chip label={`${formatTokens(provider.contextLength)} context`} tone="warning" />
           ) : null}
           {provider.implicitCaching ? <Chip label="Implicit caching" tone="info" /> : null}
+          {provider.toolChoice === true ? <Chip label="Tool choice" tone="info" /> : null}
+          {provider.hasOverride ? (
+            <Chip label="Higher rate on long context" tone="warning" />
+          ) : null}
           {provider.status ? (
             <Chip label={provider.status} tone={statusTone(provider.status)} />
           ) : null}
         </View>
 
         <Text variant="caption" tone="tertiary" tabular>
-          {provider.input === null && provider.output === null
-            ? 'This endpoint publishes no per-token price.'
-            : `Input ${provider.input === null ? 'n/a' : formatMoney(provider.input)} · Output ${
-                provider.output === null ? 'n/a' : formatMoney(provider.output)
-              } · total above is both, per 1M`}
+          {provider.blended === null
+            ? provider.input === null && provider.output === null
+              ? 'This endpoint publishes no per-token price.'
+              : `Input ${provider.input === null ? 'n/a' : formatMoney(provider.input)} · Output ${
+                  provider.output === null ? 'n/a' : formatMoney(provider.output)
+                } · no combined price, because OpenRouter did not publish both`
+            : `Input ${formatMoney(provider.input ?? 0)} · Output ${formatMoney(
+                provider.output ?? 0
+              )} · total above is both, per 1M`}
         </Text>
       </View>
     </Surface>

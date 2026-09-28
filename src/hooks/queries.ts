@@ -8,6 +8,14 @@
  *     and a Management key return *different shapes* for the same screen
  *     (`null` balance vs a real one). Sharing a key would let one credential's
  *     response be served to the other after a key swap.
+ *   - Every *credential-scoped* key ends with `useCredentialEpoch()`. The
+ *     capability class is not a credential identity: two Management keys for
+ *     two accounts produce byte-identical keys, so on a swap the previous
+ *     account's balance, spend and full API-key list would be served from cache
+ *     with no network call at all. The epoch makes that structurally impossible
+ *     rather than a clearing convention the next `disconnect()` caller has to
+ *     remember. Public routes (`models`, `model`) deliberately omit it — they
+ *     are not credential-scoped, and an epoch there would only cost refetches.
  *   - Analytics are stale-while-revalidate with a long window: usage numbers
  *     change slowly, and a dashboard that refetches on every focus fight is a
  *     dashboard that burns the user's rate limit and flickers while they read.
@@ -17,15 +25,10 @@
  *     value on a spend cap is worse than a brief stale row.
  */
 
-import {
-  useMutation,
-  useQuery,
-  useQueryClient,
-  type UseMutationResult,
-  type UseQueryResult,
-} from '@tanstack/react-query';
+import { useMemo } from 'react';
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 
-import { toApiError, type ApiError } from '../lib/api/errors';
+import type { ApiError } from '../lib/api/errors';
 import {
   analyticsRows,
   createApiKey,
@@ -51,43 +54,59 @@ import type {
   AnalyticsMeta,
   AnalyticsRow,
   ApiKey as ApiKeyRecord,
+  CreatedApiKey,
   Generation,
   GenerationContent,
   Model,
   ModelEndpoint,
 } from '../lib/api/schemas';
-import type { CredentialTier } from '../lib/storage/vault';
 import { buildTimeRange, toApiTimestamp, type RangeKey, type TimeRange } from '../lib/format/dates';
+import type { CredentialTier } from '../lib/storage/vault';
+import { useCredentialEpoch } from '../state/credential';
 
 export const queryKeys = {
-  keyInfo: (tier: CredentialTier | null) => ['key', 'info', tier ?? 'none'] as const,
-  credits: (tier: CredentialTier | null) => ['credits', tier ?? 'none'] as const,
-  analyticsMeta: (tier: CredentialTier | null) => ['analytics', 'meta', tier ?? 'none'] as const,
-  analytics: (tier: CredentialTier | null, range: RangeKey, fingerprint: string) =>
-    ['analytics', 'query', tier ?? 'none', range, fingerprint] as const,
-  activity: (tier: CredentialTier | null) => ['activity', tier ?? 'none'] as const,
+  // `epoch` is the credential-identity discriminator. It is the last element of
+  // every credential-scoped key — including the invalidation prefixes below,
+  // which match by prefix, so a stale prefix would silently not match.
+  keyInfo: (tier: CredentialTier | null, epoch: number) =>
+    ['key', 'info', tier ?? 'none', epoch] as const,
+  credits: (tier: CredentialTier | null, epoch: number) =>
+    ['credits', tier ?? 'none', epoch] as const,
+  analyticsMeta: (tier: CredentialTier | null, epoch: number) =>
+    ['analytics', 'meta', tier ?? 'none', epoch] as const,
+  analytics: (tier: CredentialTier | null, range: RangeKey, fingerprint: string, epoch: number) =>
+    ['analytics', 'query', tier ?? 'none', range, fingerprint, epoch] as const,
+  activity: (tier: CredentialTier | null, epoch: number) =>
+    ['activity', tier ?? 'none', epoch] as const,
   models: () => ['models', 'public'] as const,
-  userModels: (tier: CredentialTier | null) => ['models', 'user', tier ?? 'none'] as const,
+  userModels: (tier: CredentialTier | null, epoch: number) =>
+    ['models', 'user', tier ?? 'none', epoch] as const,
   model: (id: string) => ['model', id] as const,
   modelEndpoints: (id: string) => ['model', id, 'endpoints'] as const,
-  generation: (id: string) => ['generation', id] as const,
-  generationContent: (id: string) => ['generation', id, 'content'] as const,
-  apiKeys: (tier: CredentialTier | null) => ['keys', 'list', tier ?? 'none'] as const,
+  generation: (id: string, epoch: number) => ['generation', id, epoch] as const,
+  generationContent: (id: string, epoch: number) => ['generation', id, 'content', epoch] as const,
+  apiKeys: (tier: CredentialTier | null, epoch: number) =>
+    ['keys', 'list', tier ?? 'none', epoch] as const,
 };
 
 /* ------------------------------------------------------------ key info -- */
 
 /** `GET /api/v1/key`. Both tiers. Also the app's connection check. */
 export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
   return useQuery<Awaited<ReturnType<typeof fetchKeyInfo>>, ApiError>({
-    queryKey: queryKeys.keyInfo(tier),
+    queryKey: queryKeys.keyInfo(tier, epoch),
     enabled,
     queryFn: ({ signal }) => fetchKeyInfo(signal),
     staleTime: 60_000,
-    retry: (failureCount, error) => {
-      const e = error as ApiError;
-      return failureCount < 2 && e.kind !== 'unauthorized' && e.kind !== 'forbidden_management_key';
-    },
+    // No `retry` override. Setting one replaces the whole predicate from
+    // `createQueryClient`, and the narrower one this used to carry re-tried
+    // 404, 403-per-record, parse failures and — the real one — a 429 that
+    // carried a `Retry-After`, which is the exact request storm the root
+    // layout's default exists to prevent. `/key` is the credential probe, so
+    // it is exactly the request that must not be replayed against a limit the
+    // server just named. Inheriting the shared predicate is both simpler and
+    // correct.
   });
 }
 
@@ -95,8 +114,9 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
 
 /** `GET /api/v1/credits`. Management key only. */
 export function useCredits(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
   return useQuery<Awaited<ReturnType<typeof fetchCredits>>, ApiError>({
-    queryKey: queryKeys.credits(tier),
+    queryKey: queryKeys.credits(tier, epoch),
     enabled: enabled && tier === 'management',
     queryFn: ({ signal }) => fetchCredits(signal),
     staleTime: 120_000,
@@ -107,8 +127,9 @@ export function useCredits(tier: CredentialTier | null, enabled = true) {
 
 /** `GET /api/v1/analytics/meta`. Cached for a day — it changes rarely. */
 export function useAnalyticsMeta(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
   return useQuery<AnalyticsMeta, ApiError>({
-    queryKey: queryKeys.analyticsMeta(tier),
+    queryKey: queryKeys.analyticsMeta(tier, epoch),
     enabled: enabled && tier === 'management',
     queryFn: ({ signal }) => fetchAnalyticsMeta(signal),
     staleTime: 24 * 60 * 60 * 1000,
@@ -136,7 +157,10 @@ export interface AnalyticsQueryOptions {
   enabled?: boolean;
 }
 
-/** Stable identity for a query, so identical requests share one cache entry. */
+/**
+ * Stable identity for a query, so identical requests share one cache entry.
+ *
+ */
 export function analyticsFingerprint(
   options: Omit<AnalyticsQueryOptions, 'tier' | 'range'>
 ): string {
@@ -164,11 +188,31 @@ export function analyticsFingerprint(
  */
 export function useAnalytics(options: AnalyticsQueryOptions) {
   const { tier, range, timeRange: explicitRange, enabled = true, ...rest } = options;
+  const epoch = useCredentialEpoch();
+  // One range object for both the request and the chart's bucket grid. If the
+  // two were built separately they would differ by the elapsed milliseconds on
+  // every range change, and the chart would plot a grid the query never asked
+  // for.
+  // Derived ranges are memoised on the selection. This is load-bearing, not
+  // an optimisation: the fingerprint below embeds the window's ISO
+  // timestamps, and `buildTimeRange` reads the clock. Building it inline
+  // would hand the query a *new cache key on every render*, which makes
+  // react-query treat every render as a cache miss and refetch forever. Every
+  // current call site passes a memoised `timeRange` — this closes the trap for
+  // the next one.
+  const derivedRange = useMemo(() => buildTimeRange(range), [range]);
+  const timeRange = explicitRange ?? derivedRange;
+  // Not memoised, deliberately. The inputs are caller-supplied arrays, so a
+  // memo keyed on their identity would miss on every render anyway — wrapping
+  // this in a `useMemo` would look like a fix and change nothing. What it
+  // serialises is five short fields, which is not a cost worth optimising
+  // around; the render path's real cost is the chart's SVG geometry, and that
+  // is memoised where its inputs *are* stable (see the `chartTimestamps` /
+  // `chartValues` memos on both analytics screens).
   const fingerprint = analyticsFingerprint({ ...rest, timeRange: explicitRange });
-  const timeRange = explicitRange ?? buildTimeRange(range);
 
   return useQuery<{ rows: AnalyticsRow[]; truncated: boolean; rowCount: number }, ApiError>({
-    queryKey: queryKeys.analytics(tier, range, fingerprint),
+    queryKey: queryKeys.analytics(tier, range, fingerprint, epoch),
     enabled: enabled && tier === 'management',
     queryFn: async ({ signal }) => {
       const response = await queryAnalytics(
@@ -196,8 +240,9 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
 
 /** `GET /api/v1/activity`. Management key only. The 30-day rollup. */
 export function useActivity(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
   return useQuery<ActivityItem[], ApiError>({
-    queryKey: queryKeys.activity(tier),
+    queryKey: queryKeys.activity(tier, epoch),
     enabled: enabled && tier === 'management',
     queryFn: ({ signal }) => fetchActivity({}, signal),
     staleTime: 5 * 60_000,
@@ -221,8 +266,9 @@ export function useModels(
 
 /** `GET /api/v1/models/user`. Adds per-user endpoint and playground data. */
 export function useUserModels(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
   return useQuery<Model[], ApiError>({
-    queryKey: queryKeys.userModels(tier),
+    queryKey: queryKeys.userModels(tier, epoch),
     enabled: enabled && tier !== null,
     queryFn: ({ signal }) => fetchUserModels(signal),
     staleTime: 60 * 60_000,
@@ -251,8 +297,9 @@ export function useModelEndpoints(modelId: string | null) {
 /* ---------------------------------------------------------- generations -- */
 
 export function useGeneration(id: string | null) {
+  const epoch = useCredentialEpoch();
   return useQuery<Generation, ApiError>({
-    queryKey: queryKeys.generation(id ?? ''),
+    queryKey: queryKeys.generation(id ?? '', epoch),
     enabled: Boolean(id),
     queryFn: ({ signal }) => fetchGeneration(id as string, signal),
     staleTime: 10 * 60_000,
@@ -263,8 +310,9 @@ export function useGeneration(id: string | null) {
 }
 
 export function useGenerationContent(id: string | null) {
+  const epoch = useCredentialEpoch();
   return useQuery<GenerationContent, ApiError>({
-    queryKey: queryKeys.generationContent(id ?? ''),
+    queryKey: queryKeys.generationContent(id ?? '', epoch),
     enabled: Boolean(id),
     queryFn: ({ signal }) => fetchGenerationContent(id as string, signal),
     staleTime: 10 * 60_000,
@@ -277,8 +325,9 @@ export function useGenerationContent(id: string | null) {
 /* ----------------------------------------------------------------- keys -- */
 
 export function useApiKeys(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
   return useQuery<ApiKeyRecord[], ApiError>({
-    queryKey: queryKeys.apiKeys(tier),
+    queryKey: queryKeys.apiKeys(tier, epoch),
     enabled: enabled && tier === 'management',
     // includeDisabled: a disabled key drops out of the default listing, and a
     // key the user disabled silently vanishing is how they lose track of it.
@@ -287,33 +336,55 @@ export function useApiKeys(tier: CredentialTier | null, enabled = true) {
   });
 }
 
-export function useCreateApiKey(tier: CredentialTier | null) {
+/**
+ * The three key mutations share one shape: create, patch, or delete the raw key
+ * out of the response (it is returned exactly once) and invalidate the list.
+ *
+ * `gcTime: 0` on the create mutation is the security-relevant part. The raw
+ * key lives in `mutation.data` for as long as the record lives in the mutation
+ * cache, and `reset()` only detaches the *observer* — it schedules an optional
+ * gc, not a removal. With a zero gc the record leaves the cache on the next
+ * tick after that, so the one copy the app is not allowed to keep does not
+ * outlive the sheet.
+ */
+export function useCreateApiKey(
+  tier: CredentialTier | null,
+  options?: { onCreated?: (key: CreatedApiKey) => void }
+) {
   const client = useQueryClient();
+  const epoch = useCredentialEpoch();
   return useMutation({
     mutationFn: (input: KeyMutationInput) => createApiKey(input),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier) });
+    gcTime: 0,
+    onSuccess: (created) => {
+      // Hook-level rather than per-call `mutate` options: those only fire while
+      // an observer is attached, so a sheet that unmounts mid-flight would
+      // strand the response — and with it the only copy of the secret.
+      options?.onCreated?.(created);
+      void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
     },
   });
 }
 
 export function useUpdateApiKey(tier: CredentialTier | null) {
   const client = useQueryClient();
+  const epoch = useCredentialEpoch();
   return useMutation({
     mutationFn: ({ hash, input }: { hash: string; input: KeyMutationInput }) =>
       updateApiKey(hash, input),
     onSuccess: () => {
-      void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier) });
+      void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
     },
   });
 }
 
 export function useDeleteApiKey(tier: CredentialTier | null) {
   const client = useQueryClient();
+  const epoch = useCredentialEpoch();
   return useMutation({
     mutationFn: (hash: string) => deleteApiKey(hash),
     onSuccess: () => {
-      void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier) });
+      void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
     },
   });
 }

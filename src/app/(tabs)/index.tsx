@@ -86,6 +86,9 @@ const STATE = { flexBasis: 'auto' } as const;
 /** Lets a full-screen branch's `flex: 1` have a height to divide. */
 const FILL = { flexGrow: 1 } as const;
 
+/** Shared empty array, so a not-yet-loaded chart keeps a stable prop identity. */
+const EMPTY_NUMBERS: readonly number[] = [];
+
 /**
  * The metrics this tab asks for, named exactly as `/analytics/query` names
  * them. They come from `lib/analytics/rows.ts` rather than being written out
@@ -110,14 +113,41 @@ const MODEL_METRICS = [METRICS.totalUsage, METRICS.requestCount];
 /** Bars shown before buildRanked collapses the remainder into an "N more" row. */
 const MODEL_LIMIT = 6;
 
-/** Keeps the "Updated N min ago" line honest without a full re-render storm. */
-function useNow(intervalMs = 30_000): number {
+/**
+ * The "Updated N min ago" line, and the only place in the app that needs a
+ * clock.
+ *
+ * This used to be a `useNow()` hook called by `OverviewScreen`, so every 30
+ * seconds the whole screen re-rendered: six mounted react-query observers, four
+ * `useAnalytics` subscriptions, five derived `useMemo`s and a time-series chart,
+ * to move one line of text by a few words. React Compiler narrows how much
+ * *JSX* that rebuilds, but it cannot stop the component function, its hooks, or
+ * the observers' own per-render bookkeeping from running.
+ *
+ * Owning the interval here instead means the tick re-renders one `Text` and
+ * nothing else. The `suffix` is already-formatted text that never changes on
+ * its own, so passing it keeps the whole line inside this component.
+ */
+function FreshnessNote({
+  timestamp,
+  suffix,
+  intervalMs = 30_000,
+}: {
+  timestamp: number | null;
+  suffix: string;
+  intervalMs?: number;
+}) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), intervalMs);
     return () => clearInterval(id);
   }, [intervalMs]);
-  return now;
+
+  return (
+    <Text variant="caption" tone="tertiary">
+      {`${formatLastUpdated(timestamp, now)}${suffix}`}
+    </Text>
+  );
 }
 
 /**
@@ -125,8 +155,7 @@ function useNow(intervalMs = 30_000): number {
  * period-over-period deltas, and only ever to *subtract* from a total the
  * server already computed.
  */
-function previousPeriod(range: RangeKey): TimeRange {
-  const current = buildTimeRange(range);
+function previousPeriod(current: TimeRange): TimeRange {
   const spanMs = current.end.getTime() - current.start.getTime();
   return {
     ...current,
@@ -158,8 +187,17 @@ function dailyMean(series: { mean: number; granularity: TimeRange['granularity']
  * Period-over-period change, or `null` — which `Stat` renders as no delta at
  * all. A missing comparison is not a zero change, and showing `0%` for "we do
  * not know" is how a dashboard ends up confidently wrong.
+ *
+ * An unavailable *current* value is refused for the same reason. An average
+ * over zero requests does not fall by 100%, it is undefined — and the value
+ * beside it is already rendering "—", so a red "↓ 100%" underneath claims both
+ * that there is no average and that the average collapsed.
  */
-function delta(current: number, previous: number | null | undefined): number | null {
+function delta(
+  current: number | null | undefined,
+  previous: number | null | undefined
+): number | null {
+  if (current === null || current === undefined) return null;
   if (previous === null || previous === undefined) return null;
   return percentChange(current, previous);
 }
@@ -177,7 +215,6 @@ function keyUsageInput(info: KeyInfo | null) {
 export default function OverviewScreen() {
   const theme = useTheme();
   const router = useRouter();
-  const now = useNow();
 
   const status = useCredentialStore((s) => s.status);
   const credentialError = useCredentialStore((s) => s.error);
@@ -190,8 +227,13 @@ export default function OverviewScreen() {
 
   const [range, setRange] = useState<RangeKey>('7d');
 
+  // Both windows are derived from the selection and then handed to every
+  // query by identity. Passing `range` alone made each call build its *own*
+  // range with `new Date()`, so the grid the chart zero-filled was pinned to
+  // the moment the range was last changed while the query slid forward on
+  // every refetch.
   const timeRange = useMemo(() => buildTimeRange(range), [range]);
-  const previous = useMemo(() => previousPeriod(range), [range]);
+  const previous = useMemo(() => previousPeriod(timeRange), [timeRange]);
 
   const analyticsEnabled = connected && canAnalytics;
 
@@ -200,12 +242,14 @@ export default function OverviewScreen() {
   const seriesQuery = useAnalytics({
     tier,
     range,
+    timeRange,
     metrics: [METRICS.totalUsage],
     enabled: analyticsEnabled,
   });
   const statsQuery = useAnalytics({
     tier,
     range,
+    timeRange,
     metrics: [...STAT_METRICS],
     enabled: analyticsEnabled,
   });
@@ -221,6 +265,7 @@ export default function OverviewScreen() {
   const modelsQuery = useAnalytics({
     tier,
     range,
+    timeRange,
     metrics: [...MODEL_METRICS],
     dimensions: [MODEL_DIMENSION],
     // `order_by` has to name a column the *server* returned, which is
@@ -240,11 +285,17 @@ export default function OverviewScreen() {
     void modelsQuery.refetch();
   }, [verify, keyQuery, creditsQuery, seriesQuery, statsQuery, previousQuery, modelsQuery]);
 
+  // `previousQuery` is in the refresh set and in this flag. It drives the
+  // period-over-period deltas, so leaving it out meant a pull-to-refresh
+  // updated the current period's numbers while the "vs previous period"
+  // underneath them kept their 5-minute-stale values — a delta computed
+  // against a window the user had just explicitly asked to be re-read.
   const refreshing =
     keyQuery.isFetching ||
     creditsQuery.isFetching ||
     seriesQuery.isFetching ||
     statsQuery.isFetching ||
+    previousQuery.isFetching ||
     modelsQuery.isFetching;
 
   const series = useMemo(
@@ -261,6 +312,23 @@ export default function OverviewScreen() {
   const stats = useMemo(
     () => (statsQuery.data ? summarizeRows(adaptRows(statsQuery.data.rows)) : null),
     [statsQuery.data]
+  );
+
+  /*
+   * The chart's `geometry`, `a11y` and pan-gesture memos are keyed on these
+   * two arrays. Handing it `series.points.map(...)` inline allocated fresh
+   * arrays on every parent render, so none of them ever hit: the path was
+   * rebuilt, the peak re-spread and the gesture re-created on every keystroke
+   * anywhere in the tree. `series` is itself memoised, so keying on it makes
+   * the derived arrays referentially stable for as long as the data is.
+   */
+  const chartTimestamps = useMemo(
+    () => series?.points.map((point) => point.t) ?? EMPTY_NUMBERS,
+    [series]
+  );
+  const chartValues = useMemo(
+    () => series?.points.map((point) => point.v) ?? EMPTY_NUMBERS,
+    [series]
   );
 
   /**
@@ -312,8 +380,10 @@ export default function OverviewScreen() {
 
   const openModel = useCallback(
     (item: RankedItem) => {
-      // The collapsed remainder is not a model; tapping it must not navigate.
-      if (item.key === '__other__') return;
+      // The collapsed remainder is not a model, and neither is a blank or
+      // `unknown` model cell — routing to `/model/unknown` lands on a model
+      // screen that 404s. A model id is always `author/slug`.
+      if (item.key === '__other__' || !item.key.includes('/')) return;
       router.push({ pathname: '/model/[id]', params: { id: item.key } });
     },
     [router]
@@ -392,11 +462,7 @@ export default function OverviewScreen() {
             accessibilityLabel="Reporting period"
           />
         ) : null}
-        <Text variant="caption" tone="tertiary">
-          {canAnalytics
-            ? `${formatLastUpdated(freshness, now)} · ${timeRange.label}`
-            : formatLastUpdated(freshness, now)}
-        </Text>
+        <FreshnessNote timestamp={freshness} suffix={canAnalytics ? ` · ${timeRange.label}` : ''} />
       </View>
 
       {/* ------------------------------------------------------------ hero */}
@@ -489,8 +555,8 @@ export default function OverviewScreen() {
           ) : series && series.points.length > 0 ? (
             <View style={{ gap: theme.spacing.sm }}>
               <TimeSeriesChart
-                timestamps={series.points.map((point) => point.t)}
-                values={series.points.map((point) => point.v)}
+                timestamps={chartTimestamps}
+                values={chartValues}
                 granularity={series.granularity}
                 valueKind="money"
                 height={190}
@@ -540,7 +606,7 @@ export default function OverviewScreen() {
                 value={formatTokens(totalTokens)}
                 higherIsBetter={false}
                 delta={delta(
-                  totalTokens ?? 0,
+                  totalTokens,
                   previousStats ? previousStats.promptTokens + previousStats.completionTokens : null
                 )}
                 style={styles.cell}
@@ -549,7 +615,10 @@ export default function OverviewScreen() {
                 label="Cost per request"
                 value={formatMoney(stats.costPerRequest)}
                 higherIsBetter={false}
-                delta={delta(stats.costPerRequest ?? 0, previousStats?.costPerRequest)}
+                // No `?? 0`: the value above already renders "—" when the
+                // average is undefined, and a "↓ 100%" under it would say the
+                // average both does not exist and fell by a hundred percent.
+                delta={delta(stats.costPerRequest, previousStats?.costPerRequest)}
                 style={styles.cell}
               />
               {stats.reasoningShare !== null ? (

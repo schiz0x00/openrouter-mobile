@@ -10,6 +10,8 @@
 
 import { create } from 'zustand';
 
+import type { QueryCacheLike } from '../lib/storage/clearAll';
+
 import { capabilitiesFor, type Capability } from '../lib/api/capabilities';
 import { ApiError, errorFromResponse, toApiError } from '../lib/api/errors';
 import { keyInfoSchema, type KeyInfo } from '../lib/api/schemas';
@@ -23,6 +25,68 @@ import {
   type CredentialProfile,
   type CredentialTier,
 } from '../lib/storage/vault';
+
+/**
+ * The app's own handle on the query cache, handed over once by the root layout.
+ *
+ * Typed structurally rather than importing `QueryClient`, so the store stays
+ * free of a react-query dependency and its state stays trivially inspectable.
+ */
+let queryClient: QueryCacheLike | null = null;
+
+/** Called once from `RootLayout`, which owns the client. */
+export function setQueryClient(client: QueryCacheLike | null): void {
+  queryClient = client;
+}
+
+/**
+ * Monotonic supersession token for credential mutations. Every operation that
+ * probes the network claims one up front and, on resume, refuses to touch the
+ * store or the vault if a newer `connect`/`disconnect`/`verify` has started.
+ * Distinct from `state.epoch`, which only moves when the connected *identity*
+ * changes and is what query keys embed.
+ *
+ * Without it, an in-flight `GET /api/v1/key` for an old key can repopulate a
+ * profile the user just signed out of, overwrite a key they just connected, or
+ * — worst — delete the new key because the *old* key's 401 came back late.
+ */
+let epoch = 0;
+
+/** Claims the next token. Call at the top of an operation, before any await. */
+function claimEpoch(): number {
+  epoch += 1;
+  return epoch;
+}
+
+/** True when a newer operation has taken over since `mine` was claimed. */
+function superseded(mine: number): boolean {
+  return epoch !== mine;
+}
+
+/**
+ * Drops every cached response.
+ *
+ * Cancelling first is not belt-and-braces, it is the point: `clear()` drops
+ * entries, but only cancelling guarantees a request already issued under the
+ * old credential cannot land in the cache *after* the clear and repopulate it.
+ * The cache is keyed on credential *class*, not credential *identity* (see
+ * `hooks/queries.ts`), so a stale entry served after a key swap is one
+ * account's balance, spend and API-key list shown under another account's key.
+ */
+async function dropAccountCache(): Promise<void> {
+  if (!queryClient) return;
+  try {
+    await queryClient.cancelQueries();
+  } catch {
+    // A cache we cannot cancel is still a cache we can drop.
+  }
+  try {
+    queryClient.clear();
+  } catch {
+    // Non-fatal: the worst case is a stale read, which the query keys' epoch
+    // component (see `useCredentialEpoch`) makes impossible anyway.
+  }
+}
 
 export type ConnectionStatus =
   /** No key stored, or the stored key has not been checked yet. */
@@ -43,6 +107,12 @@ interface CredentialState {
   /** True when the key is held in memory only (web), not the keychain. */
   ephemeral: boolean;
 
+  /**
+   * Bumped by every credential swap and appended to every credential-scoped
+   * query key. See `useCredentialEpoch`.
+   */
+  epoch: number;
+
   hydrate: () => Promise<void>;
   /** Stores a key and immediately verifies what it can do. */
   connect: (secret: string) => Promise<void>;
@@ -58,6 +128,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
   error: null,
   lastVerifiedAt: null,
   ephemeral: isEphemeralStorage(),
+  epoch: 0,
 
   hydrate: async () => {
     const [secret, profile] = await Promise.all([loadCredential(), loadProfile()]);
@@ -70,39 +141,68 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
   },
 
   connect: async (secret) => {
+    const mine = claimEpoch();
+    // Captured *before* line below overwrites the status. A rejected candidate
+    // must not disown a working credential that is still in the keychain.
+    const previousStatus = get().status;
+    const hadConnection = get().profile !== null;
     set({ status: 'checking', error: null });
     try {
       // Verify *before* persisting, so a typo never lands in the keychain.
       const info = await probeKey(secret);
+      if (superseded(mine)) return; // the user disconnected while we probed
       const profile: CredentialProfile = {
         label: info.label ?? maskSecret(secret),
         tier: info.is_management_key ? 'management' : 'regular',
+        userId: info.creator_user_id ?? null,
         verifiedAt: Date.now(),
       };
+      // Cancel before clear, then clear: no in-flight request issued under the
+      // *old* key may land in the cache after this point and be served to the
+      // new one. The new key is written after the cache is empty.
+      await dropAccountCache();
       await saveCredential(secret, profile);
+      if (superseded(mine)) return;
       set({
         status: 'connected',
         profile,
         error: null,
+        epoch: get().epoch + 1,
         lastVerifiedAt: profile.verifiedAt ?? null,
       });
     } catch (err) {
       const error = toApiError(err);
-      set({ status: 'invalid', profile: null, error });
+      if (superseded(mine)) throw error;
+      if (hadConnection) {
+        // The stored credential was never probed and is untouched. Keep
+        // describing the key that is actually in the vault. Writing this
+        // rejection into the store would resurface it as a spurious
+        // "that key was rejected" the next time the connect screen opens while
+        // a working key is live — connect.tsx surfaces the throw itself.
+        set({ status: previousStatus === 'checking' ? 'connected' : previousStatus, error: null });
+      } else {
+        set({ status: 'invalid', profile: null, error, lastVerifiedAt: null });
+      }
       throw error;
     }
   },
 
   verify: async () => {
     if (get().status === 'disconnected') return;
+    // Claimed here, not only in the failure branch, so two overlapping
+    // verifies cannot interleave either. The later one wins, which is what a
+    // user pulling to refresh twice means.
+    const mine = claimEpoch();
     set({ status: 'checking' });
     try {
       const secret = await loadCredential();
+      if (superseded(mine)) return;
       if (!secret) {
         set({ status: 'disconnected', profile: null });
         return;
       }
       const info = await probeKey(secret);
+      if (superseded(mine)) return;
       const previous = get().profile;
       const profile: CredentialProfile = {
         label: info.label ?? previous?.label ?? maskSecret(secret),
@@ -118,20 +218,45 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       });
     } catch (err) {
       const error = toApiError(err);
+      if (superseded(mine)) return;
       // A rejected key is terminal: clear it so the app does not keep
       // presenting screens it can no longer load.
       if (error.isAuthFailure) {
+        // Guarded above: a 401 for a *superseded* key must never delete a key
+        // the user connected in the meantime.
         await clearCredential();
-        set({ status: 'invalid', profile: null, error });
+        if (superseded(mine)) return;
+        await dropAccountCache();
+        set({
+          status: 'invalid',
+          profile: null,
+          error,
+          epoch: get().epoch + 1,
+          lastVerifiedAt: null,
+        });
       } else {
-        set({ status: get().profile ? 'connected' : 'checking', error });
+        // 'invalid' rather than a 'checking' no screen renders: without a
+        // profile there is nothing to show, and leaving the status at
+        // 'checking' is a skeleton that never resolves.
+        set({ status: get().profile ? 'connected' : 'invalid', error });
       }
     }
   },
 
   disconnect: async () => {
+    // Deliberately does not check its own token: disconnecting is terminal, so
+    // it must be the winner. The token it claims is what invalidates every
+    // verify/connect already in flight.
+    claimEpoch();
     await clearCredential();
-    set({ status: 'disconnected', profile: null, error: null, lastVerifiedAt: null });
+    await dropAccountCache();
+    set({
+      status: 'disconnected',
+      profile: null,
+      error: null,
+      epoch: get().epoch + 1,
+      lastVerifiedAt: null,
+    });
   },
 
   clearError: () => set({ error: null }),
@@ -175,4 +300,17 @@ export function useIsConnected(): boolean {
 export function useCan(capability: Capability): boolean {
   const tier = useCredentialStore((s) => s.profile?.tier ?? null);
   return capabilitiesFor(tier).has(capability);
+}
+
+/**
+ * A counter that changes every time the connected credential changes identity.
+ *
+ * Appended as the last element of every credential-scoped query key, so the
+ * invariant "a cached response is never served under a different credential"
+ * is structural rather than a convention each new query has to remember.
+ * Deliberately a module-level counter: never derived from the key (that would
+ * put key material in a cache key) and never persisted.
+ */
+export function useCredentialEpoch(): number {
+  return useCredentialStore((s) => s.epoch);
 }

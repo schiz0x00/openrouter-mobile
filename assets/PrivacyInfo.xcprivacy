@@ -1,0 +1,243 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  App-level privacy manifest for OpenRouter Mobile.
+
+  WHY THIS FILE IS THE UNION OF THE DEPENDENCY TREE
+  
+  Apple's rule (Describing use of required reason API) is per *binary*: every
+  executable or dynamic library that touches a required reason API must have a
+  privacy manifest reporting it. React Native and Expo ship static libraries, so
+  every pod's reasons land in the app binary rather than in a separate framework.
+
+  Expo's own guidance (docs.expo.dev/guides/privacy-manifests) states that
+  "Apple does not correctly parse all the PrivacyInfo files included by static
+  CocoaPods dependencies" and instructs developers to repeat those reasons in the
+  app-level manifest. That is what this file is: the union.
+
+  The audit that produced it scanned every package in the hoisted node_modules
+  (pnpm `nodeLinker: hoisted`) for the Objective-C / Objective-C++ / C++ / Swift
+  call sites of each required reason API, and cross-checked that against the
+  manifests the packages ship. Results:
+
+    NSPrivacyAccessedAPICategoryFileTimestamp
+      @react-native-async-storage/async-storage  apple/legacy_storage/RNCAsyncStorage.mm
+        -fileModificationDate                        (ships C617.1)
+      expo-file-system                             ios/FileSystemPath.swift
+        -creationDate, ios/Legacy/EXFileSystemLocalFileHandler.m
+        -fileModificationDate                       (ships 0A2A.1, 3B52.1)
+      react-native (RCT-Folly, glog, boost, cxxreact, React)  (ships C617.1)
+
+    NSPrivacyAccessedAPICategorySystemBootTime
+      expo-device                                  ios/DeviceModule.swift
+        -systemUptime                               (ships 35F9.1)
+      react-native                                 ReactCommon/react/timing,
+                                                  React/Fabric/RCTConversions.h,
+                                                  React/DevSupport/RCTFrameTimingsObserver.mm
+                                                   -mach_absolute_time, -systemUptime
+                                                  (ships 35F9.1 via ReactCommon/react/timing)
+
+    NSPrivacyAccessedAPICategoryDiskSpace
+      expo-file-system                             ios/FileSystemModule.swift
+        -systemFreeSize, -totalDiskSpace,
+        ios/Legacy/FileSystemLegacyModule.swift
+        -volumeAvailableCapacity, -getTotalDiskCapacity
+                                                   (ships E174.1, 85F4.1)
+
+    NSPrivacyAccessedAPICategoryUserDefaults
+      expo-constants                               ios/EXConstantsInstallationIdProvider.m
+                                                  (ships CA92.1)
+      expo-system-ui                               ios/ExpoSystemUI/ExpoSystemUIModule.swift
+                                                   (ships CA92.1)
+      react-native                                 Libraries/Settings/RCTSettingsManager.mm,
+                                                  React/Base/RCTBundleURLProvider.mm,
+                                                  React/CoreModules/RCTDevSettings.mm,
+                                                  React/Modules/RCTI18nUtil.m
+                                                   (ships CA92.1 via React/Resources)
+
+    NSPrivacyAccessedAPICategoryActiveKeyboards
+      (none) - no call site of UITextInputMode.activeInputModes anywhere in the
+      tree. react-native-screens was checked and cleared: its `activeKeyboard`
+      hits are a local Kotlin animation counter in
+      android/src/main/java/com/swmansion/rnscreens/bottomsheet/SheetAnimationCoordinator.kt,
+      not the iOS API. Nothing is declared for it, because declaring an
+      unused category is a claim the app cannot honour.
+
+  REASONS ARE CHOSOS FOR AN APP, NOT FOR AN SDK
+  
+  Apple's reason list restricts some codes to third-party SDKs. 0A2A.1
+  ("your third-party SDK is providing a wrapper function around file timestamp
+  APIs") and C56D.1 (the same for user defaults) are marked "may only be
+  declared by third-party SDKs", so they are deliberately NOT repeated here -
+  each pod that needs them already declares them in its own manifest. 3B52.1
+  (files the *user* granted access to via a picker) is omitted too: this app
+  has no document picker. 85F4.1 (display disk space to the user) is omitted for
+  the same reason - the app never shows a disk-space figure to anybody, so
+  claiming it would be false.
+
+  COLLECTED DATA
+  
+  NSPrivacyCollectedDataTypes is empty and NSPrivacyTracking is false. Both are
+  a factual statement about the code, not a policy choice:
+
+    - The app has no server. The developer of this app never receives a byte of
+      anything a user does in it.
+    - The only host it contacts is https://openrouter.ai/api/v1, which is the
+      user's own existing OpenRouter account, reached with the user's own
+      credential. That is the user talking to their own service, not the app
+      collecting anything on the developer's behalf.
+    - There is no analytics SDK, no crash reporter, no advertising SDK, no
+      attribution SDK, and no IDFA / advertising identifier read anywhere in
+      dependencies or app code.
+    - The one local identifier-shaped value the app stores (the OpenRouter user
+      id that arrives with an OAuth key exchange) lives in AsyncStorage and is
+      never transmitted by this app.
+
+  See app-store/privacy-nutrition-label.md for the matching App Store Connect
+  answers, which restate the same facts as a legal declaration.
+
+  HOW THIS FILE REACHES THE .APP BUNDLE
+  
+  IMPORTANT: on its own this file does NOT ship. Expo's continuous native
+  generation only copies assets that the app config references, and this build
+  uses CNG. A local config plugin, `plugins/withPrivacyManifest.js`, reads this
+  file and hands it to Expo's own `IOSConfig.PrivacyInfo.withPrivacyInfo`, which
+  copies it into the target, adds the resource build-phase entry, and merges it
+  with whatever the pods produced. It is registered in `app.json` under
+  "plugins". The file on disk stays the single source of truth, so the shipped
+  manifest and this document cannot drift; it is deliberately NOT also written
+  into `expo.ios.privacyManifests`, because `mergePrivacyInfo` unions rather
+  than overwrites and a hand-written duplicate would only be a second thing to
+  keep in sync. See app-store/app-store-review-notes.md, "Blocking items".
+-->
+<plist version="1.0">
+<dict>
+	<!--
+	  Required reason API categories used by the app and by the static
+	  dependencies compiled into it. See the audit above.
+	-->
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<!--
+			  C617.1 - access the timestamps, size, or other metadata of files
+			  inside the app container. This is what the app's own storage does:
+			  AsyncStorage writes or.* keys (the theme preference and the redacted
+			  credential profile) into the app container, and expo-file-system
+			  reads and writes files in the same container. The app never reads
+			  file metadata from outside its own container, so 3B52.1 (user-granted
+			  files) is not applicable and is not declared.
+			-->
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>C617.1</string>
+			</array>
+		</dict>
+		<dict>
+			<!--
+			  35F9.1 - access the system boot time in order to measure the amount
+			  of time that has elapsed between events that occurred within the app.
+			  This is exactly the use here: the HTTP client times out each request
+			  with an AbortController timer, the retry backoff measures elapsed
+			  time between attempts, the scrubbable time-series chart animates
+			  between in-app timestamps, and react-native's own frame-timing
+			  primitives (ReactCommon/react/timing) call mach_absolute_time for
+			  the same purpose. 8FFB.1 (absolute timestamps for UIKit events) and
+			  3D61.1 (boot time inside a user-submitted bug report) do not apply:
+			  the app reads no UIKit event timestamps and has no bug-report
+			  reporter.
+
+			  Nothing derived from boot time leaves the device. The only thing
+			  this app sends anywhere is a request to openrouter.ai carrying the
+			  user's own API key.
+			-->
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+		<dict>
+			<!--
+			  E174.1 - check whether there is sufficient disk space to write files.
+			  expo-file-system is autolinked into this app and its disk-space
+			  calls are compiled into the app binary, so the app-level manifest
+			  has to cover the category; see the header note about Apple's
+			  incomplete parsing of static-pod manifests.
+
+			  85F4.1 (display disk space to the person using the device) and
+			  7D9E.1 (disk space in a bug report) are deliberately NOT declared:
+			  no screen in this app shows a disk-space figure to the user, and
+			  there is no bug reporter, so declaring those reasons would be a
+			  claim the app does not honour.
+			-->
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryDiskSpace</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>E174.1</string>
+			</array>
+		</dict>
+		<dict>
+			<!--
+			  CA92.1 - access user defaults to read and write information that is
+			  only accessible to the app itself. The call sites are:
+
+			    - expo-constants, EXConstantsInstallationIdProvider.m, which
+			      stores the installation id in NSUserDefaults.
+			    - expo-system-ui, ExpoSystemUIModule.swift, which reads
+			      UserDefaults.standard for its userInterfaceStyle setting.
+			    - react-native: RCTSettingsManager.mm, RCTBundleURLProvider.mm,
+			      RCTDevSettings.mm and RCTI18nUtil.m.
+
+			  Note what is NOT here, because a false justification is worse
+			  than a missing one: the app's own JS-side persistence (the theme
+			  preference and the redacted credential profile) goes through
+			  AsyncStorage, which writes JSON files under the app container
+			  rather than into NSUserDefaults. Its own shipped manifest
+			  declares FileTimestamp/C617.1, which is why the FileTimestamp
+			  entry above carries that reason. CA92.1 is still genuinely
+			  required here, by the app binary, for the call sites listed.
+
+			  1C8F.1 (App Group sharing) is not applicable: this app declares no
+			  app groups and shares nothing. AC6B.1 (MDM managed configuration) is
+			  not applicable: the app reads no com.apple.configuration.managed key.
+			-->
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+			</array>
+		</dict>
+	</array>
+
+	<!--
+	  No data types. See the header note: the app has no server, has no
+	  analytics/crash/advertising SDK, and only ever contacts the user's own
+	  OpenRouter account at https://openrouter.ai/api/v1.
+	-->
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+
+	<!--
+	  Not tracking. The app does not link data from the device with third-party
+	  data for advertising or measurement, does not share anything with a data
+	  broker, and never reads the advertising identifier - so the app never
+	  presents an App Tracking Transparency prompt and does not need one.
+	-->
+	<key>NSPrivacyTracking</key>
+	<false/>
+
+	<!--
+	  Required by the schema whenever NSPrivacyTracking is present, and empty
+	  because the app contacts no tracking domain. Matches the convention used
+	  by the Expo and React Native manifests this app aggregates.
+	-->
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+</dict>
+</plist>

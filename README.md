@@ -99,7 +99,7 @@ src/
 ├── components/
 │   ├── ui/                   Text, Surface, GlassSurface, Button, ListRow, Segmented,
 │   │                         Stat, ProgressMeter, Chip, Skeletons, Empty/Error/Gated
-│   └── charts/               TimeSeriesChart, RankedBars, DonutChart, Sparkline
+│   └── charts/               TimeSeriesChart, RankedBars, DonutChart
 ├── lib/
 │   ├── api/                  client, errors, zod schemas, endpoint fns, capabilities
 │   ├── analytics/            pure: series, ranking, summaries (all unit-tested)

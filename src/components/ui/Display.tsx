@@ -56,6 +56,10 @@ export function Stat({
           digits wide ("$1,234,567"), and a column of them has to survive a
           320pt phone without spilling into its neighbour. The accessible
           label still carries the full value. */}
+      {/* No `accessibilityLabel` here on purpose: the overline, the value and
+          the detail are three consecutive children and VoiceOver already
+          reads them in order. Composing them again into the value's own label
+          made every stat announce its caption twice. */}
       <Text
         variant="title2"
         tone={tone}
@@ -63,7 +67,6 @@ export function Stat({
         adjustsFontSizeToFit
         minimumFontScale={0.7}
         style={{ marginTop: 6, textAlign: align }}
-        accessibilityLabel={`${label}: ${value}${detail ? `, ${detail}` : ''}`}
       >
         {value}
       </Text>
@@ -128,6 +131,8 @@ export interface ProgressMeterProps {
   height?: number;
   /** Renders above the track, e.g. "38% of a $50 cap". */
   caption?: string;
+  /** Announced name for the track. Defaults to the caption, else "Progress". */
+  accessibilityLabel?: string;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -136,6 +141,7 @@ export function ProgressMeter({
   tone = 'accent',
   height = 6,
   caption,
+  accessibilityLabel,
   style,
 }: ProgressMeterProps) {
   const theme = useTheme();
@@ -170,7 +176,16 @@ export function ProgressMeter({
           { height, borderRadius: height / 2, backgroundColor: theme.colors.track },
         ]}
         accessibilityRole="progressbar"
-        accessibilityValue={{ min: 0, max: 100, now: Math.round((clamped ?? 0) * 100) }}
+        accessibilityLabel={accessibilityLabel ?? caption ?? 'Progress'}
+        // Omitted entirely when the value is unavailable. The old code sent
+        // `now: 0` for an uncapped key, so VoiceOver announced a confident
+        // "0 percent" for a quantity nobody measured — the precise opposite of
+        // the rule that a null renders as a dash and never as zero. The hint
+        // carries what the omitted value no longer states.
+        accessibilityValue={
+          clamped === null ? undefined : { min: 0, max: 100, now: Math.round(clamped * 100) }
+        }
+        accessibilityHint={clamped === null ? 'No limit set' : undefined}
       >
         <View
           style={{
@@ -236,6 +251,7 @@ export function PressableCard({
   style,
   accessibilityLabel,
   accessibilityHint,
+  disabled = false,
   testID,
 }: {
   children: React.ReactNode;
@@ -243,6 +259,12 @@ export function PressableCard({
   style?: StyleProp<ViewStyle>;
   accessibilityLabel?: string;
   accessibilityHint?: string;
+  /**
+   * A card that cannot be opened must not look or behave like one. Callers
+   * whose `onPress` is a no-op for some rows (a key with no hash to navigate
+   * by) pass this so the control is honest rather than a dead tap.
+   */
+  disabled?: boolean;
   testID?: string;
 }) {
   const theme = useTheme();
@@ -250,9 +272,11 @@ export function PressableCard({
     <Pressable
       testID={testID}
       onPress={onPress}
+      disabled={disabled}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       accessibilityHint={accessibilityHint}
+      accessibilityState={{ disabled }}
       style={({ pressed }) => [
         {
           borderRadius: theme.radius.md,
@@ -278,7 +302,8 @@ export function MoneyDisplay({
   caption,
   align = 'left',
 }: {
-  amount: number;
+  /** `null` renders as a dash. A figure nobody reported is not "$0.00". */
+  amount: number | null;
   caption?: string;
   align?: 'left' | 'center';
 }) {
@@ -345,9 +370,15 @@ const styles = StyleSheet.create({
   centered: { alignItems: 'center' },
 });
 
-/** Shared helper for picking a delta colour without importing the ramp. */
+/**
+ * Picks a delta colour from the *documented* diverging ramp.
+ *
+ * This used to return `theme.colors.success`/`danger` and read the ramp only
+ * for its neutral, so the ramp the tokens file documents never reached a
+ * pixel and the two were free to drift.
+ */
 export function deltaColor(theme: Theme, good: boolean | null): string {
   const ramp = deltaRamp[theme.name];
   if (good === null) return ramp.neutral;
-  return good ? theme.colors.success : theme.colors.danger;
+  return good ? ramp.positive : ramp.negative;
 }

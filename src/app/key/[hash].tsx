@@ -22,6 +22,7 @@
  * app has already loaded, and an edit is visible here the moment it saves.
  */
 
+import { useQueryClient } from '@tanstack/react-query';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -59,7 +60,7 @@ import { useApiKeys, useDeleteApiKey, useUpdateApiKey } from '../../hooks/querie
 import { summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../../lib/api/capabilities';
 import type { ApiError } from '../../lib/api/errors';
-import type { ApiKey } from '../../lib/api/schemas';
+import type { ApiKey, LimitReset } from '../../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent } from '../../lib/format/numbers';
 import type { CredentialProfile } from '../../lib/storage/vault';
@@ -84,6 +85,24 @@ const RESET_TO_API: Record<ResetChoice, 'daily' | 'weekly' | 'monthly' | null> =
   monthly: 'monthly',
   never: null,
 };
+
+/**
+ * Narrows the *read* side of `limit_reset` to the choices the form offers.
+ *
+ * The wire type is an open string, so a cadence the app does not know about
+ * ("yearly") must not be silently rendered as "Never" — that asserts a limit
+ * policy the server never set. It maps to `never` for the *selector* and is
+ * surfaced verbatim beside it as a read-only chip.
+ */
+function asResetChoice(value: LimitReset): ResetChoice {
+  return value === 'daily' || value === 'weekly' || value === 'monthly' ? value : 'never';
+}
+
+/** The reported cadence, when it is one the selector cannot express. */
+function unlistedReset(value: LimitReset): string | null {
+  if (value === null || value === undefined || value === '') return null;
+  return value === 'daily' || value === 'weekly' || value === 'monthly' ? null : value;
+}
 
 function displayName(key: ApiKey): string {
   return key.name?.trim() || key.label || 'Unnamed key';
@@ -356,6 +375,7 @@ export default function KeyDetailScreen() {
     () => (hash ? ((query.data ?? []).find((key) => key.hash === hash) ?? null) : null),
     [hash, query.data]
   );
+  const queryClient = useQueryClient();
 
   /* ---------------------------------------------------------- edit form -- */
 
@@ -369,11 +389,21 @@ export default function KeyDetailScreen() {
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastHashRef = useRef<string | null>(null);
 
+  // The "Saved" confirmation reverts itself. The timer is cleared before it is
+  // re-armed, but nothing tore it down on unmount, so backing out of the screen
+  // inside those 2.6s left a live timer pointing at a component that is gone.
+  useEffect(
+    () => () => {
+      if (savedTimer.current) clearTimeout(savedTimer.current);
+    },
+    []
+  );
+
   const syncForm = useCallback((key: ApiKey) => {
     setName(key.name ?? '');
     setCapMode(key.limit === null ? 'uncapped' : 'capped');
     setCapText(key.limit === null ? '' : String(key.limit));
-    setReset(key.limit_reset ?? 'never');
+    setReset(asResetChoice(key.limit_reset));
     setKeyDisabled(key.disabled === true);
   }, []);
 
@@ -392,7 +422,7 @@ export default function KeyDetailScreen() {
     (name !== (apiKey.name ?? '') ||
       capMode !== (apiKey.limit === null ? 'uncapped' : 'capped') ||
       nextLimit !== apiKey.limit ||
-      nextReset !== (apiKey.limit_reset ?? 'never') ||
+      nextReset !== asResetChoice(apiKey.limit_reset) ||
       keyDisabled !== (apiKey.disabled ?? false));
 
   // Reset the form when the key under us changes, and after a save lands — but
@@ -437,6 +467,7 @@ export default function KeyDetailScreen() {
   /* ------------------------------------------------------------ delete -- */
 
   const connected = apiKey ? isConnectedKey(apiKey, profile) : false;
+  const reportedReset = apiKey ? unlistedReset(apiKey.limit_reset) : null;
 
   const handleConfirmDelete = useCallback(() => {
     if (!apiKey?.hash || deleteKey.isPending) return;
@@ -447,11 +478,19 @@ export default function KeyDetailScreen() {
         // Deleting the credential this app is holding removes the app's own
         // access. Say so by actually doing it, rather than leaving a stored key
         // that now 401s on the next request.
-        if (connected) await disconnect();
+        //
+        // The cache goes with it. Query keys are credential-*class* scoped, not
+        // credential-scoped, so without this the previous account's key list
+        // (names, hashes, spend caps) survives the sign-out and is served
+        // intact to whoever connects next, within the 30s staleTime.
+        if (connected) {
+          await disconnect();
+          queryClient.clear();
+        }
         router.back();
       },
     });
-  }, [apiKey, connected, deleteKey, disconnect]);
+  }, [apiKey, connected, deleteKey, disconnect, queryClient]);
 
   /* ------------------------------------------------------------- render -- */
 
@@ -623,7 +662,7 @@ export default function KeyDetailScreen() {
             valueTone={isDisabledKey ? 'danger' : 'success'}
           />
           <ListRow
-            title="Count BYOK spend in this cap"
+            title="Include BYOK spend in this cap"
             subtitle="include_byok_in_limit, as OpenRouter reports it"
             value={onOff(apiKey.include_byok_in_limit)}
             valueTone={apiKey.include_byok_in_limit === null ? 'tertiary' : 'secondary'}
@@ -700,6 +739,13 @@ export default function KeyDetailScreen() {
               onChange={setReset}
               accessibilityLabel="Cap reset period"
             />
+            {reportedReset ? (
+              // The server reports a cadence the picker cannot express. Say so
+              // rather than letting the selector's "Never" stand in for it.
+              <Text variant="caption" tone="warning" style={{ marginTop: 6 }}>
+                {`OpenRouter reports this cap as resetting ${reportedReset}. The options above cannot express that, so saving will set it to no reset period.`}
+              </Text>
+            ) : null}
           </Field>
         ) : null}
 

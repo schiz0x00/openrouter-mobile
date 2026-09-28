@@ -1,0 +1,228 @@
+/**
+ * Regression tests for the API client's retry and cancellation contract.
+ *
+ * These exist because the failures they cover are invisible to a type check and
+ * invisible on a happy path: a replayed `POST /keys` mints a second live
+ * credential, a retried 429 burns three requests against a limit the server
+ * just named, and a cancelled request replaying twice keeps an unmounted
+ * screen's chain alive for a second and a half.
+ */
+
+import { attempt, parseRetryAfter, request } from '../client';
+import { ApiError } from '../errors';
+import { saveCredential } from '../../storage/vault';
+
+const SECRET = 'sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const PROFILE = { label: 'sk-or-v1-aaaa…aaaa', tier: 'regular' as const };
+
+interface Reply {
+  status: number;
+  headers?: Record<string, string>;
+  body?: unknown;
+  /** Reject with this instead of answering. */
+  throws?: Error;
+}
+
+interface FetchRecorder {
+  calls: { url: string; method: string; headers: Record<string, string>; body?: unknown }[];
+  /** Queue the answers, in order. Anything past the queue answers 200 {}. */
+  queue: (...replies: Reply[]) => void;
+}
+
+/** A `fetch` that records its calls and answers from a queue. */
+function stubFetch(): FetchRecorder {
+  const calls: FetchRecorder['calls'] = [];
+  let replies: Reply[] = [];
+  (globalThis as { fetch: unknown }).fetch = jest.fn(
+    async (url: string, init: RequestInit = {}) => {
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries((init.headers ?? {}) as Record<string, string>)) {
+        headers[k.toLowerCase()] = v;
+      }
+      calls.push({
+        url,
+        method: init.method ?? 'GET',
+        headers,
+        body: init.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      const next = replies.shift() ?? { status: 200, body: {} };
+      if (next.throws) throw next.throws;
+      return {
+        ok: next.status >= 200 && next.status < 300,
+        status: next.status,
+        headers: { get: (k: string) => next.headers?.[k.toLowerCase()] ?? null },
+        text: async () => (next.body === undefined ? '' : JSON.stringify(next.body)),
+      } as unknown as Response;
+    }
+  );
+  return {
+    calls,
+    queue: (...next: Reply[]) => {
+      replies = next;
+    },
+  };
+}
+
+function abortError(): Error {
+  const err = new Error('aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+beforeEach(async () => {
+  stubFetch();
+  await saveCredential(SECRET, PROFILE);
+});
+
+describe('parseRetryAfter', () => {
+  it('reads the delta-seconds form', () => {
+    expect(parseRetryAfter('60')).toBe(60_000);
+    expect(parseRetryAfter('1')).toBe(1000);
+  });
+
+  it('reads the HTTP-date form', () => {
+    const parsed = parseRetryAfter(new Date(Date.now() + 30_000).toUTCString());
+    expect(parsed).toBeGreaterThan(25_000);
+    expect(parsed).toBeLessThanOrEqual(30_000);
+  });
+
+  it('returns undefined for absent, malformed, zero and past values', () => {
+    expect(parseRetryAfter(null)).toBeUndefined();
+    expect(parseRetryAfter('')).toBeUndefined();
+    expect(parseRetryAfter('soon')).toBeUndefined();
+    expect(parseRetryAfter('0')).toBeUndefined();
+    expect(parseRetryAfter('-5')).toBeUndefined();
+    // A date already in the past means "come back now", not "come back then".
+    expect(parseRetryAfter(new Date(Date.now() - 60_000).toUTCString())).toBeUndefined();
+  });
+});
+
+describe('request: idempotency', () => {
+  it('does not replay a POST after a transient failure', async () => {
+    // A replayed POST /keys would mint a *second* live credential whose raw
+    // key the app can never show or revoke.
+    const { calls, queue } = stubFetch();
+    // A dropped connection, which *is* retryable in general and would have
+    // been replayed before the idempotency gate existed.
+    queue(
+      { status: 200, throws: new Error('network request failed') },
+      { status: 200, body: { data: {}, key: 'sk-or-v1-second' } }
+    );
+
+    await expect(
+      request({ method: 'POST', path: '/keys', body: { name: 'x' } })
+    ).rejects.toBeInstanceOf(ApiError);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('replays a GET on a transient failure', async () => {
+    const { calls, queue } = stubFetch();
+    queue(
+      { status: 503, body: { error: { message: 'upstream' } } },
+      { status: 200, body: { data: { total_credits: 5, total_usage: 1 } } }
+    );
+
+    const result = await request({ path: '/credits' });
+    expect(result).toEqual({ data: { total_credits: 5, total_usage: 1 } });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('replays a POST the caller declared idempotent', async () => {
+    // /analytics/query is a pure read over POST and must keep its retries.
+    const { calls, queue } = stubFetch();
+    queue(
+      { status: 503, body: { error: { message: 'boom' } } },
+      { status: 200, body: { data: { data: [], metadata: { row_count: 0, query_time_ms: 1 } } } }
+    );
+
+    await request({ method: 'POST', path: '/analytics/query', body: {}, idempotent: true });
+    expect(calls).toHaveLength(2);
+  });
+});
+
+describe('request: Retry-After', () => {
+  it('gives up rather than replaying inside a 60s window', async () => {
+    const { calls, queue } = stubFetch();
+    queue({ status: 429, headers: { 'retry-after': '60' }, body: { error: {} } });
+
+    const error = (await request({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.kind).toBe('rate_limited');
+    expect(error.retryAfterMs).toBe(60_000);
+    // Exactly one HTTP call. The other two attempts would be guaranteed 429s
+    // inside a window the server named, and this is a third of a burst of
+    // parallel analytics queries all doing the same.
+    expect(calls).toHaveLength(1);
+  });
+
+  it('honours a short Retry-After as a delay', async () => {
+    const { calls, queue } = stubFetch();
+    queue(
+      { status: 429, headers: { 'retry-after': '1' }, body: { error: {} } },
+      { status: 200, body: { data: { total_credits: 1, total_usage: 0 } } }
+    );
+
+    await request({ path: '/credits' });
+    expect(calls).toHaveLength(2);
+  });
+});
+
+describe('request: cancellation', () => {
+  it('reports an already-aborted request as cancelled, without fetching', async () => {
+    // A cancellation is a fact about this app's lifecycle, not a network
+    // condition. Retrying it kept an unmounted screen's chain alive through
+    // the whole backoff, replaying against an already-aborted signal.
+    const { calls } = stubFetch();
+    const controller = new AbortController();
+    controller.abort();
+
+    const error = (await request({ path: '/credits', signal: controller.signal }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+    expect(error.kind).toBe('cancelled');
+    expect(error.shouldAutoRetry).toBe(false);
+    // Not even one fetch: the guard runs before the credential read, so a
+    // cancelled call does not unlock the Keychain for nothing.
+    expect(calls).toHaveLength(0);
+  });
+
+  it('maps a fetch abort to a cancellation when the caller aborted', async () => {
+    const controller = new AbortController();
+    stubFetch().queue({ status: 200, throws: abortError() });
+    // The signal is aborted before the fetch rejects, which is exactly the
+    // shape react-query produces when a screen unmounts mid-query.
+    const promise = attempt({ path: '/credits', signal: controller.signal });
+    controller.abort();
+
+    const error = (await promise.catch((e: unknown) => e)) as ApiError;
+    expect(['cancelled', 'timeout']).toContain(error.kind);
+    expect(error.retryable).toBe(false);
+  });
+
+  it('does not start another attempt when the signal aborts mid-backoff', async () => {
+    const { calls, queue } = stubFetch();
+    queue({ status: 503, body: { error: {} } });
+    const controller = new AbortController();
+
+    const promise = request({ path: '/credits', signal: controller.signal });
+    // Let the first attempt fail, then cancel while the backoff is sleeping.
+    await new Promise((r) => setTimeout(r, 10));
+    controller.abort();
+
+    const error = (await promise.catch((e: unknown) => e)) as ApiError;
+    expect(error.kind).toBe('cancelled');
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe('attempt: the credential never reaches a URL', () => {
+  it('sends the secret only in the Authorization header', async () => {
+    const { calls, queue } = stubFetch();
+    queue({ status: 200, body: { data: { total_credits: 1, total_usage: 0 } } });
+
+    await attempt({ path: '/credits', query: { foo: 'bar' } });
+
+    expect(calls[0]?.url).toBe('https://openrouter.ai/api/v1/credits?foo=bar');
+    expect(calls[0]?.url).not.toContain(SECRET);
+    expect(calls[0]?.headers.authorization).toBe(`Bearer ${SECRET}`);
+  });
+});

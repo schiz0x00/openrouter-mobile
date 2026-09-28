@@ -11,11 +11,13 @@
  * a Management key can each do things the other cannot, so the choice is
  * explained up front rather than discovered as a 403 three screens later.
  *
- * Paste-a-key is the only path that works in this build. The OAuth PKCE module
- * (`lib/auth/pkce.ts`) is real and tested, but sending the user to
- * `openrouter.ai/auth` needs a callback URL that comes back into the app, and
- * this build has no verified universal-link domain — so the browser sign-in is
- * described and disabled rather than shipped as a button that dead-ends.
+ * Paste-a-key is the only path, and the only one this build offers. The OAuth
+ * PKCE module (`lib/auth/pkce.ts`) is real and tested but unwired: sending the
+ * user to `openrouter.ai/auth` needs a callback URL that comes back into the
+ * app, and this build has no verified universal-link domain. A permanently
+ * disabled button with copy claiming the feature works is a fabricated
+ * capability, so the section is not here at all — see the module's own doc
+ * comment.
  */
 
 import { router } from 'expo-router';
@@ -36,18 +38,9 @@ import {
 } from '../components/ui';
 import { ApiError, toApiError } from '../lib/api/errors';
 import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../lib/api/capabilities';
-import { isUsableCallbackUrl } from '../lib/auth/pkce';
 import { looksLikeOpenRouterKey, type CredentialTier } from '../lib/storage/vault';
 import { useCredentialStore } from '../state/credential';
 import { haptics, useTheme } from '../theme/ThemeProvider';
-
-/**
- * No universal-link domain is configured for this build, so the PKCE callback
- * has nowhere to land. Set this to an `https` URL whose domain serves
- * `apple-app-site-association` / `assetlinks.json` and the browser sign-in
- * becomes usable; until then `isUsableCallbackUrl` keeps the button disabled.
- */
-const CONFIGURED_CALLBACK_URL: string | null = null;
 
 interface TierCopy {
   title: string;
@@ -85,9 +78,15 @@ export default function ConnectScreen() {
   const [secret, setSecret] = useState('');
   const [revealed, setRevealed] = useState(false);
   const [busy, setBusy] = useState(false);
-  // Seeded from the store so a key that was already rejected (the app clears
-  // the vault and sets `invalid`) explains itself when this screen is reopened.
-  const [error, setError] = useState<ApiError | null>(() => useCredentialStore.getState().error);
+  // Seeded from the store only when it is *invalid*. `connect()` deliberately
+  // does not write a rejected candidate's error into the store when a working
+  // credential is still live, so this cannot resurface a stale rejection — but
+  // a store error on a `connected` profile would still be the wrong thing to
+  // show, so the status is checked rather than trusted.
+  const [error, setError] = useState<ApiError | null>(() => {
+    const s = useCredentialStore.getState();
+    return s.status === 'invalid' ? s.error : null;
+  });
   const [connectedTier, setConnectedTier] = useState<CredentialTier | null>(null);
 
   // The pasted secret lives in component state for exactly as long as the form
@@ -197,8 +196,19 @@ export default function ConnectScreen() {
             autoCapitalize="none"
             autoCorrect={false}
             autoComplete="off"
+            importantForAutofill="no"
             spellCheck={false}
-            textContentType="password"
+            // Explicit "none", not the absence of a value. RN only falls back
+            // to `autoComplete`'s mapping when `textContentType` is
+            // null/undefined, and `autoComplete` is Android-only — so with
+            // "password" left in place, iOS treats this as a real password
+            // field and offers to write `sk-or-v1-…` into the user's iCloud
+            // Keychain. That is a copy of the credential outside this device's
+            // keychain, which the copy on this screen promises does not exist.
+            // `autoComplete`/`importantForAutofill` are the Android side of the
+            // same opt-out; an explicit `textContentType` wins on iOS by
+            // construction, so reordering props cannot undo it.
+            textContentType="none"
             returnKeyType="go"
             onSubmitEditing={() => {
               if (canSubmit) void onConnect();
@@ -268,38 +278,6 @@ export default function ConnectScreen() {
             ) : null}
           </View>
         ) : null}
-      </Section>
-
-      <Section gap={theme.spacing.md}>
-        <SectionHeader title="OPTIONAL: SIGN IN WITH OPENROUTER" />
-        <Surface padding={theme.spacing.lg}>
-          <Text variant="callout" tone="secondary">
-            OpenRouter does offer an OAuth 2.0 sign-in. This app implements it — a PKCE verifier is
-            generated and the returned code is exchanged at{' '}
-            <Text variant="mono" tone="secondary">
-              POST /api/v1/auth/keys
-            </Text>{' '}
-            for a real inference key.
-          </Text>
-          <Text variant="callout" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
-            It is not offered here because the last step has nowhere to land. The browser has to
-            redirect back into the app, which needs a universal link on a domain this build does not
-            own and cannot verify. Sending you to the browser now would just open a page and then
-            dead-end.
-          </Text>
-          <Button
-            label="Sign in with OpenRouter"
-            disabled
-            block
-            style={{ marginTop: theme.spacing.lg }}
-            accessibilityHint="Unavailable in this build: a redirect URL back into the app must be configured by the developer first"
-          />
-          <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
-            {isUsableCallbackUrl(CONFIGURED_CALLBACK_URL)
-              ? 'A callback URL is configured.'
-              : 'Developer setup required: register an https universal link with OpenRouter, then set CONFIGURED_CALLBACK_URL in src/app/connect.tsx.'}
-          </Text>
-        </Surface>
       </Section>
 
       <Section gap={theme.spacing.xxs}>

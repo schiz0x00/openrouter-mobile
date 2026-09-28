@@ -46,10 +46,11 @@ import { summarizeActivity } from '../lib/analytics/summary';
 import { formatDayLabel, formatLastUpdated } from '../lib/format/dates';
 import { formatInteger, formatMoney, formatPercent, formatTokens } from '../lib/format/numbers';
 import { useActivity, useGeneration } from '../hooks/queries';
+import { LOGS_URL as LOGS } from '../lib/api/capabilities';
 import { useCan, useCredentialTier, useIsConnected } from '../state/credential';
 import { useTheme } from '../theme/ThemeProvider';
 
-const LOGS_URL = 'https://openrouter.ai/logs';
+const LOGS_URL = LOGS;
 
 /* ---------------------------------------------------------------- screen -- */
 
@@ -207,10 +208,15 @@ function LookupSection({ enabled }: { enabled: boolean }) {
         <Text variant="micro" tone="tertiary" style={styles.lookupFooterText}>
           Looking for an id you do not have? It is in every row of the Logs dashboard.
         </Text>
+        {/* A bare `Text` inside a `Link` is a ~20pt hit area. The wrapper
+            carries the 44pt minimum; padding on the text itself would be
+            clipped by the footer's own padding. */}
         <Link
           href={LOGS_URL}
           accessibilityRole="link"
+          accessibilityLabel="Open the logs"
           accessibilityHint="Opens openrouter.ai in your browser"
+          style={styles.logsLink}
         >
           <Text variant="captionStrong" tone="accent">
             Open the logs
@@ -222,6 +228,21 @@ function LookupSection({ enabled }: { enabled: boolean }) {
 }
 
 /* ---------------------------------------------------------------- rollup -- */
+
+/**
+ * Bars drawn before `summarizeActivity`'s `toRanked` folds the remainder into
+ * one "N more" row. The collapsed row has to survive to the renderer or the
+ * bars' shares stop adding up to 100%.
+ */
+const ROLLUP_BAR_LIMIT = 8;
+
+/**
+ * The noun `RankedBars` frames its generated summary with. The summary itself
+ * — entry count, the top three with their values and shares — is built by the
+ * component from the rows actually rendered, so the two can never disagree;
+ * all this needs to add is the window, which the chart cannot know.
+ */
+const ROLLUP_WINDOW = 'over the last 30 completed days';
 
 interface DayBucket {
   date: string;
@@ -254,8 +275,18 @@ function RollupSection({ enabled }: { enabled: boolean }) {
       bucket.tokens += (row.prompt_tokens ?? 0) + (row.completion_tokens ?? 0);
       byDate.set(date, bucket);
     }
-    return [...byDate.values()].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+    return [...byDate.values()].sort((a, b) => {
+      // An undated row is not "the newest day". Sorting it by its literal
+      // string put `unknown` above every real date, so the first row of the
+      // list was a row with no date in it.
+      if (a.date === 'unknown') return 1;
+      if (b.date === 'unknown') return -1;
+      return a.date < b.date ? 1 : a.date > b.date ? -1 : 0;
+    });
   }, [rows]);
+
+  /** Days that actually have a date — the header count must match the list. */
+  const datedDays = useMemo(() => days.filter((day) => day.date !== 'unknown'), [days]);
 
   const openModel = useCallback(
     (item: RankedItem) => {
@@ -357,7 +388,7 @@ function RollupSection({ enabled }: { enabled: boolean }) {
           title="By day"
           action={
             <Text variant="micro" tone="tertiary" tabular>
-              {`${days.length} ${days.length === 1 ? 'day' : 'days'}`}
+              {`${datedDays.length} ${datedDays.length === 1 ? 'day' : 'days'}`}
             </Text>
           }
         />
@@ -389,6 +420,8 @@ function RollupSection({ enabled }: { enabled: boolean }) {
         />
         <RankedBars
           items={summary.topModels}
+          maxRows={ROLLUP_BAR_LIMIT + 1}
+          accessibilityLabel={`Spend by model, ${ROLLUP_WINDOW}`}
           colors={theme.series}
           formatValue={(v) => formatMoney(v)}
           formatDetail={(item) => formatPercent(item.share, { decimals: 0 })}
@@ -407,6 +440,8 @@ function RollupSection({ enabled }: { enabled: boolean }) {
         />
         <RankedBars
           items={summary.topProviders}
+          maxRows={ROLLUP_BAR_LIMIT + 1}
+          accessibilityLabel={`Spend by provider, ${ROLLUP_WINDOW}`}
           colors={theme.series}
           formatValue={(v) => formatMoney(v)}
           formatDetail={(item) => formatPercent(item.share, { decimals: 0 })}
@@ -434,6 +469,7 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   lookupFooterText: { flex: 1 },
+  logsLink: { minHeight: 44, justifyContent: 'center' },
   statGrid: { flexDirection: 'row', flexWrap: 'wrap' },
   statCell: { width: '50%', paddingBottom: 18, paddingRight: 8 },
   dayList: { overflow: 'hidden' },

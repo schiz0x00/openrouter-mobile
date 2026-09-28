@@ -28,8 +28,8 @@ import { Text } from '../ui/Text';
 import { arcPath } from './geometry';
 
 // react-native-svg elements do not accept an animated `style` prop, so the
-// sweep rotates a plain View wrapper instead — same UI-thread animation, and
-// it type-checks.
+// entrance animates a plain View wrapper instead — same UI-thread animation,
+// and it type-checks.
 const AnimatedView = Animated.createAnimatedComponent(View);
 
 export interface DonutChartProps {
@@ -72,11 +72,18 @@ export function DonutChart({
       : withTiming(1, { duration: 560, easing: Easing.out(Easing.cubic) });
   }, [progress, reduceMotion, total]);
 
-  const sweepStyle = useAnimatedStyle(() => {
-    // Animate the whole ring by scaling the drawn arc group, rather than
-    // re-deriving every path on the UI thread, which would mean running the
-    // trigonometry per frame.
-    return { transform: [{ rotate: `${progress.value * 360}deg` }] };
+  const entranceStyle = useAnimatedStyle(() => {
+    // A scale-in, not a rotation.
+    //
+    // This used to be `rotate(progress * 360deg)` under a comment claiming it
+    // scaled the arc group. Nothing scaled: at progress 0 the ring was already
+    // fully drawn, so the animation was a full revolution that revealed
+    // nothing and, mid-spin, parked every coloured segment at an angular
+    // position that misattributes its share — the largest model sweeping past
+    // the 12 o'clock start of the ring. A scale about the centre is a real
+    // entrance, and unlike a per-slice `strokeDashoffset` reveal it needs no
+    // geometry rewrite and still works for the single-slice full-ring case.
+    return { transform: [{ scale: progress.value }] };
   });
 
   const centreText = centerValue ?? (total > 0 ? formatValue(total) : undefined);
@@ -87,7 +94,11 @@ export function DonutChart({
     return `Spend by ${slices.length} ${slices.length === 1 ? 'category' : 'categories'}: ${parts}`;
   }, [slices]);
 
-  if (slices.length === 0) {
+  // `slices` is already filtered to positive values, so a non-empty list with
+  // a zero total would mean a rounding artefact rather than spend. Refusing to
+  // draw keeps a fully-occluded ring off the screen instead of showing a
+  // coloured band for nothing.
+  if (slices.length === 0 || total <= 0) {
     return (
       <View style={[styles.center, { width: size, height: size }]}>
         <Text variant="caption" tone="tertiary" center>
@@ -117,7 +128,7 @@ export function DonutChart({
           strokeWidth={thickness}
           fill="none"
         />
-        <AnimatedView style={[StyleSheet.absoluteFill, sweepStyle]} pointerEvents="none">
+        <AnimatedView style={[StyleSheet.absoluteFill, entranceStyle]} pointerEvents="none">
           <Svg width={size} height={size}>
             {single ? (
               <Circle

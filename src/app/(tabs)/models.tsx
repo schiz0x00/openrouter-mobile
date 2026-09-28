@@ -38,7 +38,7 @@ import {
 import { useModels } from '../../hooks/queries';
 import type { Model } from '../../lib/api/schemas';
 import { formatLastUpdated } from '../../lib/format/dates';
-import { formatMoney, formatTokens } from '../../lib/format/numbers';
+import { formatInteger, formatMoney, formatTokens } from '../../lib/format/numbers';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
 
 type SortKey = 'name' | 'context' | 'price' | 'newest';
@@ -92,12 +92,19 @@ export function formatPerMillion(perToken: number | null | undefined): string {
   return formatMoney(amount);
 }
 
-/** Sum of the input and output per-million prices — the routing cost of a turn. */
+/**
+ * Sum of the input and output per-million prices — the routing cost of a turn.
+ *
+ * `null` unless *both* sides are priced. Substituting `0` for a missing side
+ * produced a total that silently omitted it, so a half-priced model reported a
+ * plausible-looking blended figure that understated a real turn, and nothing on
+ * the row said the other half was unknown.
+ */
 export function blendedPerMillion(model: Model): number | null {
   const input = pricePerMillion(model.pricing?.prompt);
   const output = pricePerMillion(model.pricing?.completion);
-  if (input === null && output === null) return null;
-  return (input ?? 0) + (output ?? 0);
+  if (input === null || output === null) return null;
+  return input + output;
 }
 
 /** `128K`, `1M` — the context window, or an explicit "unknown". */
@@ -120,9 +127,17 @@ function comparatorFor(sortKey: SortKey): (a: Model, b: Model) => number {
     case 'context':
       return (a, b) => (b.context_length || 0) - (a.context_length || 0);
     case 'price':
+      // Compared without subtraction. `Infinity - Infinity` is `NaN`, and the
+      // old `Number.isFinite(delta) ? delta : <name tiebreak>` branch therefore
+      // sent *every* unpriced-vs-unpriced pair to the name comparison and left
+      // unpriced-vs-priced pairs to a `NaN` fallback too — so the comment
+      // "unpriced models sort last" described a behaviour the code did not
+      // have. Direct comparison puts `Infinity` after any finite key.
       return (a, b) => {
-        const delta = priceSortKey(a) - priceSortKey(b);
-        return Number.isFinite(delta) ? delta : (a.name ?? a.id).localeCompare(b.name ?? b.id);
+        const la = priceSortKey(a);
+        const lb = priceSortKey(b);
+        if (la === lb) return (a.name ?? a.id).localeCompare(b.name ?? b.id);
+        return la < lb ? -1 : 1;
       };
     case 'newest':
       return (a, b) => (b.created ?? 0) - (a.created ?? 0);
@@ -207,7 +222,7 @@ export default function ModelsScreen() {
   const countLine =
     needle && totalCount > 0
       ? `${visible.length} of ${totalCount} models match`
-      : `${totalCount.toLocaleString('en-US')} models in the catalog`;
+      : `${formatInteger(totalCount)} models in the catalog`;
 
   return (
     <Screen scroll={false} testID="models-screen">
@@ -309,8 +324,8 @@ export default function ModelsScreen() {
           visible.length > 0 ? (
             <Text variant="caption" tone="tertiary" style={styles.footer}>
               {visible.length === totalCount
-                ? `End of the catalog · ${totalCount.toLocaleString('en-US')} models`
-                : `End of results · ${visible.length} of ${totalCount.toLocaleString('en-US')}`}
+                ? `End of the catalog · ${formatInteger(totalCount)} models`
+                : `End of results · ${visible.length} of ${formatInteger(totalCount)}`}
             </Text>
           ) : null
         }
@@ -342,7 +357,11 @@ function SortControl({ value, onChange }: { value: SortKey; onChange: (key: Sort
             }}
             accessibilityRole="radio"
             accessibilityState={{ selected }}
-            accessibilityLabel={option.hint}
+            // The label is the option's *name* and the hint is its explanation.
+            // Swapping them made all four pills announce as "the option's hint",
+            // so a screen-reader user could not tell which sort was selected.
+            accessibilityLabel={option.label}
+            accessibilityHint={option.hint}
             style={({ pressed }) => [
               styles.sortPill,
               {

@@ -98,6 +98,16 @@ export function useReduceMotion(): boolean {
   return ctx.reduceMotion;
 }
 
+/**
+ * Standard bottom-tab bar height, for screens that scroll under the bar.
+ *
+ * **Not surfaced.** The tab bar is a real `UITabBarController` / Material
+ * bottom-navigation view via `NativeTabs`, and it is the *system* that reserves
+ * that space — the app never draws under it, so a hand-carried constant would
+ * be a guess that drifts on the first device with a home indicator or a
+ * three-button nav bar. Kept only so a screen that genuinely needs to scroll
+ * content beneath a bar does not re-invent the number.
+ */
 export function useBottomTabInset(): number {
   const ctx = useContext(ThemeContext);
   if (!ctx) throw new Error('useBottomTabInset must be used inside <ThemeProvider>');

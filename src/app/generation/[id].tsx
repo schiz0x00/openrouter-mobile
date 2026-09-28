@@ -32,7 +32,7 @@
 
 import * as Clipboard from 'expo-clipboard';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Linking, StyleSheet, View } from 'react-native';
 
 import {
@@ -53,7 +53,13 @@ import { useGeneration, useGenerationContent } from '../../hooks/queries';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import type { Generation, GenerationContent } from '../../lib/api/schemas';
 import { formatLastUpdated, formatRelative, formatTimestamp } from '../../lib/format/dates';
-import { formatDuration, formatInteger, formatMoney, formatTokens } from '../../lib/format/numbers';
+import {
+  formatDuration,
+  formatInteger,
+  formatMoney,
+  formatRate,
+  formatTokens,
+} from '../../lib/format/numbers';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
 import { useCan } from '../../state/credential';
 
@@ -414,6 +420,45 @@ function MessageItem({ index, message }: { index: number; message: unknown }) {
   );
 }
 
+/**
+ * How many messages are mounted at once.
+ *
+ * `messages[]` is the one unbounded array this app renders. A long agent
+ * conversation can carry hundreds of turns, and each one mounts a card holding
+ * up to 900 characters of monospace — inside a `ScrollView`, which does not
+ * window. That is hundreds of native views and hundreds of kilobytes of text
+ * mounted simultaneously, and it is where the scroll jank and the memory spike
+ * on this screen both come from.
+ *
+ * Clipping to a fixed count is the same trade `ContentBlock` already makes
+ * above it at the character level, and the total is stated rather than implied,
+ * so the reader knows the list is a window. The remainder is on the OpenRouter
+ * logs page for this request, which the disclosure names.
+ */
+const MESSAGE_LIMIT = 40;
+
+function MessageList({ items }: { items: readonly unknown[] }) {
+  const theme = useTheme();
+  const shown = items.length > MESSAGE_LIMIT ? items.slice(0, MESSAGE_LIMIT) : items;
+  const hidden = items.length - shown.length;
+
+  return (
+    <View style={{ gap: theme.spacing.sm }}>
+      <Text variant="overline" tone="tertiary">
+        {`Messages · ${items.length.toLocaleString('en-US')}`}
+      </Text>
+      {shown.map((message, i) => (
+        <MessageItem key={i} index={i} message={message} />
+      ))}
+      {hidden > 0 ? (
+        <Text variant="caption" tone="warning">
+          {`Showing the first ${MESSAGE_LIMIT.toLocaleString('en-US')} of ${items.length.toLocaleString('en-US')} messages. The rest are on the OpenRouter logs page for this request.`}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 /* ----------------------------------------------------------------- loading -- */
 
 function RequestSkeleton() {
@@ -482,6 +527,26 @@ function GenerationErrorCard({ error, onRetry }: { error: ApiError; onRetry: () 
     );
   }
 
+  if (error.kind === 'forbidden') {
+    // A 403 on `GET /generation` that is not about the credential class. The
+    // shared `forbidden_management_key` remedy ("create a Management key")
+    // would be false here — a regular inference key *can* read a generation,
+    // just not one another key made.
+    return (
+      <EmptyState
+        title="This key cannot see this request"
+        body="OpenRouter returns a generation to the key that made it. If the request was made with a different key — or by a key you no longer hold — this one will not resolve it, and switching to a Management key will not help either."
+        action={
+          <Button
+            label="Open your logs on openrouter.ai"
+            variant="secondary"
+            onPress={() => openExternal(LOGS_URL)}
+          />
+        }
+      />
+    );
+  }
+
   return <ErrorState error={error} onRetry={onRetry} />;
 }
 
@@ -499,13 +564,25 @@ export default function GenerationDetailScreen() {
   const generation = query.data ?? null;
 
   const [copied, setCopied] = useState(false);
+  // The button reverts itself after a beat so the confirmation does not stick.
+  // The timer has to be owned and torn down: leaving it bare meant a screen
+  // dismissed inside those 2.2s kept the callback alive until it fired at a
+  // component that is no longer mounted.
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (copiedTimer.current) clearTimeout(copiedTimer.current);
+    },
+    []
+  );
 
   const onCopy = useCallback(() => {
     if (!generation) return;
     void Clipboard.setStringAsync(buildDebugSummary(generation));
     setCopied(true);
     void haptics.success();
-    setTimeout(() => setCopied(false), 2200);
+    if (copiedTimer.current) clearTimeout(copiedTimer.current);
+    copiedTimer.current = setTimeout(() => setCopied(false), 2200);
   }, [generation]);
 
   const title = generation?.model ?? 'Request';
@@ -671,10 +748,15 @@ function GenerationBody({
 function CostSection({ g }: { g: Generation }) {
   const theme = useTheme();
 
-  const costAndUsageAgree = Math.abs(g.total_cost - g.usage) < 1e-12;
+  // A side that `/generation` did not report is unavailable, not zero: two
+  // absent values "agree" trivially, which would assert a coincidence.
+  const cost = g.total_cost;
+  const accountUsage = g.usage;
+  const costAndUsageAgree =
+    cost !== null && accountUsage !== null && Math.abs(cost - accountUsage) < 1e-12;
   const upstream = g.upstream_inference_cost;
   const hasUpstream = upstream !== null && upstream !== undefined;
-  const spread = hasUpstream && upstream > 0 ? g.total_cost - upstream : null;
+  const spread = hasUpstream && upstream > 0 && cost !== null ? cost - upstream : null;
 
   return (
     <View>
@@ -739,7 +821,7 @@ function CostSection({ g }: { g: Generation }) {
         ) : g.cache_discount === 0 ? (
           <Field
             label="Cache discount"
-            value="$0.00"
+            value={formatMoney(0)}
             note="No cache discount applied — this request was not served from a provider cache."
           />
         ) : (
@@ -938,7 +1020,7 @@ function PerformanceSection({ g }: { g: Generation }) {
         {speed === null ? null : (
           <Field
             label="Output speed"
-            value={`${speed.toFixed(1)} tokens/s`}
+            value={formatRate(speed, 'tokens/s')}
             note="Completion tokens ÷ generation time. Derived on-device, not reported."
             tone="accent"
           />
@@ -1251,16 +1333,7 @@ function ContentSection({ query }: { query: ReturnType<typeof useGenerationConte
             <ContentBlock label="Prompt" body={resolved.body} />
           ) : null}
 
-          {resolved?.kind === 'messages' ? (
-            <View style={{ gap: theme.spacing.sm }}>
-              <Text variant="overline" tone="tertiary">
-                {`Messages · ${resolved.items.length}`}
-              </Text>
-              {resolved.items.map((message, i) => (
-                <MessageItem key={i} index={i} message={message} />
-              ))}
-            </View>
-          ) : null}
+          {resolved?.kind === 'messages' ? <MessageList items={resolved.items} /> : null}
 
           {resolved?.kind === 'other' ? (
             <ContentBlock label="Input (unrecognised shape)" body={resolved.body} />
@@ -1289,7 +1362,14 @@ function ContentSection({ query }: { query: ReturnType<typeof useGenerationConte
  * other is a retry.
  */
 function isContentUnavailable(error: ApiError): boolean {
-  return error.kind === 'not_found' || error.kind === 'forbidden_management_key';
+  // Both 403 flavours count: `forbidden` is the per-record one this route
+  // actually produces, `forbidden_management_key` the explicit
+  // management-hint 403. Neither should be rendered as a retryable failure.
+  return (
+    error.kind === 'not_found' ||
+    error.kind === 'forbidden' ||
+    error.kind === 'forbidden_management_key'
+  );
 }
 
 /* --------------------------------------------------------- error history -- */
@@ -1300,14 +1380,20 @@ function GenerationErrorSection({ content }: { content: GenerationContent }) {
   if (!error) return null;
 
   const history = error.previous_errors ?? [];
-  const summary = `${error.provider_name ? `${error.provider_name}, ` : ''}status ${error.status}`;
+  // A recorded failure with no status is still a failure; "HTTP null" is not a
+  // status, it is the absence of one rendered as text.
+  const statusText =
+    error.status === null || error.status === undefined ? NOT_REPORTED : `HTTP ${error.status}`;
+  const summary = `${error.provider_name ? `${error.provider_name}, ` : ''}status ${
+    error.status === null || error.status === undefined ? NOT_REPORTED : error.status
+  }`;
 
   return (
     <View>
       <SectionHeader title="Generation error" />
       <Surface level="base" padding={theme.spacing.lg}>
         <View style={styles.errorHead}>
-          <Chip label={`HTTP ${error.status}`} tone="danger" />
+          <Chip label={statusText} tone="danger" />
           {error.provider_name ? <Chip label={error.provider_name} tone="warning" /> : null}
         </View>
 
