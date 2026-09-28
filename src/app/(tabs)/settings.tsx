@@ -698,9 +698,7 @@ export default function SettingsScreen() {
           <ListRow
             title="Privacy policy"
             subtitle={
-              isLegalConfigured
-                ? PRIVACY_POLICY_URL
-                : 'Shown below — no policy host configured yet'
+              isLegalConfigured ? PRIVACY_POLICY_URL : 'Shown below — no policy host configured yet'
             }
             navigates={isLegalConfigured}
             onPress={

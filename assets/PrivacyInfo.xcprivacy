@@ -76,25 +76,42 @@
   claiming it would be false.
 
   COLLECTED DATA
-  
-  NSPrivacyCollectedDataTypes is empty and NSPrivacyTracking is false. Both are
-  a factual statement about the code, not a policy choice:
 
-    - The app has no server. The developer of this app never receives a byte of
-      anything a user does in it.
-    - The only host it contacts is https://openrouter.ai/api/v1, which is the
-      user's own existing OpenRouter account, reached with the user's own
-      credential. That is the user talking to their own service, not the app
-      collecting anything on the developer's behalf.
-    - There is no analytics SDK, no crash reporter, no advertising SDK, no
-      attribution SDK, and no IDFA / advertising identifier read anywhere in
-      dependencies or app code.
-    - The one local identifier-shaped value the app stores (the OpenRouter user
-      id that arrives with an OAuth key exchange) lives in AsyncStorage and is
-      never transmitted by this app.
+  NSPrivacyTracking is false: the app links no device data to third-party data
+  for advertising or measurement, shares nothing with a data broker, and never
+  reads the advertising identifier. So it never presents an App Tracking
+  Transparency prompt and does not need one.
 
-  See app-store/privacy-nutrition-label.md for the matching App Store Connect
-  answers, which restate the same facts as a legal declaration.
+  NSPrivacyCollectedDataTypes declares TWO types - the credential and the
+  account user id - and the decision is deliberately the conservative one.
+
+  The strict reading is that nothing is collected: the app has no server, the
+  developer never receives a byte, and the only host it contacts is the user's
+  own OpenRouter account reached with the user's own key. That reading is
+  defensible. It was also the original one here, and it was WRONG, because it
+  contradicted the other three store declarations this app must file:
+
+    - the App Store Connect App Privacy label answered "Data Not Collected"
+    - the Google Play Data safety form has no "credentials" category at all and
+      requires the same value to be declared as Personal info -> User IDs,
+      Collected: Yes, Shared: Yes
+
+  Two store declarations from one codebase that disagree are a worse position
+  than either one alone. A reviewer who reads both, or who is shown one after
+  signing the other, concludes the developer is not tracking its own app. Apple
+  accepts an over-declaration; under-declaring is the one that gets an app
+  removed. So the manifest now matches the conservative reading.
+
+  The other facts, all true and all stated in app-store/privacy-policy.md:
+  there is no analytics SDK, no crash reporter, no advertising SDK, no
+  attribution SDK, and no IDFA read anywhere in the dependencies or the app
+  code. The one local identifier-shaped value the app stores - the redacted
+  credential profile and the OpenRouter user id from an OAuth key exchange -
+  lives in the device container and is never transmitted by this app.
+
+  IF YOU CHANGE THE NETWORK BEHAVIOUR, re-answer all four declarations
+  together: this file, app-store/privacy-nutrition-label.md,
+  app-store/play-data-safety.md, and app-store/app-store-review-notes.md.
 
   HOW THIS FILE REACHES THE .APP BUNDLE
   
@@ -215,13 +232,73 @@
 		</dict>
 	</array>
 
-	<!--
-	  No data types. See the header note: the app has no server, has no
-	  analytics/crash/advertising SDK, and only ever contacts the user's own
-	  OpenRouter account at https://openrouter.ai/api/v1.
-	-->
 	<key>NSPrivacyCollectedDataTypes</key>
-	<array/>
+	<array>
+		<dict>
+			<!--
+			  The OpenRouter API key the user pastes in, and the redacted
+			  profile stored beside it.
+
+			  Linked: yes - the key is an account identifier in substance,
+			  because it authenticates a specific OpenRouter account.
+			  Tracking: no - it is never linked with third-party data for
+			  advertising or measurement.
+			  Purpose: App Functionality, and nothing else. It is transmitted
+			  only to https://openrouter.ai/api/v1, by the app, to
+			  authenticate the user's own requests to the user's own account.
+			  It is not used for analytics, not for advertising, and not for
+			  product personalisation.
+
+			  Deliberately NOT declared, because the app never transmits
+			  them: the user's OpenRouter usage totals, request history,
+			  model catalogue and account balance. Those are read from
+			  OpenRouter's API, cached in memory for the session, and the
+			  cache is cleared on foreground and on sign-out. The one piece
+			  that outlives a session - the redacted credential profile - is
+			  an on-device label, a key hash and a tier, not account content.
+			-->
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeCredentials</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<true/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
+			</array>
+		</dict>
+		<dict>
+			<!--
+			  The OpenRouter user id.
+
+			  It arrives in two places and both are declared here rather
+			  than one: `GET /key` returns `creator_user_id`, and the OAuth
+			  PKCE exchange (`POST /api/v1/auth/keys`) returns `user_id`
+			  alongside the key. Both identify the same OpenRouter account,
+			  both are stored in the redacted credential profile in the
+			  device container, and neither is transmitted by this app - they
+			  are read back from `GET /key` on every request rather than sent.
+
+			  It is declared because it is an account identifier that the
+			  app holds on the device in association with a real account,
+			  which is what Apple's User ID type covers. Declaring the type
+			  the app merely *holds* is the conservative reading; not
+			  declaring it because the app never transmits it would be the
+			  strict one, and the two store forms must agree.
+			-->
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeUserID</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<true/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
+			</array>
+		</dict>
+	</array>
 
 	<!--
 	  Not tracking. The app does not link data from the device with third-party

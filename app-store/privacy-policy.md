@@ -32,10 +32,22 @@ no server, and no channel through which anything could reach the developer.
 
 What the app *does* transmit is covered in section 3: your OpenRouter API key and your
 OpenRouter account identifier, both sent to `openrouter.ai` — your own service — and to
-nowhere else. Because an account identifier does leave the device, the app's store
-listing declares it, as **Identifiers → User ID, for app functionality, linked to you,
-not used to track you**. Declaring it is the honest description of what the app does; the
-developer still receives none of it.
+nowhere else.
+
+Because a credential and an account identifier do leave the device, the app's store
+listing and its Apple privacy manifest declare **two** types: **Credentials** (the API key
+itself) and **Identifiers → User ID** (the OpenRouter account id). Both are declared
+**for app functionality, linked to you, not used to track you**. The account id is
+declared even though the app re-reads it from OpenRouter rather than sending it, because
+holding an account identifier against a real account is the case the type covers.
+
+That is deliberately the conservative answer. The stricter reading — that the developer
+collects nothing at all, so nothing is declared — is arguable, and was the original
+answer here. It was dropped because it contradicted the Google Play Data safety form,
+which has no "credentials" category and requires the same value declared as *Personal
+info → User IDs, Collected, Shared*. A reviewer shown two store declarations that
+disagree concludes the developer is not tracking its own app. Over-declaring is never a
+rejection; under-declaring is. **The developer still receives none of it either way.**
 
 Category by category:
 
