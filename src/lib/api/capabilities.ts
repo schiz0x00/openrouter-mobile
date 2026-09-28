@@ -44,14 +44,22 @@ export type Capability =
   | 'keys.manage'
   /**
    * `GET /api/v1/organization/members`. Management only. The endpoint wrapper
-   * exists (`fetchOrganizationMembers`); no screen gates on it yet, so it
-   * unlocks nothing the user can reach today.
+   * is `fetchOrganizationMembers`, and the screen that gates on it is
+   * `app/members.tsx`.
    */
   /** `GET/POST/PATCH/DELETE /api/v1/byok[/{id}]`. Management only. */
   | 'byok.manage'
-  /** `GET /api/v1/workspaces`, and the per-workspace budget routes. */
+  /**
+   * `GET/POST/PATCH/DELETE /api/v1/workspaces[/{id}]`, the per-workspace
+   * budget routes, and the workspace member routes. Management only.
+   */
   | 'workspaces'
   | 'organization.members'
+  /**
+   * `GET/POST/PATCH/DELETE /api/v1/guardrails[/{id}]` and the guardrail
+   * assignment routes. Management only.
+   */
+  | 'guardrails.manage'
   /**
    * `POST /api/v1/chat/completions` — regular keys only. This is a property of
    * the *credential*, not of the app: this app has no completions surface. It
@@ -83,6 +91,7 @@ const MANAGEMENT: ReadonlySet<Capability> = new Set<Capability>([
   'byok.manage',
   'workspaces',
   'organization.members',
+  'guardrails.manage',
 ]);
 
 /** No credential connected at all. */
@@ -142,6 +151,10 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
   'organization.members': {
     title: 'Members need a Management key',
     body: 'Organization membership is account-admin data.',
+  },
+  'guardrails.manage': {
+    title: 'Guardrails need a Management key',
+    body: 'A guardrail is the policy layer that restricts which models, providers and data regions a key may reach. Reading and changing it is account-admin configuration.',
   },
 };
 

@@ -30,16 +30,32 @@ import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tan
 
 import type { ApiError } from '../lib/api/errors';
 import {
+  addWorkspaceMembers,
+  assignKeysToGuardrail,
+  assignMembersToGuardrail,
   analyticsRows,
   createApiKey,
   createByokCredential,
+  createGuardrail,
+  createWorkspace,
   deleteApiKey,
   deleteByokCredential,
+  deleteGuardrail,
+  deleteWorkspace,
   fetchActivity,
   fetchByokCredentials,
   fetchWorkspaceBudgets,
+  fetchWorkspaceMembers,
+  fetchGuardrailKeyAssignments,
+  fetchGuardrailMemberAssignments,
+  fetchGuardrails,
   fetchWorkspaces,
+  removeWorkspaceMembers,
+  unassignKeysFromGuardrail,
+  unassignMembersFromGuardrail,
   updateByokCredential,
+  updateGuardrail,
+  updateWorkspace,
   upsertWorkspaceBudget,
   fetchAnalyticsMeta,
   fetchApiKeys,
@@ -55,8 +71,13 @@ import {
   queryAnalytics,
   updateApiKey,
   type AnalyticsQueryInput,
+  type CreateWorkspaceInput,
   type CreateByokInput,
-  type KeyMutationInput,
+  type GuardrailCreateInput,
+  type GuardrailUpdateInput,
+  type KeyCreateInput,
+  type KeyUpdateInput,
+  type WorkspaceWriteFields,
 } from '../lib/api/openrouter';
 import type {
   ActivityItem,
@@ -67,6 +88,9 @@ import type {
   CreatedApiKey,
   Generation,
   GenerationContent,
+  Guardrail,
+  KeyAssignment,
+  MemberAssignment,
   Model,
   ModelEndpoint,
   OrganizationMember,
@@ -102,6 +126,10 @@ export const queryKeys = {
     ['keys', 'list', tier ?? 'none', epoch] as const,
   organizationMembers: (tier: CredentialTier | null, epoch: number) =>
     ['organization', 'members', tier ?? 'none', epoch] as const,
+  guardrails: (tier: CredentialTier | null, epoch: number) =>
+    ['guardrails', tier ?? 'none', epoch] as const,
+  guardrailAssignments: (tier: CredentialTier | null, id: string, epoch: number) =>
+    ['guardrails', id, 'assignments', tier ?? 'none', epoch] as const,
 };
 
 /* ------------------------------------------------------------ key info -- */
@@ -369,7 +397,7 @@ export function useCreateApiKey(
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
   return useMutation({
-    mutationFn: (input: KeyMutationInput) => createApiKey(input),
+    mutationFn: (input: KeyCreateInput) => createApiKey(input),
     gcTime: 0,
     onSuccess: (created) => {
       // Hook-level rather than per-call `mutate` options: those only fire while
@@ -385,7 +413,7 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
   return useMutation({
-    mutationFn: ({ hash, input }: { hash: string; input: KeyMutationInput }) =>
+    mutationFn: ({ hash, input }: { hash: string; input: KeyUpdateInput }) =>
       updateApiKey(hash, input),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
@@ -471,7 +499,8 @@ export function useDeleteByokCredential(tier: CredentialTier | null) {
  * rather than a total, so a paged response can never be presented as the
  * complete roster. Lifting the field through the endpoint function is a
  * one-line change in the API layer; it is not made here because that file is
- * the API layer's contract, not a consumer's.
+ * the API layer's contract, not a consumer's. The route *is* offset/limit
+ * paged, so the distinction is real rather than defensive.
  */
 export function useOrganizationMembers(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
@@ -522,6 +551,233 @@ export function useUpsertWorkspaceBudget(tier: CredentialTier | null) {
     onSuccess: (_data, input) => {
       void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', input.workspaceId] });
       void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none'] });
+    },
+  });
+}
+
+/* ----------------------------------------------------------- guardrails -- */
+
+/**
+ * `GET /api/v1/guardrails`. Management key only.
+ *
+ * Epoch-scoped for the same reason as every other account read: two Management
+ * keys for two accounts produce byte-identical keys without it, and a swap
+ * would then serve the previous account's policies with no network call — on
+ * the one surface that decides what a key is allowed to do.
+ */
+export function useGuardrails(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
+  return useQuery<{ data: Guardrail[]; totalCount: number }, ApiError>({
+    queryKey: queryKeys.guardrails(tier, epoch),
+    enabled: enabled && tier === 'management',
+    queryFn: ({ signal }) => fetchGuardrails({}, signal),
+    staleTime: 60_000,
+  });
+}
+
+/**
+ * The keys and members a guardrail governs.
+ *
+ * Two requests, and neither is optional: a guardrail with no assignments is a
+ * *different policy* from one that governs every key, so a list showing only
+ * the policy without saying what it applies to would read as "active for
+ * everything" when it is in fact active for nothing.
+ */
+export function useGuardrailAssignments(
+  tier: CredentialTier | null,
+  guardrailId: string | null,
+  enabled = true
+) {
+  const epoch = useCredentialEpoch();
+  const id = guardrailId ?? '';
+  const active = enabled && tier === 'management' && Boolean(guardrailId);
+  return {
+    keys: useQuery<{ data: KeyAssignment[]; totalCount: number }, ApiError>({
+      queryKey: queryKeys.guardrailAssignments(tier, id, epoch),
+      enabled: active,
+      queryFn: ({ signal }) => fetchGuardrailKeyAssignments(guardrailId as string, {}, signal),
+      staleTime: 60_000,
+    }),
+    members: useQuery<{ data: MemberAssignment[]; totalCount: number }, ApiError>({
+      queryKey: [...queryKeys.guardrailAssignments(tier, id, epoch), 'members'],
+      enabled: active,
+      queryFn: ({ signal }) => fetchGuardrailMemberAssignments(guardrailId as string, {}, signal),
+      staleTime: 60_000,
+    }),
+  };
+}
+
+export function useCreateGuardrail(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  return useMutation({
+    mutationFn: (input: GuardrailCreateInput) => createGuardrail(input),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
+    },
+  });
+}
+
+export function useUpdateGuardrail(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: GuardrailUpdateInput }) =>
+      updateGuardrail(id, input),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
+    },
+  });
+}
+
+export function useDeleteGuardrail(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  return useMutation({
+    mutationFn: (id: string) => deleteGuardrail(id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
+    },
+  });
+}
+
+/**
+ * The four assignment writes, which differ only in their call.
+ *
+ * Each invalidates the guardrail list *and* that guardrail's assignment cache,
+ * because a reassignment changes which screen a key appears on as much as the
+ * guardrail it appears under. Every one of them is idempotent server-side (see
+ * `assignKeysToGuardrail`), so an unretried transient failure would leave the
+ * user unable to tell whether a containment policy is actually in force.
+ */
+function useAssignmentMutation(
+  tier: CredentialTier | null,
+  mutationFn: (input: AssignmentInput) => Promise<unknown>
+) {
+  const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  return useMutation({
+    mutationFn,
+    onSuccess: (_data, input) => {
+      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
+      void client.invalidateQueries({
+        queryKey: queryKeys.guardrailAssignments(tier, input.guardrailId, epoch),
+      });
+    },
+  });
+}
+
+interface AssignmentInput {
+  guardrailId: string;
+  ids: string[];
+}
+
+export function useAssignKeys(tier: CredentialTier | null) {
+  return useAssignmentMutation(tier, ({ guardrailId, ids }) =>
+    assignKeysToGuardrail(guardrailId, ids)
+  );
+}
+
+export function useUnassignKeys(tier: CredentialTier | null) {
+  return useAssignmentMutation(tier, ({ guardrailId, ids }) =>
+    unassignKeysFromGuardrail(guardrailId, ids)
+  );
+}
+
+export function useAssignMembers(tier: CredentialTier | null) {
+  return useAssignmentMutation(tier, ({ guardrailId, ids }) =>
+    assignMembersToGuardrail(guardrailId, ids)
+  );
+}
+
+export function useUnassignMembers(tier: CredentialTier | null) {
+  return useAssignmentMutation(tier, ({ guardrailId, ids }) =>
+    unassignMembersFromGuardrail(guardrailId, ids)
+  );
+}
+
+/* -------------------------------------------------- workspace lifecycle -- */
+
+/**
+ * The workspace write routes.
+ *
+ * Each invalidation is epoch-qualified for the same reason the reads are, and
+ * each also drops the cache the thing it changed feeds: a rename has to show
+ * up on the workspace card, and a slug or default-model change has to show up
+ * in the budgets keyed by workspace id.
+ */
+export function useCreateWorkspace(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  return useMutation({
+    mutationFn: (input: CreateWorkspaceInput) => createWorkspace(input),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', epoch] });
+    },
+  });
+}
+
+export function useUpdateWorkspace(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  return useMutation({
+    mutationFn: ({ id, input }: { id: string; input: WorkspaceWriteFields }) =>
+      updateWorkspace(id, input),
+    onSuccess: (_data, input) => {
+      void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', epoch] });
+      void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', input.id] });
+    },
+  });
+}
+
+export function useDeleteWorkspace(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  return useMutation({
+    mutationFn: ({ id, isDefault }: { id: string; isDefault?: boolean }) =>
+      deleteWorkspace(id, { isDefault }),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', epoch] });
+    },
+  });
+}
+
+export function useWorkspaceMembers(
+  tier: CredentialTier | null,
+  workspaceId: string | null,
+  enabled = true
+) {
+  const epoch = useCredentialEpoch();
+  return useQuery<{ data: OrganizationMember[]; totalCount: number | null }, ApiError>({
+    queryKey: ['workspaces', workspaceId ?? '', 'members', tier ?? 'none', epoch],
+    enabled: enabled && tier === 'management' && Boolean(workspaceId),
+    queryFn: ({ signal }) => fetchWorkspaceMembers(workspaceId as string, {}, signal),
+    staleTime: 60_000,
+  });
+}
+
+export function useAddWorkspaceMembers(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  return useMutation({
+    mutationFn: ({ id, userIds }: { id: string; userIds: string[] }) =>
+      addWorkspaceMembers(id, userIds),
+    onSuccess: (_data, input) => {
+      void client.invalidateQueries({ queryKey: ['workspaces', input.id, 'members'] });
+      void client.invalidateQueries({ queryKey: queryKeys.organizationMembers(tier, epoch) });
+    },
+  });
+}
+
+export function useRemoveWorkspaceMembers(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  return useMutation({
+    mutationFn: ({ id, userIds }: { id: string; userIds: string[] }) =>
+      removeWorkspaceMembers(id, userIds),
+    onSuccess: (_data, input) => {
+      void client.invalidateQueries({ queryKey: ['workspaces', input.id, 'members'] });
+      void client.invalidateQueries({ queryKey: queryKeys.organizationMembers(tier, epoch) });
     },
   });
 }
