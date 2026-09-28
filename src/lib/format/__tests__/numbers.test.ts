@@ -9,12 +9,14 @@
 
 import {
   compactNumber,
+  formatCap,
   formatDuration,
   formatInteger,
   formatMoney,
   formatPercent,
   formatThroughput,
   formatTokens,
+  parseAmountInput,
 } from '../numbers';
 
 describe('formatMoney', () => {
@@ -159,5 +161,36 @@ describe('formatThroughput', () => {
 describe('formatInteger', () => {
   it('groups and rounds', () => {
     expect(formatInteger(1234567.8)).toBe('1,234,568');
+  });
+});
+
+describe('formatCap', () => {
+  it('reads a zero cap as no cap, not as a cap that has been hit', () => {
+    // Every OpenRouter write route stores `0` to mean "cleared", so a zero row
+    // is an uncapped budget. `$0.00` would assert the opposite.
+    expect(formatCap(0)).toBe('No limit');
+    expect(formatCap(null)).toBe('No limit');
+    expect(formatCap(undefined)).toBe('No limit');
+  });
+
+  it('renders a real amount as money', () => {
+    expect(formatCap(25)).toBe('$25.00');
+    expect(formatCap(1234.5)).toBe('$1,234.50');
+  });
+});
+
+describe('parseAmountInput', () => {
+  it('tolerates the characters a person actually types', () => {
+    expect(parseAmountInput('$25')).toBe(25);
+    expect(parseAmountInput(' 1,234.50 ')).toBe(1234.5);
+    expect(parseAmountInput('25.00')).toBe(25);
+  });
+
+  it('returns null for an empty field, never zero', () => {
+    // Each caller treats null as "no cap entered" and then validates it, so
+    // collapsing an empty field to 0 would save a $0 cap the user never chose.
+    expect(parseAmountInput('')).toBeNull();
+    expect(parseAmountInput('$')).toBeNull();
+    expect(parseAmountInput('   ')).toBeNull();
   });
 });

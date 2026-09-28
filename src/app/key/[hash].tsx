@@ -20,6 +20,11 @@
  * Data comes from `useApiKeys`, not a per-hash fetch: the list is the same cache
  * entry the keys tab fills, so this screen is one navigation away from data the
  * app has already loaded, and an edit is visible here the moment it saves.
+ *
+ * Only the fields `PATCH /api/v1/keys/{hash}` accepts are editable here. The
+ * update route is narrower than the create route — it has no `expires_at`,
+ * `workspace_id` or `external`, and answers `400` to a body carrying one — so
+ * the form is typed to the update body and cannot grow an unsavable control.
  */
 
 import { useQueryClient } from '@tanstack/react-query';
@@ -62,7 +67,7 @@ import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../../lib/api/capabilities';
 import type { ApiError } from '../../lib/api/errors';
 import type { ApiKey, LimitReset } from '../../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
-import { formatMoney, formatPercent } from '../../lib/format/numbers';
+import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
 import type { CredentialProfile } from '../../lib/storage/vault';
 import { useCan, useCredentialStore, useCredentialTier } from '../../state/credential';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
@@ -163,14 +168,6 @@ function keyTypeLabel(key: ApiKey): string {
 function onOff(value: boolean | null | undefined): string {
   if (value === null || value === undefined) return '—';
   return value ? 'On' : 'Off';
-}
-
-/** Parses a spend cap typed by a human. Empty is "no limit", never zero. */
-function parseCap(raw: string): number | null {
-  const cleaned = raw.replace(/[^0-9.]/g, '');
-  if (cleaned === '') return null;
-  const value = Number(cleaned);
-  return Number.isFinite(value) ? value : null;
 }
 
 function inputChrome(theme: Theme) {
@@ -407,7 +404,7 @@ export default function KeyDetailScreen() {
     setKeyDisabled(key.disabled === true);
   }, []);
 
-  const parsedCap = parseCap(capText);
+  const parsedCap = parseAmountInput(capText);
   const capError =
     capMode === 'capped' && (parsedCap === null || parsedCap <= 0)
       ? 'Enter a cap above $0, or choose No limit.'
@@ -479,10 +476,10 @@ export default function KeyDetailScreen() {
         // access. Say so by actually doing it, rather than leaving a stored key
         // that now 401s on the next request.
         //
-        // The cache goes with it. Query keys are credential-*class* scoped, not
-        // credential-scoped, so without this the previous account's key list
-        // (names, hashes, spend caps) survives the sign-out and is served
-        // intact to whoever connects next, within the 30s staleTime.
+        // The cache goes with it. `disconnect()` already drops every cached
+        // response, but this is the belt to that suspenders: the previous
+        // account's key list (names, hashes, spend caps) must not survive a
+        // sign-out and be served intact to whoever connects next.
         if (connected) {
           await disconnect();
           queryClient.clear();

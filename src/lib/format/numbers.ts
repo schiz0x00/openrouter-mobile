@@ -209,3 +209,32 @@ export function formatRate(value: number | null | undefined, unit: string): stri
   if (abs > 0 && abs < 0.05) return `<0.1 ${unit}`;
   return `${value.toFixed(abs < 10 ? 1 : 0)} ${unit}`;
 }
+
+/**
+ * A spend cap, as a label.
+ *
+ * `0` and `null` mean the same thing on every OpenRouter write route: the
+ * upsert routes store `0` to mean "cleared", and `null` means "no cap". So
+ * `$0.00` is never the right rendering — it reads as a cap that has been hit,
+ * which is the opposite of what a zero row is.
+ */
+export function formatCap(limitUsd: number | null | undefined): string {
+  if (limitUsd === null || limitUsd === undefined) return 'No limit';
+  if (limitUsd === 0) return 'No limit';
+  return formatMoney(limitUsd);
+}
+
+/**
+ * Parses a money amount a human typed into a cap field.
+ *
+ * Strips everything that is not a digit or a decimal point, so `$`, a comma
+ * group separator and a stray space are all tolerated rather than rejected.
+ * Returns `null` for an empty field, which each caller must treat as "no cap
+ * entered" — never as zero.
+ */
+export function parseAmountInput(raw: string): number | null {
+  const cleaned = raw.replace(/[^0-9.]/g, '');
+  if (cleaned === '') return null;
+  const value = Number(cleaned);
+  return Number.isFinite(value) ? value : null;
+}

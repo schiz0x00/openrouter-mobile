@@ -61,7 +61,7 @@ import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../../lib/api/capabilities';
 import type { ApiError } from '../../lib/api/errors';
 import type { ApiKey, CreatedApiKey } from '../../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
-import { formatMoney, formatPercent } from '../../lib/format/numbers';
+import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
 import { useCan, useCredentialTier } from '../../state/credential';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import type { Theme } from '../../theme/tokens';
@@ -445,12 +445,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     []
   );
 
-  const parsedCap = useMemo(() => {
-    const cleaned = capText.replace(/[^0-9.]/g, '');
-    if (cleaned === '') return null;
-    const value = Number(cleaned);
-    return Number.isFinite(value) ? value : null;
-  }, [capText]);
+  const parsedCap = useMemo(() => parseAmountInput(capText), [capText]);
 
   const capError =
     capMode === 'capped'

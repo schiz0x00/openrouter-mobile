@@ -53,7 +53,12 @@ import { useUpsertWorkspaceBudget, useWorkspaceBudgets, useWorkspaces } from '..
 import type { ApiError } from '../lib/api/errors';
 import type { Workspace, WorkspaceBudget } from '../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
-import { formatMoney, formatPercent, formatPercentValue } from '../lib/format/numbers';
+import {
+  formatCap,
+  formatPercent,
+  formatPercentValue,
+  parseAmountInput,
+} from '../lib/format/numbers';
 import { useCredentialTier } from '../state/credential';
 import { useTheme } from '../theme/ThemeProvider';
 import type { Theme } from '../theme/tokens';
@@ -97,18 +102,6 @@ function triState(value: boolean | null | undefined): TriState {
   // `nullish` on the schema: OpenRouter did not report this flag. It is
   // unavailable, which is not the same as false.
   return 'unknown';
-}
-
-/**
- * The cap as a label.
- *
- * `limit_usd: 0` is what the upsert route stores when a cap is *cleared*, so a
- * zero row is "no cap", not a zero-dollar cap. Anything else is a real amount.
- */
-function capLabel(limitUsd: number | null | undefined): string {
-  if (limitUsd === null || limitUsd === undefined) return 'No cap';
-  if (limitUsd === 0) return 'No cap';
-  return formatMoney(limitUsd);
 }
 
 /**
@@ -213,7 +206,7 @@ function BudgetRow({
     <ListRow
       title={label}
       subtitle={subtitle}
-      value={capLabel(limit)}
+      value={formatCap(limit)}
       valueTone={capped ? 'primary' : 'tertiary'}
       detail={capped ? 'Spend not shown' : 'Unlimited at this interval'}
       trailing={
@@ -266,10 +259,7 @@ function BudgetEditor({
   const [confirmingClear, setConfirmingClear] = useState(false);
 
   const parsed = useMemo(() => {
-    const cleaned = amount.replace(/[^0-9.]/g, '');
-    if (cleaned === '') return null;
-    const value = Number(cleaned);
-    return Number.isFinite(value) ? value : null;
+    return parseAmountInput(amount);
   }, [amount]);
 
   const amountError =
