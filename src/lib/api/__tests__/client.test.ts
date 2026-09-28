@@ -194,8 +194,89 @@ describe('request: cancellation', () => {
     controller.abort();
 
     const error = (await promise.catch((e: unknown) => e)) as ApiError;
-    expect(['cancelled', 'timeout']).toContain(error.kind);
+    expect(error.kind).toBe('cancelled');
     expect(error.retryable).toBe(false);
+  });
+
+  it('reports the internal deadline as a timeout, not a cancellation', async () => {
+    // The two signals reach `fetch` as the same `AbortError`, and only the
+    // deadline is retryable and renderable. Resolving it as `cancelled` made
+    // every genuine 20s timeout a user action that did not happen.
+    const { calls } = stubFetch();
+    (globalThis as { fetch: unknown }).fetch = jest.fn(
+      (_url: string, init: RequestInit = {}) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        })
+    );
+
+    const error = (await attempt({ path: '/credits', timeoutMs: 20 }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+
+    expect(error.kind).toBe('timeout');
+    // A timeout the user can act on: this is the kind that renders a retry.
+    expect(error.retryable).toBe(true);
+    expect(error.remedy).toMatch(/too long/i);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('does not replay a spent deadline', async () => {
+    // One deadline, one attempt. Three would be `timeoutMs` × 3 of spinner,
+    // which is indistinguishable from a hang — the thing the deadline exists
+    // to prevent.
+    await saveCredential(SECRET, PROFILE);
+    let calls = 0;
+    (globalThis as { fetch: unknown }).fetch = jest.fn(
+      (_url: string, init: RequestInit = {}) =>
+        new Promise((_resolve, reject) => {
+          calls += 1;
+          init.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        })
+    );
+
+    const error = (await request({ path: '/credits', timeoutMs: 20 }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+
+    expect(error.kind).toBe('timeout');
+    expect(calls).toBe(1);
+  });
+
+  it('still maps a transport failure to offline, not to a cancellation', async () => {
+    // The deadline fix routes a caught error through the abort branch unless
+    // `timedOut` is latched. Doing that unconditionally reported a dead
+    // connection as "The request was cancelled." — unretryable, unrenderable,
+    // and wrong. `offline` is the kind that retries and that says to check the
+    // connection.
+    const { queue } = stubFetch();
+    queue({ status: 0, throws: new TypeError('Network request failed') });
+
+    const error = (await attempt({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+
+    expect(error.kind).toBe('offline');
+    expect(error.retryable).toBe(true);
+    expect(error.message).not.toMatch(/cancel/i);
+  });
+
+  it('maps a DNS failure to offline rather than to an abort', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 0, throws: new TypeError('getaddrinfo ENOTFOUND openrouter.ai') });
+
+    const error = (await attempt({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+
+    // Not one of the `toApiError` message patterns, so it resolves as
+    // `unknown` — still a real failure, and emphatically not a cancellation.
+    expect(error.kind).not.toBe('cancelled');
+    expect(error.shouldAutoRetry).toBe(true);
   });
 
   it('does not start another attempt when the signal aborts mid-backoff', async () => {

@@ -27,7 +27,7 @@
 import { z } from 'zod';
 
 import { loadCredential } from '../storage/vault';
-import { ApiError, errorFromResponse, toApiError } from './errors';
+import { ApiError, errorFromResponse, timedOutError, toApiError } from './errors';
 
 export const API_BASE_URL = 'https://openrouter.ai/api/v1';
 
@@ -200,7 +200,14 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
   if (signal?.aborted) throw cancelled();
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  // Latched rather than inferred: `controller.signal.aborted` is true for
+  // either signal, so it cannot tell a deadline from a cancellation after the
+  // fact. This is the only record of which one fired.
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   const onOuterAbort = () => controller.abort();
   if (signal?.aborted) controller.abort();
   else signal?.addEventListener('abort', onOuterAbort);
@@ -219,7 +226,16 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
       // unmounted screen's request chain alive through the whole backoff.
       throw new ApiError({ kind: 'cancelled', message: 'The request was cancelled.', cause: err });
     }
-    // The internal deadline fired with the outer signal intact — a real timeout.
+    // The outer signal is intact, so the internal deadline is the only thing
+    // that can have aborted this. `timedOut` latches that fact at the one
+    // moment it is still knowable — `controller.signal.aborted` is true for
+    // either signal and cannot answer it afterwards.
+    //
+    // Anything that is *not* an abort falls through to `toApiError`, which is
+    // what maps a transport failure to `offline`. Routing every error through
+    // the abort branch instead reported a dead connection as a cancellation:
+    // unretryable, unrenderable, and silently wrong.
+    if (timedOut) throw timedOutError(err);
     throw toApiError(err);
   } finally {
     clearTimeout(timeout);
@@ -271,7 +287,12 @@ export async function request(options: RequestOptions): Promise<unknown> {
       const retryable =
         idempotent &&
         apiError.shouldAutoRetry &&
-        (status === undefined || isRetryableStatus(status));
+        (status === undefined || isRetryableStatus(status)) &&
+        // A per-attempt deadline is spent, not retried. Replaying would put
+        // `timeoutMs` in front of the user once per attempt — 20s × 3 with
+        // backoff, so a stalled network reads as a minute of spinner. One
+        // deadline is the honest answer; the retry button is the user's.
+        apiError.kind !== 'timeout';
       if (!retryable || n === MAX_ATTEMPTS - 1) throw apiError;
       const delay = Math.max(apiError.retryAfterMs ?? 0, jitter(BASE_BACKOFF_MS * 2 ** n));
       // The server named a wait longer than we will sit through. Replaying

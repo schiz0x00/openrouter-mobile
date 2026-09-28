@@ -237,10 +237,11 @@ export function toApiError(err: unknown): ApiError {
   if (isApiError(err)) return err;
   if (err instanceof Error) {
     if (err.name === 'AbortError') {
-      // The client's own deadline firing looks identical to an abort from here,
-      // so it resolves this as a cancellation too. `attempt` distinguishes the
-      // two before it gets this far: it checks whether the *caller's* signal is
-      // the one that aborted, and a genuine deadline stays a `timeout`.
+      // Which of the two fired cannot be told from the error alone: the
+      // client's own deadline and the caller's signal both reach `fetch` as an
+      // indistinguishable `AbortError`. `attempt` is the one place that knows,
+      // and it diverts its own deadline to `timedOutError` before it gets here.
+      // Every abort that arrives at this line is the caller's.
       return new ApiError({ kind: 'cancelled', message: 'The request was cancelled.', cause: err });
     }
     if (/network request failed|failed to fetch|networkerror/i.test(err.message)) {
@@ -257,4 +258,25 @@ export function toApiError(err: unknown): ApiError {
     });
   }
   return new ApiError({ kind: 'unknown', message: 'Something went wrong.', cause: err });
+}
+
+/**
+ * The client's own per-attempt deadline, as the one abort that is neither of
+ * the other two things an `AbortError` can be.
+ *
+ * The deadline and the caller's cancellation are the same error to `fetch`, so
+ * `attempt` decides between them at the moment it is still knowable and calls
+ * this for the one that is a timeout.
+ *
+ * Getting this wrong is not cosmetic. `cancelled` is never retried at either
+ * layer and is never rendered, so a real 20-second deadline on a metered
+ * endpoint was being reported as a user action that did not happen — and the
+ * request was not replayed, which is the one case where replaying is correct.
+ */
+export function timedOutError(err: unknown): ApiError {
+  return new ApiError({
+    kind: 'timeout',
+    message: 'OpenRouter took too long to respond.',
+    cause: err,
+  });
 }
