@@ -149,6 +149,7 @@ export default function SettingsScreen() {
   const canManageWorkspaces = useCan('workspaces');
   const canManageByok = useCan('byok.manage');
   const canReadMembers = useCan('organization.members');
+  const canManageGuardrails = useCan('guardrails.manage');
   const [deleting, setDeleting] = useState(false);
   const [deleteResult, setDeleteResult] = useState<ClearAllResult | null>(null);
 
@@ -248,7 +249,7 @@ export default function SettingsScreen() {
               ORGANIZATION
             </Text>
             <Text variant="caption" tone="secondary" style={{ marginTop: 4 }}>
-              Account administration. All three need a Management key.
+              Account administration. All four need a Management key.
             </Text>
             <View
               style={[styles.rule, { backgroundColor: theme.colors.separator, marginVertical: 8 }]}
@@ -279,6 +280,15 @@ export default function SettingsScreen() {
               onPress={() => router.push('/members')}
               style={{ paddingHorizontal: 0 }}
               accessibilityHint="Opens the list of members on the organization that owns this key"
+            />
+            <ListRow
+              title="Guardrails"
+              subtitle="Policy: which models, providers and regions keys may reach"
+              navigates={canManageGuardrails}
+              disabled={!canManageGuardrails}
+              onPress={() => router.push('/guardrails')}
+              style={{ paddingHorizontal: 0 }}
+              accessibilityHint="Opens the guardrail policies, which are the only controls that can refuse a request rather than charge for it"
             />
           </Surface>
         ) : null}
@@ -845,7 +855,7 @@ export default function SettingsScreen() {
           />
           <FactList
             ok
-            text="With a Management key, this app can change three things on your account: create, edit and delete API keys; add, change and remove bring-your-own-key provider credentials; and set or clear a workspace spending cap. It never writes to your usage, your balance or your activity — every one of those is read-only here."
+            text="With a Management key, this app can change six things on your account: create, edit and delete API keys; add, change and remove bring-your-own-key provider credentials; create, edit and delete workspaces; set or clear a workspace spending cap; add or remove workspace members; and create, edit and delete guardrails, including which keys and members each one governs. It never writes to your usage, your balance or your activity — every one of those is read-only here."
           />
 
           <Button
