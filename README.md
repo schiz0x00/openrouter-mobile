@@ -80,6 +80,13 @@ Also load-bearing: `usage` on a generation is the authoritative charge, `cost_de
 diagnostic only, and `reasoning_tokens` is a **subset of** `completion_tokens` — so it is never
 added on top.
 
+**Three more capabilities are Management-key-only** and live behind an Organization section in
+Settings: BYOK provider credentials, workspaces and their per-workspace spending caps, and
+organization members. The workspace budget is the closest thing OpenRouter has to a cap, and is
+the same blast-radius control the per-key spend cap provides. BYOK differs from account keys in one
+way that matters: the raw provider key is encrypted at rest and is **never** returned by any route,
+so there is no reveal-once moment — the app can only ever show a masked label.
+
 See [`docs/RESEARCH-SPEC.md`](docs/RESEARCH-SPEC.md) for the full endpoint table, the analytics data
 model with exact field paths, and the credential model. The per-topic research is in `docs/research/`.
 
@@ -95,7 +102,11 @@ src/
 │   ├── connect.tsx           credential entry
 │   ├── model/[id].tsx        model + per-provider endpoint pricing
 │   ├── key/[hash].tsx        key detail, edit, delete
-│   └── generation/[id].tsx   one request: cost, tokens, routing, provider waterfall
+│   ├── generation/[id].tsx   one request: cost, tokens, routing, provider waterfall
+│   ├── activity.tsx          30-day aggregate + generation-id lookup
+│   ├── byok.tsx              upstream provider credentials (write-only keys)
+│   ├── workspaces.tsx        workspace scopes and their spending caps
+│   └── members.tsx           organization members
 ├── components/
 │   ├── ui/                   Text, Surface, GlassSurface, Button, ListRow, Segmented,
 │   │                         Stat, ProgressMeter, Chip, Skeletons, Empty/Error/Gated

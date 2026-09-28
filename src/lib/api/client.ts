@@ -66,12 +66,12 @@ const MAX_HONOURED_RETRY_AFTER_MS = 5_000;
  */
 const IDEMPOTENT_METHODS = new Set(['GET', 'DELETE', 'PATCH']);
 
-function isIdempotentMethod(method: 'GET' | 'POST' | 'PATCH' | 'DELETE'): boolean {
+function isIdempotentMethod(method: string): boolean {
   return IDEMPOTENT_METHODS.has(method);
 }
 
 export interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  method?: 'GET' | 'PUT' | 'POST' | 'PATCH' | 'DELETE';
   path: string;
   query?: Record<string, string | number | boolean | undefined | null>;
   body?: unknown;
@@ -208,7 +208,7 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
   let response: Response;
   try {
     response = await fetch(url, {
-      method,
+      method: method as 'GET' | 'POST' | 'PATCH' | 'DELETE',
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,

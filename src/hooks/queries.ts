@@ -32,8 +32,15 @@ import type { ApiError } from '../lib/api/errors';
 import {
   analyticsRows,
   createApiKey,
+  createByokCredential,
   deleteApiKey,
+  deleteByokCredential,
   fetchActivity,
+  fetchByokCredentials,
+  fetchWorkspaceBudgets,
+  fetchWorkspaces,
+  updateByokCredential,
+  upsertWorkspaceBudget,
   fetchAnalyticsMeta,
   fetchApiKeys,
   fetchCredits,
@@ -43,10 +50,12 @@ import {
   fetchModel,
   fetchModelEndpoints,
   fetchModels,
+  fetchOrganizationMembers,
   fetchUserModels,
   queryAnalytics,
   updateApiKey,
   type AnalyticsQueryInput,
+  type CreateByokInput,
   type KeyMutationInput,
 } from '../lib/api/openrouter';
 import type {
@@ -54,11 +63,15 @@ import type {
   AnalyticsMeta,
   AnalyticsRow,
   ApiKey as ApiKeyRecord,
+  ByokCredential,
   CreatedApiKey,
   Generation,
   GenerationContent,
   Model,
   ModelEndpoint,
+  OrganizationMember,
+  Workspace,
+  WorkspaceBudget,
 } from '../lib/api/schemas';
 import { buildTimeRange, toApiTimestamp, type RangeKey, type TimeRange } from '../lib/format/dates';
 import type { CredentialTier } from '../lib/storage/vault';
@@ -87,6 +100,8 @@ export const queryKeys = {
   generationContent: (id: string, epoch: number) => ['generation', id, 'content', epoch] as const,
   apiKeys: (tier: CredentialTier | null, epoch: number) =>
     ['keys', 'list', tier ?? 'none', epoch] as const,
+  organizationMembers: (tier: CredentialTier | null, epoch: number) =>
+    ['organization', 'members', tier ?? 'none', epoch] as const,
 };
 
 /* ------------------------------------------------------------ key info -- */
@@ -385,6 +400,128 @@ export function useDeleteApiKey(tier: CredentialTier | null) {
     mutationFn: (hash: string) => deleteApiKey(hash),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
+    },
+  });
+}
+
+/* ----------------------------------------------------------------- byok -- */
+
+export function useByokCredentials(tier: CredentialTier | null, enabled = true) {
+  // The epoch is not optional here. Two management keys for two accounts
+  // produce byte-identical cache keys, so without it a key swap would serve
+  // the previous account's upstream provider credentials with no network call.
+  const epoch = useCredentialEpoch();
+  return useQuery<{ data: ByokCredential[]; totalCount: number }, ApiError>({
+    queryKey: ['byok', tier ?? 'none', epoch],
+    enabled: enabled && tier === 'management',
+    queryFn: ({ signal }) => fetchByokCredentials({}, signal),
+    staleTime: 60_000,
+  });
+}
+
+export function useCreateByokCredential(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateByokInput) => createByokCredential(input),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
+    },
+  });
+}
+
+export function useUpdateByokCredential(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      input,
+    }: {
+      id: string;
+      input: Partial<Omit<CreateByokInput, 'provider'>>;
+    }) => updateByokCredential(id, input),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
+    },
+  });
+}
+
+export function useDeleteByokCredential(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => deleteByokCredential(id),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
+    },
+  });
+}
+
+/* --------------------------------------------------------- organization -- */
+
+/**
+ * `GET /api/v1/organization/members`. Management key only.
+ *
+ * Returns the roster of the organization that owns the Management key this
+ * app is connected with — the only place in the whole API where another
+ * person's email address appears, so the screen that consumes this is careful
+ * about saying where the list came from.
+ *
+ * `fetchOrganizationMembers` narrows the response to the array, so the
+ * `total_count` the schema also accepts is not reachable from here. The
+ * consuming screen therefore labels its count as *what the API returned*
+ * rather than a total, so a paged response can never be presented as the
+ * complete roster. Lifting the field through the endpoint function is a
+ * one-line change in the API layer; it is not made here because that file is
+ * the API layer's contract, not a consumer's.
+ */
+export function useOrganizationMembers(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
+  return useQuery<OrganizationMember[], ApiError>({
+    // Credential-scoped, and more sharply than most: two Management keys for
+    // two organizations produce byte-identical keys, so without the epoch a
+    // key swap would serve the previous organization's roster — other people's
+    // email addresses — with no network call at all.
+    queryKey: queryKeys.organizationMembers(tier, epoch),
+    enabled: enabled && tier === 'management',
+    queryFn: ({ signal }) => fetchOrganizationMembers(signal),
+    staleTime: 5 * 60_000,
+  });
+}
+
+/* ----------------------------------------------------------- workspaces -- */
+
+export function useWorkspaces(tier: CredentialTier | null, enabled = true) {
+  // Same reason as useByokCredentials: workspaces belong to an account, and two
+  // management keys for two accounts collide on the tier alone.
+  const epoch = useCredentialEpoch();
+  return useQuery<Workspace[], ApiError>({
+    queryKey: ['workspaces', tier ?? 'none', epoch],
+    enabled: enabled && tier === 'management',
+    queryFn: ({ signal }) => fetchWorkspaces(signal),
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useWorkspaceBudgets(tier: CredentialTier | null, workspaceId: string | null) {
+  const epoch = useCredentialEpoch();
+  return useQuery<WorkspaceBudget[], ApiError>({
+    queryKey: ['workspaces', 'budgets', workspaceId ?? '', epoch],
+    enabled: Boolean(workspaceId) && tier === 'management',
+    queryFn: ({ signal }) => fetchWorkspaceBudgets(workspaceId as string, signal),
+    staleTime: 60_000,
+  });
+}
+
+export function useUpsertWorkspaceBudget(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      workspaceId: string;
+      interval: 'daily' | 'weekly' | 'monthly';
+      limitUsd: number;
+    }) => upsertWorkspaceBudget(input.workspaceId, input.interval, input.limitUsd),
+    onSuccess: (_data, input) => {
+      void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', input.workspaceId] });
+      void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none'] });
     },
   });
 }

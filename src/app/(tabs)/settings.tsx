@@ -49,7 +49,7 @@ import {
 } from '../../lib/legal';
 import { clearAllLocalData, type ClearAllResult } from '../../lib/storage/clearAll';
 import { isEphemeralStorage, type CredentialTier } from '../../lib/storage/vault';
-import { useCredentialStore } from '../../state/credential';
+import { useCan, useCredentialStore } from '../../state/credential';
 import {
   haptics,
   useTheme,
@@ -142,6 +142,13 @@ export default function SettingsScreen() {
   const [disconnecting, setDisconnecting] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [showLegalDetail, setShowLegalDetail] = useState(false);
+
+  // Each of the three account screens is gated on its own capability, so a row
+  // is visible but disabled with an explanation rather than hidden. A row that
+  // appears and then shows a gate is worse than a row that says why up front.
+  const canManageWorkspaces = useCan('workspaces');
+  const canManageByok = useCan('byok.manage');
+  const canReadMembers = useCan('organization.members');
   const [deleting, setDeleting] = useState(false);
   const [deleteResult, setDeleteResult] = useState<ClearAllResult | null>(null);
 
@@ -234,6 +241,47 @@ export default function SettingsScreen() {
       {/* ------------------------------------------------------- account -- */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="ACCOUNT" />
+
+        {status !== 'disconnected' && status !== 'invalid' ? (
+          <Surface padding={theme.spacing.lg}>
+            <Text variant="captionStrong" tone="tertiary">
+              ORGANIZATION
+            </Text>
+            <Text variant="caption" tone="secondary" style={{ marginTop: 4 }}>
+              Account administration. All three need a Management key.
+            </Text>
+            <View
+              style={[styles.rule, { backgroundColor: theme.colors.separator, marginVertical: 8 }]}
+            />
+            <ListRow
+              title="Workspaces and budgets"
+              subtitle="Which scope a key spends in, and what each one may spend"
+              navigates={canManageWorkspaces}
+              disabled={!canManageWorkspaces}
+              onPress={() => router.push('/workspaces')}
+              style={{ paddingHorizontal: 0 }}
+              accessibilityHint="Opens the workspaces screen, where you can read and set a per-workspace spending cap"
+            />
+            <ListRow
+              title="Bring-your-own-key"
+              subtitle="Upstream provider credentials OpenRouter spends for you"
+              navigates={canManageByok}
+              disabled={!canManageByok}
+              onPress={() => router.push('/byok')}
+              style={{ paddingHorizontal: 0 }}
+              accessibilityHint="Opens the bring-your-own-key screen, where you can add and remove provider credentials"
+            />
+            <ListRow
+              title="Organization members"
+              subtitle="Who has access to the account"
+              navigates={canReadMembers}
+              disabled={!canReadMembers}
+              onPress={() => router.push('/members')}
+              style={{ paddingHorizontal: 0 }}
+              accessibilityHint="Opens the list of members on the organization that owns this key"
+            />
+          </Surface>
+        ) : null}
 
         {status === 'disconnected' ? (
           <Surface padding={theme.spacing.lg}>
@@ -797,7 +845,7 @@ export default function SettingsScreen() {
           />
           <FactList
             ok
-            text="With a Management key, this app can create, edit and delete API keys. That is the only thing it changes on your account — nothing is ever written to your usage."
+            text="With a Management key, this app can change three things on your account: create, edit and delete API keys; add, change and remove bring-your-own-key provider credentials; and set or clear a workspace spending cap. It never writes to your usage, your balance or your activity — every one of those is read-only here."
           />
 
           <Button

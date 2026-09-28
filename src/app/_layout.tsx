@@ -113,6 +113,9 @@ function RootNavigator() {
         <Stack.Screen name="key/[hash]" options={{ title: 'API key' }} />
         <Stack.Screen name="generation/[id]" options={{ title: 'Request' }} />
         <Stack.Screen name="activity" options={{ title: 'Activity' }} />
+        <Stack.Screen name="byok" options={{ title: 'Bring-your-own-key' }} />
+        <Stack.Screen name="workspaces" options={{ title: 'Workspaces' }} />
+        <Stack.Screen name="members" options={{ title: 'Organization' }} />
       </Stack>
     </View>
   );

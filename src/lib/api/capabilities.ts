@@ -47,6 +47,10 @@ export type Capability =
    * exists (`fetchOrganizationMembers`); no screen gates on it yet, so it
    * unlocks nothing the user can reach today.
    */
+  /** `GET/POST/PATCH/DELETE /api/v1/byok[/{id}]`. Management only. */
+  | 'byok.manage'
+  /** `GET /api/v1/workspaces`, and the per-workspace budget routes. */
+  | 'workspaces'
   | 'organization.members'
   /**
    * `POST /api/v1/chat/completions` — regular keys only. This is a property of
@@ -76,6 +80,8 @@ const MANAGEMENT: ReadonlySet<Capability> = new Set<Capability>([
   'activity.rollup',
   'analytics.query',
   'keys.manage',
+  'byok.manage',
+  'workspaces',
   'organization.members',
 ]);
 
@@ -124,6 +130,14 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
   'keys.manage': {
     title: 'Key management needs a Management key',
     body: 'Creating, editing and deleting API keys is the account-admin surface, which is exactly what a Management key is for.',
+  },
+  'byok.manage': {
+    title: 'Bring-your-own-key needs a Management key',
+    body: 'Upstream provider credentials are account-admin records: adding one tells OpenRouter to spend a key you already pay for somewhere else, and OpenRouter encrypts it at rest and never returns it again. That is the account-admin surface.',
+  },
+  workspaces: {
+    title: 'Workspaces need a Management key',
+    body: 'A workspace is the scope an OpenRouter key spends in, and its budget is the cap that contains a runaway agent. Listing and setting those is account-admin data.',
   },
   'organization.members': {
     title: 'Members need a Management key',

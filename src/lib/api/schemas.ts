@@ -517,6 +517,106 @@ export const organizationMemberListSchema = envelope(z.array(organizationMemberS
   })
 );
 
+/* ------------------------------------------------------------------ byok -- */
+
+/**
+ * `GET /api/v1/byok` — **Management key required.**
+ *
+ * A BYOK credential is an upstream provider's key that the user has given
+ * OpenRouter. The raw key is encrypted at rest and is NEVER returned by any
+ * route, so `label` is a masked snippet and that is all the app can ever show.
+ * That is a stronger privacy property than OpenRouter's own account keys, which
+ * are returned once in plaintext on creation.
+ */
+export const byokCredentialSchema = z.looseObject({
+  id: z.string(),
+  /** Stable public identifier, a UUID. */
+  provider: strOrNull,
+  label: strOrNull,
+  name: strOrNull,
+  /** Null when the credential is global rather than scoped to one workspace. */
+  workspace_id: strOrNull,
+  disabled: z.boolean().nullish(),
+  /** Used only after non-fallback credentials for the same provider. */
+  is_fallback: z.boolean().nullish(),
+  is_required: z.boolean().nullish(),
+  is_byok_only: z.boolean().nullish(),
+  /** The user's own ZDR declaration; null inherits OpenRouter's default. */
+  declared_zdr: z.boolean().nullish(),
+  allowed_models: z.array(z.string()).nullish(),
+  allowed_api_key_hashes: z.array(z.string()).nullish(),
+  allowed_user_ids: z.array(z.string()).nullish(),
+  sort_order: z.number().nullish(),
+  created_at: strOrNull,
+});
+
+export const byokCredentialListSchema = z.looseObject({
+  data: z.array(byokCredentialSchema).nullish(),
+  // required and numeric in the spec, so it goes through the helper that
+  // refuses to invent a 0 rather than the one that defaults to it.
+  total_count: numericRequired,
+});
+
+/** Single-credential routes return `{ data: <BYOKKey> }`. */
+export const getByokResponseSchema = envelope(byokCredentialSchema);
+
+/* ------------------------------------------------------------ workspaces -- */
+
+/**
+ * `GET /api/v1/workspaces` — **Management key required.**
+ *
+ * A workspace is the scope an OpenRouter key spends in, so this is the list that
+ * explains *which* usage the rest of the app is showing. `include_byok_in_budgets`
+ * is the one field that changes a number the user sees, so it is kept.
+ */
+export const workspaceSchema = z.looseObject({
+  id: z.string(),
+  name: z.string(),
+  slug: strOrNull,
+  description: strOrNull,
+  default_text_model: strOrNull,
+  default_image_model: strOrNull,
+  default_provider_sort: strOrNull,
+  default_guardrail_id: strOrNull,
+  disabled_server_tools: z.array(z.string()).nullish(),
+  include_byok_in_budgets: z.boolean().nullish(),
+  is_observability_io_logging_enabled: z.boolean().nullish(),
+  is_observability_broadcast_enabled: z.boolean().nullish(),
+  is_data_discount_logging_enabled: z.boolean().nullish(),
+  io_logging_sampling_rate: z.number().nullish(),
+  io_logging_api_key_ids: z.array(z.number()).nullish(),
+  created_at: strOrNull,
+  updated_at: strOrNull,
+  created_by: strOrNull,
+});
+
+export const workspaceListSchema = z.looseObject({
+  data: z.array(workspaceSchema).nullish(),
+  // required and numeric in the spec, so it goes through the helper that
+  // refuses to invent a 0 rather than the one that defaults to it.
+  total_count: numericRequired,
+});
+
+/**
+ * A per-workspace spend cap. This is the closest thing OpenRouter has to a
+ * budget, and it is the answer to "what happens if something goes wrong in this
+ * workspace" — the same question the per-key cap answers elsewhere in the app.
+ */
+export const workspaceBudgetSchema = z.looseObject({
+  id: strOrNull,
+  workspace_id: strOrNull,
+  limit_usd: numericRequired,
+  /** Null means a lifetime (one-time) budget rather than a resetting one. */
+  reset_interval: z.enum(['daily', 'weekly', 'monthly']).nullish(),
+  created_at: strOrNull,
+  updated_at: strOrNull,
+});
+
+export const workspaceBudgetListSchema = z.array(workspaceBudgetSchema);
+
+/** The budgets route is a bare array, but a single upsert wraps in `{ data }`. */
+export const workspaceBudgetEnvelopeSchema = envelope(workspaceBudgetSchema);
+
 /* ---------------------------------------------------------- /generation -- */
 
 export const providerResponseSchema = z.looseObject({
@@ -675,6 +775,9 @@ export type ModelEndpoint = z.infer<typeof modelEndpointSchema>;
 export type Provider = z.infer<typeof providerSchema>;
 export type ZdrEndpoint = z.infer<typeof zdrEndpointSchema>;
 export type OrganizationMember = z.infer<typeof organizationMemberSchema>;
+export type ByokCredential = z.infer<typeof byokCredentialSchema>;
+export type Workspace = z.infer<typeof workspaceSchema>;
+export type WorkspaceBudget = z.infer<typeof workspaceBudgetSchema>;
 export type Generation = z.infer<typeof generationSchema>['data'];
 export type GenerationContent = z.infer<typeof generationContentSchema>['data'];
 export type OAuthExchange = { key: string; user_id?: string | null };

@@ -40,7 +40,9 @@ import {
   analyticsQuerySchema,
   apiKeyListSchema,
   apiKeySchema,
+  byokCredentialListSchema,
   createdApiKeySchema,
+  getByokResponseSchema,
   creditsSchema,
   deleteKeyResponseSchema,
   generationContentSchema,
@@ -52,6 +54,9 @@ import {
   normalizeOAuthExchange,
   organizationMemberListSchema,
   providerListSchema,
+  workspaceBudgetEnvelopeSchema,
+  workspaceBudgetListSchema,
+  workspaceListSchema,
   zdrEndpointListSchema,
   type ActivityItem,
   type AnalyticsMeta,
@@ -65,8 +70,11 @@ import {
   type KeyInfo,
   type Model,
   type ModelEndpoint,
+  type ByokCredential,
   type OrganizationMember,
   type Provider,
+  type Workspace,
+  type WorkspaceBudget,
   type ZdrEndpoint,
 } from './schemas';
 
@@ -412,6 +420,143 @@ export async function fetchOrganizationMembers(
   const res = await requestTyped(
     { path: '/organization/members', signal },
     organizationMemberListSchema
+  );
+  return res.data;
+}
+
+/* ------------------------------------------------------------------ byok -- */
+
+/**
+ * `GET /api/v1/byok` — **Management key required.**
+ *
+ * `total_count` is a real field here, unlike `/keys`, so the list can say how
+ * many credentials exist beyond the page it is showing.
+ */
+export async function fetchByokCredentials(
+  params: { offset?: number; limit?: number; workspaceId?: string; provider?: string } = {},
+  signal?: AbortSignal
+): Promise<{ data: ByokCredential[]; totalCount: number }> {
+  const res = await requestTyped(
+    {
+      path: '/byok',
+      query: {
+        offset: params.offset,
+        limit: params.limit,
+        workspace_id: params.workspaceId,
+        provider: params.provider,
+      },
+      signal,
+    },
+    byokCredentialListSchema
+  );
+  return { data: res.data ?? [], totalCount: res.total_count };
+}
+
+export interface CreateByokInput {
+  provider: string;
+  /** The raw upstream provider key. Sent once; never returned again. */
+  key: string;
+  name?: string;
+  workspace_id?: string;
+  is_fallback?: boolean;
+  is_required?: boolean;
+  is_byok_only?: boolean;
+  disabled?: boolean;
+  declared_zdr?: boolean;
+  allowed_models?: string[];
+  allowed_api_key_hashes?: string[];
+  allowed_user_ids?: string[];
+}
+
+export async function createByokCredential(
+  input: CreateByokInput,
+  signal?: AbortSignal
+): Promise<ByokCredential> {
+  const body: Record<string, unknown> = { provider: input.provider, key: input.key };
+  for (const field of [
+    'name',
+    'workspace_id',
+    'is_fallback',
+    'is_required',
+    'is_byok_only',
+    'disabled',
+    'declared_zdr',
+    'allowed_models',
+    'allowed_api_key_hashes',
+    'allowed_user_ids',
+  ] as const) {
+    const value = input[field];
+    if (value !== undefined) body[field] = value;
+  }
+  const res = await requestTyped(
+    { method: 'POST', path: '/byok', body, signal },
+    getByokResponseSchema
+  );
+  return res.data;
+}
+
+export async function updateByokCredential(
+  id: string,
+  input: Partial<Omit<CreateByokInput, 'provider'>>,
+  signal?: AbortSignal
+): Promise<ByokCredential> {
+  const body: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (value !== undefined) body[key] = value;
+  }
+  const res = await requestTyped(
+    { method: 'PATCH', path: `/byok/${encodeURIComponent(id)}`, body, signal },
+    getByokResponseSchema
+  );
+  return res.data;
+}
+
+/** Soft-deletes and wipes the key material. Irreversible. */
+export async function deleteByokCredential(id: string, signal?: AbortSignal): Promise<void> {
+  await request({ method: 'DELETE', path: `/byok/${encodeURIComponent(id)}`, signal });
+}
+
+/* ------------------------------------------------------------ workspaces -- */
+
+/** `GET /api/v1/workspaces` — **Management key required.** */
+export async function fetchWorkspaces(signal?: AbortSignal): Promise<Workspace[]> {
+  const res = await requestTyped({ path: '/workspaces', signal }, workspaceListSchema);
+  return res.data ?? [];
+}
+
+/**
+ * `GET /api/v1/workspaces/{workspace_ref}/budgets` — **Management key required.**
+ *
+ * The path parameter is named `workspace_ref`, not `id`: OpenRouter accepts a
+ * slug or a UUID there. The app passes a UUID, which is what `/workspaces`
+ * returns, so this is a naming detail rather than a behavioural one — but the
+ * two are not interchangeable in the route definition.
+ */
+export async function fetchWorkspaceBudgets(
+  workspaceId: string,
+  signal?: AbortSignal
+): Promise<WorkspaceBudget[]> {
+  return requestTyped(
+    { path: `/workspaces/${encodeURIComponent(workspaceId)}/budgets`, signal },
+    workspaceBudgetListSchema
+  );
+}
+
+/** `PUT` the cap for one reset interval. `limit_usd` 0 clears it. */
+export async function upsertWorkspaceBudget(
+  workspaceId: string,
+  interval: 'daily' | 'weekly' | 'monthly',
+  limitUsd: number,
+  signal?: AbortSignal
+): Promise<WorkspaceBudget> {
+  const res = await requestTyped(
+    {
+      method: 'PUT',
+      path: `/workspaces/${encodeURIComponent(workspaceId)}/budgets/${interval}`,
+      body: { limit_usd: limitUsd },
+      signal,
+    },
+    workspaceBudgetEnvelopeSchema
   );
   return res.data;
 }
