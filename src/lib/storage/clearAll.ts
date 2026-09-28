@@ -228,7 +228,9 @@ async function removeAppStorage(errors: string[], baseline: Set<string>): Promis
 
   if (targets.length > 0) {
     try {
-      await AsyncStorage.removeMany(targets);
+      // `multiRemove` is the 2.x name. 3.x renamed it to `removeMany`, which is
+      // the API this project is pinned away from: SDK 57 expects 2.2.0.
+      await AsyncStorage.multiRemove(targets);
       for (const key of targets) removed.add(key);
     } catch (err) {
       errors.push(describe('Could not remove stored app data', err));

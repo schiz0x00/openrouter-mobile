@@ -29,7 +29,7 @@ const PROFILE = { label: 'sk-or-v1-aaaa…bbbb', tier: 'management' as const, us
  */
 const asyncStorageMock = AsyncStorage as unknown as {
   __store: Map<string, string>;
-  removeMany?: (keys: string[]) => Promise<void>;
+  multiRemove?: (keys: string[]) => Promise<void>;
 };
 const secureStoreMock = SecureStore as unknown as {
   __store: Map<string, string>;
@@ -37,14 +37,12 @@ const secureStoreMock = SecureStore as unknown as {
 };
 
 /**
- * jest.setup.ts mocks AsyncStorage with its v2 method name, `multiRemove`.
- * AsyncStorage 3.x (the version this app pins) renamed it to `removeMany`, so
- * the app calls `removeMany` and the shared mock needs the alias to keep up.
- * The guard makes this a no-op once the setup file is updated to the v3 name,
- * which is the fix it is standing in for.
+ * The bulk-delete assertions read `__store` back, so the shared mock has to
+ * keep the real method name this project pins. `removeMany` is the 3.x name;
+ * SDK 57 pairs with 2.2.0, where the bulk delete is `multiRemove`.
  */
-if (typeof asyncStorageMock.removeMany !== 'function') {
-  asyncStorageMock.removeMany = async (keys: string[]) => {
+if (typeof asyncStorageMock.multiRemove !== 'function') {
+  asyncStorageMock.multiRemove = async (keys: string[]) => {
     for (const key of keys) asyncStorageMock.__store.delete(key);
   };
 }
