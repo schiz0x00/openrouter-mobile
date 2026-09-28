@@ -69,6 +69,7 @@ import {
   useDeleteGuardrail,
   useGuardrailAssignments,
   useGuardrails,
+  useOrganizationMembers,
   useUnassignKeys,
   useUnassignMembers,
   useUpdateGuardrail,
@@ -88,6 +89,7 @@ import { useCan, useCredentialTier } from '../state/credential';
 import type { CredentialTier } from '../lib/storage/vault';
 import { haptics, useReduceMotion, useTheme } from '../theme/ThemeProvider';
 import type { Theme } from '../theme/tokens';
+import { memberName } from './members';
 
 /* --------------------------------------------------------------- vocab -- */
 
@@ -221,12 +223,36 @@ function filterActionLabel(guardrail: Guardrail, slug: ContentFilterBuiltinSlug)
   return entry.action.charAt(0).toUpperCase() + entry.action.slice(1);
 }
 
+/**
+ * The per-provider zero-data-retention flags, in a fixed order.
+ *
+ * These five are the authority. `enforce_zdr` is deprecated on the wire, and
+ * `guardrailSchema` still carries it, so a card that read only that field
+ * reported "ZDR enforced" for a guardrail whose master value had been copied
+ * to all five providers and since diverged on two of them — and reported
+ * "ZDR off" for one where the master was never set but OpenAI was.
+ */
+const ZDR_PROVIDERS = ['OpenAI', 'Anthropic', 'Google', 'xAI', 'Other'] as const;
+
+const ZDR_FIELD: Record<(typeof ZDR_PROVIDERS)[number], keyof Guardrail> = {
+  OpenAI: 'enforce_zdr_openai',
+  Anthropic: 'enforce_zdr_anthropic',
+  Google: 'enforce_zdr_google',
+  xAI: 'enforce_zdr_xai',
+  Other: 'enforce_zdr_other',
+};
+
+function zdrProviders(guardrail: Guardrail): string[] {
+  return ZDR_PROVIDERS.filter((provider) => guardrail[ZDR_FIELD[provider]] === true);
+}
+
 function guardrailSummary(guardrail: Guardrail, assigned: number | null): string {
   const parts: string[] = [];
   const cap = formatCap(guardrail.limit_usd);
   parts.push(cap === 'No limit' ? 'No spend cap' : `${cap} cap`);
-  if (guardrail.enforce_zdr === true) parts.push('ZDR enforced');
-  if (guardrail.enforce_zdr_openai === true) parts.push('ZDR for OpenAI');
+  const zdr = zdrProviders(guardrail);
+  if (zdr.length === ZDR_PROVIDERS.length) parts.push('ZDR everywhere');
+  else if (zdr.length > 0) parts.push(`ZDR for ${zdr.join(', ')}`);
   parts.push(
     assigned === null
       ? 'assignments unknown'
@@ -278,6 +304,11 @@ function GuardrailSheet({
       : 'none'
   );
   const [enforceZdr, setEnforceZdr] = useState(existing?.enforce_zdr === true);
+  // Latched when the toggle moves, and from then on always sent. A master
+  // value with per-provider overrides already set behind it is a different
+  // fact from one that was never touched, and `enforce_zdr` alone cannot
+  // express that.
+  const [zdrTouched, setZdrTouched] = useState(false);
   const [regions, setRegions] = useState<GuardrailDataRegion[]>(
     existing?.allowed_data_regions ?? []
   );
@@ -288,6 +319,11 @@ function GuardrailSheet({
   // with fresh state — no cascading render, and no window where the form shows
   // the previous guardrail's values.
   const [name, setName] = useState(existing?.name ?? '');
+
+  const changeZdr = useCallback((next: boolean) => {
+    setEnforceZdr(next);
+    setZdrTouched(true);
+  }, []);
 
   const parsedCap = useMemo(() => parseAmountInput(capText), [capText]);
   const nameError = name.trim().length === 0 ? 'A guardrail needs a name.' : null;
@@ -309,7 +345,14 @@ function GuardrailSheet({
       description: description.trim() || null,
       limit_usd: capMode === 'capped' ? parsedCap : null,
       reset_interval: capMode === 'capped' ? RESET_TO_API[reset] : null,
-      enforce_zdr: enforceZdr,
+      // `enforce_zdr` is deprecated on the wire: when present it is *copied
+      // into* every per-provider field the request did not name. Sending it
+      // unconditionally — as this form did — meant saving a guardrail to fix
+      // its name overwrote every per-provider ZDR setting the account had
+      // configured, and, because the same body is a create, it set all five
+      // on a new guardrail too. Omitted entirely unless the user touched the
+      // toggle, so an unrelated edit leaves the per-provider fields alone.
+      ...(zdrTouched ? { enforce_zdr: enforceZdr } : {}),
       // An empty array means "no region at all", which is a lockdown, so the
       // unset state has to be sent as null rather than as [].
       allowed_data_regions: regions.length > 0 ? regions : null,
@@ -348,6 +391,7 @@ function GuardrailSheet({
     regions,
     reset,
     update,
+    zdrTouched,
   ]);
 
   const error = (create.error ?? update.error) as ApiError | null;
@@ -443,7 +487,7 @@ function GuardrailSheet({
       <ToggleRow
         label="Enforce zero data retention"
         value={enforceZdr}
-        onChange={setEnforceZdr}
+        onChange={changeZdr}
         body="Refuses providers that do not commit to not retaining the request. OpenRouter reports this as a rejection, not as a redaction, so a request that cannot be served privately fails rather than quietly leaking."
       />
 
@@ -656,6 +700,7 @@ function GuardrailCard({
   const unassignMembers = useUnassignMembers(tier);
   const remove = useDeleteGuardrail(tier);
   const keys = useApiKeys(tier);
+  const members = useOrganizationMembers(tier);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [expanded, setExpanded] = useState(false);
 
@@ -668,7 +713,7 @@ function GuardrailCard({
       ? null
       : (assignments.keys.data?.totalCount ?? 0) + (assignments.members.data?.totalCount ?? 0);
 
-  const zdr = triState(guardrail.enforce_zdr);
+  const zdrOn = zdrProviders(guardrail);
   const models = listState(guardrail.allowed_models);
   const providers = listState(guardrail.allowed_providers);
   const regions = listState(guardrail.allowed_data_regions);
@@ -696,7 +741,13 @@ function GuardrailCard({
           subtitle={guardrail.description ?? guardrailSummary(guardrail, assignedCount)}
           value={cap === 'No limit' ? 'Uncapped' : cap}
           valueTone={cap === 'No limit' ? 'tertiary' : 'primary'}
-          trailing={zdr === 'on' ? <Chip label="ZDR" tone="accent" /> : undefined}
+          trailing={
+            zdrOn.length === ZDR_PROVIDERS.length ? (
+              <Chip label="ZDR" tone="accent" />
+            ) : zdrOn.length > 0 ? (
+              <Chip label={`ZDR ×${zdrOn.length}`} tone="accent" />
+            ) : undefined
+          }
         />
       </PressableCard>
 
@@ -733,15 +784,16 @@ function GuardrailCard({
             Zero data retention
           </Text>
           <Chip
-            label={zdr === 'on' ? 'Enforced' : zdr === 'off' ? 'Off' : 'Not reported'}
-            tone={zdr === 'on' ? 'success' : 'neutral'}
+            label={
+              zdrOn.length === ZDR_PROVIDERS.length
+                ? 'Enforced everywhere'
+                : zdrOn.length > 0
+                  ? `Enforced for ${zdrOn.join(', ')}`
+                  : 'Off'
+            }
+            tone={zdrOn.length > 0 ? 'success' : 'neutral'}
           />
         </View>
-        {guardrail.enforce_zdr_openai === true ? (
-          <Text variant="micro" tone="tertiary">
-            Also enforced per-provider for OpenAI models.
-          </Text>
-        ) : null}
 
         <View style={styles.flagRow}>
           <Text variant="caption" tone="tertiary" style={styles.flagLabel}>
@@ -817,9 +869,25 @@ function GuardrailCard({
             pending={assignMembers.isPending || unassignMembers.isPending}
             error={(assignMembers.error ?? unassignMembers.error) as ApiError | null}
             isLoading={assignments.members.isPending}
+            addControl={
+              members.data === undefined
+                ? undefined
+                : members.data.length === 0
+                  ? 'none'
+                  : undefined
+            }
             onAdd={(ids) => assignMembers.mutate({ guardrailId: guardrail.id, ids })}
             onRemove={(ids) => unassignMembers.mutate({ guardrailId: guardrail.id, ids })}
-            candidates={[]}
+            // The assignment routes key on `user_id`, and
+            // `OrganizationMember.id` *is* that user id — the spec calls it
+            // "User ID of the organization member" — so this roster is a
+            // complete source of assignable ids. That is the join
+            // `POST /workspaces/{id}/members/add` cannot make, because it
+            // needs a `user_id` the roster does not expose under that name.
+            candidates={(members.data ?? [])
+              .map((member) => ({ id: member.id, label: memberName(member) }))
+              .filter((member): member is { id: string; label: string } => Boolean(member.id))
+              .filter((member) => !assignedMembers.some((a) => a.user_id === member.id))}
             assigned={assignedMembers.map((m: MemberAssignment) => ({
               id: m.user_id,
               label: m.user_id,
@@ -930,6 +998,7 @@ function AssignmentSection({
   title,
   assigned,
   candidates,
+  addControl,
   isLoading,
   pending,
   error,
@@ -939,6 +1008,13 @@ function AssignmentSection({
   title: string;
   assigned: { id: string; label: string; detail?: string }[];
   candidates: { id: string; label: string }[];
+  /**
+   * Set to `'none'` when the candidate list is empty *because the roster is
+   * empty*, so the section can say so. Left undefined, an empty candidate
+   * list means "everything assignable is already assigned" and hides the add
+   * control — a different fact that would otherwise be indistinguishable.
+   */
+  addControl?: 'none';
   isLoading: boolean;
   pending: boolean;
   error: ApiError | null;
@@ -1049,6 +1125,10 @@ function AssignmentSection({
             />
           )}
         </View>
+      ) : addControl === 'none' ? (
+        <Text variant="caption" tone="tertiary">
+          {`The organization has no members, so there is nobody to assign. The routes accept these assignments; the roster this picker draws from is empty.`}
+        </Text>
       ) : null}
 
       {error ? <ErrorState error={error} compact /> : null}
@@ -1068,7 +1148,7 @@ export default function GuardrailsScreen() {
 
   const guardrails = useMemo(() => query.data?.data ?? [], [query.data]);
   const total = query.data?.totalCount ?? null;
-  const zdrCount = guardrails.filter((g) => g.enforce_zdr === true).length;
+  const zdrCount = guardrails.filter((g) => zdrProviders(g).length > 0).length;
   const cappedCount = guardrails.filter(
     (g) => g.limit_usd !== null && g.limit_usd !== undefined && g.limit_usd !== 0
   ).length;

@@ -18,7 +18,13 @@ import {
   modelListSchema,
   workspaceListSchema,
 } from '../schemas';
-import { createApiKey, createGuardrail, fetchModel, updateApiKey } from '../openrouter';
+import {
+  createApiKey,
+  createGuardrail,
+  fetchModel,
+  updateApiKey,
+  updateGuardrail,
+} from '../openrouter';
 import { saveCredential } from '../../storage/vault';
 
 /* ------------------------------------------------ POST /api/v1/keys (201) -- */
@@ -426,6 +432,34 @@ describe('guardrail write bodies', () => {
     const calls = interceptFetch(CREATED);
     await createGuardrail({ name: 'Production', allowed_data_regions: null });
     expect(sentBody(calls[0]!)).toEqual({ name: 'Production', allowed_data_regions: null });
+  });
+
+  it('omits the deprecated enforce_zdr master unless it is asked for by name', async () => {
+    // `enforce_zdr` is deprecated: when present it is *copied into* every
+    // per-provider field the request did not name. Sending it as a matter of
+    // routine is a five-field write wearing one name, so an edit to a
+    // guardrail's name silently re-set zero-data-retention for OpenAI,
+    // Anthropic, Google, xAI and every other provider at once. The guardrail
+    // editor is the only caller, and it omits the field unless the toggle
+    // moved.
+    const calls = interceptFetch(CREATED);
+    await updateGuardrail('g1', { name: 'Renamed', enforce_zdr_openai: true });
+    expect(sentBody(calls[0]!)).toEqual({ name: 'Renamed', enforce_zdr_openai: true });
+    expect(sentBody(calls[0]!)).not.toHaveProperty('enforce_zdr');
+  });
+
+  it('passes a per-provider ZDR flag through unchanged', async () => {
+    // The five per-provider fields are the authority, and each one has to
+    // survive the body builder verbatim.
+    const calls = interceptFetch(CREATED);
+    await updateGuardrail('g1', {
+      enforce_zdr_anthropic: true,
+      enforce_zdr_other: false,
+    });
+    expect(sentBody(calls[0]!)).toEqual({
+      enforce_zdr_anthropic: true,
+      enforce_zdr_other: false,
+    });
   });
 });
 

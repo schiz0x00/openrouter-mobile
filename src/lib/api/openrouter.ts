@@ -945,8 +945,20 @@ export interface GuardrailWriteFields {
   allowed_providers?: string[] | null;
   ignored_providers?: string[] | null;
   allowed_data_regions?: GuardrailDataRegion[] | null;
-  /** Master zero-data-retention switch, plus its per-provider overrides. */
+  /**
+   * The **deprecated** master zero-data-retention switch.
+   *
+   * Deliberately typed as a set literal rather than `boolean`: when present it
+   * is *copied into* every per-provider field the request did not name, so it
+   * is a five-field write wearing one name. Omitting it leaves the
+   * per-provider fields alone, which is what an edit to any other field on the
+   * form has to do.
+   */
   enforce_zdr?: boolean | null;
+  /**
+   * The per-provider zero-data-retention flags. These are the authority;
+   * `enforce_zdr` is only a way to set all five at once.
+   */
   enforce_zdr_openai?: boolean | null;
   enforce_zdr_anthropic?: boolean | null;
   enforce_zdr_google?: boolean | null;
