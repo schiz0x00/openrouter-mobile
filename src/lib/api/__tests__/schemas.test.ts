@@ -11,12 +11,15 @@ import {
   apiKeyListSchema,
   createdApiKeySchema,
   generationSchema,
+  guardrailListSchema,
   keyInfoSchema,
   modelDetailSchema,
   modelEndpointSchema,
   modelListSchema,
+  workspaceListSchema,
 } from '../schemas';
-import { fetchModel } from '../openrouter';
+import { createApiKey, createGuardrail, fetchModel, updateApiKey } from '../openrouter';
+import { saveCredential } from '../../storage/vault';
 
 /* ------------------------------------------------ POST /api/v1/keys (201) -- */
 
@@ -237,5 +240,210 @@ describe('fetchModel', () => {
 
     const model = await fetchModel('openai/gpt-4o-mini');
     expect(model.id).toBe('openai/gpt-4o-mini');
+  });
+});
+
+/* ------------------------------------------------ key mutation bodies -- */
+
+/**
+ * The body each keys route actually accepts, captured by intercepting the
+ * `fetch` the client makes. These pin a confirmed live defect: `POST /keys`
+ * takes `expires_at` as an **ISO-8601 UTC string with mandatory seconds**, and
+ * answers `400 Invalid request field: expires_at` to a Unix-seconds number. The
+ * client used to send the number.
+ */
+function interceptFetch(body: unknown) {
+  const calls: { url: string; init: RequestInit }[] = [];
+  (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: async () => JSON.stringify(body),
+    } as unknown as Response;
+  };
+  return calls;
+}
+
+function sentBody(call: { init: RequestInit }): Record<string, unknown> {
+  return JSON.parse(String(call.init.body)) as Record<string, unknown>;
+}
+
+beforeEach(async () => {
+  await saveCredential('sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', {
+    label: 'sk-or-v1-aaaa…aaaa',
+    tier: 'regular',
+  });
+});
+
+describe('key mutation bodies', () => {
+  it('sends expires_at on create as an ISO-8601 UTC string with seconds', async () => {
+    // The live route rejects a Unix-seconds number outright, so the value the
+    // caller passes has to survive as the string the spec declares.
+    const calls = interceptFetch({
+      data: { hash: 'h', name: 'ci' },
+      key: 'sk-or-v1-'.concat('a'.repeat(40)),
+    });
+    await createApiKey({ name: 'ci', expires_at: '2027-12-31T23:59:59Z' });
+    expect(sentBody(calls[0]!)).toMatchObject({ expires_at: '2027-12-31T23:59:59Z' });
+  });
+
+  it('never sends a create-only field to the update route', async () => {
+    // `PATCH /api/v1/keys/{hash}` accepts only name, limit, limit_reset,
+    // disabled and include_byok_in_limit. Handing it `expires_at` rejects the
+    // whole request, so a spend cap would visibly fail to save.
+    const calls = interceptFetch({ data: { hash: 'h', name: 'ci' } });
+    await updateApiKey('h', { name: 'ci', limit: 25, limit_reset: 'monthly', disabled: false });
+    const body = sentBody(calls[0]!);
+    expect(body).toEqual({
+      name: 'ci',
+      limit: 25,
+      limit_reset: 'monthly',
+      disabled: false,
+    });
+    expect(body).not.toHaveProperty('expires_at');
+    expect(body).not.toHaveProperty('workspace_id');
+    expect(body).not.toHaveProperty('external');
+  });
+
+  it('nests the external user attribution the create route documents', async () => {
+    // The read side reports a flat `external_user`; the write side takes
+    // `external: { user }`. Sending the flat name is a silently-ignored field.
+    const calls = interceptFetch({
+      data: { hash: 'h', name: 'ci' },
+      key: 'sk-or-v1-'.concat('a'.repeat(40)),
+    });
+    await createApiKey({ name: 'ci', external: { user: 'partner-user-123' } });
+    expect(sentBody(calls[0]!)).toMatchObject({ external: { user: 'partner-user-123' } });
+  });
+});
+
+/* ---------------------------------------------------------- guardrails -- */
+
+/**
+ * `GET /api/v1/guardrails`. Every enum on this route is closed with no
+ * `x-speakeasy-unknown-values: allow`, so a closed `z.enum` is the correct
+ * model here and a new server value should fail rather than render as a bare
+ * string the user cannot act on.
+ */
+describe('guardrailListSchema', () => {
+  const GUARDRAIL = {
+    id: '770e8400-e29b-41d4-a716-446655440000',
+    name: 'Production',
+    include_byok_in_budgets: true,
+    created_at: '2025-08-24T10:30:00Z',
+    workspace_id: '550e8400-e29b-41d4-a716-446655440000',
+    limit_usd: 100,
+    reset_interval: 'monthly',
+    allowed_models: ['anthropic/claude-sonnet-4'],
+    allowed_data_regions: ['us', 'europe'],
+    enforce_zdr: true,
+    content_filter_builtins: [{ slug: 'email', action: 'redact' }],
+  };
+
+  it('parses a full policy record', () => {
+    const parsed = guardrailListSchema.safeParse({ data: [GUARDRAIL], total_count: 1 });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data?.[0]?.name).toBe('Production');
+    expect(parsed.data.data?.[0]?.allowed_data_regions).toEqual(['us', 'europe']);
+  });
+
+  it('rejects a data region outside the closed enum', () => {
+    // A region the app does not know about is a policy it cannot explain, so
+    // it must not be silently accepted and shown as a raw string.
+    const parsed = guardrailListSchema.safeParse({
+      data: [{ ...GUARDRAIL, allowed_data_regions: ['antarctica'] }],
+      total_count: 1,
+    });
+    expect(parsed.success).toBe(false);
+  });
+
+  it('rejects an unknown builtin filter slug', () => {
+    const parsed = guardrailListSchema.safeParse({
+      data: [{ ...GUARDRAIL, content_filter_builtins: [{ slug: 'nope', action: 'block' }] }],
+      total_count: 1,
+    });
+    expect(parsed.success).toBe(false);
+  });
+
+  it('keeps a null allow-list distinct from an empty one', () => {
+    // `null` inherits OpenRouter's default (everything permitted) and `[]`
+    // permits nothing. Collapsing one into the other would turn a lockdown
+    // into an open door, or the reverse, so both must survive parsing.
+    const inherited = guardrailListSchema.safeParse({
+      data: [{ ...GUARDRAIL, allowed_models: null }],
+      total_count: 1,
+    });
+    expect(inherited.success).toBe(true);
+    if (!inherited.success) return;
+    expect(inherited.data.data?.[0]?.allowed_models).toBeNull();
+
+    const locked = guardrailListSchema.safeParse({
+      data: [{ ...GUARDRAIL, allowed_models: [] }],
+      total_count: 1,
+    });
+    expect(locked.success).toBe(true);
+    if (!locked.success) return;
+    expect(locked.data.data?.[0]?.allowed_models).toEqual([]);
+  });
+
+  it('fails rather than inventing a total_count', () => {
+    expect(guardrailListSchema.safeParse({ data: [] }).success).toBe(false);
+  });
+});
+
+describe('guardrail write bodies', () => {
+  const CREATED = {
+    data: { id: 'g1', name: 'Production', include_byok_in_budgets: true, created_at: null },
+  };
+
+  it('sends only the fields the guardrail routes declare', async () => {
+    // The cadence field on a guardrail is `reset_interval`, not `limit_reset`
+    // (which is the *key* field), and the read record carries `id` and
+    // `created_at` that no write body accepts. A body mixing the two
+    // vocabularies is ignored field by field, so a cap that looks set in the UI
+    // can fail to be set on the account.
+    const calls = interceptFetch(CREATED);
+    await createGuardrail({
+      name: 'Production',
+      limit_usd: 100,
+      reset_interval: 'monthly',
+      allowed_data_regions: ['us'],
+    });
+    expect(sentBody(calls[0]!)).toEqual({
+      name: 'Production',
+      limit_usd: 100,
+      reset_interval: 'monthly',
+      allowed_data_regions: ['us'],
+    });
+  });
+
+  it('sends an unset region restriction as null, not as an empty list', async () => {
+    // `allowed_data_regions: []` means "no region at all", which would refuse
+    // every request. The inherited state has to travel as null.
+    const calls = interceptFetch(CREATED);
+    await createGuardrail({ name: 'Production', allowed_data_regions: null });
+    expect(sentBody(calls[0]!)).toEqual({ name: 'Production', allowed_data_regions: null });
+  });
+});
+
+/* ----------------------------------------------------------- workspaces -- */
+
+describe('workspaceListSchema', () => {
+  it('reads the bare array plus a real total', () => {
+    const parsed = workspaceListSchema.safeParse({
+      data: [{ id: 'w1', name: 'Default' }],
+      total_count: 1,
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data).toHaveLength(1);
+    expect(parsed.data.total_count).toBe(1);
+  });
+
+  it('fails rather than reporting a zero total for a truncated list', () => {
+    expect(workspaceListSchema.safeParse({ data: [] }).success).toBe(false);
   });
 });

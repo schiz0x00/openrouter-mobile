@@ -10,26 +10,37 @@
  *
  * ## Wrappers that no screen calls
  *
- * A function existing here is not a capability the app has. Five of these are
- * complete, correct, and **unreachable from any screen**; the store
- * documentation asserts the reachable set explicitly:
+ * A function existing here is not a capability the app has. Several of these
+ * are complete, correct, and **unreachable from any screen**:
  *
  *   - `exchangeAuthorizationCode` — OAuth PKCE sign-in. Unwired on purpose: the
  *     callback URL needs a universal-link domain the app does not have.
- *   - `fetchOrganizationMembers` — no member screen exists. `organization.members`
- *     is in the capability matrix and unlocks nothing today.
  *   - `fetchProviders`, `fetchZdrEndpoints` — public catalogue metadata with no
  *     surface. The per-model provider list on the model screen comes from
  *     `/models/{id}/endpoints`, not from either of these.
- *   - `fetchApiKey` — the key detail screen reads the `useApiKeys` list cache
- *     rather than fetching per hash, so there is no N+1 for this to prevent.
+ *     `fetchProviders` *is* called, but by the BYOK screen's own query rather
+ *     than by a hook here, because it is public and credential-scoped caching
+ *     would be wrong for it.
  *   - `fetchUserModels` (and `useUserModels` in `hooks/queries.ts`) — `/models/user`
  *     adds per-user playground data that no screen renders.
+ *   - `fetchModelCount`, `fetchByokCredential`, `fetchWorkspaceBudget`,
+ *     `deleteWorkspaceBudget`, `fetchWorkspaceMembers`, `fetchAllKeyAssignments`,
+ *     `fetchAllMemberAssignments` — spec-verified routes with no surface. They
+ *     exist so wiring one up is a screen change rather than a re-derivation of
+ *     the field names.
  *
- * They are kept because each is a spec-verified wrapper and deleting one means
- * re-deriving its field names from the published spec. They must never be
- * counted as features. If a screen is added, the corresponding row in
+ * Two claims in the earlier revision of this list were **wrong** and are
+ * corrected here: a members screen *does* exist (`app/members.tsx`, consuming
+ * `useOrganizationMembers`), and `fetchApiKey` is still uncalled because the
+ * key detail screen reads the `useApiKeys` list cache rather than fetching per
+ * hash — so there is no N+1 for it to prevent. They are kept because each is a
+ * spec-verified wrapper and deleting one means re-deriving its field names
+ * from the published spec. They must never be counted as features. If a screen
+ * is added, the corresponding row in
  * `app-store/app-store-review-notes.md` §3 changes with it.
+ *
+ * The guardrail and workspace-lifecycle wrappers are a third category: they
+ * are reached, by `app/guardrails.tsx` and the workspaces screen.
  */
 
 import { request, requestTyped } from './client';
@@ -41,23 +52,45 @@ import {
   apiKeyListSchema,
   apiKeySchema,
   byokCredentialListSchema,
+  assignedCountSchema,
+  unassignedCountSchema,
   createdApiKeySchema,
+  deleteGuardrailResponseSchema,
+  deleteWorkspaceResponseSchema,
   getByokResponseSchema,
   creditsSchema,
   deleteKeyResponseSchema,
+  deleteBudgetResponseSchema,
   generationContentSchema,
   generationSchema,
+  guardrailEnvelopeSchema,
+  guardrailListSchema,
+  keyAssignmentListSchema,
   keyInfoSchema,
+  memberAssignmentListSchema,
   modelEndpointsEnvelopeSchema,
+  modelCountSchema,
   modelDetailSchema,
   modelListSchema,
   normalizeOAuthExchange,
   organizationMemberListSchema,
+  memberListSchema,
   providerListSchema,
   workspaceBudgetEnvelopeSchema,
   workspaceBudgetListSchema,
+  workspaceEnvelopeSchema,
+  workspaceMemberMutationSchema,
+  workspaceMemberRemovalSchema,
   workspaceListSchema,
   zdrEndpointListSchema,
+  type ContentFilterAction,
+  type ContentFilterBuiltinSlug,
+  type Guardrail,
+  type GuardrailDataRegion,
+  type KeyAssignment,
+  type MemberAssignment,
+  type PromptInjectionScanScope,
+  WorkspaceWriteFields,
   type ActivityItem,
   type AnalyticsMeta,
   type AnalyticsQueryResponse,
@@ -77,6 +110,13 @@ import {
   type WorkspaceBudget,
   type ZdrEndpoint,
 } from './schemas';
+
+/**
+ * The intervals the workspace-budget routes accept. **`lifetime` is
+ * readable but not writable**: the path parameter allows it, while a lifetime
+ * budget is represented on the record as `reset_interval: null`.
+ */
+export type BudgetInterval = 'daily' | 'weekly' | 'monthly' | 'lifetime';
 
 /* --------------------------------------------------------- key / account -- */
 
@@ -307,21 +347,53 @@ export async function fetchApiKeys(
  * `include_usage` is really `include_byok_in_limit`, and `blocked` is really
  * `disabled`. An ignored field on a spend cap is worse than a type error,
  * because the UI would report a limit the server never stored.
+ *
+ * **Create and update accept different fields**, so the two input types are
+ * separate rather than one union. `POST` additionally takes `creator_user_id`
+ * and a nested `external: { user, api_key? }`; `PATCH` accepts none of those,
+ * and rejects the whole request with `400 Invalid request field: expires_at`
+ * if it is handed one. A single `KeyMutationInput` for both routes is what let
+ * an update body carry a field the update route does not know.
  */
-export interface KeyMutationInput {
+export interface KeyCreateInput {
   name?: string;
   /** USD spend cap. `null` means unlimited. */
   limit?: number | null;
   limit_reset?: 'daily' | 'weekly' | 'monthly' | null;
   include_byok_in_limit?: boolean;
-  disabled?: boolean;
-  /** Unix seconds. Only honoured on create; cannot be changed afterwards. */
-  expires_at?: number | null;
+  /**
+   * ISO-8601 UTC **with mandatory seconds** (`YYYY-MM-DDTHH:MM:SSZ`; minute
+   * precision is rejected outright, and so is a Unix-seconds number — the
+   * route answers `400 Invalid request field: expires_at` to both). Only
+   * honoured on create; it cannot be changed afterwards.
+   */
+  expires_at?: string | null;
   workspace_id?: string;
-  external_user?: string;
+  creator_user_id?: string | null;
+  /**
+   * Partner attribution, nested — the route takes `external: { user }`, not a
+   * flat `external_user`. The read side reports the resulting value as the
+   * flat `external_user`.
+   */
+  external?: { user: string; api_key?: string };
 }
 
-function toKeyBody(input: KeyMutationInput): Record<string, unknown> {
+/**
+ * `PATCH /api/v1/keys/{hash}`. `name` is optional here; `expires_at`,
+ * `workspace_id`, `creator_user_id` and `external` are **not** part of the
+ * update route and are therefore not representable in this type.
+ */
+export interface KeyUpdateInput {
+  name?: string;
+  limit?: number | null;
+  limit_reset?: 'daily' | 'weekly' | 'monthly' | null;
+  include_byok_in_limit?: boolean;
+  disabled?: boolean;
+}
+
+function toKeyBody(input: KeyCreateInput): Record<string, unknown>;
+function toKeyBody(input: KeyUpdateInput): Record<string, unknown>;
+function toKeyBody(input: KeyCreateInput | KeyUpdateInput): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name;
   if (input.limit !== undefined) body.limit = input.limit;
@@ -329,10 +401,20 @@ function toKeyBody(input: KeyMutationInput): Record<string, unknown> {
   if (input.include_byok_in_limit !== undefined) {
     body.include_byok_in_limit = input.include_byok_in_limit;
   }
-  if (input.disabled !== undefined) body.disabled = input.disabled;
-  if (input.expires_at !== undefined) body.expires_at = input.expires_at;
-  if (input.workspace_id !== undefined) body.workspace_id = input.workspace_id;
-  if (input.external_user !== undefined) body.external_user = input.external_user;
+  // Field presence is probed with `in` so each overload copies only the keys
+  // its own route accepts. A `KeyUpdateInput` cannot name `expires_at` at
+  // all, and an update route that rejects the field answers 400 for the whole
+  // request — a spend cap that silently fails to save is worse than one that
+  // is visibly refused.
+  if ('disabled' in input && input.disabled !== undefined) body.disabled = input.disabled;
+  if ('expires_at' in input && input.expires_at !== undefined) body.expires_at = input.expires_at;
+  if ('workspace_id' in input && input.workspace_id !== undefined) {
+    body.workspace_id = input.workspace_id;
+  }
+  if ('creator_user_id' in input && input.creator_user_id !== undefined) {
+    body.creator_user_id = input.creator_user_id;
+  }
+  if ('external' in input && input.external !== undefined) body.external = input.external;
   return body;
 }
 
@@ -343,7 +425,7 @@ function toKeyBody(input: KeyMutationInput): Record<string, unknown> {
  * OpenRouter surface. It is shown once in the UI and never persisted or logged.
  */
 export async function createApiKey(
-  input: KeyMutationInput,
+  input: KeyCreateInput,
   signal?: AbortSignal
 ): Promise<CreatedApiKey> {
   // No `idempotent` flag: this is the one POST whose replay would mint a
@@ -359,10 +441,44 @@ export async function fetchApiKey(hash: string, signal?: AbortSignal): Promise<A
   return requestTyped({ path: `/keys/${encodeURIComponent(hash)}`, signal }, apiKeySchema);
 }
 
+/**
+ * `GET /api/v1/models/count` — public. A cheap total for the catalog.
+ *
+ * The route honours **only** `output_modalities`; every other `/models`
+ * filter is silently ignored here, so this client sends nothing but that one.
+ */
+export async function fetchModelCount(
+  params: { outputModalities?: string } = {},
+  signal?: AbortSignal
+): Promise<number | null> {
+  const res = await requestTyped(
+    {
+      path: '/models/count',
+      auth: false,
+      query: { output_modalities: params.outputModalities },
+      signal,
+    },
+    modelCountSchema
+  );
+  return res.data.count;
+}
+
+/** `GET /api/v1/byok/{id}` — **Management key required.** One credential. */
+export async function fetchByokCredential(
+  id: string,
+  signal?: AbortSignal
+): Promise<ByokCredential> {
+  const res = await requestTyped(
+    { path: `/byok/${encodeURIComponent(id)}`, signal },
+    getByokResponseSchema
+  );
+  return res.data;
+}
+
 /** `PATCH /api/v1/keys/{hash}` — **Management key required.** */
 export async function updateApiKey(
   hash: string,
-  input: KeyMutationInput,
+  input: KeyUpdateInput,
   signal?: AbortSignal
 ): Promise<ApiKey> {
   const res = await requestTyped(
@@ -518,10 +634,151 @@ export async function deleteByokCredential(id: string, signal?: AbortSignal): Pr
 
 /* ------------------------------------------------------------ workspaces -- */
 
+/**
+ * Copies only the fields the workspace write routes declare.
+ *
+ * The workspaces screen also *reads* flags this body cannot write
+ * (`include_byok_in_budgets` is required on the write body but absent from the
+ * spec's property list), so a screen that spread its whole `Workspace` record
+ * into the body would send fields the route does not document. Naming them
+ * keeps the write surface honest.
+ */
+function workspaceWriteBody(input: WorkspaceWriteFields): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  for (const field of [
+    'name',
+    'slug',
+    'description',
+    'default_text_model',
+    'default_image_model',
+    'default_provider_sort',
+    'disabled_server_tools',
+    'io_logging_sampling_rate',
+    'is_observability_io_logging_enabled',
+    'is_observability_broadcast_enabled',
+    'is_data_discount_logging_enabled',
+    'io_logging_api_key_ids',
+  ] as const) {
+    if (input[field] !== undefined) body[field] = input[field];
+  }
+  return body;
+}
+
 /** `GET /api/v1/workspaces` — **Management key required.** */
 export async function fetchWorkspaces(signal?: AbortSignal): Promise<Workspace[]> {
   const res = await requestTyped({ path: '/workspaces', signal }, workspaceListSchema);
   return res.data ?? [];
+}
+
+/**
+ * `POST /api/v1/workspaces` — **Management key required.**
+ *
+ * `name` **and** `slug` are both required, and the slug is what
+ * `/workspaces/{workspace_ref}/budgets` will also accept, so a workspace
+ * created with no slug would have no path the budget routes could address.
+ *
+ * Not replayed on a transient failure: a replay would create a second
+ * workspace with a different auto-generated suffix rather than returning the
+ * one that exists.
+ */
+export type CreateWorkspaceInput = Pick<WorkspaceWriteFields, 'name' | 'slug'> &
+  WorkspaceWriteFields;
+
+// Re-exported so consumers can type a workspace write body without reaching
+// into the schema module for a type that belongs to this file's contract.
+export type { WorkspaceWriteFields };
+
+export async function createWorkspace(
+  input: CreateWorkspaceInput,
+  signal?: AbortSignal
+): Promise<Workspace> {
+  const res = await requestTyped(
+    { method: 'POST', path: '/workspaces', body: workspaceWriteBody(input), signal },
+    workspaceEnvelopeSchema
+  );
+  return res.data;
+}
+
+/** `PATCH /api/v1/workspaces/{id}` — **Management key required.** */
+export async function updateWorkspace(
+  id: string,
+  input: WorkspaceWriteFields,
+  signal?: AbortSignal
+): Promise<Workspace> {
+  const res = await requestTyped(
+    {
+      method: 'PATCH',
+      path: `/workspaces/${encodeURIComponent(id)}`,
+      body: workspaceWriteBody(input),
+      signal,
+    },
+    workspaceEnvelopeSchema
+  );
+  return res.data;
+}
+
+/**
+ * `DELETE /api/v1/workspaces/{id}` — **Management key required.** Irreversible.
+ *
+ * `confirm_default_workspace_deletion` must be sent to delete the account's
+ * **default** workspace, and the route answers 400 without it. It is a
+ * required parameter for that case rather than a convenience, so the caller
+ * has to state that the user confirmed it.
+ */
+export async function deleteWorkspace(
+  id: string,
+  params: { isDefault?: boolean } = {},
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await request({
+    method: 'DELETE',
+    path: `/workspaces/${encodeURIComponent(id)}`,
+    query: { confirm_default_workspace_deletion: params.isDefault ? 'true' : undefined },
+    signal,
+  });
+  const parsed = deleteWorkspaceResponseSchema.safeParse(res);
+  if (!parsed.success || parsed.data.deleted !== true) {
+    throw new ApiError({
+      kind: 'bad_request',
+      message: 'OpenRouter did not confirm that the workspace was deleted.',
+      remedy: 'Try again. If it persists, delete it at openrouter.ai.',
+    });
+  }
+}
+
+/** Adds members to a workspace. Answers the resulting roster, not a count. */
+export async function addWorkspaceMembers(
+  id: string,
+  userIds: string[],
+  signal?: AbortSignal
+): Promise<{ addedCount: number; data: OrganizationMember[] }> {
+  const res = await requestTyped(
+    {
+      method: 'POST',
+      path: `/workspaces/${encodeURIComponent(id)}/members/add`,
+      body: { user_ids: userIds },
+      signal,
+    },
+    workspaceMemberMutationSchema
+  );
+  return { addedCount: res.added_count, data: res.data ?? [] };
+}
+
+/** Removes members from a workspace. Irreversible; answers a count only. */
+export async function removeWorkspaceMembers(
+  id: string,
+  userIds: string[],
+  signal?: AbortSignal
+): Promise<number> {
+  const res = await requestTyped(
+    {
+      method: 'POST',
+      path: `/workspaces/${encodeURIComponent(id)}/members/remove`,
+      body: { user_ids: userIds },
+    },
+    workspaceMemberRemovalSchema
+  );
+  return res.removed_count;
 }
 
 /**
@@ -545,7 +802,7 @@ export async function fetchWorkspaceBudgets(
 /** `PUT` the cap for one reset interval. `limit_usd` 0 clears it. */
 export async function upsertWorkspaceBudget(
   workspaceId: string,
-  interval: 'daily' | 'weekly' | 'monthly',
+  interval: BudgetInterval,
   limitUsd: number,
   signal?: AbortSignal
 ): Promise<WorkspaceBudget> {
@@ -559,6 +816,365 @@ export async function upsertWorkspaceBudget(
     workspaceBudgetEnvelopeSchema
   );
   return res.data;
+}
+
+/**
+ * `GET /api/v1/workspaces/{workspace_ref}/budgets/{interval}` — **Management
+ * key required.**
+ *
+ * Distinct from the `PUT` above: the path `interval` accepts a **lifetime**
+ * budget (`reset_interval: null` on the record), which the upsert route
+ * cannot create. Reading one therefore needs its own call, and `0` here means
+ * "no cap at this interval" rather than a zero-dollar cap.
+ */
+export async function fetchWorkspaceBudget(
+  workspaceId: string,
+  interval: BudgetInterval,
+  signal?: AbortSignal
+): Promise<WorkspaceBudget> {
+  const res = await requestTyped(
+    { path: `/workspaces/${encodeURIComponent(workspaceId)}/budgets/${interval}`, signal },
+    workspaceBudgetEnvelopeSchema
+  );
+  return res.data;
+}
+
+/** `DELETE` the cap for one interval. Irreversible. Answers `{ deleted: true }`. */
+export async function deleteWorkspaceBudget(
+  workspaceId: string,
+  interval: BudgetInterval,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await request({
+    method: 'DELETE',
+    path: `/workspaces/${encodeURIComponent(workspaceId)}/budgets/${interval}`,
+    signal,
+  });
+  const parsed = deleteBudgetResponseSchema.safeParse(res);
+  if (!parsed.success || parsed.data.deleted !== true) {
+    throw new ApiError({
+      kind: 'bad_request',
+      message: 'OpenRouter did not confirm that the budget was removed.',
+      remedy: 'Try again. If it persists, edit the workspace at openrouter.ai.',
+    });
+  }
+}
+
+/**
+ * `GET /api/v1/workspaces/{id}/members` — **Management key required.**
+ *
+ * The per-workspace roster, which is a different list from
+ * `GET /api/v1/organization/members`: a workspace can hold a subset of the
+ * organization. `total_count` is honoured here (unlike `/keys`, which is
+ * offset-only), so the page is known to be a page and not the whole list.
+ */
+export async function fetchWorkspaceMembers(
+  workspaceId: string,
+  params: { offset?: number; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<{ data: OrganizationMember[]; totalCount: number | null }> {
+  const res = await requestTyped(
+    {
+      path: `/workspaces/${encodeURIComponent(workspaceId)}/members`,
+      query: { offset: params.offset, limit: params.limit },
+      signal,
+    },
+    memberListSchema
+  );
+  return { data: res.data, totalCount: res.total_count };
+}
+
+/* ----------------------------------------------------------- guardrails -- */
+
+/**
+ * `GET /api/v1/guardrails` — **Management key required.**
+ *
+ * A guardrail is the account's policy layer: it restricts which models,
+ * providers and data regions a set of keys may reach, and can cap their spend.
+ * This is the closest OpenRouter has to a hard containment boundary, so it is
+ * the surface that makes this app a control panel rather than a dashboard.
+ */
+export async function fetchGuardrails(
+  params: { offset?: number; limit?: number; workspaceId?: string } = {},
+  signal?: AbortSignal
+): Promise<{ data: Guardrail[]; totalCount: number }> {
+  const res = await requestTyped(
+    {
+      path: '/guardrails',
+      query: {
+        offset: params.offset,
+        limit: params.limit,
+        workspace_id: params.workspaceId,
+      },
+      signal,
+    },
+    guardrailListSchema
+  );
+  return { data: res.data ?? [], totalCount: res.total_count };
+}
+
+/** `GET /api/v1/guardrails/{id}` — **Management key required.** */
+export async function fetchGuardrail(id: string, signal?: AbortSignal): Promise<Guardrail> {
+  const res = await requestTyped(
+    { path: `/guardrails/${encodeURIComponent(id)}`, signal },
+    guardrailEnvelopeSchema
+  );
+  return res.data;
+}
+
+/**
+ * `POST` / `PATCH` body for a guardrail. The two routes take the same field
+ * set, so one field type covers both; `name` is required on create and
+ * optional on update, which the two input types express rather than a
+ * nullable `name`.
+ */
+export interface GuardrailWriteFields {
+  description?: string | null;
+  workspace_id?: string | null;
+  /** USD cap. `null` means uncapped, as it does for a key or a workspace. */
+  limit_usd?: number | null;
+  reset_interval?: 'daily' | 'weekly' | 'monthly' | null;
+  include_byok_in_budgets?: boolean;
+  /**
+   * `allowed_*` is an allow-list and `ignored_*` a deny-list. `null` inherits
+   * OpenRouter's default; `[]` permits nothing. The two are different facts, so
+   * both are representable and the UI must not collapse one into the other.
+   */
+  allowed_models?: string[] | null;
+  ignored_models?: string[] | null;
+  allowed_providers?: string[] | null;
+  ignored_providers?: string[] | null;
+  allowed_data_regions?: GuardrailDataRegion[] | null;
+  /** Master zero-data-retention switch, plus its per-provider overrides. */
+  enforce_zdr?: boolean | null;
+  enforce_zdr_openai?: boolean | null;
+  enforce_zdr_anthropic?: boolean | null;
+  enforce_zdr_google?: boolean | null;
+  enforce_zdr_xai?: boolean | null;
+  enforce_zdr_other?: boolean | null;
+  enable_free_model_training?: boolean | null;
+  enable_paid_model_training?: boolean | null;
+  enable_free_model_publication?: boolean | null;
+  content_filters?: { pattern: string; action: ContentFilterAction; label?: string | null }[];
+  content_filter_builtins?: {
+    slug: ContentFilterBuiltinSlug;
+    action: ContentFilterAction;
+    label?: string | null;
+    scan_scope?: PromptInjectionScanScope | null;
+  }[];
+}
+
+export interface GuardrailCreateInput extends GuardrailWriteFields {
+  name: string;
+}
+
+export interface GuardrailUpdateInput extends GuardrailWriteFields {
+  name?: string;
+}
+
+function guardrailWriteBody(input: GuardrailWriteFields): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (value !== undefined) body[key] = value;
+  }
+  return body;
+}
+
+/** `POST /api/v1/guardrails` — **Management key required.** Not replayed. */
+export async function createGuardrail(
+  input: GuardrailCreateInput,
+  signal?: AbortSignal
+): Promise<Guardrail> {
+  const res = await requestTyped(
+    { method: 'POST', path: '/guardrails', body: guardrailWriteBody(input), signal },
+    guardrailEnvelopeSchema
+  );
+  return res.data;
+}
+
+/** `PATCH /api/v1/guardrails/{id}` — **Management key required.** */
+export async function updateGuardrail(
+  id: string,
+  input: GuardrailUpdateInput,
+  signal?: AbortSignal
+): Promise<Guardrail> {
+  const res = await requestTyped(
+    {
+      method: 'PATCH',
+      path: `/guardrails/${encodeURIComponent(id)}`,
+      body: guardrailWriteBody(input),
+      signal,
+    },
+    guardrailEnvelopeSchema
+  );
+  return res.data;
+}
+
+/** `DELETE /api/v1/guardrails/{id}` — **Management key required.** Irreversible. */
+export async function deleteGuardrail(id: string, signal?: AbortSignal): Promise<void> {
+  const res = await request({
+    method: 'DELETE',
+    path: `/guardrails/${encodeURIComponent(id)}`,
+    signal,
+  });
+  const parsed = deleteGuardrailResponseSchema.safeParse(res);
+  if (!parsed.success || parsed.data.deleted !== true) {
+    throw new ApiError({
+      kind: 'bad_request',
+      message: 'OpenRouter did not confirm that the guardrail was deleted.',
+      remedy: 'Try again. If it persists, delete it at openrouter.ai.',
+    });
+  }
+}
+
+/* ------------------------------------------------ guardrail assignments -- */
+
+/** Every key assignment on the account, across all guardrails. */
+export async function fetchAllKeyAssignments(
+  params: { offset?: number; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<{ data: KeyAssignment[]; totalCount: number }> {
+  const res = await requestTyped(
+    {
+      path: '/guardrails/assignments/keys',
+      query: { offset: params.offset, limit: params.limit },
+      signal,
+    },
+    keyAssignmentListSchema
+  );
+  return { data: res.data ?? [], totalCount: res.total_count };
+}
+
+/** Every member assignment on the account, across all guardrails. */
+export async function fetchAllMemberAssignments(
+  params: { offset?: number; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<{ data: MemberAssignment[]; totalCount: number }> {
+  const res = await requestTyped(
+    {
+      path: '/guardrails/assignments/members',
+      query: { offset: params.offset, limit: params.limit },
+      signal,
+    },
+    memberAssignmentListSchema
+  );
+  return { data: res.data ?? [], totalCount: res.total_count };
+}
+
+export async function fetchGuardrailKeyAssignments(
+  guardrailId: string,
+  params: { offset?: number; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<{ data: KeyAssignment[]; totalCount: number }> {
+  const res = await requestTyped(
+    {
+      path: `/guardrails/${encodeURIComponent(guardrailId)}/assignments/keys`,
+      query: { offset: params.offset, limit: params.limit },
+      signal,
+    },
+    keyAssignmentListSchema
+  );
+  return { data: res.data ?? [], totalCount: res.total_count };
+}
+
+export async function fetchGuardrailMemberAssignments(
+  guardrailId: string,
+  params: { offset?: number; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<{ data: MemberAssignment[]; totalCount: number }> {
+  const res = await requestTyped(
+    {
+      path: `/guardrails/${encodeURIComponent(guardrailId)}/assignments/members`,
+      query: { offset: params.offset, limit: params.limit },
+      signal,
+    },
+    memberAssignmentListSchema
+  );
+  return { data: res.data ?? [], totalCount: res.total_count };
+}
+
+/**
+ * The four assignment writes.
+ *
+ * All four are POST over an id list. Every one is **idempotent** — assigning a
+ * key that already carries the guardrail changes nothing and returns a count
+ * of zero — so the client is told it may retry them. That matters more than it
+ * usually would: an unretried transient failure on an assign leaves the user
+ * unable to tell whether the policy they just turned on is actually in force,
+ * and on a containment control that ambiguity is the expensive direction.
+ * `assigned_count` / `unassigned_count` is the server's own word on what
+ * changed, so the UI reports that rather than a locally computed guess.
+ */
+export async function assignKeysToGuardrail(
+  guardrailId: string,
+  keyHashes: string[],
+  signal?: AbortSignal
+): Promise<number> {
+  const res = await requestTyped(
+    {
+      method: 'POST',
+      path: `/guardrails/${encodeURIComponent(guardrailId)}/assignments/keys`,
+      body: { key_hashes: keyHashes },
+      signal,
+      idempotent: true,
+    },
+    assignedCountSchema
+  );
+  return res.assigned_count;
+}
+
+export async function unassignKeysFromGuardrail(
+  guardrailId: string,
+  keyHashes: string[],
+  signal?: AbortSignal
+): Promise<number> {
+  const res = await requestTyped(
+    {
+      method: 'POST',
+      path: `/guardrails/${encodeURIComponent(guardrailId)}/assignments/keys/remove`,
+      body: { key_hashes: keyHashes },
+      signal,
+      idempotent: true,
+    },
+    unassignedCountSchema
+  );
+  return res.unassigned_count;
+}
+
+export async function assignMembersToGuardrail(
+  guardrailId: string,
+  memberUserIds: string[],
+  signal?: AbortSignal
+): Promise<number> {
+  const res = await requestTyped(
+    {
+      method: 'POST',
+      path: `/guardrails/${encodeURIComponent(guardrailId)}/assignments/members`,
+      body: { member_user_ids: memberUserIds },
+      signal,
+      idempotent: true,
+    },
+    assignedCountSchema
+  );
+  return res.assigned_count;
+}
+
+export async function unassignMembersFromGuardrail(
+  guardrailId: string,
+  memberUserIds: string[],
+  signal?: AbortSignal
+): Promise<number> {
+  const res = await requestTyped(
+    {
+      method: 'POST',
+      path: `/guardrails/${encodeURIComponent(guardrailId)}/assignments/members/remove`,
+      body: { member_user_ids: memberUserIds },
+      signal,
+      idempotent: true,
+    },
+    unassignedCountSchema
+  );
+  return res.unassigned_count;
 }
 
 /* ----------------------------------------------------------------- oauth -- */

@@ -137,6 +137,15 @@ export const apiKeySchema = z.looseObject({
   usage_daily: numeric,
   usage_weekly: numeric,
   usage_monthly: numeric,
+  // Required on the `/keys` record, and distinct from the `usage*` above: this
+  // is the spend served with the user's *own* upstream provider keys (BYOK).
+  // `/key` reports the same four figures and the key detail screen already
+  // renders the `usage*` set, so leaving these out is what made a BYOK-heavy
+  // key read as if it had spent nothing.
+  byok_usage: numeric,
+  byok_usage_daily: numeric,
+  byok_usage_weekly: numeric,
+  byok_usage_monthly: numeric,
   is_free_tier: z.boolean().nullish(),
   is_provisioning_key: z.boolean().nullish(),
   is_management_key: z.boolean().nullish(),
@@ -517,6 +526,18 @@ export const organizationMemberListSchema = envelope(z.array(organizationMemberS
   })
 );
 
+/**
+ * The same roster shape for `GET /workspaces/{id}/members`, where
+ * `total_count` is always present. Kept separate from the `.or()` above
+ * because that union narrows to whichever branch matched and drops the
+ * sibling field, which is why the members screen can only report the count
+ * the page happened to return.
+ */
+export const memberListSchema = z.looseObject({
+  data: z.array(organizationMemberSchema),
+  total_count: numeric,
+});
+
 /* ------------------------------------------------------------------ byok -- */
 
 /**
@@ -598,6 +619,28 @@ export const workspaceListSchema = z.looseObject({
 });
 
 /**
+ * `POST` and `PATCH /api/v1/workspaces` accept the same field set. Neither
+ * route can change `include_byok_in_budgets`: it is **required** on the write
+ * body but absent from the spec's property list, so it is deliberately left
+ * out of both input types rather than sent as an unvalidated extra.
+ */
+export interface WorkspaceWriteFields {
+  name?: string;
+  slug?: string;
+  description?: string | null;
+  default_text_model?: string | null;
+  default_image_model?: string | null;
+  default_provider_sort?: string | null;
+  disabled_server_tools?: string[] | null;
+  io_logging_sampling_rate?: number | null;
+  is_observability_io_logging_enabled?: boolean;
+  is_observability_broadcast_enabled?: boolean;
+  is_data_discount_logging_enabled?: boolean;
+  /** Note the spelling: `ids`, not `api_key_ids`, on the write body. */
+  io_logging_api_key_ids?: number[] | null;
+}
+
+/**
  * A per-workspace spend cap. This is the closest thing OpenRouter has to a
  * budget, and it is the answer to "what happens if something goes wrong in this
  * workspace" — the same question the per-key cap answers elsewhere in the app.
@@ -616,6 +659,148 @@ export const workspaceBudgetListSchema = z.array(workspaceBudgetSchema);
 
 /** The budgets route is a bare array, but a single upsert wraps in `{ data }`. */
 export const workspaceBudgetEnvelopeSchema = envelope(workspaceBudgetSchema);
+
+/** `GET`/`PATCH`/`DELETE` on one workspace all answer `{ data: Workspace }` or `{ deleted: true }`. */
+export const workspaceEnvelopeSchema = envelope(workspaceSchema);
+export const deleteWorkspaceResponseSchema = z.looseObject({ deleted: z.literal(true) });
+
+/** `POST /workspaces/{id}/members/add` answers the roster it produced. */
+export const workspaceMemberMutationSchema = z.looseObject({
+  added_count: numericRequired,
+  data: z.array(organizationMemberSchema).nullish(),
+});
+
+/** `POST /workspaces/{id}/members/remove` answers a count only. */
+export const workspaceMemberRemovalSchema = z.looseObject({ removed_count: numericRequired });
+
+/* ----------------------------------------------------------- guardrails -- */
+
+/**
+ * `/guardrails` is a policy surface: a guardrail restricts which models,
+ * providers and data regions a set of keys may use, and can cap spend. Every
+ * enum below is a **closed** set in the spec with no
+ * `x-speakeasy-unknown-values: allow`, so a closed `z.enum` is correct here and
+ * a new server value should fail loudly rather than render as a bare string.
+ */
+export const guardrailDataRegionSchema = z.enum(['global', 'europe', 'us']);
+export const contentFilterActionSchema = z.enum(['redact', 'block', 'flag']);
+export const promptInjectionScanScopeSchema = z.enum(['user_only', 'all_messages']);
+export const contentFilterBuiltinSlugSchema = z.enum([
+  'email',
+  'phone',
+  'ssn',
+  'credit-card',
+  'ip-address',
+  'secrets',
+  'person-name',
+  'address',
+  'regex-prompt-injection',
+]);
+
+export const contentFilterBuiltinEntrySchema = z.looseObject({
+  slug: contentFilterBuiltinSlugSchema,
+  action: contentFilterActionSchema,
+  label: strOrNull,
+  scan_scope: promptInjectionScanScopeSchema.nullish(),
+});
+
+export const contentFilterEntrySchema = z.looseObject({
+  pattern: z.string(),
+  action: contentFilterActionSchema,
+  label: strOrNull,
+});
+
+export const guardrailSchema = z.looseObject({
+  id: z.string(),
+  name: z.string(),
+  description: strOrNull,
+  /** Null means the guardrail is account-wide rather than workspace-scoped. */
+  workspace_id: strOrNull,
+  limit_usd: numeric,
+  reset_interval: z.enum(['daily', 'weekly', 'monthly']).nullish(),
+  include_byok_in_budgets: z.boolean().nullish(),
+  /**
+   * `allowed_*` is an allow-list and `ignored_*` is a deny-list. Both are
+   * nullable, and null is *not* the same as an empty array: null inherits
+   * OpenRouter's default (everything permitted), while `[]` permits nothing.
+   */
+  allowed_models: z.array(z.string()).nullish(),
+  ignored_models: z.array(z.string()).nullish(),
+  allowed_providers: z.array(z.string()).nullish(),
+  ignored_providers: z.array(z.string()).nullish(),
+  allowed_data_regions: z.array(guardrailDataRegionSchema).nullish(),
+  /** Master ZDR switch, plus the per-provider overrides it can be split into. */
+  enforce_zdr: z.boolean().nullish(),
+  enforce_zdr_openai: z.boolean().nullish(),
+  enforce_zdr_anthropic: z.boolean().nullish(),
+  enforce_zdr_google: z.boolean().nullish(),
+  enforce_zdr_xai: z.boolean().nullish(),
+  enforce_zdr_other: z.boolean().nullish(),
+  /**
+   * Training flags. These decide whether prompts may be used for training,
+   * which is a privacy control rather than a performance one, so each is
+   * nullable (unset) rather than a default-off boolean.
+   */
+  enable_free_model_training: z.boolean().nullish(),
+  enable_paid_model_training: z.boolean().nullish(),
+  enable_free_model_publication: z.boolean().nullish(),
+  content_filters: z.array(contentFilterEntrySchema).nullish(),
+  content_filter_builtins: z.array(contentFilterBuiltinEntrySchema).nullish(),
+  created_at: strOrNull,
+  updated_at: strOrNull,
+});
+
+export const guardrailListSchema = z.looseObject({
+  data: z.array(guardrailSchema).nullish(),
+  total_count: numericRequired,
+});
+
+export const guardrailEnvelopeSchema = envelope(guardrailSchema);
+export const deleteGuardrailResponseSchema = z.looseObject({ deleted: z.literal(true) });
+
+/**
+ * The four assignment writes answer a count and nothing else. Required and
+ * numeric, so they go through the helper that refuses to invent a 0 — a
+ * silently-zeroed count would report "assigned 0 keys" for a policy that is in
+ * fact in force.
+ */
+export const assignedCountSchema = z.looseObject({ assigned_count: numericRequired });
+export const unassignedCountSchema = z.looseObject({ unassigned_count: numericRequired });
+
+/**
+ * Which keys a guardrail governs. The read side denormalises the key's own
+ * `name`/`label` onto the assignment, so a list of assignments is readable
+ * without a second call to `/keys`.
+ */
+export const keyAssignmentSchema = z.looseObject({
+  id: strOrNull,
+  guardrail_id: strOrNull,
+  key_hash: z.string(),
+  key_name: strOrNull,
+  key_label: strOrNull,
+  assigned_by: strOrNull,
+  created_at: strOrNull,
+});
+
+/** Which members a guardrail governs. Carries the org id, unlike the key form. */
+export const memberAssignmentSchema = z.looseObject({
+  id: strOrNull,
+  guardrail_id: strOrNull,
+  user_id: z.string(),
+  organization_id: strOrNull,
+  assigned_by: strOrNull,
+  created_at: strOrNull,
+});
+
+export const keyAssignmentListSchema = z.looseObject({
+  data: z.array(keyAssignmentSchema).nullish(),
+  total_count: numericRequired,
+});
+
+export const memberAssignmentListSchema = z.looseObject({
+  data: z.array(memberAssignmentSchema).nullish(),
+  total_count: numericRequired,
+});
 
 /* ---------------------------------------------------------- /generation -- */
 
@@ -737,6 +922,14 @@ export const generationContentSchema = envelope(
 /** `DELETE /api/v1/keys/{hash}` — the whole body is `{ deleted: true }`. */
 export const deleteKeyResponseSchema = z.looseObject({ deleted: z.literal(true) });
 
+/**
+ * `DELETE /api/v1/workspaces/{ref}/budgets/{interval}` — same confirmation
+ * shape as a key deletion, and asserted the same positive way: only an
+ * explicit `true` counts as a removal, so a 2xx with an unexpected body is
+ * surfaced rather than reported as a budget the user believes they cleared.
+ */
+export const deleteBudgetResponseSchema = z.looseObject({ deleted: z.literal(true) });
+
 /* ----------------------------------------------------------------- oauth -- */
 
 /**
@@ -778,6 +971,13 @@ export type OrganizationMember = z.infer<typeof organizationMemberSchema>;
 export type ByokCredential = z.infer<typeof byokCredentialSchema>;
 export type Workspace = z.infer<typeof workspaceSchema>;
 export type WorkspaceBudget = z.infer<typeof workspaceBudgetSchema>;
+export type Guardrail = z.infer<typeof guardrailSchema>;
+export type KeyAssignment = z.infer<typeof keyAssignmentSchema>;
+export type MemberAssignment = z.infer<typeof memberAssignmentSchema>;
+export type ContentFilterBuiltinSlug = z.infer<typeof contentFilterBuiltinSlugSchema>;
+export type ContentFilterAction = z.infer<typeof contentFilterActionSchema>;
+export type PromptInjectionScanScope = z.infer<typeof promptInjectionScanScopeSchema>;
+export type GuardrailDataRegion = z.infer<typeof guardrailDataRegionSchema>;
 export type Generation = z.infer<typeof generationSchema>['data'];
 export type GenerationContent = z.infer<typeof generationContentSchema>['data'];
 export type OAuthExchange = { key: string; user_id?: string | null };
