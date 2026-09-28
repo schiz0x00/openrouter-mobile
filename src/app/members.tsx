@@ -65,8 +65,13 @@ const NO_ROLE = 'Role not reported';
  * not, in any combination. The chain below always ends in a real string — a
  * name, the email's local part, or a neutral label — because a list of blank
  * rows is indistinguishable from a failed render.
+ *
+ * Exported because a member is named in two places: on this roster, and in the
+ * guardrail assignment picker, which draws from the same records. Two copies of
+ * a fallback chain is how the same person comes to read as "Jane Doe" on one
+ * screen and "jane.doe" on the other.
  */
-function memberName(member: OrganizationMember): string {
+export function memberName(member: OrganizationMember): string {
   const full = [member.first_name, member.last_name]
     .map((part) => part?.trim() ?? '')
     .filter(Boolean)
