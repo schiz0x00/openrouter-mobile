@@ -88,6 +88,10 @@ full dataset.
 | One generation by id | `/generation/[id]` | **Yes** | **Yes** | No — shows a "connect an account" panel; the record is per-key data |
 | Model detail | `/model/[id]` | **Yes** | **Yes** | **Yes** |
 | Key detail | `/key/[hash]` | **No** | **Yes** | No |
+| Bring-your-own-key | `/byok` | **No** | List / create / edit / delete | No |
+| Workspaces + spend caps | `/workspaces` | **No** | List, edit, delete; set or clear a cap | No |
+| Organization members | `/members` | **No** | Read-only | No |
+| Guardrails | `/guardrails` | **No** | List / create / edit / delete; assign keys and members | No |
 
 Endpoint-level detail, in case App Review needs it:
 
@@ -101,6 +105,13 @@ Endpoint-level detail, in case App Review needs it:
 | `GET /activity` | **403** | Yes |
 | `POST /analytics/query` | **403** | Yes |
 | `GET`/`POST`/`PATCH`/`DELETE /keys` | **403** | Yes |
+| `GET`/`POST`/`PATCH`/`DELETE /byok[/{id}]` | **403** | Yes |
+| `GET`/`POST`/`PATCH`/`DELETE /workspaces[/{id}]` | **403** | Yes |
+| `GET`/`PUT`/`DELETE /workspaces/{ref}/budgets[/{interval}]` | **403** | Yes |
+| `GET`/`POST` workspace members | **403** | Yes |
+| `GET`/`POST`/`PATCH`/`DELETE /guardrails[/{id}]` | **403** | Yes |
+| `GET`/`POST` guardrail assignments | **403** | Yes |
+| `GET /organization/members` | **403** | Yes |
 
 **A regular key cannot read the account balance.** The app is built around that, and every
 screen that needs balance data says so plainly rather than rendering an error or an empty
@@ -126,6 +137,23 @@ or review note in this submission claims otherwise.
 4. Settings → Disconnect. Key removed from the keychain, cached account data cleared,
    app returns to Connect.
 5. Repeat with a Management key to see the analytics and key-management surfaces.
+
+**Account-administration walkthrough (Management key, no spend required).** Settings →
+ORGANIZATION lists the four account-admin surfaces, each gated on its own capability so a
+regular key sees a stated reason rather than a 403:
+
+- **Workspaces and budgets** — read each workspace's default model, provider order and logging
+  flags, and set or clear its daily / weekly / monthly spend cap.
+- **Bring-your-own-key** — list, add, edit and remove upstream provider credentials. The raw
+  provider key is encrypted at rest by OpenRouter and never returned, so there is no reveal-once
+  step and the app only ever displays a masked label.
+- **Organization members** — read-only. Membership is changed in OpenRouter or via workspace
+  member management, so this screen has no write control that could not work.
+- **Guardrails** — create, edit and delete policy, and assign keys and members to it. A
+  guardrail restricts which models, providers and data regions a set of keys may reach, and can
+  enforce zero-data-retention. **OpenRouter enforces it; the app only writes the policy.** A
+  guardrail with no assignments is inert, and the app says so on the card rather than implying
+  it is active.
 
 ---
 

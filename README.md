@@ -80,12 +80,15 @@ Also load-bearing: `usage` on a generation is the authoritative charge, `cost_de
 diagnostic only, and `reasoning_tokens` is a **subset of** `completion_tokens` — so it is never
 added on top.
 
-**Three more capabilities are Management-key-only** and live behind an Organization section in
-Settings: BYOK provider credentials, workspaces and their per-workspace spending caps, and
-organization members. The workspace budget is the closest thing OpenRouter has to a cap, and is
-the same blast-radius control the per-key spend cap provides. BYOK differs from account keys in one
-way that matters: the raw provider key is encrypted at rest and is **never** returned by any route,
-so there is no reveal-once moment — the app can only ever show a masked label.
+**Four more capabilities are Management-key-only** and live behind an Organization section in
+Settings: BYOK provider credentials, workspaces (and their per-workspace spending caps and
+membership), organization members, and **guardrails**. A guardrail is the only surface in this API
+that can *refuse* a request rather than merely charge for it: it restricts which models, providers
+and data regions a set of keys may reach, can enforce zero-data-retention, and is assigned to
+specific keys and members. Where a spend cap limits damage after it happens, a guardrail is the
+only containment boundary OpenRouter offers. BYOK differs from account keys in one way that
+matters: the raw provider key is encrypted at rest and is **never** returned by any route, so there
+is no reveal-once moment — the app can only ever show a masked label.
 
 See [`docs/RESEARCH-SPEC.md`](docs/RESEARCH-SPEC.md) for the full endpoint table, the analytics data
 model with exact field paths, and the credential model. The per-topic research is in `docs/research/`.
@@ -106,7 +109,8 @@ src/
 │   ├── activity.tsx          30-day aggregate + generation-id lookup
 │   ├── byok.tsx              upstream provider credentials (write-only keys)
 │   ├── workspaces.tsx        workspace scopes and their spending caps
-│   └── members.tsx           organization members
+│   ├── members.tsx           organization members
+│   └── guardrails.tsx        policy: model/provider/region restrictions, ZDR, assignments
 ├── components/
 │   ├── ui/                   Text, Surface, GlassSurface, Button, ListRow, Segmented,
 │   │                         Stat, ProgressMeter, Chip, Skeletons, Empty/Error/Gated
@@ -142,6 +146,13 @@ tests are where the interesting decisions are pinned — sub-cent costs that mus
   after a swap.
 - **Retries skip 401/403/404.** They cannot succeed on a repeat and would burn the user's rate limit
   for an identical answer.
+- **A null allow-list and an empty one are different facts.** `allowed_models: null` inherits
+  OpenRouter's default (everything permitted); `[]` permits nothing. Collapsing either into the
+  other would turn a lockdown into an open door, so the guardrail screen renders all three states
+  — inherited, empty, and an explicit list — separately.
+- **A guardrail with no assignments governs nothing.** That is a different policy from one that
+  governs every key, so the list never shows a policy without also showing the server-reported
+  count of what it applies to.
 
 ### Colour
 
@@ -163,6 +174,9 @@ pnpm test        # jest-expo + @testing-library/react-native
 pnpm validate    # all of the above, plus a format check
 pnpm build:web   # static export, the closest thing to a build check on a headless box
 ```
+
+`npx expo install --check` reports **"Dependencies are up to date"**; every dependency is pinned to
+the version SDK 57 expects.
 
 `src/testing/toolchain.smoke.test.tsx` pins the three toolchain behaviours the rest of the suite
 depends on — RNTL 14's async `render`, expo-router's `renderRouter`, and react-native-svg
