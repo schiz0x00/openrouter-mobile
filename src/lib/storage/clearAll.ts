@@ -105,12 +105,18 @@ export interface ClearAllResult {
   cacheCleared: boolean;
   /** AsyncStorage keys this call removed, sorted. */
   storageKeysRemoved: string[];
-  /** Queries that were in flight and got cancelled. */
-  queriesCancelled: number;
   /** Entries dropped from the query cache. */
   queriesDiscarded: number;
   /** Entries dropped from the mutation cache — e.g. a just-created API key. */
   mutationsDiscarded: number;
+  /**
+   * Cached responses present when the wipe started, and therefore the number
+   * the cancellation *could* have applied to. `cancelQueries` returns the
+   * number of queries it actually reverted, and the app keeps no observer for
+   * that, so this is a ceiling rather than a count. Never rendered: the wipe
+   * report is about what was *removed*, which `queriesDiscarded` measures.
+   */
+  queriesInCacheAtStart: number;
   /** One human-readable line per failure. Empty when `ok` is true. */
   errors: string[];
 }
@@ -141,10 +147,10 @@ export async function clearAllLocalData(
   const storageBaseline = await readStorageKeys(errors);
 
   // 1. Stop in-flight requests first — see "Ordering is load-bearing" above.
-  let queriesCancelled = 0;
+  let queriesInCacheAtStart = 0;
   if (queryClient) {
     try {
-      queriesCancelled = queryClient.getQueryCache?.().getAll().length ?? 0;
+      queriesInCacheAtStart = queryClient.getQueryCache?.().getAll().length ?? 0;
       await queryClient.cancelQueries();
     } catch (err) {
       errors.push(describe('Could not cancel in-flight requests', err));
@@ -193,7 +199,7 @@ export async function clearAllLocalData(
     keychainCleared,
     cacheCleared,
     storageKeysRemoved,
-    queriesCancelled,
+    queriesInCacheAtStart,
     queriesDiscarded,
     mutationsDiscarded,
     errors,

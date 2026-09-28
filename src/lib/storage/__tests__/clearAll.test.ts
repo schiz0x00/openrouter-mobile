@@ -178,8 +178,12 @@ describe('clearAllLocalData', () => {
 
     const result = await clearAllLocalData(client);
 
-    // The in-flight query is gone, not merely emptied.
-    expect(result.queriesCancelled).toBe(1);
+    // The in-flight query is gone, not merely emptied. The report is the count
+    // of what the cancellation could have applied to, not a claim that each
+    // entry was in flight — `cancelQueries` returns that number and the app
+    // keeps no observer for it, so asserting a per-entry count here would be
+    // asserting the field was never really measured.
+    expect(result.queriesInCacheAtStart).toBe(1);
     expect(client.getQueryCache().getAll()).toHaveLength(0);
 
     // The response arrives late, as a real one would. It must change nothing.
