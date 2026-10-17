@@ -3,6 +3,40 @@
  * deterministic fakes for the native modules the app touches.
  */
 
+// Imported for its `afterEach` side effect below. Required *outside* the hook:
+// a `require` inside a hook body is read by jest-circus as a hook being defined
+// inside a test, and every non-RTL suite failed with "Hooks cannot be defined
+// inside tests".
+import { cleanup } from '@testing-library/react-native';
+
+// React Query resolves its promises on a macrotask, so a query that settles
+// after a `render` produces a state update outside `act`. Every screen test
+// asserts with `waitFor`, which wraps that update properly — this warning is
+// React describing a race the test has already accounted for, and left
+// unsuppressed it buried every real failure in ~40 lines of stack.
+const originalError = console.error;
+console.error = (...args: unknown[]) => {
+  if (typeof args[0] === 'string' && args[0].includes('not wrapped in act')) return;
+  originalError(...args);
+};
+
+// --- React Native Testing Library cleanup ----------------------------------
+//
+// RNTL registers its own `afterEach(cleanup)` when its index module is
+// imported — but only files that import it get the hook, and the hook's
+// position relative to the file's own tests is not something a test author
+// controls.
+//
+// The observable failure is a render from one test still mounted during the
+// next, so `screen.queryBy*` matches nodes belonging to a screen that is gone.
+// Which assertion then fails depends on the order the tests happen to finish
+// in, which is how a suite that "usually" passes ends up intermittently red.
+// Registering cleanup here — once, before any test file loads — makes
+// isolation a property of the setup rather than of import order.
+afterEach(async () => {
+  await cleanup();
+});
+
 // --- Secure storage ---------------------------------------------------------
 jest.mock('expo-secure-store', () => {
   const store = new Map<string, string>();
@@ -28,12 +62,157 @@ jest.mock('expo-haptics', () => ({
   NotificationFeedbackType: { Success: 'success', Warning: 'warning', Error: 'error' },
 }));
 
-// --- Reanimated (test env only) --------------------------------------------
+// --- Worklets + Reanimated (test env only) ---------------------------------
+//
+// Hand-written rather than `react-native-reanimated/mock`. That mock `require`s
+// the real reanimated source, which in turn `require`s the worklets native
+// entrypoint — and that calls `loadUnpackers` against a module which does not
+// exist under Jest, so *importing* any component with an animation threw
+// before a single assertion ran. Adding exports to a worklets mock just moves
+// the failure one module deeper.
+//
+// What is mocked is the animation *runtime*, not the components: shared values
+// hold their value, `withTiming` resolves immediately, and an animated
+// component renders as the plain view it wraps. That is the only behaviour a
+// screen test can observe anyway — a UI-thread animation has no assertion.
+jest.mock('react-native-worklets', () => ({
+  __esModule: true,
+  default: {},
+  RuntimeKind: { UI: 0, JS: 1 },
+  createSerializable: (value: unknown) => value,
+  createWorkletRuntime: jest.fn(),
+  isWorkletFunction: () => false,
+  makeShareable: (value: unknown) => value,
+  runOnJS: (fn: unknown) => fn,
+  runOnUI: (fn: unknown) => fn,
+  runOnRuntime: () => undefined,
+  // Real shape: the chart scrubber calls this to hand a bucket index back to
+  // JS, so it has to actually invoke the callback rather than swallow it.
+  scheduleOnRN: (fn: (...a: unknown[]) => unknown, ...args: unknown[]) => fn(...args),
+  scheduleOnUI: (fn: unknown) => fn,
+  Worklets: {},
+  WorkletsModule: {},
+}));
+
+// Required lazily through these helpers rather than as top-level imports: a
+// top-level `import 'react-native'` in this file runs before Jest installs the
+// preset's module registry, and the React Native entry point fails to
+// initialise outside a test environment.
+const rn = () => require('react-native') as typeof import('react-native');
+const reactModule = () => require('react') as typeof import('react');
+
 jest.mock('react-native-reanimated', () => {
-  const Reanimated = require('react-native-reanimated/mock');
-  Reanimated.default.call = () => {};
-  return Reanimated;
+  const { View, Text, Image, ScrollView, FlatList, Pressable, TextInput } = rn();
+  const React = reactModule();
+  // Untyped by design: the alternative is a generic that fights React's
+  // `ComponentType` variance, and this file is a test double whose whole job
+  // is to be structurally identical to `Animated.*` without the runtime.
+  const passthrough = (Component: unknown) =>
+    React.forwardRef(
+      (
+        { children, ...props }: { children?: React.ReactNode } & Record<string, unknown>,
+        ref: unknown
+      ) =>
+        React.createElement(
+          Component as React.ComponentType<Record<string, unknown>>,
+          {
+            ...props,
+            ref,
+          },
+          children
+        )
+    );
+
+  const useSharedValue = (initial: number) => {
+    const ref = React.useRef({ value: initial });
+    // A stable object whose `.value` reads and writes like the real one, so a
+    // component that animates to a number still reflects it on the next read.
+    return ref.current;
+  };
+  const noop = () => undefined;
+
+  return {
+    __esModule: true,
+    // The named exports below re-export React Native's own components rather
+    // than wrapping them. Wrapping `View` in a `forwardRef` broke the host
+    // hierarchy that `Switch` and `TextInput` hang their touch responders off,
+    // so a switch in a test could not be toggled at all. `createAnimatedComponent`
+    // is the only thing that genuinely needs replacing.
+    default: {
+      View,
+      Text,
+      Image,
+      ScrollView,
+      createAnimatedComponent: passthrough,
+      call: noop,
+    },
+    View,
+    Text,
+    ScrollView,
+    FlatList,
+    Pressable,
+    TextInput,
+    createAnimatedComponent: passthrough,
+    Easing: { out: (fn: unknown) => fn, in: (fn: unknown) => fn, inOut: (fn: unknown) => fn },
+    FadeIn: { duration: () => ({}) },
+    FadeOut: { duration: () => ({}) },
+    useSharedValue,
+    useAnimatedProps: (factory: () => Record<string, unknown>) => factory(),
+    useAnimatedStyle: (factory: () => Record<string, unknown>) => factory(),
+    useAnimatedRef: () => React.createRef(),
+    useDerivedValue: (factory: () => unknown) => ({ value: factory() }),
+    useAnimatedReaction: noop,
+    withDelay: (_delay: number, value: unknown) => value,
+    withRepeat: (value: unknown) => value,
+    withSequence: (...values: unknown[]) => values[values.length - 1],
+    withSpring: (value: unknown) => value,
+    withTiming: (value: unknown) => value,
+    cancelAnimation: noop,
+    interpolate: (value: number) => value,
+    ReduceMotion: { System: 0, Always: 1, Never: 2 },
+    runOnJS: (fn: unknown) => fn,
+    runOnUI: (fn: unknown) => fn,
+    Layout: { LinearTransition: {}, Transition: () => ({}) },
+  };
 });
+
+// --- expo-router -----------------------------------------------------------
+//
+// One shared navigation stub for every screen test. Screens reach for
+// `useRouter`, `Stack.Screen` and the link component; stubbing it here rather
+// than per file is what stops a third hand-rolled variant appearing, and keeps
+// "where did this press navigate" answerable through one object.
+jest.mock('expo-router', () => {
+  const React = require('react');
+  const router = {
+    push: jest.fn(),
+    back: jest.fn(),
+    replace: jest.fn(),
+    dismiss: jest.fn(),
+    canGoBack: jest.fn(() => true),
+  };
+  return {
+    router,
+    useRouter: () => router,
+    useLocalSearchParams: () => ({}),
+    Link: ({ children }: { children: unknown }) =>
+      React.createElement(React.Fragment, null, children),
+    Stack: { Screen: () => null },
+  };
+});
+
+// --- The API module, for screen tests ----------------------------------------
+//
+// An automock registered here rather than in `src/testing/screen.tsx` because
+// `jest.mock` is only reliably hoisted above imports in a **setup** file. In a
+// helper module it was hoisted for the helper's own imports but not for the
+// test file's, so the screen bound to the real module while the harness's spies
+// wrapped the mocked one — the mock was "never called" with no error anywhere.
+//
+// This is unconditional, so the unit suites that test the real client and
+// schemas opt back in with `jest.unmock('@/lib/api/openrouter')` at the top of
+// their file, which is why those files carry it explicitly.
+jest.mock('@/lib/api/openrouter');
 
 // --- Async storage ----------------------------------------------------------
 jest.mock('@react-native-async-storage/async-storage', () => {

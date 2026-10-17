@@ -45,13 +45,7 @@ import {
 
 import { Icon } from '../../components/ui/Icon';
 import { toApiError } from '../../lib/api/errors';
-import {
-  adaptRows,
-  DIMENSIONS,
-  readNumberOrZero,
-  readString,
-  type DimensionName,
-} from '../../lib/analytics/rows';
+import { adaptRows, DIMENSIONS, readNumberOrZero, readString } from '../../lib/analytics/rows';
 import {
   buildRanked,
   buildTimeSeries,
@@ -149,15 +143,6 @@ const RANGE_SEGMENTS = RANGE_OPTIONS.map((r) => ({ value: r.key, label: r.shortL
  * `maxRows={BAR_LIMIT + 1}`.
  */
 const BAR_LIMIT = 8;
-
-/**
- * `/analytics/meta` calls the per-key dimension `api_key_id` — and filters on it
- * take the numeric id or the 64-character hash from `GET /keys`, never the key's
- * display name. `lib/analytics/rows.ts` lists it as `api_key`, which is not a
- * dimension the API knows. The name is widened here rather than edited, so
- * `buildRanked` still reads the same columns.
- */
-const API_KEY_DIMENSION = 'api_key_id' as unknown as DimensionName;
 
 /**
  * OpenRouter caps latency metrics and the per-generation dimensions
@@ -285,6 +270,12 @@ export default function UsageScreen() {
     metrics: [columns.spend, columns.requests, columns.tokens],
     dimensions: [DIMENSIONS.model],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
+    // A ranking, not a series: without a granularity the engine returns one row
+    // per model across the whole window. With one, `limit: 200` is a cap on
+    // (bucket × model) pairs, so a busy account's period total silently
+    // excluded every model that lost a bucket — and the donut's centre figure
+    // is the sum of those rows.
+    granular: false,
     enabled: canQuery && columns.spend.length > 0,
     limit: 200,
   });
@@ -296,6 +287,7 @@ export default function UsageScreen() {
     metrics: [columns.spend, columns.requests],
     dimensions: [DIMENSIONS.provider],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
+    granular: false,
     enabled: canQuery && within31Days && columns.spend.length > 0,
     limit: 100,
   });
@@ -305,8 +297,9 @@ export default function UsageScreen() {
     range,
     timeRange,
     metrics: [columns.spend, columns.requests],
-    dimensions: [API_KEY_DIMENSION],
+    dimensions: [DIMENSIONS.apiKey],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
+    granular: false,
     enabled: canQuery && columns.spend.length > 0,
     limit: 100,
   });
@@ -359,6 +352,13 @@ export default function UsageScreen() {
 
   // The donut needs *every* model so its centre total is the whole range; the
   // bars need a top 8 with the remainder folded into one honest "N more" row.
+  //
+  // "Every" means every model the query returned, and the query asks for 200.
+  // An account with more than 200 models in a window therefore gets a donut
+  // whose centre figure excludes the rest — which is why `truncatedSections`
+  // above is rendered above the whole screen rather than being a footnote,
+  // and why the centre label says "Six models and everything else" rather
+  // than claiming to be the period total.
   const modelItems = useMemo(
     () =>
       buildRanked(modelRows, {
@@ -406,7 +406,7 @@ export default function UsageScreen() {
   const keyBars = useMemo(
     () =>
       buildRanked(keyRows, {
-        dimension: API_KEY_DIMENSION,
+        dimension: DIMENSIONS.apiKey,
         valueColumn: columns.spend,
         limit: BAR_LIMIT,
         collapseRest: true,

@@ -270,13 +270,34 @@ const priceString = z
   });
 
 /**
- * A conditional price: "at or above `min_prompt_tokens` prompt tokens, these
- * rates apply instead". Present on 76 of 458 live models, so ignoring it means
+ * A conditional price. Present on 80 of 464 live models, so ignoring it means
  * showing a long-context request at *half* its real price with no indication
  * that a different rate exists.
+ *
+ * **The condition is not `min_prompt_tokens` alone.** An entry applies when
+ * *all* of its condition fields match, and OpenRouter ships three different
+ * ones: a prompt-token threshold, a `utc_start`/`utc_end` daily clock window
+ * (which may wrap past midnight), and a set of `utc_days`. Verified live
+ * 2026-09-29: 72 entries are threshold-only, but 8 are clock or day-window
+ * entries that carry *no* `min_prompt_tokens` at all.
+ *
+ * `min_prompt_tokens` was declared with `numericRequired`, which rejects a
+ * condition field it does not have. That failed the **entire** 464-row
+ * catalogue, because one model carrying one clock-window override is enough to
+ * fail `GET /models` as a whole — so the Models tab, and every model detail
+ * screen behind it, was a permanent red error state instead of a list. Each
+ * condition is therefore independently optional, and the time-window fields
+ * are captured so a screen can tell "priced by time of day" from "priced by
+ * token count" rather than rendering one row for both.
  */
 const priceOverrideSchema = z.looseObject({
-  min_prompt_tokens: numericRequired,
+  min_prompt_tokens: numeric,
+  /** Inclusive start of a daily UTC window, as an HHMM clock number. */
+  utc_start: numeric,
+  /** Exclusive end; `utc_start > utc_end` means the window wraps midnight. */
+  utc_end: numeric,
+  /** Weekday names, e.g. `["saturday", "sunday"]`. */
+  utc_days: z.array(z.string()).nullish(),
   prompt: priceString,
   completion: priceString,
   request: priceString,
@@ -338,8 +359,16 @@ export const modelSchema = z.looseObject({
   supported_parameters: z.array(z.string()).nullish(),
   default_parameters: z.record(z.string(), z.unknown()).nullish(),
   supported_voices: z.array(z.string()).nullish(),
-  knowledge_cutoff: numeric,
-  expiration_date: numeric,
+  /**
+   * Both are **ISO-8601 date strings** (`"2026-02-16"`), not epoch numbers —
+   * the spec declares `{"type": ["string", "null"]}` and 180 of 464 live
+   * models send a string here. They were declared with the numeric helper,
+   * which turned every one of those into `null`: the knowledge cutoff was
+   * silently dropped from the Capabilities card on every model that reports
+   * one, and the `expiration_date` was unreadable rather than wrong.
+   */
+  knowledge_cutoff: strOrNull,
+  expiration_date: strOrNull,
   links: z.record(z.string(), z.unknown()).nullish(),
   benchmarks: z.record(z.string(), z.unknown()).nullish(),
   reasoning: z
@@ -378,6 +407,30 @@ export const modelListSchema = envelope(z.array(modelSchema));
  * every model-detail load with a parse error.
  */
 export const modelDetailSchema = envelope(modelSchema);
+
+/**
+ * The undocumented endpoint `status` code, shared by both endpoint routes.
+ *
+ * The wire sends an **integer** (0, -2 and -5 all observed live), never the
+ * string the spec's `strOrNull` implied — and `/endpoints/zdr` sends the same
+ * integer, so the two routes are normalised here rather than in two places
+ * that could drift.
+ *
+ * The code is not documented, so this does not assert a meaning for every
+ * value: 0 becomes `live` and negatives become `degraded` (both of which the
+ * model screen's chip already matches on), and anything else stays `null` —
+ * unavailable — rather than rendering a bare "3" as if it were a label.
+ */
+const endpointStatus = z
+  .union([z.string(), z.number()])
+  .nullish()
+  .transform((v) => {
+    if (v === null || v === undefined) return null;
+    if (typeof v === 'string') return v.length > 0 ? v : null;
+    if (v === 0) return 'live';
+    if (v < 0) return 'degraded';
+    return null;
+  });
 
 /**
  * A per-provider endpoint from `/models/{author}/{slug}/endpoints`.
@@ -429,25 +482,7 @@ export const modelEndpointSchema = z.looseObject({
       return v.auto === true || v.required === true || v.function === true;
     }),
   supports_implicit_caching: z.boolean().nullish(),
-  /**
-   * The wire sends an undocumented INTEGER code (0, -2 and -5 all observed
-   * live on 2026-09-28), never the string the spec's `strOrNull` implied.
-   *
-   * The code is not documented, so this does not assert a meaning for every
-   * value: 0 becomes `live` and negatives become `degraded` (both of which the
-   * model screen's chip already matches on), and anything else stays `null` —
-   * unavailable — rather than rendering a bare "3" as if it were a label.
-   */
-  status: z
-    .union([z.string(), z.number()])
-    .nullish()
-    .transform((v) => {
-      if (v === null || v === undefined) return null;
-      if (typeof v === 'string') return v.length > 0 ? v : null;
-      if (v === 0) return 'live';
-      if (v < 0) return 'degraded';
-      return null;
-    }),
+  status: endpointStatus,
   uptime_last_5m: numeric,
   uptime_last_30m: numeric,
   uptime_last_1d: numeric,
@@ -489,7 +524,13 @@ export const providerSchema = z.looseObject({
 
 export const providerListSchema = envelope(z.array(providerSchema));
 
-/** `GET /api/v1/endpoints/zdr` — a flat list of endpoints, one per provider. */
+/**
+ * `GET /api/v1/endpoints/zdr` — a flat list of endpoints, one per provider.
+ *
+ * `status` is the same undocumented integer code `/models/{id}/endpoints`
+ * sends: all 925 rows sampled live on 2026-09-29 carry an integer, none a
+ * string. Declaring `strOrNull` failed every row, and with it the whole list.
+ */
 export const zdrEndpointSchema = z.looseObject({
   id: strOrNull,
   name: strOrNull,
@@ -500,7 +541,7 @@ export const zdrEndpointSchema = z.looseObject({
   context_length: numeric,
   max_completion_tokens: numeric,
   pricing: modelPricingSchema.nullish(),
-  status: strOrNull,
+  status: endpointStatus,
   uptime_last_30m: numeric,
 });
 
@@ -655,9 +696,26 @@ export const workspaceBudgetSchema = z.looseObject({
   updated_at: strOrNull,
 });
 
-export const workspaceBudgetListSchema = z.array(workspaceBudgetSchema);
+/**
+ * `GET /workspaces/{ref}/budgets` answers `{ data: [...], include_byok_in_budgets }`
+ * — the same envelope as every other OpenRouter route, and the same shape the
+ * single-budget upsert returns.
+ *
+ * It was declared as a **bare array**, so every successful read failed to
+ * parse. The Workspaces screen is the one surface whose whole reason for
+ * existing is those cap rows, and a schema that rejects the documented body
+ * means it renders an error where the spend caps belong.
+ *
+ * The bare-array form is still accepted as a second branch: the route has one
+ * documented shape, but a list arriving unwrapped is a parse detail rather
+ * than a reason to show the user an error.
+ */
+export const workspaceBudgetListSchema = z.union([
+  envelope(z.array(workspaceBudgetSchema)),
+  z.array(workspaceBudgetSchema),
+]);
 
-/** The budgets route is a bare array, but a single upsert wraps in `{ data }`. */
+/** The single-budget route: the same envelope, with one budget inside. */
 export const workspaceBudgetEnvelopeSchema = envelope(workspaceBudgetSchema);
 
 /** `GET`/`PATCH`/`DELETE` on one workspace all answer `{ data: Workspace }` or `{ deleted: true }`. */

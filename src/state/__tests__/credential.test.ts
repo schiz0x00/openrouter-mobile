@@ -10,6 +10,7 @@
  */
 
 import { useCredentialStore, setQueryClient } from '../credential';
+import type { ApiError } from '../../lib/api/errors';
 import { clearCredential, loadCredential, saveCredential } from '../../lib/storage/vault';
 
 const KEY_A = 'sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -258,5 +259,56 @@ describe('the cache does not outlive the credential that filled it', () => {
 
     await useCredentialStore.getState().disconnect();
     expect(useCredentialStore.getState().epoch).toBeGreaterThan(before + 1);
+  });
+});
+
+describe('the key probe has a deadline', () => {
+  it('reports a spent deadline as a timeout, not a cancellation', async () => {
+    // `toApiError` resolves every `AbortError` as `cancelled`, which is
+    // unretryable and — because `connect()` keeps a working credential on any
+    // rejection — made a slow network look like the paste was simply ignored.
+    // The probe is the one request in the app that bypasses the API client, so
+    // it has to make the same distinction the client does.
+    jest.useFakeTimers();
+    (globalThis as { fetch: unknown }).fetch = jest.fn(
+      (_url: string, init: RequestInit = {}) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        })
+    );
+
+    const connecting = useCredentialStore
+      .getState()
+      .connect(KEY_A)
+      .catch((e: unknown) => e);
+    // Past the probe's own deadline, which the test cannot wait out in real
+    // time.
+    await jest.advanceTimersByTimeAsync(20_000);
+    const error = (await connecting) as ApiError;
+    jest.useRealTimers();
+
+    expect(error.kind).toBe('timeout');
+    expect(error.retryable).toBe(true);
+    // A rejected candidate never reaches the keychain, whatever went wrong.
+    expect(await loadCredential()).toBeNull();
+  });
+
+  it('passes an abort signal to the probe, so a deadline is possible at all', async () => {
+    const route = stubKeyRoute();
+    const connecting = useCredentialStore.getState().connect(KEY_A);
+    await route.settle();
+    const init = ((globalThis as { fetch: unknown }).fetch as jest.Mock).mock.calls[0]?.[1] as
+      RequestInit | undefined;
+    expect(init?.signal).toBeDefined();
+    route
+      .drain()
+      .forEach((probe) =>
+        probe.succeed({ data: { label: PROFILE_A.label, is_management_key: false } })
+      );
+    await connecting;
   });
 });

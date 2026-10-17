@@ -142,11 +142,25 @@ export const METRICS = {
 
 export type MetricName = (typeof METRICS)[keyof typeof METRICS];
 
-/** Dimensions this app groups by. Values are the `/analytics/meta` names. */
+/**
+ * Dimensions this app groups by, in the API's own vocabulary.
+ *
+ * `api_key_id` is the name `/analytics/query` and `/analytics/meta` know, not
+ * `api_key` — its value is a numeric id or the 64-hex hash from
+ * `GET /api/v1/keys`, resolved server-side to a display name. The Usage tab
+ * worked around the mismatch with an `as unknown as DimensionName` cast at the
+ * call site, which left the wrong name here for the next caller to "simplify".
+ * The correct name belongs in the one place that is meant to *be* the
+ * vocabulary.
+ *
+ * `provider` is here for completeness and is **not** safe at every range: it is
+ * a per-generation dimension and OpenRouter rejects it over more than 31 days.
+ * Callers must gate on the window, as the Usage tab does.
+ */
 export const DIMENSIONS = {
   model: 'model',
   provider: 'provider',
-  apiKey: 'api_key',
+  apiKey: 'api_key_id',
   workspace: 'workspace',
 } as const;
 
@@ -178,6 +192,17 @@ function alias(row: AnalyticsRow, from: string, to: string): void {
  * and a row that already carries the canonical name is left untouched.
  */
 export function adaptRows(rows: readonly AnalyticsRow[]): AnalyticsRow[] {
+  // **Not an array means no rows, never a crash.** `/analytics/query` declares
+  // `data` as a free-form object per row, so a response that parses can still
+  // carry something else at the top level, and a query that is `enabled: false`
+  // for the current credential keeps whatever it last held. Both reach here as
+  // `data.rows`, and `rows.map is not a function` took down the whole Usage tab
+  // — a screen crash for a shape the analytics engine is allowed to send.
+  //
+  // `Array.isArray` is the check, rather than a truthiness test: `rows` is
+  // typed as an array, so a truthiness guard here would be dead code that
+  // reads as if it were protecting something.
+  if (!Array.isArray(rows)) return [];
   return rows.map((row) => {
     const out: AnalyticsRow = { ...row };
     alias(out, 'total_usage', 'cost');

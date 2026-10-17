@@ -16,6 +16,16 @@ import { summarizeRows } from '../summary';
 import { buildTimeRange } from '../../format/dates';
 
 describe('adaptRows', () => {
+  it('treats a non-array as no rows rather than crashing the screen', () => {
+    // `/analytics/query` declares `data` as a free-form object per row, so a
+    // response can parse and still carry something else — and a query that is
+    // `enabled: false` keeps whatever it last held. Both arrive here as
+    // `data.rows`, and `rows.map is not a function` took down the whole Usage
+    // tab: a screen crash for a shape the engine is allowed to send.
+    const notAnArray = { data: 'not-a-list' } as unknown as Parameters<typeof adaptRows>[0];
+    expect(adaptRows(notAnArray)).toEqual([]);
+  });
+
   it("renames the API's money and token columns onto the names the helpers read", () => {
     const [row] = adaptRows([
       {

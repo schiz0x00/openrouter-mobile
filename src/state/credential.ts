@@ -267,11 +267,42 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
  * vault, so a candidate key can be validated *before* it is ever persisted. A
  * typo should never reach the keychain.
  */
+const PROBE_TIMEOUT_MS = 20_000;
+
 async function probeKey(secret: string): Promise<KeyInfo> {
-  const response = await fetch('https://openrouter.ai/api/v1/key', {
-    method: 'GET',
-    headers: { Accept: 'application/json', Authorization: `Bearer ${secret}` },
-  });
+  // A deadline, because this is the one request in the app with no timeout.
+  // It bypasses `lib/api/client` deliberately — a candidate key must be
+  // probed *before* it reaches the vault — and a bare `fetch` on a captive
+  // portal or a half-open connection never settles, so `connect()` and the
+  // Connect screen's spinner waited on it indefinitely. A probe that never
+  // answers is exactly the case the user cannot tell from a hang.
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch('https://openrouter.ai/api/v1/key', {
+      method: 'GET',
+      headers: { Accept: 'application/json', Authorization: `Bearer ${secret}` },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    // This is the app's own deadline, not a user cancellation, and the two are
+    // indistinguishable to `fetch`. `toApiError` resolves every abort as
+    // `cancelled`, which is unretryable — and `connect()` deliberately treats a
+    // rejection while a working credential is live as "keep the old key", so a
+    // slow network on the Connect screen silently changed nothing and said
+    // nothing. The deadline is the one abort that is neither of the others.
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new ApiError({
+        kind: 'timeout',
+        message: 'OpenRouter took too long to respond.',
+        cause: err,
+      });
+    }
+    throw toApiError(err);
+  } finally {
+    clearTimeout(deadline);
+  }
   const body: unknown = await response.json().catch(() => null);
 
   if (!response.ok) throw errorFromResponse(response.status, body);

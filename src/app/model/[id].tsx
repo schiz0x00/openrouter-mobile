@@ -54,7 +54,7 @@ import {
 } from '../../components/ui';
 import { useModel, useModelEndpoints } from '../../hooks/queries';
 import { toApiError } from '../../lib/api/errors';
-import type { ModelEndpoint, Model } from '../../lib/api/schemas';
+import type { ModelEndpoint, Model, ModelPricingOverride } from '../../lib/api/schemas';
 import { formatDayLabel, formatLastUpdated } from '../../lib/format/dates';
 import {
   compactNumber,
@@ -118,6 +118,53 @@ function readPriceField(model: Model, key: string): number | null {
   const pricing = model.pricing as Record<string, unknown> | null | undefined;
   const raw = pricing?.[key];
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+}
+
+/* ------------------------------------------------------- price overrides -- */
+
+/**
+ * Names the condition under which a pricing override applies, or `null` when
+ * the entry has no condition this app can express.
+ *
+ * OpenRouter ships three condition shapes and they mean different things to
+ * someone reading a price: a prompt-token threshold, a UTC clock window, and
+ * a set of weekdays. Rendering all of them under one heading, or dropping the
+ * two that are not token thresholds, both misreport when the model actually
+ * costs what it costs.
+ */
+function describeOverride(override: ModelPricingOverride): string | null {
+  const parts: string[] = [];
+  if (override.min_prompt_tokens !== null && override.min_prompt_tokens > 0) {
+    parts.push(`At or above ${formatTokens(override.min_prompt_tokens)} prompt tokens`);
+  }
+  if (override.utc_start !== null || override.utc_end !== null) {
+    // A window whose end precedes its start wraps past midnight, and printing
+    // "16:00–00:00" when the route means "16:00 through to 16:00 tomorrow"
+    // would be the kind of quiet wrong this app is otherwise careful about.
+    const start = formatClock(override.utc_start);
+    const end = formatClock(override.utc_end);
+    if (start !== null && end !== null) {
+      const wraps = (override.utc_start ?? 0) > (override.utc_end ?? 0);
+      parts.push(`From ${start} to ${end} UTC${wraps ? ' the next day' : ''}`);
+    } else {
+      parts.push('During part of the UTC day');
+    }
+  }
+  if (override.utc_days && override.utc_days.length > 0) {
+    const days = override.utc_days.map((day) => day.charAt(0).toUpperCase() + day.slice(1));
+    parts.push(days.length === 7 ? 'Every day' : `On ${days.join(', ')}`);
+  }
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
+/** An HHMM clock number (`1030`) as `10:30`. `null` for absent or invalid. */
+function formatClock(value: number | null | undefined): string | null {
+  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return null;
+  const hhmm = Math.round(value);
+  const hours = Math.floor(hhmm / 100);
+  const minutes = hhmm % 100;
+  if (hours > 23 || minutes > 59) return null;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
 }
 
 /* ---------------------------------------------------------- benchmarks -- */
@@ -422,17 +469,24 @@ export default function ModelDetailScreen() {
       : [];
   });
 
-  // Conditional long-context rates. 76 of 458 models ship them, and the base
-  // rate is then *half* the real price for any request over the threshold —
-  // so this is not a footnote, it is the price for the requests that hurt.
-  const overrides = (model.pricing?.overrides ?? []).filter((o) => o.min_prompt_tokens > 0);
+  // Conditional rates. 80 of 464 models ship them, and the base rate is then
+  // *half* the real price for any request the condition matches — so this is
+  // not a footnote, it is the price for the requests that hurt.
+  //
+  // Three condition shapes exist, and only one of them is a token threshold.
+  // The old filter (`min_prompt_tokens > 0`) silently dropped every clock-
+  // and day-window entry, which is how an off-peak or weekend rate became
+  // invisible: the card said the base rate applied always, when it does not.
+  const overrides = (model.pricing?.overrides ?? []).filter((o) => describeOverride(o) !== null);
   const overrideRows = overrides.flatMap((o) => {
+    const label = describeOverride(o);
+    if (label === null) return [];
     const inPrice = pricePerMillion(o.prompt);
     const outPrice = pricePerMillion(o.completion);
     if (inPrice === null && outPrice === null) return [];
     return [
       {
-        label: `At or above ${formatTokens(o.min_prompt_tokens)} prompt tokens`,
+        label,
         // A missing side is dropped rather than rendered "$0.00 out".
         value: [
           inPrice === null ? null : `in ${formatMoney(inPrice)}`,
@@ -444,7 +498,11 @@ export default function ModelDetailScreen() {
       },
     ];
   });
-  const lowestThreshold = overrides[0]?.min_prompt_tokens ?? null;
+  // Only a token-threshold override makes "the base rate applies below this"
+  // a true sentence. A clock- or day-window override has no threshold, and
+  // claiming one would describe a limit the model does not have.
+  const lowestThreshold =
+    overrides.find((o) => (o.min_prompt_tokens ?? 0) > 0)?.min_prompt_tokens ?? null;
   const prompt = pricePerMillion(model.pricing?.prompt);
   const completion = pricePerMillion(model.pricing?.completion);
   const blended = blendedPerMillion(model);
@@ -475,6 +533,16 @@ export default function ModelDetailScreen() {
         </View>
         <View style={styles.chipRow}>
           {free ? <Chip label="Free" tone="success" /> : null}
+          {/*
+           * 28 of 464 live models carry an `expiration_date`. A model that is
+           * scheduled for removal is the one fact on this page that changes a
+           * decision — nobody builds on one that is going away — and the field
+           * was unreadable before (it arrived as a date string into a numeric
+           * coercion), so it is shown rather than left on the floor.
+           */}
+          {model.expiration_date ? (
+            <Chip label={`Retiring ${formatDayLabel(model.expiration_date)}`} tone="warning" />
+          ) : null}
           {model.created ? (
             <Text variant="caption" tone="tertiary">
               Added {formatDayLabel(new Date(model.created * 1000))}
@@ -564,8 +632,12 @@ export default function ModelDetailScreen() {
             ...(model.architecture?.instruct_type
               ? [{ label: 'Instruct type', value: model.architecture.instruct_type }]
               : []),
-            ...(model.knowledge_cutoff && model.knowledge_cutoff > 0
-              ? [{ label: 'Knowledge cutoff', value: String(model.knowledge_cutoff) }]
+            // An ISO date string (`"2026-02-16"`), rendered through the shared
+            // day formatter. The old `> 0` guard compared a date against a
+            // number, which is `false` for every one of them — so 180 of 464
+            // models that do report a cutoff were rendering no row at all.
+            ...(model.knowledge_cutoff
+              ? [{ label: 'Knowledge cutoff', value: formatDayLabel(model.knowledge_cutoff) }]
               : []),
             ...(model.top_provider?.is_moderated !== null &&
             model.top_provider?.is_moderated !== undefined

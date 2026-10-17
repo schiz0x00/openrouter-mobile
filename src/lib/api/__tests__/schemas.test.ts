@@ -27,6 +27,12 @@ import {
 } from '../openrouter';
 import { saveCredential } from '../../storage/vault';
 
+// This suite tests the real endpoint functions and their request bodies, so it
+// opts out of the screen-test automock registered in `jest.setup.ts`. Written
+// after the imports because `jest.unmock` is hoisted above them anyway, and a
+// call sitting *between* two imports is what the linter rightly flags.
+jest.unmock('../openrouter');
+
 /* ------------------------------------------------ POST /api/v1/keys (201) -- */
 
 /**

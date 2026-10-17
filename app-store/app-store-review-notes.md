@@ -88,8 +88,8 @@ full dataset.
 | One generation by id | `/generation/[id]` | **Yes** | **Yes** | No — shows a "connect an account" panel; the record is per-key data |
 | Model detail | `/model/[id]` | **Yes** | **Yes** | **Yes** |
 | Key detail | `/key/[hash]` | **No** | **Yes** | No |
-| Bring-your-own-key | `/byok` | **No** | List / create / edit / delete | No |
-| Workspaces + spend caps | `/workspaces` | **No** | List, edit, delete; set or clear a cap | No |
+| Bring-your-own-key | `/byok` | **No** | List / create / disable / delete | No |
+| Workspaces + spend caps | `/workspaces` | **No** | Read-only list; set or clear a spend cap. Workspaces are created and edited at openrouter.ai | No |
 | Organization members | `/members` | **No** | Read-only | No |
 | Guardrails | `/guardrails` | **No** | List / create / edit / delete; assign keys and members | No |
 
@@ -144,9 +144,9 @@ regular key sees a stated reason rather than a 403:
 
 - **Workspaces and budgets** — read each workspace's default model, provider order and logging
   flags, and set or clear its daily / weekly / monthly spend cap.
-- **Bring-your-own-key** — list, add, edit and remove upstream provider credentials. The raw
-  provider key is encrypted at rest by OpenRouter and never returned, so there is no reveal-once
-  step and the app only ever displays a masked label.
+- **Bring-your-own-key** — list, add, enable/disable and remove upstream provider credentials. The
+  raw provider key is encrypted at rest by OpenRouter and never returned, so there is no
+  reveal-once step and the app only ever displays a masked label.
 - **Organization members** — read-only. Membership is changed in OpenRouter or via workspace
   member management, so this screen has no write control that could not work.
 - **Guardrails** — create, edit and delete policy, and assign keys and members to it. A

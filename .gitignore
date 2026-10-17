@@ -20,6 +20,10 @@ coverage/
 # committing it would add tooling noise to every review.
 .gauntlet-compliance.js
 
+# Local agent session state (sqlite databases and logs). Machine-local tooling
+# output, never part of the app.
+.ori/
+
 # Credentials. eas.json references $APPLE_ID / $ASC_APP_ID / $APPLE_TEAM_ID
 # rather than inlining them; this keeps a stray local export out of git.
 .env

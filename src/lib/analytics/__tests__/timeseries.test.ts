@@ -62,10 +62,17 @@ describe('buildTimeRange: the window is grid-aligned', () => {
     expect(buckets).toBe(7);
   });
 
-  it('ends 90d on the start of the current week', () => {
+  it('ends 90d at now, not at the start of the current week', () => {
+    // Flooring the end to the week boundary silently dropped up to six days of
+    // real spend off the right-hand edge: the emit loop only produces whole
+    // buckets inside the window, so a mid-week reading asked for 90 days and
+    // plotted 84, with nothing saying the newest week was missing. The
+    // trailing *partial* week is trimmed by `buildTimeSeries` on the basis of
+    // time, which is the one place a partial bucket belongs.
     const range = buildTimeRange('90d', NOW);
-    expect(range.end.getTime() % WEEK_MS).toBe(0);
-    expect(range.end.getTime()).toBeLessThanOrEqual(NOW.getTime());
+    expect(range.end.getTime()).toBe(NOW.getTime());
+    // The start stays grid-aligned, which is what the row lookup depends on.
+    expect(range.start.getTime() % WEEK_MS).toBe(0);
   });
 });
 

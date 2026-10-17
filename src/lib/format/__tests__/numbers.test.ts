@@ -35,6 +35,16 @@ describe('formatMoney', () => {
     expect(formatMoney(0.5)).toBe('$0.5000');
   });
 
+  it('never reports a real cost as a bare $0', () => {
+    // `toFixed` returns "0" for anything below 5e-13, so the sub-cent branch
+    // used to print "$0" — a confident zero for spend that happened, on a
+    // screen whose whole rule is that an unrenderable amount is never zero.
+    expect(formatMoney(1e-13)).toBe('$1.0e-13');
+    expect(formatMoney(4.9e-13)).toBe('$4.9e-13');
+    // Just above the floor it is still an exact decimal, not an exponent.
+    expect(formatMoney(5e-13)).toBe('$0.0000000000005');
+  });
+
   it('groups thousands and uses 2 decimals above a dollar', () => {
     expect(formatMoney(1.5)).toBe('$1.50');
     expect(formatMoney(1234.5)).toBe('$1,234.50');
@@ -192,5 +202,26 @@ describe('parseAmountInput', () => {
     expect(parseAmountInput('')).toBeNull();
     expect(parseAmountInput('$')).toBeNull();
     expect(parseAmountInput('   ')).toBeNull();
+  });
+
+  it('refuses a malformed amount instead of concatenating its digits', () => {
+    // The permissive strip is what makes `$1,234.50` work, and it is also
+    // what turned "1e3" into 13 — a *valid* number thirteen times the amount
+    // typed. These are spend **cap** fields, so that mistake silently removes
+    // a containment control rather than merely looking odd, and a check on the
+    // already-stripped string cannot see it.
+    expect(parseAmountInput('1e3')).toBeNull();
+    expect(parseAmountInput('1.2.3')).toBeNull();
+    expect(parseAmountInput('..5')).toBeNull();
+    expect(parseAmountInput('.')).toBeNull();
+    expect(parseAmountInput('1-2')).toBeNull();
+    // `Number` would happily read these as amounts; a cap field must not.
+    expect(parseAmountInput('0x10')).toBeNull();
+    expect(parseAmountInput('Infinity')).toBeNull();
+  });
+
+  it('still reads the leading- and trailing-dot forms people type', () => {
+    expect(parseAmountInput('.5')).toBe(0.5);
+    expect(parseAmountInput('5.')).toBe(5);
   });
 });

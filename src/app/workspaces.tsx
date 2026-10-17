@@ -15,11 +15,11 @@
  *      call, so there is no percentage and no meter here. "Cap set, spend not
  *      shown" is the honest row; a percentage against a number the app does not
  *      have is a lie with a progress bar on it.
- *   2. **A null interval is a lifetime budget**, not a missing value. The same
- *      rule applies to `limit_usd: 0` — the route documents 0 as "clear this
- *      cap", so a zero row is a workspace with *no* cap at that interval, and it
- *      is labelled that way rather than shown as "$0.00", which reads as a cap
- *      that has been hit.
+ *   2. **A null interval is a lifetime budget**, not a missing value. A cap is
+ *      cleared with `DELETE /budgets/{interval}`, not by writing a zero — the
+ *      `PUT` documents `limit_usd` as "must be greater than 0" — so a zero
+ *      row means the server reported one, and it is still labelled as *no
+ *      cap* rather than as "$0.00", which reads as a cap that has been hit.
  *   3. **The flags that change numbers elsewhere.** `include_byok_in_budgets`
  *      decides whether your own provider keys are charged against the cap, and
  *      `is_observability_io_logging_enabled` is what decides whether the
@@ -49,7 +49,12 @@ import {
   Surface,
   Text,
 } from '../components/ui';
-import { useUpsertWorkspaceBudget, useWorkspaceBudgets, useWorkspaces } from '../hooks/queries';
+import {
+  useDeleteWorkspaceBudget,
+  useUpsertWorkspaceBudget,
+  useWorkspaceBudgets,
+  useWorkspaces,
+} from '../hooks/queries';
 import type { ApiError } from '../lib/api/errors';
 import type { Workspace, WorkspaceBudget } from '../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
@@ -240,6 +245,7 @@ function BudgetEditor({
   state,
   currentLimit,
   onSave,
+  onClear,
   onCancel,
   pending,
   error,
@@ -248,6 +254,8 @@ function BudgetEditor({
   state: IntervalState;
   currentLimit: number | null;
   onSave: (limitUsd: number) => void;
+  /** Removes the cap outright. A separate call, not `onSave(0)`. */
+  onClear: () => void;
   onCancel: () => void;
   pending: boolean;
   error: ApiError | null;
@@ -264,7 +272,7 @@ function BudgetEditor({
 
   const amountError =
     parsed !== null && parsed <= 0
-      ? 'A cap of $0 would be read as "no cap". Use Remove cap to clear this budget instead.'
+      ? 'A cap has to be above $0. Use Remove cap to clear this budget instead.'
       : null;
   const canSave = parsed !== null && parsed > 0 && !pending;
 
@@ -311,9 +319,10 @@ function BudgetEditor({
             <Button
               label="Remove cap"
               variant="destructive"
-              onPress={() => onSave(0)}
+              onPress={onClear}
               loading={pending}
               style={styles.action}
+              testID={`budget-clear-${state}`}
               accessibilityHint={`Clears the ${label} cap on ${workspaceName}`}
             />
             <Button
@@ -341,6 +350,7 @@ function BudgetEditor({
               autoCorrect={false}
               accessibilityLabel={`${INTERVAL_LABEL[state]} cap in US dollars`}
               accessibilityHint={`What ${workspaceName} can spend per ${cadence.replace(/every /, '')} before requests are refused`}
+              testID={`budget-input-${state}`}
               style={[inputChrome(theme), styles.moneyInput]}
             />
           </View>
@@ -361,6 +371,7 @@ function BudgetEditor({
               onPress={() => setConfirmingClear(true)}
               disabled={pending || currentLimit === null || currentLimit === 0}
               style={styles.action}
+              testID={`budget-request-clear-${state}`}
               accessibilityHint={`Asks first, then clears the ${label} cap`}
             />
             <Button
@@ -369,6 +380,7 @@ function BudgetEditor({
               loading={pending}
               disabled={!canSave}
               style={styles.action}
+              testID={`budget-save-${state}`}
               leading={<Icon name="check" size={16} />}
               accessibilityHint={`Sets the ${label} cap on ${workspaceName}`}
             />
@@ -385,6 +397,7 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
   const theme = useTheme();
   const budgets = useWorkspaceBudgets(tier, workspace.id);
   const upsert = useUpsertWorkspaceBudget(tier);
+  const remove = useDeleteWorkspaceBudget(tier);
   const [editing, setEditing] = useState<IntervalState | null>(null);
 
   /**
@@ -441,6 +454,23 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
       upsert.mutate({ workspaceId: workspace.id, interval: state, limitUsd }, { onSuccess: close });
     },
     [close, upsert, workspace.id]
+  );
+
+  /**
+   * Clearing a cap is a `DELETE`, not a `PUT` of 0.
+   *
+   * `PUT /budgets/{interval}` documents `limit_usd` as "must be greater than 0",
+   * so the old `onSave(0)` asked the server for a zero-dollar cap and left the
+   * existing one exactly where it was — a button labelled "Remove cap" that
+   * most likely removed nothing. The route that actually removes a cap is
+   * `DELETE /budgets/{interval}`, so that is what this calls.
+   */
+  const clear = useCallback(
+    (state: IntervalState) => {
+      if (state === 'lifetime') return;
+      remove.mutate({ workspaceId: workspace.id, interval: state }, { onSuccess: close });
+    },
+    [close, remove, workspace.id]
   );
 
   const byokState = triState(workspace.include_byok_in_budgets);
@@ -550,7 +580,7 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
       >
         {cappedCount > 0
           ? 'OpenRouter reports the cap, not the spend against it. The remaining figure needs a per-workspace activity query, which this screen does not make.'
-          : 'No cap is set on this workspace, so nothing here limits what it can spend. The upsert route creates a cap of zero when it is cleared, so an absent entry means no cap.'}
+          : 'No cap is set on this workspace, so nothing here limits what it can spend. OpenRouter returns only the intervals that have one, so an absent entry means no cap at that interval.'}
       </Text>
 
       {budgets.isPending ? (
@@ -582,9 +612,10 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
                   state={row.state}
                   currentLimit={row.budget?.limit_usd ?? null}
                   onSave={(limitUsd) => save(row.state, limitUsd)}
+                  onClear={() => clear(row.state)}
                   onCancel={close}
-                  pending={upsert.isPending}
-                  error={upsert.error as ApiError | null}
+                  pending={upsert.isPending || remove.isPending}
+                  error={(upsert.error ?? remove.error) as ApiError | null}
                 />
               ) : (
                 <BudgetRow

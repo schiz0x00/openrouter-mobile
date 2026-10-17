@@ -111,7 +111,14 @@ export function buildTimeRange(key: RangeKey, now: Date = new Date()): TimeRange
       return {
         key,
         start: floorToStep(new Date(end.getTime() - 90 * DAY_MS), 7 * DAY_MS),
-        end: floorToStep(now, 7 * DAY_MS),
+        // The end stays on **now**, not on the start of the current week.
+        // Flooring it dropped up to six days of real spend off the right-hand
+        // edge — `buildTimeSeries` only emits whole buckets inside the window,
+        // so a Sunday reading asked for 90 days and plotted 84, with nothing
+        // saying the newest week was missing. `buildTimeSeries` already trims
+        // the trailing partial bucket on the basis of *time*, which is the one
+        // place a partial week belongs: off the chart, not off the query.
+        end: new Date(now),
         granularity: 'week',
         ...RANGE_META['90d'],
       };

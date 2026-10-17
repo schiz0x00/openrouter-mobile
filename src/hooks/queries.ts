@@ -41,6 +41,7 @@ import {
   deleteApiKey,
   deleteByokCredential,
   deleteGuardrail,
+  deleteWorkspaceBudget,
   deleteWorkspace,
   fetchActivity,
   fetchByokCredentials,
@@ -71,6 +72,8 @@ import {
   queryAnalytics,
   updateApiKey,
   type AnalyticsQueryInput,
+  type BudgetInterval,
+  type ByokUpdateInput,
   type CreateWorkspaceInput,
   type CreateByokInput,
   type GuardrailCreateInput,
@@ -111,8 +114,15 @@ export const queryKeys = {
     ['credits', tier ?? 'none', epoch] as const,
   analyticsMeta: (tier: CredentialTier | null, epoch: number) =>
     ['analytics', 'meta', tier ?? 'none', epoch] as const,
-  analytics: (tier: CredentialTier | null, range: RangeKey, fingerprint: string, epoch: number) =>
-    ['analytics', 'query', tier ?? 'none', range, fingerprint, epoch] as const,
+  /**
+   * `bucket` is the range key plus the requested granularity (`'7d:day'`) or
+   * `'7d:none'` for a ranking query. Two requests over the same window that
+   * differ only in whether they are bucketed return different row shapes, so
+   * the granularity has to be part of the identity rather than only of the
+   * request body.
+   */
+  analytics: (tier: CredentialTier | null, bucket: string, fingerprint: string, epoch: number) =>
+    ['analytics', 'query', tier ?? 'none', bucket, fingerprint, epoch] as const,
   activity: (tier: CredentialTier | null, epoch: number) =>
     ['activity', tier ?? 'none', epoch] as const,
   models: () => ['models', 'public'] as const,
@@ -197,6 +207,18 @@ export interface AnalyticsQueryOptions {
   orderBy?: AnalyticsQueryInput['orderBy'];
   groupLimit?: number;
   limit?: number;
+  /**
+   * Defaults to the range's own bucket width. Set `false` for a **ranking**
+   * query: without a `granularity` the engine returns one row per dimension
+   * value across the whole window, which is what a "top models" or "by
+   * provider" list actually wants. With one, the same query returns a row per
+   * (bucket × dimension value), `group_limit` then truncates *within* each
+   * bucket rather than across the period, and the per-bucket rows have to be
+   * re-summed on the device — while the server's `group_limit` cuts models
+   * off the period entirely and the screen reports a total that is too small
+   * with nothing saying why.
+   */
+  granular?: boolean;
   enabled?: boolean;
 }
 
@@ -230,7 +252,14 @@ export function analyticsFingerprint(
  * is the worst possible bug in this app.
  */
 export function useAnalytics(options: AnalyticsQueryOptions) {
-  const { tier, range, timeRange: explicitRange, enabled = true, ...rest } = options;
+  const {
+    tier,
+    range,
+    timeRange: explicitRange,
+    enabled = true,
+    granular = true,
+    ...rest
+  } = options;
   const epoch = useCredentialEpoch();
   // One range object for both the request and the chart's bucket grid. If the
   // two were built separately they would differ by the elapsed milliseconds on
@@ -253,9 +282,13 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
   // is memoised where its inputs *are* stable (see the `chartTimestamps` /
   // `chartValues` memos on both analytics screens).
   const fingerprint = analyticsFingerprint({ ...rest, timeRange: explicitRange });
+  // Part of the query's identity, not just its body: a ranked request and a
+  // bucketed one over identical metrics and dimensions are two different
+  // requests, and sharing a cache entry would serve one shape for the other.
+  const granularityKey = granular ? timeRange.granularity : 'none';
 
   return useQuery<{ rows: AnalyticsRow[]; truncated: boolean; rowCount: number }, ApiError>({
-    queryKey: queryKeys.analytics(tier, range, fingerprint, epoch),
+    queryKey: queryKeys.analytics(tier, `${range}:${granularityKey}`, fingerprint, epoch),
     enabled: enabled && tier === 'management',
     queryFn: async ({ signal }) => {
       const response = await queryAnalytics(
@@ -266,7 +299,11 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
           groupLimit: rest.groupLimit,
           limit: rest.limit,
           timeRange: { start: toApiTimestamp(timeRange.start), end: toApiTimestamp(timeRange.end) },
-          granularity: timeRange.granularity,
+          // Omitted entirely for a ranking query rather than sent as an empty
+          // string: the route treats "no granularity" as "one row per
+          // dimension value", and only that shape sums correctly across a
+          // window.
+          granularity: granular ? timeRange.granularity : undefined,
           filters: rest.filters,
         },
         signal
@@ -460,13 +497,8 @@ export function useCreateByokCredential(tier: CredentialTier | null) {
 export function useUpdateByokCredential(tier: CredentialTier | null) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: ({
-      id,
-      input,
-    }: {
-      id: string;
-      input: Partial<Omit<CreateByokInput, 'provider'>>;
-    }) => updateByokCredential(id, input),
+    mutationFn: ({ id, input }: { id: string; input: ByokUpdateInput }) =>
+      updateByokCredential(id, input),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
     },
@@ -548,6 +580,26 @@ export function useUpsertWorkspaceBudget(tier: CredentialTier | null) {
       interval: 'daily' | 'weekly' | 'monthly';
       limitUsd: number;
     }) => upsertWorkspaceBudget(input.workspaceId, input.interval, input.limitUsd),
+    onSuccess: (_data, input) => {
+      void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', input.workspaceId] });
+      void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none'] });
+    },
+  });
+}
+
+/**
+ * Clears one workspace cap.
+ *
+ * A separate mutation from the upsert because it is a different route: the
+ * `PUT` requires `limit_usd > 0`, so a cap is removed with
+ * `DELETE /budgets/{interval}`. Both invalidate the same entries, so switching
+ * between setting and removing a cap leaves one consistent list either way.
+ */
+export function useDeleteWorkspaceBudget(tier: CredentialTier | null) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { workspaceId: string; interval: BudgetInterval }) =>
+      deleteWorkspaceBudget(input.workspaceId, input.interval),
     onSuccess: (_data, input) => {
       void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', input.workspaceId] });
       void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none'] });
@@ -723,9 +775,15 @@ export function useUpdateWorkspace(tier: CredentialTier | null) {
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: WorkspaceWriteFields }) =>
       updateWorkspace(id, input),
-    onSuccess: (_data, input) => {
+    // Invalidation keys off the **workspace id from the mutation variables**,
+    // not off the write body. `WorkspaceWriteFields` is the set of fields the
+    // route accepts, and it has no `id` on it — so reading the id from `input`
+    // targeted `undefined`, and the budgets entry for the workspace that was
+    // just renamed or re-pointed was never refetched. Nothing type-checked
+    // because `id` is a legal index signature lookup on a loose type.
+    onSuccess: (_data, { id }) => {
       void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', epoch] });
-      void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', input.id] });
+      void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', id] });
     },
   });
 }

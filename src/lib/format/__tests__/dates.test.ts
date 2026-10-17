@@ -148,21 +148,31 @@ describe('buildTimeRange', () => {
     }
   });
 
-  it('ends 90d on the start of the current week', () => {
+  it('ends 90d at now, so the newest week is not silently dropped', () => {
     const range = buildTimeRange('90d', now);
-    expect(range.end.getTime() % (7 * DAY_MS)).toBe(0);
-    expect(range.end.getTime()).toBeLessThan(now.getTime());
+    expect(range.end.getTime()).toBe(now.getTime());
     expect(range.start.getTime() % (7 * DAY_MS)).toBe(0);
   });
 
-  it('produces exactly N complete buckets for each range', () => {
+  it('produces a whole number of buckets for each complete-bucket range', () => {
     const step = { '7d': DAY_MS, '30d': DAY_MS, '90d': 7 * DAY_MS } as const;
-    for (const key of ['7d', '30d', '90d'] as const) {
+    for (const key of ['7d', '30d'] as const) {
       const range = buildTimeRange(key, now);
       const buckets = (range.end.getTime() - range.start.getTime()) / step[key];
       expect(Number.isInteger(buckets)).toBe(true);
-      expect(buckets).toBe(key === '7d' ? 7 : key === '30d' ? 30 : 13);
+      expect(buckets).toBe(key === '7d' ? 7 : 30);
     }
+  });
+
+  it('keeps the 90d window on the week grid, allowing a partial final week', () => {
+    // The window deliberately ends mid-week so the newest days are inside the
+    // query. `buildTimeSeries` drops the trailing partial bucket when it plots,
+    // so the axis never shows an incomplete week.
+    const range = buildTimeRange('90d', now);
+    expect(range.start.getTime() % (7 * DAY_MS)).toBe(0);
+    const buckets = (range.end.getTime() - range.start.getTime()) / (7 * DAY_MS);
+    expect(buckets).toBeGreaterThan(12);
+    expect(buckets).toBeLessThan(14);
   });
 });
 

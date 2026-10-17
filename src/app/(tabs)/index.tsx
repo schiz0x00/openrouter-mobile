@@ -271,7 +271,15 @@ export default function OverviewScreen() {
     // `order_by` has to name a column the *server* returned, which is
     // `total_usage`; `cost` is the name `adaptRows` introduces afterwards.
     orderBy: { field: METRICS.totalUsage, direction: 'desc' },
-    groupLimit: MODEL_LIMIT + 1,
+    // A ranking, not a series. With the window's `granularity` still on, this
+    // returned one row per (day × model), and `group_limit: 7` then cut models
+    // off *inside every single day* — so the "Top models" list was really the
+    // top models of each day, and a model that spent all week on a long-tail
+    // route could be missing from a period it dominated. Without a granularity
+    // the engine returns one row per model across the whole window, which is
+    // what the ranking is, and `limit` does the one honest cut.
+    granular: false,
+    limit: MODEL_LIMIT + 1,
     enabled: analyticsEnabled,
   });
 

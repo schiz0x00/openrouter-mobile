@@ -584,6 +584,16 @@ export interface CreateByokInput {
   allowed_user_ids?: string[];
 }
 
+/**
+ * `PATCH /api/v1/byok/{id}` accepts a **narrower** field set than `POST`: it
+ * takes `key`, `name`, the three allowlists, `declared_zdr` and the three
+ * behavioural flags, and neither `provider` nor `workspace_id`. Omitting the
+ * second one here is the same reasoning as `KeyUpdateInput`: the two routes
+ * differ, and a type that let a caller name a field this route does not know
+ * is a silent no-op at best.
+ */
+export type ByokUpdateInput = Partial<Omit<CreateByokInput, 'provider' | 'workspace_id'>>;
+
 export async function createByokCredential(
   input: CreateByokInput,
   signal?: AbortSignal
@@ -613,7 +623,7 @@ export async function createByokCredential(
 
 export async function updateByokCredential(
   id: string,
-  input: Partial<Omit<CreateByokInput, 'provider'>>,
+  input: ByokUpdateInput,
   signal?: AbortSignal
 ): Promise<ByokCredential> {
   const body: Record<string, unknown> = {};
@@ -681,8 +691,21 @@ export async function fetchWorkspaces(signal?: AbortSignal): Promise<Workspace[]
  * workspace with a different auto-generated suffix rather than returning the
  * one that exists.
  */
-export type CreateWorkspaceInput = Pick<WorkspaceWriteFields, 'name' | 'slug'> &
-  WorkspaceWriteFields;
+/**
+ * `name` and `slug` are **required** here rather than left as the optional
+ * fields they are on `PATCH`. The spec marks both `required`, so the
+ * `Pick<…, 'name' | 'slug'>` form above carried the *optional* version of both —
+ * which let a caller omit them, and the route answers 400 for a body missing
+ * either. The omission therefore surfaced as a server error rather than as a
+ * type error, directly under a comment promising both were required. This is
+ * the same create/update split `KeyCreateInput` / `KeyUpdateInput` makes for
+ * the same reason.
+ */
+export interface CreateWorkspaceInput extends WorkspaceWriteFields {
+  name: string;
+  /** Also accepted by the budget routes in place of a UUID. */
+  slug: string;
+}
 
 // Re-exported so consumers can type a workspace write body without reaching
 // into the schema module for a type that belongs to this file's contract.
@@ -793,13 +816,28 @@ export async function fetchWorkspaceBudgets(
   workspaceId: string,
   signal?: AbortSignal
 ): Promise<WorkspaceBudget[]> {
-  return requestTyped(
+  const res = await requestTyped(
     { path: `/workspaces/${encodeURIComponent(workspaceId)}/budgets`, signal },
     workspaceBudgetListSchema
   );
+  // The route answers the standard `{ data: [...] }` envelope; the bare-array
+  // branch of the schema exists so an unwrapped list degrades to readable
+  // rather than to an error, and is unwrapped here rather than pushed onto
+  // the screen.
+  return Array.isArray(res) ? res : res.data;
 }
 
-/** `PUT` the cap for one reset interval. `limit_usd` 0 clears it. */
+/**
+ * `PUT` the cap for one reset interval.
+ *
+ * **`limit_usd` must be greater than 0.** The route documents that explicitly,
+ * so the cap is cleared with `DELETE /budgets/{interval}` — which this module
+ * already wraps as `deleteWorkspaceBudget` — rather than with a `PUT` of 0.
+ * The old comment here said 0 clears the cap, and the Workspaces screen acted
+ * on it: "Remove cap" issued a `PUT limit_usd: 0`, which is a request the
+ * route is documented to reject, so the control that says it is clearing the
+ * cap most likely left the cap exactly where it was.
+ */
 export async function upsertWorkspaceBudget(
   workspaceId: string,
   interval: BudgetInterval,

@@ -63,8 +63,17 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
   if (abs > 0 && abs < 0.01) {
     // `ceil(-log10(x))` is the count of significant digits, which is one short
     // of the decimal places x actually occupies (4.2e-6 needs 7, not 6), so
-    // round up and then drop the padding zeros it introduces.
-    const digits = Math.min(12, Math.max(4, Math.ceil(-Math.log10(abs)) + 1));
+    // Round up and then drop the padding zeros it introduces. The ceiling has
+    // to exceed the *smallest* value `toFixed` can still render at all: it
+    // returns `"0"` for anything under 5e-13, which turned a real figure into
+    // "$0" — a reported zero for spend that happened, on a screen whose whole
+    // rule is that an unrenderable amount is never a zero. Below that floor
+    // there is no decimal rendering, so exponential notation is the only honest
+    // option and it still names the magnitude.
+    const digits = Math.min(20, Math.max(4, Math.ceil(-Math.log10(abs)) + 1));
+    if (abs < 5e-13) {
+      return `${sign}${symbol}${abs.toExponential(1)}${withUnit ? ` ${USD}` : ''}`;
+    }
     const text = abs.toFixed(digits).replace(/0+$/, '').replace(/\.$/, '');
     return `${sign}${symbol}${text}${withUnit ? ` ${USD}` : ''}`;
   }
@@ -235,6 +244,20 @@ export function formatCap(limitUsd: number | null | undefined): string {
 export function parseAmountInput(raw: string): number | null {
   const cleaned = raw.replace(/[^0-9.]/g, '');
   if (cleaned === '') return null;
+  // **Refuse a malformed amount rather than concatenating its digits.** The
+  // strip above is deliberately permissive so a pasted `"$1,234.50"` still
+  // works, and the check has to run on the *raw* input rather than on
+  // `cleaned`: `"1e3"` becomes `"13"` there, which is a perfectly valid number
+  // thirteen times the amount that was typed, so a check on the cleaned string
+  // cannot see the problem at all.
+  //
+  // This feeds spend **cap** fields, so a mis-parse silently removes a
+  // containment control rather than merely looking odd. Only the characters
+  // that may legitimately appear in a typed amount are allowed through, and
+  // the result must still be a plain decimal: `Number` would otherwise accept
+  // `"0x10"`, `"1e3"` and `"  "` as amounts.
+  if (!/^[0-9.,\s$]*$/.test(raw)) return null;
+  if (!/^\d*\.?\d*$/.test(cleaned) || cleaned === '.') return null;
   const value = Number(cleaned);
   return Number.isFinite(value) ? value : null;
 }

@@ -346,7 +346,7 @@ function RollupSection({ enabled }: { enabled: boolean }) {
           <StatGridItem
             label="Spend"
             value={formatMoney(summary.totalCost)}
-            detail="USD of OpenRouter credits"
+            detail="OpenRouter credit spend only"
           />
           <StatGridItem
             label="Requests"
@@ -374,12 +374,39 @@ function RollupSection({ enabled }: { enabled: boolean }) {
           />
         </View>
 
+        {/*
+         * BYOK spend is a *separate* ledger, and hiding it makes a BYOK-heavy
+         * account look almost idle. `usage` on an activity row is credit
+         * spend; `byok_usage_inference` is the upstream provider's own cost,
+         * estimated at market rates and billed to the provider rather than to
+         * OpenRouter. Summing them is what OpenRouter's own `total_usage`
+         * metric does, so this row is the only place the app can show the
+         * combined figure without pretending it came from one of them.
+         */}
+        {summary.byokCost > 0 ? (
+          <View style={{ marginTop: theme.spacing.sm }}>
+            <StatGridItem
+              label="BYOK spend"
+              value={formatMoney(summary.byokCost)}
+              detail="Billed to your provider, not OpenRouter · estimated at market rates"
+            />
+          </View>
+        ) : null}
+
         <Text
           variant="micro"
           tone="tertiary"
           style={{ marginTop: theme.spacing.lg, lineHeight: 16 }}
         >
-          {`This is an aggregate, not a log. Reasoning tokens are already counted inside completion tokens. ${summary.distinctModels} models across ${summary.distinctProviders} providers ran in the window.`}
+          {[
+            'This is an aggregate, not a log. Reasoning tokens are already counted inside completion tokens.',
+            summary.byokCost > 0
+              ? `Spend above is OpenRouter credit only. True total spend across both ledgers is ${formatMoney(summary.totalCost + summary.byokCost)}.`
+              : null,
+            `${summary.distinctModels} models across ${summary.distinctProviders} providers ran in the window.`,
+          ]
+            .filter(Boolean)
+            .join(' ')}
         </Text>
       </Surface>
 

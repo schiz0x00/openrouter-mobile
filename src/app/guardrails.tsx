@@ -303,7 +303,18 @@ function GuardrailSheet({
       ? existing.reset_interval
       : 'none'
   );
-  const [enforceZdr, setEnforceZdr] = useState(existing?.enforce_zdr === true);
+  // Seeded from the **per-provider** flags, not the deprecated master.
+  //
+  // `enforce_zdr` is copied into all five per-provider fields when the server
+  // receives it, so it is stale the moment one provider diverges — and the
+  // card above this form reads those five, not the master. Seeding the toggle
+  // from the master meant the editor could show "Off" for a guardrail whose
+  // chip says "Enforced for OpenAI", and "On" for one enforcing everywhere
+  // after a provider was switched off individually. The switch now reflects
+  // what the card says, and `enforce_zdr` is only ever *written*, never read.
+  const [enforceZdr, setEnforceZdr] = useState(
+    existing ? zdrProviders(existing).length === ZDR_PROVIDERS.length : false
+  );
   // Latched when the toggle moves, and from then on always sent. A master
   // value with per-provider overrides already set behind it is a different
   // fact from one that was never touched, and `enforce_zdr` alone cannot
@@ -343,6 +354,10 @@ function GuardrailSheet({
     if (!canSubmit) return;
     const body = {
       description: description.trim() || null,
+      // The two travel together because the route rejects a body that sets
+      // only one with a 400 — and `null` for both is a *set* pair, not an
+      // absent one, so it is what clears an existing cap. Omitting them
+      // instead would leave the cap in place.
       limit_usd: capMode === 'capped' ? parsedCap : null,
       reset_interval: capMode === 'capped' ? RESET_TO_API[reset] : null,
       // `enforce_zdr` is deprecated on the wire: when present it is *copied
@@ -488,7 +503,7 @@ function GuardrailSheet({
         label="Enforce zero data retention"
         value={enforceZdr}
         onChange={changeZdr}
-        body="Refuses providers that do not commit to not retaining the request. OpenRouter reports this as a rejection, not as a redaction, so a request that cannot be served privately fails rather than quietly leaking."
+        body="Sets zero-data-retention on every provider OpenRouter tracks, not just one. The per-provider settings this form reflects are the authority; turning this on sets all five at once, and turning it off clears all five. A request that cannot be served privately fails rather than quietly leaking."
       />
 
       <Field

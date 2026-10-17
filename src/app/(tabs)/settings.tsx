@@ -855,7 +855,7 @@ export default function SettingsScreen() {
           />
           <FactList
             ok
-            text="With a Management key, this app can change six things on your account: create, edit and delete API keys; add, change and remove bring-your-own-key provider credentials; create, edit and delete workspaces; set or clear a workspace spending cap; add or remove workspace members; and create, edit and delete guardrails, including which keys and members each one governs. It never writes to your usage, your balance or your activity — every one of those is read-only here."
+            text="With a Management key, this app can change four things on your account: create, edit and delete API keys; add, disable and delete bring-your-own-key provider credentials; set or clear a workspace spending cap; and create, edit and delete guardrails, including which keys and members each one governs. Workspaces themselves and their membership are created and edited at openrouter.ai — this app reads them. It never writes to your usage, your balance or your activity — every one of those is read-only here."
           />
 
           <Button
