@@ -60,7 +60,7 @@ Status key: `TODO` · `WIP` · `IMPLEMENTED` · `VERIFIED` · `BLOCKED` · `DROP
 
 | # | Requirement | Why it is needed | Status |
 | --- | --- | --- | --- |
-| I1 | The uncommitted working tree is checkpointed before the audit | The run must be recoverable and bisectable | VERIFIED — commit `749ce6d`; this run's work left uncommitted for review |
+| I1 | The uncommitted working tree is checkpointed before the audit | The run must be recoverable and bisectable | VERIFIED — commit `749ce6d`; the audit and the web-tab follow-up are committed locally (`ce6ffbe`, `0cd5f8f`, and the latest commit); nothing is pushed |
 | I2 | Test-run warnings (`act()`, force-exited worker) are triaged | A suite that leaks is a suite that will fail intermittently | **PARTIAL.** Every app-owned timer and subscription was reviewed and has a cleanup (`ResetCountdown`, `FreshnessNote`, `client.ts` abort timers, `credential.ts` probe deadline, React Native `AppState`/`AccessibilityInfo` listeners, clipboard-reset timers, save/copy timers). `pnpm exec jest --detectOpenHandles` never terminates, so the remaining handle is inside a dependency (jest-expo / RN). The warning predates this run (it is in the 204-test baseline above) and the suite is deterministic in ~4 s. Recorded in §7, not fixed. |
 
 ### Out of scope
@@ -126,6 +126,7 @@ checked where the failure is invisible), `REPORT` (deliberate, see §7).
 | 17 | F | `docs/RELEASE-CHECKLIST.md` | Expected outputs were stale counts ("10 suites, 144 tests", "17 static routes" against a 21-route export). The numbers are no longer printed; the commands print their own results. | nit | FIXED |
 | 18 | F | this file | The ledger described an unfinished run (204 tests, empty findings table). | nit | FIXED |
 | 19 | E | `theme/ThemeProvider.tsx` | `useColorScheme()` (react-native-web) initialises from `Appearance.getColorScheme()` **during render**. The static build is rendered in Node, where there is no `matchMedia`, so the HTML is always the light palette; in a dark-preference browser the first client render was dark, so React discarded the tree — different text ("Following the system. Currently light.") and different colours on every screen. Now `useSyncExternalStore` with a server snapshot of `light`: hydration matches, and the live scheme applies on the next commit. | blocking | FIXED — hydration test (jsdom + react-dom, proven to fail against `useColorScheme`); production build verified in Chrome in **both** light and dark schemes with zero errors |
+| 20 | E | `app/(tabs)/_layout.web.tsx` (new) | `NativeTabs`'s web shim renders Radix Tabs, whose DOM ids embed React Navigation's route key. `TabRouter` builds that key as `` `${name}-${nanoid()}` `` on every mount, so static HTML and hydration can never agree; every trigger and panel produced an attribute-only hydration warning in development. Web now uses app-owned headless `expo-router/ui` tabs: the same floating pill (24px top, 40px tall, 25px radius, `accentSubtle` active pill), real anchors in a `<nav>` with `aria-current="page"`, no generated ids. Native `NativeTabs` is unchanged. The shim also ignored the 11px `labelStyle` (Chrome rendered its buttons at 13.33px); labels now use `theme.type.micro` (11/14). | important | FIXED — dev and production exports re-checked in Chrome, both schemes: **zero hydration warnings**, zero production console errors, tab clicks are client-side (0 document navigations), static HTML is a `<nav>` with five `<a href>` and `aria-current="page"`, the bar stays at `top: 24px` after scrolling, and the active pill is revealed at 390px and 320px. Browser verification only (Jest renders the iOS layout). Upstream report: `~/expo-router-native-tabs-hydration.md` |
 
 ## 6. Decisions and assumptions
 
@@ -136,7 +137,7 @@ checked where the failure is invisible), `REPORT` (deliberate, see §7).
 | D3 | Verification of live API *success* shapes uses the recorded live payloads already in the repo | No credential is available and inventing one is not permitted | Yes — pinned by recorded payloads. The live *failure* path is additionally driven in the browser (§8) with a refused key |
 | D4 | §6.5's type scale and §6.3's semantic hexes are **not** migrated to the spec's exact table | The spec names tokens the theme does not have (`title3` 20/25, `bodyDense` 15/20, `footnote` 13/18) and sizes the theme does not use (display 34 vs 40, body 17 vs 16, callout 16 vs 15); a migration would drop `bodyStrong`/`captionStrong`/`overline`/`mono`, which the spec never replaces, and is an app-wide visual change rather than an audit fix. The shipped palette was measured: all semantic colours clear AA on `bg`/`surface`/`elevated`/`surfacePressed` in both themes | No — recorded in §7 |
 | D5 | `expo-clipboard ~57.0.2` has no `android.isSensitive` | Verified against the installed typings; §7.2's item is not implementable on this SDK. `expo-screen-capture ~57.0.4` is installed and used for the screenshot protection that *is* available | No — recorded in §7 |
-| D6 | The server/client attribute-only hydration warning from expo-router/ui's Radix tab ids is not worked around | The app-level text mismatches are fixed (findings 3 and 19). The remaining skew is inside `expo-router/ui`'s tab bar (`id`/`aria-controls` from Radix `useId`), appears only in development builds, and does not affect the working tab navigation. Working around it would mean replacing the framework tab bar | No — recorded in §7 |
+| D6 | Web owns its tab bar instead of using `NativeTabs` | The shim's Radix ids embed `route.key`, which `TabRouter` generates with `nanoid()` per mount, so the static HTML and the client can never agree (finding 20). Replacing the web bar is the only app-level fix; native keeps the real `UITabBarController`/`BottomNavigationView`. The headless tabs render the focused screen and real URLs, so the static export navigates without JavaScript and ships no generated ids. Upstream report drafted in `~/expo-router-native-tabs-hydration.md` | No — web-only implementation choice; native untouched |
 
 ## 7. Known issues (deliberate, report-only, or release prerequisites)
 
@@ -154,38 +155,35 @@ checked where the failure is invisible), `REPORT` (deliberate, see §7).
 
 **Framework / tooling**
 
-5. expo-router/ui's Radix tab ids differ between the static render and hydration (attribute-only,
-   development builds only; navigation verified working) — D6. This is the only hydration
-   diagnostic left: the text/everything mismatches from findings 3 and 19 are fixed.
-6. The Jest worker still reports "failed to exit gracefully". App-owned timers and subscriptions
+5. The Jest worker still reports "failed to exit gracefully". App-owned timers and subscriptions
    all have cleanups; `--detectOpenHandles` never terminates, so the handle is in a dependency.
    Pre-existing (in the 204-test baseline), non-blocking, suite deterministic (I2).
 
 **Unwired by design** (each carries a doc comment saying so; recorded rather than wired to a
 surface that would be fabricating a capability)
 
-7. `isVaultAvailable`, `isAppHiddenFromMarketplace`, `projectDailySpend`, `summarizeLatency`;
+6. `isVaultAvailable`, `isAppHiddenFromMarketplace`, `projectDailySpend`, `summarizeLatency`;
    the six workspace-lifecycle hooks (write routes this build does not surface); `readBoolean`,
    `sumColumn`, `readMetric`, `lastCompletedUtcDay`.
 
 **Adjacent product gaps** (found while tracing flows; not fixed in this pass because each is a
 feature, not a defect in an existing behaviour)
 
-8. `router.back()` on a deep-linked key detail screen has no history — the only way out on web is
+7. `router.back()` on a deep-linked key detail screen has no history — the only way out on web is
    the browser's own back button.
-9. The keys list has no pagination (offset API, one page read).
-10. Connecting before `hydrate()` has finished can report the new credential as `invalid`.
-11. Overview has no "delta vs yesterday".
-12. The keys tab does not show a `limit_reset` countdown (the Overview card does).
-13. The usage latency chart plots per-bucket averages with quiet buckets zero-filled.
-14. There is no integration test for a *background refetch failure* across a whole screen (the
+8. The keys list has no pagination (offset API, one page read).
+9. Connecting before `hydrate()` has finished can report the new credential as `invalid`.
+10. Overview has no "delta vs yesterday".
+11. The keys tab does not show a `limit_reset` countdown (the Overview card does).
+12. The usage latency chart plots per-bucket averages with quiet buckets zero-filled.
+13. There is no integration test for a *background refetch failure* across a whole screen (the
     per-section behaviour is tested).
-15. `useWorkspaces` drops the route's `total_count`, so the workspaces header cannot state
+14. `useWorkspaces` drops the route's `total_count`, so the workspaces header cannot state
     "page of total".
 
 **Release prerequisites (not code defects)**
 
-16. `LEGAL_DOMAIN` in `src/lib/legal.ts` is deliberately empty; the privacy policy must be
+15. `LEGAL_DOMAIN` in `src/lib/legal.ts` is deliberately empty; the privacy policy must be
     hosted and the constant set before submission (the app shows an in-app fallback until then).
     See `docs/RELEASE-CHECKLIST.md`.
 
@@ -206,5 +204,6 @@ Run on 2026-10-19, in this working tree, with the outputs read (not inferred):
 | 9 | Journey: paste a key the account does not have → Connect | live `GET https://openrouter.ai/api/v1/key` → **401**; the app shows "Your OpenRouter API key was rejected." + "Paste a different key"; nothing written to storage (`localStorage` empty) |
 | 10 | Journey: tab bar (Keys, Usage, Models, Settings, Overview) | every tab renders; model detail route resolves (`/model/aion-labs%2Faion-3.5`) |
 | 11 | Journey: `+not-found` → "Back to Overview" | navigates to `/` |
-| 12 | Theme hydration (the reported failure), production export | With JavaScript disabled the static artifact is the light palette (`rgb(252,252,254)`) even under a dark preference. After hydration: dark preference → `/` is `rgb(3,8,10)`, Settings reads "Following the system. Currently dark.", zero hydration errors; light preference → light palette, "Currently light.", likewise silent. Development build: only the documented Radix tab-id attribute warning remains (D6) |
+| 12 | Theme hydration (the reported failure), production export | With JavaScript disabled the static artifact is the light palette (`rgb(252,252,254)`) even under a dark preference. After hydration: dark preference → `/` is `rgb(3,8,10)`, Settings reads "Following the system. Currently dark.", zero hydration errors; light preference → light palette, "Currently light.", likewise silent. Development build: **zero hydration warnings** in both schemes |
 | 13 | Mutation checks | each security/harness fix's new tests were re-run against the unfixed code and failed there; files restored byte-identical (`diff -q`). The theme hydration test fails against `useColorScheme()` and passes against `useSyncExternalStore` |
+| 14 | Web tab bar (finding 20), dev and production exports | At 390×844 and 320×700 in Chrome: no `radix-` ids in the document, static HTML is `<nav aria-label="Main">` with five `<a href>` links and `aria-current="page"` on the active route; clicking Usage/Settings changes the route with **0 document navigations**; the bar is `position: fixed; top: 24px` and stays at `y=24` after scrolling 400px; its active pill is revealed (`scrollLeft` moves to the end) at both widths; light/dark bar backgrounds are `rgb(252,252,254)`/`rgb(3,8,10)` with `accentSubtle` pills. The nav precedes the screen in DOM/tab order (Tab reaches Overview first) and its focus ring is the accent in both themes (`rgb(92,117,0)`/`rgb(200,255,0)`). Dev export: **0 hydration warnings** in both schemes; its only console errors are the dev bundle's HMR WebSocket 404s because the export is served without the Expo dev server. Production: 0 console/page errors |

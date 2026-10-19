@@ -21,6 +21,9 @@
  * reads as itself. Every glyph name below was verified against the shipped
  * symbol tables; an unknown name is a silent blank at runtime, not a type
  * error, so the check has to happen when the list is written.
+ *
+ * Web does not use this file: `_layout.web.tsx` owns the floating pill bar
+ * there. Keep the five tab names in sync when adding or renaming a route.
  */
 
 import { NativeTabs } from 'expo-router/unstable-native-tabs';
