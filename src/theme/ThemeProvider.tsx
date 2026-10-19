@@ -1,7 +1,15 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { AccessibilityInfo, Platform, useColorScheme } from 'react-native';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { AccessibilityInfo, Appearance, Platform } from 'react-native';
 
 import { themes, type Theme, type ThemeName } from './tokens';
 
@@ -22,8 +30,44 @@ interface ThemeContextValue {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
+function subscribeToColorScheme(onChange: () => void): () => void {
+  const subscription = Appearance.addChangeListener(() => onChange());
+  return () => subscription.remove();
+}
+
+function clientColorScheme(): 'light' | 'dark' {
+  return Appearance.getColorScheme() === 'dark' ? 'dark' : 'light';
+}
+
+function serverColorScheme(): 'light' | 'dark' {
+  // The static web render runs in Node, where `react-native-web`'s Appearance
+  // has no `matchMedia` and answers light. This is the palette the exported
+  // HTML is rendered with; it must stay in step with that fact.
+  return 'light';
+}
+
+/**
+ * The OS colour scheme, hydration-safe.
+ *
+ * Not `useColorScheme()`: on web that hook initialises its state from
+ * `Appearance.getColorScheme()` *during render*. The static build renders in
+ * Node, where there is no `matchMedia`, so the exported HTML is always the
+ * light palette — and a dark-preference browser's first client render would
+ * be dark. React compares that against the light HTML, finds different text
+ * ("Following the system. Currently light.") and different colours, and throws
+ * the whole server-rendered tree away. `getServerSnapshot` is the supported
+ * escape: React uses it for the hydration render and re-renders with the
+ * client value immediately afterwards, so a dark-mode visitor gets one light
+ * commit instead of a regenerated document.
+ *
+ * Native never consults `getServerSnapshot`; `Appearance` is the live source.
+ */
+function useSystemColorScheme(): 'light' | 'dark' {
+  return useSyncExternalStore(subscribeToColorScheme, clientColorScheme, serverColorScheme);
+}
+
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const systemScheme = useColorScheme();
+  const systemScheme = useSystemColorScheme();
   const [preference, setPreferenceState] = useState<ThemePreference>('system');
   const [reduceMotion, setReduceMotion] = useState(false);
 

@@ -51,7 +51,7 @@ Status key: `TODO` · `WIP` · `IMPLEMENTED` · `VERIFIED` · `BLOCKED` · `DROP
 | --- | --- |
 | `pnpm typecheck` | clean (`tsc --noEmit`, strict) |
 | `pnpm lint` | clean (`expo lint`, whole repo) |
-| `pnpm test` | **27 suites, 318 tests, all passing**, ~4 s |
+| `pnpm test` | **28 suites, 319 tests, all passing**, ~4 s |
 | `pnpm format:check` | clean |
 | `pnpm build:web` | exit 0, 21 static routes |
 | `pnpm validate` | all four gates green |
@@ -125,6 +125,7 @@ checked where the failure is invisible), `REPORT` (deliberate, see §7).
 | 16 | A | `lib/api/openrouter.ts`, `lib/legal.ts` | Dead code that claimed a state that does not exist: `OPENROUTER_KEYS_URL` (duplicate of `KEYS_URL`), `isVerifiedTier` (plus its dangling doc comment), `givenDisconnected`. | nit | FIXED |
 | 17 | F | `docs/RELEASE-CHECKLIST.md` | Expected outputs were stale counts ("10 suites, 144 tests", "17 static routes" against a 21-route export). The numbers are no longer printed; the commands print their own results. | nit | FIXED |
 | 18 | F | this file | The ledger described an unfinished run (204 tests, empty findings table). | nit | FIXED |
+| 19 | E | `theme/ThemeProvider.tsx` | `useColorScheme()` (react-native-web) initialises from `Appearance.getColorScheme()` **during render**. The static build is rendered in Node, where there is no `matchMedia`, so the HTML is always the light palette; in a dark-preference browser the first client render was dark, so React discarded the tree — different text ("Following the system. Currently light.") and different colours on every screen. Now `useSyncExternalStore` with a server snapshot of `light`: hydration matches, and the live scheme applies on the next commit. | blocking | FIXED — hydration test (jsdom + react-dom, proven to fail against `useColorScheme`); production build verified in Chrome in **both** light and dark schemes with zero errors |
 
 ## 6. Decisions and assumptions
 
@@ -135,7 +136,7 @@ checked where the failure is invisible), `REPORT` (deliberate, see §7).
 | D3 | Verification of live API *success* shapes uses the recorded live payloads already in the repo | No credential is available and inventing one is not permitted | Yes — pinned by recorded payloads. The live *failure* path is additionally driven in the browser (§8) with a refused key |
 | D4 | §6.5's type scale and §6.3's semantic hexes are **not** migrated to the spec's exact table | The spec names tokens the theme does not have (`title3` 20/25, `bodyDense` 15/20, `footnote` 13/18) and sizes the theme does not use (display 34 vs 40, body 17 vs 16, callout 16 vs 15); a migration would drop `bodyStrong`/`captionStrong`/`overline`/`mono`, which the spec never replaces, and is an app-wide visual change rather than an audit fix. The shipped palette was measured: all semantic colours clear AA on `bg`/`surface`/`elevated`/`surfacePressed` in both themes | No — recorded in §7 |
 | D5 | `expo-clipboard ~57.0.2` has no `android.isSensitive` | Verified against the installed typings; §7.2's item is not implementable on this SDK. `expo-screen-capture ~57.0.4` is installed and used for the screenshot protection that *is* available | No — recorded in §7 |
-| D6 | The server/client attribute-only hydration warning from expo-router/ui's Radix tab ids is not worked around | The app-level text mismatch is fixed (finding 3). The remaining skew is inside `expo-router/ui`'s tab bar (`id`/`aria-controls` from Radix `useId`), appears only in development builds, and does not affect the working tab navigation. Working around it would mean replacing the framework tab bar | No — recorded in §7 |
+| D6 | The server/client attribute-only hydration warning from expo-router/ui's Radix tab ids is not worked around | The app-level text mismatches are fixed (findings 3 and 19). The remaining skew is inside `expo-router/ui`'s tab bar (`id`/`aria-controls` from Radix `useId`), appears only in development builds, and does not affect the working tab navigation. Working around it would mean replacing the framework tab bar | No — recorded in §7 |
 
 ## 7. Known issues (deliberate, report-only, or release prerequisites)
 
@@ -154,7 +155,8 @@ checked where the failure is invisible), `REPORT` (deliberate, see §7).
 **Framework / tooling**
 
 5. expo-router/ui's Radix tab ids differ between the static render and hydration (attribute-only,
-   development builds only; navigation verified working) — D6.
+   development builds only; navigation verified working) — D6. This is the only hydration
+   diagnostic left: the text/everything mismatches from findings 3 and 19 are fixed.
 6. The Jest worker still reports "failed to exit gracefully". App-owned timers and subscriptions
    all have cleanups; `--detectOpenHandles` never terminates, so the handle is in a dependency.
    Pre-existing (in the 204-test baseline), non-blocking, suite deterministic (I2).
@@ -195,13 +197,14 @@ Run on 2026-10-19, in this working tree, with the outputs read (not inferred):
 | --- | --- | --- |
 | 1 | `pnpm typecheck` | clean |
 | 2 | `pnpm lint` | clean |
-| 3 | `pnpm test` | **27 suites, 318 tests, all passing** (~4 s) |
+| 3 | `pnpm test` | **28 suites, 319 tests, all passing** (~4 s) |
 | 4 | `pnpm format:check` | clean |
 | 5 | `pnpm validate` (1–4) | all green |
 | 6 | `pnpm build:web` | exit 0, 21 static routes |
-| 7 | Static export served locally, driven in Chrome 155 (throwaway Playwright harness, not committed) | **zero console errors, zero page errors**; server-rendered text identical to the hydrated DOM |
+| 7 | Static export served locally, driven in Chrome 155 (throwaway Playwright harness, not committed) | **zero console errors, zero page errors in both light and dark colour schemes**; server-rendered text identical to the hydrated DOM |
 | 8 | Journey: Overview → "Connect an API key" | lands on `/connect`, connect screen renders |
 | 9 | Journey: paste a key the account does not have → Connect | live `GET https://openrouter.ai/api/v1/key` → **401**; the app shows "Your OpenRouter API key was rejected." + "Paste a different key"; nothing written to storage (`localStorage` empty) |
 | 10 | Journey: tab bar (Keys, Usage, Models, Settings, Overview) | every tab renders; model detail route resolves (`/model/aion-labs%2Faion-3.5`) |
 | 11 | Journey: `+not-found` → "Back to Overview" | navigates to `/` |
-| 12 | Mutation checks | each security/harness fix's new tests were re-run against the unfixed code and failed there; files restored byte-identical (`diff -q`) |
+| 12 | Theme hydration (the reported failure), production export | With JavaScript disabled the static artifact is the light palette (`rgb(252,252,254)`) even under a dark preference. After hydration: dark preference → `/` is `rgb(3,8,10)`, Settings reads "Following the system. Currently dark.", zero hydration errors; light preference → light palette, "Currently light.", likewise silent. Development build: only the documented Radix tab-id attribute warning remains (D6) |
+| 13 | Mutation checks | each security/harness fix's new tests were re-run against the unfixed code and failed there; files restored byte-identical (`diff -q`). The theme hydration test fails against `useColorScheme()` and passes against `useSyncExternalStore` |
