@@ -39,7 +39,6 @@ import {
   vendorOf,
 } from '../(tabs)/models';
 import {
-  Avatar,
   Chip,
   EmptyState,
   ErrorState,
@@ -52,6 +51,7 @@ import {
   Text,
   type TextTone,
 } from '../../components/ui';
+import { VendorLogo } from '../../components/VendorLogo';
 import { useModel, useModelEndpoints } from '../../hooks/queries';
 import { toApiError } from '../../lib/api/errors';
 import type { ModelEndpoint, Model, ModelPricingOverride } from '../../lib/api/schemas';
@@ -517,7 +517,7 @@ export default function ModelDetailScreen() {
 
       {/* ------------------------------------------------------- header -- */}
       <View style={styles.header}>
-        <Avatar label={vendor} size={48} />
+        <VendorLogo vendor={vendor} size={48} />
         <View style={styles.headerText}>
           <Text variant="title1" numberOfLines={2}>
             {model.name ?? model.id}
@@ -829,7 +829,7 @@ function ProviderCard({
           .join(', ')}
       >
         <View style={styles.providerHead}>
-          <Avatar label={provider.name} size={32} />
+          <VendorLogo vendor={provider.name} size={32} />
           <View style={styles.providerTitle}>
             <Text variant="bodyStrong" numberOfLines={1}>
               {provider.name}

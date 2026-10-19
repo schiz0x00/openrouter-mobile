@@ -2,7 +2,10 @@
  * Root layout.
  *
  * Provider order matters and is deliberate:
- *   1. SafeAreaProvider  — everything below reads insets
+ *   1. SafeAreaProvider  — everything below reads insets. Who *applies* them
+ *      is decided once, in `components/ui/Screen.tsx`: the stack header owns
+ *      the top of every route in this Stack, the tab layouts declare their
+ *      own chrome, and `Screen` pads whatever the chrome leaves to it.
  *   2. GestureHandlerRootView — native gestures need a root view above them
  *   3. QueryClientProvider  — mounted inside the theme so a query can read the
  *      active theme if it ever needs to
@@ -16,19 +19,27 @@
  * every tab switch and every pull-to-refresh overshoot.
  */
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import NetInfo from '@react-native-community/netinfo';
+import {
+  focusManager,
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query';
 import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AppState, Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ApiError, toApiError } from '../lib/api/errors';
+import { persistPublicQueryCache, restorePublicQueryCache } from '../lib/storage/queryCache';
+import { primeVault } from '../lib/storage/vault';
 import { useAppVisibilityStore } from '../state/appVisibility';
 import { setQueryClient, useCredentialStore } from '../state/credential';
-import { ThemeProvider, useTheme } from '../theme/ThemeProvider';
+import { ThemeProvider, themePreferenceReady, useTheme } from '../theme/ThemeProvider';
 
 /**
  * The splash is pinned here, before the first render, so the user never sees a
@@ -40,6 +51,47 @@ import { ThemeProvider, useTheme } from '../theme/ThemeProvider';
 void SplashScreen.preventAutoHideAsync().catch(() => {
   // Already hidden, or unsupported on this platform. Nothing to recover from.
 });
+
+/**
+ * React Query's focus and online signals, wired to the platform.
+ *
+ * On the web the library reads `visibilitychange` and `online` itself. On a
+ * phone it reads nothing unless told to: `refetchOnWindowFocus` and
+ * `refetchOnReconnect` were both configured and neither ever fired, and
+ * queries kept being issued into a dead network (each one spending its full
+ * deadline before failing) because `onlineManager` believed the device was
+ * always online. With these two listeners a spend figure refreshes when the
+ * app comes back, queries pause while there is no connection and resume the
+ * moment there is one, and nothing is retried against a radio that is off.
+ */
+if (Platform.OS !== 'web') {
+  focusManager.setEventListener((handleFocus) => {
+    const subscription = AppState.addEventListener('change', (state) => {
+      handleFocus(state === 'active');
+    });
+    return () => subscription.remove();
+  });
+  onlineManager.setEventListener((setOnline) =>
+    NetInfo.addEventListener((state) => {
+      // `null` means "not known yet"; treated as online so a query is never
+      // held back by a signal that has not arrived.
+      setOnline(state.isConnected !== false);
+    })
+  );
+}
+
+/**
+ * Everything the first frame needs from disk, started at import so it runs
+ * while the bundle initialises: the theme preference (so the first frame is
+ * the right palette) and the stored public catalog (so the Models tab has
+ * rows before the network answers). Neither is account data. Bounded, so a
+ * storage layer that hangs can delay the first frame by at most this long.
+ */
+const BOOT_DEADLINE_MS = 1_500;
+
+// The keychain read, started now rather than from the credential store's
+// effect, which runs only after the first full render. See `primeVault`.
+primeVault();
 
 function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -133,6 +185,7 @@ function RootNavigator() {
         <Stack.Screen name="workspaces" options={{ title: 'Workspaces' }} />
         <Stack.Screen name="members" options={{ title: 'Organization' }} />
         <Stack.Screen name="guardrails" options={{ title: 'Guardrails' }} />
+        <Stack.Screen name="+not-found" options={{ title: 'Not found' }} />
       </Stack>
     </View>
   );
@@ -163,17 +216,42 @@ export default function RootLayout() {
   // one place the handoff happens. A subscribe-and-clear effect here would be
   // the same guarantee by a longer road — this one cannot be forgotten by the
   // next `disconnect()` caller.
+  //
+  // Set synchronously, during the first render, rather than in an effect: the
+  // credential store starts its probe from an effect too, and an effect-order
+  // handoff left the probe's `/key` answer with no cache to be seeded into on
+  // the very launch where it matters most.
+  setQueryClient(queryClient);
+
+  // The boot gate. Nothing renders until the two disk reads above have
+  // answered (or the deadline has passed); the splash is still up, so the
+  // user sees the launch screen for the few milliseconds this takes instead of
+  // a light-palette frame repainting dark or a catalog skeleton repainting
+  // with rows. On web the reads are no-ops and this resolves at once.
+  const [booted, setBooted] = useState(Platform.OS === 'web');
   useEffect(() => {
-    setQueryClient(queryClient);
-  }, [queryClient]);
+    if (booted) return;
+    let cancelled = false;
+    const deadline = new Promise<void>((resolve) => setTimeout(resolve, BOOT_DEADLINE_MS));
+    void Promise.race([
+      Promise.all([themePreferenceReady, restorePublicQueryCache(queryClient)]),
+      deadline,
+    ]).finally(() => {
+      if (!cancelled) setBooted(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [booted, queryClient]);
+
+  // Keeps the on-disk public catalog current for the next launch.
+  useEffect(() => persistPublicQueryCache(queryClient), [queryClient]);
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <SafeAreaProvider>
         <QueryClientProvider client={queryClient}>
-          <ThemeProvider>
-            <RootNavigator />
-          </ThemeProvider>
+          <ThemeProvider>{booted ? <RootNavigator /> : null}</ThemeProvider>
         </QueryClientProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>

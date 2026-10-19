@@ -112,14 +112,17 @@ src/
 │   ├── members.tsx           organization members
 │   └── guardrails.tsx        policy: model/provider/region restrictions, ZDR, assignments
 ├── components/
-│   ├── ui/                   Text, Surface, GlassSurface, Button, ListRow, Segmented,
-│   │                         Stat, ProgressMeter, Chip, Skeletons, Empty/Error/Gated
+│   ├── ui/                   Screen (safe-area ownership), Sheet, Text, Surface, Button,
+│   │                         ListRow, Segmented, Stat, ProgressMeter, Chip, Skeletons, states
+│   ├── VendorLogo.tsx        a lab's logo, initials behind it
 │   └── charts/               TimeSeriesChart, RankedBars, DonutChart
 ├── lib/
 │   ├── api/                  client, errors, zod schemas, endpoint fns, capabilities
 │   ├── analytics/            pure: series, ranking, summaries (all unit-tested)
+│   ├── catalog/              where a lab's logo comes from
 │   ├── format/               money, tokens, durations, dates
-│   └── storage/vault.ts      the only place a key is ever read
+│   └── storage/              vault.ts (the only place a key is ever read), queryCache.ts
+├── hooks/                    react-query bindings, query keys, useTabWarm
 ├── state/credential.ts       non-secret credential state
 └── theme/                    tokens + provider
 ```
@@ -153,6 +156,73 @@ tests are where the interesting decisions are pinned — sub-cent costs that mus
 - **A guardrail with no assignments governs nothing.** That is a different policy from one that
   governs every key, so the list never shows a policy without also showing the server-reported
   count of what it applies to.
+
+### Layout and safe areas
+
+Every route body is a `Screen` (`components/ui/Screen.tsx`), and `Screen` is the only thing in
+the app that pads for system UI. A layout declares the *chrome* it provides through
+`ScreenChromeProvider`, and the rules for who clears which edge live in one table in that file:
+
+| Chrome | Top edge | Bottom edge |
+|---|---|---|
+| Root `Stack` (default) | The native header, on both platforms | `Screen` pads `insets.bottom` (home indicator / gesture bar) |
+| `NativeTabs`, iOS | The host adjusts the first scroll view's content insets (status bar, tab bar) | Same mechanism; nothing added, so the minimising bar never jumps |
+| `NativeTabs`, Android | `Screen` pads `insets.top` (edge-to-edge is mandatory) | `NativeTabs` wraps the tab in a bottom `SafeAreaView`; the bar takes layout space |
+| Web pill bar | `Screen` clears the fixed bar plus `env(safe-area-inset-top)` | `Screen` pads `insets.bottom` |
+
+Nothing else — no section, card, list row or sheet — applies an inset, so the same edge is never
+padded twice. `Screen` also holds a blurred tab on the theme it last rendered with
+(`ThemeGate`): native tabs keep all five mounted, and a theme change used to redraw every tab to
+show one. A tab catches up in place when it is next focused. Bottom sheets are the one surface that touches the screen bottom with no bar under
+them; they are all the shared `Sheet`, which pads its own bottom edge and shrinks under a 92 % cap
+so a long form scrolls inside it. Hardcoded tab-bar heights, notch offsets and `vh` units do not
+exist in the codebase, and `useSafeAreaInsets` is called in exactly three files: `Screen`, `Sheet`
+and the web tab bar.
+
+### Performance
+
+The target is a $150 Android phone or an iPhone XR, so the rules below are about doing less work,
+not about hiding it behind a spinner.
+
+**Launch.** Two disk reads start at import time and the first frame waits on both behind the
+splash: the theme preference (so the first frame is the right palette rather than a light frame
+repainting dark) and the stored public model catalog (so the Models tab has rows before the network
+answers). The keychain read starts at import too. The credential store then starts the session
+*connected* from the profile it verified last time, with the `/key` probe running in the background
+— every screen's queries begin in parallel with the probe instead of after it, and a key the probe
+rejects is withdrawn the same way a foreground re-check withdraws it. The probe's answer is written
+under the `/key` query's own cache entry, so the Overview never requests it a second time (at
+launch, on foreground, or on pull-to-refresh). Blurred tabs defer their requests
+(`hooks/useTabWarm.ts`) until they are focused or the launch has settled, so a cold start issues
+the Overview's six requests and nothing else.
+
+**Catalog on disk.** `GET /models` is a megabyte of JSON. It is written to the app's document
+directory after each successful read and restored before the first frame
+(`lib/storage/queryCache.ts`). Only public, credential-free data is ever persisted — the catalog and
+the provider-icon list — and the allow-list is a predicate on the query key, so a new account query
+cannot leak onto disk by omission. The file is removed by "Delete all local data".
+
+**Re-reads keep the data.** A range change on Overview or Usage keeps the previous window's rows on
+screen, dimmed, until the new ones arrive in a single commit — but only within one account: the
+placeholder is dropped across a credential swap, so another account's spend is never shown as a
+placeholder. React Query's focus and online signals are wired to `AppState` and NetInfo, so a
+figure refreshes when the app comes back, queries pause with no connection and resume on reconnect,
+and nothing retries against a radio that is off.
+
+**Optimistic writes.** Editing a key, enabling or disabling a BYOK credential, and assigning keys
+or members to a guardrail update the cached row in the same frame as the tap, restore it if the
+request fails, and re-read afterwards. Server-computed fields (`usage`, `limit_remaining`) are never
+guessed; the response replaces the row wholesale.
+
+**Rendering.** A model opened from the catalog starts from the catalog's record, so the header and
+pricing are on screen with the navigation and only the endpoint list loads. Skeleton groups run one
+pulse animation for the whole group rather than one per block. A theme change re-renders only the
+focused tab (`ThemeGate`). Release builds are minified and resource-shrunk (`expo-build-properties`).
+
+Measured on a Xiaomi (Android 16) release build: cold start to the Overview's figures is about 1.2 s
+after the first frame; the Models tab shows the catalog from disk within 0.7 s of a tap on a cold
+start; a theme change paints the new palette in one commit (one long frame of ~100 ms); tab
+switches render with no dropped frames and no blank frame.
 
 ### Colour
 
@@ -193,3 +263,20 @@ content is only stored if Input & Output Logging is enabled, which is an account
 app cannot read or change, and the generation screen says so when content is unavailable. Individual
 model providers have their own retention and training policies, and some do train on prompts; the
 app links to OpenRouter's privacy settings rather than making claims on their behalf.
+
+**What is on disk.** The key is in the platform keychain; the redacted key label, tier and user id,
+the theme preference and the marketplace-visibility toggle are in app storage; and the public model
+catalog and provider-icon list are a file in the app's document directory so the Models tab can
+open without a network round trip. Balances, spend, analytics, the key list, BYOK credentials,
+workspaces and the organization roster are held in memory only and are never written to disk.
+"Delete all local data" removes all of the above.
+
+**Lab logos.** The catalog and model screens show each lab's mark, resolved the way the
+openrouter.ai site resolves it: a snapshot of the site's own author table (hosted files on
+`openrouter.ai/images/icons/…`, or the lab's homepage favicon), then the site's live provider list
+(`/api/frontend/v1/all-providers`, undocumented, read unauthenticated once a day) so a lab that is
+also a provider gets its logo with no code change, then initials. Favicons are fetched through
+openrouter.ai's own `image-proxy` route, so the app still talks to one host; only if the proxy
+refuses does the image fall back to Google's favicon service directly, which is the one request that
+can leave openrouter.ai. The table, the proxy and the fallback are in `lib/catalog/vendorLogos.ts`.
+

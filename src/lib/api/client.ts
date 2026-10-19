@@ -119,6 +119,12 @@ function isIdempotentMethod(method: string): boolean {
 export interface RequestOptions {
   method?: 'GET' | 'PUT' | 'POST' | 'PATCH' | 'DELETE';
   path: string;
+  /**
+   * Origin and prefix the path is appended to. Defaults to the public v1 API;
+   * the single caller that overrides it is the provider-icon lookup, which
+   * reads an openrouter.ai *frontend* route. Nothing else should.
+   */
+  baseUrl?: string;
   query?: Record<string, string | number | boolean | undefined | null>;
   body?: unknown;
   /** Pass `false` for endpoints that work unauthenticated. Defaults to true. */
@@ -292,6 +298,7 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
     query,
     body,
     auth = true,
+    baseUrl = API_BASE_URL,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     signal,
   } = options;
@@ -300,7 +307,7 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
   // Keychain for a request that is already known to be dead.
   if (signal?.aborted) throw cancelled();
 
-  const url = `${API_BASE_URL}${path}${buildQueryString(query)}`;
+  const url = `${baseUrl}${path}${buildQueryString(query)}`;
 
   const headers: Record<string, string> = {
     Accept: 'application/json',

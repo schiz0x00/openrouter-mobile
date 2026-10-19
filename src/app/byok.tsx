@@ -34,9 +34,7 @@
 
 import React, { useCallback, useMemo, useState } from 'react';
 import {
-  KeyboardAvoidingView,
   Linking,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -53,12 +51,14 @@ import {
   Chip,
   EmptyState,
   ErrorState,
+  IconButton,
   ListRow,
   Notice,
   Screen,
   Section,
   SectionHeader,
   Segmented,
+  Sheet,
   SkeletonList,
   Surface,
   Text,
@@ -75,7 +75,7 @@ import type { ApiError } from '../lib/api/errors';
 import type { ByokCredential, Provider } from '../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
 import { useCan, useCredentialTier } from '../state/credential';
-import { haptics, useReduceMotion, useTheme } from '../theme/ThemeProvider';
+import { haptics, useTheme } from '../theme/ThemeProvider';
 import type { Theme } from '../theme/tokens';
 
 /**
@@ -350,99 +350,6 @@ function FlagToggle({
 }
 
 /* --------------------------------------------------------------- sheet -- */
-
-function Sheet({
-  visible,
-  onRequestClose,
-  dismissible = true,
-  title,
-  subtitle,
-  children,
-}: {
-  visible: boolean;
-  onRequestClose: () => void;
-  dismissible?: boolean;
-  title: string;
-  subtitle?: string;
-  children: React.ReactNode;
-}) {
-  const theme = useTheme();
-  const reduceMotion = useReduceMotion();
-
-  return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType={reduceMotion ? 'none' : 'slide'}
-      statusBarTranslucent
-      onRequestClose={dismissible ? onRequestClose : () => {}}
-    >
-      <View style={styles.sheetRoot}>
-        <Pressable
-          style={[StyleSheet.absoluteFill, { backgroundColor: theme.colors.scrim }]}
-          onPress={dismissible ? onRequestClose : undefined}
-          accessibilityRole="button"
-          accessibilityLabel="Close"
-          accessibilityState={{ disabled: !dismissible }}
-          disabled={!dismissible}
-        />
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={styles.sheetHost}
-        >
-          <View
-            style={[
-              styles.sheet,
-              {
-                backgroundColor: theme.colors.surfaceElevated,
-                borderColor: theme.colors.border,
-                borderTopLeftRadius: theme.radius.xl,
-                borderTopRightRadius: theme.radius.xl,
-                padding: theme.spacing.lg,
-                gap: theme.spacing.md,
-              },
-            ]}
-          >
-            <View style={styles.sheetHeader}>
-              <View style={styles.sheetTitle}>
-                <Text variant="headline">{title}</Text>
-                {subtitle ? (
-                  <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-                    {subtitle}
-                  </Text>
-                ) : null}
-              </View>
-              <IconButtonClose onPress={onRequestClose} disabled={!dismissible} />
-            </View>
-            <ScrollView
-              style={styles.sheetBody}
-              contentContainerStyle={{ gap: theme.spacing.lg, paddingBottom: theme.spacing.md }}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-            >
-              {children}
-            </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </View>
-    </Modal>
-  );
-}
-
-function IconButtonClose({ onPress, disabled }: { onPress: () => void; disabled?: boolean }) {
-  return (
-    <Pressable
-      onPress={onPress}
-      disabled={disabled}
-      accessibilityRole="button"
-      accessibilityLabel="Close"
-      accessibilityState={{ disabled: Boolean(disabled) }}
-      style={({ pressed }) => [styles.closeButton, pressed ? { opacity: 0.6 } : null]}
-    >
-      <Icon name="close" size={18} />
-    </Pressable>
-  );
-}
 
 /* --------------------------------------------------------------- field -- */
 
@@ -772,14 +679,12 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
                   },
                 ]}
               />
-              <Pressable
+              <IconButton
+                label={form.reveal ? 'Hide the provider key' : 'Show the provider key'}
                 onPress={() => setForm((current) => ({ ...current, reveal: !current.reveal }))}
-                accessibilityRole="button"
-                accessibilityLabel={form.reveal ? 'Hide the provider key' : 'Show the provider key'}
-                style={({ pressed }) => [styles.closeButton, pressed ? { opacity: 0.6 } : null]}
               >
                 <Icon name={form.reveal ? 'lock' : 'key'} size={18} />
-              </Pressable>
+              </IconButton>
             </View>
           </Field>
 
@@ -1339,18 +1244,6 @@ const styles = StyleSheet.create({
   toggleText: { flex: 1, gap: 2 },
   switchTrack: { borderWidth: 0.5, justifyContent: 'center', paddingHorizontal: 2 },
   switchThumb: {},
-  sheetRoot: { flex: 1, justifyContent: 'flex-end' },
-  sheetHost: { maxHeight: '92%' },
-  sheet: { borderWidth: 0.5, borderBottomWidth: 0 },
-  sheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  sheetTitle: { flex: 1 },
-  closeButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
-  sheetBody: { maxHeight: '72%' },
   sheetActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
   sheetButton: { flexGrow: 1, flexShrink: 1, flexBasis: 132 },
   sheetButtonWide: { flexBasis: 200 },

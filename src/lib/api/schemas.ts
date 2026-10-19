@@ -538,6 +538,22 @@ export const providerSchema = z.looseObject({
 export const providerListSchema = envelope(z.array(providerSchema));
 
 /**
+ * `GET /api/frontend/v1/all-providers` — the openrouter.ai site's own provider
+ * list, **not** a documented API. Read for one field only: `icon.url`, which
+ * the public `/providers` does not carry. Everything else is `loose` and
+ * ignored, and the whole call degrades to the static logo table if the route
+ * ever changes shape (a parse failure is an `ApiError`, not a crash).
+ */
+export const frontendProviderSchema = z.looseObject({
+  slug: z.string(),
+  name: strOrNull,
+  displayName: strOrNull,
+  icon: z.looseObject({ url: strOrNull }).nullish(),
+});
+
+export const frontendProviderListSchema = envelope(z.array(frontendProviderSchema));
+
+/**
  * `GET /api/v1/endpoints/zdr` — a flat list of endpoints, one per provider.
  *
  * `status` is the same undocumented integer code `/models/{id}/endpoints`
@@ -1037,6 +1053,7 @@ export type Model = z.infer<typeof modelSchema>;
 export type ModelPricing = z.infer<typeof modelPricingSchema>;
 export type ModelEndpoint = z.infer<typeof modelEndpointSchema>;
 export type Provider = z.infer<typeof providerSchema>;
+export type FrontendProvider = z.infer<typeof frontendProviderSchema>;
 export type ZdrEndpoint = z.infer<typeof zdrEndpointSchema>;
 export type OrganizationMember = z.infer<typeof organizationMemberSchema>;
 export type ByokCredential = z.infer<typeof byokCredentialSchema>;

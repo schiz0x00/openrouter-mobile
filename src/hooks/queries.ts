@@ -31,56 +31,57 @@ import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tan
 import { ApiError, toApiError } from '../lib/api/errors';
 import {
   addWorkspaceMembers,
+  type AnalyticsQueryInput,
+  analyticsRows,
   assignKeysToGuardrail,
   assignMembersToGuardrail,
-  analyticsRows,
+  type BudgetInterval,
+  type ByokUpdateInput,
   createApiKey,
   createByokCredential,
+  type CreateByokInput,
   createGuardrail,
   createWorkspace,
+  type CreateWorkspaceInput,
   deleteApiKey,
   deleteByokCredential,
   deleteGuardrail,
-  deleteWorkspaceBudget,
   deleteWorkspace,
+  deleteWorkspaceBudget,
   fetchActivity,
-  fetchByokCredentials,
-  fetchWorkspaceBudgets,
-  fetchWorkspaceMembers,
-  fetchGuardrailKeyAssignments,
-  fetchGuardrailMemberAssignments,
-  fetchGuardrails,
-  fetchWorkspaces,
-  removeWorkspaceMembers,
-  unassignKeysFromGuardrail,
-  unassignMembersFromGuardrail,
-  updateByokCredential,
-  updateGuardrail,
-  updateWorkspace,
-  upsertWorkspaceBudget,
   fetchAnalyticsMeta,
   fetchApiKey,
   fetchApiKeys,
+  fetchByokCredentials,
   fetchCredits,
   fetchGeneration,
   fetchGenerationContent,
+  fetchGuardrailKeyAssignments,
+  fetchGuardrailMemberAssignments,
+  fetchGuardrails,
   fetchKeyInfo,
   fetchModel,
   fetchModelEndpoints,
   fetchModels,
   fetchOrganizationMembers,
+  fetchProviderIcons,
   fetchUserModels,
-  queryAnalytics,
-  updateApiKey,
-  type AnalyticsQueryInput,
-  type BudgetInterval,
-  type ByokUpdateInput,
-  type CreateWorkspaceInput,
-  type CreateByokInput,
+  fetchWorkspaceBudgets,
+  fetchWorkspaceMembers,
+  fetchWorkspaces,
   type GuardrailCreateInput,
   type GuardrailUpdateInput,
   type KeyCreateInput,
   type KeyUpdateInput,
+  queryAnalytics,
+  removeWorkspaceMembers,
+  unassignKeysFromGuardrail,
+  unassignMembersFromGuardrail,
+  updateApiKey,
+  updateByokCredential,
+  updateGuardrail,
+  updateWorkspace,
+  upsertWorkspaceBudget,
   type WorkspaceWriteFields,
 } from '../lib/api/openrouter';
 import type {
@@ -90,6 +91,7 @@ import type {
   ApiKey as ApiKeyRecord,
   ByokCredential,
   CreatedApiKey,
+  FrontendProvider,
   Generation,
   GenerationContent,
   Guardrail,
@@ -101,53 +103,13 @@ import type {
   Workspace,
   WorkspaceBudget,
 } from '../lib/api/schemas';
+import { buildProviderIconMap, type ProviderIconMap } from '../lib/catalog/vendorLogos';
 import { buildTimeRange, toApiTimestamp, type RangeKey, type TimeRange } from '../lib/format/dates';
 import type { CredentialTier } from '../lib/storage/vault';
 import { useCredentialEpoch } from '../state/credential';
+import { queryKeys } from './queryKeys';
 
-export const queryKeys = {
-  // `epoch` is the credential-identity discriminator. It is the last element of
-  // every credential-scoped key — including the invalidation prefixes below,
-  // which match by prefix, so a stale prefix would silently not match.
-  keyInfo: (tier: CredentialTier | null, epoch: number) =>
-    ['key', 'info', tier ?? 'none', epoch] as const,
-  credits: (tier: CredentialTier | null, epoch: number) =>
-    ['credits', tier ?? 'none', epoch] as const,
-  analyticsMeta: (tier: CredentialTier | null, epoch: number) =>
-    ['analytics', 'meta', tier ?? 'none', epoch] as const,
-  /**
-   * `bucket` is the range key plus the requested granularity (`'7d:day'`) or
-   * `'7d:none'` for a ranking query. Two requests over the same window that
-   * differ only in whether they are bucketed return different row shapes, so
-   * the granularity has to be part of the identity rather than only of the
-   * request body.
-   */
-  analytics: (tier: CredentialTier | null, bucket: string, fingerprint: string, epoch: number) =>
-    ['analytics', 'query', tier ?? 'none', bucket, fingerprint, epoch] as const,
-  activity: (tier: CredentialTier | null, epoch: number) =>
-    ['activity', tier ?? 'none', epoch] as const,
-  models: () => ['models', 'public'] as const,
-  userModels: (tier: CredentialTier | null, epoch: number) =>
-    ['models', 'user', tier ?? 'none', epoch] as const,
-  model: (id: string) => ['model', id] as const,
-  modelEndpoints: (id: string) => ['model', id, 'endpoints'] as const,
-  generation: (id: string, epoch: number) => ['generation', id, epoch] as const,
-  generationContent: (id: string, epoch: number) => ['generation', id, 'content', epoch] as const,
-  apiKeys: (tier: CredentialTier | null, epoch: number) =>
-    ['keys', 'list', tier ?? 'none', epoch] as const,
-  /**
-   * One key, by hash. Its own key rather than a filter over the list, because
-   * the list is one offset page of an account that may hold more.
-   */
-  apiKey: (hash: string, tier: CredentialTier | null, epoch: number) =>
-    ['keys', 'one', hash, tier ?? 'none', epoch] as const,
-  organizationMembers: (tier: CredentialTier | null, epoch: number) =>
-    ['organization', 'members', tier ?? 'none', epoch] as const,
-  guardrails: (tier: CredentialTier | null, epoch: number) =>
-    ['guardrails', tier ?? 'none', epoch] as const,
-  guardrailAssignments: (tier: CredentialTier | null, id: string, epoch: number) =>
-    ['guardrails', id, 'assignments', tier ?? 'none', epoch] as const,
-};
+export { queryKeys } from './queryKeys';
 
 /**
  * Server state cadences. Spec §5.3: `refetchInterval` 30 s on Usage and on the
@@ -242,10 +204,11 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
     // the user experiences are not the same number.
     staleTime: REFETCH_INTERVALS.live,
     refetchInterval: REFETCH_INTERVALS.live,
-    // Stated per query rather than inherited: the root layout's client default
-    // is `false`, and a spend dashboard left open overnight is stale the moment
-    // it is looked at again.
-    refetchOnWindowFocus: true,
+    // Deliberately *not* refetched on focus, unlike every other account query.
+    // The credential store already probes `/key` on every return to the
+    // foreground and writes the answer under this key (`seedKeyInfo`), so a
+    // focus refetch here was the same request a second time, racing the probe.
+    refetchOnWindowFocus: false,
     // No `retry` override. Setting one replaces the whole predicate from
     // `createQueryClient`, and the narrower one this used to carry re-tried
     // 404, 403-per-record, parse failures and — the real one — a 429 that
@@ -387,6 +350,8 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
   return useQuery<{ rows: AnalyticsRow[]; truncated: boolean; rowCount: number }, ApiError>({
     queryKey: queryKeys.analytics(tier, `${range}:${granularityKey}`, fingerprint, epoch),
     enabled: enabled && tier === 'management',
+    placeholderData: (previous, previousQuery) =>
+      keepSameAccountData(previous, previousQuery, tier ?? 'none', epoch),
     queryFn: async ({ signal }) => {
       const response = await queryAnalytics(
         {
@@ -417,6 +382,32 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
   });
 }
 
+/**
+ * Keeps the previous window's rows on screen while a new window loads.
+ *
+ * Changing the range used to drop every chart and stat to a skeleton for the
+ * length of a round trip, which on a phone reads as the screen being thrown
+ * away. The previous rows stay — the screens dim them via `isPlaceholderData`
+ * — and the new ones replace them in a single commit.
+ *
+ * Only across *the same account*. `keepPreviousData` would carry rows across
+ * a credential swap too, because it keeps whatever the observer last held, and
+ * the cache clear on a swap does not reach an observer's last result. The
+ * previous query's key is compared on tier and epoch, so a window change keeps
+ * its data and an account change starts from nothing.
+ */
+export function keepSameAccountData<T>(
+  previous: T | undefined,
+  previousQuery: { queryKey: readonly unknown[] } | undefined,
+  tier: string,
+  epoch: number
+): T | undefined {
+  // The hook's own key shape: ['analytics', 'query', tier, bucket, fingerprint, epoch].
+  const key = previousQuery?.queryKey;
+  if (!previous || !key || key.length !== 6) return undefined;
+  return key[2] === tier && key[5] === epoch ? previous : undefined;
+}
+
 /** `GET /api/v1/activity`. Management key only. The 30-day rollup. */
 export function useActivity(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
@@ -443,6 +434,27 @@ export function useModels(
   });
 }
 
+/**
+ * The provider → logo map, from the site's own provider list.
+ *
+ * Long-lived and never surfaced as an error: a logo is decoration, so a failed
+ * read yields an empty map and every `VendorLogo` falls through to the static
+ * table and then to initials. `select` builds the map once per response.
+ */
+export function useProviderIcons(): ProviderIconMap {
+  const query = useQuery<FrontendProvider[] | null, ApiError, ProviderIconMap>({
+    queryKey: queryKeys.providerIcons(),
+    queryFn: ({ signal }) => fetchProviderIcons(signal),
+    select: (providers) => buildProviderIconMap(providers ?? []),
+    staleTime: 24 * 60 * 60_000,
+    gcTime: 7 * 24 * 60 * 60_000,
+    retry: false,
+  });
+  return query.data ?? EMPTY_ICONS;
+}
+
+const EMPTY_ICONS: ProviderIconMap = {};
+
 /** `GET /api/v1/models/user`. Adds per-user endpoint and playground data. */
 export function useUserModels(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
@@ -455,12 +467,31 @@ export function useUserModels(tier: CredentialTier | null, enabled = true) {
   });
 }
 
+/**
+ * One model, seeded from the catalog.
+ *
+ * `/model/{id}` answers the same record the `/models` list already holds, so
+ * a detail opened from the catalog starts with that record rather than a
+ * skeleton: the header, pricing and capabilities are on screen in the same
+ * frame as the navigation, and only the endpoint list has to be fetched. The
+ * seed carries the list's own timestamp, so a fresh catalog means no detail
+ * request at all and a stale one is re-read in the background.
+ */
 export function useModel(modelId: string | null) {
+  const client = useQueryClient();
+  const listed = useMemo(() => {
+    if (!modelId) return null;
+    const state = client.getQueryState<Model[]>(queryKeys.models());
+    const model = state?.data?.find((entry) => entry.id === modelId);
+    return model ? { model, updatedAt: state?.dataUpdatedAt ?? 0 } : null;
+  }, [client, modelId]);
   return useQuery<Model, ApiError>({
     queryKey: queryKeys.model(modelId ?? ''),
     enabled: Boolean(modelId),
     queryFn: ({ signal }) => fetchModel(modelId as string, signal),
     staleTime: 60 * 60_000,
+    initialData: listed?.model,
+    initialDataUpdatedAt: listed?.updatedAt,
   });
 }
 
@@ -579,17 +610,57 @@ export function useCreateApiKey(
   });
 }
 
+/**
+ * Edits a key, optimistically.
+ *
+ * The fields the form sends — name, cap, reset cadence, disabled — are copied
+ * onto the cached record the moment the save is pressed, so the row on the
+ * keys tab and the card on the detail screen change in the same frame as the
+ * tap. The server-computed fields (`usage`, `limit_remaining`) are left alone:
+ * guessing them is the "wrong optimistic value on a spend cap" this module's
+ * header warns about, and they arrive with the response, which replaces the
+ * guess wholesale. A failure restores the records that were there before, and
+ * both entries are re-read afterwards either way.
+ */
 export function useUpdateApiKey(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
+  const listKey = queryKeys.apiKeys(tier, epoch);
   return useMutation({
     mutationFn: ({ hash, input }: { hash: string; input: KeyUpdateInput }) =>
       updateApiKey(hash, input),
-    onSuccess: (_data, variables) => {
-      void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
-      // The single-key entry the detail screen falls back to, so an edit made
-      // there is not answered from a cache of the pre-edit record.
-      void client.invalidateQueries({ queryKey: queryKeys.apiKey(variables.hash, tier, epoch) });
+    onMutate: async ({ hash, input }) => {
+      const oneKey = queryKeys.apiKey(hash, tier, epoch);
+      // A refetch landing mid-edit would overwrite the optimistic row with the
+      // pre-edit server state; cancelling first keeps the order honest.
+      await Promise.all([
+        client.cancelQueries({ queryKey: listKey }),
+        client.cancelQueries({ queryKey: oneKey }),
+      ]);
+      const previousList = client.getQueryData<ApiKeyRecord[]>(listKey);
+      const previousOne = client.getQueryData<ApiKeyRecord>(oneKey);
+      const patch = (record: ApiKeyRecord): ApiKeyRecord =>
+        record.hash === hash ? { ...record, ...input } : record;
+      if (previousList) client.setQueryData<ApiKeyRecord[]>(listKey, previousList.map(patch));
+      if (previousOne) client.setQueryData<ApiKeyRecord>(oneKey, patch(previousOne));
+      return { previousList, previousOne, oneKey };
+    },
+    onError: (_error, _variables, context) => {
+      if (!context) return;
+      if (context.previousList) client.setQueryData(listKey, context.previousList);
+      if (context.previousOne) client.setQueryData(context.oneKey, context.previousOne);
+    },
+    onSuccess: (updated, { hash }) => {
+      // The server's own record, including the recomputed cap fields.
+      const oneKey = queryKeys.apiKey(hash, tier, epoch);
+      client.setQueryData<ApiKeyRecord>(oneKey, updated);
+      client.setQueryData<ApiKeyRecord[]>(listKey, (list) =>
+        list?.map((record) => (record.hash === hash ? updated : record))
+      );
+    },
+    onSettled: (_data, _error, { hash }) => {
+      void client.invalidateQueries({ queryKey: listKey });
+      void client.invalidateQueries({ queryKey: queryKeys.apiKey(hash, tier, epoch) });
     },
   });
 }
@@ -641,12 +712,43 @@ export function useCreateByokCredential(tier: CredentialTier | null) {
   });
 }
 
+/**
+ * Edits a BYOK credential, optimistically — the enable/disable button is the
+ * one control on that screen pressed in a hurry, and a row that only moves
+ * after a round trip reads as a dead tap. Same shape as `useUpdateApiKey`:
+ * patch the cached row, restore it on failure, re-read afterwards.
+ */
 export function useUpdateByokCredential(tier: CredentialTier | null) {
   const client = useQueryClient();
+  const epoch = useCredentialEpoch();
+  const listKey = ['byok', tier ?? 'none', epoch] as const;
+  type ByokList = { data: ByokCredential[]; totalCount: number };
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: ByokUpdateInput }) =>
       updateByokCredential(id, input),
-    onSuccess: () => {
+    onMutate: async ({ id, input }) => {
+      await client.cancelQueries({ queryKey: listKey });
+      const previous = client.getQueryData<ByokList>(listKey);
+      if (previous) {
+        // `key` is write-only on the wire and never on a read record, so it is
+        // not copied onto the row.
+        const { key: _key, ...visible } = input;
+        client.setQueryData<ByokList>(listKey, {
+          ...previous,
+          data: previous.data.map((row) => (row.id === id ? { ...row, ...visible } : row)),
+        });
+      }
+      return { previous };
+    },
+    onError: (_error, _variables, context) => {
+      if (context?.previous) client.setQueryData(listKey, context.previous);
+    },
+    onSuccess: (updated, { id }) => {
+      client.setQueryData<ByokList>(listKey, (list) =>
+        list ? { ...list, data: list.data.map((row) => (row.id === id ? updated : row)) } : list
+      );
+    },
+    onSettled: () => {
       void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
     },
   });
@@ -824,11 +926,17 @@ export function useCreateGuardrail(tier: CredentialTier | null) {
 export function useUpdateGuardrail(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
+  const listKey = queryKeys.guardrails(tier, epoch);
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: GuardrailUpdateInput }) =>
       updateGuardrail(id, input),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
+    onSuccess: (updated, { id }) => {
+      // The response is the record: the list shows the edit now, and the
+      // invalidation below only confirms it.
+      client.setQueryData<{ data: Guardrail[]; totalCount: number }>(listKey, (list) =>
+        list ? { ...list, data: list.data.map((row) => (row.id === id ? updated : row)) } : list
+      );
+      void client.invalidateQueries({ queryKey: listKey });
     },
   });
 }
@@ -859,13 +967,34 @@ export function useDeleteGuardrail(tier: CredentialTier | null) {
  */
 function useAssignmentMutation(
   tier: CredentialTier | null,
-  mutationFn: (input: AssignmentInput) => Promise<unknown>
+  mutationFn: (input: AssignmentInput) => Promise<unknown>,
+  optimistic: AssignmentOptimistic
 ) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
   return useMutation({
     mutationFn,
-    onSuccess: (_data, input) => {
+    /**
+     * The assignment list moves with the tap. A chip that says "3 assigned"
+     * and a row that appears a round trip later is a toggle that feels
+     * broken, and these four writes are idempotent server-side, so a guess
+     * that turns out wrong is only ever one refetch from being corrected.
+     *
+     * A row the app adds carries only the id and the fields the server would
+     * echo back as `null`; the real row replaces it when the list is re-read.
+     */
+    onMutate: async (input) => {
+      const base = queryKeys.guardrailAssignments(tier, input.guardrailId, epoch);
+      const key = optimistic.kind === 'members' ? [...base, 'members'] : base;
+      await client.cancelQueries({ queryKey: key });
+      const previous = client.getQueryData<AssignmentList>(key);
+      if (previous) client.setQueryData<AssignmentList>(key, optimistic.apply(previous, input.ids));
+      return { key, previous };
+    },
+    onError: (_error, _input, context) => {
+      if (context?.previous) client.setQueryData(context.key, context.previous);
+    },
+    onSettled: (_data, _error, input) => {
       void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
       void client.invalidateQueries({
         queryKey: queryKeys.guardrailAssignments(tier, input.guardrailId, epoch),
@@ -879,27 +1008,85 @@ interface AssignmentInput {
   ids: string[];
 }
 
+type AssignmentList =
+  { data: KeyAssignment[]; totalCount: number } | { data: MemberAssignment[]; totalCount: number };
+
+interface AssignmentOptimistic {
+  kind: 'keys' | 'members';
+  apply: (list: AssignmentList, ids: string[]) => AssignmentList;
+}
+
+const nullAssignmentFields = {
+  id: null,
+  guardrail_id: null,
+  assigned_by: null,
+  created_at: null,
+};
+
+function addKeys(list: AssignmentList, ids: string[]): AssignmentList {
+  const rows = list.data as KeyAssignment[];
+  const missing = ids.filter((id) => !rows.some((row) => row.key_hash === id));
+  const added: KeyAssignment[] = missing.map((key_hash) => ({
+    ...nullAssignmentFields,
+    key_hash,
+    key_name: null,
+    key_label: null,
+  }));
+  return { data: [...rows, ...added], totalCount: list.totalCount + added.length };
+}
+
+function removeKeys(list: AssignmentList, ids: string[]): AssignmentList {
+  const rows = list.data as KeyAssignment[];
+  const kept = rows.filter((row) => !ids.includes(row.key_hash));
+  return { data: kept, totalCount: Math.max(0, list.totalCount - (rows.length - kept.length)) };
+}
+
+function addMembers(list: AssignmentList, ids: string[]): AssignmentList {
+  const rows = list.data as MemberAssignment[];
+  const missing = ids.filter((id) => !rows.some((row) => row.user_id === id));
+  const added: MemberAssignment[] = missing.map((user_id) => ({
+    ...nullAssignmentFields,
+    user_id,
+    organization_id: null,
+  }));
+  return { data: [...rows, ...added], totalCount: list.totalCount + added.length };
+}
+
+function removeMembers(list: AssignmentList, ids: string[]): AssignmentList {
+  const rows = list.data as MemberAssignment[];
+  const kept = rows.filter((row) => !ids.includes(row.user_id));
+  return { data: kept, totalCount: Math.max(0, list.totalCount - (rows.length - kept.length)) };
+}
+
 export function useAssignKeys(tier: CredentialTier | null) {
-  return useAssignmentMutation(tier, ({ guardrailId, ids }) =>
-    assignKeysToGuardrail(guardrailId, ids)
+  return useAssignmentMutation(
+    tier,
+    ({ guardrailId, ids }) => assignKeysToGuardrail(guardrailId, ids),
+    { kind: 'keys', apply: addKeys }
   );
 }
 
 export function useUnassignKeys(tier: CredentialTier | null) {
-  return useAssignmentMutation(tier, ({ guardrailId, ids }) =>
-    unassignKeysFromGuardrail(guardrailId, ids)
+  return useAssignmentMutation(
+    tier,
+    ({ guardrailId, ids }) => unassignKeysFromGuardrail(guardrailId, ids),
+    { kind: 'keys', apply: removeKeys }
   );
 }
 
 export function useAssignMembers(tier: CredentialTier | null) {
-  return useAssignmentMutation(tier, ({ guardrailId, ids }) =>
-    assignMembersToGuardrail(guardrailId, ids)
+  return useAssignmentMutation(
+    tier,
+    ({ guardrailId, ids }) => assignMembersToGuardrail(guardrailId, ids),
+    { kind: 'members', apply: addMembers }
   );
 }
 
 export function useUnassignMembers(tier: CredentialTier | null) {
-  return useAssignmentMutation(tier, ({ guardrailId, ids }) =>
-    unassignMembersFromGuardrail(guardrailId, ids)
+  return useAssignmentMutation(
+    tier,
+    ({ guardrailId, ids }) => unassignMembersFromGuardrail(guardrailId, ids),
+    { kind: 'members', apply: removeMembers }
   );
 }
 

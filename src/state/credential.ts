@@ -12,6 +12,8 @@ import { create } from 'zustand';
 
 import type { QueryCacheLike } from '../lib/storage/clearAll';
 
+import { queryKeys } from '../hooks/queryKeys';
+
 import { capabilitiesFor, type Capability } from '../lib/api/capabilities';
 import { ApiError, errorFromResponse, toApiError } from '../lib/api/errors';
 import { keyInfoSchema, type KeyInfo } from '../lib/api/schemas';
@@ -99,6 +101,25 @@ async function dropAccountCache(): Promise<void> {
   }
 }
 
+/**
+ * Hands the probe's answer to the query cache.
+ *
+ * The probe *is* `GET /api/v1/key`, the same request `useKeyInfo` makes, and
+ * the two used to run back to back: once at launch, once on every return to
+ * the foreground, once on every pull-to-refresh of the Overview. Writing the
+ * answer under the key the hook reads means the hook finds fresh data and
+ * sends nothing, and the Overview's hero figure is on screen the moment the
+ * credential is confirmed rather than one round trip later.
+ */
+function seedKeyInfo(tier: CredentialTier, epoch: number, info: KeyInfo): void {
+  try {
+    queryClient?.setQueryData?.(queryKeys.keyInfo(tier, epoch), info);
+  } catch {
+    // The cache is an optimisation here; the hook fetches on its own if the
+    // seed did not land.
+  }
+}
+
 export type ConnectionStatus =
   /** No key stored, or the stored key has not been checked yet. */
   | 'disconnected'
@@ -168,7 +189,20 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       set({ status: 'disconnected', profile: null, isRevalidating: false });
       return;
     }
-    set({ status: 'checking', profile });
+    // A stored profile is the last thing OpenRouter said about this key, so
+    // the session starts from it: `connected`, with the re-check running in
+    // the background. Every screen's queries therefore begin now, in parallel
+    // with the probe, rather than after it — on a mid-range phone the keychain
+    // read and the probe were ~1.7 s of serial wait before the first account
+    // request could even start. A key the probe rejects is withdrawn the same
+    // way a foreground re-check withdraws it: the cache is dropped and the
+    // status moves to `invalid`. Without a profile there is nothing to start
+    // from, and `checking` is the honest first state.
+    if (profile) {
+      set({ status: 'connected', profile, isRevalidating: true });
+    } else {
+      set({ status: 'checking', profile });
+    }
     await get().verify();
   },
 
@@ -204,11 +238,13 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       if (superseded(mine)) return;
       await saveCredential(secret, profile);
       if (superseded(mine)) return;
+      const nextEpoch = get().epoch + 1;
+      seedKeyInfo(profile.tier, nextEpoch, info);
       set({
         status: 'connected',
         profile,
         error: null,
-        epoch: get().epoch + 1,
+        epoch: nextEpoch,
         lastVerifiedAt: profile.verifiedAt ?? null,
       });
     } catch (err) {
@@ -267,6 +303,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         userId: info.creator_user_id ?? previous?.userId ?? null,
         verifiedAt: Date.now(),
       };
+      seedKeyInfo(profile.tier, get().epoch, info);
       set({
         status: 'connected',
         profile,

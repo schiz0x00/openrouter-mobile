@@ -35,7 +35,24 @@ import {
   type ViewStyle,
 } from 'react-native';
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { ScreenChromeProvider, type ScreenChrome } from '../../components/ui';
 import { useTheme } from '../../theme/ThemeProvider';
+import { Spacing } from '../../theme/tokens';
+
+/**
+ * The bar's geometry, in one place. `position: fixed` means it reserves no
+ * space, so the screens inside have to clear it: `Screen` reads `barClearance`
+ * from the chrome below and pads that much (plus the top safe-area inset,
+ * which the bar also sits below) above its content.
+ */
+const BAR_TOP = 24;
+const BAR_HEIGHT = 40;
+const CHROME: ScreenChrome = {
+  kind: 'web-tabs',
+  barClearance: BAR_TOP + BAR_HEIGHT + Spacing.lg,
+};
 
 /**
  * The order is the visual order of the bar and matches `_layout.tsx`. The
@@ -112,6 +129,7 @@ const TabPill = forwardRef<View, TabPillProps>(function TabPill(
 export default function WebTabsLayout() {
   const theme = useTheme();
   const pathname = usePathname();
+  const insets = useSafeAreaInsets();
 
   /**
    * The pill scrolls horizontally on narrow screens, and the active tab is
@@ -137,22 +155,29 @@ export default function WebTabsLayout() {
   }, [pathname]);
 
   return (
-    <Tabs style={styles.root}>
-      {/* Before the slot in DOM order so keyboard users reach the navigation
-          first; the bar is fixed, so this does not change the layout. */}
-      <TabList
-        role="navigation"
-        accessibilityLabel="Main"
-        style={[styles.bar, { backgroundColor: theme.colors.background }]}
-      >
-        {TABS.map((tab) => (
-          <TabTrigger key={tab.name} name={tab.name} href={tab.href} asChild>
-            <TabPill label={tab.label} />
-          </TabTrigger>
-        ))}
-      </TabList>
-      <TabSlot />
-    </Tabs>
+    <ScreenChromeProvider chrome={CHROME}>
+      <Tabs style={styles.root}>
+        {/* Before the slot in DOM order so keyboard users reach the navigation
+            first; the bar is fixed, so this does not change the layout. */}
+        <TabList
+          role="navigation"
+          accessibilityLabel="Main"
+          style={[
+            styles.bar,
+            // Below the browser's own safe area (zero on a desktop, the status
+            // bar on a phone with the page installed to the home screen).
+            { top: BAR_TOP + insets.top, backgroundColor: theme.colors.background },
+          ]}
+        >
+          {TABS.map((tab) => (
+            <TabTrigger key={tab.name} name={tab.name} href={tab.href} asChild>
+              <TabPill label={tab.label} />
+            </TabTrigger>
+          ))}
+        </TabList>
+        <TabSlot />
+      </Tabs>
+    </ScreenChromeProvider>
   );
 }
 
@@ -172,12 +197,11 @@ const styles = StyleSheet.create({
   },
   bar: {
     ...webBar,
-    top: 24,
     left: '50%',
     // The shim used the same CSS centring; percentages are supported for
     // translateX by both react-native and react-native-web.
     transform: [{ translateX: '-50%' }],
-    height: 40,
+    height: BAR_HEIGHT,
     maxWidth: '90%',
     borderRadius: 25,
     padding: 5,

@@ -71,6 +71,7 @@ import {
   formatTokens,
 } from '../../lib/format/numbers';
 import { useAnalytics, useAnalyticsMeta } from '../../hooks/queries';
+import { useTabWarm } from '../../hooks/useTabWarm';
 import { useCan, useCredentialTier, useIsConnected } from '../../state/credential';
 import { useTheme } from '../../theme/ThemeProvider';
 
@@ -201,6 +202,12 @@ export default function UsageScreen() {
   const tier = useCredentialTier();
   const connected = useIsConnected();
   const canQuery = useCan('analytics.query');
+  // Blurred at launch, so its five requests wait for the Overview's; see
+  // `useTabWarm`. Only the *requests* wait: the gate below still renders
+  // from the capability alone, so a tab opened early shows its skeletons and
+  // never a wrong state.
+  const warm = useTabWarm();
+  const queriesEnabled = canQuery && connected && warm;
 
   const [range, setRange] = useState<RangeKey>('30d');
   const [metric, setMetric] = useState<MetricKey>('spend');
@@ -216,7 +223,7 @@ export default function UsageScreen() {
 
   /* ------------------------------------------------------------- columns -- */
 
-  const metaQuery = useAnalyticsMeta(tier, canQuery);
+  const metaQuery = useAnalyticsMeta(tier, queriesEnabled);
   const knownMetrics = useMemo(() => {
     const metrics = metaQuery.data?.metrics;
     if (!metrics || metrics.length === 0) return null;
@@ -274,7 +281,7 @@ export default function UsageScreen() {
     range,
     timeRange,
     metrics: seriesMetrics,
-    enabled: canQuery,
+    enabled: queriesEnabled,
     limit: 2000,
   });
 
@@ -291,7 +298,7 @@ export default function UsageScreen() {
     // excluded every model that lost a bucket — and the donut's centre figure
     // is the sum of those rows.
     granular: false,
-    enabled: canQuery && columns.spend.length > 0,
+    enabled: queriesEnabled && columns.spend.length > 0,
     limit: 200,
   });
 
@@ -303,7 +310,7 @@ export default function UsageScreen() {
     dimensions: [DIMENSIONS.provider],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
     granular: false,
-    enabled: canQuery && within31Days && columns.spend.length > 0,
+    enabled: queriesEnabled && within31Days && columns.spend.length > 0,
     limit: 100,
   });
 
@@ -315,7 +322,7 @@ export default function UsageScreen() {
     dimensions: [DIMENSIONS.apiKey],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
     granular: false,
-    enabled: canQuery && columns.spend.length > 0,
+    enabled: queriesEnabled && columns.spend.length > 0,
     limit: 100,
   });
 
@@ -509,6 +516,8 @@ export default function UsageScreen() {
    */
   const chartReady =
     seriesQuery.data !== undefined && metricColumn.length > 0 && series.hasValue && hasData;
+  // The previous range's rows, kept on screen while the new ones load.
+  const switching = seriesQuery.isPlaceholderData;
   const unit = bucketWord(timeRange.granularity);
   const peak = peakPoint(series);
 
@@ -610,7 +619,7 @@ export default function UsageScreen() {
         accessibilityLabel="Metric"
       />
 
-      <Surface level="base" padding={theme.spacing.lg}>
+      <Surface level="base" padding={theme.spacing.lg} style={switching ? styles.switching : null}>
         {/* Order matters, and it used to be wrong in a way that could not be
             seen on a working connection: `series.hasValue` is `false` while the
             query is still in flight, so the "this account reported nothing"
@@ -982,6 +991,8 @@ function InsightCard({ summary }: { summary: ReturnType<typeof summarizeRows> })
 }
 
 const styles = StyleSheet.create({
+  /** The previous window's chart, while the selected one loads. */
+  switching: { opacity: 0.55 },
   donut: { alignItems: 'center', paddingVertical: 4 },
   donutSkeleton: { alignItems: 'center' },
   noticeHeader: { flexDirection: 'row', alignItems: 'center', gap: 6 },

@@ -43,12 +43,14 @@ import {
   Segmented,
   Skeleton,
   SkeletonChart,
+  SkeletonPulse,
   SkeletonStats,
   Stat,
   Surface,
   Text,
 } from '../../components/ui';
 import { useAnalytics, useCredits, useKeyInfo } from '../../hooks/queries';
+import { useTabWarm } from '../../hooks/useTabWarm';
 import { adaptRows, DIMENSIONS, METRICS } from '../../lib/analytics/rows';
 import {
   buildRanked,
@@ -129,8 +131,9 @@ const MODEL_LIMIT = 6;
  */
 function OverviewSkeleton() {
   const theme = useTheme();
+  // One pulse for the whole page: fourteen blocks, one animation.
   return (
-    <>
+    <SkeletonPulse style={{ gap: theme.spacing.xl }}>
       <View style={{ gap: theme.spacing.md }}>
         <Skeleton width="42%" height={30} />
         <Skeleton width="100%" height={44} radius={theme.radius.sm} />
@@ -167,7 +170,7 @@ function OverviewSkeleton() {
           <Skeleton width="70%" height={13} />
         </View>
       </Section>
-    </>
+    </SkeletonPulse>
   );
 }
 
@@ -256,10 +259,11 @@ export default function OverviewScreen() {
   const timeRange = useMemo(() => buildTimeRange(range), [range]);
   const previous = useMemo(() => previousPeriod(timeRange), [timeRange]);
 
-  const analyticsEnabled = connected && canAnalytics;
+  const warm = useTabWarm();
+  const analyticsEnabled = connected && canAnalytics && warm;
 
-  const keyQuery = useKeyInfo(tier, connected);
-  const creditsQuery = useCredits(tier, connected);
+  const keyQuery = useKeyInfo(tier, connected && warm);
+  const creditsQuery = useCredits(tier, connected && warm);
   const seriesQuery = useAnalytics({
     tier,
     range,
@@ -305,27 +309,34 @@ export default function OverviewScreen() {
   });
 
   const onRefresh = useCallback(() => {
+    // `verify()` is itself a `GET /key`, and the store writes its answer under
+    // `keyQuery`'s cache entry, so the key query is not refetched here too:
+    // that was the same request twice on every pull.
     void verify();
-    void keyQuery.refetch();
     void creditsQuery.refetch();
     void seriesQuery.refetch();
     void statsQuery.refetch();
     void previousQuery.refetch();
     void modelsQuery.refetch();
-  }, [verify, keyQuery, creditsQuery, seriesQuery, statsQuery, previousQuery, modelsQuery]);
+  }, [verify, creditsQuery, seriesQuery, statsQuery, previousQuery, modelsQuery]);
 
   // `previousQuery` is in the refresh set and in this flag. It drives the
   // period-over-period deltas, so leaving it out meant a pull-to-refresh
   // updated the current period's numbers while the "vs previous period"
   // underneath them kept their 5-minute-stale values — a delta computed
   // against a window the user had just explicitly asked to be re-read.
-  const refreshing =
-    keyQuery.isFetching ||
-    creditsQuery.isFetching ||
-    seriesQuery.isFetching ||
-    statsQuery.isFetching ||
-    previousQuery.isFetching ||
-    modelsQuery.isFetching;
+  //
+  // A *re*-read, not a first read: with skeletons on screen there is nothing
+  // to re-read, and the native pull spinner plus the refresh line over a
+  // skeleton announced a refresh of data that had never loaded.
+  const refreshing = [
+    keyQuery,
+    creditsQuery,
+    seriesQuery,
+    statsQuery,
+    previousQuery,
+    modelsQuery,
+  ].some((query) => query.isFetching && query.data !== undefined && !query.isPlaceholderData);
 
   const series = useMemo(
     () =>
@@ -524,6 +535,14 @@ export default function OverviewScreen() {
    */
   const seriesEmpty = series !== null && series.peak === 0;
 
+  // A range change keeps the previous window's rows on screen (see
+  // `keepSameAccountData`) and the new ones replace them in one commit. While
+  // that is pending the analytics sections are dimmed, so the reader can see
+  // the figures are the old window's and nothing jumps when they change.
+  const switching =
+    seriesQuery.isPlaceholderData || statsQuery.isPlaceholderData || modelsQuery.isPlaceholderData;
+  const switchingStyle = switching ? styles.switching : null;
+
   return (
     <Screen
       onRefresh={onRefresh}
@@ -612,7 +631,7 @@ export default function OverviewScreen() {
 
       {/* ------------------------------------------------- spend over time */}
       {canAnalytics ? (
-        <Section>
+        <Section style={switchingStyle}>
           <SectionHeader title={`Spend over time · ${timeRange.shortLabel}`} />
           {seriesQuery.isPending ? (
             <View style={{ gap: theme.spacing.md }}>
@@ -665,7 +684,7 @@ export default function OverviewScreen() {
 
       {/* -------------------------------------------------------- stat row */}
       {canAnalytics ? (
-        <Section>
+        <Section style={switchingStyle}>
           <SectionHeader title={`This period · ${timeRange.label.toLowerCase()}`} />
           {statsQuery.isPending ? (
             <SkeletonStats count={4} />
@@ -859,7 +878,7 @@ export default function OverviewScreen() {
 
       {/* ------------------------------------------------------ top models */}
       {canAnalytics ? (
-        <Section>
+        <Section style={switchingStyle}>
           <SectionHeader title="Top models" />
           {modelsQuery.isPending ? (
             <View style={{ gap: theme.spacing.md }}>
@@ -920,6 +939,8 @@ function TruncationNote() {
 }
 
 const styles = StyleSheet.create({
+  /** The previous window's figures, while the selected one loads. */
+  switching: { opacity: 0.55 },
   grid: { flexDirection: 'row', flexWrap: 'wrap' },
   cell: { width: '47%', marginBottom: 20 },
   spread: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },

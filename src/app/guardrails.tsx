@@ -33,7 +33,7 @@
 
 import { Stack } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Switch, TextInput, View } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
 import { ManagementGate } from '../components/ManagementGate';
@@ -50,6 +50,7 @@ import {
   Section,
   SectionHeader,
   Segmented,
+  Sheet,
   SkeletonList,
   Surface,
   Text,
@@ -79,7 +80,7 @@ import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
 import { formatCap, parseAmountInput } from '../lib/format/numbers';
 import { useCan, useCredentialTier } from '../state/credential';
 import type { CredentialTier } from '../lib/storage/vault';
-import { haptics, useReduceMotion, useTheme } from '../theme/ThemeProvider';
+import { haptics, useTheme } from '../theme/ThemeProvider';
 import type { Theme } from '../theme/tokens';
 import { memberName } from './members';
 
@@ -277,7 +278,6 @@ function GuardrailSheet({
   existing: Guardrail | null;
 }) {
   const theme = useTheme();
-  const reduceMotion = useReduceMotion();
   const tier = useCredentialTier();
   const create = useCreateGuardrail(tier);
   const update = useUpdateGuardrail(tier);
@@ -404,7 +404,7 @@ function GuardrailSheet({
   const error = (create.error ?? update.error) as ApiError | null;
 
   return (
-    <SheetFrame
+    <Sheet
       visible={visible}
       title={existing ? 'Edit guardrail' : 'Create a guardrail'}
       subtitle={
@@ -412,9 +412,8 @@ function GuardrailSheet({
           ? 'Changes apply to every key and member this guardrail governs'
           : 'Policy is enforced by OpenRouter, not by this app'
       }
-      onClose={onClose}
+      onRequestClose={onClose}
       dismissible={!pending}
-      animation={reduceMotion ? 'none' : 'slide'}
     >
       <Field label="Name">
         <TextInput
@@ -545,84 +544,11 @@ function GuardrailSheet({
           accessibilityHint="Writes the policy to OpenRouter"
         />
       </View>
-    </SheetFrame>
+    </Sheet>
   );
 }
 
 /* ------------------------------------------------------ sheet primitives -- */
-
-function SheetFrame({
-  visible,
-  title,
-  subtitle,
-  onClose,
-  dismissible,
-  animation,
-  children,
-}: {
-  visible: boolean;
-  title: string;
-  subtitle?: string;
-  onClose: () => void;
-  dismissible: boolean;
-  animation: 'none' | 'slide';
-  children: React.ReactNode;
-}) {
-  const theme = useTheme();
-  return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType={animation}
-      statusBarTranslucent
-      onRequestClose={dismissible ? onClose : () => {}}
-    >
-      <View style={styles.sheetRoot}>
-        <Pressable
-          style={[StyleSheet.absoluteFill, { backgroundColor: theme.colors.scrim }]}
-          onPress={dismissible ? onClose : undefined}
-          accessibilityRole="button"
-          accessibilityLabel="Close"
-          disabled={!dismissible}
-        />
-        <View style={styles.sheetHost}>
-          <View
-            style={[
-              styles.sheet,
-              {
-                backgroundColor: theme.colors.surfaceElevated,
-                borderColor: theme.colors.border,
-                borderTopLeftRadius: theme.radius.xl,
-                borderTopRightRadius: theme.radius.xl,
-                padding: theme.spacing.lg,
-                gap: theme.spacing.lg,
-              },
-            ]}
-          >
-            <View style={styles.sheetHeader}>
-              <View style={styles.sheetTitle}>
-                <Text variant="headline">{title}</Text>
-                {subtitle ? (
-                  <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-                    {subtitle}
-                  </Text>
-                ) : null}
-              </View>
-            </View>
-            <ScrollView
-              style={styles.sheetBody}
-              contentContainerStyle={{ gap: 18 }}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-            >
-              {children}
-            </ScrollView>
-          </View>
-        </View>
-      </View>
-    </Modal>
-  );
-}
 
 function Field({
   label,
@@ -1362,17 +1288,6 @@ export default function GuardrailsScreen() {
 /* -------------------------------------------------------------- styles -- */
 
 const styles = StyleSheet.create({
-  sheetRoot: { flex: 1, justifyContent: 'flex-end' },
-  sheetHost: { maxHeight: '92%' },
-  sheet: { borderWidth: 0.5, borderBottomWidth: 0 },
-  sheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  sheetTitle: { flex: 1 },
-  sheetBody: { maxHeight: '74%' },
   actionRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
   action: { flexGrow: 1, flexShrink: 1, flexBasis: 120 },
   moneyRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },

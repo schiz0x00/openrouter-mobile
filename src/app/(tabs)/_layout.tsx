@@ -29,62 +29,72 @@
 import { NativeTabs } from 'expo-router/unstable-native-tabs';
 import { Platform } from 'react-native';
 
+import { ScreenChromeProvider, type ScreenChrome } from '../../components/ui';
 import { useTheme } from '../../theme/ThemeProvider';
+
+/**
+ * Declares to every tab screen that it is inside native tabs, so `Screen`
+ * applies the one inset the host leaves to it (the Android status bar) and
+ * nothing else. See `components/ui/Screen.tsx` for the full ownership table.
+ */
+const CHROME: ScreenChrome = { kind: 'native-tabs' };
 
 export default function TabsLayout() {
   const theme = useTheme();
   const isDark = theme.name === 'dark';
 
   return (
-    <NativeTabs
-      backgroundColor={theme.colors.background}
-      tintColor={theme.colors.accent}
-      iconColor={{ default: theme.colors.textTertiary, selected: theme.colors.accent }}
-      labelStyle={{
-        // Tab labels are set from the type scale rather than a literal, so a
-        // change to `micro` moves them with everything else.
-        default: {
-          color: theme.colors.textTertiary,
-          fontSize: theme.type.micro.fontSize,
-          fontWeight: '500',
-        },
-        selected: {
-          color: theme.colors.accent,
-          fontSize: theme.type.micro.fontSize,
-          fontWeight: '600',
-        },
-      }}
-      indicatorColor={theme.colors.accentSubtle}
-      rippleColor={theme.colors.accentSubtle}
-      // iOS 26: shrink on scroll-down, restore on scroll-up.
-      minimizeBehavior={Platform.OS === 'ios' ? 'onScrollDown' : 'never'}
-      blurEffect={isDark ? 'systemChromeMaterialDark' : 'systemChromeMaterial'}
-      shadowColor="transparent"
-    >
-      <NativeTabs.Trigger name="index">
-        <NativeTabs.Trigger.Label>Overview</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf="house.fill" md="home" />
-      </NativeTabs.Trigger>
+    <ScreenChromeProvider chrome={CHROME}>
+      <NativeTabs
+        backgroundColor={theme.colors.background}
+        tintColor={theme.colors.accent}
+        iconColor={{ default: theme.colors.textTertiary, selected: theme.colors.accent }}
+        labelStyle={{
+          // Tab labels are set from the type scale rather than a literal, so a
+          // change to `micro` moves them with everything else.
+          default: {
+            color: theme.colors.textTertiary,
+            fontSize: theme.type.micro.fontSize,
+            fontWeight: '500',
+          },
+          selected: {
+            color: theme.colors.accent,
+            fontSize: theme.type.micro.fontSize,
+            fontWeight: '600',
+          },
+        }}
+        indicatorColor={theme.colors.accentSubtle}
+        rippleColor={theme.colors.accentSubtle}
+        // iOS 26: shrink on scroll-down, restore on scroll-up.
+        minimizeBehavior={Platform.OS === 'ios' ? 'onScrollDown' : 'never'}
+        blurEffect={isDark ? 'systemChromeMaterialDark' : 'systemChromeMaterial'}
+        shadowColor="transparent"
+      >
+        <NativeTabs.Trigger name="index">
+          <NativeTabs.Trigger.Label>Overview</NativeTabs.Trigger.Label>
+          <NativeTabs.Trigger.Icon sf="house.fill" md="home" />
+        </NativeTabs.Trigger>
 
-      <NativeTabs.Trigger name="usage">
-        <NativeTabs.Trigger.Label>Usage</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf="chart.bar.fill" md="bar_chart" />
-      </NativeTabs.Trigger>
+        <NativeTabs.Trigger name="usage">
+          <NativeTabs.Trigger.Label>Usage</NativeTabs.Trigger.Label>
+          <NativeTabs.Trigger.Icon sf="chart.bar.fill" md="bar_chart" />
+        </NativeTabs.Trigger>
 
-      <NativeTabs.Trigger name="models">
-        <NativeTabs.Trigger.Label>Models</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf="cube.fill" md="inventory_2" />
-      </NativeTabs.Trigger>
+        <NativeTabs.Trigger name="models">
+          <NativeTabs.Trigger.Label>Models</NativeTabs.Trigger.Label>
+          <NativeTabs.Trigger.Icon sf="cube.fill" md="inventory_2" />
+        </NativeTabs.Trigger>
 
-      <NativeTabs.Trigger name="keys">
-        <NativeTabs.Trigger.Label>Keys</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf="key.fill" md="key" />
-      </NativeTabs.Trigger>
+        <NativeTabs.Trigger name="keys">
+          <NativeTabs.Trigger.Label>Keys</NativeTabs.Trigger.Label>
+          <NativeTabs.Trigger.Icon sf="key.fill" md="key" />
+        </NativeTabs.Trigger>
 
-      <NativeTabs.Trigger name="settings">
-        <NativeTabs.Trigger.Label>Settings</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf="gearshape.fill" md="settings" />
-      </NativeTabs.Trigger>
-    </NativeTabs>
+        <NativeTabs.Trigger name="settings">
+          <NativeTabs.Trigger.Label>Settings</NativeTabs.Trigger.Label>
+          <NativeTabs.Trigger.Icon sf="gearshape.fill" md="settings" />
+        </NativeTabs.Trigger>
+      </NativeTabs>
+    </ScreenChromeProvider>
   );
 }

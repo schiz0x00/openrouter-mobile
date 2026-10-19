@@ -334,6 +334,20 @@ export function clearCredential(): Promise<boolean> {
 }
 
 /**
+ * Starts the keychain and profile reads without waiting for them.
+ *
+ * Both reads fill the in-memory mirrors, so a `hydrate()` that runs later
+ * finds them already answered. The root layout calls this at import time:
+ * the Android Keystore round trip is the longest single wait on the launch
+ * path, and started from the store's effect it only began after the whole
+ * tree had rendered once. Started here it overlaps the bundle's own
+ * initialisation instead. Failures are swallowed; the real read reports them.
+ */
+export function primeVault(): void {
+  void Promise.all([loadCredential(), loadProfile()]).catch(() => {});
+}
+
+/**
  * Synchronous peek, for the rare path that cannot await. Returns the secret.
  *
  * Only the test suite calls it today, deliberately: the async `loadCredential`

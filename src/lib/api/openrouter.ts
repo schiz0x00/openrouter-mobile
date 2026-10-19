@@ -45,71 +45,74 @@
  */
 
 import { request, requestTyped } from './client';
+import { FRONTEND_BASE_URL } from '../catalog/vendorLogos';
 import { ApiError } from './errors';
 import {
+  type ActivityItem,
   activitySchema,
+  type AnalyticsMeta,
   analyticsMetaSchema,
+  type AnalyticsQueryResponse,
   analyticsQuerySchema,
-  apiKeyListSchema,
+  type AnalyticsRow,
+  type ApiKey,
   apiKeyEnvelopeSchema,
-  byokCredentialListSchema,
+  apiKeyListSchema,
   assignedCountSchema,
-  unassignedCountSchema,
+  type ByokCredential,
+  byokCredentialListSchema,
+  type ContentFilterAction,
+  type ContentFilterBuiltinSlug,
+  type CreatedApiKey,
   createdApiKeySchema,
-  deleteGuardrailResponseSchema,
-  deleteWorkspaceResponseSchema,
-  getByokResponseSchema,
+  type Credits,
   creditsSchema,
-  deleteKeyResponseSchema,
   deleteBudgetResponseSchema,
+  deleteGuardrailResponseSchema,
+  deleteKeyResponseSchema,
+  deleteWorkspaceResponseSchema,
+  type FrontendProvider,
+  frontendProviderListSchema,
+  type Generation,
+  type GenerationContent,
   generationContentSchema,
   generationSchema,
+  getByokResponseSchema,
+  type Guardrail,
+  type GuardrailDataRegion,
   guardrailEnvelopeSchema,
   guardrailListSchema,
+  type KeyAssignment,
   keyAssignmentListSchema,
+  type KeyInfo,
   keyInfoSchema,
+  type MemberAssignment,
   memberAssignmentListSchema,
-  modelEndpointsEnvelopeSchema,
+  memberListSchema,
+  type Model,
   modelCountSchema,
   modelDetailSchema,
+  type ModelEndpoint,
+  modelEndpointsEnvelopeSchema,
   modelListSchema,
   normalizeOAuthExchange,
+  type OrganizationMember,
   organizationMemberListSchema,
-  memberListSchema,
+  type PromptInjectionScanScope,
+  type Provider,
   providerListSchema,
+  unassignedCountSchema,
+  type Workspace,
+  type WorkspaceBudget,
   workspaceBudgetEnvelopeSchema,
   workspaceBudgetListSchema,
   workspaceEnvelopeSchema,
+  workspaceListSchema,
   workspaceMemberMutationSchema,
   workspaceMemberRemovalSchema,
-  workspaceListSchema,
-  zdrEndpointListSchema,
-  type ContentFilterAction,
-  type ContentFilterBuiltinSlug,
-  type Guardrail,
-  type GuardrailDataRegion,
-  type KeyAssignment,
-  type MemberAssignment,
-  type PromptInjectionScanScope,
   WorkspaceWriteFields,
-  type ActivityItem,
-  type AnalyticsMeta,
-  type AnalyticsQueryResponse,
-  type AnalyticsRow,
-  type ApiKey,
-  type CreatedApiKey,
-  type Credits,
-  type Generation,
-  type GenerationContent,
-  type KeyInfo,
-  type Model,
-  type ModelEndpoint,
-  type ByokCredential,
-  type OrganizationMember,
-  type Provider,
-  type Workspace,
-  type WorkspaceBudget,
   type ZdrEndpoint,
+  zdrEndpointListSchema,
 } from './schemas';
 
 /**
@@ -559,6 +562,20 @@ export async function deleteApiKey(hash: string, signal?: AbortSignal): Promise<
 /** `GET /api/v1/providers` — public. Always use `slug`, never a derived one. */
 export async function fetchProviders(signal?: AbortSignal): Promise<Provider[]> {
   const res = await requestTyped({ path: '/providers', auth: false, signal }, providerListSchema);
+  return res.data;
+}
+
+/**
+ * `GET /api/frontend/v1/all-providers` — the site's provider list, read for
+ * its `icon.url`. Undocumented, so: unauthenticated (`auth: false` — the key
+ * is never sent to a route OpenRouter has not published), and every caller
+ * treats a failure as "no icons", never as an error the user sees.
+ */
+export async function fetchProviderIcons(signal?: AbortSignal): Promise<FrontendProvider[]> {
+  const res = await requestTyped(
+    { baseUrl: FRONTEND_BASE_URL, path: '/all-providers', auth: false, signal },
+    frontendProviderListSchema
+  );
   return res.data;
 }
 

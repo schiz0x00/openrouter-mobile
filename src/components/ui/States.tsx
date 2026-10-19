@@ -25,8 +25,6 @@ import React from 'react';
 import {
   Linking,
   Pressable,
-  RefreshControl,
-  ScrollView,
   StyleSheet,
   Text as RNText,
   View,
@@ -75,18 +73,37 @@ const STALE_WARNING_MS = 15 * 60 * 1000;
 
 /* ------------------------------------------------------------- skeleton -- */
 
-export function Skeleton({
-  width,
-  height = 14,
-  radius,
+/**
+ * Whether a `Skeleton` is already inside a `SkeletonPulse`, and so must not
+ * animate itself.
+ */
+const PulseContext = React.createContext(false);
+
+/**
+ * One animation for a whole group of skeletons.
+ *
+ * Every `Skeleton` used to own a shared value and an infinite `withRepeat`, so
+ * a first-load screen — the Overview's skeleton is fourteen blocks, a
+ * `SkeletonList` of eight rows is thirty-two — ran dozens of concurrent
+ * UI-thread animations, each writing an opacity to its own native node every
+ * frame. On a low-end phone that is a measurable share of the frame budget
+ * spent on placeholders. A pulse wraps the group in a single animated view,
+ * so the group costs one animation and one native prop write per frame, and
+ * the blocks inside are plain views. `SkeletonList`, `SkeletonStats` and
+ * `SkeletonChart` wrap themselves; a screen composing bare `Skeleton`s wraps
+ * them in one of these, and a lone `Skeleton` with no pulse above it still
+ * animates on its own, so the component is never silently static.
+ */
+export function SkeletonPulse({
+  children,
   style,
+  accessibilityLabel,
 }: {
-  width?: number | `${number}%`;
-  height?: number;
-  radius?: number;
+  children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
+  /** Announced for the group, e.g. "Loading". The blocks inside are silent. */
+  accessibilityLabel?: string;
 }) {
-  const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const opacity = useSharedValue(0.55);
 
@@ -105,7 +122,33 @@ export function Skeleton({
   const animatedStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
 
   return (
-    <AnimatedView
+    <PulseContext.Provider value>
+      <AnimatedView
+        accessible={accessibilityLabel !== undefined}
+        accessibilityLabel={accessibilityLabel}
+        style={[animatedStyle, style]}
+      >
+        {children}
+      </AnimatedView>
+    </PulseContext.Provider>
+  );
+}
+
+export function Skeleton({
+  width,
+  height = 14,
+  radius,
+  style,
+}: {
+  width?: number | `${number}%`;
+  height?: number;
+  radius?: number;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const theme = useTheme();
+  const pulsed = React.useContext(PulseContext);
+  const block = (
+    <View
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
       style={[
@@ -115,18 +158,19 @@ export function Skeleton({
           borderRadius: radius ?? theme.radius.xs,
           backgroundColor: theme.colors.skeleton,
         },
-        animatedStyle,
         style,
       ]}
     />
   );
+  // A lone block animates itself; one inside a group leaves that to the group.
+  return pulsed ? block : <SkeletonPulse>{block}</SkeletonPulse>;
 }
 
 /** A stack of skeleton lines matching a list row's proportions. */
 export function SkeletonList({ rows = 6, style }: { rows?: number; style?: StyleProp<ViewStyle> }) {
   const theme = useTheme();
   return (
-    <View style={[{ gap: theme.spacing.sm }, style]} accessibilityLabel="Loading" accessible>
+    <SkeletonPulse style={[{ gap: theme.spacing.sm }, style]} accessibilityLabel="Loading">
       {Array.from({ length: rows }).map((_, i) => (
         <View key={i} style={styles.skeletonRow}>
           <Skeleton width={44} height={44} radius={theme.radius.sm} />
@@ -137,7 +181,7 @@ export function SkeletonList({ rows = 6, style }: { rows?: number; style?: Style
           <Skeleton width={56} height={13} />
         </View>
       ))}
-    </View>
+    </SkeletonPulse>
   );
 }
 
@@ -145,14 +189,14 @@ export function SkeletonList({ rows = 6, style }: { rows?: number; style?: Style
 export function SkeletonStats({ count = 3 }: { count?: number }) {
   const theme = useTheme();
   return (
-    <View style={[styles.skeletonStats, { gap: theme.spacing.lg }]}>
+    <SkeletonPulse style={[styles.skeletonStats, { gap: theme.spacing.lg }]}>
       {Array.from({ length: count }).map((_, i) => (
         <View key={i} style={styles.skeletonStat}>
           <Skeleton width={56} height={10} />
           <Skeleton width={84} height={26} style={{ marginTop: 10 }} />
         </View>
       ))}
-    </View>
+    </SkeletonPulse>
   );
 }
 
@@ -198,8 +242,15 @@ export function RefreshLine({
       sweep.value = 1;
       return;
     }
+    // Every step of a sequence must be an animation: Reanimated 4 calls
+    // `onStart` on each one, and a bare `0` here threw "undefined is not a
+    // function" on the UI runtime the first time any screen refreshed. The
+    // instant reset is a zero-duration timing instead.
     sweep.value = withRepeat(
-      withSequence(withTiming(1, { duration: 700, easing: Easing.inOut(Easing.cubic) }), 0),
+      withSequence(
+        withTiming(1, { duration: 700, easing: Easing.inOut(Easing.cubic) }),
+        withTiming(0, { duration: 0 })
+      ),
       -1,
       false
     );
@@ -660,103 +711,7 @@ export function GatedState({
   );
 }
 
-/* --------------------------------------------------------------- screen -- */
-
-export interface ScreenProps {
-  children: React.ReactNode;
-  /** Enables the scroll container. Off for screens that own their own list. */
-  scroll?: boolean;
-  onRefresh?: () => void;
-  refreshing?: boolean;
-  /**
-   * The `RefreshControl`'s title — §6.9 requires it to state the data's age
-   * ("Updated 3m ago"), so the screen that owns the freshness stamp passes its
-   * own `formatLastUpdated` result here. Left unset rather than defaulted: a
-   * component that hardcodes the string cannot know how old the data is, and
-   * "Updated just now" printed next to a three-hour-old cache is worse than no
-   * title at all.
-   */
-  refreshTitle?: string;
-  contentStyle?: StyleProp<ViewStyle>;
-  testID?: string;
-}
-
-/**
- * The standard screen body: safe-area insets, the app's gutter, bottom padding
- * that clears the tab bar, and pull-to-refresh when there is something to
- * refresh.
- *
- * Safe-area top inset is *not* applied here — the navigation header owns the
- * top of the screen and has already reserved it.
- */
-export function Screen({
-  children,
-  scroll = true,
-  onRefresh,
-  refreshing = false,
-  refreshTitle,
-  contentStyle,
-  testID,
-}: ScreenProps) {
-  const theme = useTheme();
-  const pad = { paddingHorizontal: theme.spacing.lg, paddingBottom: theme.spacing.huge };
-
-  if (!scroll) {
-    return (
-      <View testID={testID} style={[styles.flex, { backgroundColor: theme.chart.plane }]}>
-        {children}
-      </View>
-    );
-  }
-
-  return (
-    <View style={[styles.flex, { backgroundColor: theme.chart.plane }]}>
-      <ScrollView
-        testID={testID}
-        // `chart.plane`, not `colors.background`: §6.4 names the plane a chart
-        // sits on as its own role. The two are the same value in both themes
-        // today, so nothing moves — but the token is where a surface change has
-        // to land, and a screen whose chart ground can only be reached through
-        // the UI palette is one refactor away from drifting.
-        style={[styles.flex, { backgroundColor: theme.chart.plane }]}
-        contentContainerStyle={[pad, { gap: theme.spacing.xl }, contentStyle]}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-        refreshControl={
-          onRefresh ? (
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={onRefresh}
-              // `textTertiary`, never the accent — §6.9 says so explicitly: a
-              // brand-bright spinner on a refresh the user already triggered reads
-              // as an error state.
-              tintColor={theme.colors.textTertiary}
-              colors={[theme.colors.accent]}
-              progressBackgroundColor={theme.colors.surfaceElevated}
-              title={refreshTitle}
-            />
-          ) : undefined
-        }
-      >
-        {children}
-      </ScrollView>
-      {/*
-        §6.9's "refresh with data on screen": a 2 px accent rule at the top edge
-        and no blocking UI. It goes *outside* the ScrollView so it is pinned to
-        the screen rather than scrolling away with the content, and it is
-        rendered for a programmatic refresh (interval, foreground, invalidation)
-        as well as a pulled one — which is the case the spec's row is about,
-        because a background refetch has no gesture of its own to show progress
-        from. The `RefreshControl`'s own spinner is the pull gesture's
-        affordance and stays where it is.
-      */}
-      {refreshing ? <RefreshLine /> : null}
-    </View>
-  );
-}
-
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
   noticeHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   // No `flex: 1` here. These states are routinely rendered INSIDE a Section,
   // which is an auto-height column; a flex:1 child of one resolves to zero

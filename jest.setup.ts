@@ -213,6 +213,8 @@ jest.mock('expo-router', () => {
     router,
     useRouter: () => router,
     useLocalSearchParams: <T>() => getSearchParams() as T,
+    // Every screen under test is the one on screen.
+    useIsFocused: () => true,
     Link: ({ children }: { children: unknown }) =>
       React.createElement(React.Fragment, null, children),
     Stack: { Screen: () => null },

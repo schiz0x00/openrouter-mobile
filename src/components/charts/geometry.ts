@@ -145,8 +145,17 @@ export function arcPath(
   ].join(' ');
 }
 
-/** Nearest point to an x position, for the scrubber. */
+/**
+ * Nearest point to an x position, for the scrubber.
+ *
+ * A worklet: the chart calls it from `useAnimatedProps` and from the pan
+ * gesture's `onUpdate`, both of which run on the UI runtime. Without the
+ * directive the UI runtime finds a remote JS function there and throws
+ * "Tried to synchronously call a Remote Function" the moment a chart with
+ * data mounts — a red box in development and a dead scrubber in release.
+ */
 export function nearestIndex(xs: readonly number[], target: number): number {
+  'worklet';
   if (xs.length === 0) return -1;
   let best = 0;
   let bestDistance = Math.abs((xs[0] ?? 0) - target);

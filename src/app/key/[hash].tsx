@@ -30,18 +30,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  KeyboardAvoidingView,
-  Linking,
-  Modal,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Switch,
-  TextInput,
-  View,
-} from 'react-native';
+import { Linking, StyleSheet, Switch, TextInput, View } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
 import { ManagementGate } from '../../components/ManagementGate';
@@ -51,13 +40,13 @@ import {
   consumptionTone,
   EmptyState,
   ErrorState,
-  IconButton,
   ListRow,
   ProgressMeter,
   Screen,
   Section,
   SectionHeader,
   Segmented,
+  Sheet,
   SkeletonList,
   Surface,
   Text,
@@ -186,80 +175,6 @@ function inputChrome(theme: Theme) {
 }
 
 /* --------------------------------------------------------------- sheet -- */
-
-function Sheet({
-  visible,
-  onRequestClose,
-  title,
-  subtitle,
-  children,
-}: {
-  visible: boolean;
-  onRequestClose: () => void;
-  title: string;
-  subtitle?: string;
-  children: React.ReactNode;
-}) {
-  const theme = useTheme();
-  return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="slide"
-      statusBarTranslucent
-      onRequestClose={onRequestClose}
-    >
-      <View style={styles.sheetRoot}>
-        <Pressable
-          style={[StyleSheet.absoluteFill, { backgroundColor: theme.colors.scrim }]}
-          onPress={onRequestClose}
-          accessibilityRole="button"
-          accessibilityLabel="Close"
-        />
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={styles.sheetHost}
-        >
-          <View
-            style={[
-              styles.sheet,
-              {
-                backgroundColor: theme.colors.surfaceElevated,
-                borderColor: theme.colors.border,
-                borderTopLeftRadius: theme.radius.xl,
-                borderTopRightRadius: theme.radius.xl,
-                padding: theme.spacing.lg,
-                gap: theme.spacing.lg,
-              },
-            ]}
-          >
-            <View style={styles.sheetHeader}>
-              <View style={styles.sheetTitle}>
-                <Text variant="headline">{title}</Text>
-                {subtitle ? (
-                  <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-                    {subtitle}
-                  </Text>
-                ) : null}
-              </View>
-              <IconButton label="Close" onPress={onRequestClose}>
-                <Icon name="close" size={18} />
-              </IconButton>
-            </View>
-            <ScrollView
-              style={styles.sheetBody}
-              contentContainerStyle={{ gap: theme.spacing.md }}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-            >
-              {children}
-            </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </View>
-    </Modal>
-  );
-}
 
 function Notice({
   tone,
@@ -972,17 +887,6 @@ const styles = StyleSheet.create({
   },
   toggleText: { flex: 1 },
   noticeHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  sheetRoot: { flex: 1, justifyContent: 'flex-end' },
-  sheetHost: { maxHeight: '92%' },
-  sheet: { borderWidth: 0.5, borderBottomWidth: 0 },
-  sheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  sheetTitle: { flex: 1 },
-  sheetBody: { maxHeight: '72%' },
   // `flexWrap` plus an explicit basis (rather than `flex: 1`, whose basis is
   // 0% and therefore never wraps) so a long destructive label gets a
   // full-width button on a 320pt phone instead of an ellipsised one.

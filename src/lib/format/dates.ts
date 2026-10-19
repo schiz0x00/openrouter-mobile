@@ -306,7 +306,59 @@ export function formatDayLabel(value: string | Date, now: Date = new Date()): st
     : UTC_DAY_YEAR_FMT.format(date);
 }
 
-const RELATIVE_FMT = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+/**
+ * `Intl.RelativeTimeFormat` is not implemented in Hermes, which is the engine
+ * every real device runs — the web build gets it from the browser, but Android
+ * and iOS both throw `undefined cannot be used as a constructor` on it. The
+ * app used to build this at module scope, so the crash took down the whole
+ * app on launch rather than one label.
+ *
+ * The native `Intl` formatter is used when the engine has it, so a platform
+ * that adds it later gets real localisation for free. Where it is missing the
+ * fallback below reproduces the `numeric: 'auto'` wording the app was written
+ * against, in English — the app's strings are English throughout, so there is
+ * no locale to lose.
+ */
+type RelativeUnit = 'minute' | 'hour' | 'day' | 'month';
+
+const RELATIVE_FMT: { format(value: number, unit: RelativeUnit): string } | null =
+  typeof Intl !== 'undefined' && typeof Intl.RelativeTimeFormat === 'function'
+    ? new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+    : null;
+
+const RELATIVE_UNITS: Record<RelativeUnit, string> = {
+  minute: 'minute',
+  hour: 'hour',
+  day: 'day',
+  month: 'month',
+};
+
+/**
+ * The `numeric: 'auto'` wording, which is not the plain "N units ago" form.
+ *
+ * `auto` replaces the nearest unit with its word when the value is exactly
+ * one: `yesterday` rather than `1 day ago`, `last month` rather than
+ * `1 month ago`, `today` for zero. Everything else is "N units ago" / "in N
+ * units", with the unit pluralised past one.
+ */
+function fallbackRelative(value: number, unit: RelativeUnit): string {
+  if (value === 0) {
+    return unit === 'day' ? 'today' : `this ${RELATIVE_UNITS[unit]}`;
+  }
+
+  const magnitude = Math.abs(value);
+  if (magnitude === 1) {
+    if (unit === 'day') return value < 0 ? 'yesterday' : 'tomorrow';
+    if (unit === 'month') return value < 0 ? 'last month' : 'next month';
+  }
+
+  const unitName = magnitude === 1 ? RELATIVE_UNITS[unit] : `${RELATIVE_UNITS[unit]}s`;
+  return value < 0 ? `${magnitude} ${unitName} ago` : `in ${magnitude} ${unitName}`;
+}
+
+function formatRelativeUnit(value: number, unit: RelativeUnit): string {
+  return RELATIVE_FMT ? RELATIVE_FMT.format(value, unit) : fallbackRelative(value, unit);
+}
 
 /** `just now`, `4 min ago`, `2 h ago`, `3 d ago`. */
 export function formatRelative(value: number | null | undefined, now: number = Date.now()): string {
@@ -314,10 +366,10 @@ export function formatRelative(value: number | null | undefined, now: number = D
   const deltaSeconds = Math.round((value - now) / 1000);
   const abs = Math.abs(deltaSeconds);
   if (abs < 45) return 'just now';
-  if (abs < 3600) return RELATIVE_FMT.format(Math.round(deltaSeconds / 60), 'minute');
-  if (abs < 86_400) return RELATIVE_FMT.format(Math.round(deltaSeconds / 3600), 'hour');
-  if (abs < 2_592_000) return RELATIVE_FMT.format(Math.round(deltaSeconds / 86_400), 'day');
-  return RELATIVE_FMT.format(Math.round(deltaSeconds / 2_592_000), 'month');
+  if (abs < 3600) return formatRelativeUnit(Math.round(deltaSeconds / 60), 'minute');
+  if (abs < 86_400) return formatRelativeUnit(Math.round(deltaSeconds / 3600), 'hour');
+  if (abs < 2_592_000) return formatRelativeUnit(Math.round(deltaSeconds / 86_400), 'day');
+  return formatRelativeUnit(Math.round(deltaSeconds / 2_592_000), 'month');
 }
 
 /** `4 min ago` — the standard "data is from" line under a screen title. */

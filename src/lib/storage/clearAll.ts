@@ -61,6 +61,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { clearPublicQueryCache } from './queryCache';
 import { clearCredential } from './vault';
 
 /**
@@ -94,6 +95,8 @@ export const PERSISTED_STORAGE_KEYS: readonly string[] = [
 export interface QueryCacheLike {
   cancelQueries(filters?: unknown, options?: unknown): Promise<unknown>;
   clear(): void;
+  /** Writes one entry. The credential store uses it to seed the `/key` probe. */
+  setQueryData?(queryKey: readonly unknown[], data: unknown): unknown;
   getQueryCache?(): { getAll(): unknown[] };
   getMutationCache?(): { getAll(): unknown[] };
 }
@@ -173,6 +176,15 @@ export async function clearAllLocalData(
 
   // 3. AsyncStorage: known keys, then a namespace sweep for anything else.
   const storageKeysRemoved = await removeAppStorage(errors, storageBaseline);
+
+  // 3b. The on-disk copy of the public model catalog. It holds nothing about
+  // the account, but it is a file this app wrote, and "delete all local data"
+  // means all of it.
+  try {
+    await clearPublicQueryCache();
+  } catch (err) {
+    errors.push(describe('Could not remove the cached model catalog', err));
+  }
 
   // 4. The cache itself, now that nothing can land in it.
   let queriesDiscarded = 0;

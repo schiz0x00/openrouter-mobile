@@ -24,8 +24,8 @@ import React, { useCallback, useDeferredValue, useMemo, useState } from 'react';
 import { FlatList, Pressable, RefreshControl, StyleSheet, TextInput, View } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
+import { VendorLogo } from '../../components/VendorLogo';
 import {
-  Avatar,
   Button,
   EmptyState,
   ErrorState,
@@ -36,10 +36,12 @@ import {
   Text,
 } from '../../components/ui';
 import { useModels } from '../../hooks/queries';
+import { useTabWarm } from '../../hooks/useTabWarm';
 import type { Model } from '../../lib/api/schemas';
 import { formatLastUpdated } from '../../lib/format/dates';
 import { formatInteger, formatMoney, formatTokens } from '../../lib/format/numbers';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
+import { Spacing } from '../../theme/tokens';
 
 type SortKey = 'name' | 'context' | 'price' | 'newest';
 
@@ -150,7 +152,10 @@ export default function ModelsScreen() {
   const theme = useTheme();
   const router = useRouter();
 
-  const query = useModels();
+  // The catalog is the largest read the app makes. Restored from disk at
+  // launch when there is a stored copy; otherwise read once this tab is
+  // warm, so it does not contend with the Overview's first requests.
+  const query = useModels(useTabWarm());
   const models = query.data;
 
   const [search, setSearch] = useState('');
@@ -208,7 +213,7 @@ export default function ModelsScreen() {
           value={value}
           valueTone={free ? 'success' : unknownPrice ? 'tertiary' : 'primary'}
           detail="per 1M tokens"
-          leading={<Avatar label={vendor} />}
+          leading={<VendorLogo vendor={vendor} />}
           onPress={() => openModel(item.id)}
           navigates
           accessibilityHint="Opens pricing, capabilities and providers for this model"
@@ -427,8 +432,15 @@ function SortControl({ value, onChange }: { value: SortKey; onChange: (key: Sort
 }
 
 const styles = StyleSheet.create({
-  listContent: { paddingBottom: 48 },
-  header: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 12, gap: 12 },
+  // The list sits outside `Screen`'s scroll container, so it carries the
+  // gutter itself — from the same tokens, not a literal copy of them.
+  listContent: { paddingBottom: Spacing.huge },
+  header: {
+    paddingHorizontal: Spacing.lg,
+    paddingTop: Spacing.sm,
+    paddingBottom: Spacing.md,
+    gap: Spacing.md,
+  },
   subtitle: { marginTop: 2 },
   searchBar: {
     flexDirection: 'row',
@@ -442,6 +454,11 @@ const styles = StyleSheet.create({
   sortRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   sortPill: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 14 },
   sortPillSelected: { fontWeight: '700' },
-  stateBlock: { paddingHorizontal: 16, paddingVertical: 24 },
-  footer: { paddingHorizontal: 16, paddingTop: 16, paddingBottom: 8, textAlign: 'center' },
+  stateBlock: { paddingHorizontal: Spacing.lg, paddingVertical: Spacing.xxl },
+  footer: {
+    paddingHorizontal: Spacing.lg,
+    paddingTop: Spacing.lg,
+    paddingBottom: Spacing.sm,
+    textAlign: 'center',
+  },
 });

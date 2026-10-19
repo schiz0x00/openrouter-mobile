@@ -1,0 +1,255 @@
+/**
+ * The screen body, and the one place that decides which system edges it pads.
+ *
+ * Every route renders inside some *chrome* — a navigation header, a tab bar,
+ * or nothing — and the chrome decides who clears the status bar, the display
+ * cutout, the home indicator and the Android navigation area. The rules are
+ * written here once, and a layout only declares what chrome it provides:
+ *
+ *   `stack` (the default, with no provider in the tree)
+ *     The native stack header owns the top edge: react-native-screens lays the
+ *     screen out *below* the header and pads the header for the status bar on
+ *     both platforms, so the screen adds nothing at the top. Nothing sits at
+ *     the bottom, so the screen pads `insets.bottom` itself — a root stack
+ *     route otherwise runs under the home indicator / gesture bar.
+ *
+ *   `native-tabs`
+ *     iOS: `NativeTabs` enables automatic content-inset adjustment on the
+ *       first scroll view of each tab, which is what UIKit uses to scroll
+ *       content under the status bar and the (minimising, translucent) tab
+ *       bar. The screen adds nothing; padding `insets.top` here would double
+ *       it, and padding the bottom would jump every time the bar minimises.
+ *     Android: `NativeTabs` wraps each tab in a bottom-edge `SafeAreaView`
+ *       and the Material bar takes layout space, so the bottom is handled —
+ *       but nothing clears the status bar (edge-to-edge is mandatory on this
+ *       SDK), so the screen pads `insets.top`.
+ *
+ *   `web-tabs`
+ *     The web layout's pill bar is `position: fixed` and reserves nothing, so
+ *     the screen clears the bar plus `env(safe-area-inset-top)` (which
+ *     `react-native-safe-area-context` reads on web once the document uses
+ *     `viewport-fit=cover`; see `app/+html.tsx`).
+ *
+ * Only `Screen` reads these values, so a section, a card or a list row can
+ * never apply an inset a second time: ownership is a property of the tree,
+ * not a convention each screen remembers.
+ */
+
+import { useIsFocused } from 'expo-router';
+import React, { createContext, useContext } from 'react';
+import {
+  Platform,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  View,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { ThemeGate, useTheme } from '../../theme/ThemeProvider';
+import { RefreshLine } from './States';
+
+export type ScreenChrome =
+  /** A native stack header above the screen, nothing below it. */
+  | { kind: 'stack' }
+  /** Inside `NativeTabs`: the host handles the edges it owns (see above). */
+  | { kind: 'native-tabs' }
+  /** Inside the web pill bar, which floats `barClearance` px into the page. */
+  | { kind: 'web-tabs'; barClearance: number };
+
+const ScreenChromeContext = createContext<ScreenChrome>({ kind: 'stack' });
+
+/** Declares the chrome a layout provides to every route rendered inside it. */
+export function ScreenChromeProvider({
+  chrome,
+  children,
+}: {
+  chrome: ScreenChrome;
+  children: React.ReactNode;
+}) {
+  return <ScreenChromeContext.Provider value={chrome}>{children}</ScreenChromeContext.Provider>;
+}
+
+export interface ScreenInsets {
+  /** Padding the screen must add above its content. */
+  top: number;
+  /**
+   * How much of `top` is painted as an opaque band on the screen itself rather
+   * than as scrollable content padding. Android's status bar is translucent
+   * with no scrim, so content that scrolls under it collides with the clock;
+   * a band in the page colour is what a native Android screen with no app bar
+   * does. iOS keeps its system behaviour (content under the bar), and the web
+   * pill bar has its own background to float over.
+   */
+  opaqueTop: number;
+  /** Padding the screen must add below its content. */
+  bottom: number;
+  /**
+   * Distance from the screen's top to the first pixel outside system UI. This
+   * differs from `top` where the host scrolls content under the status bar
+   * itself (iOS native tabs): something pinned to the screen, like the refresh
+   * line, still has to sit below the clock.
+   */
+  edgeTop: number;
+}
+
+/** The insets a screen owes its content under the chrome it is rendered in. */
+export function useScreenInsets(): ScreenInsets {
+  const chrome = useContext(ScreenChromeContext);
+  const insets = useSafeAreaInsets();
+
+  switch (chrome.kind) {
+    case 'stack':
+      return { top: 0, opaqueTop: 0, bottom: insets.bottom, edgeTop: 0 };
+    case 'native-tabs':
+      return Platform.OS === 'ios'
+        ? { top: 0, opaqueTop: 0, bottom: 0, edgeTop: insets.top }
+        : { top: insets.top, opaqueTop: insets.top, bottom: 0, edgeTop: insets.top };
+    case 'web-tabs':
+      return {
+        top: insets.top + chrome.barClearance,
+        opaqueTop: 0,
+        bottom: insets.bottom,
+        edgeTop: insets.top,
+      };
+  }
+}
+
+export interface ScreenProps {
+  children: React.ReactNode;
+  /** Enables the scroll container. Off for screens that own their own list. */
+  scroll?: boolean;
+  onRefresh?: () => void;
+  refreshing?: boolean;
+  /**
+   * The `RefreshControl`'s title — §6.9 requires it to state the data's age
+   * ("Updated 3m ago"), so the screen that owns the freshness stamp passes its
+   * own `formatLastUpdated` result here. Left unset rather than defaulted: a
+   * component that hardcodes the string cannot know how old the data is, and
+   * "Updated just now" printed next to a three-hour-old cache is worse than no
+   * title at all.
+   */
+  refreshTitle?: string;
+  contentStyle?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+/**
+ * The standard screen body: the insets the chrome leaves to the screen, the
+ * app's gutter, bottom padding that keeps the last item clear of whatever sits
+ * there, and pull-to-refresh when there is something to refresh.
+ *
+ * With `scroll={false}` the screen is a plain column and the caller owns the
+ * list; the insets are then applied to the column, so a list's first and last
+ * rows are still clear of system UI without the list knowing anything about
+ * the chrome it is in.
+ */
+export function Screen(props: ScreenProps) {
+  const chrome = useContext(ScreenChromeContext);
+  // Native tabs keep every tab mounted, so a theme change used to repaint
+  // five screens to show one. A blurred tab is held on the palette it last
+  // rendered with and catches up, in place, when it is next focused — see
+  // `ThemeGate`. A route in the root Stack is only mounted while it is on
+  // screen, so it needs none of this.
+  if (chrome.kind === 'native-tabs') {
+    return (
+      <GatedWhenBlurred>
+        <ScreenBody {...props} />
+      </GatedWhenBlurred>
+    );
+  }
+  return <ScreenBody {...props} />;
+}
+
+function GatedWhenBlurred({ children }: { children: React.ReactNode }) {
+  const focused = useIsFocused();
+  return <ThemeGate focused={focused}>{children}</ThemeGate>;
+}
+
+function ScreenBody({
+  children,
+  scroll = true,
+  onRefresh,
+  refreshing = false,
+  refreshTitle,
+  contentStyle,
+  testID,
+}: ScreenProps) {
+  const theme = useTheme();
+  const insets = useScreenInsets();
+
+  // `chart.plane`, not `colors.background`: §6.4 names the plane a chart sits
+  // on as its own role. The two are the same value in both themes today, so
+  // nothing moves — but the token is where a surface change has to land.
+  const ground = { backgroundColor: theme.chart.plane };
+
+  if (!scroll) {
+    return (
+      <View
+        testID={testID}
+        style={[styles.flex, ground, { paddingTop: insets.top, paddingBottom: insets.bottom }]}
+      >
+        {children}
+      </View>
+    );
+  }
+
+  return (
+    <View style={[styles.flex, ground, { paddingTop: insets.opaqueTop }]}>
+      <ScrollView
+        testID={testID}
+        style={[styles.flex, ground]}
+        contentContainerStyle={[
+          {
+            paddingTop: insets.top - insets.opaqueTop + theme.spacing.sm,
+            paddingHorizontal: theme.spacing.lg,
+            paddingBottom: insets.bottom + theme.spacing.huge,
+            gap: theme.spacing.xl,
+          },
+          contentStyle,
+        ]}
+        keyboardShouldPersistTaps="handled"
+        // iOS: grow the bottom content inset by the keyboard's height, so a
+        // field near the bottom of a form (and the button under it) scrolls
+        // into view instead of disappearing behind the keyboard. Android
+        // resizes the window instead (`softwareKeyboardLayoutMode: resize`).
+        automaticallyAdjustKeyboardInsets
+        showsVerticalScrollIndicator={false}
+        refreshControl={
+          onRefresh ? (
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={onRefresh}
+              // `textTertiary`, never the accent — §6.9 says so explicitly: a
+              // brand-bright spinner on a refresh the user already triggered
+              // reads as an error state.
+              tintColor={theme.colors.textTertiary}
+              colors={[theme.colors.accent]}
+              progressBackgroundColor={theme.colors.surfaceElevated}
+              title={refreshTitle}
+            />
+          ) : undefined
+        }
+      >
+        {children}
+      </ScrollView>
+      {/*
+        §6.9's "refresh with data on screen": a 2 px accent rule at the top
+        inset edge and no blocking UI. It goes *outside* the ScrollView so it is
+        pinned to the screen rather than scrolling away with the content, and it
+        is rendered for a programmatic refresh (interval, foreground,
+        invalidation) as well as a pulled one — which is the case the spec's
+        row is about, because a background refetch has no gesture of its own to
+        show progress from. The `RefreshControl`'s own spinner is the pull
+        gesture's affordance and stays where it is.
+      */}
+      {refreshing ? <RefreshLine style={{ top: insets.edgeTop - insets.opaqueTop }} /> : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+});

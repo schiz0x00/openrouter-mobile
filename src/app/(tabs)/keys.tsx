@@ -25,17 +25,7 @@ import * as Clipboard from 'expo-clipboard';
 import { router } from 'expo-router';
 import * as ScreenCapture from 'expo-screen-capture';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  KeyboardAvoidingView,
-  Linking,
-  Modal,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  TextInput,
-  View,
-} from 'react-native';
+import { Linking, Platform, StyleSheet, TextInput, View } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
 import { ManagementGate } from '../../components/ManagementGate';
@@ -54,11 +44,13 @@ import {
   Section,
   SectionHeader,
   Segmented,
+  Sheet,
   SkeletonList,
   Surface,
   Text,
 } from '../../components/ui';
 import { useApiKeys, useCreateApiKey } from '../../hooks/queries';
+import { useTabWarm } from '../../hooks/useTabWarm';
 import { summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
 import type { ApiError } from '../../lib/api/errors';
@@ -66,7 +58,7 @@ import type { ApiKey, CreatedApiKey } from '../../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
 import { useCan, useCredentialTier } from '../../state/credential';
-import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { haptics, useTheme } from '../../theme/ThemeProvider';
 import type { Theme } from '../../theme/tokens';
 
 /* --------------------------------------------------------------- helpers -- */
@@ -240,96 +232,6 @@ function KeyRow({ apiKey, onPress }: { apiKey: ApiKey; onPress: () => void }) {
 }
 
 /* --------------------------------------------------------------- sheet -- */
-
-/**
- * A bottom sheet built on the platform `Modal`, so it inherits the system
- * focus, escape and back-button behaviour instead of re-implementing it. The
- * scrim is a real dismiss target and every control inside is labelled.
- */
-function Sheet({
-  visible,
-  onRequestClose,
-  dismissible = true,
-  title,
-  subtitle,
-  children,
-}: {
-  visible: boolean;
-  onRequestClose: () => void;
-  /**
-   * When false the scrim, the X and the Android back button stop dismissing.
-   * Used while a `POST /keys` is in flight, where a dismissal would drop the
-   * only copy of the raw key with the server-side key still created.
-   */
-  dismissible?: boolean;
-  title: string;
-  subtitle?: string;
-  children: React.ReactNode;
-}) {
-  const theme = useTheme();
-  const reduceMotion = useReduceMotion();
-
-  return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType={reduceMotion ? 'none' : 'slide'}
-      statusBarTranslucent
-      onRequestClose={dismissible ? onRequestClose : () => {}}
-    >
-      <View style={styles.sheetRoot}>
-        <Pressable
-          style={[StyleSheet.absoluteFill, { backgroundColor: theme.colors.scrim }]}
-          onPress={dismissible ? onRequestClose : undefined}
-          accessibilityRole="button"
-          accessibilityLabel="Close"
-          accessibilityState={{ disabled: !dismissible }}
-          disabled={!dismissible}
-        />
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={styles.sheetHost}
-        >
-          <View
-            style={[
-              styles.sheet,
-              {
-                backgroundColor: theme.colors.surfaceElevated,
-                borderColor: theme.colors.border,
-                borderTopLeftRadius: theme.radius.xl,
-                borderTopRightRadius: theme.radius.xl,
-                padding: theme.spacing.lg,
-                gap: theme.spacing.md,
-              },
-            ]}
-          >
-            <View style={styles.sheetHeader}>
-              <View style={styles.sheetTitle}>
-                <Text variant="headline">{title}</Text>
-                {subtitle ? (
-                  <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-                    {subtitle}
-                  </Text>
-                ) : null}
-              </View>
-              <IconButton label="Close" onPress={onRequestClose}>
-                <Icon name="close" size={18} />
-              </IconButton>
-            </View>
-            <ScrollView
-              style={styles.sheetBody}
-              contentContainerStyle={{ gap: theme.spacing.lg, paddingBottom: theme.spacing.md }}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-            >
-              {children}
-            </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </View>
-    </Modal>
-  );
-}
 
 /* --------------------------------------------------------------- field -- */
 
@@ -759,7 +661,8 @@ export default function KeysScreen() {
   const theme = useTheme();
   const tier = useCredentialTier();
   const canManage = useCan('keys.manage');
-  const query = useApiKeys(tier, canManage);
+  const warm = useTabWarm();
+  const query = useApiKeys(tier, canManage && warm);
   const [creating, setCreating] = useState(false);
 
   const keys = useMemo(() => (query.data ? sortBySpend(query.data) : []), [query.data]);
@@ -889,17 +792,6 @@ export default function KeysScreen() {
 
 const styles = StyleSheet.create({
   meterRow: { marginTop: -4 },
-  sheetRoot: { flex: 1, justifyContent: 'flex-end' },
-  sheetHost: { maxHeight: '92%' },
-  sheet: { borderWidth: 0.5, borderBottomWidth: 0 },
-  sheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  sheetTitle: { flex: 1 },
-  sheetBody: { maxHeight: '72%' },
   // `flexWrap` plus an explicit basis (rather than `flex: 1`, whose basis is
   // 0% and therefore never wraps) so a long label gets a full-width button on
   // a 320pt phone instead of an ellipsised one.

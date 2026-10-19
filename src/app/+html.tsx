@@ -1,0 +1,36 @@
+/**
+ * The static web document.
+ *
+ * Expo's default `<head>` is kept as-is, with one change: `viewport-fit=cover`
+ * on the viewport meta. Without it a phone browser keeps the page out of the
+ * notch and home-indicator areas and reports every `env(safe-area-inset-*)`
+ * as zero — so `react-native-safe-area-context`, which reads those variables
+ * on web, hands every screen zero insets and the web tab bar sits in the
+ * status-bar area when the page is installed to a home screen. With it the
+ * page spans the whole viewport and the insets become real, and `Screen`
+ * (`components/ui/Screen.tsx`) clears them the same way it does on native.
+ *
+ * `ScrollViewStyleReset` is Expo's own reset: it is what makes a `ScrollView`
+ * scroll on web instead of the document, which is why `body` is
+ * `overflow: hidden` below.
+ */
+
+import { ScrollViewStyleReset } from 'expo-router/html';
+import type { PropsWithChildren } from 'react';
+
+export default function Root({ children }: PropsWithChildren) {
+  return (
+    <html lang="en">
+      <head>
+        <meta charSet="utf-8" />
+        <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
+        <meta
+          name="viewport"
+          content="width=device-width, initial-scale=1, shrink-to-fit=no, viewport-fit=cover"
+        />
+        <ScrollViewStyleReset />
+      </head>
+      <body>{children}</body>
+    </html>
+  );
+}

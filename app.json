@@ -40,6 +40,15 @@
     },
     "plugins": [
       "expo-router",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "enableMinifyInReleaseBuilds": true,
+            "enableShrinkResourcesInReleaseBuilds": true
+          }
+        }
+      ],
       "expo-web-browser",
       "./plugins/withPrivacyManifest",
       [
@@ -48,7 +57,10 @@
           "backgroundColor": "#03080A",
           "image": "./assets/splash-icon.png",
           "imageWidth": 96,
-          "dark": { "backgroundColor": "#03080A", "image": "./assets/splash-icon.png" }
+          "dark": {
+            "backgroundColor": "#03080A",
+            "image": "./assets/splash-icon.png"
+          }
         }
       ],
       [
