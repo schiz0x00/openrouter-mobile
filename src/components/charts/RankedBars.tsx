@@ -65,8 +65,21 @@ export interface RankedBarsProps {
    * the entire label.
    */
   accessibilityLabel?: string;
+  /**
+   * Categorical override, for a caller that genuinely has a series *identity*
+   * per row — a per-provider donut fed by the same rows, say. Cycles by
+   * position, so it is only correct when the caller has already decided the
+   * order is fixed.
+   *
+   * The default is deliberately **not** this: see the colour note below.
+   */
   colors?: readonly string[];
-  /** Colour for a single-series list. Falls back to `series[0]`. */
+  /**
+   * A single colour for every bar. Falls back to series slot 1.
+   *
+   * Kept as an explicit prop because the single-series case is the default and
+   * a caller overriding it should not have to know that.
+   */
   color?: string;
 }
 
@@ -114,6 +127,26 @@ export function RankedBars({
     return accessibilityLabel ? `${accessibilityLabel}. ${data}` : data;
   }, [accessibilityLabel, rows, formatValue, formatDetail]);
 
+  /**
+   * One colour for the whole list, not one per row.
+   *
+   * This used to walk `colors[index % colors.length]` by default, so a ranked
+   * list came out striped. §6.4 forbids it: categorical hues mean "this is a
+   * different entity", and a rank is not an entity — every row *is* the same
+   * measure, and giving the top bar a different hue from the second bar claims
+   * a categorical identity the data does not have. It is also unstable: the
+   * colours re-flow on every re-sort, so "orange is Anthropic" for thirty
+   * seconds and "orange is Meta" the moment the user changes the range. A
+   * single-series ranking is slot 1 for every row, and a caller that does have
+   * real categorical identity passes `colors` explicitly.
+   */
+  const seriesColor = color ?? theme.series[0] ?? theme.colors.accent;
+  // Cycled only when a caller explicitly asked for a categorical palette, and
+  // guarded because `colors` may be shorter than `rows` — a six-row list with a
+  // three-colour palette falls back to the single-series colour rather than
+  // rendering `undefined` into a `backgroundColor`.
+  const categorical = (index: number) => colors?.[index % colors.length] ?? seriesColor;
+
   const body = (
     <>
       {rows.map((item, index) => (
@@ -122,7 +155,7 @@ export function RankedBars({
           item={item}
           max={max}
           index={index}
-          color={color ?? colors?.[index % (colors?.length || 1)] ?? theme.colors.accent}
+          color={colors ? categorical(index) : seriesColor}
           formatValue={formatValue}
           formatDetail={formatDetail}
           onPress={onPressItem ? () => onPressItem(item) : undefined}

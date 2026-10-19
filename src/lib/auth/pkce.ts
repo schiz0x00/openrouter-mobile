@@ -5,6 +5,10 @@
  *
  *   1. The app generates a high-entropy `code_verifier` and sends the app to
  *      `https://openrouter.ai/auth?callback_url=…&code_challenge=…&code_challenge_method=S256`
+ *      — plus, when the caller supplies them, `key_label`, `limit`,
+ *      `usage_limit_type` and `expires_at`. The last three are the only
+ *      *server-enforced* controls available without a Management key (§4.2, R9),
+ *      so the builder sends them whenever it is given them.
  *   2. The browser authenticates the user and redirects to `callback_url`
  *   3. The app POSTs `{ code, code_verifier }` to `/api/v1/auth/keys`, which
  *      returns a real long-lived inference key (`exchangeAuthorizationCode` in
@@ -206,14 +210,30 @@ interface CryptoLike {
 }
 
 /**
+ * Whether the platform CSPRNG is available at all.
+ *
+ * A caller that cannot get real entropy has to say so rather than sign in with
+ * something weaker, so the probe is exported beside the generator it gates.
+ */
+export function hasSecureRandom(): boolean {
+  const webCrypto = (globalThis as { crypto?: CryptoLike }).crypto;
+  return typeof webCrypto?.getRandomValues === 'function';
+}
+
+/**
  * Random bytes for the verifier.
  *
- * Prefers the platform CSPRNG. `expo-crypto` is not a dependency of this build,
- * so if neither `crypto.getRandomValues` nor a WebCrypto polyfill is present we
- * fall back to `Math.random` and say so in the code: the fallback is *not*
- * cryptographically strong, and a predictable verifier would let an attacker
- * who observes the authorization request mint a code for the account. Callers
- * that need a hard guarantee should reject that case rather than continue.
+ * The platform CSPRNG is the only source. This used to fall back to
+ * `Math.random` when it was missing, which is a *predictable* verifier: anyone
+ * who sees the authorization request can derive the code challenge from it, and
+ * a predictable verifier is what lets them mint an authorization code for the
+ * account. `Math.random` is not a weak-but-usable source for this value; it is
+ * a broken one, and the failure would be invisible. So the missing-CSPRNG case
+ * throws, and `hasSecureRandom()` lets a screen check before offering the flow.
+ *
+ * (`crypto.getRandomValues` is present in Hermes on both platforms and in the
+ * test environment; this path exists so that a platform that loses it fails
+ * loudly instead of silently.)
  */
 export function randomBytes(length: number): Uint8Array {
   const out = new Uint8Array(length);
@@ -221,10 +241,11 @@ export function randomBytes(length: number): Uint8Array {
   if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
     return webCrypto.getRandomValues(out);
   }
-  for (let i = 0; i < length; i += 1) {
-    out[i] = Math.floor(Math.random() * 256);
-  }
-  return out;
+  throw new Error(
+    'No platform CSPRNG is available, so a PKCE code verifier cannot be generated safely: ' +
+      'Math.random is predictable and a predictable verifier would let whoever sees the ' +
+      'authorization request mint an authorization code for the account.'
+  );
 }
 
 /* ------------------------------------------------------------- pkce api -- */
@@ -264,12 +285,49 @@ export function isValidCodeVerifier(verifier: string): boolean {
   );
 }
 
+/** `key_label` is capped at 100 characters by the authorize route. */
+const MAX_KEY_LABEL_LENGTH = 100;
+
 export interface AuthorizationUrlOptions {
   /** Where OpenRouter sends the browser back to. Must be this app. */
   callbackUrl: string;
   codeChallenge: string;
   /** Opaque CSRF value; checked against what comes back on the callback. */
   state?: string;
+  /**
+   * Prefills the created key's label (`key_label`, ≤100 chars). Without it the
+   * key lands in the account's list unnamed, which is exactly the field the
+   * user has to identify later when deciding what to revoke.
+   */
+  keyLabel?: string;
+  /**
+   * Server-enforced spend cap in USD (`limit`).
+   *
+   * §4.2 and R9: the authorize params are "the only server-enforced cap
+   * available without a Management key", so a sign-in that omits them mints a
+   * key whose ceiling is the whole balance. The route refuses a non-positive
+   * limit, so one is not sent either.
+   */
+  limitUsd?: number;
+  /** Reset interval for `limit` (`usage_limit_type`); sent only with a limit. */
+  usageLimitType?: 'daily' | 'weekly' | 'monthly';
+  /**
+   * Hard expiry (`expires_at`).
+   *
+   * The route accepts seconds precision and **rejects** minute precision, so a
+   * `Date` (or anything `Date` can read) is normalised here rather than trusted
+   * to be formatted correctly at the call site.
+   */
+  expiresAt?: Date | string;
+}
+
+/** `expires_at` in the one shape the route documents: `YYYY-MM-DDTHH:MM:SSZ`. */
+function toSecondsPrecisionUtc(value: Date | string): string {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error(`expires_at must be a date OpenRouter can read; got "${String(value)}".`);
+  }
+  return `${date.toISOString().slice(0, 19)}Z`;
 }
 
 /** The URL to open in the user's browser for step 1. */
@@ -277,17 +335,28 @@ export function buildAuthorizationUrl({
   callbackUrl,
   codeChallenge,
   state,
+  keyLabel,
+  limitUsd,
+  usageLimitType,
+  expiresAt,
 }: AuthorizationUrlOptions): string {
-  const params = [
+  const params: [string, string][] = [
     ['callback_url', callbackUrl],
     ['code_challenge', codeChallenge],
     ['code_challenge_method', CODE_CHALLENGE_METHOD],
   ];
   if (state) params.push(['state', state]);
+  if (keyLabel) params.push(['key_label', keyLabel.slice(0, MAX_KEY_LABEL_LENGTH)]);
+  if (limitUsd !== undefined) {
+    if (!Number.isFinite(limitUsd) || limitUsd <= 0) {
+      throw new Error(`A server-enforced limit must be a positive number of USD; got ${limitUsd}.`);
+    }
+    params.push(['limit', String(limitUsd)]);
+    if (usageLimitType) params.push(['usage_limit_type', usageLimitType]);
+  }
+  if (expiresAt !== undefined) params.push(['expires_at', toSecondsPrecisionUtc(expiresAt)]);
 
-  const query = params
-    .map(([key, value]) => `${key}=${encodeURIComponent(value as string)}`)
-    .join('&');
+  const query = params.map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join('&');
   return `${AUTH_URL}?${query}`;
 }
 

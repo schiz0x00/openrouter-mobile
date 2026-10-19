@@ -81,6 +81,8 @@ export const PERSISTED_STORAGE_KEYS: readonly string[] = [
   'or.credentialProfile.v1',
   /** Theme preference. Not account data, but written by this app, so it goes. */
   'or.theme.v1',
+  /** Marketplace-visibility preference. Not account data, same reasoning. */
+  'or.appVisibility.v1',
 ];
 
 /**

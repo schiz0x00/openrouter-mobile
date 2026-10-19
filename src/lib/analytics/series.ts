@@ -8,7 +8,7 @@
  * Both are pure and both are defensive about a truncated or partial response.
  */
 
-import { fillTimeBuckets, granularityToMs, type TimeRange } from '../format/dates';
+import { bucketKey, fillTimeBuckets, granularityToMs, type TimeRange } from '../format/dates';
 import { seriesFallback } from '../../theme/tokens';
 import {
   findBucketColumn,
@@ -132,12 +132,20 @@ export function buildTimeSeries(
   // Weights are accumulated per bucket *before* the trim, then read back off
   // the surviving points, so a trailing partial bucket contributes neither its
   // value nor its weight.
+  //
+  // Keyed by `bucketKey` — the same anchoring `fillTimeBuckets` used to place
+  // the value — rather than by the row's raw timestamp. `date__day` carries a
+  // full ISO instant, so a row at `T06:30:00Z` and the plot bucket it lands in
+  // at `T00:00:00Z` are the same bucket with different keys: the row's latency
+  // reached the chart and its request count reached neither the numerator nor
+  // the denominator here, and the weighted mean came out as the average of
+  // whichever rows happened to be grid-aligned. Plausible, and wrong.
   let weightedTotal = 0;
   let weightSum = 0;
   if (options.weightColumn) {
     const byBucket = new Map<number, { v: number; w: number }>();
     for (const row of collected) {
-      const t = row.bucketStart.getTime();
+      const t = bucketKey(range.start, range.granularity, row.bucketStart);
       const existing = byBucket.get(t);
       if (existing) {
         existing.v += row.value * row.weight;

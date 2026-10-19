@@ -5,7 +5,11 @@
  * UI can branch on a stable discriminant instead of sniffing status codes at
  * fifteen call sites. The user-facing `message` is deliberately written to be
  * safe to render directly: it never embeds the credential, a raw response body,
- * or a URL that could carry a token.
+ * The one message that is *not* written here is the 200-level
+ * `{success:false, error:{message}}` envelope the client's `attempt` turns
+ * into an `ApiError` (`client.ts`), which does carry the server's own words —
+ * single-lined and truncated, because the refusal names the field the caller
+ * got wrong and hiding that is worse than showing it.
  */
 
 export type ApiErrorKind =
@@ -68,7 +72,13 @@ const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string 
     remedy:
       'This key cannot see this record. OpenRouter returns a request to the key that made it.',
   },
-  insufficient_credits: { retryable: false, remedy: 'Add credits at openrouter.ai/credits.' },
+  insufficient_credits: {
+    retryable: false,
+    // The settings path, not `openrouter.ai/credits`: the bare /credits URL
+    // 308-redirects, and a remedy the user has to follow through a redirect is
+    // a remedy that reads as a broken link.
+    remedy: 'Add credits at openrouter.ai/settings/credits.',
+  },
   rate_limited: { retryable: true, remedy: 'Wait a moment before retrying.' },
   not_found: { retryable: false },
   bad_request: { retryable: false },

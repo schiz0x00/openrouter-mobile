@@ -12,7 +12,7 @@
  *   - Regular key    -> there is no account balance endpoint a regular key can
  *     reach. Rather than showing a zero, a dash, or a made-up account figure,
  *     the hero becomes this key's own spend from `GET /key`, labelled as
- *     key-scoped in the caption, with a `GatedState` underneath naming exactly
+ *     key-scoped in the caption, with a `ManagementGate` underneath naming exactly
  *     what is missing. A regular key cannot see the account behind it; the UI
  *     says so instead of guessing.
  *
@@ -22,17 +22,19 @@
  */
 
 import { Link, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Linking, StyleSheet, View } from 'react-native';
+import React, { useCallback, useMemo, useState } from 'react';
+import { StyleSheet, View } from 'react-native';
 
 import { RankedBars, TimeSeriesChart } from '../../components/charts';
+import { FreshnessNote } from '../../components/FreshnessNote';
+import { ManagementGate } from '../../components/ManagementGate';
+import { ResetCountdown } from '../../components/ResetCountdown';
 import {
   Button,
   Chip,
+  consumptionTone,
   EmptyState,
   ErrorState,
-  GatedState,
-  LoadingState,
   MoneyDisplay,
   ProgressMeter,
   Screen,
@@ -56,7 +58,7 @@ import {
   type RankedItem,
 } from '../../lib/analytics/series';
 import { summarizeBalance, summarizeKeyUsage, summarizeRows } from '../../lib/analytics/summary';
-import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../../lib/api/capabilities';
+import { KEYS_URL } from '../../lib/api/capabilities';
 import { toApiError } from '../../lib/api/errors';
 import type { KeyInfo } from '../../lib/api/schemas';
 import {
@@ -114,39 +116,58 @@ const MODEL_METRICS = [METRICS.totalUsage, METRICS.requestCount];
 const MODEL_LIMIT = 6;
 
 /**
- * The "Updated N min ago" line, and the only place in the app that needs a
- * clock.
+ * First paint, while the stored key is being verified.
  *
- * This used to be a `useNow()` hook called by `OverviewScreen`, so every 30
- * seconds the whole screen re-rendered: six mounted react-query observers, four
- * `useAnalytics` subscriptions, five derived `useMemo`s and a time-series chart,
- * to move one line of text by a few words. React Compiler narrows how much
- * *JSX* that rebuilds, but it cannot stop the component function, its hooks, or
- * the observers' own per-render bookkeeping from running.
- *
- * Owning the interval here instead means the tick re-renders one `Text` and
- * nothing else. The `suffix` is already-formatted text that never changes on
- * its own, so passing it keeps the whole line inside this component.
+ * §6.9's first-load row is "Skeleton shaped like the real content at the real
+ * height — (never a centred spinner)", and §10 A17 lists a centred spinner as
+ * an anti-goal, so this is the screen's own layout at the same heights: the
+ * title block, the hero figure, the 190pt chart well, the four stat tiles, the
+ * 64pt key card and the top-model rows. The tier is not known yet, so this
+ * shows the full-management layout — a skeleton that is slightly too long
+ * costs one frame of scrollbar, and a spinner costs the reader every
+ * orientation cue the layout was about to give them.
  */
-function FreshnessNote({
-  timestamp,
-  suffix,
-  intervalMs = 30_000,
-}: {
-  timestamp: number | null;
-  suffix: string;
-  intervalMs?: number;
-}) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(id);
-  }, [intervalMs]);
-
+function OverviewSkeleton() {
+  const theme = useTheme();
   return (
-    <Text variant="caption" tone="tertiary">
-      {`${formatLastUpdated(timestamp, now)}${suffix}`}
-    </Text>
+    <>
+      <View style={{ gap: theme.spacing.md }}>
+        <Skeleton width="42%" height={30} />
+        <Skeleton width="100%" height={44} radius={theme.radius.sm} />
+        <Skeleton width="60%" height={13} />
+      </View>
+
+      <Section>
+        <SectionHeader title="Account balance" />
+        <Skeleton height={44} width="55%" />
+        <Skeleton height={18} width="70%" />
+      </Section>
+
+      <Section>
+        <SectionHeader title="Spend over time · 7D" />
+        <SkeletonChart height={190} />
+        <Skeleton width="70%" height={13} />
+      </Section>
+
+      <Section>
+        <SectionHeader title="This period · last 7 days" />
+        <SkeletonStats count={4} />
+      </Section>
+
+      <Section>
+        <SectionHeader title="Key limits" />
+        <Skeleton width="100%" height={64} radius={theme.radius.md} />
+      </Section>
+
+      <Section>
+        <SectionHeader title="Top models" />
+        <View style={{ gap: theme.spacing.md }}>
+          <Skeleton width="80%" height={13} />
+          <Skeleton width="65%" height={13} />
+          <Skeleton width="70%" height={13} />
+        </View>
+      </Section>
+    </>
   );
 }
 
@@ -386,6 +407,32 @@ export default function OverviewScreen() {
     modelsQuery.dataUpdatedAt,
   ]);
 
+  /**
+   * The §6.9 "refresh failed, cache valid" case: a query whose *most recent*
+   * attempt failed while its earlier data is still rendered below.
+   *
+   * `query.error && query.data !== undefined` is that state exactly. TanStack
+   * v5 reports a failed background refetch by keeping `data` and setting
+   * `error`, while a failure with nothing cached reports `status: 'error'` and
+   * each section renders its own `ErrorState` instead. Reading `isError` alone
+   * would miss the first case; reading `error` alone would mislabel the second
+   * as "showing data from…" when there is no data at all.
+   *
+   * The newest failure wins, so a transport failure anywhere in the batch
+   * reports as offline rather than as a generic refresh failure.
+   */
+  const staleError = useMemo(() => {
+    const failed = [
+      previousQuery,
+      keyQuery,
+      creditsQuery,
+      seriesQuery,
+      statsQuery,
+      modelsQuery,
+    ].find((query) => query.error !== null && query.data !== undefined);
+    return failed?.error ? toApiError(failed.error) : null;
+  }, [previousQuery, keyQuery, creditsQuery, seriesQuery, statsQuery, modelsQuery]);
+
   const openModel = useCallback(
     (item: RankedItem) => {
       // The collapsed remainder is not a model, and neither is a blank or
@@ -421,9 +468,27 @@ export default function OverviewScreen() {
               {credentialError.remedy}
             </Text>
           ) : null}
-          <Link href="/connect" asChild>
-            <Button label="Connect an API key" block style={{ marginTop: theme.spacing.xl }} />
-          </Link>
+          {/*
+            `router.push`, not `<Link asChild>`.
+
+            This was `<Link href="/connect" asChild><Button …/></Link>`, which
+            is the documented way to make a button navigate and did not work in
+            the web build: on web `Link` delivers the press to its child as
+            `onClick` (a MouseEvent handler), and its `onPress` variant refuses
+            to navigate when the event is not one — while `Button` is a closed
+            prop list that forwards `onPress` only, so the `onClick` was dropped
+            and pressing the primary action of a fresh install did nothing.
+            Every other navigation in this app is `router.push`, which is what
+            the platform actually agrees on.
+          */}
+          <Button
+            label="Connect an API key"
+            block
+            style={{ marginTop: theme.spacing.xl }}
+            onPress={() => {
+              router.push('/connect');
+            }}
+          />
         </View>
       </Screen>
     );
@@ -434,25 +499,41 @@ export default function OverviewScreen() {
   if (!connected) {
     return (
       <Screen testID="overview-checking" contentStyle={FILL}>
-        <LoadingState label="Checking your key" />
+        <OverviewSkeleton />
       </Screen>
     );
   }
 
   /* ------------------------------------------------------------- screen -- */
 
-  const analyticsError = seriesQuery.error
-    ? toApiError(seriesQuery.error)
-    : statsQuery.error
-      ? toApiError(statsQuery.error)
-      : null;
-
   const totalTokens = stats ? stats.promptTokens + stats.completionTokens : null;
-  const hasActivity = stats !== null && !stats.isEmpty;
-  const showEmpty = analyticsEnabled && hasActivity === false;
+
+  /**
+   * Whether the window that was asked about came back empty.
+   *
+   * Read from the **series this section renders**, not from `stats.isEmpty`.
+   * Those are two different queries over two different metric sets, and the
+   * earlier version drew the chart's empty verdict from the other one: while
+   * the stat query was still in flight `hasActivity` was `false`, so a window
+   * with a full day of spend rendered "No requests · last 7 days" until an
+   * unrelated query resolved — and if that query failed, permanently.
+   *
+   * `peak === 0` is the honest test for a *spend* series: every bucket zero
+   * means nothing was billed. It is not "the chart would be blank", which is
+   * what a failed read looks like — that case is handled separately below.
+   */
+  const seriesEmpty = series !== null && series.peak === 0;
 
   return (
-    <Screen onRefresh={onRefresh} refreshing={refreshing} testID="overview-screen">
+    <Screen
+      onRefresh={onRefresh}
+      refreshing={refreshing}
+      // §6.9: the `RefreshControl`'s title states the data's age, so a pull
+      // that has not resolved yet still tells the user what they are looking at.
+      // `null` leaves the title unset rather than asserting an age nobody has.
+      refreshTitle={freshness === null ? undefined : formatLastUpdated(freshness)}
+      testID="overview-screen"
+    >
       {/* ---------------------------------------------------------- header */}
       <View style={{ gap: theme.spacing.md }}>
         <Text variant="title1">Overview</Text>
@@ -470,7 +551,11 @@ export default function OverviewScreen() {
             accessibilityLabel="Reporting period"
           />
         ) : null}
-        <FreshnessNote timestamp={freshness} suffix={canAnalytics ? ` · ${timeRange.label}` : ''} />
+        <FreshnessNote
+          timestamp={freshness}
+          suffix={canAnalytics ? ` · ${timeRange.label}` : ''}
+          error={staleError}
+        />
       </View>
 
       {/* ------------------------------------------------------------ hero */}
@@ -494,9 +579,7 @@ export default function OverviewScreen() {
               />
               <ProgressMeter
                 value={balance.utilisation}
-                tone={
-                  balance.utilisation !== null && balance.utilisation >= 0.9 ? 'danger' : 'accent'
-                }
+                tone={consumptionTone(balance.utilisation)}
                 caption="Credits used"
               />
             </View>
@@ -519,23 +602,13 @@ export default function OverviewScreen() {
           </View>
         )}
 
-        {!canBalance ? (
-          <GatedState
-            capability="credits.balance"
-            onRequestManagementKey={() => void Linking.openURL(MANAGEMENT_KEYS_URL)}
-          />
-        ) : null}
+        {!canBalance ? <ManagementGate capability="credits.balance" /> : null}
       </Section>
 
       {/* One panel stands in for all three analytics sections below. They are
           not hidden silently — the reason and the remedy are stated once, at
           the point the reader first hits the missing data. */}
-      {canAnalytics ? null : (
-        <GatedState
-          capability="analytics.query"
-          onRequestManagementKey={() => void Linking.openURL(MANAGEMENT_KEYS_URL)}
-        />
-      )}
+      {canAnalytics ? null : <ManagementGate capability="analytics.query" />}
 
       {/* ------------------------------------------------- spend over time */}
       {canAnalytics ? (
@@ -546,21 +619,27 @@ export default function OverviewScreen() {
               <SkeletonChart height={190} />
               <Skeleton width="70%" height={13} />
             </View>
-          ) : seriesQuery.error ? (
-            <ErrorState
-              compact
-              style={STATE}
-              error={toApiError(seriesQuery.error)}
-              onRetry={() => void seriesQuery.refetch()}
-            />
-          ) : showEmpty ? (
+          ) : series === null ? (
+            // Nothing to plot and no read in flight: the section owns its own
+            // failure. A *background* refetch failure is not this case — the
+            // chart below keeps its data then, and the freshness line above
+            // already reports the read as stale.
+            seriesQuery.error ? (
+              <ErrorState
+                compact
+                style={STATE}
+                error={toApiError(seriesQuery.error)}
+                onRetry={() => void seriesQuery.refetch()}
+              />
+            ) : null
+          ) : seriesEmpty ? (
             <EmptyState
               compact
               style={STATE}
-              title={`No requests · ${timeRange.label.toLowerCase()}`}
-              body="This key is connected and OpenRouter answered, but nothing was billed in this window. Widen the period, or run a request through OpenRouter and pull to refresh."
+              title={`No spend recorded · ${timeRange.label.toLowerCase()}`}
+              body="OpenRouter answered and nothing was billed in this window. Free-model requests cost nothing, so they do not appear here. Widen the period, or send a request through OpenRouter and pull to refresh."
             />
-          ) : series && series.points.length > 0 ? (
+          ) : (
             <View style={{ gap: theme.spacing.sm }}>
               <TimeSeriesChart
                 timestamps={chartTimestamps}
@@ -580,7 +659,7 @@ export default function OverviewScreen() {
                 {formatRangeLabel(timeRange.start, timeRange.end)}
               </Text>
             </View>
-          ) : null}
+          )}
         </Section>
       ) : null}
 
@@ -588,19 +667,28 @@ export default function OverviewScreen() {
       {canAnalytics ? (
         <Section>
           <SectionHeader title={`This period · ${timeRange.label.toLowerCase()}`} />
-          {analyticsError ? (
-            <ErrorState
-              compact
-              style={STATE}
-              error={analyticsError}
-              onRetry={() => {
-                void statsQuery.refetch();
-                void seriesQuery.refetch();
-              }}
-            />
-          ) : statsQuery.isPending ? (
+          {statsQuery.isPending ? (
             <SkeletonStats count={4} />
-          ) : stats ? (
+          ) : stats === null ? (
+            // This row reports its own read, not the chart's: the numbers below
+            // come from `statsQuery` alone, and letting the *series* query's
+            // failure replace them hid a perfectly good set of totals behind an
+            // error about a different request.
+            statsQuery.error ? (
+              <ErrorState
+                compact
+                style={STATE}
+                error={toApiError(statsQuery.error)}
+                onRetry={() => {
+                  void statsQuery.refetch();
+                  // The deltas need the comparison window too, so the retry
+                  // re-reads it rather than leaving "no comparison" behind an
+                  // error the reader just asked to be fixed.
+                  void previousQuery.refetch();
+                }}
+              />
+            ) : null
+          ) : (
             <View style={[styles.grid, { rowGap: theme.spacing.lg }]}>
               <Stat
                 label="Requests"
@@ -645,7 +733,7 @@ export default function OverviewScreen() {
                 />
               )}
             </View>
-          ) : null}
+          )}
           {statsQuery.data?.truncated ? <TruncationNote /> : null}
         </Section>
       ) : null}
@@ -694,13 +782,7 @@ export default function OverviewScreen() {
               <>
                 <ProgressMeter
                   value={keyUsage.limitUsed}
-                  tone={
-                    keyUsage.limitUsed !== null && keyUsage.limitUsed >= 0.9
-                      ? 'danger'
-                      : keyUsage.limitUsed !== null && keyUsage.limitUsed >= 0.7
-                        ? 'warning'
-                        : 'accent'
-                  }
+                  tone={consumptionTone(keyUsage.limitUsed)}
                   caption={
                     keyUsage.limit !== null
                       ? `Used against a ${formatMoney(keyUsage.limit)} cap`
@@ -712,8 +794,41 @@ export default function OverviewScreen() {
                     {`${formatMoney(keyUsage.limitRemaining)} left`}
                   </Text>
                 ) : null}
+                {/* §7.2's `limit_reset` countdown. A cap with no reset period
+                    refills never, which is worth stating under a meter that is
+                    otherwise read as "this refills". */}
+                <ResetCountdown
+                  reset={keyQuery.data?.limit_reset ?? null}
+                  fallback="Does not reset automatically"
+                />
               </>
             )}
+
+            {/* §7.2's free-model counter. It comes from `/key`, which both
+                tiers can read, and it is reported as a daily allowance — a
+                different quantity from the spend cap above, so it is a line of
+                its own rather than a second bar in the same meter. */}
+            {keyUsage.freeModelLimit !== null ? (
+              <View style={{ gap: 2 }}>
+                <View style={styles.spread}>
+                  <Text variant="caption" tone="secondary">
+                    Free-model requests today
+                  </Text>
+                  <Text variant="captionStrong" tabular>
+                    {keyUsage.freeModelRemaining !== null
+                      ? `${formatInteger(keyUsage.freeModelRemaining)} of ${formatInteger(
+                          keyUsage.freeModelLimit
+                        )} left`
+                      : formatInteger(keyUsage.freeModelLimit)}
+                  </Text>
+                </View>
+                <Text variant="micro" tone="tertiary">
+                  {keyUsage.isFreeTier
+                    ? 'Free models draw on this daily allowance instead of your credits.'
+                    : 'Free models draw on a separate daily allowance, not on the spend cap above.'}
+                </Text>
+              </View>
+            ) : null}
 
             <View style={styles.keyStats}>
               <Stat

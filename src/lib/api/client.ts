@@ -19,9 +19,9 @@
  *     than `MAX_HONOURED_RETRY_AFTER_MS` ends the request instead of burning
  *     three more against a limit the server just named.
  *
- * It holds no state beyond an optional credential getter, so the same client
- * serves the public (unauthenticated) model catalog and the authenticated
- * analytics routes.
+ * It holds no state beyond an optional credential getter and one user preference
+ * (app visibility, below), so the same client serves the public
+ * (unauthenticated) model catalog and the authenticated analytics routes.
  */
 
 import { z } from 'zod';
@@ -34,13 +34,59 @@ export const API_BASE_URL = 'https://openrouter.ai/api/v1';
 /**
  * Attribution headers. Optional and client-controlled; they only affect public
  * app rankings. `HTTP-Referer` must be a real URL — the app is not a website,
- * so we point at the OpenRouter account page the user can actually see.
+ * so we point at the OpenRouter account page the user can actually see, and
+ * `HTTP-Referer` is what `X-OpenRouter-Title` has to be paired with.
+ *
+ * **No `X-OpenRouter-Categories`.** The header is optional and only recognized
+ * values are accepted `[auth-keys-oauth §9.3]`, and none of the fifteen is true
+ * of this app: it is a monitoring client, not a `cli-agent`, an
+ * `ide-extension`, a `cloud-agent`, a `general-chat` or a `personal-agent`, and
+ * `native-app-builder` describes an app that *builds* native apps rather than
+ * one that is one. OpenRouter drops unrecognized values without an error, so a
+ * false category would not fail loudly — it would quietly mis-file this app in
+ * the public rankings under a label nothing in the product supports.
+ *
+ * Exported, and exported as a frozen object, because the Settings screen has to
+ * *disclose* these values rather than describe them: §7.2 asks for attribution
+ * status, and a screen that paraphrased the header values would be one typo
+ * away from telling the user something the wire does not do.
  */
-const ATTRIBUTION_HEADERS: Record<string, string> = {
+export const ATTRIBUTION_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   'HTTP-Referer': 'https://openrouter.ai/settings/keys',
   'X-OpenRouter-Title': 'OpenRouter Mobile',
-  'X-OpenRouter-Categories': 'cli-agent',
-};
+});
+
+/**
+ * `X-OpenRouter-App-Visibility`. **Not** a constant: it is a user preference,
+ * and the value `hidden` is the only one the header accepts
+ * `[auth-keys-oauth §9.4]`.
+ *
+ * Semantics, which are narrower than they look and are why the copy in Settings
+ * must not overstate the control: `hidden` applies **only when the request
+ * creates a brand-new app**, it keeps attribution working, and it is **ignored
+ * on every later request** — so it can create an app unlisted but can never
+ * un-hide one. The app is already attributed by title, so leaving it visible
+ * changes only marketplace presence, never who the usage is attributed to.
+ */
+let appHiddenFromMarketplace = false;
+
+/**
+ * Turns the marketplace-visibility preference on or off for subsequent
+ * requests.
+ *
+ * Called by the Settings store when the user flips the toggle and when it
+ * hydrates the persisted value, so this never disagrees with what the Settings
+ * screen shows. An in-flight request keeps the value it was built with, which
+ * is the honest reading of "applies when the request creates a new app".
+ */
+export function setAppVisibility(hidden: boolean): void {
+  appHiddenFromMarketplace = hidden;
+}
+
+/** The current preference. Read-only; the setter is the only way in. */
+export function isAppHiddenFromMarketplace(): boolean {
+  return appHiddenFromMarketplace;
+}
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_ATTEMPTS = 3;
@@ -138,7 +184,20 @@ export function parseRetryAfter(raw: string | null): number | undefined {
 }
 
 function isRetryableStatus(status: number): boolean {
-  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+  // 500 is here because it is the *generic* server fault and the retry loop is
+  // already bounded at three attempts with backoff, so replaying it costs one
+  // extra round trip against a genuinely transient error. 501 and 505 are not:
+  // "not implemented" and "HTTP version not supported" are statements about the
+  // server that will still be true on the second attempt, so retrying them
+  // only spends the user's time and rate limit to learn nothing.
+  return (
+    status === 408 ||
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  );
 }
 
 function cancelled(): ApiError {
@@ -153,6 +212,73 @@ async function parseBody(response: Response): Promise<unknown> {
   } catch {
     return { __raw: text.slice(0, 512) };
   }
+}
+
+/** The `AbortError` shape `fetch` itself produces, for a body read that loses the race. */
+function abortError(): Error {
+  const err = new Error('aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * The largest error message this app will render from a server body.
+ *
+ * `errors.ts` treats an `ApiError.message` as safe to put on screen, which is
+ * true of every message the app writes itself. The one exception is the
+ * server-authored text below, and it is bounded for the same reason the rest
+ * of the messages are: a hostile or merely enormous body must not be able to
+ * take over a screen.
+ */
+const MAX_SERVER_MESSAGE = 240;
+
+function singleLine(value: string): string {
+  return value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim();
+}
+
+/**
+ * A **2xx** body that is an error envelope.
+ *
+ * Recorded live: `GET /api/v1/generation` with no `id` answers HTTP 200 with
+ * `{"success":false,"error":{"name":"ZodError","message":"[\n  {\n … ]"}}` —
+ * the route validates its query in a handler that runs after the status line
+ * has been written `[activity-generation §11]`. `res.ok` therefore does **not**
+ * imply a usable payload, and today that body parses as data and reaches the
+ * schema layer, which reports it as "a response this app could not read" for
+ * what is actually a refused request.
+ *
+ * Deliberately narrow: **only** `success === false` *together with* an
+ * `error` object carrying a non-empty `message`. A `success: true` body, and a
+ * `success: false` body with no error object, pass through untouched — the
+ * first is a legitimate success and the second is not enough evidence to call
+ * one.
+ *
+ * The kind is `bad_request` because the recorded instance is a request the
+ * server refused on validation, and `bad_request` is the one classification
+ * that is never replayed. The message is the server's own, single-lined and
+ * truncated: the caller sent something the route named in the refusal, and
+ * inventing our own wording would hide the field name it names.
+ */
+function errorFromSuccessEnvelope(status: number, body: unknown): ApiError | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const outer = body as Record<string, unknown>;
+  if (outer.success !== false) return null;
+  if (typeof outer.error !== 'object' || outer.error === null) return null;
+  const raw = (outer.error as Record<string, unknown>).message;
+  if (typeof raw !== 'string') return null;
+  const message = singleLine(raw);
+  if (message === '') return null;
+  return new ApiError({
+    kind: 'bad_request',
+    status,
+    code: (outer.error as Record<string, unknown>).code as number | string | undefined,
+    message:
+      message.length > MAX_SERVER_MESSAGE
+        ? `${message.slice(0, MAX_SERVER_MESSAGE - 1)}…`
+        : message,
+    remedy: 'Check the request and try again.',
+    cause: body,
+  });
 }
 
 /**
@@ -180,6 +306,12 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
     Accept: 'application/json',
     ...ATTRIBUTION_HEADERS,
   };
+
+  // Only ever the literal `hidden`: OpenRouter treats any other value, or the
+  // header's absence, as "create a public app" `[auth-keys-oauth §9.4]`. Sending
+  // `false` or `visible` because a boolean happened to be false would be the
+  // worst of the three outcomes.
+  if (appHiddenFromMarketplace) headers['X-OpenRouter-App-Visibility'] = 'hidden';
 
   if (auth) {
     const secret = await loadCredential();
@@ -212,7 +344,27 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
   if (signal?.aborted) controller.abort();
   else signal?.addEventListener('abort', onOuterAbort);
 
+  // Rejects the moment either signal fires, so the body read below can lose a
+  // race it would otherwise be free to stall in. `fetch` rejects an aborted
+  // body stream itself, but relying on that leaves the deadline's guarantee
+  // resting on a platform behaviour rather than on this code.
+  const aborted = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener('abort', () => reject(abortError()), { once: true });
+  });
+  // Handled before it can be observed. The race below is not constructed until
+  // `fetch` resolves with headers, so a deadline that fires while the headers
+  // are still in flight — the common case, and the one the cancellation tests
+  // cover — rejects this promise with nothing listening. Node reports that as
+  // an unhandled rejection and `--unhandled-rejections=strict` (the default
+  // since 15) turns it into a process exit; in Jest it fails the test that
+  // triggered it. Attaching the handler here is not swallowing an error the
+  // caller should see: when the deadline fires it is `fetch`'s own abort
+  // rejection that is awaited and mapped, and this promise is only ever the
+  // loser of the race.
+  void aborted.catch(() => {});
+
   let response: Response;
+  let parsed: unknown;
   try {
     response = await fetch(url, {
       method: method as 'GET' | 'POST' | 'PATCH' | 'DELETE',
@@ -220,10 +372,18 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
+    // **Inside the deadline, deliberately.** Clearing the timer before this read
+    // meant the per-attempt deadline only ever covered the response *headers*:
+    // a server that sent a status line and then went quiet on the body escaped
+    // it entirely and held the request open with no bound at all. The cleanup
+    // below is in `finally` so it runs for both halves.
+    parsed = await Promise.race([parseBody(response), aborted]);
   } catch (err) {
     if (signal?.aborted) {
       // The *caller* cancelled. Not a timeout: retrying would keep an
-      // unmounted screen's request chain alive through the whole backoff.
+      // unmounted screen's request chain alive through the whole backoff. This
+      // is checked first because it covers the body read too — a screen that
+      // unmounts while a stalled body is being consumed is a cancellation.
       throw new ApiError({ kind: 'cancelled', message: 'The request was cancelled.', cause: err });
     }
     // The outer signal is intact, so the internal deadline is the only thing
@@ -241,8 +401,6 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
     clearTimeout(timeout);
     signal?.removeEventListener('abort', onOuterAbort);
   }
-
-  const parsed = await parseBody(response);
 
   if (!response.ok) {
     const err = errorFromResponse(response.status, parsed);
@@ -264,6 +422,11 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
     }
     throw err;
   }
+
+  // A 2xx can still be a refusal. Checked *after* the status, because this
+  // shape only means something on a response the server called successful.
+  const envelopeError = errorFromSuccessEnvelope(response.status, parsed);
+  if (envelopeError) throw envelopeError;
 
   return parsed;
 }

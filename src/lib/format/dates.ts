@@ -138,13 +138,39 @@ export function granularityToMs(granularity: TimeRange['granularity']): number {
 }
 
 /**
+ * The emit-grid key a row belongs to.
+ *
+ * **This is the one function that decides where a row lands**, and it is
+ * exported so nothing can re-derive the arithmetic and get it subtly
+ * differently. Two copies of it already existed and had drifted: the value
+ * lookup snapped the row onto the range's grid, while the weighted-mean
+ * accumulator in `analytics/series.ts` keyed off the row's *raw* timestamp —
+ * so any bucket that was not already grid-aligned (`date__day` carries a full
+ * ISO instant, which it does) contributed its value to the chart and silently
+ * contributed neither its weight nor anything else to the weighted average.
+ * A plausible number, computed from the wrong rows.
+ *
+ * Rows are snapped onto the *range start*'s grid, not the epoch's, and rows
+ * that begin slightly before the start are clamped into the first bin.
+ */
+export function bucketKey(
+  start: Date,
+  granularity: TimeRange['granularity'],
+  rowStart: Date
+): number {
+  const step = granularityToMs(granularity);
+  const startMs = start.getTime();
+  return startMs + Math.max(0, Math.floor((rowStart.getTime() - startMs) / step)) * step;
+}
+
+/**
  * Zero-fills a sparse time series across the whole range, so a day with no
  * traffic plots as zero rather than being skipped — a gap and a zero are
  * different facts, and only the second one is true here.
  *
- * Rows are snapped to the *range start*'s grid, and the output grid walks from
- * that same start. Anchoring both to `start` rather than to the Unix epoch is
- * what guarantees the two sequences are identical: epoch-anchored day and week
+ * Rows are snapped with `bucketKey` and the output grid walks from the same
+ * start. Anchoring both to `start` rather than to the Unix epoch is what
+ * guarantees the two sequences are identical: epoch-anchored day and week
  * steps land on boundaries the emit grid never visits, and every non-zero value
  * silently drops out.
  */
@@ -159,10 +185,7 @@ export function fillTimeBuckets(
   const endMs = end.getTime();
   const byBucket = new Map<number, number>();
   for (const row of rows) {
-    // Clamped at 0: a server bucket that begins slightly before the requested
-    // start belongs in the first bucket, not in the bin.
-    const k = Math.max(0, Math.floor((row.bucketStart.getTime() - startMs) / step));
-    const key = startMs + k * step;
+    const key = bucketKey(start, granularity, row.bucketStart);
     byBucket.set(key, (byBucket.get(key) ?? 0) + row.value);
   }
 
@@ -238,13 +261,33 @@ export function formatTimestamp(value: string | number | Date | null | undefined
  * it and formatting that shifted every row of the 30-day list one day
  * backwards for anyone west of UTC. A **Date** is an instant and is rendered,
  * and compared, in the device's zone.
+ *
+ * **Calendar days, not elapsed hours.** "Yesterday" is decided by comparing the
+ * `(year, month, day)` triple, never by subtracting 24h from midnight. Those are
+ * only the same thing on a day that is 24 hours long, and roughly half the
+ * world's zones have days that are not: a transition at or near local midnight
+ * makes midnight-to-midnight 23 or 25 hours, and the subtraction then lands on
+ * the day *before* yesterday. In `Africa/Cairo` on 2024-04-27 (clocks jumped
+ * 00:00 → 01:00 the day before) the arithmetic resolved a real Friday to
+ * Thursday and rendered `Apr 26` where `Yesterday` was the only true answer.
+ * Building "yesterday" as `new Date(y, m, d - 1)` sidesteps the offset entirely:
+ * the `Date` constructor does the calendar arithmetic in the device's zone.
  */
 export function formatDayLabel(value: string | Date, now: Date = new Date()): string {
   if (value instanceof Date) {
     if (Number.isNaN(value.getTime())) return '—';
     const localToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    if (value.toDateString() === localToday.toDateString()) return 'Today';
-    if (value.toDateString() === new Date(localToday.getTime() - DAY_MS).toDateString()) {
+    const isSameDay = (a: Date, b: Date): boolean =>
+      a.getFullYear() === b.getFullYear() &&
+      a.getMonth() === b.getMonth() &&
+      a.getDate() === b.getDate();
+    if (isSameDay(value, localToday)) return 'Today';
+    if (
+      isSameDay(
+        value,
+        new Date(localToday.getFullYear(), localToday.getMonth(), localToday.getDate() - 1)
+      )
+    ) {
       return 'Yesterday';
     }
     return value.getFullYear() === localToday.getFullYear()
@@ -284,6 +327,76 @@ export function formatLastUpdated(
 ): string {
   if (!timestamp) return 'Not loaded yet';
   return `Updated ${formatRelative(timestamp, now)}`;
+}
+
+/**
+ * The instant a spend cap refills, as a timestamp — `null` when there is no
+ * reset to count down to.
+ *
+ * `limit_reset` is an **open string** on the wire (`limitResetSchema`): the
+ * documented values are the three cadences below, and the field can also carry
+ * a date. Anything unrecognised returns `null` so the caller can show the value
+ * verbatim — which is what the key detail screen already does for a cadence its
+ * picker cannot express. Inventing a cadence for an unknown string would put a
+ * confident countdown under a cap that refills on some other rule entirely.
+ *
+ * Cadences resolve on the **UTC** boundary, because that is the boundary every
+ * spend figure beside this countdown is cut on (`usage_daily` is the current UTC
+ * day). A "daily" reset resolved at local midnight would tick down to a moment
+ * that disagrees with the number it sits under.
+ */
+export function nextLimitReset(
+  reset: string | null | undefined,
+  now: Date = new Date()
+): number | null {
+  if (reset === null || reset === undefined) return null;
+  const value = reset.trim();
+  if (value === '') return null;
+
+  const today = startOfUtcDay(now);
+  if (value === 'daily') return today.getTime() + DAY_MS;
+  if (value === 'weekly') {
+    // `getUTCDay()` is 0 on Sunday. The next Monday is 1..7 days away, never 0,
+    // so a Monday "now" counts down a full week rather than reporting the
+    // boundary it is standing on.
+    const daysUntilMonday = (8 - today.getUTCDay()) % 7 || 7;
+    return today.getTime() + daysUntilMonday * DAY_MS;
+  }
+  if (value === 'monthly') return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+
+  // A date, or a timestamp, in place of a cadence. Usable only if it parses and
+  // is still ahead: a reset instant in the past means the key is stale, and
+  // "in -2 days" is not a countdown.
+  const parsed = Date.parse(value);
+  if (!Number.isNaN(parsed) && parsed > now.getTime()) return parsed;
+  return null;
+}
+
+/**
+ * `in 4h 12m`, `in 3 days`, `in under a minute`.
+ *
+ * A countdown, not a timestamp: the reader's question is whether the cap in
+ * front of them refills while they are still working. Every unit is floored
+ * rather than rounded, so the figure never claims more time than is left.
+ */
+export function formatCountdown(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return 'now';
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return 'in under a minute';
+  if (minutes < 60) return `in ${minutes} min`;
+
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    const restMinutes = minutes % 60;
+    return restMinutes === 0
+      ? `in ${hours}h`
+      : `in ${hours}h ${String(restMinutes).padStart(2, '0')}m`;
+  }
+
+  const days = Math.floor(hours / 24);
+  const restHours = hours % 24;
+  if (restHours === 0) return days === 1 ? 'in 1 day' : `in ${days} days`;
+  return days < 14 ? `in ${days}d ${restHours}h` : `in ${days} days`;
 }
 
 /** `Mar 4 – Mar 11` or `Mar 4 – Apr 2, 2026` for a range header. */

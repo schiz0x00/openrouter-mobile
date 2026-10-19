@@ -32,8 +32,30 @@ function url(path: string): string {
 export const PRIVACY_POLICY_URL = isLegalConfigured ? url('privacy') : '';
 export const TERMS_OF_SERVICE_URL = isLegalConfigured ? url('terms') : '';
 
-/** Where the user actually manages and revokes their key. */
-export const OPENROUTER_KEYS_URL = 'https://openrouter.ai/settings/keys';
+/**
+ * The deep link to **one** key's page, `https://openrouter.ai/keys/<hash>` —
+ * what spec §7.2 (Keys) calls for, and the only way out of the app for a user
+ * who wants to look at a key rather than a list.
+ *
+ * The keys *list* URL is not here: it lives in `lib/api/capabilities.ts` beside
+ * `MANAGEMENT_KEYS_URL`, because the two are read together. This module used to
+ * carry a second copy of it (`OPENROUTER_KEYS_URL`) that nothing read and that
+ * existed only to drift from the one every screen actually opens.
+ *
+ * Takes the `hash`, not the redacted `label`: `label` is `sk-or-v1-0e6…1c96` on
+ * the management-surface record and is not a route parameter, so building the
+ * link from it produced a 404 on the one screen whose entire job is getting the
+ * user to the right key.
+ *
+ * The hash is percent-encoded. It is documented as 64 lowercase hex — a
+ * conservative charset for a URL — but it arrives from a response this app does
+ * not own, and a `#` or `/` in it would otherwise redirect the link to a
+ * different route entirely, silently, on the screen that exists to open the
+ * right one.
+ */
+export function openRouterKeyUrl(hash: string): string {
+  return `https://openrouter.ai/keys/${encodeURIComponent(hash)}`;
+}
 
 /**
  * The one-line relationship statement. Shown on the About screen and in the

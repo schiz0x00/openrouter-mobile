@@ -15,7 +15,14 @@ module.exports = [
   prettierConfig,
   {
     rules: {
-      'no-console': ['warn', { allow: ['warn', 'error'] }],
+      // Error-grade, and the repo keeps it that way. The docs claim
+      // `pnpm lint` is clean *with no warnings* (RELEASE-CHECKLIST §0,
+      // PERFORMANCE.md, AUTONOMOUS_STATUS.md's baseline row), and a rule that
+      // only warns cannot back a claim like that — it is a rule that fails to
+      // fail, which is how a console.log ships. `warn`/`error` stay allowed
+      // because the spec builds a `console.error` contrast gate into
+      // tokens.ts and a generator script's job is to say what it wrote.
+      'no-console': ['error', { allow: ['warn', 'error'] }],
       eqeqeq: ['error', 'always', { null: 'ignore' }],
       'prefer-const': 'error',
       'no-var': 'error',

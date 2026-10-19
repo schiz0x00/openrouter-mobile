@@ -57,7 +57,10 @@ export function DonutChart({
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
 
-  const slices = useMemo(() => prepareSlices(items, maxSlices), [items, maxSlices]);
+  const slices = useMemo(
+    () => prepareSlices(items, maxSlices, theme.colors.textTertiary),
+    [items, maxSlices, theme.colors.textTertiary]
+  );
   const cx = size / 2;
   const cy = size / 2;
   const outer = size / 2 - 2;
@@ -119,12 +122,14 @@ export function DonutChart({
       accessibilityLabel={a11y}
     >
       <Svg width={size} height={size}>
-        {/* Track, so a partially-spending month still reads as a ring. */}
+        {/* Track, so a partially-spending month still reads as a ring. It is
+            the chart's gridline role — a rule drawn on the plot ground — not
+            the UI meter's track, which exists for a different surface. */}
         <Circle
           cx={cx}
           cy={cy}
           r={(outer + inner) / 2}
-          stroke={theme.colors.track}
+          stroke={theme.chart.gridline}
           strokeWidth={thickness}
           fill="none"
         />
@@ -135,7 +140,7 @@ export function DonutChart({
                 cx={cx}
                 cy={cy}
                 r={(outer + inner) / 2}
-                stroke={colors?.[0] ?? theme.colors.accent}
+                stroke={slices[0]?.color ?? colors?.[0] ?? theme.colors.accent}
                 strokeWidth={thickness}
                 strokeLinecap="round"
                 fill="none"
@@ -145,6 +150,9 @@ export function DonutChart({
                 <Path
                   key={slice.key}
                   d={arcPath(cx, cy, outer, inner, slice.startAngle, slice.endAngle)}
+                  // `slice.color` first: the folded "Other" row carries a
+                  // neutral, and a categorical array would otherwise hand it
+                  // the next hue in the fixed order.
                   fill={slice.color ?? colors?.[i % (colors?.length || 1)] ?? theme.colors.accent}
                 />
               ))
@@ -172,11 +180,33 @@ export function DonutChart({
 interface Slice extends RankedItem {
   startAngle: number;
   endAngle: number;
+  /** Set only on the folded row, which is not a categorical series. */
   color?: string;
 }
 
-/** Collapses a long tail into one neutral slice so nothing is dropped. */
-function prepareSlices(items: readonly RankedItem[], maxSlices: number): Slice[] {
+/** The key the folded tail is identified by, in the accessibility summary too. */
+const OTHER_KEY = '__rest__';
+
+/**
+ * Collapses a long tail into one neutral slice so nothing is dropped.
+ *
+ * §6.4: "a 9th series folds into an explicit **'Other'** row in
+ * `text-tertiary`, not a generated 9th hue". Two things follow from that and
+ * both used to be wrong here. The row was labelled `"4 more"`, which names a
+ * count rather than the category the reader is looking for — you cannot ask
+ * "how much is Other?" of a row called "4 more". And it took `colors[i]` off
+ * the end of the categorical array, so the eighth real series and the
+ * aggregate shared a hue, which is the same "colour follows the entity"
+ * failure as striping a ranked list.
+ *
+ * The fold still carries the tail's own value, so no spend is dropped — it is
+ * moved from N unlabelled arcs into one honestly-labelled row.
+ */
+function prepareSlices(
+  items: readonly RankedItem[],
+  maxSlices: number,
+  otherColor: string
+): Slice[] {
   const withValue = items.filter((i) => i.value > 0);
   if (withValue.length === 0) return [];
 
@@ -189,8 +219,8 @@ function prepareSlices(items: readonly RankedItem[], maxSlices: number): Slice[]
       ? [
           ...head,
           {
-            key: '__rest__',
-            label: `${tail.length} more`,
+            key: OTHER_KEY,
+            label: 'Other',
             value: tail.reduce((s, i) => s + i.value, 0),
             share: tail.reduce((s, i) => s + i.share, 0),
             requestCount: 0,
@@ -203,6 +233,7 @@ function prepareSlices(items: readonly RankedItem[], maxSlices: number): Slice[]
   return finalItems.map((item) => {
     const sweep = total > 0 ? (item.value / total) * Math.PI * 2 : 0;
     const slice: Slice = { ...item, startAngle: angle, endAngle: angle + sweep };
+    if (item.key === OTHER_KEY) slice.color = otherColor;
     angle += sweep;
     return slice;
   });

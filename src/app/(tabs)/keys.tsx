@@ -3,7 +3,7 @@
  *
  * The whole tab is behind `keys.manage`, because `GET /api/v1/keys` is the
  * account-admin surface: a regular inference key cannot reach it at all. We
- * render `GatedState` rather than firing a request and letting it 403, because
+ * render `ManagementGate` rather than firing a request and letting it 403, because
  * "you need a different key" is a property of the credential the user chose,
  * not a failure they caused.
  *
@@ -23,6 +23,7 @@
 
 import * as Clipboard from 'expo-clipboard';
 import { router } from 'expo-router';
+import * as ScreenCapture from 'expo-screen-capture';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
@@ -37,14 +38,16 @@ import {
 } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
+import { ManagementGate } from '../../components/ManagementGate';
 import {
   Button,
   Chip,
+  consumptionTone,
   EmptyState,
   ErrorState,
-  GatedState,
   IconButton,
   ListRow,
+  Notice,
   PressableCard,
   ProgressMeter,
   Screen,
@@ -57,7 +60,7 @@ import {
 } from '../../components/ui';
 import { useApiKeys, useCreateApiKey } from '../../hooks/queries';
 import { summarizeKeyUsage } from '../../lib/analytics/summary';
-import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../../lib/api/capabilities';
+import { KEYS_URL } from '../../lib/api/capabilities';
 import type { ApiError } from '../../lib/api/errors';
 import type { ApiKey, CreatedApiKey } from '../../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
@@ -67,6 +70,15 @@ import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import type { Theme } from '../../theme/tokens';
 
 /* --------------------------------------------------------------- helpers -- */
+
+/**
+ * §7.2: "`GET /keys` is offset-only — there is no `limit` param and no
+ * documented page size. Treat the page size as 100 and say it is unverified."
+ *
+ * So this is an assumption, not a fact: at or above this many rows the screen
+ * stops claiming to be showing all of them, and says the count may be short.
+ */
+const ASSUMED_KEYS_PAGE_SIZE = 100;
 
 const RESET_OPTIONS = [
   { value: 'daily', label: 'Daily' },
@@ -102,13 +114,6 @@ function capUsed(key: ApiKey): number | null {
     limit: key.limit,
     limit_remaining: key.limit_remaining,
   }).limitUsed;
-}
-
-function meterTone(used: number | null): 'accent' | 'warning' | 'danger' {
-  if (used === null) return 'accent';
-  if (used >= 0.9) return 'danger';
-  if (used >= 0.75) return 'warning';
-  return 'accent';
 }
 
 /**
@@ -207,7 +212,7 @@ function KeyRow({ apiKey, onPress }: { apiKey: ApiKey; onPress: () => void }) {
           { paddingHorizontal: theme.spacing.lg, paddingBottom: theme.spacing.md },
         ]}
       >
-        <ProgressMeter value={used} tone={meterTone(used)} caption={meterCaption(apiKey)} />
+        <ProgressMeter value={used} tone={consumptionTone(used)} caption={meterCaption(apiKey)} />
       </View>
     </>
   );
@@ -231,41 +236,6 @@ function KeyRow({ apiKey, onPress }: { apiKey: ApiKey; onPress: () => void }) {
     >
       {row}
     </PressableCard>
-  );
-}
-
-/* ------------------------------------------------------------- notice -- */
-
-function Notice({
-  tone,
-  title,
-  body,
-}: {
-  tone: 'warning' | 'info' | 'danger';
-  title: string;
-  body: string;
-}) {
-  const theme = useTheme();
-  const color =
-    tone === 'warning'
-      ? theme.colors.warning
-      : tone === 'danger'
-        ? theme.colors.danger
-        : theme.colors.info;
-  const iconName = tone === 'info' ? 'info' : 'warning';
-
-  return (
-    <Surface level="base" padding={theme.spacing.md} style={{ gap: theme.spacing.xs }}>
-      <View style={styles.noticeHeader}>
-        <Icon name={iconName} size={16} color={color} />
-        <Text variant="captionStrong" style={{ color, flexShrink: 1 }}>
-          {title}
-        </Text>
-      </View>
-      <Text variant="caption" tone="secondary">
-        {body}
-      </Text>
-    </Surface>
   );
 }
 
@@ -421,6 +391,17 @@ function inputChrome(theme: Theme) {
  * resets the create mutation, because the response body — the only other place
  * the string exists — is cached there until the mutation is reset.
  */
+/**
+ * How long a copied key is allowed to sit in the system clipboard.
+ *
+ * The clipboard is a global, other apps read it, and on iOS it syncs through
+ * Universal Clipboard to the user's other devices. A live account credential
+ * that stays there indefinitely is a credential the app has effectively handed
+ * to every app on the device. The window is long enough to paste into a
+ * password manager and short enough to be a mitigation.
+ */
+const CLIPBOARD_CLEAR_MS = 60_000;
+
 function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
   const theme = useTheme();
   const tier = useCredentialTier();
@@ -433,7 +414,9 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   const [created, setCreated] = useState<CreatedApiKey | null>(null);
   const [revealed, setRevealed] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clipboardTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // `resetForm` clears the timer on the normal dismissal path, but this sheet
   // is mounted for the lifetime of the tab, so leaving the tab with the timer
@@ -441,9 +424,25 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   useEffect(
     () => () => {
       if (copyTimer.current) clearTimeout(copyTimer.current);
+      // Deliberately *not* the clipboard timer: clearing the clipboard is a
+      // promise to the user that has to survive this component. The callback
+      // touches no React state, so it is safe to let it run after unmount.
     },
     []
   );
+
+  // §7.2: screen capture is blocked on the one surface that shows the raw key
+  // — screenshots, screen recordings and the iOS app switcher's snapshot. The
+  // guard is released the moment the key leaves the screen, and failures are
+  // ignored: web has no such API, and a platform that cannot block capture must
+  // not also break key creation.
+  useEffect(() => {
+    if (!created) return;
+    void ScreenCapture.preventScreenCaptureAsync().catch(() => {});
+    return () => {
+      void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
+    };
+  }, [created]);
 
   const parsedCap = useMemo(() => parseAmountInput(capText), [capText]);
 
@@ -464,6 +463,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     setCreated(null);
     setRevealed(false);
     setCopied(false);
+    setCopyFailed(false);
     if (copyTimer.current) {
       clearTimeout(copyTimer.current);
       copyTimer.current = null;
@@ -515,12 +515,38 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     if (!created) return;
     // The only sanctioned exit for the secret. The clipboard is the user's
     // own paste target — never a log, never storage we control.
-    void Clipboard.setStringAsync(created.key).then(() => {
-      setCopied(true);
-      void haptics.light();
-      if (copyTimer.current) clearTimeout(copyTimer.current);
-      copyTimer.current = setTimeout(() => setCopied(false), 2200);
-    });
+    //
+    // §7.2 also asks for `{ android: { isSensitive: true } }` here. The pinned
+    // `expo-clipboard` (~57.0.2) has no such option — not in
+    // `SetStringOptions`, and not in the Android module, which builds the clip
+    // from `inputFormat` alone — so passing it would be a key the platform
+    // silently ignores while the app implied a protection it does not have.
+    // The auto-clear below is the mitigation this dependency *can* deliver,
+    // and the caption under the buttons says so rather than leaving the user
+    // to discover it.
+    void Clipboard.setStringAsync(created.key)
+      .then((written) => {
+        if (written === false) throw new Error('the clipboard refused the write');
+        setCopied(true);
+        setCopyFailed(false);
+        void haptics.light();
+        if (copyTimer.current) clearTimeout(copyTimer.current);
+        copyTimer.current = setTimeout(() => setCopied(false), 2200);
+        if (clipboardTimer.current) clearTimeout(clipboardTimer.current);
+        clipboardTimer.current = setTimeout(() => {
+          clipboardTimer.current = null;
+          void Clipboard.setStringAsync('').catch(() => {
+            // Nothing left to try. The window has still elapsed, and the
+            // caption promised a clear, not a guaranteed one on every platform.
+          });
+        }, CLIPBOARD_CLEAR_MS);
+      })
+      .catch(() => {
+        // The copy is the only exit for a key that is about to be shown for the
+        // last time, so a swallowed failure is the worst possible outcome.
+        setCopied(false);
+        setCopyFailed(true);
+      });
   }, [created]);
 
   const createError = createKey.error ? (createKey.error as ApiError) : null;
@@ -605,6 +631,24 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
                 accessibilityHint="Closes this sheet and permanently discards the key from this screen"
               />
             </View>
+
+            {copyFailed ? (
+              // The copy is the only exit this screen offers, so a failure is
+              // not a quiet inconvenience — the user has to be told now, while
+              // the key is still readable.
+              <Text variant="caption" tone="danger">
+                The clipboard refused the copy. Read the key above and copy it by hand before
+                dismissing this screen — it will not be shown again.
+              </Text>
+            ) : copied ? (
+              <Text variant="caption" tone="tertiary" accessibilityLiveRegion="polite">
+                Copied. The clipboard is cleared automatically about a minute from now.
+              </Text>
+            ) : (
+              <Text variant="caption" tone="tertiary">
+                Screen capture is blocked while this key is on screen.
+              </Text>
+            )}
           </Surface>
         </View>
       ) : (
@@ -724,20 +768,20 @@ export default function KeysScreen() {
   const totalSpend = useMemo(() => keys.reduce((sum, key) => sum + (key.usage ?? 0), 0), [keys]);
   const uncappedCount = useMemo(() => keys.filter((key) => key.limit === null).length, [keys]);
   const disabledCount = useMemo(() => keys.filter((key) => key.disabled === true).length, [keys]);
+  // At the assumed page size, "N keys" would be a count of a page presented as
+  // a count of an account. See `ASSUMED_KEYS_PAGE_SIZE`.
+  const possiblyTruncated = keys.length >= ASSUMED_KEYS_PAGE_SIZE;
 
   if (!canManage) {
     return (
       <Screen testID="keys-screen">
-        <GatedState
-          capability="keys.manage"
-          onRequestManagementKey={() => void Linking.openURL(MANAGEMENT_KEYS_URL)}
-        />
+        <ManagementGate capability="keys.manage" />
       </Screen>
     );
   }
 
   const headerSummary = [
-    `${keys.length} ${keys.length === 1 ? 'key' : 'keys'}`,
+    `${keys.length}${possiblyTruncated ? '+' : ''} ${keys.length === 1 ? 'key' : 'keys'}`,
     `${formatMoney(totalSpend)} spent`,
     uncappedCount > 0 ? `${uncappedCount} uncapped` : null,
     disabledCount > 0 ? `${disabledCount} disabled` : null,
@@ -774,6 +818,14 @@ export default function KeysScreen() {
           tone="warning"
           title={`${uncappedCount} ${uncappedCount === 1 ? 'key has' : 'keys have'} no spend cap`}
           body="An uncapped key can spend the whole account balance in a single burst. It is the largest blast radius on the account; give it a cap and a monthly reset."
+        />
+      ) : null}
+
+      {possiblyTruncated && !query.isPending && !query.isError ? (
+        <Notice
+          tone="info"
+          title="This may not be every key on the account"
+          body="OpenRouter's key list is a single offset page with no documented size. This app asks for one page and assumes 100 rows, so an account with more keys than that shows only the first 100 here. openrouter.ai/settings/keys lists all of them."
         />
       ) : null}
 
@@ -837,7 +889,6 @@ export default function KeysScreen() {
 
 const styles = StyleSheet.create({
   meterRow: { marginTop: -4 },
-  noticeHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   sheetRoot: { flex: 1, justifyContent: 'flex-end' },
   sheetHost: { maxHeight: '92%' },
   sheet: { borderWidth: 0.5, borderBottomWidth: 0 },

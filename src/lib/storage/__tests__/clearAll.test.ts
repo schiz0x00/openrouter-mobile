@@ -93,6 +93,7 @@ describe('clearAllLocalData', () => {
     await saveCredential(RAW_KEY, PROFILE);
     const { secure, async: asyncStorage } = rawStores();
     asyncStorage.set('or.theme.v1', 'dark');
+    asyncStorage.set('or.appVisibility.v1', 'hidden');
     asyncStorage.set('or.someFutureKey.v1', JSON.stringify({ note: 'added by a later module' }));
     asyncStorage.set('third-party.library.key', 'not ours');
 
@@ -128,6 +129,7 @@ describe('clearAllLocalData', () => {
     // The mirrored profile and every namespaced key are gone.
     expect(asyncStorage.has('or.credentialProfile.v1')).toBe(false);
     expect(asyncStorage.has('or.theme.v1')).toBe(false);
+    expect(asyncStorage.has('or.appVisibility.v1')).toBe(false);
     expect(asyncStorage.has('or.someFutureKey.v1')).toBe(false);
 
     // No account-derived data survives in memory.

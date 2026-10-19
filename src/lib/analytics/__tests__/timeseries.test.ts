@@ -277,10 +277,20 @@ describe('summarizeBalance', () => {
     expect(balance.utilisation).toBe(0);
   });
 
-  it('floors a negative server-side sign change rather than showing it', () => {
+  /**
+   * `total_usage` is signed on the wire and a credit adjustment drives it below
+   * zero. The old expectation here — clamp it to 0 and report `$100.00`
+   * remaining — asserted a floor on the *input*, which is the "never invent a
+   * number" failure in the expensive direction: an account that had been
+   * credited back was shown as having spent nothing. The floor belongs on the
+   * derived remainder (a negative balance is not a state `/credits` reports),
+   * not on the measurement.
+   */
+  it('reports a negative usage as the signed measurement it is, and floors only the remainder', () => {
     const balance = summarizeBalance({ total_credits: 100, total_usage: -5 });
-    expect(balance.used).toBe(0);
-    expect(balance.remaining).toBe(100);
+    expect(balance.used).toBe(-5);
+    expect(balance.remaining).toBe(105);
+    expect(balance.utilisation).toBe(0);
   });
 
   it('treats an absent response as empty with every figure unavailable', () => {

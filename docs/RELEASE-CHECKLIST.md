@@ -29,13 +29,18 @@ Run all five, in this order, from the repository root:
 ```bash
 pnpm exec tsc --noEmit                  # clean
 pnpm exec eslint .                      # clean (whole repo, not just src/)
-pnpm exec jest                          # 10 suites, 144 tests
+pnpm exec jest                          # all suites green
 pnpm exec prettier --check .            # clean
-pnpm exec expo export --platform web    # exit 0, 17 static routes
+pnpm exec expo export --platform web    # exit 0; it prints the static route list
 ```
 
 `pnpm validate` runs the first four through the package scripts and is the gate to run
 before every build.
+
+(The test command's expected output used to be written here as a count — "10 suites, 144
+tests" — which was true once and then wrong, and every reader of a stale count has to
+decide whether the *count* is wrong or the *run* is. Nothing gates on the number, so it is
+not printed: green is the property, and the command says so itself.)
 
 ---
 

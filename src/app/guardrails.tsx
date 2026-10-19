@@ -33,25 +33,18 @@
 
 import { Stack } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
-import {
-  Linking,
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Switch,
-  TextInput,
-  View,
-} from 'react-native';
+import { Modal, Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
+import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
   Chip,
   EmptyState,
   ErrorState,
-  GatedState,
   ListRow,
+  Notice,
+  PartialNotice,
   PressableCard,
   Screen,
   Section,
@@ -74,7 +67,6 @@ import {
   useUnassignMembers,
   useUpdateGuardrail,
 } from '../hooks/queries';
-import { MANAGEMENT_KEYS_URL } from '../lib/api/capabilities';
 import type { ApiError } from '../lib/api/errors';
 import type {
   ContentFilterBuiltinSlug,
@@ -722,9 +714,15 @@ function GuardrailCard({
   const assignedKeys = assignments.keys.data?.data ?? [];
   const assignedMembers = assignments.members.data?.data ?? [];
   // The count is the server's. A guardrail that governs nothing must not read
-  // as though it governs everything, so this is the *only* source.
+  // as though it governs everything, so this is the *only* source — and a
+  // half-read count is not a count. If either list failed to load, the sum is
+  // "how many subjects we could read" rather than how many there are, so the
+  // summary says the assignments are unknown instead of quietly understating
+  // the reach of a policy.
+  const assignmentsKnown = !assignments.keys.isError && !assignments.members.isError;
   const assignedCount =
-    assignments.keys.data === undefined && assignments.members.data === undefined
+    !assignmentsKnown ||
+    (assignments.keys.data === undefined && assignments.members.data === undefined)
       ? null
       : (assignments.keys.data?.totalCount ?? 0) + (assignments.members.data?.totalCount ?? 0);
 
@@ -734,6 +732,22 @@ function GuardrailCard({
   const regions = listState(guardrail.allowed_data_regions);
   const cap = formatCap(guardrail.limit_usd);
   const removeError = remove.error as ApiError | null;
+
+  /**
+   * Assignment rows carry a `user_id` and nothing else, so the list used to
+   * render an opaque id — directly above a picker that lists the same people by
+   * name, from a roster this card already holds. The roster is the only thing
+   * that can join the two, and an id the reader cannot match to a person makes
+   * "who does this policy govern?" unanswerable on the screen that asks it. The
+   * id stays as the fallback for a member the roster did not return.
+   */
+  const memberNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const member of members.data ?? []) {
+      if (member.id) map.set(member.id, memberName(member));
+    }
+    return map;
+  }, [members.data]);
 
   const handleRemove = useCallback(() => {
     remove.mutate(guardrail.id, {
@@ -863,6 +877,19 @@ function GuardrailCard({
             pending={assignKeys.isPending || unassignKeys.isPending}
             error={(assignKeys.error ?? unassignKeys.error) as ApiError | null}
             isLoading={assignments.keys.isPending}
+            loadFailed={
+              assignments.keys.isError || keys.isError
+                ? {
+                    noun: 'key list',
+                    onRetry: () => {
+                      // Only what actually failed: refetching a list that
+                      // answered would spend a request to learn nothing.
+                      if (assignments.keys.isError) void assignments.keys.refetch();
+                      if (keys.isError) void keys.refetch();
+                    },
+                  }
+                : null
+            }
             onAdd={(ids) => assignKeys.mutate({ guardrailId: guardrail.id, ids })}
             onRemove={(ids) => unassignKeys.mutate({ guardrailId: guardrail.id, ids })}
             candidates={(keys.data ?? [])
@@ -884,6 +911,17 @@ function GuardrailCard({
             pending={assignMembers.isPending || unassignMembers.isPending}
             error={(assignMembers.error ?? unassignMembers.error) as ApiError | null}
             isLoading={assignments.members.isPending}
+            loadFailed={
+              assignments.members.isError || members.isError
+                ? {
+                    noun: 'member list',
+                    onRetry: () => {
+                      if (assignments.members.isError) void assignments.members.refetch();
+                      if (members.isError) void members.refetch();
+                    },
+                  }
+                : null
+            }
             addControl={
               members.data === undefined
                 ? undefined
@@ -905,7 +943,7 @@ function GuardrailCard({
               .filter((member) => !assignedMembers.some((a) => a.user_id === member.id))}
             assigned={assignedMembers.map((m: MemberAssignment) => ({
               id: m.user_id,
-              label: m.user_id,
+              label: memberNameById.get(m.user_id) ?? m.user_id,
               detail: m.assigned_by ? `assigned by ${m.assigned_by}` : undefined,
             }))}
           />
@@ -1017,6 +1055,7 @@ function AssignmentSection({
   isLoading,
   pending,
   error,
+  loadFailed,
   onAdd,
   onRemove,
 }: {
@@ -1033,6 +1072,20 @@ function AssignmentSection({
   isLoading: boolean;
   pending: boolean;
   error: ApiError | null;
+  /**
+   * §6.9's partial state for this section: at least one of the two reads behind
+   * it — the assignments list, or the roster the picker draws from — failed
+   * while the rest of the card loaded.
+   *
+   * It is a *notice*, not an `ErrorState`, because there is still a whole
+   * rendered list of policies around it. And it exists because the failure was
+   * otherwise indistinguishable from an empty policy: `assigned` falls back to
+   * `[]` and the candidate list to nothing, so the section announced "Nothing
+   * assigned. This guardrail is not restricting anything." about data it had
+   * never read. "We could not read it" and "there is none" are opposite claims
+   * and only one of them is true here.
+   */
+  loadFailed?: { noun: string; onRetry: () => void } | null;
   onAdd: (ids: string[]) => void;
   onRemove: (ids: string[]) => void;
 }) {
@@ -1048,19 +1101,37 @@ function AssignmentSection({
     setPicking(false);
   }, [onAdd, selected]);
 
+  /**
+   * The count chip is a claim about what this guardrail governs, and "0
+   * assigned" is the strongest claim on the screen: it says the policy is
+   * inert. Before the assignment read answers, and if it fails, the list behind
+   * this number is empty for a reason that is *not* "there is none" — so the
+   * chip reads as the read's state and leaves the count to the notice and the
+   * rows below, which already distinguish the two cases.
+   */
+  const countChip = isLoading
+    ? { label: 'Reading…', tone: 'neutral' as const }
+    : loadFailed
+      ? { label: 'Not read', tone: 'warning' as const }
+      : {
+          label: `${assigned.length} assigned`,
+          tone: assigned.length > 0 ? ('accent' as const) : ('warning' as const),
+        };
+
   return (
     <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.sm }}>
       <View style={styles.flagRow}>
         <Text variant="overline" tone="tertiary" style={styles.flagLabel}>
           {title}
         </Text>
-        <Chip
-          label={`${assigned.length} assigned`}
-          tone={assigned.length > 0 ? 'accent' : 'warning'}
-        />
+        <Chip label={countChip.label} tone={countChip.tone} />
       </View>
 
-      {assigned.length === 0 ? (
+      {loadFailed ? (
+        <PartialNotice failedCount={1} noun={loadFailed.noun} onRetry={loadFailed.onRetry} />
+      ) : null}
+
+      {assigned.length === 0 && !loadFailed && !isLoading ? (
         <Text variant="caption" tone="warning">
           Nothing assigned. This guardrail is not restricting anything.
         </Text>
@@ -1163,12 +1234,24 @@ export default function GuardrailsScreen() {
 
   const guardrails = useMemo(() => query.data?.data ?? [], [query.data]);
   const total = query.data?.totalCount ?? null;
+  /**
+   * Whether the list below is the whole account or one page of it.
+   *
+   * `/guardrails` is paged and this screen asks for one page (it sends no
+   * `limit`), so the server's `total_count` can exceed the rows it sent. The
+   * header states that total and the body renders those rows; without this the
+   * screen quietly showed "250 guardrails" above 50 cards, on a surface whose
+   * whole subject is account-wide policy. The shortfall is derived from the
+   * response itself rather than from an assumed page size, which is the only
+   * version of this that cannot be wrong.
+   */
+  const pageShortfall = total !== null && total > guardrails.length ? total - guardrails.length : 0;
   const zdrCount = guardrails.filter((g) => zdrProviders(g).length > 0).length;
   const cappedCount = guardrails.filter(
     (g) => g.limit_usd !== null && g.limit_usd !== undefined && g.limit_usd !== 0
   ).length;
 
-  // Refreshes the per-guardrail assignment counts the header summarises.
+  // Refreshes the policies listed below, which the header summarises.
   const summary = [
     query.isPending
       ? 'Loading guardrails…'
@@ -1206,12 +1289,7 @@ export default function GuardrailsScreen() {
         charge for it. OpenRouter enforces it; this app only reads and writes the policy.
       </Text>
 
-      {!canManage ? (
-        <GatedState
-          capability="guardrails.manage"
-          onRequestManagementKey={() => void Linking.openURL(MANAGEMENT_KEYS_URL)}
-        />
-      ) : null}
+      {!canManage ? <ManagementGate capability="guardrails.manage" /> : null}
 
       {canManage ? (
         <Button
@@ -1240,6 +1318,14 @@ export default function GuardrailsScreen() {
               leading={<Icon name="add" size={16} />}
             />
           }
+        />
+      ) : null}
+
+      {canManage && pageShortfall > 0 ? (
+        <Notice
+          tone="info"
+          title={`Showing ${guardrails.length} of ${total} guardrails`}
+          body={`OpenRouter pages this list and this screen reads one page per refresh, so ${pageShortfall} ${pageShortfall === 1 ? 'policy is' : 'policies are'} not listed here. They are enforced exactly as the ones shown — the list is a window on the account, not the whole of it. openrouter.ai pages through the rest.`}
         />
       ) : null}
 

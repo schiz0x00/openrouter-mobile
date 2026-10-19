@@ -15,6 +15,13 @@
  *     row must not offer an editor, because the `PUT` cannot address it.
  *   - `limit_usd: 0` on the way back must read as "no cap", not as "$0.00",
  *     which reads as a cap that has been hit.
+ *   - the card must not state a cap count at all before the budgets read that
+ *     produces it has answered, or after it failed: "No caps" is a claim about
+ *     a containment control, and an unread one is not an uncapped one.
+ *   - a field that cannot be parsed as an amount must say so, because the Save
+ *     button beside it is disabled and a disabled button explains nothing.
+ *   - a failed removal must not be rendered above the *next* interval's editor;
+ *     the mutation objects outlive the editor that shows their errors.
  *
  * The list itself is rendered from the per-workspace budgets query, so these
  * tests also cover the envelope that query parses — a route that answers
@@ -69,7 +76,7 @@ async function openEditor(rowLabel: string) {
   const row = await waitFor(() => result.getByTestId(`budget-${rowLabel.toLowerCase()}`));
   // The row, not the title text: `ListRow` puts its press handler and its
   // accessibility label on the container.
-  fireEvent.press(row);
+  await fireEvent.press(row);
   // The editor replaces the row in the same commit, so this is a render
   // boundary rather than a network one — but it is still a render, and
   // asserting before it lands is a race the test would lose intermittently.
@@ -103,9 +110,9 @@ describe('clearing a cap', () => {
     givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
     const result = await openEditor('Monthly');
 
-    fireEvent.press(result.getByTestId('budget-request-clear-monthly'));
+    await fireEvent.press(result.getByTestId('budget-request-clear-monthly'));
     await waitFor(() => expect(result.getByTestId('budget-clear-monthly')).toBeTruthy());
-    fireEvent.press(result.getByTestId('budget-clear-monthly'));
+    await fireEvent.press(result.getByTestId('budget-clear-monthly'));
 
     await waitFor(() => {
       expect(mockedOpenrouter.deleteWorkspaceBudget).toHaveBeenCalledWith('w1', 'monthly');
@@ -135,7 +142,7 @@ describe('setting a cap', () => {
     const field = result.getByTestId('budget-input-monthly');
     await userEvent.clear(field);
     await userEvent.type(field, '250');
-    fireEvent.press(result.getByTestId('budget-save-monthly'));
+    await fireEvent.press(result.getByTestId('budget-save-monthly'));
 
     await waitFor(() => {
       expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalledWith('w1', 'monthly', 250);
@@ -168,6 +175,96 @@ describe('a zero cap reported by the server', () => {
     // which is the specific misreading being defended.
     await waitFor(() => expect(result.getAllByText('No limit')).toHaveLength(3));
     expect(result.queryByText('$0.00')).toBeNull();
+  });
+});
+
+/**
+ * "No caps" is the strongest claim this card can make: it says nothing here
+ * constrains the workspace's spend. It is only true once a read has said so,
+ * and the card used to make it while the budgets request was still in flight —
+ * and permanently after that request failed. The caps read is per workspace and
+ * separate from the list read, so both states are reachable on a normal cold
+ * start, which is exactly when a reader is deciding whether to trust the screen.
+ */
+describe('a workspace whose caps have not been read', () => {
+  it('says the read is in flight instead of answering "No caps"', async () => {
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        })
+    );
+
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Checking caps…')).toBeTruthy());
+    expect(result.queryByText('No caps')).toBeNull();
+    expect(result.queryByText(/No cap is set on this workspace/)).toBeNull();
+    expect(result.getByText(/nothing on this card says whether a cap is set/)).toBeTruthy();
+
+    deferred.resolve?.([]);
+  });
+
+  it('says so when the read failed, instead of reading as an all-clear', async () => {
+    givenApiFailure(
+      'fetchWorkspaceBudgets',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+
+    await waitFor(() => expect(result.getByText('Caps unread')).toBeTruthy());
+    expect(result.getByText('Unread')).toBeTruthy();
+    expect(result.queryByText('No caps')).toBeNull();
+    expect(result.queryByText(/No cap is set on this workspace/)).toBeNull();
+    expect(result.getByText(/This is a missing read, not an all-clear/)).toBeTruthy();
+  });
+});
+
+describe('a cap field that cannot be read as an amount', () => {
+  it('says why Save is disabled rather than going silent', async () => {
+    // `parseAmountInput` refuses anything that is not a single amount, and the
+    // old check only ran on a *parsed* value: unparseable input left the button
+    // disabled with nothing on screen to explain it.
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, 'abc');
+
+    await waitFor(() => expect(result.getByText(/That is not an amount/)).toBeTruthy());
+    expect(mockedOpenrouter.upsertWorkspaceBudget).not.toHaveBeenCalled();
+  });
+});
+
+describe('a failed removal', () => {
+  it('says the removal failed instead of going silent, and does not leak into the next interval', async () => {
+    // Two defects in one flow. The `DELETE` is fired from the confirmation
+    // panel, and that panel used to render no error at all — a refused removal
+    // looked exactly like a press that did nothing. And the editor renders
+    // `upsert.error ?? remove.error` from mutation objects that outlive it, so
+    // the same failure then came back above a different, untouched interval.
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    givenApiFailure(
+      'deleteWorkspaceBudget',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await openEditor('Monthly');
+
+    await fireEvent.press(result.getByTestId('budget-request-clear-monthly'));
+    await waitFor(() => expect(result.getByTestId('budget-clear-monthly')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('budget-clear-monthly'));
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+
+    // Leave the failure where it happened — "Keep cap" is the way back out of
+    // the panel, which stays up because the cap is still there — then open
+    // another interval and check the stale failure has not followed it.
+    await fireEvent.press(result.getByText('Keep cap'));
+    const daily = await waitFor(() => result.getByTestId('budget-daily'));
+    await fireEvent.press(daily);
+    await waitFor(() => expect(result.getByTestId('budget-input-daily')).toBeTruthy());
+
+    expect(result.queryByText('OpenRouter returned a server error.')).toBeNull();
   });
 });
 

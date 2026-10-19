@@ -109,8 +109,17 @@ export function GlassSurface({
 }: GlassSurfaceProps) {
   const theme = useTheme();
   const borderRadius = radius ?? theme.radius.lg;
+  /**
+   * `base` deliberately carries no `padding`.
+   *
+   * Both branches inset their content exactly once: the glass branch through
+   * the style it hands `GlassView`, the fallback through the wrapper its
+   * children sit in. It used to be on `base` *and* on the fallback's wrapper,
+   * so a `padding={16}` card inset its content by 32 on every platform that
+   * took the fallback and by 16 on iOS.
+   */
   const base = [
-    { borderRadius, padding, overflow: 'hidden' as const },
+    { borderRadius, overflow: 'hidden' as const },
     { borderWidth: theme.hairline, borderColor: theme.colors.border },
     style,
   ];
@@ -122,7 +131,7 @@ export function GlassSurface({
         glassEffectStyle={variant === 'clear' ? 'clear' : 'regular'}
         isInteractive={false}
         tintColor={tint}
-        style={base}
+        style={[base, { padding }]}
       >
         {children}
       </GlassView>
@@ -138,7 +147,14 @@ export function GlassSurface({
         tint={theme.name === 'dark' ? 'dark' : 'light'}
         style={StyleSheet.absoluteFill}
       />
-      <View style={{ backgroundColor: tint ?? 'transparent' }} />
+      {/* Absolute, or it is invisible: an empty view with a background colour
+          and no children measures 0×0, so the fallback's tint used to reach no
+          pixel while the iOS branch tinted its glass. `pointerEvents: none`
+          because this is decoration painted over the blur, not a target. */}
+      <View
+        pointerEvents="none"
+        style={[StyleSheet.absoluteFill, { backgroundColor: tint ?? 'transparent' }]}
+      />
       <View style={{ padding }}>{children}</View>
     </View>
   );

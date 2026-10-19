@@ -163,6 +163,19 @@ export const apiKeySchema = z.looseObject({
 export const apiKeyListSchema = envelope(z.array(apiKeySchema));
 
 /**
+ * The single-record envelope: `{"data": <key object>}`.
+ *
+ * `GET /keys/{hash}` and `PATCH /keys/{hash}` both answer this shape
+ * (`[auth-keys-oauth §7.3, §7.4]`), while `/keys` answers
+ * `{"data": [<key object>]}` and `POST /keys` answers `{"key": …, "data": {…}}`.
+ * Four routes, three different wrappings around the *same* record — so the
+ * single-record wrapper is its own schema rather than a reuse of the list one.
+ * Validating `fetchApiKey`/`updateApiKey` against the bare `apiKeySchema` could
+ * only ever succeed against a body OpenRouter does not send.
+ */
+export const apiKeyEnvelopeSchema = envelope(apiKeySchema);
+
+/**
  * `POST /api/v1/keys` — the ONLY place a raw key is ever returned. The type
  * marks it so that `secret` cannot be logged or persisted by accident.
  *

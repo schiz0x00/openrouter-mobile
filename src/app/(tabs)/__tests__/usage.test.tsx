@@ -15,10 +15,11 @@
  * granularity, or it has no time axis at all.
  */
 
-import { screen } from '@testing-library/react-native';
+import { fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
 
 import UsageScreen from '@/app/(tabs)/usage';
+import { ApiError } from '@/lib/api/errors';
 import { givenApi, mockedOpenrouter, renderScreen, resetApi, waitFor } from '@/testing/screen';
 
 /** Every `/analytics/query` body the screen has sent, in order. */
@@ -122,8 +123,91 @@ describe('a connected management key', () => {
     // a granularity it silently caps each day instead, which is the bug above.
     await renderScreen(<UsageScreen />);
     const byModel = await givenQueryFor('model');
-    expect(byModel.group_limit).toBeUndefined();
+    // `groupLimit` is the key the hook builds; asserting the *snake_case* name
+    // here was vacuous — it is not a property of the input object at all, so
+    // the assertion could not fail whatever the hook sent.
+    expect(byModel.groupLimit).toBeUndefined();
     expect(byModel.limit).toBe(200);
+  });
+});
+
+describe('the empty verdict is a claim about the data, not about the request', () => {
+  /** Answers only the trend query, so one branch at a time is reachable. */
+  function givenTrendRows(rows: Record<string, unknown>[]) {
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: { dimensions?: string[]; timeRange?: { start: string } }) => {
+        if (!body.dimensions) {
+          return {
+            data: {
+              data: rows.map((row) => ({ date__day: body.timeRange!.start, ...row })),
+              metadata: { query_time_ms: 1, row_count: rows.length, truncated: false },
+            },
+          };
+        }
+        return emptyResponse();
+      }
+    );
+  }
+
+  it("uses §7.2's sentence for a window with requests that cost nothing", async () => {
+    // A window full of free-model traffic: requests happened, nothing was
+    // billed. §7.2 asks for the two sentences *differently* on purpose ("No
+    // requests in this period." vs "No spend recorded in this period."), and
+    // saying the first here would be false.
+    givenTrendRows([{ total_usage: 0, request_count: 5 }]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('No spend recorded in this period.')).toBeTruthy());
+    expect(screen.queryByText('No requests in this period.')).toBeNull();
+  });
+
+  it('reports a failed read as a failure, not as a measurement of nothing', async () => {
+    // The order of the old branches made this unreachable: `hasValue` is false
+    // while a query is in flight or failed, so the "this account reported
+    // nothing" panel sat ahead of both the skeleton and the error and
+    // pre-empted them. A first load announced a measurement nobody had made
+    // yet, and a failed request announced it permanently.
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: { dimensions?: string[] }) => {
+        if (!body.dimensions) throw failure;
+        return emptyResponse();
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+    expect(screen.queryByText(/data in this range/)).toBeNull();
+    expect(screen.queryByText('No spend recorded in this period.')).toBeNull();
+  });
+
+  it('dashes a latency figure that has no weights to average', async () => {
+    // The account reports latency but no request count, so there is no
+    // denominator for a weighted mean. The headline used to fall back to `0`
+    // and print "0 ms" — a measurement of nothing — while the caption
+    // underneath explained that the average could not be computed.
+    givenApi({
+      fetchAnalyticsMeta: {
+        metrics: [{ name: 'total_usage' }, { name: 'avg_latency' }],
+        dimensions: [{ name: 'model' }],
+        granularities: [{ name: 'day' }],
+        operators: [],
+      },
+    });
+    givenTrendRows([{ avg_latency: 1200 }]);
+
+    await renderScreen(<UsageScreen />);
+    await fireEvent.press(await screen.findByText('Latency'));
+
+    await waitFor(() => expect(screen.getByLabelText(/^Latency: —,/)).toBeTruthy());
+    expect(screen.getByText(/no request counts reported/)).toBeTruthy();
   });
 });
 

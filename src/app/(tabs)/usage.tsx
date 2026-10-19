@@ -7,7 +7,7 @@
  *
  *   1. **It needs a Management key.** Not a regular inference key — those are
  *      rejected by `/analytics/*` outright. The gate is `useCan('analytics.query')`
- *      and the degraded state is a `GatedState`, never a 403 and never a spinner
+ *      and the degraded state is a `ManagementGate`, never a 403 and never a spinner
  *      over a chart that will never load.
  *   2. **Rows have dynamic columns.** Money is `total_usage`, tokens are
  *      `tokens_total` / `tokens_prompt` / `tokens_completion`, the time bucket is
@@ -27,11 +27,12 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { DonutChart, RankedBars, TimeSeriesChart } from '../../components/charts';
+import { FreshnessNote } from '../../components/FreshnessNote';
+import { ManagementGate } from '../../components/ManagementGate';
 import {
   Button,
   EmptyState,
   ErrorState,
-  GatedState,
   Screen,
   Section,
   SectionHeader,
@@ -95,6 +96,16 @@ interface MetricDef {
   aggregate: 'total' | 'mean';
   /** One line under the headline: what the number counts, not what it equals. */
   explain: string;
+  /**
+   * §7.2's verdict when the window genuinely recorded nothing for this metric.
+   * Two of these are the spec's own sentences — *"No requests in this period."*
+   * and *"No spend recorded in this period."* — and it asks for them
+   * *differently* on purpose: a window with free-model traffic has requests and
+   * no spend, and one sentence covering both would state the wrong one.
+   * `buildTimeSeries` zero-fills every bucket, so "all zeros" is only knowable
+   * from `peak`.
+   */
+  empty: string;
 }
 
 const METRIC_DEFS: Record<MetricKey, MetricDef> = {
@@ -104,6 +115,7 @@ const METRIC_DEFS: Record<MetricKey, MetricDef> = {
     format: (v) => formatMoney(v),
     aggregate: 'total',
     explain: 'Credits charged across every model and provider in this range, in USD.',
+    empty: 'No spend recorded in this period.',
   },
   requests: {
     label: 'Requests',
@@ -111,6 +123,7 @@ const METRIC_DEFS: Record<MetricKey, MetricDef> = {
     format: (v) => formatInteger(v),
     aggregate: 'total',
     explain: 'Every request OpenRouter routed and billed for this account.',
+    empty: 'No requests in this period.',
   },
   tokens: {
     label: 'Tokens',
@@ -118,6 +131,7 @@ const METRIC_DEFS: Record<MetricKey, MetricDef> = {
     format: (v) => formatTokens(v),
     aggregate: 'total',
     explain: 'Prompt plus completion tokens, including reasoning and cached tokens.',
+    empty: 'No tokens recorded in this period.',
   },
   latency: {
     label: 'Latency',
@@ -126,6 +140,7 @@ const METRIC_DEFS: Record<MetricKey, MetricDef> = {
     aggregate: 'mean',
     explain:
       'Average time to a result, weighted by how many requests each bucket held. An average, not a total.',
+    empty: 'No latency recorded in this period.',
   },
 };
 
@@ -416,6 +431,37 @@ export default function UsageScreen() {
 
   /* --------------------------------------------------------- truncation -- */
 
+  /**
+   * §6.9's "refresh failed, cache valid" treatment needs two facts: the newest
+   * successful read (for the age) and a failed *background* retry whose earlier
+   * data is still on screen. `query.error !== null && query.data !== undefined`
+   * is that state exactly — TanStack v5 keeps the cached rows and sets `error`,
+   * while a failure with nothing cached renders its own `ErrorState` in the
+   * section it belongs to. Reading `isError` alone would classify both cases
+   * the same way, which is how a stale screen ends up claiming to be current.
+   */
+  const freshness = useMemo(() => {
+    const stamps = [
+      seriesQuery.dataUpdatedAt,
+      modelQuery.dataUpdatedAt,
+      providerQuery.dataUpdatedAt,
+      keyQuery.dataUpdatedAt,
+    ].filter((value) => typeof value === 'number' && value > 0);
+    return stamps.length > 0 ? Math.max(...stamps) : null;
+  }, [
+    seriesQuery.dataUpdatedAt,
+    modelQuery.dataUpdatedAt,
+    providerQuery.dataUpdatedAt,
+    keyQuery.dataUpdatedAt,
+  ]);
+
+  const staleError = useMemo(() => {
+    const failed = [seriesQuery, modelQuery, providerQuery, keyQuery].find(
+      (query) => query.error !== null && query.data !== undefined
+    );
+    return failed?.error ? toApiError(failed.error) : null;
+  }, [seriesQuery, modelQuery, providerQuery, keyQuery]);
+
   const truncatedSections = useMemo(() => {
     const sections: string[] = [];
     if (seriesQuery.data?.truncated) sections.push('the trend');
@@ -438,12 +484,31 @@ export default function UsageScreen() {
    */
   const latencyMean = series.weightedMean;
   const headlineValue = def.aggregate === 'mean' ? latencyMean : series.total;
-  // A metric the account does not report is not the same fact as a metric that
-  // reported zero, so it never renders as "$0.00".
   const latencyUnavailable = metric === 'latency' && !within31Days;
-  const metricUnavailable = metricColumn.length === 0 || !series.hasValue || latencyUnavailable;
-  const headline = metricUnavailable ? '—' : def.format(headlineValue ?? 0);
+  /**
+   * No figure can be stated, for one of four reasons: the account's metadata
+   * does not list the column at all, no returned row carried it, the window is
+   * past the metric's 31-day ceiling, or a *rate* has values but no weights to
+   * average them with.
+   *
+   * The last case used to render `def.format(headlineValue ?? 0)` — "0 ms" —
+   * which is a measurement of nothing dressed up as a measurement of something,
+   * and the caption underneath it said the opposite ("the mean is per bucket").
+   * A metric that cannot be computed is unavailable, and unavailable is "—".
+   */
+  const metricUnavailable =
+    metricColumn.length === 0 || !series.hasValue || latencyUnavailable || headlineValue === null;
+  const headline = metricUnavailable ? '—' : def.format(headlineValue);
   const hasData = series.peak > 0;
+  /**
+   * The conditions the chart is rendered under, named once: a successful read
+   * that carried the metric's column and recorded something in it. The caption
+   * under the chart belongs to the same set — a shape sentence about an
+   * all-zero series, or about a metric nobody reported, describes a chart that
+   * is not on screen.
+   */
+  const chartReady =
+    seriesQuery.data !== undefined && metricColumn.length > 0 && series.hasValue && hasData;
   const unit = bucketWord(timeRange.granularity);
   const peak = peakPoint(series);
 
@@ -490,10 +555,7 @@ export default function UsageScreen() {
   if (!canQuery) {
     return (
       <Screen testID="usage-screen">
-        <GatedState
-          capability="analytics.query"
-          onRequestManagementKey={() => router.push('/connect')}
-        />
+        <ManagementGate capability="analytics.query" />
       </Screen>
     );
   }
@@ -506,6 +568,10 @@ export default function UsageScreen() {
         onChange={setRange}
         accessibilityLabel="Time range"
       />
+
+      {/* §6.9: a failed re-read never replaces the data, so it has to be said
+          once, here, above the content it applies to. */}
+      <FreshnessNote timestamp={freshness} suffix={` · ${timeRange.label}`} error={staleError} />
 
       {truncatedSections.length > 0 ? (
         <Notice
@@ -531,7 +597,7 @@ export default function UsageScreen() {
             def.aggregate === 'mean'
               ? latencyMean !== null
                 ? 'mean across every request'
-                : 'no request counts reported, so the mean is per bucket'
+                : 'no request counts reported, so a weighted mean cannot be computed'
               : 'total across buckets'
           }`}
         </Text>
@@ -545,12 +611,30 @@ export default function UsageScreen() {
       />
 
       <Surface level="base" padding={theme.spacing.lg}>
+        {/* Order matters, and it used to be wrong in a way that could not be
+            seen on a working connection: `series.hasValue` is `false` while the
+            query is still in flight, so the "this account reported nothing"
+            panel sat *ahead* of both the skeleton and the error and pre-empted
+            them. A first load therefore announced a measurement nobody had
+            made yet, and a failed request announced it permanently. Loading and
+            failure are facts about the *request*; "nothing was recorded" is a
+            fact about a *successful* one, and only the third branch may say it. */}
         {latencyUnavailable ? (
           <EmptyState
             compact
             title="Not available over 90 days"
             body="OpenRouter exposes latency only for windows of 31 days or less. Switch to 30D or 7D to see how long requests take."
           />
+        ) : seriesQuery.isPending ? (
+          <SkeletonChart height={200} />
+        ) : seriesQuery.data === undefined ? (
+          seriesQuery.error ? (
+            <ErrorState
+              compact
+              error={toApiError(seriesQuery.error)}
+              onRetry={() => void seriesQuery.refetch()}
+            />
+          ) : null
         ) : metricColumn.length === 0 || !series.hasValue ? (
           <EmptyState
             compact
@@ -561,13 +645,11 @@ export default function UsageScreen() {
                 : `This account reported no ${def.label.toLowerCase()} in this range. That is a measurement, not a zero.`
             }
           />
-        ) : seriesQuery.isLoading ? (
-          <SkeletonChart height={200} />
-        ) : seriesQuery.isError ? (
-          <ErrorState
+        ) : !hasData ? (
+          <EmptyState
             compact
-            error={toApiError(seriesQuery.error)}
-            onRetry={() => void seriesQuery.refetch()}
+            title={def.empty}
+            body="OpenRouter answered for this range and recorded nothing in the column this metric reads. That is a measurement, not a failed load — widen the range, or send a request through OpenRouter."
           />
         ) : (
           <TimeSeriesChart
@@ -581,7 +663,7 @@ export default function UsageScreen() {
           />
         )}
 
-        {hasData ? (
+        {chartReady ? (
           <Text
             variant="caption"
             tone="tertiary"
@@ -619,12 +701,14 @@ export default function UsageScreen() {
           <View style={styles.donutSkeleton}>
             <Skeleton width={168} height={168} radius={theme.radius.lg} />
           </View>
-        ) : modelQuery.isError ? (
-          <ErrorState
-            compact
-            error={toApiError(modelQuery.error)}
-            onRetry={() => void modelQuery.refetch()}
-          />
+        ) : modelQuery.data === undefined ? (
+          modelQuery.error ? (
+            <ErrorState
+              compact
+              error={toApiError(modelQuery.error)}
+              onRetry={() => void modelQuery.refetch()}
+            />
+          ) : null
         ) : modelItems.length === 0 ? (
           <EmptyState
             compact
@@ -662,12 +746,14 @@ export default function UsageScreen() {
         />
         {modelQuery.isLoading ? (
           <SkeletonList rows={4} />
-        ) : modelQuery.isError ? (
-          <ErrorState
-            compact
-            error={toApiError(modelQuery.error)}
-            onRetry={() => void modelQuery.refetch()}
-          />
+        ) : modelQuery.data === undefined ? (
+          modelQuery.error ? (
+            <ErrorState
+              compact
+              error={toApiError(modelQuery.error)}
+              onRetry={() => void modelQuery.refetch()}
+            />
+          ) : null
         ) : modelBars.length === 0 ? (
           <EmptyState
             compact
@@ -707,12 +793,14 @@ export default function UsageScreen() {
         {within31Days ? (
           providerQuery.isLoading ? (
             <SkeletonList rows={4} />
-          ) : providerQuery.isError ? (
-            <ErrorState
-              compact
-              error={toApiError(providerQuery.error)}
-              onRetry={() => void providerQuery.refetch()}
-            />
+          ) : providerQuery.data === undefined ? (
+            providerQuery.error ? (
+              <ErrorState
+                compact
+                error={toApiError(providerQuery.error)}
+                onRetry={() => void providerQuery.refetch()}
+              />
+            ) : null
           ) : providerBars.length === 0 ? (
             <EmptyState
               compact
@@ -749,12 +837,14 @@ export default function UsageScreen() {
         />
         {keyQuery.isLoading ? (
           <SkeletonList rows={4} />
-        ) : keyQuery.isError ? (
-          <ErrorState
-            compact
-            error={toApiError(keyQuery.error)}
-            onRetry={() => void keyQuery.refetch()}
-          />
+        ) : keyQuery.data === undefined ? (
+          keyQuery.error ? (
+            <ErrorState
+              compact
+              error={toApiError(keyQuery.error)}
+              onRetry={() => void keyQuery.refetch()}
+            />
+          ) : null
         ) : keyBars.length === 0 ? (
           <EmptyState
             compact

@@ -44,12 +44,13 @@ import {
 } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
+import { ManagementGate } from '../../components/ManagementGate';
 import {
   Button,
   Chip,
+  consumptionTone,
   EmptyState,
   ErrorState,
-  GatedState,
   IconButton,
   ListRow,
   ProgressMeter,
@@ -61,13 +62,20 @@ import {
   Surface,
   Text,
 } from '../../components/ui';
-import { useApiKeys, useDeleteApiKey, useUpdateApiKey } from '../../hooks/queries';
+import {
+  deleteIsConverged,
+  useApiKey,
+  useApiKeys,
+  useDeleteApiKey,
+  useUpdateApiKey,
+} from '../../hooks/queries';
 import { summarizeKeyUsage } from '../../lib/analytics/summary';
-import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../../lib/api/capabilities';
+import { KEYS_URL } from '../../lib/api/capabilities';
 import type { ApiError } from '../../lib/api/errors';
 import type { ApiKey, LimitReset } from '../../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
+import { openRouterKeyUrl } from '../../lib/legal';
 import type { CredentialProfile } from '../../lib/storage/vault';
 import { useCan, useCredentialStore, useCredentialTier } from '../../state/credential';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
@@ -126,13 +134,6 @@ function capUsed(key: ApiKey): number | null {
     limit: key.limit,
     limit_remaining: key.limit_remaining,
   }).limitUsed;
-}
-
-function meterTone(used: number | null): 'accent' | 'warning' | 'danger' {
-  if (used === null) return 'accent';
-  if (used >= 0.9) return 'danger';
-  if (used >= 0.75) return 'warning';
-  return 'accent';
 }
 
 /**
@@ -368,10 +369,21 @@ export default function KeyDetailScreen() {
   const updateKey = useUpdateApiKey(tier);
   const deleteKey = useDeleteApiKey(tier);
 
-  const apiKey = useMemo(
+  const listed = useMemo(
     () => (hash ? ((query.data ?? []).find((key) => key.hash === hash) ?? null) : null),
     [hash, query.data]
   );
+  /**
+   * The per-hash route, asked only when the list cannot answer.
+   *
+   * `GET /keys` is one offset page with no documented size (see the keys tab),
+   * so "not in the page I hold" is not "not on the account". The list is still
+   * preferred when it *does* hold the record: an edit made on this screen is
+   * therefore visible here immediately, from the cache the mutation already
+   * invalidated, instead of after a second round trip.
+   */
+  const detail = useApiKey(hash, tier, canManage && listed === null);
+  const apiKey = listed ?? detail.data ?? null;
   const queryClient = useQueryClient();
 
   /* ---------------------------------------------------------- edit form -- */
@@ -438,6 +450,18 @@ export default function KeyDetailScreen() {
 
   const canSave = dirty && !capError && !nameError && !updateKey.isPending;
 
+  /**
+   * The hash the app can hand OpenRouter for *this* key.
+   *
+   * `apiKey.hash` first: it is the account's own identifier, and a record that
+   * arrived from the per-hash route always carries it. The route param is the
+   * fallback for a key matched out of the list by label (the list returns the
+   * raw secret's hash only for keys created through the API), so a key reachable
+   * from the keys tab still gets a link rather than a bare list. Empty means no
+   * usable link, and the row is not rendered.
+   */
+  const keyHash = apiKey?.hash ?? hash;
+
   const handleSave = useCallback(() => {
     if (!apiKey?.hash || !canSave) return;
     updateKey.mutate(
@@ -466,43 +490,105 @@ export default function KeyDetailScreen() {
   const connected = apiKey ? isConnectedKey(apiKey, profile) : false;
   const reportedReset = apiKey ? unlistedReset(apiKey.limit_reset) : null;
 
+  /**
+   * Everything that must happen once the account no longer holds this key.
+   *
+   * Shared by the success path and the converged-404 path rather than
+   * duplicated, because the two differ only in how the server worded it: in
+   * both cases the key does not exist any more, and an app still authenticating
+   * with it has to stop.
+   */
+  const afterDelete = useCallback(async () => {
+    setConfirmingDelete(false);
+    void haptics.success();
+    // Deleting the credential this app is holding removes the app's own
+    // access. Say so by actually doing it, rather than leaving a stored key
+    // that now 401s on the next request.
+    //
+    // The cache goes with it. `disconnect()` already drops every cached
+    // response, but this is the belt to that suspenders: the previous
+    // account's key list (names, hashes, spend caps) must not survive a
+    // sign-out and be served intact to whoever connects next.
+    if (connected) {
+      await disconnect();
+      queryClient.clear();
+    }
+    router.back();
+  }, [connected, disconnect, queryClient]);
+
   const handleConfirmDelete = useCallback(() => {
     if (!apiKey?.hash || deleteKey.isPending) return;
     deleteKey.mutate(apiKey.hash, {
-      onSuccess: async () => {
-        setConfirmingDelete(false);
-        void haptics.success();
-        // Deleting the credential this app is holding removes the app's own
-        // access. Say so by actually doing it, rather than leaving a stored key
-        // that now 401s on the next request.
-        //
-        // The cache goes with it. `disconnect()` already drops every cached
-        // response, but this is the belt to that suspenders: the previous
-        // account's key list (names, hashes, spend caps) must not survive a
-        // sign-out and be served intact to whoever connects next.
-        if (connected) {
-          await disconnect();
-          queryClient.clear();
-        }
-        router.back();
+      onSuccess: () => {
+        void afterDelete();
+      },
+      // `DELETE` of a key that is already gone answers 404 because the route
+      // asserts `deleted === true`. That is the outcome the user asked for —
+      // the reply to their first attempt can have been lost after the server
+      // committed — so it takes the same path as success instead of leaving an
+      // error on a sheet and a row on a list for a key that no longer exists.
+      onError: (error) => {
+        if (deleteIsConverged(error)) void afterDelete();
       },
     });
-  }, [apiKey, connected, deleteKey, disconnect, queryClient]);
+  }, [apiKey, afterDelete, deleteKey]);
 
   /* ------------------------------------------------------------- render -- */
 
   if (!canManage) {
     return (
       <Screen testID="key-detail-screen">
-        <GatedState
-          capability="keys.manage"
-          onRequestManagementKey={() => void Linking.openURL(MANAGEMENT_KEYS_URL)}
+        <ManagementGate capability="keys.manage" />
+      </Screen>
+    );
+  }
+
+  /**
+   * What this screen may claim about the key, in order of authority:
+   *
+   *   1. the per-hash route answered `404` — the only evidence that the key is
+   *      genuinely gone;
+   *   2. it failed some other way, which is a failure to look, not a verdict;
+   *   3. either read is still in flight — a skeleton, never an answer;
+   *   4. the list failed and the per-hash read has not been able to run;
+   *   5. nothing is outstanding and the key is in neither answer.
+   *
+   * The bug this replaces: the screen resolved the record out of the list cache
+   * alone and said "Key not found" whenever the lookup missed — including for a
+   * key sitting on page two of an account with more than one page.
+   */
+  const detailNotFound = detail.error?.kind === 'not_found';
+  const detailFailed = detail.isError && !detailNotFound;
+  const listLoading = query.isPending && query.fetchStatus !== 'idle';
+  const detailLoading = detail.isPending && detail.fetchStatus !== 'idle';
+
+  if (!apiKey && detailNotFound) {
+    return (
+      <Screen testID="key-detail-screen">
+        <EmptyState
+          title="Key not found"
+          body="OpenRouter answered that this key is not on the account. It was deleted, possibly from another device — or it belongs to a different OpenRouter account than the one this app is connected to."
+          action={<Button label="Back to keys" variant="secondary" onPress={() => router.back()} />}
         />
       </Screen>
     );
   }
 
-  if (query.isPending) {
+  if (!apiKey && detailFailed) {
+    return (
+      <Screen testID="key-detail-screen">
+        <ErrorState
+          error={detail.error as ApiError}
+          onRetry={() => {
+            void detail.refetch();
+            void query.refetch();
+          }}
+        />
+      </Screen>
+    );
+  }
+
+  if (!apiKey && (detailLoading || listLoading)) {
     return (
       <Screen testID="key-detail-screen">
         <SkeletonList rows={5} />
@@ -510,7 +596,7 @@ export default function KeyDetailScreen() {
     );
   }
 
-  if (query.isError) {
+  if (!apiKey && query.isError) {
     return (
       <Screen testID="key-detail-screen">
         <ErrorState error={query.error as ApiError} onRetry={() => void query.refetch()} />
@@ -523,7 +609,7 @@ export default function KeyDetailScreen() {
       <Screen testID="key-detail-screen">
         <EmptyState
           title="Key not found"
-          body="This key is not on the account any more, or it was deleted from another device. It may also have been created under a different OpenRouter account than the one this app is connected to."
+          body="This screen has no hash to look up, so there is nothing to show. Open the key from the Keys tab."
           action={<Button label="Back to keys" variant="secondary" onPress={() => router.back()} />}
         />
       </Screen>
@@ -599,7 +685,7 @@ export default function KeyDetailScreen() {
           <View style={[styles.meterBlock, { padding: theme.spacing.lg, gap: theme.spacing.sm }]}>
             <ProgressMeter
               value={used}
-              tone={meterTone(used)}
+              tone={consumptionTone(used)}
               caption={
                 uncapped
                   ? 'Uncapped'
@@ -666,6 +752,18 @@ export default function KeyDetailScreen() {
           />
           <ListRow title="Created" value={formatTimestamp(apiKey.created_at)} />
           <ListRow title="Last updated" value={formatTimestamp(apiKey.updated_at)} />
+          {/* §7.2 (Keys) and §4.2 (sign out): the app cannot revoke a key, so
+              the one link it owes the user is the key's own page — not the
+              list, which for an account with a page of keys is a hunt. */}
+          {keyHash ? (
+            <ListRow
+              title="Open this key on openrouter.ai"
+              subtitle="Revoke it, or see it in the account's key list"
+              navigates
+              onPress={() => void Linking.openURL(openRouterKeyUrl(keyHash))}
+              accessibilityHint="Opens this key's page on openrouter.ai in your browser"
+            />
+          ) : null}
         </RowGroup>
       </Section>
 
@@ -790,13 +888,19 @@ export default function KeyDetailScreen() {
           title="Deleting a key cannot be undone"
           body="There is no restore, no archive, and no way to read the key back. Deletion takes effect on the account immediately, not on the next sync."
         />
-        {deleteError ? <ErrorState error={deleteError} compact /> : null}
+        {/* One surface at a time: while the sheet is open it covers this, so
+            the same failure is rendered inside the sheet instead. */}
+        {deleteError && !confirmingDelete ? <ErrorState error={deleteError} compact /> : null}
         <Button
           label={`Delete ${displayName(apiKey)}`}
           variant="destructive"
           block
           leading={<Icon name="delete" size={16} />}
-          onPress={() => setConfirmingDelete(true)}
+          onPress={() => {
+            // A failure from the last attempt is not evidence about this one.
+            deleteKey.reset();
+            setConfirmingDelete(true);
+          }}
           accessibilityHint="Opens a confirmation before permanently deleting this key"
         />
         <Button
@@ -832,6 +936,10 @@ export default function KeyDetailScreen() {
           {formatTimestamp(apiKey.created_at)}. Usage history stays on the account; only the key
           itself is removed.
         </Text>
+        {/* The failure has to be readable *while the sheet is open* — a message
+            rendered behind the modal was invisible, so a failed delete looked
+            like a button that did nothing. */}
+        {deleteError ? <ErrorState error={deleteError} compact /> : null}
         <View style={styles.sheetActions}>
           <Button
             label="Keep the key"

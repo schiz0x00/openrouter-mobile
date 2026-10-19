@@ -25,9 +25,10 @@
  *     adds per-user playground data that no screen renders.
  *   - `fetchModelCount`, `fetchByokCredential`, `fetchWorkspaceBudget`,
  *     `deleteWorkspaceBudget`, `fetchWorkspaceMembers`, `fetchAllKeyAssignments`,
- *     `fetchAllMemberAssignments` — spec-verified routes with no surface. They
- *     exist so wiring one up is a screen change rather than a re-derivation of
- *     the field names.
+ *     `fetchAllMemberAssignments`, `fetchGuardrail` — spec-verified routes with no
+ *     surface. They exist so wiring one up is a screen change rather than a
+ *     re-derivation of the field names. (`fetchGuardrails`, the list, *is*
+ *     wired: the guardrails screen renders it.)
  *
  * Two claims in the earlier revision of this list were **wrong** and are
  * corrected here: a members screen *does* exist (`app/members.tsx`, consuming
@@ -50,7 +51,7 @@ import {
   analyticsMetaSchema,
   analyticsQuerySchema,
   apiKeyListSchema,
-  apiKeySchema,
+  apiKeyEnvelopeSchema,
   byokCredentialListSchema,
   assignedCountSchema,
   unassignedCountSchema,
@@ -228,9 +229,23 @@ export async function fetchActivity(
 
 /* ---------------------------------------------------------------- models -- */
 
-/** `GET /api/v1/models` — public, so it is fetched without a credential. */
+/**
+ * `GET /api/v1/models` — public, so it is fetched without a credential.
+ *
+ * **`output_modalities=all` is sent deliberately** and is not an
+ * optimisation. The route *defaults* to `text` — 458 rows against the 628
+ * `all` returns `[model-catalog §4.4]` — so a request that names no filter
+ * silently omits every image, video, audio, embedding and rerank model from a
+ * catalogue screen. Spec §7.2 requires exactly this: fetch `all` **once** and
+ * filter client-side, because `/models/user` ignores every filter except
+ * `offset`, `limit` and `output_modalities` and therefore can never back a
+ * search UI.
+ */
 export async function fetchModels(signal?: AbortSignal): Promise<Model[]> {
-  const res = await requestTyped({ path: '/models', auth: false, signal }, modelListSchema);
+  const res = await requestTyped(
+    { path: '/models', auth: false, query: { output_modalities: 'all' }, signal },
+    modelListSchema
+  );
   return res.data;
 }
 
@@ -356,7 +371,15 @@ export async function fetchApiKeys(
  * an update body carry a field the update route does not know.
  */
 export interface KeyCreateInput {
-  name?: string;
+  /**
+   * **Required.** The create schema marks it `required`, `minLength: 1`
+   * `[auth-keys-oauth §7.2]`, and the route answers `400` for a body without
+   * it. It is optional here only because an optional field is what lets a
+   * create form submit a nameless key and surface the server's rejection as a
+   * generic error on the one screen that also *mints a live credential* — the
+   * one failure here with a side effect the user cannot undo.
+   */
+  name: string;
   /** USD spend cap. `null` means unlimited. */
   limit?: number | null;
   limit_reset?: 'daily' | 'weekly' | 'monthly' | null;
@@ -436,9 +459,17 @@ export async function createApiKey(
   );
 }
 
-/** `GET /api/v1/keys/{hash}` — **Management key required.** */
+/**
+ * `GET /api/v1/keys/{hash}` — **Management key required.**
+ *
+ * Answers `{"data": <key object>}`, not a bare record `[auth-keys-oauth §7.3]`.
+ */
 export async function fetchApiKey(hash: string, signal?: AbortSignal): Promise<ApiKey> {
-  return requestTyped({ path: `/keys/${encodeURIComponent(hash)}`, signal }, apiKeySchema);
+  const res = await requestTyped(
+    { path: `/keys/${encodeURIComponent(hash)}`, signal },
+    apiKeyEnvelopeSchema
+  );
+  return res.data;
 }
 
 /**
@@ -446,6 +477,12 @@ export async function fetchApiKey(hash: string, signal?: AbortSignal): Promise<A
  *
  * The route honours **only** `output_modalities`; every other `/models`
  * filter is silently ignored here, so this client sends nothing but that one.
+ *
+ * Defaults to the **same** `all` that `fetchModels` requests, and that is the
+ * point rather than a convenience: `/models` defaults the filter to `text`, so
+ * a count taken at the route's own default reports 458 for a list of 628 and
+ * the catalogue screen renders "showing N of 458" with every non-text model
+ * missing and nothing saying why.
  */
 export async function fetchModelCount(
   params: { outputModalities?: string } = {},
@@ -455,7 +492,7 @@ export async function fetchModelCount(
     {
       path: '/models/count',
       auth: false,
-      query: { output_modalities: params.outputModalities },
+      query: { output_modalities: params.outputModalities ?? 'all' },
       signal,
     },
     modelCountSchema
@@ -475,7 +512,12 @@ export async function fetchByokCredential(
   return res.data;
 }
 
-/** `PATCH /api/v1/keys/{hash}` — **Management key required.** */
+/**
+ * `PATCH /api/v1/keys/{hash}` — **Management key required.**
+ *
+ * Answers `{"data": <key object>}` like the GET, and returns the record itself
+ * rather than the wrapper `[auth-keys-oauth §7.4]`.
+ */
 export async function updateApiKey(
   hash: string,
   input: KeyUpdateInput,
@@ -483,9 +525,9 @@ export async function updateApiKey(
 ): Promise<ApiKey> {
   const res = await requestTyped(
     { method: 'PATCH', path: `/keys/${encodeURIComponent(hash)}`, body: toKeyBody(input), signal },
-    apiKeySchema
+    apiKeyEnvelopeSchema
   );
-  return res;
+  return res.data;
 }
 
 /**
@@ -798,6 +840,10 @@ export async function removeWorkspaceMembers(
       method: 'POST',
       path: `/workspaces/${encodeURIComponent(id)}/members/remove`,
       body: { user_ids: userIds },
+      // Every sibling in this file forwards `signal`. Omitting it here made
+      // this the one route an unmounting screen could not cancel, so the
+      // request outlived the member list it was meant to update.
+      signal,
     },
     workspaceMemberRemovalSchema
   );

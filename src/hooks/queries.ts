@@ -28,7 +28,7 @@
 import { useMemo } from 'react';
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 
-import type { ApiError } from '../lib/api/errors';
+import { ApiError, toApiError } from '../lib/api/errors';
 import {
   addWorkspaceMembers,
   assignKeysToGuardrail,
@@ -59,6 +59,7 @@ import {
   updateWorkspace,
   upsertWorkspaceBudget,
   fetchAnalyticsMeta,
+  fetchApiKey,
   fetchApiKeys,
   fetchCredits,
   fetchGeneration,
@@ -134,6 +135,12 @@ export const queryKeys = {
   generationContent: (id: string, epoch: number) => ['generation', id, 'content', epoch] as const,
   apiKeys: (tier: CredentialTier | null, epoch: number) =>
     ['keys', 'list', tier ?? 'none', epoch] as const,
+  /**
+   * One key, by hash. Its own key rather than a filter over the list, because
+   * the list is one offset page of an account that may hold more.
+   */
+  apiKey: (hash: string, tier: CredentialTier | null, epoch: number) =>
+    ['keys', 'one', hash, tier ?? 'none', epoch] as const,
   organizationMembers: (tier: CredentialTier | null, epoch: number) =>
     ['organization', 'members', tier ?? 'none', epoch] as const,
   guardrails: (tier: CredentialTier | null, epoch: number) =>
@@ -141,6 +148,84 @@ export const queryKeys = {
   guardrailAssignments: (tier: CredentialTier | null, id: string, epoch: number) =>
     ['guardrails', id, 'assignments', tier ?? 'none', epoch] as const,
 };
+
+/**
+ * Server state cadences. Spec §5.3: `refetchInterval` 30 s on Usage and on the
+ * connected `/key`, 60 s on credits, 5 min on the key list,
+ * `refetchOnWindowFocus: true`.
+ *
+ * Named here rather than inlined so a test can assert the spec's numbers
+ * against something, and so the next query that needs a cadence picks one of
+ * these instead of inventing a fourth value.
+ */
+export const REFETCH_INTERVALS = {
+  /** Usage analytics and the connected `/key`. */
+  live: 30_000,
+  /** Account balance. */
+  credits: 60_000,
+  /** The key list, which changes only when the user changes it. */
+  keyList: 5 * 60_000,
+} as const;
+
+/**
+ * Whether a failed query is worth replaying.
+ *
+ * The root layout's client default answers this too, but it is a *default*: a
+ * query that sets its own `retry` replaces the whole predicate, not just the
+ * count. `useGeneration` set `retry: 1`, which replays everything — a 404 for a
+ * generation id the account never had, a 403 because I/O logging was off, a 400
+ * because the id was malformed — against a request whose answer cannot change.
+ * So the predicate is stated once, here, and a query that opts into retrying
+ * opts into *this* rather than into "everything".
+ *
+ * Replaying is not free: each replay is a request against a metered API, and a
+ * 429 that arrived carrying `Retry-After` is the server naming a window the
+ * inner client already promised not to replay inside.
+ */
+export function isWorthRetrying(error: unknown): boolean {
+  const apiError = error instanceof ApiError ? error : toApiError(error);
+  // A cancellation is a fact about this app's lifecycle, not a failure.
+  if (apiError.kind === 'cancelled') return false;
+  // The answer is a property of the credential, not of the moment.
+  if (apiError.kind === 'unauthorized') return false;
+  if (apiError.kind === 'forbidden' || apiError.kind === 'forbidden_management_key') return false;
+  if (apiError.kind === 'not_found') return false;
+  if (apiError.kind === 'insufficient_credits') return false;
+  // A refused request will be refused identically.
+  if (apiError.kind === 'bad_request' || apiError.kind === 'parse') return false;
+  // A rate limit the server has already told us to wait out.
+  if (apiError.kind === 'rate_limited' && apiError.retryAfterMs !== undefined) return false;
+  // A spent deadline is spent. The inner client already declined to replay a
+  // request whose per-attempt deadline ran out — replaying it here would put
+  // `timeoutMs` in front of the user once per attempt (20 s × 3 with backoff,
+  // so a stalled network reads as a minute of spinner), which is exactly what
+  // that decision exists to prevent. This predicate is the *only* place that
+  // knows it, because a query that sets its own `retry` replaces the root
+  // client's default rather than merging with it.
+  if (apiError.kind === 'timeout') return false;
+  return apiError.shouldAutoRetry;
+}
+
+/**
+ * A delete whose answer is `not_found` did happen.
+ *
+ * Every delete route in this API asserts `deleted === true`, so a re-issued
+ * delete of something already gone answers 404 — and that is a *converged*
+ * outcome, not a failure: the record the user asked to remove is not there. It
+ * matters because the reply to the first attempt can be lost (a spent deadline,
+ * a dropped connection) while the server has already committed the delete; the
+ * user presses delete again, gets a 404, and without this the mutation would
+ * treat it as an error — leaving the deleted row on a list that is never
+ * invalidated, and, for the connected key, leaving the app holding a credential
+ * the account no longer has.
+ *
+ * Exported and shared so the four delete mutations cannot each decide this
+ * differently, and so the rule is testable on its own.
+ */
+export function deleteIsConverged(error: unknown): boolean {
+  const apiError = error instanceof ApiError ? error : toApiError(error);
+  return apiError.kind === 'not_found';
+}
 
 /* ------------------------------------------------------------ key info -- */
 
@@ -151,7 +236,16 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
     queryKey: queryKeys.keyInfo(tier, epoch),
     enabled,
     queryFn: ({ signal }) => fetchKeyInfo(signal),
-    staleTime: 60_000,
+    // `staleTime` deliberately *at* the interval, not above it. A longer window
+    // lets the interval's first ticks pass against a cache entry the query
+    // itself considers fresh, so the cadence the spec asked for and the cadence
+    // the user experiences are not the same number.
+    staleTime: REFETCH_INTERVALS.live,
+    refetchInterval: REFETCH_INTERVALS.live,
+    // Stated per query rather than inherited: the root layout's client default
+    // is `false`, and a spend dashboard left open overnight is stale the moment
+    // it is looked at again.
+    refetchOnWindowFocus: true,
     // No `retry` override. Setting one replaces the whole predicate from
     // `createQueryClient`, and the narrower one this used to carry re-tried
     // 404, 403-per-record, parse failures and — the real one — a 429 that
@@ -172,7 +266,10 @@ export function useCredits(tier: CredentialTier | null, enabled = true) {
     queryKey: queryKeys.credits(tier, epoch),
     enabled: enabled && tier === 'management',
     queryFn: ({ signal }) => fetchCredits(signal),
-    staleTime: 120_000,
+    // At the interval, for the same reason as `/key` above.
+    staleTime: REFETCH_INTERVALS.credits,
+    refetchInterval: REFETCH_INTERVALS.credits,
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -314,7 +411,9 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
         rowCount: response.data.metadata.row_count,
       };
     },
-    staleTime: 5 * 60_000,
+    staleTime: REFETCH_INTERVALS.live,
+    refetchInterval: REFETCH_INTERVALS.live,
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -383,9 +482,14 @@ export function useGeneration(id: string | null) {
     enabled: Boolean(id),
     queryFn: ({ signal }) => fetchGeneration(id as string, signal),
     staleTime: 10 * 60_000,
-    // A generation id is immutable once written, but a fresh one can be briefly
-    // unavailable, so a single retry is worth it.
-    retry: 1,
+    // One retry is still worth it here — a generation id is immutable once
+    // written, but a freshly-issued one can be briefly unavailable — but only
+    // for a failure a retry could actually fix. The old `retry: 1` was a
+    // *count*, and a count replaces the client's predicate wholesale, so it
+    // replayed 404s ("this id is not on your account"), 403s (I/O logging was
+    // off), 400s and cancellations too. Each of those is a request against a
+    // metered API whose answer cannot have changed.
+    retry: (failureCount, error) => failureCount < 1 && isWorthRetrying(error),
   });
 }
 
@@ -413,6 +517,35 @@ export function useApiKeys(tier: CredentialTier | null, enabled = true) {
     // key the user disabled silently vanishing is how they lose track of it.
     queryFn: ({ signal }) => fetchApiKeys({ includeDisabled: true }, signal),
     staleTime: 30_000,
+    // Spec §5.3's 5-minute cadence on the key list, which had a constant named
+    // for it and no caller: without an interval a keys screen left open never
+    // re-reads, so a key created or disabled from another device stays invisible
+    // for as long as the tab is up.
+    refetchInterval: REFETCH_INTERVALS.keyList,
+    refetchOnWindowFocus: true,
+  });
+}
+
+/**
+ * `GET /api/v1/keys/{hash}` — one key, by hash.
+ *
+ * The keys *list* is offset-only with no documented page size, so a detail
+ * screen that resolves its record out of the list cache can only ever see the
+ * first page. That turned "this key is not in the page I hold" into "Key not
+ * found", which is a claim about the account made from a claim about a page.
+ * The per-hash route answers the actual question, and this hook is what the
+ * detail screen falls back to when the list does not have the record.
+ */
+export function useApiKey(hash: string | null, tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
+  return useQuery<ApiKeyRecord, ApiError>({
+    queryKey: queryKeys.apiKey(hash ?? '', tier, epoch),
+    enabled: enabled && tier === 'management' && Boolean(hash),
+    queryFn: ({ signal }) => fetchApiKey(hash as string, signal),
+    staleTime: 30_000,
+    // The update mutation invalidates this key beside the list, so an edit made
+    // here is visible here. No cadence of its own: the list beside it is what
+    // re-reads on a timer.
   });
 }
 
@@ -452,8 +585,11 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
   return useMutation({
     mutationFn: ({ hash, input }: { hash: string; input: KeyUpdateInput }) =>
       updateApiKey(hash, input),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
+      // The single-key entry the detail screen falls back to, so an edit made
+      // there is not answered from a cache of the pre-edit record.
+      void client.invalidateQueries({ queryKey: queryKeys.apiKey(variables.hash, tier, epoch) });
     },
   });
 }
@@ -461,10 +597,21 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
 export function useDeleteApiKey(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
+  const invalidate = (hash: string) => {
+    void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
+    // The single-key entry beside it: a detail screen still open on the deleted
+    // hash must stop answering from a cache of a key that is gone.
+    void client.invalidateQueries({ queryKey: queryKeys.apiKey(hash, tier, epoch) });
+  };
   return useMutation({
     mutationFn: (hash: string) => deleteApiKey(hash),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
+    onSuccess: (_data, hash) => invalidate(hash),
+    // A delete that answers 404 has converged — the key the user asked to
+    // remove is not there. Without this the list keeps the row and, on the
+    // connected key, the app keeps using a credential the account has already
+    // dropped.
+    onError: (error, hash) => {
+      if (deleteIsConverged(error)) invalidate(hash);
     },
   });
 }
@@ -507,10 +654,14 @@ export function useUpdateByokCredential(tier: CredentialTier | null) {
 
 export function useDeleteByokCredential(tier: CredentialTier | null) {
   const client = useQueryClient();
+  const invalidate = () => {
+    void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
+  };
   return useMutation({
     mutationFn: (id: string) => deleteByokCredential(id),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
+    onSuccess: invalidate,
+    onError: (error) => {
+      if (deleteIsConverged(error)) invalidate();
     },
   });
 }
@@ -685,10 +836,14 @@ export function useUpdateGuardrail(tier: CredentialTier | null) {
 export function useDeleteGuardrail(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
+  const invalidate = () => {
+    void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
+  };
   return useMutation({
     mutationFn: (id: string) => deleteGuardrail(id),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
+    onSuccess: invalidate,
+    onError: (error) => {
+      if (deleteIsConverged(error)) invalidate();
     },
   });
 }
@@ -791,11 +946,15 @@ export function useUpdateWorkspace(tier: CredentialTier | null) {
 export function useDeleteWorkspace(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
+  const invalidate = () => {
+    void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', epoch] });
+  };
   return useMutation({
     mutationFn: ({ id, isDefault }: { id: string; isDefault?: boolean }) =>
       deleteWorkspace(id, { isDefault }),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', epoch] });
+    onSuccess: invalidate,
+    onError: (error) => {
+      if (deleteIsConverged(error)) invalidate();
     },
   });
 }

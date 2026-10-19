@@ -25,6 +25,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
 
 /** The only SecureStore key that ever holds a secret. */
 const SECRET_KEY = 'or.credential.v1';
@@ -72,8 +73,16 @@ const KEYCHAIN_SERVICE = 'ai.openrouter.mobile.credential';
  * at all rather than falling back to `localStorage`, which is readable by any
  * script on the origin. Web therefore requires the key to be held in memory
  * for the session only, and says so.
+ *
+ * The platform, not the DOM. This used to read `typeof document !== 'undefined'`,
+ * which is false while the web build is statically rendered in Node: the served
+ * HTML then claimed the key was in the platform keychain while the browser said
+ * memory-only. That is a false security claim in the artifact a crawler or a
+ * JS-disabled client sees, and it was the text mismatch that made React discard
+ * the server-rendered tree on hydration. `Platform.OS` is `'web'` in both
+ * places, so the claim is the same wherever it is rendered.
  */
-const isWeb = typeof document !== 'undefined';
+const isWeb = Platform.OS === 'web';
 
 function secureStore(): SecureStoreLike | null {
   if (isWeb) return null;
@@ -91,6 +100,50 @@ function secureStore(): SecureStoreLike | null {
  */
 let memorySecret: string | null = null;
 let memoryProfile: CredentialProfile | null = null;
+
+/**
+ * Bumped synchronously when a mutation is *requested* — before its durable
+ * write, which is the whole point.
+ *
+ * A read that was already in flight when a mutation was requested is holding a
+ * value read from the old state; publishing that value into the mirror can
+ * undo a `clearCredential()` that has already resolved. The wipe reports
+ * success, and the app keeps authenticating with a secret the user was told had
+ * been deleted. Reads therefore capture this counter before they await, publish
+ * only if it is unchanged, and ask again when it moved.
+ */
+let vaultGeneration = 0;
+
+/**
+ * How many times a read will re-ask the keychain when a mutation keeps
+ * overtaking it. A vault under three consecutive mutation races has no stable
+ * answer to give, and `null` is the answer every caller fails closed on.
+ */
+const READ_ATTEMPTS = 3;
+
+/**
+ * The tail of the vault's mutation queue.
+ *
+ * Every durable mutation runs to completion before the next one starts. Without
+ * this, two writes interleave inside the keychain (the native module applies
+ * them in whatever order it finishes), and — worse — a `clearCredential()`
+ * racing a `saveCredential()` can let the *save* land last. That is how a
+ * sign-out ends up leaving a live key in the Keychain, resurrected at the next
+ * launch. Serialising makes the vault's final state the last *requested*
+ * mutation's, which is the only ordering a caller can reason about.
+ */
+let mutationQueue: Promise<unknown> = Promise.resolve();
+
+function serialise<T>(mutation: () => Promise<T>): Promise<T> {
+  const run = mutationQueue.then(mutation, mutation);
+  // The queue must never reject: one failed write would otherwise make every
+  // later mutation reject with a stale error.
+  mutationQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
 
 /** Structured-clone-safe shape handed to anything that must not see the key. */
 function sanitiseProfile(profile: CredentialProfile): CredentialProfile {
@@ -142,72 +195,94 @@ export function isEphemeralStorage(): boolean {
  * The profile write moves down with it: persisting a profile for a credential
  * that was never stored survives a relaunch and makes `loadProfile()` disagree
  * with `loadCredential()` across sessions.
+ *
+ * Serialised behind `mutationQueue`: a later mutation (a disconnect, a second
+ * connect) is requested after this one, so it also *applies* after it, meaning
+ * the last-requested state is the state the vault is left in.
  */
-export async function saveCredential(secret: string, profile: CredentialProfile): Promise<void> {
-  const store = secureStore();
-  if (store) {
-    await store.setItemAsync(SECRET_KEY, secret, {
-      keychainService: KEYCHAIN_SERVICE,
-      // Readable only while the device is unlocked, and never migrated to a
-      // new device by a backup restore. A credential that rides a backup onto
-      // another phone is a credential the user never meant to share.
-      keychainAccessible: (SecureStore as unknown as { WHEN_UNLOCKED_THIS_DEVICE_ONLY?: unknown })
-        .WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-    });
-  }
-  // Only now is the credential actually stored (or, on web, deliberately
-  // session-only). Nothing above this line may mutate the mirror.
-  memorySecret = secret;
-  memoryProfile = sanitiseProfile(profile);
-  try {
-    await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)));
-  } catch {
-    // The profile is a cache for UI speed; losing it is not fatal.
-  }
-}
-
-export async function loadCredential(): Promise<string | null> {
-  if (memorySecret) return memorySecret;
-  const store = secureStore();
-  if (!store) return null;
-  try {
-    const value = await store.getItemAsync(SECRET_KEY, {
-      keychainService: KEYCHAIN_SERVICE,
-    });
-    if (value) memorySecret = value;
-    return value;
-  } catch {
-    return null;
-  }
-}
-
-export async function loadProfile(): Promise<CredentialProfile | null> {
-  if (memoryProfile) return memoryProfile;
-  try {
-    const raw = await AsyncStorage.getItem(PROFILE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CredentialProfile;
-    memoryProfile = sanitiseProfile(parsed);
-    return memoryProfile;
-  } catch {
-    return null;
-  }
+export function saveCredential(secret: string, profile: CredentialProfile): Promise<void> {
+  vaultGeneration += 1;
+  return serialise(async () => {
+    const store = secureStore();
+    if (store) {
+      await store.setItemAsync(SECRET_KEY, secret, {
+        keychainService: KEYCHAIN_SERVICE,
+        // Readable only while the device is unlocked, and never migrated to a
+        // new device by a backup restore. A credential that rides a backup onto
+        // another phone is a credential the user never meant to share.
+        keychainAccessible: (SecureStore as unknown as { WHEN_UNLOCKED_THIS_DEVICE_ONLY?: unknown })
+          .WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+      });
+    }
+    // Only now is the credential actually stored (or, on web, deliberately
+    // session-only). Nothing above this line may mutate the mirror.
+    memorySecret = secret;
+    memoryProfile = sanitiseProfile(profile);
+    try {
+      await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)));
+    } catch {
+      // The profile is a cache for UI speed; losing it is not fatal.
+    }
+  });
 }
 
 /**
- * Rewrites the mirrored profile without touching the secret.
+ * Reads the stored secret.
  *
- * **Not surfaced.** The credential store owns every profile mutation and writes
- * the profile through `saveCredential` in the same pass that persists the key.
- * A second writer would be a way for the two to disagree across a restart.
+ * A read that loses a race with a mutation does not publish its stale value:
+ * the generation check below re-reads instead, so a `clearCredential()` that
+ * has resolved is never undone by an in-flight read landing afterwards, and a
+ * read never returns a value the vault has already replaced. Bounded, because a
+ * read that keeps losing is a read whose answer nobody can use — `null` makes
+ * every caller fail closed.
  */
-export async function updateProfile(profile: CredentialProfile): Promise<void> {
-  memoryProfile = sanitiseProfile(profile);
-  try {
-    await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)));
-  } catch {
-    /* non-fatal */
+export async function loadCredential(): Promise<string | null> {
+  const store = secureStore();
+  for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
+    // Checked each pass, not only up front: a concurrent save may have
+    // published the mirror while this read was waiting on the keychain.
+    if (memorySecret) return memorySecret;
+    if (!store) return null;
+    const generation = vaultGeneration;
+    let value: string | null;
+    try {
+      value = await store.getItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE });
+    } catch {
+      return null;
+    }
+    if (vaultGeneration === generation) {
+      if (value) memorySecret = value;
+      return value;
+    }
   }
+  return null;
+}
+
+/**
+ * Reads the mirrored profile. Same generation guard as `loadCredential`, so a
+ * wipe that reported success cannot leave a profile behind in memory either.
+ */
+export async function loadProfile(): Promise<CredentialProfile | null> {
+  for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
+    if (memoryProfile) return memoryProfile;
+    const generation = vaultGeneration;
+    let raw: string | null;
+    try {
+      raw = await AsyncStorage.getItem(PROFILE_KEY);
+    } catch {
+      return null;
+    }
+    if (vaultGeneration !== generation) continue;
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as CredentialProfile;
+      memoryProfile = sanitiseProfile(parsed);
+      return memoryProfile;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -222,26 +297,40 @@ export async function updateProfile(profile: CredentialProfile): Promise<void> {
  * The "delete all local data" path does not: a compliance action that quietly
  * half-fails while reporting success is worse than no action at all, so it
  * surfaces this flag as an error.
+ *
+ * The mirror is dropped *synchronously*, before the queued delete, so no read
+ * can be handed the secret between the request and the durable removal — and
+ * dropped *again inside the queue slot*, because an earlier-requested save that
+ * only applies there publishes the mirror on its way past. The slot's own write
+ * is what makes the last-requested mutation the state left at rest. The delete
+ * is serialised behind `mutationQueue` for the same reason: a save requested
+ * earlier applies earlier and cannot be resurrected by a delete that overtook
+ * it.
  */
-export async function clearCredential(): Promise<boolean> {
+export function clearCredential(): Promise<boolean> {
+  vaultGeneration += 1;
   memorySecret = null;
   memoryProfile = null;
-  const store = secureStore();
-  let keychainCleared = true;
-  if (store) {
-    try {
-      await store.deleteItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE });
-    } catch {
-      // The in-memory copy is already gone, but the keychain entry may not be.
-      keychainCleared = false;
+  return serialise(async () => {
+    memorySecret = null;
+    memoryProfile = null;
+    const store = secureStore();
+    let keychainCleared = true;
+    if (store) {
+      try {
+        await store.deleteItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE });
+      } catch {
+        // The in-memory copy is already gone, but the keychain entry may not be.
+        keychainCleared = false;
+      }
     }
-  }
-  try {
-    await AsyncStorage.removeItem(PROFILE_KEY);
-  } catch {
-    /* non-fatal — the profile holds no secret, and the wipe sweeps it anyway */
-  }
-  return keychainCleared;
+    try {
+      await AsyncStorage.removeItem(PROFILE_KEY);
+    } catch {
+      /* non-fatal — the profile holds no secret, and the wipe sweeps it anyway */
+    }
+    return keychainCleared;
+  });
 }
 
 /**

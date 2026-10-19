@@ -12,9 +12,11 @@ import {
   computeCodeChallenge,
   createPkcePair,
   generateCodeVerifier,
+  hasSecureRandom,
   isUsableCallbackUrl,
   isValidCodeVerifier,
   parseAuthorizationCallback,
+  randomBytes,
   sha256,
   utf8Bytes,
 } from './pkce';
@@ -131,6 +133,103 @@ describe('buildAuthorizationUrl', () => {
     });
     expect(url).toContain('state=nonce-7');
     expect(url).toContain('callback_url=https%3A%2F%2Fapp.example.com%2Fcb%3Fa%3D1%26b%3D2');
+  });
+
+  it('passes the server-enforced controls §4.2 asks for', () => {
+    // Without these the minted key's ceiling is the whole balance, and they are
+    // the only caps a regular key can have enforced by OpenRouter itself.
+    const url = buildAuthorizationUrl({
+      callbackUrl: 'https://app.example.com/auth/callback',
+      codeChallenge: 'abc-123',
+      keyLabel: 'OpenRouter Mobile on iOS',
+      limitUsd: 10,
+      usageLimitType: 'monthly',
+      expiresAt: '2027-12-31T23:59:59Z',
+    });
+    const params = new URLSearchParams(url.split('?')[1]);
+    expect(params.get('key_label')).toBe('OpenRouter Mobile on iOS');
+    expect(params.get('limit')).toBe('10');
+    expect(params.get('usage_limit_type')).toBe('monthly');
+    expect(params.get('expires_at')).toBe('2027-12-31T23:59:59Z');
+  });
+
+  it('normalises an expiry to the seconds precision the route accepts', () => {
+    // Minute precision is rejected outright by the route; a `Date` carries
+    // milliseconds, which the route tolerates but the query string does not
+    // need. Both are reshaped to `YYYY-MM-DDTHH:MM:SSZ`.
+    const fromDate = buildAuthorizationUrl({
+      callbackUrl: 'https://app.example.com/cb',
+      codeChallenge: 'abc',
+      expiresAt: new Date('2027-12-31T23:59:59.123Z'),
+    });
+    expect(fromDate).toContain('expires_at=2027-12-31T23%3A59%3A59Z');
+
+    const fromMinute = buildAuthorizationUrl({
+      callbackUrl: 'https://app.example.com/cb',
+      codeChallenge: 'abc',
+      expiresAt: '2027-12-31T23:59Z',
+    });
+    expect(fromMinute).toContain('expires_at=2027-12-31T23%3A59%3A00Z');
+  });
+
+  it('refuses a control that would do nothing', () => {
+    // A zero limit is refused by the route the same way `PUT /budgets/{i}` with
+    // `limit_usd: 0` is. Sending it would be a request that mints an uncapped
+    // key while looking like it capped one.
+    expect(() =>
+      buildAuthorizationUrl({
+        callbackUrl: 'https://app.example.com/cb',
+        codeChallenge: 'abc',
+        limitUsd: 0,
+      })
+    ).toThrow(/positive number of USD/);
+    expect(() =>
+      buildAuthorizationUrl({
+        callbackUrl: 'https://app.example.com/cb',
+        codeChallenge: 'abc',
+        expiresAt: 'not a date',
+      })
+    ).toThrow(/expires_at/);
+  });
+
+  it('omits the controls entirely when no values are given', () => {
+    const url = buildAuthorizationUrl({
+      callbackUrl: 'https://app.example.com/cb',
+      codeChallenge: 'abc',
+    });
+    const params = new URLSearchParams(url.split('?')[1]);
+    expect(params.get('key_label')).toBeNull();
+    expect(params.get('limit')).toBeNull();
+    expect(params.get('usage_limit_type')).toBeNull();
+    expect(params.get('expires_at')).toBeNull();
+  });
+});
+
+describe('randomBytes', () => {
+  it('uses the platform CSPRNG and does not repeat itself', () => {
+    expect(hasSecureRandom()).toBe(true);
+    const first = randomBytes(32);
+    const second = randomBytes(32);
+    expect(first).toHaveLength(32);
+    // Hex, not `Buffer`: this file stays RN-portable, and a 256-bit collision
+    // is not a thing a test needs to hedge against beyond the equality check.
+    expect(toHex(first)).not.toBe(toHex(second));
+  });
+
+  it('throws rather than falling back to Math.random', () => {
+    // The failing case is the security-relevant one: a predictable verifier
+    // lets anyone who sees the authorization request mint a code for the
+    // account, and the fallback made that silent.
+    const crypto = (globalThis as { crypto?: unknown }).crypto;
+    try {
+      Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+      expect(hasSecureRandom()).toBe(false);
+      expect(() => randomBytes(32)).toThrow(/CSPRNG/);
+      expect(() => createPkcePair()).toThrow(/CSPRNG/);
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', { value: crypto, configurable: true });
+    }
+    expect(hasSecureRandom()).toBe(true);
   });
 });
 

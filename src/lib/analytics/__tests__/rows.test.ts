@@ -146,3 +146,43 @@ describe('readString', () => {
     expect(readString({ model: 'x/y' }, 'model')).toBe('x/y');
   });
 });
+
+/**
+ * Column precedence.
+ *
+ * Each quantity has more than one name across the API (`total_usage` /
+ * `usage` / `cost`, `tokens_prompt` / `prompt_tokens`), so a summary has to
+ * decide which one speaks for a row. The rule is **first column present**, not
+ * "first column with a truthy value": a reported `0` is a measurement, and a
+ * `||` chain cannot tell it apart from a missing field.
+ */
+describe('summarizeRows column precedence', () => {
+  it('takes a reported zero as the answer instead of falling through to an alias', () => {
+    const summary = summarizeRows([{ total_usage: 0, usage: 12.5, request_count: 1 }]);
+    expect(summary.totalCost).toBe(0);
+    expect(summary.isEmpty).toBe(false);
+  });
+
+  it('falls through to an alias only when the canonical column is absent', () => {
+    expect(summarizeRows([{ usage: 12.5 }]).totalCost).toBe(12.5);
+    expect(summarizeRows([{ cost: 3.25 }]).totalCost).toBe(3.25);
+  });
+
+  it('applies the same rule to the token columns', () => {
+    // `adaptRows` writes both names for a row that carried one; a row carrying
+    // both with different values is off-contract, and the canonical name is the
+    // one the analytics engine documents.
+    const summary = summarizeRows([
+      { tokens_prompt: 0, prompt_tokens: 900, tokens_completion: 0, completion_tokens: 900 },
+    ]);
+    expect(summary.promptTokens).toBe(0);
+    expect(summary.completionTokens).toBe(0);
+  });
+
+  it('sums a column that only some rows carry', () => {
+    // A missing column in one row is not a zero in every row: the rest of the
+    // window still counts.
+    const summary = summarizeRows([{ total_usage: 2 }, { request_count: 1 }, { total_usage: 3 }]);
+    expect(summary.totalCost).toBe(5);
+  });
+});

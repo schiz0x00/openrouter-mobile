@@ -16,9 +16,11 @@
 import {
   buildTimeRange,
   formatBucketLabel,
+  formatCountdown,
   formatDayLabel,
   formatRangeLabel,
   granularityToMs,
+  nextLimitReset,
   startOfUtcDay,
   toApiTimestamp,
 } from '../dates';
@@ -192,5 +194,96 @@ describe('primitive helpers', () => {
     expect(granularityToMs('hour')).toBe(HOUR_MS);
     expect(granularityToMs('day')).toBe(DAY_MS);
     expect(granularityToMs('week')).toBe(7 * DAY_MS);
+  });
+});
+
+/**
+ * The cap countdown.
+ *
+ * `limit_reset` arrives as an **open string** (`limitResetSchema` is
+ * `z.string().nullish()`), so these tests are as much about what the helper
+ * *refuses* to resolve as about the cadences it does: a wrong reset time is a
+ * number about a spending control, and the one thing a countdown must never do
+ * is state a boundary the server did not name.
+ */
+describe('nextLimitReset', () => {
+  it('resolves a daily cadence to the next UTC midnight', () => {
+    expect(nextLimitReset('daily', new Date('2026-09-28T14:37:12.345Z'))).toBe(
+      Date.parse('2026-09-29T00:00:00.000Z')
+    );
+  });
+
+  it('resolves a weekly cadence to the next UTC Monday', () => {
+    // Sep 28 2026 is a Monday: standing on the boundary counts down a full
+    // week rather than reporting the boundary being stood on.
+    expect(nextLimitReset('weekly', new Date('2026-09-28T00:00:00.000Z'))).toBe(
+      Date.parse('2026-10-05T00:00:00.000Z')
+    );
+    // A minute before it, the same boundary is a minute away.
+    expect(nextLimitReset('weekly', new Date('2026-10-04T23:59:00.000Z'))).toBe(
+      Date.parse('2026-10-05T00:00:00.000Z')
+    );
+  });
+
+  it('resolves a monthly cadence to the first of the next UTC month', () => {
+    expect(nextLimitReset('monthly', new Date('2026-09-28T14:37:12.345Z'))).toBe(
+      Date.parse('2026-10-01T00:00:00.000Z')
+    );
+    expect(nextLimitReset('monthly', new Date('2026-12-31T23:00:00.000Z'))).toBe(
+      Date.parse('2027-01-01T00:00:00.000Z')
+    );
+  });
+
+  it('accepts an explicit instant, but only one still ahead', () => {
+    const now = new Date('2026-10-19T12:00:00.000Z');
+    expect(nextLimitReset('2026-11-01T00:00:00.000Z', now)).toBe(
+      Date.parse('2026-11-01T00:00:00.000Z')
+    );
+    // A reset in the past means the key is stale: "in -2 days" is not a
+    // countdown, and the caller falls back to the verbatim string.
+    expect(nextLimitReset('2026-10-01T00:00:00.000Z', now)).toBeNull();
+  });
+
+  it('refuses to invent a cadence for anything else', () => {
+    const now = new Date('2026-10-19T12:00:00.000Z');
+    // Not one of the three documented values and not a date. The only true
+    // statement about it is the string itself.
+    expect(nextLimitReset('quarterly', now)).toBeNull();
+    expect(nextLimitReset('', now)).toBeNull();
+    expect(nextLimitReset('   ', now)).toBeNull();
+    expect(nextLimitReset(null, now)).toBeNull();
+    expect(nextLimitReset(undefined, now)).toBeNull();
+  });
+
+  it('tolerates the padding a user-typed value carries', () => {
+    expect(nextLimitReset(' daily ', new Date('2026-09-28T14:37:12.345Z'))).toBe(
+      Date.parse('2026-09-29T00:00:00.000Z')
+    );
+  });
+});
+
+describe('formatCountdown', () => {
+  it('quantises to the largest useful unit', () => {
+    expect(formatCountdown(4 * HOUR_MS + 12 * 60_000)).toBe('in 4h 12m');
+    expect(formatCountdown(2 * HOUR_MS)).toBe('in 2h');
+    expect(formatCountdown(45 * 60_000)).toBe('in 45 min');
+    expect(formatCountdown(45_000)).toBe('in under a minute');
+  });
+
+  it('floors rather than rounds, so it never claims more time than is left', () => {
+    // 59.9 minutes is 59 minutes, not an hour.
+    expect(formatCountdown(59 * 60_000 + 59_000)).toBe('in 59 min');
+  });
+
+  it('switches to days past 24 hours', () => {
+    expect(formatCountdown(DAY_MS)).toBe('in 1 day');
+    expect(formatCountdown(8 * DAY_MS)).toBe('in 8 days');
+    expect(formatCountdown(2 * DAY_MS + 5 * HOUR_MS)).toBe('in 2d 5h');
+  });
+
+  it('reports a passed boundary as now', () => {
+    expect(formatCountdown(0)).toBe('now');
+    expect(formatCountdown(-1000)).toBe('now');
+    expect(formatCountdown(Number.NaN)).toBe('now');
   });
 });

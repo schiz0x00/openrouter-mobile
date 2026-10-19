@@ -35,13 +35,14 @@ import { StyleSheet, TextInput, View } from 'react-native';
 import React, { useCallback, useMemo, useState } from 'react';
 
 import { Icon } from '../components/ui/Icon';
+import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
-  GatedState,
   Chip,
   EmptyState,
   ErrorState,
   ListRow,
+  PartialNotice,
   Screen,
   Section,
   SectionHeader,
@@ -270,10 +271,24 @@ function BudgetEditor({
     return parseAmountInput(amount);
   }, [amount]);
 
+  /*
+   * Every way this field can be un-saveable has to say why, because the button
+   * is disabled and a disabled button explains nothing.
+   *
+   * `parseAmountInput` returns `null` for anything it cannot read as a single
+   * amount — "abc", "1e3", "1.2.3", a lone "$" — and the old check only ran on a
+   * *parsed* value, so unparseable input disabled Save in total silence: the user
+   * saw a dead button and no reason for it. An empty field is the one case that
+   * stays quiet, because nothing has been typed yet.
+   */
   const amountError =
-    parsed !== null && parsed <= 0
-      ? 'A cap has to be above $0. Use Remove cap to clear this budget instead.'
-      : null;
+    amount.trim() === ''
+      ? null
+      : parsed === null
+        ? 'That is not an amount. Enter a number like 50 or 12.50.'
+        : parsed <= 0
+          ? 'A cap has to be above $0. Use Remove cap to clear this budget instead.'
+          : null;
   const canSave = parsed !== null && parsed > 0 && !pending;
 
   const save = useCallback(() => {
@@ -315,6 +330,16 @@ function BudgetEditor({
             only once its other caps are reached, and this app cannot put the {label} cap back for
             you without setting a number here again.
           </Text>
+
+          {/*
+            The `DELETE` is fired from *this* panel, so this is where its failure
+            has to be visible. The error used to be rendered only in the input
+            branch, and the panel stays up when the call fails — so a removal
+            that was refused looked exactly like a press that did nothing: no
+            error, no spinner, no change of state, and the cap still in place.
+          */}
+          {error ? <ErrorState error={error} compact /> : null}
+
           <View style={styles.actions}>
             <Button
               label="Remove cap"
@@ -431,19 +456,41 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
     (row) => row.budget && row.budget.limit_usd !== 0 && row.state !== 'lifetime'
   ).length;
 
+  /**
+   * Whether this card is allowed to state anything about its caps yet.
+   *
+   * `cappedCount` is computed from the budgets read, so before that answers —
+   * and if it fails — the count is not zero, it is *unknown*. The card used to
+   * render "No caps", the tag beside it and "No cap is set on this workspace"
+   * in both cases: a confident statement about a policy nobody had read, made
+   * permanent by a failed request. The body below already tells this story
+   * correctly (skeleton, then an error with a retry); the header and the
+   * explanatory line must not contradict it.
+   *
+   * Cached data counts as known. A *failed refetch* is not lost information —
+   * the caps it returned are the ones OpenRouter last reported — so it keeps
+   * its count and the failure is stated beside the rows instead of replacing
+   * them.
+   */
+  const capsKnown = budgets.data !== undefined;
+
   const close = useCallback(() => setEditing(null), []);
 
   /**
    * Opening an editor clears the previous attempt's error first. The mutation
-   * object outlives the editor, so without this a failure from a cap the user
-   * already gave up on reappears above the next, untouched form.
+   * objects outlive the editor, so without this a failure from a cap the user
+   * already gave up on reappears above the next, untouched form — and that
+   * includes a failed *removal*: the editor shows `upsert.error ?? remove.error`,
+   * so a stale `DELETE` error would be attributed to whatever interval the user
+   * opened next.
    */
   const openEditor = useCallback(
     (state: IntervalState) => {
       upsert.reset();
+      remove.reset();
       setEditing(state);
     },
-    [upsert]
+    [remove, upsert]
   );
 
   const save = useCallback(
@@ -482,9 +529,23 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
       <ListRow
         title={workspace.name}
         subtitle={workspaceSlug(workspace)}
-        value={cappedCount > 0 ? `${cappedCount} capped` : 'No caps'}
-        valueTone={cappedCount > 0 ? 'primary' : 'tertiary'}
-        trailing={cappedCount > 0 ? <Chip label="Capped" tone="accent" /> : null}
+        value={
+          capsKnown
+            ? cappedCount > 0
+              ? `${cappedCount} capped`
+              : 'No caps'
+            : budgets.isPending
+              ? 'Checking caps…'
+              : 'Caps unread'
+        }
+        valueTone={capsKnown && cappedCount > 0 ? 'primary' : 'tertiary'}
+        trailing={
+          capsKnown && cappedCount > 0 ? (
+            <Chip label="Capped" tone="accent" />
+          ) : !capsKnown && !budgets.isPending ? (
+            <Chip label="Unread" tone="warning" />
+          ) : null
+        }
       />
 
       {workspace.description ? (
@@ -578,10 +639,34 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
         tone="tertiary"
         style={{ paddingHorizontal: theme.spacing.lg, marginBottom: theme.spacing.xs }}
       >
-        {cappedCount > 0
-          ? 'OpenRouter reports the cap, not the spend against it. The remaining figure needs a per-workspace activity query, which this screen does not make.'
-          : 'No cap is set on this workspace, so nothing here limits what it can spend. OpenRouter returns only the intervals that have one, so an absent entry means no cap at that interval.'}
+        {!capsKnown
+          ? budgets.isPending
+            ? 'Reading this workspace’s caps from OpenRouter. Until that answers, nothing on this card says whether a cap is set.'
+            : 'OpenRouter did not answer with this workspace’s caps, so none of the intervals below can be called uncapped. This is a missing read, not an all-clear.'
+          : cappedCount > 0
+            ? 'OpenRouter reports the cap, not the spend against it. The remaining figure needs a per-workspace activity query, which this screen does not make.'
+            : 'No cap is set on this workspace, so nothing here limits what it can spend. OpenRouter returns only the intervals that have one, so an absent entry means no cap at that interval.'}
       </Text>
+
+      {/* The rows below are the last caps OpenRouter reported and they stay on
+          screen when a *refetch* fails; only a read that never answered is
+          replaced by the error. */}
+      {budgets.isError && budgets.data === undefined ? (
+        <ErrorState
+          error={budgets.error as ApiError}
+          compact
+          onRetry={() => void budgets.refetch()}
+        />
+      ) : null}
+
+      {budgets.isError && budgets.data !== undefined ? (
+        <PartialNotice
+          failedCount={1}
+          noun="cap list"
+          onRetry={() => void budgets.refetch()}
+          style={{ paddingHorizontal: theme.spacing.lg }}
+        />
+      ) : null}
 
       {budgets.isPending ? (
         <View
@@ -595,15 +680,7 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
         </View>
       ) : null}
 
-      {budgets.isError ? (
-        <ErrorState
-          error={budgets.error as ApiError}
-          compact
-          onRetry={() => void budgets.refetch()}
-        />
-      ) : null}
-
-      {!budgets.isPending && !budgets.isError
+      {budgets.data !== undefined
         ? rows.map((row) => (
             <View key={row.state}>
               {editing === row.state ? (
@@ -763,7 +840,7 @@ export default function WorkspacesScreen() {
         all of them, and every one is spendable until something caps it.
       </Text>
 
-      {!canManage ? <GatedState capability="workspaces" /> : null}
+      {!canManage ? <ManagementGate capability="workspaces" /> : null}
 
       {canManage && query.isPending ? (
         <Section>

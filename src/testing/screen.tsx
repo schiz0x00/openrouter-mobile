@@ -22,6 +22,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as openrouter from '../lib/api/openrouter';
 import { ThemeProvider } from '../theme/ThemeProvider';
 import { useCredentialStore } from '../state/credential';
+import { setSearchParams } from './routerParams';
 
 const mockedOpenrouter = openrouter as jest.Mocked<typeof openrouter>;
 
@@ -68,16 +69,17 @@ export function givenCredential(tier: 'regular' | 'management' | null): void {
   });
 }
 
-export function givenDisconnected(): void {
-  givenCredential(null);
-}
-
 /** Renders a route with the app's providers, and returns the RNTL result. */
 export async function renderScreen(
   element: React.ReactElement,
   options: ScreenHarnessOptions = {}
 ): Promise<RenderResult> {
   const { tier = 'management' } = options;
+  // Stated here rather than left to `givenCredential` because this is the last
+  // word before the render: a test that sets a tier and then calls
+  // `renderScreen(el)` *without* `options` gets the management tier, silently,
+  // and every capability branch on the screen takes the wrong arm. Passing it
+  // twice is cheap; discovering it from a green test is not.
   givenCredential(tier);
   // Awaited: `@testing-library/react-native` 14 made `render` asynchronous, and
   // returning the pending promise meant the caller's `waitFor` began before
@@ -108,7 +110,15 @@ export async function renderScreen(
  */
 export function givenApi(responses: Partial<Record<keyof typeof openrouter, unknown>>): void {
   for (const name of Object.keys(responses) as (keyof typeof openrouter)[]) {
-    (mockedOpenrouter[name] as unknown as jest.Mock).mockResolvedValue(responses[name]);
+    const fn = mockedOpenrouter[name] as unknown;
+    // `keyof typeof openrouter` includes the module's constants, not only its
+    // functions, so a typo that names a constant reached straight for
+    // `.mockResolvedValue` on a string and threw a TypeError about a string
+    // having no mock methods — which reads as "the harness is broken" rather
+    // than "that route does not exist". `resetApi` already guards this; the two
+    // helpers have to agree about what is mockable.
+    if (typeof fn !== 'function') continue;
+    (fn as jest.Mock).mockResolvedValue(responses[name]);
   }
 }
 
@@ -128,9 +138,12 @@ export function resetApi(): void {
   jest.clearAllMocks();
   for (const name of Object.keys(mockedOpenrouter) as (keyof typeof openrouter)[]) {
     const fn = mockedOpenrouter[name] as unknown;
-    // The module also exports types and a couple of constants, which the
-    // automock leaves as non-functions.
-    if (typeof fn !== 'function') continue;
+    // The module also exports types, a couple of constants, and the pure
+    // helpers the setup restores by reference (`analyticsRows`), which the
+    // automock leaves as non-mocks. Resetting those would replace a real
+    // implementation with a jest mock and, one line later, with `null` —
+    // which is how a "why is every chart empty?" hunt starts.
+    if (typeof fn !== 'function' || typeof (fn as jest.Mock).mockReset !== 'function') continue;
     (fn as jest.Mock).mockReset();
     (fn as jest.Mock).mockResolvedValue(null);
   }
@@ -144,7 +157,11 @@ export function resetApi(): void {
  * be overwritten by the default pass on the next call.
  */
 export function givenApiFailure(name: keyof typeof openrouter, error: unknown): void {
-  (mockedOpenrouter[name] as unknown as jest.Mock).mockRejectedValue(error);
+  const fn = mockedOpenrouter[name] as unknown;
+  if (typeof fn !== 'function') {
+    throw new Error(`"${String(name)}" is not an API function, so it cannot be made to fail`);
+  }
+  (fn as jest.Mock).mockRejectedValue(error);
 }
 
 export { mockedOpenrouter };
@@ -152,21 +169,60 @@ export { mockedOpenrouter };
 export { render, waitFor };
 
 /**
+ * Every API function starts each test resolving `null`, whatever the test did
+ * before it.
+ *
+ * This used to be a convention — each suite remembered to call `resetApi()` in
+ * its own `beforeEach` — and a convention is exactly what a screen test that
+ * "usually passes" gets wrong once. A suite that forgets inherits the previous
+ * test's fixtures, and the visible symptom is a render that is confidently
+ * full of data it was never given, which is the failure mode this harness
+ * exists to make impossible.
+ *
+ * Registered at module scope, so it is queued **before** any `beforeEach` in a
+ * file that imports this module: the reset runs first and the suite's own
+ * `beforeEach` layers its fixtures on top, which is the order the helpers were
+ * already written for. Suites that still call `resetApi()` themselves are
+ * unaffected — it is idempotent.
+ *
+ * `clearAllMocks` also clears the expo-router stub's call history, so a "did
+ * this press navigate?" assertion cannot pass on the previous test's push.
+ */
+beforeEach(() => {
+  resetApi();
+  // Route params are per-test state too: a `key/[hash]` test that leaves a hash
+  // behind would answer the *next* test's render with the wrong record.
+  setSearchParams({});
+});
+
+/**
  * expo-router, stubbed once for every screen test.
  *
- * Placed here rather than repeated per file because the surface a screen
- * touches is small and stable — `Stack.Screen` for a header title, and the
- * navigation hooks for a push — and a per-file mock is where the third
- * hand-rolled variant of `useRouter` goes to be forgotten. `router` is a live
- * object, so a test can assert on where a press navigated.
+ * The stub itself is registered in `jest.setup.ts`, because a `jest.mock`
+ * factory is only hoisted above imports in a setup file. This re-export is how
+ * a test reaches the **same** router object the screens get from
+ * `useRouter()`, so "did this press navigate?" is answerable.
+ *
+ * It used to be a hand-built object of `jest.fn()`s declared in this file. It
+ * read as "the router" and was not: a press navigated through the mock's
+ * router while the assertion watched this one, so the answer was always a
+ * confident *no*. Importing the real stub removes the second object.
  */
-export const routerMock = {
-  push: jest.fn(),
-  back: jest.fn(),
-  replace: jest.fn(),
-  dismiss: jest.fn(),
-  canGoBack: jest.fn(() => true),
-};
+export { router as routerMock } from 'expo-router';
+
+/**
+ * Sets the params the next render sees from `useLocalSearchParams()`.
+ *
+ * Route params are how a detail screen knows *which* record it is showing, so a
+ * test of one has to be able to answer them. Registered in `jest.setup.ts`
+ * beside the expo-router stub (see the note there) and re-exported here so a
+ * test never reaches into the stub's internals.
+ *
+ * The default is `{}` and each call replaces the whole object rather than
+ * merging, because a leftover param from the previous test is exactly the kind
+ * of fixture leak this harness exists to prevent.
+ */
+export { setSearchParams } from './routerParams';
 
 /**
  * Flips a `Switch` to `next` and lets the change commit.

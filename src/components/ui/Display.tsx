@@ -12,9 +12,9 @@
 import React from 'react';
 import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { deltaRamp, type Theme } from '../../theme/tokens';
+import { type Theme } from '../../theme/tokens';
 import { useTheme } from '../../theme/ThemeProvider';
-import { formatMoney, formatPercent } from '../../lib/format/numbers';
+import { formatExact, formatMoney, formatPercent } from '../../lib/format/numbers';
 import { Surface } from './GlassSurface';
 import { Text, type TextTone } from './Text';
 
@@ -134,6 +134,26 @@ export interface ProgressMeterProps {
   /** Announced name for the track. Defaults to the caption, else "Progress". */
   accessibilityLabel?: string;
   style?: StyleProp<ViewStyle>;
+}
+
+/**
+ * The tone a consumption meter uses for a fraction of a cap.
+ *
+ * One function rather than a copy per screen: Keys, the key detail screen and
+ * the Overview each carried their own threshold pair, and they had already
+ * drifted — 0.75 on two of them and 0.70 on the third, so the same four-fifths
+ * consumed key rendered amber on one screen and neutral on the one next to it.
+ * A severity rule that exists in three copies is a rule that will disagree with
+ * itself.
+ *
+ * `null` — no cap, or a cap whose consumption is unknown — is neutral rather
+ * than alarming: an unknown quantity is not a nearly-exhausted one.
+ */
+export function consumptionTone(used: number | null): 'accent' | 'warning' | 'danger' {
+  if (used === null) return 'accent';
+  if (used >= 0.9) return 'danger';
+  if (used >= 0.75) return 'warning';
+  return 'accent';
 }
 
 export function ProgressMeter({
@@ -311,7 +331,13 @@ export function MoneyDisplay({
     <View style={align === 'center' ? styles.centered : undefined}>
       <Text
         variant="display"
-        accessibilityLabel={`${formatMoney(amount, { bare: false, withUnit: true })}`}
+        // The *exact* figure, not the displayed one. Above a thousand the hero
+        // is compact (`$1.28K`), which is §6.5's table and is the right width
+        // for a 34 pt number — and the one place a figure is allowed to be
+        // rounded is the place a screen reader would otherwise be told the
+        // rounded value as though it were the balance. `formatExact` is the
+        // always-precise mode the same table defines for exactly this.
+        accessibilityLabel={`${formatExact(amount, { bare: false, withUnit: true })}`}
       >
         {formatMoney(amount)}
       </Text>
@@ -371,14 +397,20 @@ const styles = StyleSheet.create({
 });
 
 /**
- * Picks a delta colour from the *documented* diverging ramp.
+ * The colour of a change figure: better, worse, or too small to judge.
  *
- * This used to return `theme.colors.success`/`danger` and read the ramp only
- * for its neutral, so the ramp the tokens file documents never reached a
- * pixel and the two were free to drift.
+ * §6.3: "`success`/`danger` double as delta-up/delta-down **text**", and "never
+ * colour alone" — every `Delta` ships an arrow and a signed percentage, so the
+ * colour is redundant encoding rather than the only channel.
+ *
+ * Read from the theme, not from a ramp table beside it. A hand-copied ramp is a
+ * second palette that no theme change reaches and every theme change can leave
+ * behind; this module used to hold one whose comment described amber and blue
+ * values that were never shipped. The semantic tokens themselves clear 4.5:1 on
+ * every surface a delta can land on, including `surfacePressed` (dark success
+ * 9.21, danger 6.23; light success 4.68, danger 4.91).
  */
 export function deltaColor(theme: Theme, good: boolean | null): string {
-  const ramp = deltaRamp[theme.name];
-  if (good === null) return ramp.neutral;
-  return good ? ramp.positive : ramp.negative;
+  if (good === null) return theme.colors.textTertiary;
+  return good ? theme.colors.success : theme.colors.danger;
 }

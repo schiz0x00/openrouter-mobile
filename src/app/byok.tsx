@@ -47,13 +47,14 @@ import {
 import { useQuery } from '@tanstack/react-query';
 
 import { Icon } from '../components/ui/Icon';
+import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
   Chip,
   EmptyState,
   ErrorState,
-  GatedState,
   ListRow,
+  Notice,
   Screen,
   Section,
   SectionHeader,
@@ -69,7 +70,6 @@ import {
   useUpdateByokCredential,
   useWorkspaces,
 } from '../hooks/queries';
-import { MANAGEMENT_KEYS_URL } from '../lib/api/capabilities';
 import { fetchProviders } from '../lib/api/openrouter';
 import type { ApiError } from '../lib/api/errors';
 import type { ByokCredential, Provider } from '../lib/api/schemas';
@@ -223,38 +223,6 @@ function allowlistCaption(credential: ByokCredential): string {
 }
 
 /* --------------------------------------------------------------- notice -- */
-
-function Notice({
-  tone,
-  title,
-  body,
-}: {
-  tone: 'warning' | 'info' | 'danger';
-  title: string;
-  body: string;
-}) {
-  const theme = useTheme();
-  const color =
-    tone === 'warning'
-      ? theme.colors.warning
-      : tone === 'danger'
-        ? theme.colors.danger
-        : theme.colors.info;
-
-  return (
-    <Surface level="base" padding={theme.spacing.md} style={{ gap: theme.spacing.xs }}>
-      <View style={styles.noticeHeader}>
-        <Icon name={tone === 'info' ? 'info' : 'warning'} size={16} color={color} />
-        <Text variant="captionStrong" style={{ color, flexShrink: 1 }}>
-          {title}
-        </Text>
-      </View>
-      <Text variant="caption" tone="secondary">
-        {body}
-      </Text>
-    </Surface>
-  );
-}
 
 /* ------------------------------------------------------------ filter pill -- */
 
@@ -1124,6 +1092,21 @@ export default function ByokScreen() {
     });
   }, [pendingDelete, remove]);
 
+  /**
+   * Opening the confirmation clears the previous attempt first.
+   *
+   * The mutation object outlives the sheet, so without this a failure from a
+   * credential the user already gave up on reappeared above the *next* one's
+   * confirmation — an error about a different row, read as this row's.
+   */
+  const confirmDelete = useCallback(
+    (credential: ByokCredential) => {
+      remove.reset();
+      setPendingDelete(credential);
+    },
+    [remove]
+  );
+
   if (!canManage) {
     return (
       <Screen testID="byok-screen">
@@ -1134,16 +1117,23 @@ export default function ByokScreen() {
           Bring-your-own-key credentials are part of the account-admin surface, which only a
           Management key can reach.
         </Text>
-        <GatedState
-          capability="keys.manage"
-          onRequestManagementKey={() => void Linking.openURL(MANAGEMENT_KEYS_URL)}
-        />
+        <ManagementGate capability="byok.manage" />
       </Screen>
     );
   }
 
+  /**
+   * The header count is the *page* the hook asked for, and `/byok` reports how
+   * many credentials the account actually has. Printing the page as the total
+   * ("12 credentials" for an account with 40) is a quiet understatement of the
+   * same list the reader is about to scroll; when the two disagree the header
+   * says so instead.
+   */
+  const totalCredentials = query.data?.totalCount ?? null;
   const headerSummary = [
-    `${all.length} ${all.length === 1 ? 'credential' : 'credentials'}`,
+    totalCredentials !== null && totalCredentials > all.length
+      ? `${all.length} of ${totalCredentials} credentials`
+      : `${all.length} ${all.length === 1 ? 'credential' : 'credentials'}`,
     presentProviders.length > 0
       ? `${presentProviders.length} ${presentProviders.length === 1 ? 'provider' : 'providers'}`
       : null,
@@ -1267,7 +1257,7 @@ export default function ByokScreen() {
               workspaces={workspaceNames}
               busy={update.isPending || remove.isPending}
               onToggleDisabled={() => handleToggleDisabled(credential)}
-              onDelete={() => setPendingDelete(credential)}
+              onDelete={() => confirmDelete(credential)}
             />
           ))}
         </Section>
@@ -1343,7 +1333,6 @@ function unrestrictTitle(count: number): string {
 }
 
 const styles = StyleSheet.create({
-  noticeHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   pill: { justifyContent: 'center' },
   filterRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 8 },
   toggleRow: { flexDirection: 'row', alignItems: 'center' },

@@ -28,12 +28,12 @@ import React, { useMemo } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
+import { ManagementGate } from '../components/ManagementGate';
 import {
   Avatar,
   Button,
   EmptyState,
   ErrorState,
-  GatedState,
   ListRow,
   Screen,
   Section,
@@ -182,10 +182,7 @@ export default function MembersScreen() {
     return (
       <Screen testID="members-screen">
         <Stack.Screen options={{ title: 'Members' }} />
-        <GatedState
-          capability="organization.members"
-          onRequestManagementKey={() => router.push('/connect')}
-        />
+        <ManagementGate capability="organization.members" />
       </Screen>
     );
   }

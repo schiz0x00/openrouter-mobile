@@ -263,6 +263,18 @@ export function TimeSeriesChart({
     [timestamps.length, plotWidth]
   );
 
+  /**
+   * The zero line is drawn as its own rule in the `baseline` ink, not as the
+   * bottom-most gridline.
+   *
+   * `niceTicks` over a `[0, max]` domain always starts at 0, so the zero line
+   * *was* the first gridline — and a gridline is the quietest ink in the
+   * chart. The floor of the plot is the one horizontal rule a reader uses to
+   * judge every other value against ("is that bar a lot or a little?"), and
+   * §6.4 gives it its own token for exactly that reason.
+   */
+  const gridTicks = useMemo(() => geometry.ticks.filter((t) => t !== 0), [geometry.ticks]);
+
   const a11y = useMemo(() => {
     if (accessibilityLabel) return accessibilityLabel;
     if (timestamps.length === 0) return 'No data in this period';
@@ -329,22 +341,28 @@ export function TimeSeriesChart({
               {/* Horizontal gridlines only — vertical ones on a dense time
                   axis are pure noise. Each is labelled: an unlabelled gridline
                   advertises a scale the reader cannot read a single value off,
-                  which is the difference between a chart and decoration. */}
-              {showAxis
-                ? geometry.ticks.map((t) => (
+                  which is the difference between a chart and decoration. Zero
+                  is excluded — it gets the baseline rule below.
+
+                  Gated on `hasData`, because the domain is `[0, maxValue || 1]`
+                  and the `|| 1` is a divide-by-zero guard, not a scale: an
+                  all-zero series drew "$0.50" and "$1.00" gridlines beside an
+                  empty plot, inventing a range the account never spent in. */}
+              {showAxis && hasData
+                ? gridTicks.map((t) => (
                     <React.Fragment key={`grid-${t}`}>
                       <Line
                         x1={PADDING_LEFT}
                         x2={PADDING_LEFT + plotWidth}
                         y1={yScale(t)}
                         y2={yScale(t)}
-                        stroke={theme.colors.separator}
+                        stroke={theme.chart.gridline}
                         strokeWidth={1}
                       />
                       <SvgText
                         x={AXIS_WIDTH - 4}
                         y={yScale(t) + 4}
-                        fill={theme.colors.textTertiary}
+                        fill={theme.chart.axisLabel}
                         fontSize={11}
                         textAnchor="end"
                       >
@@ -354,24 +372,31 @@ export function TimeSeriesChart({
                   ))
                 : null}
 
-              {!hasData ? (
-                <Line
-                  x1={PADDING_LEFT}
-                  x2={PADDING_LEFT + plotWidth}
-                  y1={geometry.baseline}
-                  y2={geometry.baseline}
-                  stroke={theme.colors.separator}
-                  strokeWidth={1}
-                />
-              ) : null}
+              {/* The zero / baseline rule. Drawn whether or not there is data:
+                  with data it is the floor every value is read against, and
+                  without data it is the only thing in the plot. */}
+              <Line
+                x1={PADDING_LEFT}
+                x2={PADDING_LEFT + plotWidth}
+                y1={geometry.baseline}
+                y2={geometry.baseline}
+                stroke={theme.chart.baseline}
+                strokeWidth={1}
+              />
 
               {scrubbable && timestamps.length > 1 ? (
                 <>
+                  {/* §6.4's crosshair: the text ink at 40 % (dark) / 24 %
+                      (light), not at full strength. At full strength it reads
+                      as a data mark and competes with the series it is
+                      measuring; the fade on `opacity` is the scrub's own
+                      appear/disappear, and it is separate from this alpha. */}
                   <AnimatedRect
                     y={PADDING_TOP}
                     width={1}
                     height={plotHeight}
-                    fill={theme.colors.textSecondary}
+                    fill={theme.chart.crosshair}
+                    fillOpacity={theme.chart.crosshairOpacity}
                     animatedProps={crosshairProps}
                   />
                   <AnimatedCircle r={5} fill={accent} animatedProps={handleProps} />

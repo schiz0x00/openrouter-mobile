@@ -26,6 +26,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { ApiError, toApiError } from '../lib/api/errors';
+import { useAppVisibilityStore } from '../state/appVisibility';
 import { setQueryClient, useCredentialStore } from '../state/credential';
 import { ThemeProvider, useTheme } from '../theme/ThemeProvider';
 
@@ -57,6 +58,11 @@ function createQueryClient(): QueryClient {
           if (apiError.kind === 'parse') return false;
           // A cancellation is not a failure to retry, at all, ever.
           if (apiError.kind === 'cancelled') return false;
+          // A deadline that ran out was already spent. The inner client refuses
+          // to replay a timeout — replaying it here puts another `timeoutMs` in
+          // front of the user, so a stalled network reads as a minute of
+          // spinner instead of one honest deadline and a retry button.
+          if (apiError.kind === 'timeout') return false;
           // …and neither is a rate limit the server has already told us to
           // wait out. The inner client decided not to replay inside the named
           // window; replaying it one layer up would recreate exactly the
@@ -78,6 +84,7 @@ function createQueryClient(): QueryClient {
 function RootNavigator() {
   const theme = useTheme();
   const hydrate = useCredentialStore((s) => s.hydrate);
+  const hydrateAppVisibility = useAppVisibilityStore((s) => s.hydrate);
   useForegroundVerification();
 
   useEffect(() => {
@@ -90,6 +97,15 @@ function RootNavigator() {
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
+
+  // Read once, before any screen can send a request. The preference lives in
+  // app storage and is pushed into the API client by the store, so a session
+  // that started with the toggle on must send `X-OpenRouter-App-Visibility:
+  // hidden` from its *first* request — not from the first request after the
+  // user opens Settings.
+  useEffect(() => {
+    void hydrateAppVisibility();
+  }, [hydrateAppVisibility]);
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.background }}>

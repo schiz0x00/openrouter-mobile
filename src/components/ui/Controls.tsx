@@ -204,28 +204,39 @@ export function Segmented<T extends string>({
             }}
             disabled={disabled}
             accessibilityRole="tab"
-            accessibilityState={{ selected }}
+            // `selected` *and* `disabled`. The disabled flag was missing, so a
+            // greyed-out range picker announced four live tabs and a
+            // screen-reader user could not tell it was inert.
+            accessibilityState={{ selected, disabled }}
             accessibilityLabel={option.label}
-            style={{
-              flex: 1,
-              // 44pt, the house minimum for every interactive control. This is
-              // the app's primary range picker, so a 32pt segment means a user
-              // aiming at "30d" has a good chance of landing on a neighbour and
-              // silently re-querying a different window. `minHeight` rather
-              // than `height` so a longer label or a larger Dynamic Type
-              // setting grows the target instead of clipping it.
-              //
-              // `hitSlop` would *not* work here: a Pressable's touch area never
-              // extends past its parent, and the track is only 36pt tall, so a
-              // vertical hitSlop would be clipped back to the track.
-              minHeight: 44,
-              alignItems: 'center',
-              justifyContent: 'center',
-              borderRadius: theme.radius.xs,
-              backgroundColor: selected ? theme.colors.surfaceElevated : 'transparent',
-              borderWidth: selected ? theme.hairline : 0,
-              borderColor: theme.colors.border,
-            }}
+            style={({ pressed }) => [
+              {
+                flex: 1,
+                // 44pt, the house minimum for every interactive control. This is
+                // the app's primary range picker, so a 32pt segment means a user
+                // aiming at "30d" has a good chance of landing on a neighbour and
+                // silently re-querying a different window. `minHeight` rather
+                // than `height` so a longer label or a larger Dynamic Type
+                // setting grows the target instead of clipping it.
+                //
+                // `hitSlop` would *not* work here: a Pressable's touch area never
+                // extends past its parent, and the track is only 36pt tall, so a
+                // vertical hitSlop would be clipped back to the track.
+                minHeight: 44,
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderRadius: theme.radius.xs,
+                backgroundColor: selected ? theme.colors.surfaceElevated : 'transparent',
+                borderWidth: selected ? theme.hairline : 0,
+                borderColor: theme.colors.border,
+              },
+              // Pressed feedback was missing entirely: the four segments gave
+              // no sign a tap landed until the selection moved, which on a
+              // control that re-queries a whole screen felt like it had
+              // swallowed the press. Opacity rather than a fill, so the
+              // press does not also change which segment reads as selected.
+              pressed && !disabled ? { opacity: 0.6 } : null,
+            ]}
           >
             <Text
               variant="caption"

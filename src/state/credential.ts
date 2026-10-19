@@ -64,6 +64,17 @@ function superseded(mine: number): boolean {
 }
 
 /**
+ * Connects in flight right now.
+ *
+ * `connect` is the only operation the *user* initiates with a value they typed;
+ * everything else is the app checking on their behalf. A `verify()` that
+ * started while a connect is probing must not claim the supersession token —
+ * `verify` would win the token race, probe the key being *replaced*, and leave
+ * the user's paste a silent no-op that the Connect screen reports as a success.
+ */
+let connectsInFlight = 0;
+
+/**
  * Drops every cached response.
  *
  * Cancelling first is not belt-and-braces, it is the point: `clear()` drops
@@ -104,6 +115,20 @@ interface CredentialState {
   /** Epoch ms of the last successful `GET /api/v1/key`. */
   lastVerifiedAt: number | null;
 
+  /**
+   * A `verify()` is in flight against an **already-connected** credential.
+   *
+   * This exists so a re-verify can have a progress affordance without moving
+   * `status`. `status` is the gate every screen reads (`useIsConnected`), so
+   * using it to mean "busy" made a foreground re-check blank the whole app for
+   * the length of the probe — up to the full 20s deadline, on a key that was
+   * working a moment earlier. Spec §5.3: *never blank a screen*.
+   *
+   * `false` for the first check after launch, where `'checking'` is the honest
+   * status and there is nothing on screen to preserve.
+   */
+  isRevalidating: boolean;
+
   /** True when the key is held in memory only (web), not the keychain. */
   ephemeral: boolean;
 
@@ -127,13 +152,20 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
   profile: null,
   error: null,
   lastVerifiedAt: null,
+  isRevalidating: false,
   ephemeral: isEphemeralStorage(),
   epoch: 0,
 
   hydrate: async () => {
+    const mine = claimEpoch();
     const [secret, profile] = await Promise.all([loadCredential(), loadProfile()]);
+    // A connect or disconnect was claimed while the vault was being read. That
+    // newer operation owns the store: finishing here would either overwrite its
+    // state or — because `verify()` claims a fresh token — silently supersede a
+    // connect the user is still waiting on, throwing away the key they pasted.
+    if (superseded(mine)) return;
     if (!secret) {
-      set({ status: 'disconnected', profile: null });
+      set({ status: 'disconnected', profile: null, isRevalidating: false });
       return;
     }
     set({ status: 'checking', profile });
@@ -142,11 +174,12 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
 
   connect: async (secret) => {
     const mine = claimEpoch();
+    connectsInFlight += 1;
     // Captured *before* line below overwrites the status. A rejected candidate
     // must not disown a working credential that is still in the keychain.
     const previousStatus = get().status;
     const hadConnection = get().profile !== null;
-    set({ status: 'checking', error: null });
+    set({ status: 'checking', error: null, isRevalidating: false });
     try {
       // Verify *before* persisting, so a typo never lands in the keychain.
       const info = await probeKey(secret);
@@ -161,6 +194,14 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       // *old* key may land in the cache after this point and be served to the
       // new one. The new key is written after the cache is empty.
       await dropAccountCache();
+      // Checked *again* here, and this is not redundant. `dropAccountCache()`
+      // awaits, and a disconnect that landed during it has already cleared the
+      // vault; issuing the save now would write the key straight back into the
+      // Keychain after a sign-out that reported success — the credential would
+      // still be there at the next launch. The vault queues writes behind the
+      // disconnect's delete, so once this check passes, the save is ordered
+      // after everything requested before it and cannot be overtaken.
+      if (superseded(mine)) return;
       await saveCredential(secret, profile);
       if (superseded(mine)) return;
       set({
@@ -184,16 +225,32 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         set({ status: 'invalid', profile: null, error, lastVerifiedAt: null });
       }
       throw error;
+    } finally {
+      connectsInFlight -= 1;
     }
   },
 
   verify: async () => {
     if (get().status === 'disconnected') return;
+    // An explicit connect owns the credential right now. Probing the *stored*
+    // one would at best report on a key the user is leaving, and at worst
+    // claim the newest supersession token and turn the paste they are still
+    // waiting on into a silent no-op. There is nothing here to verify while the
+    // credential is being replaced.
+    if (connectsInFlight > 0) return;
     // Claimed here, not only in the failure branch, so two overlapping
     // verifies cannot interleave either. The later one wins, which is what a
     // user pulling to refresh twice means.
     const mine = claimEpoch();
-    set({ status: 'checking' });
+    // A credential that is already connected has a screen full of *its* data
+    // behind the gate. Moving `status` to `'checking'` to record "busy" takes
+    // every gated route out of its connected state for the length of the probe
+    // — and the probe has a 20s deadline, so a slow network blanks the app for
+    // 20 seconds to re-confirm a key that was working. `isRevalidating` carries
+    // the "busy" without the blank; only a first check with nothing on screen
+    // to preserve still reports `'checking'`.
+    const revalidating = get().status === 'connected';
+    set(revalidating ? { isRevalidating: true } : { status: 'checking' });
     try {
       const secret = await loadCredential();
       if (superseded(mine)) return;
@@ -220,13 +277,24 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       const error = toApiError(err);
       if (superseded(mine)) return;
       // A rejected key is terminal: clear it so the app does not keep
-      // presenting screens it can no longer load.
+      // presenting screens it can no longer load. It is the *only* outcome
+      // that revokes the credential — a transport failure leaves a working key
+      // alone, because a user on a train should not lose their session to a
+      // tunnel.
       if (error.isAuthFailure) {
-        // Guarded above: a 401 for a *superseded* key must never delete a key
-        // the user connected in the meantime.
+        // Ownership was checked immediately above, and nothing has awaited
+        // since — so the delete is still ours to request. The vault's mutation
+        // queue then makes it safe if that changes while the delete is in
+        // flight: a connect that lands afterwards requests its save *after*
+        // this clear, and the last-requested mutation is the one applied.
         await clearCredential();
         if (superseded(mine)) return;
         await dropAccountCache();
+        // `dropAccountCache()` awaits, so ownership is re-checked once more
+        // before the store is written. Without this, a connect claimed while
+        // the cache was being torn down would be described as 'invalid' by a
+        // verify that no longer owns the credential.
+        if (superseded(mine)) return;
         set({
           status: 'invalid',
           profile: null,
@@ -237,9 +305,17 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       } else {
         // 'invalid' rather than a 'checking' no screen renders: without a
         // profile there is nothing to show, and leaving the status at
-        // 'checking' is a skeleton that never resolves.
+        // 'checking' is a skeleton that never resolves. With a profile, the
+        // credential is still connected — the probe simply did not complete —
+        // so the status stays where it was and only the error surfaces.
         set({ status: get().profile ? 'connected' : 'invalid', error });
       }
+    } finally {
+      // Only when this call still owns the store. A superseded verify that
+      // cleared the flag would switch off the spinner belonging to the verify
+      // that replaced it, which is the one case where leaving it set would be
+      // worse than clearing it here.
+      if (!superseded(mine)) set({ isRevalidating: false });
     }
   },
 
@@ -254,6 +330,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       status: 'disconnected',
       profile: null,
       error: null,
+      isRevalidating: false,
       epoch: get().epoch + 1,
       lastVerifiedAt: null,
     });
@@ -325,6 +402,18 @@ export function useCredentialTier(): CredentialTier | null {
 
 export function useIsConnected(): boolean {
   return useCredentialStore((s) => s.status === 'connected');
+}
+
+/**
+ * Whether a background re-verification of the connected credential is running.
+ *
+ * The progress affordance a screen shows instead of going blank. Separate from
+ * `status` precisely because it must not *be* `status`: every gated route reads
+ * `useIsConnected`, so a "busy" flag on `status` takes the whole app's data out
+ * of view for the length of a probe that has a 20-second deadline.
+ */
+export function useIsRevalidating(): boolean {
+  return useCredentialStore((s) => s.isRevalidating);
 }
 
 /** Whether the current credential unlocks a capability. */

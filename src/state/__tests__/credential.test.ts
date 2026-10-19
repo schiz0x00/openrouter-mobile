@@ -11,6 +11,7 @@
 
 import { useCredentialStore, setQueryClient } from '../credential';
 import type { ApiError } from '../../lib/api/errors';
+import * as SecureStore from 'expo-secure-store';
 import { clearCredential, loadCredential, saveCredential } from '../../lib/storage/vault';
 
 const KEY_A = 'sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -18,6 +19,14 @@ const KEY_B = 'sk-or-v1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
 const PROFILE_A = { label: 'sk-or-v1-aaaa…aaaa', tier: 'regular' as const, userId: 'user-a' };
 const PROFILE_B = { label: 'sk-or-v1-bbbb…bbbb', tier: 'management' as const, userId: 'user-b' };
+
+function defer<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
 
 interface Probe {
   auth: string | null;
@@ -79,6 +88,7 @@ beforeEach(async () => {
     profile: null,
     error: null,
     lastVerifiedAt: null,
+    isRevalidating: false,
     epoch: 0,
   });
   await clearCredential();
@@ -259,6 +269,118 @@ describe('the cache does not outlive the credential that filled it', () => {
 
     await useCredentialStore.getState().disconnect();
     expect(useCredentialStore.getState().epoch).toBeGreaterThan(before + 1);
+  });
+});
+
+describe('epoch: the app checking on its own never swallows a connect', () => {
+  it('lets a connect stand when the launch hydration resolves after it', async () => {
+    const route = stubKeyRoute();
+    // The launch keychain read is held open, so the paste can land first.
+    const read = defer<string | null>();
+    (SecureStore.getItemAsync as jest.Mock).mockImplementationOnce(() => read.promise);
+
+    const hydrating = useCredentialStore.getState().hydrate();
+
+    const connecting = useCredentialStore.getState().connect(KEY_B);
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: PROFILE_B.label, is_management_key: true, creator_user_id: 'user-b' },
+      })
+    );
+    await connecting;
+    expect(useCredentialStore.getState().profile?.userId).toBe('user-b');
+
+    // The launch read — which saw an empty keychain, because that is what was
+    // there when it started — finally answers. Acting on it would move the
+    // store back to 'checking' under a profile from the previous session, and
+    // its follow-up verification would probe a credential the user has
+    // replaced.
+    read.resolve(null);
+    await route.settle();
+    expect(useCredentialStore.getState().status).toBe('connected');
+    expect(useCredentialStore.getState().profile?.userId).toBe('user-b');
+
+    // Leave no probe unaccounted for.
+    route.drain().forEach((probe) => probe.succeed({ data: { label: PROFILE_B.label } }));
+    await hydrating;
+  });
+
+  it('does not let a foreground verify supersede a paste still in flight', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, epoch: 1 });
+
+    const connecting = useCredentialStore.getState().connect(KEY_B);
+    await route.settle();
+
+    // The app comes back to the foreground while the paste is being probed.
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    // Exactly one request is in flight, and it is the user's. A verify that
+    // claimed the newest token here would probe A, win the race, and leave the
+    // paste looking like it succeeded while A stayed in the vault.
+    expect(route.peek()).toHaveLength(1);
+    await verifying;
+
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: PROFILE_B.label, is_management_key: true, creator_user_id: 'user-b' },
+      })
+    );
+    await connecting;
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('connected');
+    expect(state.profile?.userId).toBe('user-b');
+    expect(await loadCredential()).toBe(KEY_B);
+  });
+
+  it('does not stamp the store invalid after a connect won the cache teardown', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, epoch: 1 });
+
+    // A 401 on A tears the account cache down; hold that teardown open so a
+    // connect can land inside it.
+    const cacheWork = defer<void>();
+    let cacheCalls = 0;
+    setQueryClient({
+      cancelQueries: async () => {
+        cacheCalls += 1;
+        if (cacheCalls === 1) await cacheWork.promise;
+        return 0;
+      },
+      clear: () => undefined,
+    });
+
+    const verifyingA = useCredentialStore.getState().verify();
+    await route.settle();
+    const [probeA] = route.drain();
+    expect(probeA).toBeDefined();
+    probeA?.rejectWith401();
+    await route.settle();
+
+    const connectingB = useCredentialStore.getState().connect(KEY_B);
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: PROFILE_B.label, is_management_key: true, creator_user_id: 'user-b' },
+      })
+    );
+    await connectingB;
+    expect(useCredentialStore.getState().profile?.userId).toBe('user-b');
+
+    cacheWork.resolve();
+    await verifyingA;
+
+    // Without the ownership check after the teardown, the late 401 writes
+    // 'invalid' and a null profile over the connect that just succeeded — with
+    // B's key still in the vault.
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('connected');
+    expect(state.profile?.userId).toBe('user-b');
+    expect(await loadCredential()).toBe(KEY_B);
   });
 });
 

@@ -20,13 +20,14 @@ import { useQueryClient } from '@tanstack/react-query';
 import Constants from 'expo-constants';
 import { router } from 'expo-router';
 import React, { useCallback, useState } from 'react';
-import { Linking, Platform, View } from 'react-native';
+import { Linking, Platform, Switch, View } from 'react-native';
 
 import {
   Button,
   Chip,
   ErrorState,
   ListRow,
+  Notice,
   Screen,
   Section,
   SectionHeader,
@@ -37,7 +38,16 @@ import {
   type TextTone,
 } from '../../components/ui';
 import { Icon } from '../../components/ui/Icon';
-import { KEYS_URL, MANAGEMENT_KEYS_URL, can, type Capability } from '../../lib/api/capabilities';
+import {
+  CREDITS_URL,
+  KEYS_URL,
+  MANAGEMENT_KEYS_URL,
+  NOTIFICATIONS_URL,
+  PRIVACY_SETTINGS_URL,
+  can,
+  type Capability,
+} from '../../lib/api/capabilities';
+import { ATTRIBUTION_HEADERS } from '../../lib/api/client';
 import { ApiError } from '../../lib/api/errors';
 import { formatLastUpdated } from '../../lib/format/dates';
 import {
@@ -49,7 +59,8 @@ import {
 } from '../../lib/legal';
 import { clearAllLocalData, type ClearAllResult } from '../../lib/storage/clearAll';
 import { isEphemeralStorage, type CredentialTier } from '../../lib/storage/vault';
-import { useCan, useCredentialStore } from '../../state/credential';
+import { useAppVisibility } from '../../state/appVisibility';
+import { useCan, useCredentialStore, useIsRevalidating } from '../../state/credential';
 import {
   haptics,
   useTheme,
@@ -128,6 +139,7 @@ const DISCONNECTED_ERROR = new ApiError({
 export default function SettingsScreen() {
   const theme = useTheme();
   const [preference, setPreference] = useThemePreference();
+  const [hiddenFromMarketplace, setHiddenFromMarketplace] = useAppVisibility();
   const queryClient = useQueryClient();
 
   const status = useCredentialStore((s) => s.status);
@@ -155,6 +167,17 @@ export default function SettingsScreen() {
 
   const tier: CredentialTier | null = profile?.tier ?? null;
   const checking = status === 'checking';
+  /**
+   * A re-verify of an already-connected key deliberately keeps `status` at
+   * `'connected'` — moving it to `'checking'` would pull every gated route out
+   * of its connected state for the length of a 20-second probe. `isRevalidating`
+   * is then the *only* observable that says a probe is running, and nothing
+   * read it: "Verify now" and the pull-to-refresh control sat idle through it,
+   * so the press looked ignored and invited a second one. The probe is not
+   * cancellable, so a spinner is the honest answer here.
+   */
+  const revalidating = useIsRevalidating();
+  const verifying = checking || revalidating;
 
   /** Re-verifies the credential and drops every cached response in the app. */
   const refresh = useCallback(async () => {
@@ -220,6 +243,11 @@ export default function SettingsScreen() {
       }
       // Theme is the app's own default, not account data. Reset either way.
       setPreference('system');
+      // Same for the marketplace-visibility preference: it is this app's own
+      // setting, it just went from storage, and leaving it applied in memory
+      // would keep sending a header derived from a value the user was told had
+      // been deleted.
+      setHiddenFromMarketplace(false);
       if (result.ok) {
         setConfirmingDelete(false);
         void haptics.success();
@@ -229,7 +257,7 @@ export default function SettingsScreen() {
     } finally {
       setDeleting(false);
     }
-  }, [queryClient, setPreference]);
+  }, [queryClient, setPreference, setHiddenFromMarketplace]);
 
   return (
     <Screen
@@ -237,7 +265,7 @@ export default function SettingsScreen() {
       onRefresh={() => {
         void refresh();
       }}
-      refreshing={checking && Boolean(profile)}
+      refreshing={verifying && Boolean(profile)}
     >
       {/* ------------------------------------------------------- account -- */}
       <Section gap={theme.spacing.md}>
@@ -371,12 +399,41 @@ export default function SettingsScreen() {
               onPress={() => {
                 void verify();
               }}
-              loading={checking}
-              disabled={checking}
+              loading={verifying}
+              disabled={verifying}
               block
               style={{ marginTop: theme.spacing.lg }}
               accessibilityHint="Re-checks the stored key against OpenRouter"
             />
+
+            {/*
+              §7.2's credential section, minus one thing: "add a Management
+              key". A regular key unlocks the inference half of the app and
+              nothing else, and the only route to the other half was a link to
+              openrouter.ai — which is where a key is *created*, not where this
+              app's stored key is replaced. `/connect` is the screen that holds
+              that flow and the tier warnings, and it already handles the
+              connected case ("connecting another key replaces the stored one").
+            */}
+            {profile.tier === 'regular' ? (
+              <View style={{ marginTop: theme.spacing.lg }}>
+                <Notice
+                  tone="warning"
+                  title="Account-wide analytics and key management"
+                  body="Those surfaces need a Management key. It is account-admin access — it can create, edit and delete every key on the account, including the one that would let you recover it — so create it with an expiry and a spend limit. It is kept in this device's keychain exactly like the key above, OpenRouter rejects it for inference, and uninstalling does not remove it on iOS."
+                />
+                <Button
+                  label="Add a Management key"
+                  variant="secondary"
+                  onPress={() => {
+                    router.push('/connect');
+                  }}
+                  block
+                  style={{ marginTop: theme.spacing.md }}
+                  accessibilityHint="Opens the connect screen, which explains both key types and warns what a Management key can do"
+                />
+              </View>
+            ) : null}
           </Surface>
         ) : null}
 
@@ -432,9 +489,90 @@ export default function SettingsScreen() {
         </Surface>
       </Section>
 
-      {/* ----------------------------------------------------------- data -- */}
+      {/* ---------------------------------------------------- attribution -- */}
+      {/*
+        Spec §7.2: "App attribution status (HTTP-Referer / X-OpenRouter-Title)
+        and the X-OpenRouter-App-Visibility: hidden toggle."
+
+        The toggle's copy is the whole point of the section, because the name
+        overstates the control. `hidden` is read by OpenRouter *only when the
+        request creates a brand-new app* `[auth-keys-oauth §9.4]`, so it can
+        create an app unlisted and can never un-hide one that is already
+        listed. Saying "hide my app" and leaving it at that would be a promise
+        the API does not make: a user who toggles it after connecting an
+        account has almost certainly already created the app with the first
+        request, and would believe they had disappeared from the rankings.
+
+        The two header values are printed verbatim from the client's own
+        constants rather than restated here, so the disclosure cannot drift
+        from the wire.
+      */}
       <Section gap={theme.spacing.md}>
-        <SectionHeader title="DATA" />
+        <SectionHeader title="ATTRIBUTION" />
+        <Surface padding={theme.spacing.lg}>
+          <Text variant="body">Sent with every request</Text>
+          <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
+            OpenRouter uses these two headers to attribute requests to this app in the public
+            rankings. They are cosmetic and client-controlled: they never affect what your key may
+            read, what you are charged, or who sees the request.
+          </Text>
+
+          <View style={{ marginTop: theme.spacing.md }}>
+            {Object.entries(ATTRIBUTION_HEADERS).map(([header, value]) => (
+              <ListRow
+                key={header}
+                title={header}
+                subtitle={value}
+                style={{ paddingHorizontal: 0, paddingVertical: 0, minHeight: 40 }}
+              />
+            ))}
+            <ListRow
+              title="X-OpenRouter-App-Visibility"
+              subtitle={hiddenFromMarketplace ? 'hidden' : 'not sent'}
+              style={{ paddingHorizontal: 0, paddingVertical: 0, minHeight: 40 }}
+            />
+          </View>
+
+          <View style={[styles.rule, { backgroundColor: theme.colors.separator }]} />
+
+          <View style={styles.toggleRow}>
+            <View style={styles.toggleText}>
+              <Text variant="bodyStrong">Create new apps unlisted</Text>
+              <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
+                Sends X-OpenRouter-App-Visibility: hidden, which OpenRouter reads only on the
+                request that creates a brand-new app. It cannot un-hide an app that already exists —
+                your app was likely created with your first request — and it changes nothing about
+                attribution or your own analytics.
+              </Text>
+            </View>
+            <Switch
+              value={hiddenFromMarketplace}
+              onValueChange={setHiddenFromMarketplace}
+              accessibilityLabel="Create new apps unlisted"
+              accessibilityHint="Sends the hidden app-visibility header on requests that create a new app"
+              trackColor={{ false: theme.colors.track, true: theme.colors.accent }}
+              thumbColor={theme.colors.surfaceElevated}
+              ios_backgroundColor={theme.colors.track}
+            />
+          </View>
+        </Surface>
+      </Section>
+
+      {/* ----------------------------------------------------------- data -- */}
+      {/*
+        §7.2 (Settings): "Data & privacy: retention posture, the
+        prompt/response disclosure, deep links to
+        openrouter.ai/settings/privacy, /settings/notifications,
+        /settings/credits."
+
+        The three URLs already lived in `capabilities.ts` as "§7.2's Settings
+        deep links" and nothing imported them, so the section was mandated copy
+        that had never been written. The disclosure is §4.4's sixth warning —
+        agreed to at first run, and repeated here because it is a standing fact
+        about every request, not a one-time consent.
+      */}
+      <Section gap={theme.spacing.md}>
+        <SectionHeader title="DATA & PRIVACY" />
         <Surface padding={theme.spacing.lg}>
           <ListRow
             title="Last verified"
@@ -448,7 +586,7 @@ export default function SettingsScreen() {
             onPress={() => {
               void refresh();
             }}
-            loading={checking && Boolean(profile)}
+            loading={verifying && Boolean(profile)}
             disabled={!profile}
             block
             style={{ marginTop: theme.spacing.md }}
@@ -464,6 +602,62 @@ export default function SettingsScreen() {
               live total.
             </Text>
           )}
+        </Surface>
+
+        <Surface padding={theme.spacing.lg}>
+          <Text variant="body">What OpenRouter keeps</Text>
+          <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
+            Prompts and responses go to OpenRouter and to the model provider your request is routed
+            to. OpenRouter keeps their content only when Input &amp; Output Logging was on for that
+            request — it is off by default, and a request that ran with it off left nothing to read
+            and nothing to backfill. Individual providers keep their own retention and training
+            policies, and some train on what they receive: that is between you and the provider, and
+            this app can neither see it nor change it.
+          </Text>
+
+          <View
+            style={[styles.rule, { backgroundColor: theme.colors.separator, marginVertical: 12 }]}
+          />
+
+          <Text variant="captionStrong" tone="tertiary">
+            Managed on the web, not by this app
+          </Text>
+          <Text variant="caption" tone="tertiary" style={{ marginTop: 4 }}>
+            The API has no route for these preferences, so this app can neither read nor change
+            them. Each row opens openrouter.ai in your browser.
+          </Text>
+          <View style={{ marginTop: theme.spacing.sm }}>
+            <ListRow
+              title="Prompt logging and privacy"
+              subtitle="openrouter.ai/settings/privacy"
+              navigates
+              onPress={() => {
+                void Linking.openURL(PRIVACY_SETTINGS_URL);
+              }}
+              style={{ paddingHorizontal: 0 }}
+              accessibilityHint="Opens openrouter.ai in your browser, where logging and privacy are managed"
+            />
+            <ListRow
+              title="Notifications"
+              subtitle="openrouter.ai/settings/notifications"
+              navigates
+              onPress={() => {
+                void Linking.openURL(NOTIFICATIONS_URL);
+              }}
+              style={{ paddingHorizontal: 0 }}
+              accessibilityHint="Opens openrouter.ai in your browser, where credit and key alerts are configured"
+            />
+            <ListRow
+              title="Credits and billing"
+              subtitle="openrouter.ai/settings/credits"
+              navigates
+              onPress={() => {
+                void Linking.openURL(CREDITS_URL);
+              }}
+              style={{ paddingHorizontal: 0 }}
+              accessibilityHint="Opens openrouter.ai in your browser; this app has no purchase flow"
+            />
+          </View>
         </Surface>
       </Section>
 
@@ -973,6 +1167,17 @@ const styles = {
   identityText: { flex: 1, marginLeft: 12, minWidth: 0 },
   rule: { height: 0.5, marginVertical: 16 },
   recommendHeader: { flexDirection: 'row', alignItems: 'center' },
+  // The switch sits at the trailing edge of a full-width row, and the copy is
+  // inset from it rather than running underneath: a thumb mid-drag overlapping
+  // the sentence it is explaining is the one thing a settings toggle must not
+  // do.
+  toggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  toggleText: { flex: 1 },
   confirmRow: { flexDirection: 'row', gap: 12, marginTop: 8 },
   confirmButton: { flex: 1 },
   aboutItem: { flexDirection: 'row', marginTop: 12 },

@@ -88,8 +88,12 @@ export function timeScale(
  */
 export function selectTickIndices(count: number, maxLabels: number): number[] {
   if (count <= 0) return [];
-  if (count <= maxLabels) return Array.from({ length: count }, (_, i) => i);
-  const stride = Math.ceil(count / maxLabels);
+  // Coerced to at least 1 and floored. A zero or negative budget divides to a
+  // non-positive stride, and `i += stride` with a negative stride never
+  // reaches `count` — the loop below would spin forever instead of returning.
+  const limit = Math.max(1, Math.floor(maxLabels));
+  if (count <= limit) return Array.from({ length: count }, (_, i) => i);
+  const stride = Math.ceil(count / limit);
   const out: number[] = [];
   for (let i = 0; i < count; i += stride) out.push(i);
   const last = count - 1;

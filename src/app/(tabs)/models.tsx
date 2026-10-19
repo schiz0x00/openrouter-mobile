@@ -219,10 +219,25 @@ export default function ModelsScreen() {
   );
 
   const totalCount = models?.length ?? 0;
+  const modelNoun = totalCount === 1 ? 'model' : 'models';
+  /**
+   * The header's count line, or `null` while no read has answered.
+   *
+   * A failed *first* read leaves `models` undefined too, and the header used to
+   * divide by it anyway: "0 models in the catalog" printed directly above the
+   * error state — a claim about the catalog made by a request that never came
+   * back. Zero is a real answer here (the route returns the whole catalog in one
+   * response), so it stays reachable only from data — and `null`, not a flag, so
+   * the template literal cannot render a count it does not have. The empty state
+   * branches on the same `null`, so the two cannot disagree about whether
+   * anything was read.
+   */
   const countLine =
-    needle && totalCount > 0
-      ? `${visible.length} of ${totalCount} models match`
-      : `${formatInteger(totalCount)} models in the catalog`;
+    models === undefined
+      ? null
+      : needle && totalCount > 0
+        ? `${visible.length} of ${totalCount} ${modelNoun} match`
+        : `${formatInteger(totalCount)} ${modelNoun} in the catalog`;
 
   return (
     <Screen scroll={false} testID="models-screen">
@@ -252,8 +267,10 @@ export default function ModelsScreen() {
             <View>
               <Text variant="title1">Models</Text>
               <Text variant="caption" tone="tertiary" style={styles.subtitle}>
-                {query.isPending && models === undefined
-                  ? 'Loading the public catalog'
+                {countLine === null
+                  ? query.isError
+                    ? 'The catalog did not load'
+                    : 'Loading the public catalog'
                   : `${countLine} · ${formatLastUpdated(query.dataUpdatedAt)}`}
               </Text>
             </View>
@@ -296,16 +313,21 @@ export default function ModelsScreen() {
           </View>
         }
         ListEmptyComponent={
-          query.isPending && models === undefined ? (
-            <View style={styles.stateBlock}>
-              <SkeletonList rows={8} />
-            </View>
-          ) : query.isError && query.error ? (
-            <ErrorState compact error={query.error} onRetry={() => void query.refetch()} />
-          ) : (
+          countLine === null ? (
+            query.isError && query.error ? (
+              <ErrorState compact error={query.error} onRetry={() => void query.refetch()} />
+            ) : (
+              <View style={styles.stateBlock}>
+                <SkeletonList rows={8} />
+              </View>
+            )
+          ) : needle.length > 0 ? (
+            // The filter that produced this emptiness, named: `needle` is the
+            // deferred value the list itself filtered with, so the heading and
+            // the rows can never describe different searches.
             <EmptyState
               compact
-              title={`No models match “${search.trim()}”`}
+              title={`No models match “${deferredSearch.trim()}”`}
               body="Search matches the display name and the model id — try the vendor, for example “openai” or “meta”."
               action={
                 <Button
@@ -318,13 +340,30 @@ export default function ModelsScreen() {
                 />
               }
             />
+          ) : (
+            // No search, and nothing to filter. "No models match “”" with a
+            // Clear search button offered a fix for a filter the user had not
+            // applied, which reads as a search problem rather than an empty
+            // answer from the route.
+            <EmptyState
+              compact
+              title="The catalog came back empty"
+              body="OpenRouter answered GET /api/v1/models with no rows. That is the server's answer, not a filter — reopening the tab or pulling to refresh asks it again."
+              action={
+                <Button
+                  label="Try again"
+                  variant="secondary"
+                  onPress={() => void query.refetch()}
+                />
+              }
+            />
           )
         }
         ListFooterComponent={
           visible.length > 0 ? (
             <Text variant="caption" tone="tertiary" style={styles.footer}>
               {visible.length === totalCount
-                ? `End of the catalog · ${formatInteger(totalCount)} models`
+                ? `End of the catalog · ${formatInteger(totalCount)} ${modelNoun}`
                 : `End of results · ${visible.length} of ${formatInteger(totalCount)}`}
             </Text>
           ) : null

@@ -24,11 +24,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { StyleSheet, TextInput, View } from 'react-native';
 
 import { RankedBars } from '../components/charts';
+import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
   EmptyState,
   ErrorState,
-  GatedState,
   ListRow,
   Screen,
   Section,
@@ -113,21 +113,45 @@ function LookupSection({ enabled }: { enabled: boolean }) {
   const navigated = useRef<string | null>(null);
 
   const query = useGeneration(lookup);
+  const { refetch } = query;
   const trimmed = input.trim();
+
+  const open = useCallback(
+    (id: string, data: { id?: string | null } | undefined) => {
+      router.push({ pathname: '/generation/[id]', params: { id: data?.id ?? id } });
+    },
+    [router]
+  );
 
   const submit = useCallback(() => {
     if (trimmed.length === 0) return;
     navigated.current = null;
+    // A second press with the same id changes no state, so `setLookup(trimmed)`
+    // is a no-op and the effect below never runs again: "Open request" was a
+    // dead button after a failed lookup (where the user has nothing else to
+    // change but the id they just retyped) and after coming back from the
+    // detail screen. Re-reading the id is what the press means, so that path
+    // goes through the refetch's own answer instead of through state.
+    //
+    // It has to: a refetch that answers with deeply-equal data keeps the
+    // previous `data` reference, and the effect's guard is `lookup` — so
+    // neither dep would change and the navigation would be skipped.
+    if (trimmed === lookup) {
+      const id = trimmed;
+      void refetch().then((result) => {
+        if (result.isSuccess) open(id, result.data);
+      });
+      return;
+    }
     setLookup(trimmed);
-  }, [trimmed]);
+  }, [lookup, open, refetch, trimmed]);
 
   useEffect(() => {
     if (!lookup || !query.isSuccess) return;
     if (navigated.current === lookup) return;
     navigated.current = lookup;
-    const id = query.data?.id ?? lookup;
-    router.push({ pathname: '/generation/[id]', params: { id } });
-  }, [lookup, query.isSuccess, query.data, router]);
+    open(lookup, query.data);
+  }, [lookup, open, query.isSuccess, query.data]);
 
   if (!enabled) {
     // Not a Management-key gate: `GET /generation` is available to every
@@ -287,6 +311,10 @@ function RollupSection({ enabled }: { enabled: boolean }) {
 
   /** Days that actually have a date — the header count must match the list. */
   const datedDays = useMemo(() => days.filter((day) => day.date !== 'unknown'), [days]);
+  // The list renders `days`, which can include a row the rollup sent without a
+  // date. A strip that says "3 days" above four rows is a count the reader can
+  // see is wrong, and there is no reading of it that explains the extra row.
+  const undatedRows = days.length - datedDays.length;
 
   const openModel = useCallback(
     (item: RankedItem) => {
@@ -297,12 +325,7 @@ function RollupSection({ enabled }: { enabled: boolean }) {
   );
 
   if (!enabled) {
-    return (
-      <GatedState
-        capability="activity.rollup"
-        onRequestManagementKey={() => router.push('/connect')}
-      />
-    );
+    return <ManagementGate capability="activity.rollup" />;
   }
 
   if (query.isLoading) {
@@ -415,7 +438,9 @@ function RollupSection({ enabled }: { enabled: boolean }) {
           title="By day"
           action={
             <Text variant="micro" tone="tertiary" tabular>
-              {`${datedDays.length} ${datedDays.length === 1 ? 'day' : 'days'}`}
+              {`${datedDays.length} ${datedDays.length === 1 ? 'day' : 'days'}${
+                undatedRows > 0 ? ` · ${undatedRows} undated` : ''
+              }`}
             </Text>
           }
         />

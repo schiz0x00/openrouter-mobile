@@ -21,10 +21,22 @@
 import type { CredentialTier } from '../storage/vault';
 
 export const MANAGEMENT_KEYS_URL = 'https://openrouter.ai/settings/management-keys';
+/**
+ * §6.9's 403 row asks for "a full-width explanatory card with a docs link".
+ * This is the docs page the two actions are only half of: the buttons get the
+ * user out of the state, the docs tell them whether they want to be in it.
+ * Kept beside `MANAGEMENT_KEYS_URL` because the two are read together and the
+ * URL is the one the capability matrix above cites as its source.
+ */
+export const MANAGEMENT_KEYS_DOCS_URL =
+  'https://openrouter.ai/docs/guides/overview/auth/management-api-keys';
 // /credits 308-redirects; the settings path is the stable one.
 export const CREDITS_URL = 'https://openrouter.ai/settings/credits';
 export const KEYS_URL = 'https://openrouter.ai/settings/keys';
 export const LOGS_URL = 'https://openrouter.ai/logs';
+/** §7.2's Settings deep links: privacy posture and notification preferences. */
+export const PRIVACY_SETTINGS_URL = 'https://openrouter.ai/settings/privacy';
+export const NOTIFICATIONS_URL = 'https://openrouter.ai/settings/notifications';
 
 /** Every capability the app knows how to expose, and what unlocks it. */
 export type Capability =
@@ -42,19 +54,19 @@ export type Capability =
   | 'analytics.query'
   /** `GET/POST/PATCH/DELETE /api/v1/keys[/{hash}]`. Management only. */
   | 'keys.manage'
+  /** `GET/POST/PATCH/DELETE /api/v1/byok[/{id}]`. Management only. */
+  | 'byok.manage'
   /**
    * `GET /api/v1/organization/members`. Management only. The endpoint wrapper
    * is `fetchOrganizationMembers`, and the screen that gates on it is
    * `app/members.tsx`.
    */
-  /** `GET/POST/PATCH/DELETE /api/v1/byok[/{id}]`. Management only. */
-  | 'byok.manage'
+  | 'organization.members'
   /**
    * `GET/POST/PATCH/DELETE /api/v1/workspaces[/{id}]`, the per-workspace
    * budget routes, and the workspace member routes. Management only.
    */
   | 'workspaces'
-  | 'organization.members'
   /**
    * `GET/POST/PATCH/DELETE /api/v1/guardrails[/{id}]` and the guardrail
    * assignment routes. Management only.
@@ -122,10 +134,32 @@ export type GatedCapability = Exclude<
   'key.introspect' | 'models.catalog' | 'generation.detail' | 'completions.send'
 >;
 
-/** A short, screen-level summary of why a Management key is being asked for. */
+/**
+ * A short, screen-level summary of why a Management key is being asked for.
+ *
+ * Two entries are quoted from the spec rather than paraphrased, because for
+ * them the spec names the exact string and a paraphrase is a different
+ * sentence:
+ *
+ *   - `credits.balance` is the Overview screen's line verbatim: §7.2 specifies
+ *     *"Account balance and history need a Management key."* — including the
+ *     "and history", which is the part that tells the user the credit-history
+ *     half of what they are looking at is missing too. A title reading only
+ *     "Account balance needs a Management key" promises the balance and leaves
+ *     the user waiting for history that will never arrive.
+ *   - `analytics.query` is §6.9's onboarding state verbatim: *"Usage analytics
+ *     needs a management key."* §6.9 is explicit that this is **not an error
+ *     state**, so the wording is the whole design; a variant that reads like a
+ *     failure ("Analytics needs a Management key") puts the screen back into
+ *     the error voice the spec is overriding.
+ *
+ * The rest are written here. §7.2 gives no per-screen unavailable-data copy for
+ * the keys, BYOK, workspaces, members or guardrails screens, so there is
+ * nothing to contradict.
+ */
 export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; body: string }> = {
   'credits.balance': {
-    title: 'Account balance needs a Management key',
+    title: 'Account balance and history need a Management key',
     body: 'OpenRouter only exposes total credits and total spend to Management API keys. A regular key can see its own usage and limits, but not the account balance behind it.',
   },
   'activity.rollup': {
@@ -133,7 +167,7 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
     body: 'The 30-day activity rollup is an analytics route, and analytics routes reject regular keys.',
   },
   'analytics.query': {
-    title: 'Analytics needs a Management key',
+    title: 'Usage analytics needs a management key.',
     body: 'The analytics query engine — the source for spend-over-time, per-model and per-key breakdowns — is restricted to Management API keys.',
   },
   'keys.manage': {
@@ -158,7 +192,29 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
   },
 };
 
-/** True when the key tier has been confirmed, as opposed to assumed. */
-export function isVerifiedTier(value: unknown): value is CredentialTier {
-  return value === 'regular' || value === 'management';
-}
+/**
+ * The §6.9 onboarding state's **action labels**, and nothing else.
+ *
+ * §6.9 requires the 403-from-a-regular-key case to be *not an error* — a
+ * full-width explanatory card with a docs link rather than an error card with
+ * different words — and to carry exactly two actions. Those two labels live
+ * here, beside `MANAGEMENT_REQUIRED_COPY`, rather than being invented per
+ * screen: a screen that offers only one of them leaves the other user with no
+ * route out of a state they cannot leave on their own.
+ *
+ * The mandated *sentence* ("Usage analytics needs a management key.") is not
+ * duplicated here: it is `MANAGEMENT_REQUIRED_COPY['analytics.query'].title`,
+ * and a second copy of a fixed string is how the two come to differ.
+ *
+ * Keyed by action rather than held in an array because the two are *not*
+ * interchangeable: one opens OpenRouter's Management-key page and the other
+ * opens this app's key-entry screen, and an array invites a caller to take
+ * `actions[0]` for one and `actions[1]` for the other. `GatedState` is the only
+ * reader, and it is the only place either string should be used.
+ */
+export const MANAGEMENT_REQUIRED_STATE = {
+  actions: {
+    createManagementKey: 'Create a management key',
+    pasteDifferentKey: 'Paste a different key',
+  },
+} as const;

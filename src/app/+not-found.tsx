@@ -7,7 +7,7 @@
  * action is back to Overview, because a dead end on a phone is a dead end.
  */
 
-import { Link } from 'expo-router';
+import { useRouter } from 'expo-router';
 import React from 'react';
 import { StyleSheet, View } from 'react-native';
 
@@ -16,6 +16,7 @@ import { useTheme } from '../theme/ThemeProvider';
 
 export default function NotFoundScreen() {
   const theme = useTheme();
+  const router = useRouter();
 
   return (
     <Screen scroll={false} testID="not-found">
@@ -27,9 +28,17 @@ export default function NotFoundScreen() {
           title="That screen does not exist"
           body="The link is broken, or the model, key or request it pointed at is no longer visible to this credential. OpenRouter only shows an object to a key that has access to it, so a link that worked with one key can 404 with another."
         />
-        <Link href="/" asChild>
-          <Button label="Back to Overview" block />
-        </Link>
+        {/* `router.push`, not `<Link asChild>`: on web `Link` hands the press to
+            its child as `onClick`, which `Button` cannot forward, so this
+            action did nothing in the web build. See the note on the Overview
+            screen's connect prompt. */}
+        <Button
+          label="Back to Overview"
+          block
+          onPress={() => {
+            router.push('/');
+          }}
+        />
         <Text variant="micro" tone="tertiary" center style={{ marginTop: theme.spacing.lg }}>
           If you followed a link from elsewhere, check the id and try again.
         </Text>

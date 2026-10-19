@@ -17,11 +17,13 @@
  * its primary. We keep a single brand hue across both themes instead, using a
  * darkened chartreuse on light. Chartreuse is unreadable on white (17:1 in dark,
  * ~1.1:1 on light), and violet is the exact hue that makes a dashboard read as
- * generic AI-generated. `#627406` holds the same hue family at 5.1:1 on white.
+ * generic AI-generated. `#5C7500` holds the same hue family at 5.12:1 on white.
  *
- * Every colour below was contrast-checked against its own ground. Series colours
- * are an Okabe-Ito-derived set (the de-facto colour-vision-deficiency-safe
- * categorical palette), re-tuned per theme so all seven clear 4.5:1.
+ * Every colour below was contrast-checked against its own ground. The
+ * categorical series palette is the eight-slot order RESEARCH-SPEC §6.4
+ * declares — chartreuse, blue, magenta, orange, teal, red, violet, emerald —
+ * with one value per theme, because "colour follows the entity, never its
+ * rank" only holds if a slot means the same thing in both themes.
  */
 
 export type ThemeName = 'light' | 'dark';
@@ -74,10 +76,50 @@ export interface ThemeColors {
   track: string;
 }
 
+/**
+ * The chart palette (RESEARCH-SPEC §6.4), kept apart from `ThemeColors`.
+ *
+ * These are not "another name for the UI colours" and using `textTertiary` as a
+ * proxy for them is the bug this group exists to prevent: a gridline, an axis
+ * label, a baseline and a crosshair have four different jobs and four
+ * different contrast requirements, and the moment they share a token the
+ * baseline becomes as quiet as the gridline and the zero line stops being a
+ * zero line.
+ */
+export interface ChartColors {
+  /**
+   * The inset well a chart is drawn into. Deliberately **one step off the
+   * card**, so a chart reads as a well rather than a rectangle painted on a
+   * card.
+   */
+  surface: string;
+  /** The page plane behind the chart. */
+  plane: string;
+  /** Horizontal gridlines. */
+  gridline: string;
+  /** The zero line / the plot's bottom edge. One step stronger than a gridline. */
+  baseline: string;
+  /** Axis tick label ink. */
+  axisLabel: string;
+  /** Crosshair rule ink. */
+  crosshair: string;
+  /** Crosshair alpha — §6.4 pins it at 40 % dark / 24 % light. */
+  crosshairOpacity: number;
+}
+
 export interface Theme {
   name: ThemeName;
   colors: ThemeColors;
-  /** Categorical series, ordered. Index 0 is the primary series. */
+  /** Chart-only palette. §6.4 — gridlines, baseline, axis ink, crosshair. */
+  chart: ChartColors;
+  /**
+   * Categorical series, ordered. Index 0 is slot 1 (the brand hue).
+   *
+   * **Eight slots, assigned in fixed order and never cycled** (§6.4): colour
+   * follows the entity, not its rank, so a series keeps its identity across a
+   * theme switch and a re-sort. A caller that runs out of slots folds the tail
+   * into an explicit "Other" row in `textTertiary` rather than wrapping round.
+   */
   series: readonly string[];
   spacing: typeof Spacing;
   radius: typeof Radius;
@@ -119,6 +161,15 @@ export const Radius = {
  * Type scale. Sizes are in points; line heights are multiples that keep
  * multi-line rows optically balanced. `tabular` marks the styles that carry
  * figures and must not jitter as digits change.
+ *
+ * `tabular` is **not** "a style big enough to hold a digit". §6.5 splits it by
+ * job: figures that must align in a *column* are tabular, and the hero number,
+ * stat-tile values and the donut centre are deliberately **proportional** —
+ * tabular digits are visibly narrower per digit, which makes a large figure
+ * look gappy and cheap. So `display` (the one hero number per screen) and
+ * `title2` (the stat-tile value and the donut centre) are proportional, and a
+ * caller that genuinely needs tabular in one of them opts in per-instance with
+ * `<Text tabular />`.
  */
 export const TypeScale = {
   display: {
@@ -126,7 +177,8 @@ export const TypeScale = {
     lineHeight: 44,
     fontWeight: '700' as const,
     letterSpacing: -0.8,
-    tabular: true,
+    // Proportional on purpose — see the note above and §6.5.
+    tabular: false,
   },
   title1: {
     fontSize: 30,
@@ -140,7 +192,9 @@ export const TypeScale = {
     lineHeight: 30,
     fontWeight: '700' as const,
     letterSpacing: -0.4,
-    tabular: true,
+    // Proportional on purpose: this is the stat-tile value and the donut
+    // centre, both of which §6.5 names as proportional-nums.
+    tabular: false,
   },
   headline: {
     fontSize: 18,
@@ -285,10 +339,56 @@ const lightColors: ThemeColors = {
   track: '#E4E4E7',
 };
 
+/**
+ * §6.4's chart palette.
+ *
+ * `plane` is the page ground the chart sits on — the same value as
+ * `colors.background` in both themes, duplicated here so a chart never reaches
+ * across into the UI palette for it. `surface` is the one value with no current
+ * reader: it is the inset well a screen paints *around* a chart, and shipping a
+ * chart without a well painted is a layout decision, not a token decision.
+ */
+const darkChart: ChartColors = {
+  surface: '#0B1114',
+  plane: '#03080A',
+  gridline: '#162126',
+  baseline: '#2A363C',
+  axisLabel: '#788186',
+  crosshair: '#DFE1E2',
+  crosshairOpacity: 0.4,
+};
+
+const lightChart: ChartColors = {
+  surface: '#FFFFFF',
+  plane: '#FCFCFE',
+  gridline: '#ECECEF',
+  baseline: '#D4D4D8',
+  axisLabel: '#6B7280',
+  crosshair: '#09090B',
+  crosshairOpacity: 0.24,
+};
+
+/**
+ * The eight categorical slots, in the fixed order §6.4 declares. **Slot order
+ * is normative**: colour follows the entity, never its rank, so the value at
+ * index *n* has to mean the same series in both themes or a theme switch
+ * recolours the data. A ninth series folds into an explicit "Other" row in
+ * `textTertiary` — never index 8 of this array, and never a generated hue.
+ */
 export const darkTheme: Theme = {
   name: 'dark',
   colors: darkColors,
-  series: ['#C8FF00', '#56B4E9', '#E69F00', '#2FBF8F', '#FF8C42', '#E79BC8', '#8FA0B8'],
+  chart: darkChart,
+  series: [
+    '#C8FF00', // 1 chartreuse (brand)
+    '#3492ff', // 2 blue
+    '#ff2492', // 3 magenta
+    '#e06d00', // 4 orange
+    '#00a99b', // 5 teal
+    '#ff3f44', // 6 red
+    '#b461ff', // 7 violet
+    '#00af50', // 8 emerald
+  ],
   spacing: Spacing,
   radius: Radius,
   type: TypeScale,
@@ -298,7 +398,17 @@ export const darkTheme: Theme = {
 export const lightTheme: Theme = {
   name: 'light',
   colors: lightColors,
-  series: ['#5C7500', '#0B6E99', '#A14A00', '#00705A', '#8C4A6B', '#5B4BC4', '#6E6E73'],
+  chart: lightChart,
+  series: [
+    '#769800', // 1 chartreuse (brand)
+    '#0077e8', // 2 blue
+    '#dc007a', // 3 magenta
+    '#bd5b00', // 4 orange
+    '#008e82', // 5 teal
+    '#e50025', // 6 red
+    '#a517ff', // 7 violet
+    '#009342', // 8 emerald
+  ],
   spacing: Spacing,
   radius: Radius,
   type: TypeScale,
@@ -318,16 +428,3 @@ export const themes: Record<ThemeName, Theme> = { dark: darkTheme, light: lightT
  * `surface`, 4.60:1 on `surfaceSunken`).
  */
 export const seriesFallback = { dark: '#8A9799', light: '#6E6E76' } as const;
-
-/**
- * A diverging ramp for change (up/down), centred on the ground colour so that
- * "no change" reads as neutral. Deliberately not red/green — spend deltas are
- * shown with direction labels, and a red/green pair fails for the ~8% of users
- * with deuteranopia. Amber for positive, a desaturated blue for negative.
- */
-export const deltaRamp = {
-  // The neutral is `textTertiary`: "no measurable change" is a de-emphasised
-  // fact, and each value clears 4.5:1 on its own theme's pressed surface.
-  dark: { negative: '#FF6B6B', neutral: '#7E8A89', positive: '#3DD68C' },
-  light: { negative: '#C42B2B', neutral: '#686871', positive: '#0E7A4E' },
-} as const;

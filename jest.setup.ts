@@ -162,6 +162,13 @@ jest.mock('react-native-reanimated', () => {
     useAnimatedRef: () => React.createRef(),
     useDerivedValue: (factory: () => unknown) => ({ value: factory() }),
     useAnimatedReaction: noop,
+    // `GestureDetector` — the charts' scrubber and the swipe rows — binds its
+    // JS-side handler through this. Omitted, gesture-handler's module-level
+    // `Reanimated` wrapper fails its own capability check, and a chart-bearing
+    // screen throws on mount with "Reanimated.useEvent is not a function": no
+    // screen test could render a chart at all, which is why the tab suites only
+    // ever asserted which queries were sent.
+    useEvent: () => ({}),
     withDelay: (_delay: number, value: unknown) => value,
     withRepeat: (value: unknown) => value,
     withSequence: (...values: unknown[]) => values[values.length - 1],
@@ -191,10 +198,21 @@ jest.mock('expo-router', () => {
     dismiss: jest.fn(),
     canGoBack: jest.fn(() => true),
   };
+  /**
+   * Route params, settable per test through `setSearchParams` in
+   * `src/testing/screen.tsx`.
+   *
+   * A plain `() => ({})` served every suite until one needed to render a route
+   * that reads its own params (`key/[hash]`): its hash is the whole screen, and
+   * a stub that cannot answer `useLocalSearchParams()` makes that screen
+   * unreachable from a test. The default is still `{}`, so a suite that does
+   * not care is unaffected.
+   */
+  const { getSearchParams } = require('./src/testing/routerParams');
   return {
     router,
     useRouter: () => router,
-    useLocalSearchParams: () => ({}),
+    useLocalSearchParams: <T>() => getSearchParams() as T,
     Link: ({ children }: { children: unknown }) =>
       React.createElement(React.Fragment, null, children),
     Stack: { Screen: () => null },
@@ -212,7 +230,26 @@ jest.mock('expo-router', () => {
 // This is unconditional, so the unit suites that test the real client and
 // schemas opt back in with `jest.unmock('@/lib/api/openrouter')` at the top of
 // their file, which is why those files carry it explicitly.
-jest.mock('@/lib/api/openrouter');
+//
+// The automock is what makes a screen test a screen test: every boundary
+// function (`fetchKeyInfo`, `queryAnalytics`, …) becomes a mock that the harness
+// drives. It also swallows the module's *pure* helpers, and one of them —
+// `analyticsRows`, which unwraps the response envelope — is called by
+// `useAnalytics` rather than by a screen. Automocked it returned `undefined`, so
+// a screen test rendered a chart with **no rows** however real its fixture was:
+// `summarizeRows` totalled nothing, `buildTimeSeries` zero-filled the whole
+// window, and an assertion like "the chart shows this total" could never pass.
+// The screens' row plumbing was therefore never exercised by the screen tests at
+// all, and a screen that read no data looked exactly like a screen that did. The
+// pure helpers are restored by reference, which is the rule for anything a
+// caller *uses* rather than stubs.
+jest.mock('@/lib/api/openrouter', () => {
+  const actual = jest.requireActual<typeof import('@/lib/api/openrouter')>('@/lib/api/openrouter');
+  const mocked =
+    jest.createMockFromModule<typeof import('@/lib/api/openrouter')>('@/lib/api/openrouter');
+  mocked.analyticsRows = actual.analyticsRows;
+  return mocked;
+});
 
 // --- Async storage ----------------------------------------------------------
 jest.mock('@react-native-async-storage/async-storage', () => {
