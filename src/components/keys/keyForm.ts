@@ -12,10 +12,11 @@
  *
  * Everything here reads the server's own fields through
  * `summarizeKeyUsage` (`lib/analytics`) and formats through `lib/format`.
- * Nothing recomputes a cost: the caption pairs the server-reported lifetime
- * `usage` with the server-reported `limit`, and the windowed consumption
- * fraction stays `summarizeKeyUsage`'s `limitUsed`, derived from the
- * server's `limit_remaining` rather than from lifetime spend.
+ * Nothing recomputes a cost: the caption pairs the windowed spend
+ * `summarizeKeyUsage` exposes as `windowedSpend` (derived from the server's
+ * `limit_remaining`) with the server-reported `limit`, so caption, meter
+ * fill and percent all describe the same reset window. Lifetime `usage`
+ * is shown only where it is labelled as lifetime.
  */
 
 import { summarizeKeyUsage, type KeyUsageSummary } from '../../lib/analytics/summary';
@@ -104,5 +105,6 @@ export function capMeterCaption(keySummary: CapMeterInput): string {
           limit_remaining: keySummary.limit_remaining ?? null,
         });
   if (summary.isUncapped || summary.limit === null || summary.limit === 0) return 'No spend cap';
-  return `${formatMoney(summary.usage)} of ${formatMoney(summary.limit)}`;
+  const spent = summary.windowedSpend ?? summary.spentInWindow ?? summary.usage;
+  return `${formatMoney(spent)} of ${formatMoney(summary.limit)}`;
 }

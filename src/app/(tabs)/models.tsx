@@ -190,35 +190,6 @@ function searchHaystack(model: Model): string {
     .toLowerCase();
 }
 
-/** Unpriced models sort last under every ordering, never first. */
-function priceSortKey(model: Model): number {
-  return blendedPerMillion(model) ?? Number.POSITIVE_INFINITY;
-}
-
-function comparatorFor(sortKey: SortKey): (a: Model, b: Model) => number {
-  switch (sortKey) {
-    case 'name':
-      return (a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id);
-    case 'context':
-      return (a, b) => (b.context_length || 0) - (a.context_length || 0);
-    case 'price':
-      // Compared without subtraction. `Infinity - Infinity` is `NaN`, and the
-      // old `Number.isFinite(delta) ? delta : <name tiebreak>` branch therefore
-      // sent *every* unpriced-vs-unpriced pair to the name comparison and left
-      // unpriced-vs-priced pairs to a `NaN` fallback too — so the comment
-      // "unpriced models sort last" described a behaviour the code did not
-      // have. Direct comparison puts `Infinity` after any finite key.
-      return (a, b) => {
-        const la = priceSortKey(a);
-        const lb = priceSortKey(b);
-        if (la === lb) return (a.name ?? a.id).localeCompare(b.name ?? b.id);
-        return la < lb ? -1 : 1;
-      };
-    case 'newest':
-      return (a, b) => (b.created ?? 0) - (a.created ?? 0);
-  }
-}
-
 /* --------------------------------------------------------------- screen -- */
 
 export default function ModelsScreen() {
@@ -277,19 +248,55 @@ export default function ModelsScreen() {
     return index;
   }, [models]);
 
+  // Pre-sorted catalog orders, built once per catalog answer — never per
+  // keystroke. Each row is decorated once with its blended price (unpriced
+  // sorts last via Infinity), and each sort order is computed lazily on
+  // first selection and cached, so catalog load pays no sorts the user never
+  // asked for. The name comparator keeps exact `localeCompare` collation.
+  const catalog = useMemo(() => {
+    const decorated = (models ?? []).map((model) => ({
+      model,
+      price: blendedPerMillion(model) ?? Number.POSITIVE_INFINITY,
+    }));
+    const cache = new Map<SortKey, Model[]>();
+    const nameOf = (m: Model) => m.name ?? m.id;
+    const sortedFor = (key: SortKey): Model[] => {
+      const hit = cache.get(key);
+      if (hit) return hit;
+      const sorted = [...decorated]
+        .sort((a, b) => {
+          switch (key) {
+            case 'name':
+              return nameOf(a.model).localeCompare(nameOf(b.model));
+            case 'context':
+              return (b.model.context_length || 0) - (a.model.context_length || 0);
+            case 'price': {
+              if (a.price === b.price) return nameOf(a.model).localeCompare(nameOf(b.model));
+              return a.price < b.price ? -1 : 1;
+            }
+            case 'newest':
+              return (b.model.created ?? 0) - (a.model.created ?? 0);
+          }
+        })
+        .map((d) => d.model);
+      cache.set(key, sorted);
+      return sorted;
+    };
+    return { sortedFor };
+  }, [models]);
+
+  // Filtering preserves order, so the visible list is a pure filter over the
+  // pre-sorted array — no sort on any keystroke.
   const visible = useMemo(() => {
     const tokens = needle ? needle.split(' ') : [];
-    // `filter` returns a fresh array, so sorting it in place can never mutate
-    // React Query's cached catalog (the old no-search branch needed a copy
-    // for exactly that reason; the filter now always runs).
-    const matched = (models ?? []).filter((model) => {
+    const sorted = catalog.sortedFor(sortKey);
+    return sorted.filter((model) => {
       if (freeOnly && !isFreeVariant(model.id)) return false;
       if (tokens.length === 0) return true;
       const haystack = searchIndex.get(model.id) ?? '';
       return tokens.every((token) => haystack.includes(token));
     });
-    return matched.sort(comparatorFor(sortKey));
-  }, [models, needle, searchIndex, sortKey, freeOnly]);
+  }, [catalog, needle, searchIndex, sortKey, freeOnly]);
 
   const openModel = useCallback(
     (id: string) => {
@@ -466,9 +473,9 @@ export default function ModelsScreen() {
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
-        initialNumToRender={14}
-        maxToRenderPerBatch={16}
-        windowSize={9}
+        initialNumToRender={10}
+        maxToRenderPerBatch={10}
+        windowSize={7}
         removeClippedSubviews
         contentContainerStyle={styles.listContent}
         refreshControl={
@@ -509,9 +516,15 @@ export default function ModelsScreen() {
                 compact
                 error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                 onRetry={() => void query.refetch()}
+                busy={query.isFetching}
               />
             ) : query.isError && query.error ? (
-              <ErrorState compact error={query.error} onRetry={() => void query.refetch()} />
+              <ErrorState
+                compact
+                error={query.error}
+                onRetry={() => void query.refetch()}
+                busy={query.isFetching}
+              />
             ) : (
               <View style={styles.stateBlock}>
                 <SkeletonList rows={8} />

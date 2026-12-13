@@ -28,9 +28,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 
-import { ApiError, isApiError, shouldRetryApiError, toApiError } from '../lib/api/errors';
+import { ApiError, isApiError, toApiError } from '../lib/api/errors';
 import {
-  addWorkspaceMembers,
   type AnalyticsQueryInput,
   analyticsRows,
   assignKeysToGuardrail,
@@ -41,12 +40,9 @@ import {
   createByokCredential,
   type CreateByokInput,
   createGuardrail,
-  createWorkspace,
-  type CreateWorkspaceInput,
   deleteApiKey,
   deleteByokCredential,
   deleteGuardrail,
-  deleteWorkspace,
   deleteWorkspaceBudget,
   fetchActivity,
   fetchAnalyticsMeta,
@@ -65,26 +61,23 @@ import {
   fetchModel,
   fetchModelEndpoints,
   fetchModels,
+  fetchAllApiKeys,
+  fetchAllOrganizationMembers,
   fetchOrganizationMembers,
   fetchProviderIcons,
-  fetchUserModels,
   fetchWorkspaceBudgets,
-  fetchWorkspaceMembers,
   fetchWorkspaces,
   type GuardrailCreateInput,
   type GuardrailUpdateInput,
   type KeyCreateInput,
   type KeyUpdateInput,
   queryAnalytics,
-  removeWorkspaceMembers,
   unassignKeysFromGuardrail,
   unassignMembersFromGuardrail,
   updateApiKey,
   updateByokCredential,
   updateGuardrail,
-  updateWorkspace,
   upsertWorkspaceBudget,
-  type WorkspaceWriteFields,
 } from '../lib/api/openrouter';
 import type {
   ActivityItem,
@@ -235,26 +228,6 @@ function useRefetchOnTabReturn(
 }
 
 /**
- * Whether a failed query is worth replaying. **Kept for compatibility; the
- * canonical predicate is `shouldRetryApiError` in `lib/api/errors.ts`**, and
- * this now delegates to it so the two can never drift into opposite policies
- * again (they did: the client retried 408 by status while this one blocked
- * its `bad_request` kind outright).
- *
- * There are no per-query `retry` overrides left in this module. The client
- * loop in `lib/api/client.ts` is the single retry owner (`API_MAX_ATTEMPTS`
- * = 3 per logical query), and the QueryClient default retries only
- * non-`ApiError` throws (`shouldRetryQuery` in `errors.ts`, configured in
- * the root layout). A query that set its own `retry` used to replace that
- * whole predicate — `useGeneration`'s old `retry: 1` replayed 404s, 403s,
- * 400s and cancellations against answers that cannot change, on top of the
- * client's own three attempts.
- */
-export function isWorthRetrying(error: unknown): boolean {
-  return shouldRetryApiError(error);
-}
-
-/**
  * A delete whose answer is `not_found` did happen.
  *
  * Every delete route in this API asserts `deleted === true`, so a re-issued
@@ -328,7 +301,10 @@ export function useCredits(tier: CredentialTier | null, enabled = true) {
     // At the interval, for the same reason as `/key` above.
     staleTime: REFETCH_INTERVALS.credits,
     refetchInterval: focused ? REFETCH_INTERVALS.credits : false,
-    refetchOnWindowFocus: true,
+    // Focus-gated: blurred mounted tabs must not refetch on foreground/
+    // reconnect; the tab-return hook below refetches once on return.
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
   });
   useRefetchOnTabReturn(query, REFETCH_INTERVALS.credits, creditsEnabled);
   return query;
@@ -339,17 +315,20 @@ export function useCredits(tier: CredentialTier | null, enabled = true) {
 /** `GET /api/v1/analytics/meta`. Cached for a day — it changes rarely. */
 export function useAnalyticsMeta(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
-  return useQuery<AnalyticsMeta, ApiError>({
+  const focused = useTabFocused();
+  const metaEnabled = enabled && tier === 'management';
+  const query = useQuery<AnalyticsMeta, ApiError>({
     queryKey: queryKeys.analyticsMeta(tier, epoch),
-    enabled: enabled && tier === 'management',
+    enabled: metaEnabled,
     queryFn: ({ signal }) => fetchAnalyticsMeta(signal),
     staleTime: 24 * 60 * 60 * 1000,
     gcTime: 7 * 24 * 60 * 60 * 1000,
-    // Credential-scoped (epoch-tagged key): refetch on foreground return when
-    // the day-old staleTime has elapsed. Explicit, like every other
-    // credential query here, rather than inherited from a client default.
-    refetchOnWindowFocus: true,
+    // Focus-gated (blurred tabs refetch via the tab-return hook below).
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
   });
+  useRefetchOnTabReturn(query, 24 * 60 * 60 * 1000, metaEnabled);
+  return query;
 }
 
 /* ------------------------------------------------------- rolling windows -- */
@@ -544,7 +523,11 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
   const isPreviousPeriod =
     explicitRange !== undefined && explicitRange.end.getTime() <= liveCurrentStart.getTime();
 
-  return useQuery<{ rows: AnalyticsRow[]; truncated: boolean; rowCount: number | null }, ApiError>({
+  const focused = useTabFocused();
+  const query = useQuery<
+    { rows: AnalyticsRow[]; truncated: boolean; rowCount: number | null },
+    ApiError
+  >({
     queryKey: queryKeys.analytics(
       tier,
       `${range}:${granularityKey}:${bucketIso}`,
@@ -594,8 +577,15 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
     gcTime: 5 * 60_000,
     // A previous-period window is immutable: never refetch it on foreground
     // return. Current windows keep the foreground policy.
-    refetchOnWindowFocus: !isPreviousPeriod,
+    refetchOnWindowFocus: focused && !isPreviousPeriod,
+    refetchOnReconnect: focused && !isPreviousPeriod,
   });
+  useRefetchOnTabReturn(
+    query,
+    REFETCH_INTERVALS.live,
+    enabled && tier === 'management' && !isPreviousPeriod
+  );
+  return query;
 }
 
 /* ------------------------------------------------------- overview bundle -- */
@@ -764,20 +754,6 @@ export function useProviderIcons(): ProviderIconMap {
 
 const EMPTY_ICONS: ProviderIconMap = {};
 
-/** `GET /api/v1/models/user`. Adds per-user endpoint and playground data. */
-export function useUserModels(tier: CredentialTier | null, enabled = true) {
-  const epoch = useCredentialEpoch();
-  return useQuery<Model[], ApiError>({
-    queryKey: queryKeys.userModels(tier, epoch),
-    enabled: enabled && tier !== null,
-    queryFn: ({ signal }) => fetchUserModels(signal),
-    staleTime: 60 * 60_000,
-    gcTime: 24 * 60 * 60_000,
-    // Credential-scoped (epoch-tagged key): explicit foreground policy.
-    refetchOnWindowFocus: true,
-  });
-}
-
 /**
  * One model, seeded from the catalog.
  *
@@ -872,7 +848,8 @@ export function useApiKeys(tier: CredentialTier | null, enabled = true) {
     // re-reads, so a key created or disabled from another device stays invisible
     // for as long as the tab is up. Focused tab only, like every interval here.
     refetchInterval: focused ? REFETCH_INTERVALS.keyList : false,
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
   });
   useRefetchOnTabReturn(query, 30_000, keysEnabled);
   return query;
@@ -1294,7 +1271,7 @@ export function useOrganizationMembers(tier: CredentialTier | null, enabled = tr
     queryKey: queryKeys.organizationMembers(tier, epoch),
     enabled: enabled && tier === 'management',
     queryFn: async ({ signal }) =>
-      normalizeListResponse<OrganizationMember>(await fetchOrganizationMembers(signal)),
+      normalizeListResponse<OrganizationMember>(await fetchOrganizationMembers({}, signal)),
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: true,
     // Structural sharing would rebuild the array and drop the attached
@@ -1306,6 +1283,38 @@ export function useOrganizationMembers(tier: CredentialTier | null, enabled = tr
     [query.data]
   );
   return { ...query, data, totalCount: query.data?.totalCount ?? null };
+}
+
+/**
+ * Every key on the account (picker-scoped fetch-all; see
+ * `fetchAllApiKeys`). Distinct key from the one-page list hook so the Keys
+ * tab's truncation disclosure/perf behaviour is unchanged.
+ */
+export function useAllApiKeys(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
+  return useQuery<ApiKeyRecord[], ApiError>({
+    queryKey: ['keys', 'list-all', tier ?? 'none', epoch],
+    enabled: enabled && tier === 'management',
+    queryFn: ({ signal }) => fetchAllApiKeys(signal),
+    staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+}
+
+/** Every organization member (picker-scoped fetch-all; see `fetchAllOrganizationMembers`). */
+export function useAllOrganizationMembers(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
+  return useQuery<{ data: OrganizationMember[]; totalCount: number | null }, ApiError>({
+    queryKey: ['organization', 'members-all', tier ?? 'none', epoch],
+    enabled: enabled && tier === 'management',
+    queryFn: async ({ signal }) =>
+      normalizeListResponse<OrganizationMember>(await fetchAllOrganizationMembers(signal)),
+    staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    structuralSharing: false,
+  });
 }
 
 /* ----------------------------------------------------------- workspaces -- */
@@ -1779,150 +1788,6 @@ export function useUnassignMembers(tier: CredentialTier | null) {
     ({ guardrailId, ids }) => unassignMembersFromGuardrail(guardrailId, ids),
     { kind: 'members', apply: removeMembers }
   );
-}
-
-/* -------------------------------------------------- workspace lifecycle -- */
-
-/**
- * The workspace write routes.
- *
- * Each invalidation is epoch-qualified for the same reason the reads are, and
- * each also drops the cache the thing it changed feeds: a rename has to show
- * up on the workspace card, and a slug or default-model change has to show up
- * in the budgets keyed by workspace id.
- */
-export function useCreateWorkspace(tier: CredentialTier | null) {
-  const client = useQueryClient();
-  const epoch = useCredentialEpoch();
-  return useMutation({
-    mutationFn: (input: CreateWorkspaceInput) => createWorkspace(input),
-    onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
-    onSuccess: (_data, _variables, context) => {
-      if (
-        !context ||
-        !isWipeGenerationCurrent(context.wipeGeneration) ||
-        !isEpochCurrent(context.epoch)
-      )
-        return;
-      void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', context.epoch] });
-    },
-  });
-}
-
-export function useUpdateWorkspace(tier: CredentialTier | null) {
-  const client = useQueryClient();
-  const epoch = useCredentialEpoch();
-  return useMutation({
-    mutationFn: ({ id, input }: { id: string; input: WorkspaceWriteFields }) =>
-      updateWorkspace(id, input),
-    onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
-    // Invalidation keys off the **workspace id from the mutation variables**,
-    // not off the write body. `WorkspaceWriteFields` is the set of fields the
-    // route accepts, and it has no `id` on it — so reading the id from `input`
-    // targeted `undefined`, and the budgets entry for the workspace that was
-    // just renamed or re-pointed was never refetched. Nothing type-checked
-    // because `id` is a legal index signature lookup on a loose type.
-    onSuccess: (_data, { id }, context) => {
-      if (
-        !context ||
-        !isWipeGenerationCurrent(context.wipeGeneration) ||
-        !isEpochCurrent(context.epoch)
-      )
-        return;
-      void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', context.epoch] });
-      void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', id] });
-    },
-  });
-}
-
-export function useDeleteWorkspace(tier: CredentialTier | null) {
-  const client = useQueryClient();
-  const epoch = useCredentialEpoch();
-  const invalidate = (atEpoch: number) => {
-    void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', atEpoch] });
-  };
-  return useMutation({
-    mutationFn: ({ id, isDefault }: { id: string; isDefault?: boolean }) =>
-      deleteWorkspace(id, { isDefault }),
-    onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
-    onSuccess: (_data, _variables, context) => {
-      if (
-        !context ||
-        !isWipeGenerationCurrent(context.wipeGeneration) ||
-        !isEpochCurrent(context.epoch)
-      )
-        return;
-      invalidate(context.epoch);
-    },
-    onError: (error, _variables, context) => {
-      if (
-        !context ||
-        !isWipeGenerationCurrent(context.wipeGeneration) ||
-        !isEpochCurrent(context.epoch)
-      )
-        return;
-      if (deleteIsConverged(error)) invalidate(context.epoch);
-    },
-  });
-}
-
-export function useWorkspaceMembers(
-  tier: CredentialTier | null,
-  workspaceId: string | null,
-  enabled = true
-) {
-  const epoch = useCredentialEpoch();
-  return useQuery<{ data: OrganizationMember[]; totalCount: number | null }, ApiError>({
-    queryKey: ['workspaces', workspaceId ?? '', 'members', tier ?? 'none', epoch],
-    enabled: enabled && tier === 'management' && Boolean(workspaceId),
-    queryFn: ({ signal }) => fetchWorkspaceMembers(workspaceId as string, {}, signal),
-    staleTime: 60_000,
-    refetchOnWindowFocus: true,
-  });
-}
-
-export function useAddWorkspaceMembers(tier: CredentialTier | null) {
-  const client = useQueryClient();
-  const epoch = useCredentialEpoch();
-  return useMutation({
-    mutationFn: ({ id, userIds }: { id: string; userIds: string[] }) =>
-      addWorkspaceMembers(id, userIds),
-    onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
-    onSuccess: (_data, input, context) => {
-      if (
-        !context ||
-        !isWipeGenerationCurrent(context.wipeGeneration) ||
-        !isEpochCurrent(context.epoch)
-      )
-        return;
-      void client.invalidateQueries({ queryKey: ['workspaces', input.id, 'members'] });
-      void client.invalidateQueries({
-        queryKey: queryKeys.organizationMembers(tier, context.epoch),
-      });
-    },
-  });
-}
-
-export function useRemoveWorkspaceMembers(tier: CredentialTier | null) {
-  const client = useQueryClient();
-  const epoch = useCredentialEpoch();
-  return useMutation({
-    mutationFn: ({ id, userIds }: { id: string; userIds: string[] }) =>
-      removeWorkspaceMembers(id, userIds),
-    onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
-    onSuccess: (_data, input, context) => {
-      if (
-        !context ||
-        !isWipeGenerationCurrent(context.wipeGeneration) ||
-        !isEpochCurrent(context.epoch)
-      )
-        return;
-      void client.invalidateQueries({ queryKey: ['workspaces', input.id, 'members'] });
-      void client.invalidateQueries({
-        queryKey: queryKeys.organizationMembers(tier, context.epoch),
-      });
-    },
-  });
 }
 
 /* ------------------------------------------------------------ helpers -- */

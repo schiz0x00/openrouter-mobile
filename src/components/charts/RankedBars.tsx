@@ -20,7 +20,7 @@
  */
 
 import React, { useMemo, useRef, type ReactNode } from 'react';
-import { I18nManager, Pressable, StyleSheet, View } from 'react-native';
+import { I18nManager, PixelRatio, Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -31,6 +31,7 @@ import Animated, {
 import type { RankedItem } from '../../lib/analytics/series';
 import { easeOut } from '../../theme/motion';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { useTabFocused } from '../../hooks/useTabWarm';
 import { Text } from '../ui/Text';
 import { Icon } from '../ui/Icon';
 
@@ -154,6 +155,7 @@ export function RankedBars({
 }: RankedBarsProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
+  const focused = useTabFocused();
 
   const rows = useMemo(() => items.slice(0, maxRows), [items, maxRows]);
   const max = useMemo(() => rows.reduce((m, item) => (item.value > m ? item.value : m), 0), [rows]);
@@ -214,7 +216,7 @@ export function RankedBars({
             leading={leading?.(item)}
             pressable={onPressItem !== undefined && pressablePredicate(item)}
             onPress={onPressItem ? () => onPressItem(item) : undefined}
-            animate={!reduceMotion}
+            animate={!reduceMotion && focused}
           />
         );
       })}
@@ -297,6 +299,10 @@ function RankedBar({
   }));
 
   const detail = visibleDetail(item, formatDetail);
+  // Column scales with Dynamic Type (clamped 1..2) so values never ellipsize.
+  const fontScaleRaw = PixelRatio.getFontScale();
+  const fontScale = Number.isFinite(fontScaleRaw) ? Math.min(2, Math.max(1, fontScaleRaw)) : 1;
+  const valueColumnWidth = VALUE_COLUMN_WIDTH * fontScale;
 
   const content = (
     <>
@@ -310,7 +316,7 @@ function RankedBar({
         >
           {item.label}
         </Text>
-        <View style={styles.values}>
+        <View style={[styles.values, { width: valueColumnWidth, flexShrink: 1 }]}>
           <Text
             variant="captionStrong"
             tone={isOther ? 'tertiary' : 'primary'}
@@ -321,7 +327,7 @@ function RankedBar({
             {formatValue(item.value)}
           </Text>
           {detail ? (
-            <Text variant="micro" tone="tertiary" tabular numberOfLines={1} style={styles.detail}>
+            <Text variant="micro" tone="tertiary" tabular numberOfLines={2} style={styles.detail}>
               {detail}
             </Text>
           ) : null}
@@ -389,8 +395,9 @@ const styles = StyleSheet.create({
   leading: { marginRight: 8, justifyContent: 'center' },
   label: { flex: 1, marginRight: 12 },
   // The fixed right column: value right-aligned on the first line, detail
-  // under it. `flexShrink: 0` so the label truncates against a width that
-  // never moves between screens or between values.
+  // under it. Width scales with the system font scale at render (see
+  // RankedBar) so the label truncates against a width that never moves
+  // between screens or between values at the same Dynamic Type size.
   values: { width: VALUE_COLUMN_WIDTH, flexShrink: 0, alignItems: 'flex-end' },
   valueText: { textAlign: 'right' },
   detail: { textAlign: 'right' },

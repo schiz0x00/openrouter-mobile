@@ -22,6 +22,7 @@
 import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
 import { AccessibilityInfo, Modal } from 'react-native';
+import * as ScreenCapture from 'expo-screen-capture';
 
 import ByokScreen from '../byok';
 import { ApiError } from '../../lib/api/errors';
@@ -33,6 +34,11 @@ import {
   resetApi,
   waitFor,
 } from '../../testing/screen';
+
+jest.mock('expo-screen-capture', () => ({
+  preventScreenCaptureAsync: jest.fn(async () => undefined),
+  allowScreenCaptureAsync: jest.fn(async () => undefined),
+}));
 
 /** An unremarkable credential: no allowlists, so it is unrestricted. */
 const OPENAI = {
@@ -665,5 +671,61 @@ describe('creating while a create is in flight', () => {
       resolveCreate(OPENAI);
     });
     await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+  });
+});
+
+describe('provider filter pills are radios with counts (item 33)', () => {
+  it('renders counted radios and announces the settled filtered count', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({
+        fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 },
+        fetchProviders: PROVIDER_CATALOGUE,
+      });
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+      const radios = result.getAllByRole('radio');
+      const labels = radios.map((r) => r.props.accessibilityLabel);
+      expect(labels).toContain('All providers, 2 credentials');
+      expect(labels).toContain('OpenAI, 1 credentials');
+      expect(labels).toContain('Anthropic, 1 credentials');
+      expect(result.getByText('OpenAI · 1')).toBeTruthy();
+
+      await fireEvent.press(result.getByText('Anthropic · 1'));
+      await waitFor(() => expect(result.queryByText('Work laptop')).toBeNull());
+      expect(result.getByText('CI runner')).toBeTruthy();
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('1 of 2 credentials shown'), {
+        timeout: 3000,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('empty state carries the sole add CTA (item 3)', () => {
+  it('renders exactly one Add a credential button when empty', async () => {
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('No provider credentials')).toBeTruthy());
+    expect(result.getAllByText('Add a credential')).toHaveLength(1);
+  });
+});
+
+describe('capture protection unavailable', () => {
+  it('reveals anyway when prevention fails, and changes the hint to say so', async () => {
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    prevent.mockRejectedValueOnce(new Error('unavailable'));
+    givenApi({ fetchProviders: PROVIDER_CATALOGUE });
+    const result = await renderScreen(<ByokScreen />);
+    await openCreateForm(result);
+    await typeSecret(result);
+    await fireEvent.press(result.getByLabelText('Show the provider key'));
+    await waitFor(() =>
+      expect(result.getByText(/Screen-capture protection is unavailable/)).toBeTruthy()
+    );
+    expect(result.getByLabelText('Hide the provider key')).toBeTruthy();
   });
 });

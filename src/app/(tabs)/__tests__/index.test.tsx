@@ -620,3 +620,67 @@ describe('the connect prompt offers a way to connect', () => {
     expect(routerMock.push).toHaveBeenCalledWith('/connect');
   });
 });
+
+describe('overview pull-to-refresh gating and remedies', () => {
+  function refreshControlOf() {
+    const root = screen.getByTestId('overview-screen');
+    return (
+      root.props as {
+        refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+      }
+    ).refreshControl;
+  }
+
+  it('offers Add credits from the exhausted hero and opens the credits page', async () => {
+    givenApi({ fetchCredits: { total_credits: 20, total_usage: 20.48 } });
+    routeAnalytics({});
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
+    try {
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() => expect(screen.getByText('$20.48 of $20.00 used')).toBeTruthy());
+      await fireEvent.press(screen.getByText('Add credits at openrouter.ai/settings/credits'));
+      expect(openURL).toHaveBeenCalledWith('https://openrouter.ai/settings/credits');
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('hides the This period header when the analytics read fails first-load', async () => {
+    routeAnalytics({
+      stats: () => {
+        throw new ApiError({ kind: 'server', message: 'Stats unavailable.' });
+      },
+    });
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText('Stats unavailable.')).toBeTruthy());
+    expect(screen.queryByText('This period')).toBeNull();
+  });
+
+  it('does not fire management-only refetches on pull for a regular key', async () => {
+    routeAnalytics({});
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
+    await waitFor(() =>
+      expect(screen.getByText('Spend on this key — not your account balance')).toBeTruthy()
+    );
+    (mockedOpenrouter.fetchCredits as jest.Mock).mockClear();
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockClear();
+
+    const control = refreshControlOf();
+    expect(typeof control?.props.onRefresh).toBe('function');
+    control?.props.onRefresh?.();
+    // Let the gated refresh settle, then prove nothing management-only fired.
+    await act(async () => {});
+    expect(mockedOpenrouter.fetchCredits).not.toHaveBeenCalled();
+    expect(mockedOpenrouter.queryAnalytics).not.toHaveBeenCalled();
+  });
+
+  it('still refetches management queries on pull for a management key', async () => {
+    routeAnalytics({});
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText('Left')).toBeTruthy());
+    (mockedOpenrouter.fetchCredits as jest.Mock).mockClear();
+
+    refreshControlOf()?.props.onRefresh?.();
+    await waitFor(() => expect(mockedOpenrouter.fetchCredits).toHaveBeenCalled());
+  });
+});

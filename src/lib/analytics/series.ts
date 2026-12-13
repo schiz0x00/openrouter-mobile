@@ -33,6 +33,10 @@ export interface Series {
   points: SeriesPoint[];
   total: number;
   peak: number;
+  /** Smallest bucket value (true minimum, seeded from points; 0 when empty). */
+  trough: number;
+  /** Any finite non-zero bucket (so all-negative windows are non-empty). */
+  hasNonZero: boolean;
   mean: number;
   /**
    * Request-weighted mean, when a weight column was supplied. For a *rate*
@@ -140,6 +144,10 @@ export function buildTimeSeries(
 
   const total = usable.reduce((sum, p) => sum + p.v, 0);
   const peak = usable.reduce((max, p) => (p.v > max ? p.v : max), 0);
+  const trough = usable.length
+    ? usable.reduce((min, p) => (p.v < min ? p.v : min), usable[0]?.v ?? 0)
+    : 0;
+  const hasNonZero = usable.some((p) => Number.isFinite(p.v) && p.v !== 0);
   const mean = usable.length ? total / usable.length : 0;
 
   // Weights are accumulated per bucket *before* the trim, then read back off
@@ -181,6 +189,8 @@ export function buildTimeSeries(
     points: usable,
     total,
     peak,
+    trough,
+    hasNonZero,
     mean,
     weightedMean,
     hasValue,
@@ -244,7 +254,11 @@ export function buildRanked(
     }
   }
 
-  const grandTotal = [...totals.values()].reduce((sum, item) => sum + item.value, 0);
+  const positiveTotal = [...totals.values()].reduce(
+    (sum, item) => sum + Math.max(0, item.value),
+    0
+  );
+  const grandTotal = positiveTotal;
   // A share only exists against a positive total. At exactly zero every row
   // used to carry `share: 0` and screens printed "0%" twelve times over a
   // wall of empty tracks — `hasShare` is how a screen knows to suppress the
@@ -271,8 +285,8 @@ export function buildRanked(
     key,
     label: v.label,
     value: v.value,
-    share: grandTotal > 0 ? v.value / grandTotal : 0,
-    hasShare,
+    share: v.value > 0 && grandTotal > 0 ? v.value / grandTotal : 0,
+    hasShare: v.value < 0 ? false : hasShare,
     requestCount: v.requestCount,
     tokens: v.tokens,
   }));
@@ -285,8 +299,8 @@ export function buildRanked(
       key: '__other__',
       label: `${tail.length} more`,
       value: restValue,
-      share: grandTotal > 0 ? restValue / grandTotal : 0,
-      hasShare,
+      share: restValue > 0 && grandTotal > 0 ? restValue / grandTotal : 0,
+      hasShare: restValue > 0 ? hasShare : false,
       requestCount: restRequests,
       tokens: restTokens,
     });
@@ -391,7 +405,7 @@ export function percentile(values: readonly number[], p: number): number | null 
  */
 export function describeShape(series: Series): string {
   if (series.points.length === 0) return 'No data';
-  const nonZero = series.points.filter((p) => p.v > 0);
+  const nonZero = series.points.filter((p) => p.v !== 0);
   if (nonZero.length === 0) return 'No activity';
   if (series.points.length === 1) return 'Single point';
   if (series.peakShare > 0.6) return 'One dominant spike';

@@ -37,7 +37,15 @@ import * as Clipboard from 'expo-clipboard';
 import * as ScreenCapture from 'expo-screen-capture';
 import { router, useNavigation } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Keyboard, Pressable, StyleSheet, View } from 'react-native';
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  Keyboard,
+  Platform,
+  Pressable,
+  StyleSheet,
+  View,
+} from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
 import {
@@ -123,6 +131,11 @@ export default function ConnectScreen() {
   const navigation = useNavigation?.() as unknown as NavigationLike | null | undefined;
   const [secret, setSecret] = useState('');
   const [revealed, setRevealed] = useState(false);
+  // True only while the key is shown after capture protection failed to
+  // engage: the toggle still reveals (protection unavailable must not hide
+  // the user's own key), but the footer then says so instead of implying
+  // the usual protection is in place.
+  const [captureBlocked, setCaptureBlocked] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [confirmingBusy, setConfirmingBusy] = useState(false);
   const pendingRemoveActionRef = useRef<unknown>(null);
@@ -157,21 +170,53 @@ export default function ConnectScreen() {
     const s = useCredentialStore.getState();
     return s.profile === null && s.status === 'disconnected' && s.epoch === 0 && s.hydrated;
   });
+  const successRef = useRef<View>(null);
+  const successAnnouncedRef = useRef(false);
+  // Once per success transition: iOS moves focus to the new heading, Android/
+  // web announce — never both on one platform (double-speak).
+  useEffect(() => {
+    if (!connectedTier || successAnnouncedRef.current) return;
+    successAnnouncedRef.current = true;
+    if (Platform.OS === 'ios') {
+      const node = successRef.current ? findNodeHandle(successRef.current) : null;
+      const target = node ?? successRef.current;
+      if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+    } else {
+      announce(`Connected — ${TIER_COPY[connectedTier].title}`);
+    }
+  }, [connectedTier]);
 
   // The pasted secret lives in component state for exactly as long as the form
   // is on screen. Clearing it on the way out means it cannot be captured by a
   // later unmount, a screen recording of state, or a fast-refresh snapshot.
   useEffect(() => () => setSecret(''), []);
 
-  // Screen-capture protection while the pasted secret is revealed (item 46),
-  // mirroring the created-key sheet in keys.tsx.
+  // Screen-capture protection while the pasted secret is revealed. The
+  // Show handler awaits prevent BEFORE flipping revealed on; this effect is
+  // the deduped backstop + cleanup, keyed on the boolean alone so typing
+  // while revealed no longer churns allow/prevent per keystroke.
   useEffect(() => {
-    if (!revealed || secret.length === 0) return;
+    if (!revealed) return;
     void ScreenCapture.preventScreenCaptureAsync().catch(() => {});
     return () => {
       void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
     };
-  }, [revealed, secret.length]);
+  }, [revealed]);
+
+  const toggleReveal = useCallback(async () => {
+    if (!revealed) {
+      try {
+        await ScreenCapture.preventScreenCaptureAsync();
+        setCaptureBlocked(false);
+      } catch {
+        // Still flip: unavailable protection must not hide the user's own key.
+        setCaptureBlocked(true);
+      }
+    } else {
+      setCaptureBlocked(false);
+    }
+    setRevealed((v) => !v);
+  }, [revealed]);
 
   // ONE normalization, used by the looks-valid check, the submit gate and the
   // probe itself: strip every whitespace character. A key copied out of an
@@ -288,7 +333,9 @@ export default function ConnectScreen() {
     const primaryDestination = connectedTier === 'management' ? '/' : '/(tabs)/models';
     return (
       <Screen testID="connect-success">
-        <ResultNotice tier={connectedTier} canGoBack={canGoBack} />
+        <View ref={successRef}>
+          <ResultNotice tier={connectedTier} canGoBack={canGoBack} />
+        </View>
         {canGoBack ? (
           // A returning user (add/replace a key from Settings) goes back to
           // exactly where they were — replacing their stack with a tier
@@ -321,6 +368,35 @@ export default function ConnectScreen() {
     );
   }
 
+  const getKeySection = (
+    <Section gap={theme.spacing.xxs}>
+      <SectionHeader title="GET A KEY" />
+      <Surface bordered={false}>
+        <ListRow
+          title="Create a regular key"
+          subtitle="openrouter.ai/settings/keys"
+          onPress={() => {
+            openExternal(KEYS_URL);
+          }}
+          accessibilityHint="Opens openrouter.ai in your browser"
+        />
+        <View style={{ height: theme.hairline, backgroundColor: theme.colors.separator }} />
+        <ListRow
+          title="Create a Management key"
+          subtitle="openrouter.ai/settings/management-keys"
+          onPress={() => {
+            openExternal(MANAGEMENT_KEYS_URL);
+          }}
+          accessibilityHint="Opens openrouter.ai in your browser"
+        />
+      </Surface>
+      <Text variant="caption" tone="tertiary" numberOfLines={2}>
+        A Management key can create and delete every key. Add a spend limit and expiry before
+        pasting it.
+      </Text>
+    </Section>
+  );
+
   const guidanceCopy = TIER_COPY[guidanceTier];
 
   return (
@@ -342,6 +418,8 @@ export default function ConnectScreen() {
           </Text>
         ) : null}
       </Section>
+
+      {isFirstRun ? getKeySection : null}
 
       <Section gap={theme.spacing.md}>
         <SectionHeader title="PASTE A KEY" />
@@ -388,6 +466,15 @@ export default function ConnectScreen() {
                     : 'Looks like an OpenRouter key. It will be verified before it is stored.'}
                 </Text>
               )}
+              {captureBlocked && revealed ? (
+                <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
+                  <Icon name="warning" size={16} color={theme.colors.warning} />
+                  <Text variant="caption" tone="warning" style={styles.hintText}>
+                    Screen-capture protection is unavailable on this device, so this key can be
+                    captured while it is shown.
+                  </Text>
+                </View>
+              ) : null}
               <View style={[styles.footerActions, { gap: theme.spacing.sm }]}>
                 <Button
                   label="Paste"
@@ -404,7 +491,7 @@ export default function ConnectScreen() {
                   variant="ghost"
                   size="sm"
                   disabled={busy}
-                  onPress={() => setRevealed((v) => !v)}
+                  onPress={() => void toggleReveal()}
                   accessibilityHint="Toggles whether the pasted key is visible on screen"
                 />
               </View>
@@ -430,6 +517,7 @@ export default function ConnectScreen() {
               error={error}
               compact
               onRetry={error.retryable ? () => void onConnect() : undefined}
+              busy={busy}
             />
             {!error.retryable ? (
               <View style={styles.retryRow}>
@@ -509,32 +597,7 @@ export default function ConnectScreen() {
         </View>
       </Sheet>
 
-      <Section gap={theme.spacing.xxs}>
-        <SectionHeader title="GET A KEY" />
-        <Surface bordered={false}>
-          <ListRow
-            title="Create a regular key"
-            subtitle="openrouter.ai/settings/keys"
-            onPress={() => {
-              openExternal(KEYS_URL);
-            }}
-            accessibilityHint="Opens openrouter.ai in your browser"
-          />
-          <View style={{ height: theme.hairline, backgroundColor: theme.colors.separator }} />
-          <ListRow
-            title="Create a Management key"
-            subtitle="openrouter.ai/settings/management-keys"
-            onPress={() => {
-              openExternal(MANAGEMENT_KEYS_URL);
-            }}
-            accessibilityHint="Opens openrouter.ai in your browser"
-          />
-        </Surface>
-        <Text variant="caption" tone="tertiary" numberOfLines={2}>
-          A Management key can create and delete every key. Add a spend limit and expiry before
-          pasting it.
-        </Text>
-      </Section>
+      {!isFirstRun ? getKeySection : null}
     </Screen>
   );
 }
@@ -656,7 +719,7 @@ function ResultNotice({ tier, canGoBack }: { tier: CredentialTier; canGoBack: bo
   return (
     <Surface level="sunken" padding={theme.spacing.xl} style={{ marginTop: theme.spacing.xxl }}>
       <View style={styles.resultIcon}>
-        <Icon name="lock" size={26} tone="success" accessibilityLabel="Connected" />
+        <Icon name="lock" size={26} tone="success" />
       </View>
       <Text
         variant="title2"

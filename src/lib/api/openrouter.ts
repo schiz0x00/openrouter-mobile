@@ -21,10 +21,8 @@
  *     `fetchProviders` *is* called, but by the BYOK screen's own query rather
  *     than by a hook here, because it is public and credential-scoped caching
  *     would be wrong for it.
- *   - `fetchUserModels` (and `useUserModels` in `hooks/queries.ts`) — `/models/user`
- *     adds per-user playground data that no screen renders.
  *   - `fetchModelCount`, `fetchByokCredential`, `fetchWorkspaceBudget`,
- *     `deleteWorkspaceBudget`, `fetchWorkspaceMembers`, `fetchAllKeyAssignments`,
+ *     `deleteWorkspaceBudget`, `fetchAllKeyAssignments`,
  *     `fetchAllMemberAssignments`, `fetchGuardrail` — spec-verified routes with no
  *     surface. They exist so wiring one up is a screen change rather than a
  *     re-derivation of the field names. (`fetchGuardrails`, the list, *is*
@@ -40,8 +38,11 @@
  * is added, the corresponding row in
  * `app-store/app-store-review-notes.md` §3 changes with it.
  *
- * The guardrail and workspace-lifecycle wrappers are a third category: they
- * are reached, by `app/guardrails.tsx` and the workspaces screen.
+ * The guardrail wrappers are a third category: they are reached by
+ * `app/guardrails.tsx`. Workspace lifecycle writes (create/update/delete a
+ * workspace, its membership) have no surface and were deleted rather than
+ * left as epoch-rewritten dead code; the budget wrappers the Workspaces
+ * screen uses remain.
  */
 
 import { request, requestTyped } from './client';
@@ -70,7 +71,6 @@ import {
   deleteBudgetResponseSchema,
   deleteGuardrailResponseSchema,
   deleteKeyResponseSchema,
-  deleteWorkspaceResponseSchema,
   type FrontendProvider,
   frontendProviderListSchema,
   type Generation,
@@ -88,7 +88,6 @@ import {
   keyInfoSchema,
   type MemberAssignment,
   memberAssignmentListSchema,
-  memberListSchema,
   type Model,
   modelCountSchema,
   modelDetailSchema,
@@ -106,11 +105,7 @@ import {
   type WorkspaceBudget,
   workspaceBudgetEnvelopeSchema,
   workspaceBudgetListSchema,
-  workspaceEnvelopeSchema,
   workspaceListSchema,
-  workspaceMemberMutationSchema,
-  workspaceMemberRemovalSchema,
-  WorkspaceWriteFields,
   type ZdrEndpoint,
   zdrEndpointListSchema,
 } from './schemas';
@@ -252,12 +247,6 @@ export async function fetchModels(signal?: AbortSignal): Promise<Model[]> {
   return res.data;
 }
 
-/** `GET /api/v1/models/user` — per-user model metadata, including endpoints. */
-export async function fetchUserModels(signal?: AbortSignal): Promise<Model[]> {
-  const res = await requestTyped({ path: '/models/user', signal }, modelListSchema);
-  return res.data;
-}
-
 /**
  * `GET /api/v1/model/{author}/{slug}` — **singular**. The plural `/models/`
  * form 404s live; only the `/endpoints` sub-route keeps its plural. Verified
@@ -360,6 +349,48 @@ export async function fetchApiKeys(
     apiKeyListSchema
   );
   return res.data;
+}
+
+/**
+ * Every API key on the account, walking `offset` to an empty page (deduped
+ * by hash, no-progress guarded). Picker-scoped for guardrail assignment:
+ * `/keys` reports no total and takes no limit, so an empty page is the only
+ * honest terminator. Throws on no-progress/runaway so a first page is never
+ * presented as the whole roster.
+ */
+export async function fetchAllApiKeys(signal?: AbortSignal): Promise<ApiKey[]> {
+  const MAX_PAGES = 100;
+  const data: ApiKey[] = [];
+  const seen = new Set<string>();
+  let offset = 0;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const res = await fetchApiKeys({ offset, includeDisabled: true }, signal);
+    if (res.length === 0) break;
+    let added = 0;
+    for (const row of res) {
+      const identity = row.hash ?? `__nohash_${offset + added}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      data.push(row);
+      added += 1;
+    }
+    offset += res.length;
+    if (added === 0) {
+      throw new ApiError({
+        kind: 'server',
+        message: 'The key list did not page consistently, so every key could not be read.',
+        remedy: 'Try again.',
+      });
+    }
+    if (page === MAX_PAGES - 1) {
+      throw new ApiError({
+        kind: 'server',
+        message: 'The key list has more entries than one read can page through.',
+        remedy: 'Try again.',
+      });
+    }
+  }
+  return data;
 }
 
 /**
@@ -602,13 +633,68 @@ export async function fetchZdrEndpoints(signal?: AbortSignal): Promise<ZdrEndpoi
  * statistics.
  */
 export async function fetchOrganizationMembers(
+  params: { offset?: number; limit?: number } = {},
   signal?: AbortSignal
 ): Promise<{ data: OrganizationMember[]; totalCount: number | null }> {
   const res = await requestTyped(
-    { path: '/organization/members', signal },
+    {
+      path: '/organization/members',
+      query: { offset: params.offset, limit: params.limit },
+      signal,
+    },
     organizationMemberListSchema
   );
   return { data: res.data, totalCount: res.total_count };
+}
+
+/**
+ * Every organization member, paging to completion (deduped by member id).
+ * Used picker-scoped by the guardrail assignment picker, where a first-page
+ * cut would silently make members beyond page one unassignable. Terminates
+ * at `totalCount` or a short page; throws on no-progress / runaway paging so
+ * callers surface a load failure instead of presenting page one as complete.
+ */
+export async function fetchAllOrganizationMembers(
+  signal?: AbortSignal
+): Promise<{ data: OrganizationMember[]; totalCount: number | null }> {
+  const PAGE_SIZE = 100;
+  const MAX_PAGES = 100;
+  const data: OrganizationMember[] = [];
+  const seen = new Set<string>();
+  let totalCount: number | null = null;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const res = await fetchOrganizationMembers({ offset: data.length, limit: PAGE_SIZE }, signal);
+    totalCount = res.totalCount;
+    let added = 0;
+    for (const row of res.data) {
+      const identity = row.id ?? `__noid_${data.length}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      data.push(row);
+      added += 1;
+    }
+    if (res.data.length > 0 && added === 0) {
+      throw new ApiError({
+        kind: 'server',
+        message: 'The member list did not page consistently, so the full roster is unavailable.',
+        remedy: 'Try again.',
+      });
+    }
+    if (res.data.length === 0) break;
+    if (totalCount !== null) {
+      if (data.length >= totalCount) break;
+    } else if (res.data.length < PAGE_SIZE) {
+      break;
+    }
+    if (page === MAX_PAGES - 1) {
+      throw new ApiError({
+        kind: 'server',
+        message: 'The member list has more entries than one read can page through.',
+        remedy: 'Try again.',
+      });
+    }
+  }
+  return { data, totalCount };
 }
 
 /* ------------------------------------------------------------------ byok -- */
@@ -716,36 +802,6 @@ export async function deleteByokCredential(id: string, signal?: AbortSignal): Pr
 /* ------------------------------------------------------------ workspaces -- */
 
 /**
- * Copies only the fields the workspace write routes declare.
- *
- * The workspaces screen also *reads* flags this body cannot write
- * (`include_byok_in_budgets` is required on the write body but absent from the
- * spec's property list), so a screen that spread its whole `Workspace` record
- * into the body would send fields the route does not document. Naming them
- * keeps the write surface honest.
- */
-function workspaceWriteBody(input: WorkspaceWriteFields): Record<string, unknown> {
-  const body: Record<string, unknown> = {};
-  for (const field of [
-    'name',
-    'slug',
-    'description',
-    'default_text_model',
-    'default_image_model',
-    'default_provider_sort',
-    'disabled_server_tools',
-    'io_logging_sampling_rate',
-    'is_observability_io_logging_enabled',
-    'is_observability_broadcast_enabled',
-    'is_data_discount_logging_enabled',
-    'io_logging_api_key_ids',
-  ] as const) {
-    if (input[field] !== undefined) body[field] = input[field];
-  }
-  return body;
-}
-
-/**
  * `GET /api/v1/workspaces` — **Management key required.**
  *
  * Returns `{ data, totalCount }` (`totalCount` null when unreported) for the
@@ -757,134 +813,6 @@ export async function fetchWorkspaces(
 ): Promise<{ data: Workspace[]; totalCount: number | null }> {
   const res = await requestTyped({ path: '/workspaces', signal }, workspaceListSchema);
   return { data: res.data ?? [], totalCount: res.total_count };
-}
-
-/**
- * `POST /api/v1/workspaces` — **Management key required.**
- *
- * `name` **and** `slug` are both required, and the slug is what
- * `/workspaces/{workspace_ref}/budgets` will also accept, so a workspace
- * created with no slug would have no path the budget routes could address.
- *
- * Not replayed on a transient failure: a replay would create a second
- * workspace with a different auto-generated suffix rather than returning the
- * one that exists.
- */
-/**
- * `name` and `slug` are **required** here rather than left as the optional
- * fields they are on `PATCH`. The spec marks both `required`, so the
- * `Pick<…, 'name' | 'slug'>` form above carried the *optional* version of both —
- * which let a caller omit them, and the route answers 400 for a body missing
- * either. The omission therefore surfaced as a server error rather than as a
- * type error, directly under a comment promising both were required. This is
- * the same create/update split `KeyCreateInput` / `KeyUpdateInput` makes for
- * the same reason.
- */
-export interface CreateWorkspaceInput extends WorkspaceWriteFields {
-  name: string;
-  /** Also accepted by the budget routes in place of a UUID. */
-  slug: string;
-}
-
-// Re-exported so consumers can type a workspace write body without reaching
-// into the schema module for a type that belongs to this file's contract.
-export type { WorkspaceWriteFields };
-
-export async function createWorkspace(
-  input: CreateWorkspaceInput,
-  signal?: AbortSignal
-): Promise<Workspace> {
-  const res = await requestTyped(
-    { method: 'POST', path: '/workspaces', body: workspaceWriteBody(input), signal },
-    workspaceEnvelopeSchema
-  );
-  return res.data;
-}
-
-/** `PATCH /api/v1/workspaces/{id}` — **Management key required.** */
-export async function updateWorkspace(
-  id: string,
-  input: WorkspaceWriteFields,
-  signal?: AbortSignal
-): Promise<Workspace> {
-  const res = await requestTyped(
-    {
-      method: 'PATCH',
-      path: `/workspaces/${encodeURIComponent(id)}`,
-      body: workspaceWriteBody(input),
-      signal,
-    },
-    workspaceEnvelopeSchema
-  );
-  return res.data;
-}
-
-/**
- * `DELETE /api/v1/workspaces/{id}` — **Management key required.** Irreversible.
- *
- * `confirm_default_workspace_deletion` must be sent to delete the account's
- * **default** workspace, and the route answers 400 without it. It is a
- * required parameter for that case rather than a convenience, so the caller
- * has to state that the user confirmed it.
- */
-export async function deleteWorkspace(
-  id: string,
-  params: { isDefault?: boolean } = {},
-  signal?: AbortSignal
-): Promise<void> {
-  const res = await request({
-    method: 'DELETE',
-    path: `/workspaces/${encodeURIComponent(id)}`,
-    query: { confirm_default_workspace_deletion: params.isDefault ? 'true' : undefined },
-    signal,
-  });
-  const parsed = deleteWorkspaceResponseSchema.safeParse(res);
-  if (!parsed.success || parsed.data.deleted !== true) {
-    throw new ApiError({
-      kind: 'bad_request',
-      message: 'OpenRouter did not confirm that the workspace was deleted.',
-      remedy: 'Try again. If it persists, delete it at openrouter.ai.',
-    });
-  }
-}
-
-/** Adds members to a workspace. Answers the resulting roster, not a count. */
-export async function addWorkspaceMembers(
-  id: string,
-  userIds: string[],
-  signal?: AbortSignal
-): Promise<{ addedCount: number; data: OrganizationMember[] }> {
-  const res = await requestTyped(
-    {
-      method: 'POST',
-      path: `/workspaces/${encodeURIComponent(id)}/members/add`,
-      body: { user_ids: userIds },
-      signal,
-    },
-    workspaceMemberMutationSchema
-  );
-  return { addedCount: res.added_count, data: res.data ?? [] };
-}
-
-/** Removes members from a workspace. Irreversible; answers a count only. */
-export async function removeWorkspaceMembers(
-  id: string,
-  userIds: string[],
-  signal?: AbortSignal
-): Promise<number> {
-  const res = await requestTyped(
-    {
-      method: 'POST',
-      path: `/workspaces/${encodeURIComponent(id)}/members/remove`,
-      body: { user_ids: userIds },
-      // Every sibling in this file forwards `signal`. Omitting it here made
-      // this the one route an unmounting screen could not cancel, so the
-      // request outlived the member list it was meant to update.
-      signal,
-    },
-    workspaceMemberRemovalSchema
-  );
-  return res.removed_count;
 }
 
 /**
@@ -979,30 +907,6 @@ export async function deleteWorkspaceBudget(
       remedy: 'Try again. If it persists, edit the workspace at openrouter.ai.',
     });
   }
-}
-
-/**
- * `GET /api/v1/workspaces/{id}/members` — **Management key required.**
- *
- * The per-workspace roster, which is a different list from
- * `GET /api/v1/organization/members`: a workspace can hold a subset of the
- * organization. `total_count` is honoured here (unlike `/keys`, which is
- * offset-only), so the page is known to be a page and not the whole list.
- */
-export async function fetchWorkspaceMembers(
-  workspaceId: string,
-  params: { offset?: number; limit?: number } = {},
-  signal?: AbortSignal
-): Promise<{ data: OrganizationMember[]; totalCount: number | null }> {
-  const res = await requestTyped(
-    {
-      path: `/workspaces/${encodeURIComponent(workspaceId)}/members`,
-      query: { offset: params.offset, limit: params.limit },
-      signal,
-    },
-    memberListSchema
-  );
-  return { data: res.data, totalCount: res.total_count };
 }
 
 /* ----------------------------------------------------------- guardrails -- */

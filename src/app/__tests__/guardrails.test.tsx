@@ -808,3 +808,24 @@ describe('deleting a guardrail', () => {
     });
   });
 });
+
+describe('guardrail card edit affordance (item 5)', () => {
+  it('labels the constructive action beside Show what this governs', async () => {
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
+    expect(result.getByText('Edit')).toBeTruthy();
+    await fireEvent.press(result.getByText('Edit'));
+    await waitFor(() => expect(result.getByLabelText('Guardrail name')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+  });
+});
+
+describe('empty state carries the sole create CTA (item 3)', () => {
+  it('renders exactly one Create guardrail button when empty', async () => {
+    givenApi({ fetchGuardrails: { data: [], totalCount: 0 } });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('No guardrails')).toBeTruthy());
+    expect(result.getAllByText('Create guardrail')).toHaveLength(1);
+  });
+});

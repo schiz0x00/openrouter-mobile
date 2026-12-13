@@ -176,3 +176,13 @@ describe('VendorLogo without a hoisted map', () => {
     expect(result.getByText('ZU', { includeHiddenElements: true })).toBeTruthy();
   });
 });
+
+describe('VendorLogo tile hides initials from TalkBack (item 34)', () => {
+  it('marks the tile no-hide-descendants', async () => {
+    const result = await renderScreen(<VendorLogo vendor="openai" icons={{}} />);
+    const found = allHosts(result).some(
+      (node) => node.props.importantForAccessibility === 'no-hide-descendants'
+    );
+    expect(found).toBe(true);
+  });
+});

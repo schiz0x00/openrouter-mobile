@@ -11,7 +11,14 @@
  * is actually fine.
  */
 
-import { summarizeActivity, summarizeBalance, summarizeKeyUsage, summarizeRows } from '../summary';
+import {
+  projectDailySpend,
+  summarizeActivity,
+  summarizeBalance,
+  summarizeKeyUsage,
+  summarizeLatency,
+  summarizeRows,
+} from '../summary';
 
 describe('summarizeKeyUsage: the cap meter measures the reset window', () => {
   it('uses the remaining figure as the numerator, not lifetime usage', () => {
@@ -284,5 +291,66 @@ describe('summarizeActivity zero-spend ranking (item 6)', () => {
     expect(summary.topModels[0]?.requestCount).toBe(5);
     expect(summary.topModels[0]?.hasShare).toBe(false);
     expect(summary.spendFree).toBe(true);
+  });
+});
+
+describe('windowedSpend: the cap caption numerator', () => {
+  it('pairs windowed spend with the cap for a resetting key', () => {
+    const s = summarizeKeyUsage({ usage: 340, limit: 10, limit_remaining: 9.5 });
+    expect(s.windowedSpend).toBe(0.5);
+    expect(s.spentInWindow).toBe(0.5);
+  });
+  it('equals lifetime usage for a lifetime cap in-contract', () => {
+    expect(summarizeKeyUsage({ usage: 5, limit: 10, limit_remaining: 5 }).windowedSpend).toBe(5);
+  });
+  it('is null when uncapped and floored when remaining exceeds the limit', () => {
+    expect(
+      summarizeKeyUsage({ usage: 5, limit: null, limit_remaining: null }).windowedSpend
+    ).toBeNull();
+    expect(summarizeKeyUsage({ usage: 5, limit: 10, limit_remaining: 12 }).windowedSpend).toBe(0);
+  });
+  it('falls back to usage only when no remaining figure was reported', () => {
+    expect(summarizeKeyUsage({ usage: 7, limit: 10 }).windowedSpend).toBe(7);
+  });
+});
+
+describe('retained helpers: projectDailySpend / summarizeLatency', () => {
+  it('projects only after 3h elapsed and never below zero input', () => {
+    expect(projectDailySpend(10, new Date('2026-01-01T02:00:00Z'))).toBeNull();
+    expect(projectDailySpend(12, new Date('2026-01-01T12:00:00Z'))).toBe(24);
+    expect(projectDailySpend(0, new Date('2026-01-01T12:00:00Z'))).toBe(0);
+  });
+  it('summarizes latency percentiles and ignores non-finite/negative samples', () => {
+    const s = summarizeLatency([100, 200, 300, Number.NaN, -5]);
+    expect(s.p50).toBe(200);
+    expect(s.p95).toBe(300);
+    expect(s.mean).toBe(200);
+    expect(summarizeLatency([]).p50).toBeNull();
+  });
+});
+
+describe('negative (refund) values in ranked shares', () => {
+  it('shares positives against the positive total and gives refunds none', () => {
+    const s = summarizeActivity([
+      { date: '2026-09-27', model: 'a', usage: 100, requests: 1 },
+      { date: '2026-09-27', model: 'b', usage: -5, requests: 1 },
+    ] as never[]);
+    const a = s.topModels.find((m) => m.key === 'a');
+    const b = s.topModels.find((m) => m.key === 'b');
+    expect(a?.share).toBe(1);
+    expect(a?.hasShare).toBe(true);
+    expect(b?.value).toBe(-5);
+    expect(b?.share).toBe(0);
+    expect(b?.hasShare).toBe(false);
+    expect(s.totalCost).toBe(95);
+  });
+  it('keeps positives shareable when refunds dominate the net', () => {
+    const s = summarizeActivity([
+      { date: '2026-09-27', model: 'a', usage: 100, requests: 1 },
+      { date: '2026-09-27', model: 'b', usage: -150, requests: 1 },
+    ] as never[]);
+    expect(s.topModels.find((m) => m.key === 'a')?.share).toBe(1);
+    expect(s.topModels.find((m) => m.key === 'a')?.hasShare).toBe(true);
+    expect(s.totalCost).toBe(-50);
   });
 });

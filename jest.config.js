@@ -31,5 +31,19 @@ module.exports = {
     '!src/**/index.ts',
     '!src/testing/**',
   ],
+  // Coverage ratchet (gauntlet round 3): measured baseline at introduction was
+  // 86.6 statements / 76.9 branches / 83.5 functions / 89.3 lines. Thresholds
+  // sit ~4 points below so a small uncovered addition does not break the run,
+  // but silent erosion — deleting tests or landing untested branches — trips
+  // it. Only enforced when coverage is collected (`jest --coverage`); plain
+  // `pnpm test` does not collect.
+  coverageThreshold: {
+    global: {
+      statements: 82,
+      branches: 72,
+      functions: 79,
+      lines: 85,
+    },
+  },
   testMatch: ['<rootDir>/src/**/*.test.ts', '<rootDir>/src/**/*.test.tsx'],
 };

@@ -26,7 +26,7 @@
 
 import { z } from 'zod';
 
-import { loadCredential } from '../storage/vault';
+import { loadCredential, VaultReadUnavailable } from '../storage/vault';
 import {
   API_MAX_ATTEMPTS,
   ApiError,
@@ -479,6 +479,17 @@ export async function attempt(
           });
         }
         if (timedOut) throw timedOutError(err);
+        if (err instanceof VaultReadUnavailable) {
+          // Retryable, never unauthorized: a transient keychain read failure
+          // must not look like a missing/rejected credential (which would
+          // trigger the auth probe that disconnects the session).
+          throw new ApiError({
+            kind: 'unknown',
+            message: 'Secure store unavailable. Try again.',
+            retryable: true,
+            cause: err,
+          });
+        }
         throw toApiError(err);
       }
       // The signal may have aborted while the read was in flight and won its

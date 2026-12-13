@@ -27,6 +27,7 @@ import {
   persistProfile,
   removeStoredProfileBestEffort,
   saveCredential,
+  VaultReadUnavailable,
   type CredentialProfile,
   type CredentialTier,
 } from '../lib/storage/vault';
@@ -215,7 +216,38 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
 
   hydrate: async () => {
     const mine = claimEpoch();
-    const [secret, profile] = await Promise.all([loadCredential(), loadProfile()]);
+    let secret: string | null;
+    let profile: CredentialProfile | null;
+    try {
+      [secret, profile] = await Promise.all([loadCredential(), loadProfile()]);
+    } catch (err) {
+      if (superseded(mine)) return;
+      if (err instanceof VaultReadUnavailable) {
+        // Transient keychain failure is NOT "no credential": stay checking
+        // with a retryable error so a later verify (foreground/reconnect)
+        // can re-read, instead of settling disconnected forever.
+        let loadedProfile: CredentialProfile | null = null;
+        try {
+          loadedProfile = await loadProfile();
+        } catch {
+          loadedProfile = null;
+        }
+        if (superseded(mine)) return;
+        set({
+          status: 'checking',
+          profile: loadedProfile,
+          hydrated: true,
+          isRevalidating: false,
+          error: new ApiError({
+            kind: 'unknown',
+            message: 'Secure store unavailable. Try again.',
+            retryable: true,
+          }),
+        });
+        return;
+      }
+      throw err;
+    }
     // A connect or disconnect was claimed while the vault was being read. That
     // newer operation owns the store: finishing here would either overwrite its
     // state or — because `verify()` claims a fresh token — silently supersede a
@@ -429,7 +461,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // it must be the winner. The token it claims is what invalidates every
     // verify/connect already in flight.
     claimEpoch();
-    await clearCopiedSecretNow().catch(() => {});
+    const clipboardCleared = await clearCopiedSecretNow().catch(() => false);
     await clearCredential();
     await dropAccountCache();
     set({
@@ -439,7 +471,16 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       // `epoch`, which is what keeps a post-disconnect /connect mount from
       // mistaking itself for a first run.
       hydrated: true,
-      error: null,
+      // Surface a failed clipboard clear via the store error rather than
+      // discarding it: disconnect has no other result channel, and a copied
+      // key left pasteable must not be silently reported as wiped.
+      error: clipboardCleared
+        ? null
+        : new ApiError({
+            kind: 'unknown',
+            message: 'The copied key could not be cleared from the clipboard.',
+            retryable: true,
+          }),
       isRevalidating: false,
       epoch: get().epoch + 1,
       lastVerifiedAt: null,

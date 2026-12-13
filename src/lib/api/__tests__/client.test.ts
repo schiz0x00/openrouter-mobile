@@ -17,7 +17,8 @@ import {
   shouldRetryApiError,
   shouldRetryQuery,
 } from '../errors';
-import { saveCredential } from '../../storage/vault';
+import * as SecureStore from 'expo-secure-store';
+import { clearCredential, saveCredential } from '../../storage/vault';
 
 const SECRET = 'sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const PROFILE = { label: 'sk-or-v1-aaaa…aaaa', tier: 'regular' as const };
@@ -334,12 +335,15 @@ describe('retry taxonomy: one table, one budget', () => {
       expect(shouldRetryApiError(error)).toBe(expected);
       // The React Query gate retries no ApiError at all: the client loop has
       // already spent (or refused) the budget by the time one reaches it.
-      expect(shouldRetryQuery(error)).toBe(false);
+      expect(shouldRetryQuery(0, error)).toBe(false);
     }
   );
 
-  it('retries non-ApiError throws at the query layer only', () => {
-    expect(shouldRetryQuery(new Error('boom'))).toBe(true);
+  it('retries non-ApiError throws at the query layer only, within budget', () => {
+    expect(shouldRetryQuery(0, new Error('boom'))).toBe(true);
+    expect(shouldRetryQuery(1, new Error('boom'))).toBe(true);
+    expect(shouldRetryQuery(2, new Error('boom'))).toBe(false);
+    expect(shouldRetryQuery(0, errorFromResponse(500, { error: { message: 'x' } }))).toBe(false);
   });
 
   it('keeps 408 retryable instead of losing it to the bad_request fallthrough', () => {
@@ -414,5 +418,20 @@ describe('attempt: the credential never reaches a URL', () => {
     expect(calls[0]?.url).toBe('https://openrouter.ai/api/v1/credits?foo=bar');
     expect(calls[0]?.url).not.toContain(SECRET);
     expect(calls[0]?.headers.authorization).toBe(`Bearer ${SECRET}`);
+  });
+});
+
+describe('a rejecting vault read is retryable unknown, never unauthorized', () => {
+  it('attempt maps VaultReadUnavailable to unknown without an auth failure', async () => {
+    await clearCredential();
+    (SecureStore.getItemAsync as jest.Mock).mockRejectedValue(new Error('keystore busy'));
+    const err = await attempt({ path: '/credits' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    const apiErr = err as InstanceType<typeof ApiError>;
+    expect(apiErr.kind).toBe('unknown');
+    expect(apiErr.kind).not.toBe('unauthorized');
+    expect(apiErr.isAuthFailure).toBe(false);
+    expect(apiErr.retryable).toBe(true);
+    expect(apiErr.message).not.toMatch(/keystore busy/);
   });
 });

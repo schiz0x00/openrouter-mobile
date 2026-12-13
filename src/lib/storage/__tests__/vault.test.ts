@@ -399,3 +399,18 @@ describe('the web build holds the credential in memory only', () => {
     expect(secure.__store.has(SECRET_STORAGE_KEY)).toBe(false);
   });
 });
+
+describe('a transient keychain read failure is not "no credential"', () => {
+  it('throws a typed VaultReadUnavailable with a generic message', async () => {
+    const { vault, secure } = freshVault();
+    secure.getItemAsync.mockRejectedValue(new Error('keystore busy native detail'));
+    await expect(vault.loadCredential()).rejects.toBeInstanceOf(vault.VaultReadUnavailable);
+    await expect(vault.loadCredential()).rejects.toThrow('Secure store unavailable');
+    await expect(vault.loadCredential()).rejects.not.toThrow(/native detail/);
+  });
+
+  it('still resolves null for a genuine absence', async () => {
+    const { vault } = freshVault();
+    await expect(vault.loadCredential()).resolves.toBeNull();
+  });
+});

@@ -15,6 +15,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { QueryClient } from '@tanstack/query-core';
 import * as SecureStore from 'expo-secure-store';
+import * as Clipboard from 'expo-clipboard';
+import { rememberCopiedSecret, resetClipboardSecretRegistry } from '../clipboardSecret';
 
 import {
   clearAllLocalData,
@@ -23,6 +25,18 @@ import {
   PERSISTED_STORAGE_KEYS,
 } from '../clearAll';
 import { loadCredential, loadProfile, peekCredential, saveCredential } from '../vault';
+
+jest.mock('expo-clipboard', () => {
+  const state = { current: '' };
+  return {
+    __state: state,
+    getStringAsync: jest.fn(async () => state.current),
+    setStringAsync: jest.fn(async (v: string) => {
+      state.current = v;
+      return true;
+    }),
+  };
+});
 
 const RAW_KEY = 'sk-or-v1-aaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb';
 const PROFILE = { label: 'sk-or-v1-aaaa…bbbb', tier: 'management' as const, userId: 'user_1' };
@@ -320,5 +334,33 @@ describe('clearAllLocalData', () => {
     expect(result.ok).toBe(false);
     expect(result.cacheCleared).toBe(false);
     expect(result.errors.join(' ')).toMatch(/in memory/i);
+  });
+});
+
+describe('wipe with a registered clipboard secret', () => {
+  it('clears the copied secret as part of the wipe', async () => {
+    const clip = Clipboard as unknown as { __state: { current: string } };
+    clip.__state.current = RAW_KEY;
+    rememberCopiedSecret(RAW_KEY);
+    const result = await clearAllLocalData(new QueryClient());
+    expect(result.errors.join(' ')).not.toMatch(/clipboard/i);
+    expect(clip.__state.current).toBe('');
+    resetClipboardSecretRegistry();
+  });
+
+  it('reports failure when the clipboard read keeps failing', async () => {
+    const clip = Clipboard as unknown as {
+      __state: { current: string };
+      getStringAsync: jest.Mock;
+    };
+    clip.__state.current = RAW_KEY;
+    rememberCopiedSecret(RAW_KEY);
+    clip.getStringAsync.mockRejectedValueOnce(new Error('clipboard busy'));
+    const result = await clearAllLocalData(new QueryClient());
+    expect(result.ok).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/clipboard/i);
+    // Registration survived the failed wipe for a later retry.
+    clip.getStringAsync.mockResolvedValue(RAW_KEY);
+    resetClipboardSecretRegistry();
   });
 });

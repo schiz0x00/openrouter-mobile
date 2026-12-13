@@ -380,6 +380,8 @@ describe('trendDirection with a negative first half', () => {
     points: values.map((v, i) => ({ t: i * DAY_MS, v })),
     total: values.reduce((s, v) => s + v, 0),
     peak: Math.max(0, ...values),
+    trough: values.length ? Math.min(...values) : 0,
+    hasNonZero: values.some((v) => v !== 0),
     mean: values.length ? values.reduce((s, v) => s + v, 0) / values.length : 0,
     weightedMean: null,
     hasValue: true,
@@ -480,5 +482,53 @@ describe('summarizeBalance', () => {
       expect(balance.remaining).toBeNull();
       expect(balance.utilisation).toBeNull();
     }
+  });
+});
+
+describe('negative buckets: trough, hasNonZero and ranked shares', () => {
+  const dayRows = (values: number[]) => {
+    const range = buildTimeRange('7d', NOW);
+    const rows = values.map((v, i) => ({
+      date__day: new Date(range.start.getTime() + i * DAY_MS).toISOString(),
+      total_usage: v,
+    }));
+    return { range, rows };
+  };
+  it('reports an all-negative window as non-zero activity with a true trough', () => {
+    const { range, rows } = dayRows([-5, -2, -9]);
+    const s = buildTimeSeries(rows, { valueColumn: 'total_usage', range });
+    expect(s.hasNonZero).toBe(true);
+    expect(s.trough).toBe(-9);
+    expect(s.total).toBe(-16);
+  });
+  it('reports an all-zero window as zero activity', () => {
+    const { range, rows } = dayRows([0, 0]);
+    const s = buildTimeSeries(rows, { valueColumn: 'total_usage', range });
+    expect(s.hasNonZero).toBe(false);
+    expect(s.trough).toBe(0);
+  });
+  it('buildRanked shares positives against the positive total only', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a', total_usage: 100 },
+        { model: 'b', total_usage: -5 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked.find((r) => r.key === 'a')?.share).toBe(1);
+    expect(ranked.find((r) => r.key === 'b')?.value).toBe(-5);
+    expect(ranked.find((r) => r.key === 'b')?.share).toBe(0);
+    expect(ranked.find((r) => r.key === 'b')?.hasShare).toBe(false);
+  });
+  it('buildRanked keeps a positive share when refunds dominate the net', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a', total_usage: 100 },
+        { model: 'b', total_usage: -150 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked.find((r) => r.key === 'a')?.share).toBe(1);
+    expect(ranked[0]?.hasShare).toBe(true);
   });
 });

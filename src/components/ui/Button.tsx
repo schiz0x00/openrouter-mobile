@@ -256,6 +256,7 @@ export function IconButton({
   children,
   onPress,
   label,
+  accessibilityHint,
   disabled = false,
   size = 44,
   style,
@@ -265,6 +266,8 @@ export function IconButton({
   onPress?: () => void;
   /** Required: without it an icon-only control is announced as just "button". */
   label: string;
+  /** Extra consequence the label cannot carry (e.g. clipboard lifetime). */
+  accessibilityHint?: string;
   disabled?: boolean;
   size?: number;
   style?: StyleProp<ViewStyle>;
@@ -294,6 +297,7 @@ export function IconButton({
       disabled={disabled}
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityHint={accessibilityHint}
       accessibilityState={{ disabled }}
       hitSlop={Math.max(0, Math.round((44 - size) / 2))}
       style={({ pressed, hovered, focused }: ButtonPressState) => [

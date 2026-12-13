@@ -26,16 +26,40 @@ import {
   workspaceListSchema,
 } from '../schemas';
 import {
+  assignKeysToGuardrail,
+  assignMembersToGuardrail,
   createApiKey,
+  createByokCredential,
   createGuardrail,
+  deleteApiKey,
+  deleteWorkspaceBudget,
+  fetchActivity,
+  fetchAllApiKeys,
   fetchAllKeyAssignments,
   fetchAllMemberAssignments,
+  fetchAllOrganizationMembers,
+  fetchApiKey,
+  fetchApiKeys,
   fetchByokCredentials,
+  fetchCredits,
+  fetchGeneration,
+  fetchGenerationContent,
+  fetchKeyInfo,
   fetchModel,
+  fetchModelEndpoints,
+  fetchModels,
   fetchOrganizationMembers,
+  fetchProviderIcons,
+  fetchProviders,
+  fetchWorkspaceBudgets,
   fetchWorkspaces,
+  queryAnalytics,
+  unassignKeysFromGuardrail,
+  unassignMembersFromGuardrail,
   updateApiKey,
+  updateByokCredential,
   updateGuardrail,
+  upsertWorkspaceBudget,
 } from '../openrouter';
 import { saveCredential } from '../../storage/vault';
 
@@ -959,5 +983,218 @@ describe('fetchAllMemberAssignments paging', () => {
       data: [],
       totalCount: 0,
     });
+  });
+});
+
+/* ------------------------------------------------ wire contracts (item 46) -- */
+
+function headersOf(call: { init: RequestInit }): Record<string, string> {
+  return (call.init.headers ?? {}) as Record<string, string>;
+}
+function methodOf(call: { init: RequestInit }): string {
+  return (call.init.method ?? 'GET').toUpperCase();
+}
+/** Sequential-body fetch for paging walkers. */
+function interceptSequence(bodies: unknown[]) {
+  const calls: { url: string; init: RequestInit }[] = [];
+  const queue = [...bodies];
+  (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: async () => JSON.stringify(queue.shift() ?? bodies[bodies.length - 1]),
+    } as unknown as Response;
+  };
+  return calls;
+}
+
+describe('wire contracts: paths, methods, auth and bodies', () => {
+  it('fetchModels sends output_modalities=all with no auth', async () => {
+    const calls = interceptFetch({ data: [{ id: 'a/b', name: 'B' }] });
+    await fetchModels();
+    expect(calls[0]!.url).toContain('/models?output_modalities=all');
+    expect(headersOf(calls[0]!)).not.toHaveProperty('Authorization');
+  });
+
+  it('fetchCredits and fetchKeyInfo are authenticated GETs', async () => {
+    let calls = interceptFetch({ data: { total_credits: 10, total_usage: 2 } });
+    await expect(fetchCredits()).resolves.toMatchObject({ total_credits: 10 });
+    expect(calls[0]!.url).toContain('/credits');
+    expect(headersOf(calls[0]!).Authorization).toMatch(/^Bearer /);
+
+    calls = interceptFetch({ data: { label: 'x', is_management_key: true } });
+    await fetchKeyInfo();
+    expect(calls[0]!.url).toContain('/key');
+    expect(headersOf(calls[0]!).Authorization).toMatch(/^Bearer /);
+  });
+
+  it('queryAnalytics POSTs the mapped body keys', async () => {
+    const calls = interceptFetch({ data: { data: [{ total_usage: 1 }], metadata: {} } });
+    await queryAnalytics({
+      metrics: ['total_usage'],
+      dimensions: ['model'],
+      timeRange: { start: '2026-01-01T00:00:00Z', end: '2026-01-08T00:00:00Z' },
+      granularity: 'day',
+      filters: [{ field: 'model', operator: '=', value: 'a/b' }],
+      orderBy: { field: 'total_usage', direction: 'desc' },
+      groupLimit: 7,
+      limit: 8,
+    });
+    expect(methodOf(calls[0]!)).toBe('POST');
+    expect(calls[0]!.url).toContain('/analytics/query');
+    expect(sentBody(calls[0]!)).toEqual({
+      metrics: ['total_usage'],
+      dimensions: ['model'],
+      time_range: { start: '2026-01-01T00:00:00Z', end: '2026-01-08T00:00:00Z' },
+      granularity: 'day',
+      filters: [{ field: 'model', operator: '=', value: 'a/b' }],
+      order_by: { field: 'total_usage', direction: 'desc' },
+      group_limit: 7,
+      limit: 8,
+    });
+  });
+
+  it('fetchActivity sends its query keys', async () => {
+    const calls = interceptFetch({ data: [] });
+    await fetchActivity({ apiKeyHash: 'h1', groupBy: 'workspace', workspaceId: 'w1' });
+    expect(calls[0]!.url).toContain('/activity?');
+    expect(calls[0]!.url).toContain('api_key_hash=h1');
+    expect(calls[0]!.url).toContain('group_by=workspace');
+    expect(calls[0]!.url).toContain('workspace_id=w1');
+  });
+
+  it('fetchApiKeys sends offset/include_disabled; fetchApiKey encodes the hash', async () => {
+    let calls = interceptFetch({ data: [] });
+    await fetchApiKeys({ offset: 20, includeDisabled: true });
+    expect(calls[0]!.url).toContain('/keys?offset=20&include_disabled=true');
+
+    calls = interceptFetch({ data: { hash: 'h 1' } });
+    await fetchApiKey('h 1');
+    expect(calls[0]!.url).toContain('/keys/h%201');
+  });
+
+  it('deleteApiKey is a DELETE and unwraps {deleted:true}', async () => {
+    const calls = interceptFetch({ deleted: true });
+    await expect(deleteApiKey('h1')).resolves.toBeUndefined();
+    expect(methodOf(calls[0]!)).toBe('DELETE');
+    expect(calls[0]!.url).toContain('/keys/h1');
+  });
+
+  it('fetchGeneration and content send ?id=', async () => {
+    let calls = interceptFetch({ data: { id: 'gen-1' } });
+    await fetchGeneration('gen-1');
+    expect(calls[0]!.url).toContain('/generation?id=gen-1');
+
+    calls = interceptFetch({ data: { id: 'gen-1', input: null, output: null, error: null } });
+    await fetchGenerationContent('gen-1');
+    expect(calls[0]!.url).toContain('/generation/content?id=gen-1');
+  });
+
+  it('fetchModelEndpoints uses the plural models path segment-wise', async () => {
+    const calls = interceptFetch({ data: { id: 'a/b', endpoints: [] } });
+    await fetchModelEndpoints('a/b');
+    expect(calls[0]!.url).toContain('/models/a/b/endpoints');
+    expect(headersOf(calls[0]!)).not.toHaveProperty('Authorization');
+  });
+
+  it('fetchProviders/fetchProviderIcons are unauthenticated publics', async () => {
+    let calls = interceptFetch({ data: [{ slug: 'openai', name: 'OpenAI' }] });
+    await fetchProviders();
+    expect(headersOf(calls[0]!)).not.toHaveProperty('Authorization');
+
+    calls = interceptFetch({ data: [{ slug: 'openai' }] });
+    await fetchProviderIcons();
+    expect(headersOf(calls[0]!)).not.toHaveProperty('Authorization');
+  });
+
+  it('BYOK create sends provider; update strips provider/workspace_id', async () => {
+    let calls = interceptFetch({ data: { id: 'b1', provider: 'openai' } });
+    await createByokCredential({ provider: 'openai', key: 'upstream-secret' });
+    expect(methodOf(calls[0]!)).toMatch(/POST/);
+    expect(sentBody(calls[0]!)).toMatchObject({ provider: 'openai' });
+
+    calls = interceptFetch({ data: { id: 'b1', provider: 'openai' } });
+    await updateByokCredential('b1', { name: 'renamed' });
+    expect(methodOf(calls[0]!)).toBe('PATCH');
+    const body = sentBody(calls[0]!);
+    expect(body).toEqual({ name: 'renamed' });
+    expect(body).not.toHaveProperty('provider');
+    expect(body).not.toHaveProperty('workspace_id');
+  });
+
+  it('workspace budget routes use PUT/DELETE on the interval path', async () => {
+    let calls = interceptFetch({
+      data: [{ id: null, workspace_id: 'w1', limit_usd: 5, reset_interval: 'monthly' }],
+    });
+    await fetchWorkspaceBudgets('w1');
+    expect(calls[0]!.url).toContain('/workspaces/w1/budgets');
+
+    calls = interceptFetch({
+      data: { id: null, workspace_id: 'w1', limit_usd: 9, reset_interval: 'monthly' },
+    });
+    await upsertWorkspaceBudget('w1', 'monthly', 9);
+    expect(methodOf(calls[0]!)).toBe('PUT');
+    expect(calls[0]!.url).toContain('/workspaces/w1/budgets/monthly');
+    expect(sentBody(calls[0]!)).toEqual({ limit_usd: 9 });
+
+    calls = interceptFetch({ deleted: true });
+    await deleteWorkspaceBudget('w1', 'monthly');
+    expect(methodOf(calls[0]!)).toBe('DELETE');
+  });
+
+  it('guardrail assignment writes POST the documented bodies', async () => {
+    let calls = interceptFetch({ assigned_count: 2 });
+    await expect(assignKeysToGuardrail('g1', ['h1', 'h2'])).resolves.toBe(2);
+    expect(methodOf(calls[0]!)).toBe('POST');
+    expect(calls[0]!.url).toContain('/guardrails/g1/assignments/keys');
+    expect(sentBody(calls[0]!)).toEqual({ key_hashes: ['h1', 'h2'] });
+
+    calls = interceptFetch({ unassigned_count: 1 });
+    await expect(unassignMembersFromGuardrail('g1', ['u1'])).resolves.toBe(1);
+    expect(calls[0]!.url).toContain('/guardrails/g1/assignments/members/remove');
+    expect(sentBody(calls[0]!)).toEqual({ member_user_ids: ['u1'] });
+
+    calls = interceptFetch({ assigned_count: 1 });
+    await assignMembersToGuardrail('g1', ['u1']);
+    expect(sentBody(calls[0]!)).toEqual({ member_user_ids: ['u1'] });
+
+    calls = interceptFetch({ unassigned_count: 2 });
+    await unassignKeysFromGuardrail('g1', ['h1']);
+    expect(calls[0]!.url).toContain('/guardrails/g1/assignments/keys/remove');
+  });
+
+  it('fetchOrganizationMembers sends offset/limit query params', async () => {
+    const calls = interceptFetch({ data: [], total_count: 0 });
+    await fetchOrganizationMembers({ offset: 5, limit: 10 });
+    expect(calls[0]!.url).toContain('offset=5');
+    expect(calls[0]!.url).toContain('limit=10');
+  });
+});
+
+describe('fetch-all walkers page to completion', () => {
+  it('fetchAllApiKeys walks offsets to an empty page, deduped by hash', async () => {
+    const calls = interceptSequence([
+      { data: [{ hash: 'h1' }, { hash: 'h2' }] },
+      { data: [{ hash: 'h2' }, { hash: 'h3' }] },
+      { data: [] },
+    ]);
+    const keys = await fetchAllApiKeys();
+    expect(keys.map((k) => k.hash)).toEqual(['h1', 'h2', 'h3']);
+    expect(calls[1]!.url).toContain('offset=2');
+    expect(calls[2]!.url).toContain('offset=4');
+  });
+
+  it('fetchAllOrganizationMembers walks to totalCount, deduped by id', async () => {
+    const calls = interceptSequence([
+      { data: [{ id: 'u1' }, { id: 'u2' }], total_count: 3 },
+      { data: [{ id: 'u3' }], total_count: 3 },
+    ]);
+    const res = await fetchAllOrganizationMembers();
+    expect(res.data.map((m) => m.id)).toEqual(['u1', 'u2', 'u3']);
+    expect(res.totalCount).toBe(3);
+    expect(calls[1]!.url).toContain('offset=2');
+    expect(calls[1]!.url).toContain('limit=100');
   });
 });

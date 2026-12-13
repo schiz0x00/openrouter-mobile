@@ -109,8 +109,12 @@ const TabPill = forwardRef<View, TabPillProps>(function TabPill(
 ) {
   const theme = useTheme();
   // Hover and press read as the next step of the same wash the selected pill
-  // uses, so affordance never introduces a colour the bar does not own.
-  const activeWash = isFocused ? theme.colors.accentMuted : theme.colors.surfacePressed;
+  // uses, so affordance never introduces a colour the bar does not own. The
+  // focused step is `selectedSubtle`, not `accentMuted`: the label stays
+  // `accent`-coloured, and `accent` on `accentMuted` measures 4.24:1 in
+  // light — below the 4.5:1 floor for the micro label — while on
+  // `selectedSubtle` it clears it in both themes (pinned in tokens.test.ts).
+  const activeWash = isFocused ? theme.colors.selectedSubtle : theme.colors.surfacePressed;
 
   return (
     <LinkPressable

@@ -171,7 +171,7 @@ export function ListRow({
         </View>
       ) : null}
       {trailing ? <View style={styles.trailing}>{trailing}</View> : null}
-      {(navigates || external) && !trailing ? <Chevron /> : null}
+      {navigates || (external && !trailing) ? <Chevron /> : null}
     </View>
   );
 
@@ -330,6 +330,7 @@ export function Segmented<T extends string>({
                 minHeight: 44,
                 alignItems: 'center',
                 justifyContent: 'center',
+                paddingHorizontal: theme.spacing.xxs,
                 borderRadius: theme.radius.xs,
                 // Disabled selected segments drop to the pressed surface
                 // tone rather than the accent-tinted selected fill — the
@@ -362,8 +363,9 @@ export function Segmented<T extends string>({
             <Text
               variant="caption"
               tone={disabled ? 'disabled' : selected ? 'accent' : 'tertiary'}
+              center
               style={selected && !disabled ? { fontWeight: '700' } : undefined}
-              numberOfLines={1}
+              numberOfLines={2}
             >
               {option.label}
             </Text>
@@ -408,7 +410,7 @@ export function Avatar({
         style,
       ]}
       accessibilityElementsHidden
-      importantForAccessibility="no"
+      importantForAccessibility="no-hide-descendants"
     >
       <Text variant="caption" tone="secondary" style={{ fontWeight: '700' }}>
         {initials || '?'}

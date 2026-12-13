@@ -160,6 +160,19 @@ const CAPABILITY_SHORT: Partial<Record<Capability, string>> = {
   'completions.send': 'inference',
 };
 
+/**
+ * Public, credential-free cache entries the account refresh must spare:
+ * the models catalog, provider icons and public model records. Exact
+ * prefixes, so the credential-scoped `['models','user',…]` entry (which the
+ * app does not currently read) is NOT spared by a blanket `models` prefix.
+ */
+function isPublicQueryKey(key: readonly unknown[]): boolean {
+  if (key[0] === 'models' && key[1] === 'public') return true;
+  if (key[0] === 'providers' && key[1] === 'icons') return true;
+  if (key[0] === 'model') return true;
+  return false;
+}
+
 const DISCONNECTED_ERROR = new ApiError({
   kind: 'unauthorized',
   message: 'OpenRouter no longer accepts the stored key.',
@@ -231,7 +244,9 @@ export default function SettingsScreen() {
     setDataNote(null);
     setBulkRefreshing(true);
     try {
-      await queryClient.invalidateQueries();
+      await queryClient.invalidateQueries({
+        predicate: (q) => !isPublicQueryKey(q.queryKey),
+      });
       await verify();
     } finally {
       setBulkRefreshing(false);
@@ -476,12 +491,20 @@ export default function SettingsScreen() {
                   body="Requires a Management key — account-admin access that can delete every key."
                 />
                 <Button
-                  label="Add a Management key"
+                  label="Connect a Management key"
                   variant="secondary"
                   onPress={() => {
                     router.push('/connect');
                   }}
-                  accessibilityHint="Opens the connect screen, which explains both key types and warns what a Management key can do"
+                  accessibilityHint="Opens the connect screen to paste an existing Management key"
+                  style={{ alignSelf: 'flex-start' }}
+                />
+                <Button
+                  label="Create a Management key"
+                  variant="secondary"
+                  onPress={() => openExternal(MANAGEMENT_KEYS_URL)}
+                  leading={<Icon name="external" size={14} />}
+                  accessibilityHint="Opens openrouter.ai in your browser to create a new Management key"
                   style={{ alignSelf: 'flex-start' }}
                 />
                 <Disclosure>
@@ -1217,6 +1240,13 @@ export default function SettingsScreen() {
             : 'This removes the key from this device. You will need to paste the key again to reconnect. It does not revoke the key at OpenRouter.'}
         </Text>
         <Button
+          label="Cancel"
+          variant="secondary"
+          block
+          onPress={() => setConfirmingDisconnect(false)}
+          disabled={disconnecting}
+        />
+        <Button
           label="Disconnect"
           filledDanger
           testID="disconnect-confirm"
@@ -1227,13 +1257,6 @@ export default function SettingsScreen() {
           loading={disconnecting}
           disabled={disconnecting}
           accessibilityHint="Removes the stored key from this device"
-        />
-        <Button
-          label="Cancel"
-          variant="secondary"
-          block
-          onPress={() => setConfirmingDisconnect(false)}
-          disabled={disconnecting}
         />
       </Sheet>
 
@@ -1264,6 +1287,13 @@ export default function SettingsScreen() {
           />
         </View>
         <Button
+          label="Cancel"
+          variant="secondary"
+          block
+          onPress={() => setConfirmingDelete(false)}
+          disabled={deleting}
+        />
+        <Button
           label="Delete everything"
           filledDanger
           testID="delete-confirm"
@@ -1274,13 +1304,6 @@ export default function SettingsScreen() {
           loading={deleting}
           disabled={deleting}
           accessibilityHint="Erases the key, app storage, and cached account data from this device"
-        />
-        <Button
-          label="Cancel"
-          variant="secondary"
-          block
-          onPress={() => setConfirmingDelete(false)}
-          disabled={deleting}
         />
       </Sheet>
     </Screen>

@@ -108,8 +108,8 @@ export interface TimeSeriesChartProps {
   /**
    * Y values. Paired with `timestamps` up to the shorter of the two lengths —
    * a longer array's tail is ignored rather than plotted as phantom points
-   * (charts#13). Negative buckets are clamped to the baseline for plotting;
-   * the raw value is what the readout and summary still report (charts#12).
+   * (charts#13). Negative buckets extend the domain below zero (the zero
+   * rule moves to `yScale(0)`); the raw value is what readout/summary report.
    */
   values: readonly number[];
   granularity: 'hour' | 'day' | 'week';
@@ -176,16 +176,38 @@ export function TimeSeriesChart({
     () => effValues.reduce((m, v) => (Number.isFinite(v) && v > m ? v : m), 0),
     [effValues]
   );
-  const hasData = n > 0 && maxValue > 0;
+  const minValue = useMemo(() => {
+    let m = 0;
+    let seen = false;
+    for (const v of effValues) {
+      if (!Number.isFinite(v)) continue;
+      if (!seen || v < m) m = v;
+      seen = true;
+    }
+    return seen ? m : 0;
+  }, [effValues]);
+  // True maximum (may be negative for an all-refund window) for captions.
+  const displayPeak = useMemo(() => {
+    let m = 0;
+    let seen = false;
+    for (const v of effValues) {
+      if (!Number.isFinite(v)) continue;
+      if (!seen || v > m) m = v;
+      seen = true;
+    }
+    return seen ? m : 0;
+  }, [effValues]);
+  const hasData = n > 0 && effValues.some((v) => Number.isFinite(v) && v !== 0);
   const peakIndex = useMemo(() => {
-    if (n === 0 || maxValue <= 0) return 0;
-    const idx = effValues.indexOf(maxValue);
+    if (n === 0) return 0;
+    const idx = effValues.indexOf(displayPeak);
     return idx >= 0 ? idx : 0;
-  }, [effValues, maxValue, n]);
+  }, [effValues, displayPeak, n]);
 
   // The domain ceiling is the top nice tick, not the raw max, so the peak
   // sits below the highest labelled gridline (charts#3).
   const domainMax = domainMaxFor(maxValue);
+  const domainMin = minValue < 0 ? -domainMaxFor(-minValue) : 0;
 
   const formatTickLabel = useCallback(
     (v: number): string => {
@@ -213,11 +235,11 @@ export function TimeSeriesChart({
   // circular.
   const axisWidth = useMemo(() => {
     if (!hasData) return MIN_AXIS_WIDTH;
-    const ticks = niceTicks(0, domainMax);
+    const ticks = niceTicks(domainMin, domainMax);
     const longest = ticks.reduce((m, t) => Math.max(m, formatTickLabel(t).length), 0);
     const needed = Math.ceil(longest * AXIS_CHAR_WIDTH * fontScale) + 4;
     return Math.min(MAX_AXIS_WIDTH, Math.max(MIN_AXIS_WIDTH, needed));
-  }, [hasData, domainMax, formatTickLabel, fontScale]);
+  }, [hasData, domainMin, domainMax, formatTickLabel, fontScale]);
 
   const paddingLeft = axisWidth + 4;
   const plotWidth = Math.max(0, width - paddingLeft - PADDING_RIGHT);
@@ -227,9 +249,10 @@ export function TimeSeriesChart({
   // One scale instance shared by the gridlines and the data path, so the
   // y-axis cannot drift between the two.
   const yScale = useMemo(
-    () => linearScale([0, domainMax], [baselineY, PADDING_TOP]),
-    [domainMax, baselineY]
+    () => linearScale([domainMin, domainMax], [baselineY, PADDING_TOP]),
+    [domainMin, domainMax, baselineY]
   );
+  const zeroY = yScale(0);
 
   const geometry = useMemo(() => {
     const empty = {
@@ -248,22 +271,35 @@ export function TimeSeriesChart({
       4
     );
     const xs = effTimestamps.map((t) => xScale(t));
-    // Negative buckets clamp at the baseline (charts#12); the raw values
-    // remain what the readout/a11y report. A non-finite value plots at the
-    // baseline too, never at PADDING_TOP as a phantom peak (charts#13).
-    const ys = effValues.map((v) => yScale(Number.isFinite(v) ? Math.max(0, v) : 0));
-    const points = xs.map((x, i) => ({ x, y: ys[i] ?? baselineY }));
+    // With negatives in the window the domain extends below zero and raw
+    // values plot through it; otherwise the exact [0, max] behaviour (with
+    // the max(0,·) clamp) is preserved. A non-finite value plots at zero,
+    // never at PADDING_TOP as a phantom peak (charts#13).
+    const ys = effValues.map((v) =>
+      yScale(Number.isFinite(v) ? (minValue < 0 ? v : Math.max(0, v)) : 0)
+    );
+    const points = xs.map((x, i) => ({ x, y: ys[i] ?? zeroY }));
     const line = linearPath(points);
 
     const firstX = points[0]?.x ?? 0;
     const lastX = points[points.length - 1]?.x ?? 0;
     const area =
-      hasData && points.length > 1
-        ? `${line} L ${lastX} ${baselineY} L ${firstX} ${baselineY} Z`
-        : '';
+      hasData && points.length > 1 ? `${line} L ${lastX} ${zeroY} L ${firstX} ${zeroY} Z` : '';
 
-    return { line, area, xs, ys, baseline: baselineY, ticks: yScale.ticks };
-  }, [width, n, effTimestamps, effValues, paddingLeft, plotWidth, yScale, hasData, baselineY]);
+    return { line, area, xs, ys, baseline: zeroY, ticks: yScale.ticks };
+  }, [
+    width,
+    n,
+    effTimestamps,
+    effValues,
+    paddingLeft,
+    plotWidth,
+    yScale,
+    hasData,
+    baselineY,
+    minValue,
+    zeroY,
+  ]);
 
   /* -------------------------------------------------------------- scrub -- */
 
@@ -575,7 +611,7 @@ export function TimeSeriesChart({
     return [
       `${valueKind === 'money' ? 'Spend' : 'Activity'} over ${n} periods`,
       `total ${valueFormatter(total)}`,
-      `peak ${valueFormatter(maxValue)}${peakTs !== undefined ? ` on ${bucketLabel(peakTs)}` : ''}`,
+      `peak ${valueFormatter(displayPeak)}${peakTs !== undefined ? ` on ${bucketLabel(peakTs)}` : ''}`,
     ].join(', ');
   }, [
     accessibilityLabel,
@@ -585,7 +621,7 @@ export function TimeSeriesChart({
     hasData,
     valueKind,
     valueFormatter,
-    maxValue,
+    displayPeak,
     peakIndex,
     bucketLabel,
   ]);
@@ -615,7 +651,7 @@ export function TimeSeriesChart({
             <>
               <Text variant="caption" tone="tertiary">{`${n} ${unitWord}`}</Text>
               <Text variant="caption" tone="tertiary" tabular>
-                peak {valueFormatter(maxValue)}
+                peak {valueFormatter(displayPeak)}
               </Text>
               {scrubbable && n > 1 ? (
                 <Text variant="caption" tone="tertiary">

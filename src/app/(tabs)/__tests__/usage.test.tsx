@@ -328,6 +328,9 @@ describe('zero-spend rankings', () => {
     );
     expect(screen.getByText('Spend by provider — all $0, ranked by tokens')).toBeTruthy();
     expect(screen.getByText('Spend by API key — all $0, ranked by requests')).toBeTruthy();
+    // The donut heading is retitled honestly for a free-traffic window.
+    expect(screen.queryByText('Cost share by model')).toBeNull();
+    expect(screen.getByText('Cost share by model — all $0')).toBeTruthy();
 
     const modelOrder = textsOf(/\/model-[\df]+\b/);
     expect(modelOrder[0]).toContain('model-9');
@@ -580,6 +583,9 @@ describe('no key connected', () => {
   it('renders the shared NoKeyState with its single primary action', async () => {
     await renderScreen(<UsageScreen />, { tier: null });
     expect(screen.getByText('No account connected')).toBeTruthy();
+    expect(
+      screen.getByText('Connect a Management key to see spend, requests and tokens.')
+    ).toBeTruthy();
     expect(screen.getByText('Connect a key')).toBeTruthy();
     expect(screen.getByText('Usage').props.accessibilityRole).toBe('header');
   });

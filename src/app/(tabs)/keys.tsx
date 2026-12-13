@@ -386,6 +386,10 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   const [reset, setReset] = useState<ResetChoice>('monthly');
   const [expiry, setExpiry] = useState<ExpiryPreset>('none');
   const [created, setCreated] = useState<CreatedApiKey | null>(null);
+  // Set synchronously in onSuccess before the screen-capture await, so the
+  // sheet cannot be dismissed (stranding the reveal + capture block on a
+  // hidden sheet) between mutation settle and reveal.
+  const [revealPending, setRevealPending] = useState(false);
   // The reveal swaps in for the form in place, unmounting the Create button
   // the user just pressed. Land focus on the reveal's warning (iOS) so a
   // screen-reader user starts at the warning and swipes on to the field and
@@ -459,6 +463,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     setReset('monthly');
     setExpiry('none');
     setCreated(null);
+    setRevealPending(false);
     setCaptureBlocked(false);
     setRevealed(false);
     setCopied(false);
@@ -478,7 +483,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     // guard covers all of them. `isPending` flips false on success or error, and
     // at that point the sheet is showing the key or the error, and closing is
     // safe again.
-    if (createKey.isPending) return;
+    if (createKey.isPending || revealPending) return;
     // The secret dies with the sheet. It was never written anywhere else.
     resetForm();
     // …except in the mutation cache. `POST /keys` returns the only copy of the
@@ -489,7 +494,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     // mutation to its idle state and the string with it.
     createKey.reset();
     onClose();
-  }, [createKey, onClose, resetForm]);
+  }, [createKey, onClose, resetForm, revealPending]);
 
   // Hardware/predictive back is not an explicit dismissal of the reveal: a
   // reflexive back press on the one screen showing an unrepeatable secret
@@ -511,6 +516,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       },
       {
         onSuccess: (result) => {
+          setRevealPending(true);
           // Announce before the reveal renders: the form swaps for the
           // shown-once reveal in place, and a screen-reader user who pressed
           // Create would otherwise hear nothing about the key now on screen.
@@ -525,6 +531,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
             }
             setCaptureBlocked(blocked);
             setCreated(result);
+            setRevealPending(false);
             setRevealed(false);
             setCopied(false);
             void haptics.success();
@@ -545,14 +552,16 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     // from `inputFormat` alone — so passing it would be a key the platform
     // silently ignores while the app implied a protection it does not have.
     // The auto-clear below is the mitigation this dependency *can* deliver,
-    // and the caption under the buttons says so rather than leaving the user
-    // to discover it.
+    // and the caption/announcement disclose that IME clipboard history may
+    // still retain the key until a sensitive-flag native patch ships.
     void Clipboard.setStringAsync(created.key)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
         copiedKeyRef.current = created.key;
         rememberCopiedSecret(created.key);
-        announce('Key copied. The clipboard clears automatically in about a minute.');
+        announce(
+          'Key copied. The clipboard clears automatically in about a minute; keyboard clipboard history may still retain it.'
+        );
         setCopied(true);
         setCopyFailed(false);
         void haptics.light();
@@ -600,7 +609,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       visible={visible}
       onRequestClose={handleClose}
       onBackRequest={handleBackRequest}
-      dismissible={!createKey.isPending}
+      dismissible={!createKey.isPending && !revealPending}
       title={created ? 'Your new key' : 'Create a key'}
       subtitle={
         created
@@ -669,7 +678,8 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
             ) : copied ? (
               <Text variant="caption" tone="tertiary">
                 Copied. The clipboard is cleared automatically about a minute from now while the app
-                is running; it may not clear if you close the app sooner.
+                is running; it may not clear if you close the app sooner, and keyboard clipboard
+                history may retain a copy.
               </Text>
             ) : (
               <Text variant="caption" tone="tertiary">
@@ -735,7 +745,12 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
               placeholder="e.g. 25"
               keyboardType="decimal-pad"
               leading={
-                <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
+                <Text
+                  variant="bodyStrong"
+                  tone="tertiary"
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                >
                   $
                 </Text>
               }
@@ -1028,6 +1043,13 @@ export default function KeysScreen() {
   const headerSummary = headerSummaryParts.join(' · ');
 
   const filtering = filter !== 'all' || needle.length > 0;
+  // Loaded-empty: the EmptyState below carries the sole primary CTA.
+  const showHeaderCreate = !(
+    !query.isPending &&
+    !(query.isError && !query.data) &&
+    !filtering &&
+    keys.length === 0
+  );
 
   return (
     <Screen scroll={false} testID="keys-screen">
@@ -1049,14 +1071,16 @@ export default function KeysScreen() {
                 : headerSummary
           }
         />
-        <Button
-          label="Create key"
-          block
-          onPress={() => setCreating(true)}
-          leading={<Icon name="add" size={18} />}
-          accessibilityHint="Opens a form that warns you the key is shown only once"
-          testID="create-key-button"
-        />
+        {showHeaderCreate ? (
+          <Button
+            label="Create key"
+            block
+            onPress={() => setCreating(true)}
+            leading={<Icon name="add" size={18} />}
+            accessibilityHint="Opens a form that warns you the key is shown only once"
+            testID="create-key-button"
+          />
+        ) : null}
         {/* Search and filters are pinned with the title/Create block, as on
             Models: inside the list header they scroll away over dozens of
             rows and can only be reached by scrolling all the way back. */}
@@ -1099,9 +1123,9 @@ export default function KeysScreen() {
         ItemSeparatorComponent={ItemSeparator}
         // No `getItemLayout`: capped and uncapped rows are different heights
         // by design, and a constant would be wrong for one of them.
-        initialNumToRender={14}
-        maxToRenderPerBatch={16}
-        windowSize={9}
+        initialNumToRender={10}
+        maxToRenderPerBatch={10}
+        windowSize={5}
         removeClippedSubviews
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
@@ -1179,11 +1203,16 @@ export default function KeysScreen() {
             <ErrorState
               error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
               onRetry={() => void query.refetch()}
+              busy={query.isFetching}
             />
           ) : query.isPending ? (
             <SkeletonList rows={4} />
           ) : query.isError && !query.data ? (
-            <ErrorState error={query.error as ApiError} onRetry={() => void query.refetch()} />
+            <ErrorState
+              error={query.error as ApiError}
+              onRetry={() => void query.refetch()}
+              busy={query.isFetching}
+            />
           ) : filtering ? (
             <EmptyState
               compact

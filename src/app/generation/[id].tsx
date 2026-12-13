@@ -43,7 +43,9 @@ import {
   FreshnessLine,
   PartialNotice,
   ErrorState,
+  isOfflinePending,
   IconButton,
+  InlineLink,
   MoneyDisplay,
   Screen,
   Section,
@@ -57,6 +59,9 @@ import {
 } from '../../components/ui';
 import { Icon } from '../../components/ui/Icon';
 import { useGeneration, useGenerationContent } from '../../hooks/queries';
+import { useIsOnline } from '../../hooks/useTabWarm';
+import { LOGS_URL } from '../../lib/api/capabilities';
+import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import type { Generation, GenerationContent } from '../../lib/api/schemas';
 import { openExternal } from '../../lib/external';
@@ -84,7 +89,6 @@ const NOT_REPORTED = 'Not reported';
 const NOT_RECORDED = 'Not recorded';
 
 /** Real public OpenRouter pages, opened when the API cannot answer something. */
-const LOGS_URL = 'https://openrouter.ai/logs';
 const DOCS_URL = 'https://openrouter.ai/docs/api-reference/generation/get-generation';
 
 function text(value: string | null | undefined, fallback = NOT_REPORTED): string {
@@ -266,9 +270,16 @@ function ContentBlock({
           {shown}
         </Text>
         {clipped ? (
-          <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.sm }}>
-            {`Showing the first ${limit.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} characters. Select and copy the rest from the OpenRouter logs page.`}
-          </Text>
+          <View style={{ marginTop: theme.spacing.sm, gap: theme.spacing.xs }}>
+            <Text variant="caption" tone="warning">
+              {`Showing the first ${limit.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} characters. Select and copy the rest from the OpenRouter logs page.`}
+            </Text>
+            <InlineLink
+              role="link"
+              label="Open the OpenRouter logs page"
+              onPress={() => openExternal(LOGS_URL)}
+            />
+          </View>
         ) : null}
       </Surface>
     </View>
@@ -557,9 +568,16 @@ function MessageList({ items }: { items: readonly unknown[] }) {
         <MessageItem key={i} index={i} message={message} />
       ))}
       {hidden > 0 ? (
-        <Text variant="caption" tone="warning">
-          {`Showing the first ${MESSAGE_LIMIT.toLocaleString('en-US')} of ${items.length.toLocaleString('en-US')} messages. The rest are on the OpenRouter logs page for this request.`}
-        </Text>
+        <View style={{ gap: theme.spacing.xs }}>
+          <Text variant="caption" tone="warning">
+            {`Showing the first ${MESSAGE_LIMIT.toLocaleString('en-US')} of ${items.length.toLocaleString('en-US')} messages. The rest are on the OpenRouter logs page for this request.`}
+          </Text>
+          <InlineLink
+            role="link"
+            label="Open the OpenRouter logs page"
+            onPress={() => openExternal(LOGS_URL)}
+          />
+        </View>
       ) : null}
     </View>
   );
@@ -600,7 +618,15 @@ function RequestSkeleton() {
 
 /* ------------------------------------------------------------------- error -- */
 
-function GenerationErrorCard({ error, onRetry }: { error: ApiError; onRetry: () => void }) {
+function GenerationErrorCard({
+  error,
+  onRetry,
+  busy = false,
+}: {
+  error: ApiError;
+  onRetry: () => void;
+  busy?: boolean;
+}) {
   const router = useRouter();
 
   if (error.kind === 'not_found') {
@@ -655,7 +681,7 @@ function GenerationErrorCard({ error, onRetry }: { error: ApiError; onRetry: () 
     );
   }
 
-  return <ErrorState error={error} onRetry={onRetry} />;
+  return <ErrorState error={error} onRetry={onRetry} busy={busy} />;
 }
 
 /* ------------------------------------------------------------------ screen -- */
@@ -668,6 +694,7 @@ export default function GenerationDetailScreen() {
   const id = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null;
 
   const allowed = useCan('generation.detail');
+  const online = useIsOnline();
   const query = useGeneration(allowed ? id : null);
   const generation = query.data ?? null;
 
@@ -699,12 +726,14 @@ export default function GenerationDetailScreen() {
   // happened (the CopyableText pattern on the model screen).
   const onCopy = useCallback(() => {
     if (!generation) return;
-    void Clipboard.setStringAsync(buildDebugSummary(generation))
+    const summary = buildDebugSummary(generation);
+    void Clipboard.setStringAsync(summary)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
+        rememberCopiedSecret(summary);
         setCopied(true);
         void haptics.success();
-        announce('Debug summary copied');
+        announce('Debug summary copied — the clipboard clears automatically in about a minute');
         if (copiedTimer.current) clearTimeout(copiedTimer.current);
         copiedTimer.current = setTimeout(() => setCopied(false), 2200);
       })
@@ -720,8 +749,9 @@ export default function GenerationDetailScreen() {
     void Clipboard.setStringAsync(generation.id)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
+        rememberCopiedSecret(generation.id);
         setIdCopied(true);
-        announce('Generation ID copied');
+        announce('Generation ID copied — the clipboard clears automatically in about a minute');
         if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
         idCopiedTimer.current = setTimeout(() => setIdCopied(false), 2200);
       })
@@ -785,10 +815,22 @@ export default function GenerationDetailScreen() {
     >
       <Stack.Screen options={{ title }} />
 
-      {query.isPending ? <RequestSkeleton /> : null}
+      {isOfflinePending(query.isPending, query.fetchStatus, online) ? (
+        <GenerationErrorCard
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={() => void query.refetch()}
+          busy={query.isFetching}
+        />
+      ) : query.isPending ? (
+        <RequestSkeleton />
+      ) : null}
 
       {query.isError && generation === null ? (
-        <GenerationErrorCard error={toApiError(query.error)} onRetry={() => void query.refetch()} />
+        <GenerationErrorCard
+          error={toApiError(query.error)}
+          onRetry={() => void query.refetch()}
+          busy={query.isFetching}
+        />
       ) : null}
 
       {query.isError && generation !== null ? (
@@ -830,8 +872,12 @@ export default function GenerationDetailScreen() {
  * verdict line; the content itself is the good news.
  */
 function headerVerdict(
-  content: ReturnType<typeof useGenerationContent>
+  content: ReturnType<typeof useGenerationContent>,
+  offlinePending = false
 ): { text: string; tone: 'warning' | 'secondary'; icon: 'warning' | 'info' } | null {
+  if (offlinePending) {
+    return { text: 'Content unread — you are offline', tone: 'warning', icon: 'warning' };
+  }
   const error = content.data?.error;
   if (error) {
     const attempts = (error.previous_errors?.length ?? 0) + 1;
@@ -882,10 +928,14 @@ function GenerationBody({
   fetchedAt: number | null;
 }) {
   const theme = useTheme();
+  const online = useIsOnline();
 
   const createdMs = g.created_at ? new Date(g.created_at).getTime() : null;
   const validCreated = createdMs !== null && Number.isFinite(createdMs) ? createdMs : null;
-  const verdict = headerVerdict(content);
+  const verdict = headerVerdict(
+    content,
+    isOfflinePending(content.isPending, content.fetchStatus, online)
+  );
 
   return (
     <Section gap={theme.spacing.xl}>
@@ -897,12 +947,20 @@ function GenerationBody({
           Model
         </Text>
         {/*
-         * No in-body model-name heading: the in-file stack title already
-         * carries the model name, so a title1 here repeated the screen's
-         * one heading (org-screens#19 / visual#43, same resolution as
-         * model/[id]). The generation id below stays the selectable,
-         * copyable identity in the card.
+         * The overline's value, demoted to a selectable mono line (not a
+         * heading): the stack title carries the model name as the screen's
+         * one heading, and this line keeps the card self-identifying in
+         * screenshots/crops where the nav bar is not visible.
          */}
+        <Text
+          variant="mono"
+          tone="primary"
+          selectable
+          numberOfLines={2}
+          style={{ marginTop: theme.spacing.xs }}
+        >
+          {text(g.model, 'Model not reported')}
+        </Text>
 
         <View style={styles.chips}>
           <Chip label={text(g.provider_name, 'No provider')} tone="accent" />
@@ -951,6 +1009,7 @@ function GenerationBody({
             label={`Copy generation ID ${g.id}`}
             testID="copy-generation-id"
             onPress={onCopyId}
+            accessibilityHint="Copies the generation ID. The clipboard clears automatically in about a minute."
           >
             <Icon
               name={idCopied ? 'check' : 'copy'}
@@ -966,7 +1025,7 @@ function GenerationBody({
             variant={copied ? 'secondary' : 'primary'}
             onPress={onCopy}
             testID="copy-debug-summary"
-            accessibilityHint="Copies every reported field of this request as plain text."
+            accessibilityHint="Copies every reported field of this request as plain text. The clipboard clears automatically in about a minute."
           />
         </View>
       </Surface>
@@ -1555,6 +1614,8 @@ function WaterfallSection({ g }: { g: Generation }) {
 
 function ContentSection({ query }: { query: ReturnType<typeof useGenerationContent> }) {
   const theme = useTheme();
+  const online = useIsOnline();
+  const offlinePending = isOfflinePending(query.isPending, query.fetchStatus, online);
 
   const error = query.isError ? toApiError(query.error) : null;
   const hasRetained = query.data !== undefined;
@@ -1573,7 +1634,16 @@ function ContentSection({ query }: { query: ReturnType<typeof useGenerationConte
     <View>
       <SectionHeader title="Stored content" />
 
-      {query.isPending ? (
+      {offlinePending ? (
+        <ErrorState
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={() => void query.refetch()}
+          busy={query.isFetching}
+          compact
+        />
+      ) : null}
+
+      {query.isPending && !offlinePending ? (
         <Surface level="base" padding={theme.spacing.lg}>
           <SkeletonPulse>
             <Skeleton width="40%" height={11} />
@@ -1591,7 +1661,12 @@ function ContentSection({ query }: { query: ReturnType<typeof useGenerationConte
       ) : null}
 
       {error && !unavailable && !hasRetained ? (
-        <ErrorState error={error} onRetry={() => void query.refetch()} compact />
+        <ErrorState
+          error={error}
+          onRetry={() => void query.refetch()}
+          compact
+          busy={query.isFetching}
+        />
       ) : null}
 
       {error && hasRetained ? (

@@ -102,10 +102,6 @@ function isThemePreference(value: unknown): value is ThemePreference {
  */
 let storedPreference: ThemePreference | null = null;
 
-/** Test seam: clear the module-level cache between mounts. */
-export function resetStoredThemePreferenceForTests(): void {
-  storedPreference = null;
-}
 /** True once the import-time read has answered, with or without a value. */
 let preferenceSettled = Platform.OS === 'web';
 export const themePreferenceReady: Promise<void> =
@@ -121,6 +117,20 @@ export const themePreferenceReady: Promise<void> =
         .finally(() => {
           preferenceSettled = true;
         });
+
+/**
+ * Test seam: clear the module-level cache between mounts. The settled flag
+ * goes with it — clearing only the value would leave the mount effect on its
+ * settled branch, resolving the just-cleared `null` instead of re-reading
+ * storage, so a test could never seed a stored preference and observe
+ * hydration. The mount effect re-settles the flag when its fresh read
+ * answers, so only the first mount after a reset re-reads; later mounts use
+ * the cache exactly as production mounts do.
+ */
+export function resetStoredThemePreferenceForTests(): void {
+  storedPreference = null;
+  preferenceSettled = false;
+}
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const systemScheme = useSystemColorScheme();
@@ -153,16 +163,25 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
           );
     read
       .then((stored) => {
+        // Cache before the cancellation check: the `finally` below settles
+        // the flag even for a mount that unmounted mid-read, and the cache
+        // it settles must already hold this read's answer (mirroring the
+        // import-time promise, which has no cancellation to consider).
+        if (stored) storedPreference = stored;
         if (cancelled) return;
-        if (stored) {
-          storedPreference = stored;
-          setPreferenceState(stored);
-        }
+        if (stored) setPreferenceState(stored);
         setHydrated(true);
       })
       .catch(() => {
         // A missing or unreadable preference simply falls back to `system`.
         if (!cancelled) setHydrated(true);
+      })
+      .finally(() => {
+        // A fresh read re-settles the flag, as the import-time read does, so
+        // only the first mount after a reset (or before the import read
+        // answered) touches storage again; later mounts resolve from memory
+        // and cannot pick up a value a prior mount's press left in storage.
+        preferenceSettled = true;
       });
     return () => {
       cancelled = true;

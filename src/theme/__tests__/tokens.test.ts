@@ -194,6 +194,28 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
       3
     );
   });
+
+  it('keeps the focused-tab hover/press wash at text contrast, a step above resting', () => {
+    // The web pill rests on `accentSubtle` and washes to `selectedSubtle`
+    // on hover/press while its micro label stays `accent` — so that step
+    // is a text ground, not a fill: `accent` must clear 4.5:1 on it (also
+    // in WASH_PAIRS, restated here against the resting wash it strengthens).
+    expect(contrast(theme.colors.accent, theme.colors.selectedSubtle)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(theme.colors.selectedSubtle, theme.colors.background)).toBeGreaterThan(
+      contrast(theme.colors.accentSubtle, theme.colors.background)
+    );
+  });
+});
+
+describe('focused-tab wash that must not come back', () => {
+  it('keeps light accentMuted below 4.5:1 under accent text', () => {
+    // This is the measured failure the web pill's pressed/hover wash had:
+    // `accent` on `accentMuted` is 4.24:1 in light, under the 4.5:1 floor
+    // for the 11pt micro label. If a future palette tweak lifts
+    // `accentMuted` over the floor, this pin — not a silent reuse — is
+    // what should be revisited.
+    expect(contrast(lightTheme.colors.accent, lightTheme.colors.accentMuted)).toBeLessThan(4.5);
+  });
 });
 
 describe('series palette', () => {

@@ -84,7 +84,7 @@ import {
   type RankedItem,
 } from '../../lib/analytics/series';
 import { summarizeBalance, summarizeKeyUsage, summarizeRows } from '../../lib/analytics/summary';
-import { KEYS_URL } from '../../lib/api/capabilities';
+import { CREDITS_URL, KEYS_URL } from '../../lib/api/capabilities';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import type { KeyInfo } from '../../lib/api/schemas';
 import { openExternal } from '../../lib/external';
@@ -371,16 +371,40 @@ export default function OverviewScreen() {
   // instead of one provider-icons subscription per row.
   const providerIcons = useProviderIcons();
 
-  const onRefresh = useCallback(() => {
-    // `verify()` is itself a `GET /key`, and the store writes its answer under
-    // `keyQuery`'s cache entry, so the key query is not refetched here too:
-    // that was the same request twice on every pull.
-    void verify();
-    void creditsQuery.refetch();
-    void overviewQuery.refetch();
-    void previousQuery.refetch();
-    void modelsQuery.refetch();
-  }, [verify, creditsQuery, overviewQuery, previousQuery, modelsQuery]);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const refreshInFlightRef = useRef(false);
+  const onRefresh = useCallback(async () => {
+    // Re-entry guard: repeat pulls/Try-again taps cannot stack probes.
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    setManualRefreshing(true);
+    try {
+      // `verify()` is itself a `GET /key`, and the store writes its answer under
+      // `keyQuery`'s cache entry, so the key query is not refetched here too.
+      // Observer refetch() bypasses `enabled`, so each refetch is gated on the
+      // same predicate that enables its query — a regular key must not fire
+      // management-only requests the server will necessarily reject.
+      const tasks: Promise<unknown>[] = [verify()];
+      if (connected && warm && canBalance) tasks.push(creditsQuery.refetch());
+      if (analyticsEnabled) {
+        tasks.push(overviewQuery.refetch(), previousQuery.refetch(), modelsQuery.refetch());
+      }
+      await Promise.allSettled(tasks);
+    } finally {
+      refreshInFlightRef.current = false;
+      setManualRefreshing(false);
+    }
+  }, [
+    verify,
+    connected,
+    warm,
+    canBalance,
+    analyticsEnabled,
+    creditsQuery,
+    overviewQuery,
+    previousQuery,
+    modelsQuery,
+  ]);
 
   // `previousQuery` is in the refresh set and in this flag. It drives the
   // period-over-period deltas, so leaving it out meant a pull-to-refresh
@@ -394,6 +418,9 @@ export default function OverviewScreen() {
   const refreshing = [keyQuery, creditsQuery, overviewQuery, previousQuery, modelsQuery].some(
     (query) => query.isFetching && query.data !== undefined && !query.isPlaceholderData
   );
+  // Manual pulls (and the credential probe they await) stay visible even
+  // when no enabled query has data yet — notably the regular-key tier.
+  const refreshBusy = manualRefreshing || refreshing;
 
   const series = displayedOverviewData?.series ?? null;
 
@@ -684,10 +711,10 @@ export default function OverviewScreen() {
         <Screen
           testID="overview-checking"
           contentStyle={FILL}
-          onRefresh={() => void verify()}
-          refreshing={false}
+          onRefresh={onRefresh}
+          refreshing={refreshBusy}
         >
-          <ErrorState error={credentialError} onRetry={() => void verify()} />
+          <ErrorState error={credentialError} onRetry={onRefresh} busy={refreshBusy} />
         </Screen>
       );
     }
@@ -704,11 +731,10 @@ export default function OverviewScreen() {
    * Whether the window that was asked about came back empty.
    *
    * Read from the **series this section renders**, not from `stats.isEmpty`.
-   * `peak === 0` is the honest test for a *spend* series: every bucket zero
-   * means nothing was billed. It is not "the chart would be blank", which is
-   * what a failed read looks like — that case is handled separately below.
+   * `hasNonZero` is the honest test: every bucket zero means nothing was
+   * billed, while an all-negative (refund) window is real activity.
    */
-  const seriesEmpty = series !== null && series.peak === 0;
+  const seriesEmpty = series !== null && !series.hasNonZero;
 
   // Series, stats and top models all empty together is one fact (an empty
   // window), so it renders as one panel instead of three stacked empties.
@@ -762,6 +788,7 @@ export default function OverviewScreen() {
       : undefined;
 
   const openSetLimit = () => openExternal(KEYS_URL);
+  const openCredits = () => openExternal(CREDITS_URL);
 
   // The one-tap remedy for an empty window, offered where the empty panel is
   // — not at the Segmented the reader has already scrolled past.
@@ -809,11 +836,12 @@ export default function OverviewScreen() {
     overviewQuery.data === undefined
   ) {
     return (
-      <Screen onRefresh={onRefresh} refreshing={false} testID="overview-screen">
+      <Screen onRefresh={onRefresh} refreshing={refreshBusy} testID="overview-screen">
         {headerNode}
         <ErrorState
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
           onRetry={onRefresh}
+          busy={refreshBusy}
           style={STATE}
         />
       </Screen>
@@ -824,12 +852,17 @@ export default function OverviewScreen() {
     return (
       <Screen
         onRefresh={onRefresh}
-        refreshing={false}
+        refreshing={refreshBusy}
         refreshTitle={freshness === null ? undefined : formatLastUpdated(freshness)}
         testID="overview-screen"
       >
         {headerNode}
-        <ErrorState error={totalFailureError} onRetry={onRefresh} style={STATE} />
+        <ErrorState
+          error={totalFailureError}
+          onRetry={onRefresh}
+          style={STATE}
+          busy={refreshBusy}
+        />
       </Screen>
     );
   }
@@ -837,7 +870,7 @@ export default function OverviewScreen() {
   return (
     <Screen
       onRefresh={onRefresh}
-      refreshing={refreshing}
+      refreshing={refreshBusy}
       // §6.9: the `RefreshControl`'s title states the data's age, so a pull
       // that has not resolved yet still tells the user what they are looking at.
       // `null` leaves the title unset rather than asserting an age nobody has.
@@ -861,6 +894,7 @@ export default function OverviewScreen() {
                 style={STATE}
                 error={toApiError(creditsQuery.error)}
                 onRetry={() => void creditsQuery.refetch()}
+                busy={creditsQuery.isFetching}
               />
             )
           ) : balance.isExhausted ? (
@@ -893,6 +927,11 @@ export default function OverviewScreen() {
                 tone={balance.isOver ? 'danger' : 'warning'}
                 accessibilityLabel="Credits used"
               />
+              <RemedyRow
+                label="Add credits at openrouter.ai/settings/credits"
+                hint="Opens openrouter.ai in your browser; this app has no purchase flow"
+                onPress={openCredits}
+              />
             </View>
           ) : balance.purchased === 0 && balance.used === 0 ? (
             // Reported zeros (not nulls): nothing was ever purchased, so
@@ -908,6 +947,11 @@ export default function OverviewScreen() {
                   ? `Free models draw on a daily allowance of ${formatInteger(keyUsage.freeModelLimit)} requests — see Key limits below.`
                   : 'Free models draw on a daily allowance — see Key limits below.'}
               </Text>
+              <RemedyRow
+                label="Add credits at openrouter.ai/settings/credits"
+                hint="Opens openrouter.ai in your browser; this app has no purchase flow"
+                onPress={openCredits}
+              />
             </View>
           ) : (
             <View style={{ gap: theme.spacing.sm }}>
@@ -937,6 +981,7 @@ export default function OverviewScreen() {
               style={STATE}
               error={toApiError(keyQuery.error)}
               onRetry={() => void keyQuery.refetch()}
+              busy={keyQuery.isFetching}
             />
           )
         ) : (
@@ -990,6 +1035,7 @@ export default function OverviewScreen() {
                       void overviewQuery.refetch();
                       void previousQuery.refetch();
                     }}
+                    busy={overviewQuery.isFetching || previousQuery.isFetching}
                   />
                 ) : null
               ) : series === null ? null : seriesEmpty ? (
@@ -1067,7 +1113,7 @@ export default function OverviewScreen() {
       ) : null}
 
       {/* -------------------------------------------------------- stat row */}
-      {canAnalytics && !analyticsAllEmpty ? (
+      {canAnalytics && !analyticsAllEmpty && (overviewSettled || overviewQuery.isPending) ? (
         <Section>
           <View style={{ gap: theme.spacing.md }}>
             <SectionHeader title="This period" />
@@ -1151,6 +1197,7 @@ export default function OverviewScreen() {
               style={STATE}
               error={toApiError(keyQuery.error)}
               onRetry={() => void keyQuery.refetch()}
+              busy={keyQuery.isFetching}
             />
           )
         ) : (
@@ -1182,45 +1229,10 @@ export default function OverviewScreen() {
                     and the tone never showed at 0% width. Label + "No
                     limit" is the whole statement. */}
                 <ProgressMeter value={null} caption="Spend cap" noLimit />
-                <Pressable
-                  accessibilityRole="link"
-                  accessibilityLabel="Set a limit at openrouter.ai/settings/keys"
-                  accessibilityHint="Opens openrouter.ai in your browser"
+                <RemedyRow
+                  label="Set a limit at openrouter.ai/settings/keys"
                   onPress={openSetLimit}
-                  style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
-                    styles.remedyRow,
-                    focused
-                      ? {
-                          outlineColor: theme.colors.accent,
-                          outlineWidth: 2,
-                          outlineStyle: 'solid' as const,
-                        }
-                      : null,
-                    {
-                      minHeight: MIN_TOUCH_TARGET,
-                      borderRadius: theme.radius.md,
-                      paddingHorizontal: theme.spacing.md,
-                      backgroundColor: pressed
-                        ? theme.colors.surfacePressed
-                        : theme.colors.surfaceSunken,
-                    },
-                  ]}
-                >
-                  <Text
-                    variant="captionStrong"
-                    tone="accent"
-                    numberOfLines={1}
-                    style={styles.remedyText}
-                  >
-                    Set a limit at openrouter.ai/settings/keys
-                  </Text>
-                  {/* Mirrored in RTL (the `ListRow` pattern in Controls.tsx):
-                      the row flexes to the trailing edge automatically, but
-                      the glyph itself still points the LTR way until flipped. */}
-                  <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
-                    <Icon name="chevron" size={16} tone="tertiary" />
-                  </View>
-                </Pressable>
+                />
               </>
             ) : (
               <>
@@ -1360,6 +1372,7 @@ export default function OverviewScreen() {
                   style={STATE}
                   error={toApiError(modelsQuery.error)}
                   onRetry={() => void modelsQuery.refetch()}
+                  busy={modelsQuery.isFetching}
                 />
               ) : null
             ) : topModelsRaw.length === 0 ? (
@@ -1398,6 +1411,53 @@ export default function OverviewScreen() {
         </Section>
       ) : null}
     </Screen>
+  );
+}
+
+/**
+ * The one remedy-row pattern (set a limit, add credits): a sunken pressable
+ * row with a focused outline, pressed fill and an RTL-mirrored chevron.
+ */
+function RemedyRow({
+  label,
+  onPress,
+  hint = 'Opens openrouter.ai in your browser',
+}: {
+  label: string;
+  onPress: () => void;
+  hint?: string;
+}) {
+  const theme = useTheme();
+  return (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={label}
+      accessibilityHint={hint}
+      onPress={onPress}
+      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+        styles.remedyRow,
+        focused
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+            }
+          : null,
+        {
+          minHeight: MIN_TOUCH_TARGET,
+          borderRadius: theme.radius.md,
+          paddingHorizontal: theme.spacing.md,
+          backgroundColor: pressed ? theme.colors.surfacePressed : theme.colors.surfaceSunken,
+        },
+      ]}
+    >
+      <Text variant="captionStrong" tone="accent" numberOfLines={1} style={styles.remedyText}>
+        {label}
+      </Text>
+      <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
+        <Icon name="chevron" size={16} tone="tertiary" />
+      </View>
+    </Pressable>
   );
 }
 

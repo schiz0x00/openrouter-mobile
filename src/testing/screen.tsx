@@ -240,6 +240,20 @@ export function resetApi(): void {
     (fn as jest.Mock).mockReset();
     (fn as jest.Mock).mockResolvedValue(null);
   }
+  // Fetch-all walkers delegate to the stubbed page fetchers: suites stub
+  // `fetchApiKeys`/`fetchOrganizationMembers` with a complete fixture list,
+  // and the picker-scoped fetch-all hooks must read that same fixture rather
+  // than the null default. A rejection from the page fetcher (givenApiFailure)
+  // propagates through the delegation.
+  mockedOpenrouter.fetchAllApiKeys.mockImplementation(async (signal) => {
+    const page = await mockedOpenrouter.fetchApiKeys({ offset: 0, includeDisabled: true }, signal);
+    return Array.isArray(page) ? page : [];
+  });
+  mockedOpenrouter.fetchAllOrganizationMembers.mockImplementation(async (signal) => {
+    const res = await mockedOpenrouter.fetchOrganizationMembers({ offset: 0, limit: 100 }, signal);
+    if (Array.isArray(res)) return { data: res, totalCount: res.length };
+    return res ?? { data: [], totalCount: null };
+  });
 }
 
 /**

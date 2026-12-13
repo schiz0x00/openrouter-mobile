@@ -17,6 +17,8 @@
 
 import * as Clipboard from 'expo-clipboard';
 import { fireEvent } from '@testing-library/react-native';
+import { onlineManager } from '@tanstack/react-query';
+import { Linking } from 'react-native';
 import React from 'react';
 
 import ModelDetailScreen from '../[id]';
@@ -431,5 +433,53 @@ describe('pricing overrides and free pricing', () => {
     await waitFor(() => expect(result.getAllByText('Free').length).toBeGreaterThan(0));
     expect(result.getByText('No charge per token on this variant')).toBeTruthy();
     expect(result.queryByText('Blended')).toBeNull();
+  });
+});
+
+describe('model page deep links (item 4)', () => {
+  it('links the no-providers state to the verified model page', async () => {
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
+    try {
+      const result = await renderModel(MODEL, []);
+      await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
+      await fireEvent.press(result.getByText('View this model on openrouter.ai'));
+      expect(openURL).toHaveBeenCalledWith('https://openrouter.ai/amazon/nova-lite-1.0');
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('links benchmark overflow to the model page', async () => {
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
+    try {
+      const many = {
+        ...MODEL,
+        benchmarks: {
+          artificial_analysis: Object.fromEntries(
+            Array.from({ length: 13 }, (_, i) => [`index_${i}`, 50 - i])
+          ),
+        },
+      };
+      const result = await renderModel(many);
+      await fireEvent.press(result.getByText('View this model on openrouter.ai'));
+      expect(openURL).toHaveBeenCalledWith('https://openrouter.ai/amazon/nova-lite-1.0');
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+});
+
+describe('offline first load', () => {
+  it('shows the offline error instead of a skeleton when the read is paused', async () => {
+    givenApi({ fetchModel: MODEL, fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
+    setSearchParams({ id: MODEL.id });
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(<ModelDetailScreen />);
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      expect(result.queryAllByLabelText('Loading')).toHaveLength(0);
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 });

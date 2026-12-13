@@ -131,15 +131,16 @@ export function isApiError(value: unknown): value is ApiError {
  * the client (`client.ts`). React Query must not add its own attempts on top
  * of an `ApiError` — that multiplied a logical query to nine HTTP requests
  * (3 client attempts × 3 query executions). The QueryClient default therefore
- * retries only non-`ApiError` throws (`shouldRetryQuery` below), which can
- * only come from programming faults outside the client's loop.
+ * retries only non-`ApiError` throws within a small failure budget
+ * (`shouldRetryQuery(failureCount, error)` below, wired directly as the
+ * QueryClient `retry` default in the root layout), which can only come
+ * from programming faults outside the client's loop.
  */
 export const API_MAX_ATTEMPTS = 3;
 
 /**
- * The single retryable-status table, shared by the client loop, the legacy
- * `isWorthRetrying` predicate in `hooks/queries.ts`, and the tests that pin
- * all layers to the same answer.
+ * The single retryable-status table, shared by the client loop and the
+ * tests that pin it.
  *
  * 408/429/500/502/503/504 are transient by definition. 501 and 505 are
  * statements about the server that will still be true on a replay, so they
@@ -183,8 +184,8 @@ export function shouldRetryApiError(error: unknown): boolean {
  * Anything else is a throw from outside that loop, where the query client's
  * small `failureCount < 2` budget remains a harmless safety net.
  */
-export function shouldRetryQuery(error: unknown): boolean {
-  return !isApiError(error);
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  return failureCount < 2 && !isApiError(error);
 }
 
 const MANAGEMENT_HINT = /only management keys|management key/i;

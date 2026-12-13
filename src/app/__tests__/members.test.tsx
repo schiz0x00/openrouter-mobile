@@ -24,6 +24,7 @@
  */
 
 import { act, fireEvent } from '@testing-library/react-native';
+import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
 import { StyleSheet } from 'react-native';
 
@@ -415,5 +416,37 @@ describe('wide-screen width cap', () => {
     expect(content.maxWidth).toBe(640);
     expect(content.width).toBe('100%');
     expect(content.alignSelf).toBe('center');
+  });
+});
+
+describe('retained empty roster and offline first load (items 24/25)', () => {
+  it('keeps the personal-account state when a background refetch fails', async () => {
+    givenRoster([], 0);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Personal account')).toBeTruthy());
+
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const list = result.getByTestId('members-list');
+    const refreshControl = list.props.refreshControl as { props: { onRefresh: () => void } };
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(result.getByText('Personal account')).toBeTruthy();
+    expect(result.queryByText('OpenRouter returned a server error.')).toBeNull();
+  });
+
+  it('shows the offline error instead of a skeleton when first load is paused', async () => {
+    givenRoster([ALICE], 1);
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(<MembersScreen />);
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      expect(result.queryByText('Alice Example')).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 });

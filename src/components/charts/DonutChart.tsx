@@ -21,6 +21,7 @@ import type { RankedItem } from '../../lib/analytics/series';
 import { formatExact, formatPercent } from '../../lib/format/numbers';
 import { easeOut } from '../../theme/motion';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { useTabFocused } from '../../hooks/useTabWarm';
 import { Text } from '../ui/Text';
 import { arcPath } from './geometry';
 
@@ -98,6 +99,7 @@ export function DonutChart({
 }: DonutChartProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
+  const focused = useTabFocused();
 
   // Colour follows the entity, not the rank (charts#6): slots are assigned
   // over the displayed keys sorted alphabetically, so a slice keeps its hue
@@ -128,6 +130,12 @@ export function DonutChart({
   // switch makes (overview-usage#14).
   const entrancePlayedRef = useRef(false);
   React.useEffect(() => {
+    if (!focused) {
+      // Blurred-tab mount: settle instantly, no unseen entrance animation.
+      progress.value = 1;
+      entrancePlayedRef.current = true;
+      return;
+    }
     if (reduceMotion) {
       progress.value = 1;
       entrancePlayedRef.current = true;
@@ -140,7 +148,7 @@ export function DonutChart({
     entrancePlayedRef.current = true;
     progress.value = 0;
     progress.value = withTiming(1, { duration: 560, easing: easeOut(theme) });
-  }, [progress, reduceMotion, theme]);
+  }, [progress, reduceMotion, theme, focused]);
 
   const entranceStyle = useAnimatedStyle(() => {
     // A scale-in, not a rotation.

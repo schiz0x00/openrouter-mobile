@@ -451,3 +451,26 @@ describe('rollup honesty regressions', () => {
     );
   });
 });
+
+describe('no-key copy and generation-id field (items 8/35)', () => {
+  it('splits lookup (any key) from the Management-key rollup honestly', async () => {
+    const result = await renderScreen(<ActivityScreen />, { tier: null });
+    await waitFor(() =>
+      expect(
+        result.getByText(
+          'Connect a key to look up a request. Reading the 30-day rollup needs a Management key.'
+        )
+      ).toBeTruthy()
+    );
+  });
+
+  it('renders the generation ID field at 16pt (no web focus zoom)', async () => {
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    const style = field.props.style as Record<string, unknown> | unknown[];
+    const flat = Array.isArray(style)
+      ? Object.assign({}, ...style.filter((s) => s && typeof s === 'object'))
+      : style;
+    expect((flat as Record<string, unknown>).fontSize).toBe(16);
+  });
+});

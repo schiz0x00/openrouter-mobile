@@ -528,6 +528,22 @@ export function announce(message: string): void {
 }
 
 /**
+ * A first read that has not started because there is no connection: the
+ * query is still pending and TanStack has paused it (or the device reports
+ * offline). Screens branch on this to say "offline" with a retry instead of
+ * holding a skeleton up indefinitely — the query resumes on reconnect, so
+ * the skeleton would otherwise stand there with no explanation. One helper
+ * so the branches cannot drift apart (some were open-coded seven ways).
+ */
+export function isOfflinePending(
+  isPending: boolean,
+  fetchStatus: 'fetching' | 'paused' | 'idle',
+  online: boolean
+): boolean {
+  return isPending && (fetchStatus === 'paused' || !online);
+}
+
+/**
  * A footnote-sized inline text action: "Retry" beside the sentence it belongs
  * to, the docs link inside the gated card. Shared so the two are the *same*
  * control — an accent label, a pressed state, and a 44 pt effective target
@@ -835,12 +851,19 @@ export function EmptyState({
 export function ErrorState({
   error,
   onRetry,
+  busy = false,
   compact = false,
   fill = false,
   style,
 }: {
   error: ApiError;
   onRetry?: () => void;
+  /**
+   * The retry is in flight. Renders the button's loading state (spinner +
+   * disabled + `busy` announced) so a tap on "Try again" is visibly
+   * acknowledged instead of leaving a live button over a paused read.
+   */
+  busy?: boolean;
   compact?: boolean;
   /** Grow to fill the parent. Off by default, so nesting works. */
   fill?: boolean;
@@ -881,7 +904,12 @@ export function ErrorState({
         </Text>
       ) : null}
       {onRetry && error.retryable ? (
-        <Button label="Try again" onPress={onRetry} style={{ marginTop: theme.spacing.xl }} />
+        <Button
+          label="Try again"
+          onPress={onRetry}
+          loading={busy}
+          style={{ marginTop: theme.spacing.xl }}
+        />
       ) : null}
     </View>
   );

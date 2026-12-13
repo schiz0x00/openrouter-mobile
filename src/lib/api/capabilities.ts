@@ -34,6 +34,20 @@ export const MANAGEMENT_KEYS_DOCS_URL =
 export const CREDITS_URL = 'https://openrouter.ai/settings/credits';
 export const KEYS_URL = 'https://openrouter.ai/settings/keys';
 export const LOGS_URL = 'https://openrouter.ai/logs';
+/** Verified against the live site (docs link `openrouter.ai/workspaces`). */
+export const WORKSPACES_URL = 'https://openrouter.ai/workspaces';
+/**
+ * The public model page for an `author/slug` id, segment-encoded (mirroring
+ * `encodeModelId` in `lib/api/openrouter.ts`): the canonical frontend URL is
+ * `openrouter.ai/{author}/{slug}`, verified live (301 from `/models/…`).
+ */
+export function modelPageUrl(modelId: string): string {
+  const segments = modelId
+    .split('/')
+    .filter((part) => part !== '' && part !== '.' && part !== '..')
+    .map((part) => encodeURIComponent(part));
+  return `https://openrouter.ai/${segments.join('/')}`;
+}
 /** §7.2's Settings deep links: privacy posture and notification preferences. */
 export const PRIVACY_SETTINGS_URL = 'https://openrouter.ai/settings/privacy';
 export const NOTIFICATIONS_URL = 'https://openrouter.ai/settings/notifications';

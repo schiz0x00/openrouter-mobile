@@ -36,7 +36,7 @@ import { AppState, Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { isApiError } from '../lib/api/errors';
+import { isApiError, shouldRetryQuery } from '../lib/api/errors';
 import { clearIfExpired } from '../lib/storage/clipboardSecret';
 import { persistPublicQueryCache, restorePublicQueryCache } from '../lib/storage/queryCache';
 import { primeVault } from '../lib/storage/vault';
@@ -107,6 +107,16 @@ const RESTORE_SOFT_DEADLINE_MS = 250;
 // effect, which runs only after the first full render. See `primeVault`.
 primeVault();
 
+// Web bfcache: a persisted pageshow restore resurrects the in-memory key
+// (and typed-but-unsubmitted secrets) after the tab was "closed". Reload
+// atomically clears the frozen heap state; the fresh load starts with no
+// credential and `persisted` is false, so there is no reload loop.
+if (Platform.OS === 'web' && typeof window !== 'undefined') {
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) window.location.reload();
+  });
+}
+
 let authProbeEpoch: number | null = null;
 
 /**
@@ -124,7 +134,7 @@ function probeAfterAuthFailure(): void {
   });
 }
 
-function createQueryClient(): QueryClient {
+export function createQueryClient(): QueryClient {
   const queryCache = new QueryCache({
     onError: (error, query) => {
       if (!isApiError(error) || !error.isAuthFailure) return;
@@ -165,7 +175,7 @@ function createQueryClient(): QueryClient {
         // including replays of timeouts and named rate-limit waits the
         // client had deliberately refused. This layer therefore retries only
         // failures that never became an `ApiError`, and only twice.
-        retry: (count, err) => !isApiError(err) && count < 2,
+        retry: shouldRetryQuery,
         refetchOnWindowFocus: false,
         refetchOnReconnect: true,
       },
@@ -182,6 +192,20 @@ function createQueryClient(): QueryClient {
 
 function RootNavigator() {
   const theme = useTheme();
+  const [backgroundCovered, setBackgroundCovered] = useState(
+    () => Platform.OS !== 'web' && AppState.currentState !== 'active'
+  );
+  useEffect(() => {
+    if (Platform.OS === 'web') {
+      const onVisibility = () => setBackgroundCovered(document.hidden);
+      document.addEventListener('visibilitychange', onVisibility);
+      return () => document.removeEventListener('visibilitychange', onVisibility);
+    }
+    const sub = AppState.addEventListener('change', (state) => {
+      setBackgroundCovered(state !== 'active');
+    });
+    return () => sub.remove();
+  }, []);
   const hydrate = useCredentialStore((s) => s.hydrate);
   const hydrateAppVisibility = useAppVisibilityStore((s) => s.hydrate);
   useForegroundVerification();
@@ -241,8 +265,9 @@ function RootNavigator() {
          *                 'API key' fallback here
          *   generation    stack title only — in-file override (model name),
          *                 'Request' fallback here; the screen's header card
-         *                 keeps its overline, verdict and chips, with the
-         *                 generation id as the selectable identity
+         *                 keeps its overline with a demoted selectable mono
+         *                 model line (not a heading) under it, plus verdict,
+         *                 chips and the generation id
          *   activity      stack title only — no in-body screen heading
          *   byok          in-body title1 only — stack title suppressed ('')
          *                 below, so 'BYOK credentials' is the one name shown
@@ -270,6 +295,22 @@ function RootNavigator() {
         <Stack.Screen name="guardrails" options={{ title: 'Guardrails' }} />
         <Stack.Screen name="+not-found" options={{ title: 'Not found' }} />
       </Stack>
+      {backgroundCovered ? (
+        <View
+          testID="background-cover"
+          pointerEvents="none"
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: theme.colors.background,
+          }}
+        />
+      ) : null}
     </View>
   );
 }

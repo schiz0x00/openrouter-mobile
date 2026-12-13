@@ -16,7 +16,7 @@
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { AccessibilityInfo, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Platform, StyleSheet } from 'react-native';
 
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
@@ -385,5 +385,23 @@ describe('TextField variants', () => {
       />
     );
     expect(screen.getByTestId('name').props.autoCapitalize).toBe('words');
+  });
+});
+
+describe('web error live region (item 36)', () => {
+  it('mounts empty from first render and updates in place on error transition', async () => {
+    const platform = Platform as unknown as { OS: string };
+    const original = platform.OS;
+    platform.OS = 'web';
+    try {
+      const result = await renderInTheme(field(null));
+      const live = result.getByTestId('textfield-live-region');
+      expect(live.props.children).toBe('');
+      await result.rerender(<ThemeProvider>{field('A key needs a name.')}</ThemeProvider>);
+      const liveAfter = result.getByTestId('textfield-live-region');
+      expect(liveAfter.props.children).toBe('A key needs a name.');
+    } finally {
+      platform.OS = original;
+    }
   });
 });

@@ -30,7 +30,7 @@ import { useIsFocused } from 'expo-router';
 import * as openrouter from '../../lib/api/openrouter';
 import { useCredentialStore } from '../../state/credential';
 import { queryKeys } from '../queryKeys';
-import { useApiKeys, useCredits, useModels } from '../queries';
+import { useAnalytics, useApiKeys, useCredits, useModels } from '../queries';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
@@ -249,6 +249,72 @@ describe('foreground return', () => {
     });
     // Still within staleTime: the foreground return is free.
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+    client.clear();
+  });
+});
+
+describe('blurred tabs do not refetch on foreground return (item 18)', () => {
+  it('useCredits blurred: focusManager cycle causes no refetch while stale', async () => {
+    mockUseIsFocused.mockReturnValue(false);
+    mockedOpenrouter.fetchCredits.mockResolvedValue({} as never);
+    const client = makeClient();
+    await renderHook(() => useCredits('management'), { wrapper: wrapper(client) });
+    await settleInitial();
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+    await client.invalidateQueries({
+      queryKey: queryKeys.credits('management', useCredentialStore.getState().epoch),
+      refetchType: 'none',
+    });
+    await act(async () => {
+      focusManager.setFocused(false);
+    });
+    await act(async () => {
+      focusManager.setFocused(true);
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+    client.clear();
+  });
+
+  it('useAnalytics blurred: no foreground refetch; tab return refetches once stale', async () => {
+    mockUseIsFocused.mockReturnValue(false);
+    mockedOpenrouter.queryAnalytics.mockResolvedValue({
+      data: { data: [], metadata: { truncated: false, row_count: 0 } },
+    } as never);
+    const client = makeClient();
+    function useAnalyticsWithFlippableFocus() {
+      const [focused, setFocused] = React.useState(false);
+      mockUseIsFocused.mockReturnValue(focused);
+      return {
+        query: useAnalytics({ tier: 'management', range: '7d', metrics: ['total_usage'] }),
+        setFocused,
+      };
+    }
+    const { result } = await renderHook(() => useAnalyticsWithFlippableFocus(), {
+      wrapper: wrapper(client),
+    });
+    await settleInitial();
+    expect(mockedOpenrouter.queryAnalytics).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(31_000);
+    });
+    await act(async () => {
+      focusManager.setFocused(false);
+    });
+    await act(async () => {
+      focusManager.setFocused(true);
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.queryAnalytics).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      result.current.setFocused(true);
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.queryAnalytics).toHaveBeenCalledTimes(2);
     client.clear();
   });
 });

@@ -17,6 +17,8 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 async function clearIfStillExpected(): Promise<boolean> {
   if (expected === null) return true;
   const want = expected;
+  const savedDeadline = deadline;
+  const savedTimer = timer;
   expected = null;
   if (timer) {
     clearTimeout(timer);
@@ -25,37 +27,31 @@ async function clearIfStillExpected(): Promise<boolean> {
   deadline = 0;
   try {
     const current = await Clipboard.getStringAsync();
-    if (current !== want) return true;
+    if (stripWhitespace(current) !== stripWhitespace(want)) return true;
     await Clipboard.setStringAsync('');
     return true;
   } catch {
+    // Transient read/write failure: restore the registration so a later
+    // wipe/foreground sweep can retry, instead of permanently disarming.
+    // Re-arm the timer only while the deadline is still in the future, so a
+    // persistently failing clipboard cannot spin on a 0ms timer.
+    expected = want;
+    deadline = savedDeadline;
+    void savedTimer;
+    if (savedDeadline > Date.now()) {
+      timer = setTimeout(
+        () => {
+          void clearIfExpired();
+        },
+        Math.max(0, savedDeadline - Date.now())
+      );
+    }
     return false;
   }
 }
 
 function stripWhitespace(value: string): string {
   return value.replace(/\s+/g, '');
-}
-
-/**
- * Clear the clipboard only if it still holds the given secret, comparing with
- * all whitespace stripped from both sides: a pasted key may arrive wrapped or
- * padded (email/terminal copies), and Connect submits the whitespace-stripped
- * form, so a byte-for-byte compare would miss the very copies it must clear.
- * Returns true when the clipboard no longer holds the secret (or the read
- * failed — nothing more can be done); unrelated clipboard content is kept.
- */
-export async function clearClipboardIfMatchesSecret(secret: string): Promise<boolean> {
-  const want = stripWhitespace(secret);
-  if (!want) return true;
-  try {
-    const current = await Clipboard.getStringAsync();
-    if (stripWhitespace(current) !== want) return true;
-    await Clipboard.setStringAsync('');
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function rememberCopiedSecret(secret: string): void {

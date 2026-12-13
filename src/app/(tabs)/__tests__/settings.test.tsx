@@ -171,7 +171,7 @@ describe('a connected regular key', () => {
   it('is offered the Management-key upgrade, with what it costs', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
 
-    const button = await waitFor(() => result.getByLabelText('Add a Management key'));
+    const button = await waitFor(() => result.getByLabelText('Connect a Management key'));
     // Account-admin access is the sentence that changes the decision, so it
     // travels with the button rather than being implied by the label.
     expect(result.getByText('Account-wide analytics and key management')).toBeTruthy();
@@ -179,6 +179,10 @@ describe('a connected regular key', () => {
 
     await fireEvent.press(button);
     expect(routerMock.push).toHaveBeenCalledWith('/connect');
+    // Creation is the separate external destination, labelled as such.
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+    await fireEvent.press(await waitFor(() => result.getByLabelText('Create a Management key')));
+    expect(openURL).toHaveBeenCalledWith('https://openrouter.ai/settings/management-keys');
   });
 
   it('sees the three web-only preferences as real links, without raw URL subtitles', async () => {

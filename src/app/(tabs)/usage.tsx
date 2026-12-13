@@ -456,12 +456,13 @@ export default function UsageScreen() {
 
   const refresh = useCallback(() => {
     setRefreshing(true);
-    void Promise.all([
-      seriesQuery.refetch(),
-      modelQuery.refetch(),
-      providerQuery.refetch(),
-      keyQuery.refetch(),
-    ]).finally(() => setRefreshing(false));
+    // Only enabled observers: refetch() bypasses `enabled`, and a pull must
+    // not fire the deliberate 90-day provider query or no-spend breakdowns.
+    void Promise.all(
+      [seriesQuery, modelQuery, providerQuery, keyQuery]
+        .filter((q) => q.isEnabled)
+        .map((q) => q.refetch())
+    ).finally(() => setRefreshing(false));
   }, [seriesQuery, modelQuery, providerQuery, keyQuery]);
 
   /* --------------------------------------------------------------- data -- */
@@ -538,8 +539,10 @@ export default function UsageScreen() {
     [modelRows, columns.spend]
   );
 
-  const modelTotal = useMemo(
-    () => modelItems.reduce((sum, item) => sum + item.value, 0),
+  // Positive-only total: the donut gate/centre must agree with the donut's
+  // own filtered total, so a refunded model cannot hide real positive spend.
+  const modelPositiveTotal = useMemo(
+    () => modelItems.reduce((sum, item) => sum + (item.value > 0 ? item.value : 0), 0),
     [modelItems]
   );
 
@@ -586,6 +589,8 @@ export default function UsageScreen() {
     keyBars[0]?.hasShare === false
       ? 'Spend by API key — all $0, ranked by requests'
       : 'Spend by API key';
+  const donutSectionTitle =
+    modelItems[0]?.hasShare === false ? 'Cost share by model — all $0' : 'Cost share by model';
 
   /* --------------------------------------------------------- truncation -- */
 
@@ -686,7 +691,7 @@ export default function UsageScreen() {
   const metricUnavailable =
     metricColumn.length === 0 || !series.hasValue || latencyUnavailable || headlineValue === null;
   const headline = metricUnavailable ? '—' : def.format(headlineValue);
-  const hasData = series.peak > 0;
+  const hasData = series.hasNonZero;
   /**
    * The conditions the chart is rendered under, named once: a successful read
    * that carried the metric's column and recorded something in it. The caption
@@ -738,7 +743,7 @@ export default function UsageScreen() {
     return [
       `${def.label} across ${series.points.length} ${plural(unit, series.points.length)}`,
       `${aggregate} ${headline}`,
-      `peak ${def.format(series.peak)}`,
+      `peak ${def.format(peak?.v ?? series.peak)}`,
       describeShape(series),
     ].join(', ');
   }, [
@@ -750,6 +755,7 @@ export default function UsageScreen() {
     headline,
     unit,
     latencyUnavailable,
+    peak,
   ]);
 
   const openModelByKey = useCallback(
@@ -792,8 +798,8 @@ export default function UsageScreen() {
           }
           copy={
             credentialStatus === 'invalid'
-              ? 'OpenRouter did not accept the stored key. Connect a different key to see usage.'
-              : 'Usage analytics are read against an OpenRouter credential. Connect a key to see spend, requests and tokens.'
+              ? 'OpenRouter did not accept the stored key. Connect a different Management key to see usage.'
+              : 'Connect a Management key to see spend, requests and tokens.'
           }
           primaryAction={
             <Button label="Connect a key" block onPress={() => router.push('/connect')} />
@@ -847,9 +853,10 @@ export default function UsageScreen() {
         <ErrorState
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
           onRetry={refresh}
+          busy={refreshing}
         />
       ) : totalFailureError ? (
-        <ErrorState error={totalFailureError} onRetry={refresh} />
+        <ErrorState error={totalFailureError} onRetry={refresh} busy={refreshing} />
       ) : (
         <>
           <View style={{ gap: theme.spacing.xs }}>
@@ -934,8 +941,13 @@ export default function UsageScreen() {
                   compact
                   error={toApiError(seriesQuery.error)}
                   onRetry={() => void seriesQuery.refetch()}
+                  busy={seriesQuery.isFetching}
                 />
               ) : null
+            ) : seriesQuery.isPlaceholderData && !series.hasValue && metricColumn.length > 0 ? (
+              // Placeholder rows carry the previous column name while meta
+              // renegotiates metrics: a skeleton, not a settled "no data" claim.
+              <SkeletonChart height={200} />
             ) : metricColumn.length === 0 || !series.hasValue ? (
               <EmptyState
                 compact
@@ -998,7 +1010,7 @@ export default function UsageScreen() {
                 variant="caption"
                 tone="tertiary"
                 style={{ marginTop: theme.spacing.md }}
-                accessibilityLabel={`${describeShape(series)}, ${trendWord(trendDirection(series))}, peak ${def.format(series.peak)}${
+                accessibilityLabel={`${describeShape(series)}, ${trendWord(trendDirection(series))}, peak ${def.format(peak?.v ?? series.peak)}${
                   peak
                     ? ` on ${formatBucketLabel(new Date(peak.t), displayedRange.granularity)}`
                     : ''
@@ -1030,7 +1042,7 @@ export default function UsageScreen() {
           <Section>
             <View style={{ gap: theme.spacing.md }}>
               <SectionHeader
-                title="Cost share by model"
+                title={donutSectionTitle}
                 scope={modelQuery.isPlaceholderData ? undefined : timeRange.shortLabel}
               />
               {modelQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
@@ -1052,6 +1064,7 @@ export default function UsageScreen() {
                     compact
                     error={toApiError(modelQuery.error)}
                     onRetry={() => void modelQuery.refetch()}
+                    busy={modelQuery.isFetching}
                   />
                 ) : null
               ) : modelItems.length === 0 ? (
@@ -1060,7 +1073,7 @@ export default function UsageScreen() {
                   title="No spend to split"
                   body="Once this account bills a request, the donut divides the spend by model."
                 />
-              ) : modelTotal <= 0 ? (
+              ) : modelPositiveTotal <= 0 ? (
                 <Text variant="caption" tone="secondary">
                   All usage free in this window — no spend to split by model.
                 </Text>
@@ -1071,7 +1084,6 @@ export default function UsageScreen() {
                     colors={theme.series}
                     size={168}
                     maxSlices={6}
-                    centerValue={formatMoney(modelTotal, { compact: true })}
                     centerLabel={modelQuery.data?.truncated ? 'partial total' : 'total'}
                     formatValue={(v) => formatMoney(v)}
                     legend
@@ -1104,6 +1116,7 @@ export default function UsageScreen() {
                     compact
                     error={toApiError(modelQuery.error)}
                     onRetry={() => void modelQuery.refetch()}
+                    busy={modelQuery.isFetching}
                   />
                 ) : null
               ) : modelBars.length === 0 ? (
@@ -1177,6 +1190,7 @@ export default function UsageScreen() {
                       compact
                       error={toApiError(providerQuery.error)}
                       onRetry={() => void providerQuery.refetch()}
+                      busy={providerQuery.isFetching}
                     />
                   ) : null
                 ) : providerBars.length === 0 ? (
@@ -1242,6 +1256,7 @@ export default function UsageScreen() {
                     compact
                     error={toApiError(keyQuery.error)}
                     onRetry={() => void keyQuery.refetch()}
+                    busy={keyQuery.isFetching}
                   />
                 ) : null
               ) : keyBars.length === 0 ? (

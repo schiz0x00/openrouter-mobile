@@ -4,9 +4,15 @@
  * subtree does not re-render on a theme change, a focused one does, and a
  * blurred one renders the new theme (and new children) the moment it is
  * focused — with nothing unmounted in between.
+ *
+ * The last two tests pin the storage seam the `beforeEach` below relies on:
+ * resetting must make the next mount re-read AsyncStorage (so a test can
+ * seed a stored preference and observe hydration), and that fresh read must
+ * re-settle the cache so later mounts behave as production mounts do.
  */
 
-import { act, render } from '@testing-library/react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { act, render, waitFor } from '@testing-library/react-native';
 import React, { useState } from 'react';
 import { Text } from 'react-native';
 
@@ -14,9 +20,12 @@ import {
   resetStoredThemePreferenceForTests,
   ThemeGate,
   ThemeProvider,
+  themePreferenceReady,
   useTheme,
   useThemePreference,
 } from '../ThemeProvider';
+
+const storageMock = AsyncStorage as unknown as { getItem: jest.Mock };
 
 const counts = { renders: 0, mounts: 0 };
 
@@ -31,6 +40,11 @@ function Probe({ label }: { label: string }) {
   }, []);
   const theme = useTheme();
   return <Text testID="probe">{`${label}:${theme.name}`}</Text>;
+}
+
+function PreferenceProbe() {
+  const [preference] = useThemePreference();
+  return <Text testID="preference">{preference}</Text>;
 }
 
 function Harness({ initiallyFocused }: { initiallyFocused: boolean }) {
@@ -65,8 +79,12 @@ async function mount(initiallyFocused: boolean) {
   return { press, text };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   resetStoredThemePreferenceForTests();
+  // The seam clears the module cache; clearing storage too keeps a prior
+  // test's `setPreference` press from becoming this test's seeded preference
+  // now that the first mount after a reset genuinely re-reads storage.
+  await AsyncStorage.clear();
   counts.renders = 0;
   counts.mounts = 0;
 });
@@ -102,4 +120,53 @@ test('a blurred subtree catches up in place when focused', async () => {
   expect(text()).toBe('b:dark');
   // Catching up re-rendered the probe; it did not remount it.
   expect(counts.mounts).toBe(1);
+});
+
+test('the test seam makes the next mount re-read the stored preference', async () => {
+  // Settle the import-time read first, as a real second mount in a suite
+  // would encounter it: the seam, not the import read, must be what makes
+  // this mount look at storage again.
+  await themePreferenceReady;
+  resetStoredThemePreferenceForTests();
+  await AsyncStorage.clear();
+  await AsyncStorage.setItem('or.theme.v1', 'dark');
+
+  const r = await render(
+    <ThemeProvider>
+      <PreferenceProbe />
+    </ThemeProvider>
+  );
+  await waitFor(() => expect(r.getByTestId('preference').props.children).toBe('dark'));
+});
+
+test('only the first mount after a reset re-reads storage', async () => {
+  await themePreferenceReady;
+  resetStoredThemePreferenceForTests();
+  await AsyncStorage.clear();
+  await AsyncStorage.setItem('or.theme.v1', 'dark');
+
+  const first = await render(
+    <ThemeProvider>
+      <PreferenceProbe />
+    </ThemeProvider>
+  );
+  await waitFor(() => expect(first.getByTestId('preference').props.children).toBe('dark'));
+  await first.unmount();
+
+  // Storage changes underneath with no further reset — the shape of a value
+  // a prior test's press left behind. Production mounts after the first use
+  // the settled cache, so this must not leak into the next mount.
+  await AsyncStorage.setItem('or.theme.v1', 'light');
+  storageMock.getItem.mockClear();
+
+  const second = await render(
+    <ThemeProvider>
+      <PreferenceProbe />
+    </ThemeProvider>
+  );
+  await waitFor(() => expect(second.getByTestId('preference').props.children).toBe('dark'));
+  // Give any stray read its chance to land, then pin the cache behaviour.
+  await act(async () => {});
+  expect(second.getByTestId('preference').props.children).toBe('dark');
+  expect(storageMock.getItem).not.toHaveBeenCalledWith('or.theme.v1');
 });

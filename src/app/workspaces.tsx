@@ -55,6 +55,7 @@ import {
   Disclosure,
   EmptyState,
   ErrorState,
+  isOfflinePending,
   ListRow,
   NoKeyState,
   Notice,
@@ -74,7 +75,10 @@ import {
   useWorkspaceBudgets,
   useWorkspaces,
 } from '../hooks/queries';
-import type { ApiError } from '../lib/api/errors';
+import { ApiError } from '../lib/api/errors';
+import { WORKSPACES_URL } from '../lib/api/capabilities';
+import { openExternal } from '../lib/external';
+import { useIsOnline } from '../hooks/useTabWarm';
 import type { Workspace, WorkspaceBudget } from '../lib/api/schemas';
 import { formatTimestamp } from '../lib/format/dates';
 import {
@@ -258,6 +262,7 @@ function BudgetRow({
         capped ? <Chip label="Capped" tone="accent" /> : <Chip label="Open" tone="neutral" />
       }
       onPress={onEdit}
+      navigates={!lifetime}
       disabled={lifetime}
       accessibilityHint={
         lifetime
@@ -390,21 +395,22 @@ function BudgetEditorSheet({
             {label} cap exactly as it was.
           </Text>
           {error ? <ErrorState error={error} compact /> : null}
-          <View style={styles.actions}>
+          <View style={{ gap: theme.spacing.sm }}>
             <Button
               label="Keep editing"
-              variant="ghost"
+              variant="secondary"
+              block
               onPress={() => setConfirmingDiscard(false)}
               disabled={pending}
-              style={styles.action}
               testID={`budget-keep-editing-${state}`}
             />
             <Button
               label="Discard changes"
               variant="destructive"
+              filledDanger
+              block
               onPress={onClose}
               disabled={pending}
-              style={styles.action}
               testID={`budget-discard-${state}`}
             />
           </View>
@@ -426,23 +432,24 @@ function BudgetEditorSheet({
           {/* The `DELETE` is fired from this sheet, so its failure is shown here. */}
           {error ? <ErrorState error={error} compact /> : null}
 
-          <View style={styles.actions}>
+          <View style={{ gap: theme.spacing.sm }}>
+            <Button
+              label="Keep cap"
+              variant="secondary"
+              block
+              onPress={() => setConfirmingClear(false)}
+              disabled={pending}
+              testID={`budget-keep-${state}`}
+            />
             <Button
               label="Remove cap"
               variant="destructive"
+              filledDanger
+              block
               onPress={onClear}
               loading={pending}
-              style={styles.action}
               testID={`budget-clear-${state}`}
               accessibilityHint={`Clears the ${label} cap on ${workspaceName}`}
-            />
-            <Button
-              label="Keep cap"
-              variant="ghost"
-              onPress={() => setConfirmingClear(false)}
-              disabled={pending}
-              style={styles.action}
-              testID={`budget-keep-${state}`}
             />
           </View>
         </View>
@@ -457,7 +464,12 @@ function BudgetEditorSheet({
             placeholder={currentLimit && currentLimit > 0 ? String(currentLimit) : 'e.g. 25'}
             keyboardType="decimal-pad"
             leading={
-              <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
+              <Text
+                variant="bodyStrong"
+                tone="tertiary"
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+              >
                 $
               </Text>
             }
@@ -525,6 +537,8 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
   const [hasOpened, setHasOpened] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const budgets = useWorkspaceBudgets(tier, hasOpened ? workspace.id : null);
+  const online = useIsOnline();
+  const offlinePending = isOfflinePending(budgets.isPending, budgets.fetchStatus, online);
   const upsert = useUpsertWorkspaceBudget(tier);
   const remove = useDeleteWorkspaceBudget(tier);
   const [editing, setEditing] = useState<IntervalState | null>(null);
@@ -614,9 +628,11 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
       : 'No caps'
     : !hasOpened
       ? 'Caps not read'
-      : budgets.isError
-        ? 'Caps unread'
-        : 'Checking caps…';
+      : offlinePending
+        ? 'Caps unread (offline)'
+        : budgets.isError
+          ? 'Caps unread'
+          : 'Checking caps…';
 
   const close = useCallback(() => setEditing(null), []);
 
@@ -894,6 +910,7 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
                   error={budgets.error as ApiError}
                   compact
                   onRetry={() => void budgets.refetch()}
+                  busy={budgets.isFetching}
                 />
               </View>,
             ]
@@ -909,7 +926,22 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
               />,
             ]
           : []),
-        ...(budgets.isPending
+        ...(offlinePending
+          ? [
+              <View
+                key="budgets-offline"
+                style={{ paddingHorizontal: theme.spacing.lg, paddingVertical: theme.spacing.sm }}
+              >
+                <ErrorState
+                  error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+                  compact
+                  onRetry={() => void budgets.refetch()}
+                  busy={budgets.isFetching}
+                />
+              </View>,
+            ]
+          : []),
+        ...(budgets.isPending && !offlinePending
           ? [
               <View
                 key="budgets-loading"
@@ -1228,12 +1260,25 @@ export default function WorkspacesScreen() {
       <WorkspaceSkeleton />
       <WorkspaceSkeleton />
     </View>
-  ) : query.isError ? (
-    <ErrorState error={query.error as ApiError} onRetry={() => void query.refetch()} />
+  ) : query.isError && query.data === undefined ? (
+    <ErrorState
+      error={query.error as ApiError}
+      onRetry={() => void query.refetch()}
+      busy={query.isFetching}
+    />
   ) : shownCount === 0 ? (
     <EmptyState
       title="No workspaces"
       body="OpenRouter returned an empty list for this account. Workspaces are created and configured at openrouter.ai; this app can read them and set their caps, but it cannot create one."
+      action={
+        <Button
+          label="Workspaces at openrouter.ai/workspaces"
+          variant="secondary"
+          size="sm"
+          onPress={() => openExternal(WORKSPACES_URL)}
+          leading={<Icon name="external" size={14} />}
+        />
+      }
     />
   ) : null;
 
@@ -1283,7 +1328,7 @@ export default function WorkspacesScreen() {
         ItemSeparatorComponent={ItemSeparator}
         initialNumToRender={10}
         maxToRenderPerBatch={10}
-        windowSize={9}
+        windowSize={5}
         removeClippedSubviews
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"

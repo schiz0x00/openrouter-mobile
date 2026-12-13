@@ -27,8 +27,9 @@
  */
 
 import { fireEvent } from '@testing-library/react-native';
+import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
-import { Linking, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Linking, StyleSheet } from 'react-native';
 
 const mockUseIsFocused = jest.fn(() => true);
 
@@ -516,5 +517,53 @@ describe('the key deep link', () => {
 
     await waitFor(() => expect(result.getByText('Key not found')).toBeTruthy());
     expect(result.queryByText(LINK_ROW)).toBeNull();
+  });
+});
+
+describe('unnamed key: dirtying elsewhere surfaces the blocking name error', () => {
+  it('shows the name error when only Disabled is toggled, and Save enables once named', async () => {
+    const result = await renderKey({ name: null });
+    expect(result.queryByText('A key needs a name.')).toBeNull();
+
+    await fireEvent.press(result.getByRole('switch', { name: /Disabled/ }));
+    await waitFor(() => expect(result.getByText('A key needs a name.')).toBeTruthy());
+    expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(true);
+
+    await fireEvent.changeText(result.getByLabelText('Name'), 'Named now');
+    await waitFor(() =>
+      expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(false)
+    );
+  });
+
+  it('announces a successful save via announceForAccessibility', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderKey();
+      await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed key');
+      await fireEvent.press(result.getByLabelText('Save changes'));
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith('Saved. OpenRouter applied the change to this key.')
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('offline first load', () => {
+  it('shows the offline error instead of a skeleton when the reads are paused', async () => {
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+    setSearchParams({ hash: HASH });
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(<KeyDetailScreen />);
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      expect(result.queryAllByLabelText('Loading')).toHaveLength(0);
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 });

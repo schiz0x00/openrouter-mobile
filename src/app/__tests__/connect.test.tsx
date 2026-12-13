@@ -23,12 +23,18 @@
 
 import { fireEvent } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
+import * as ScreenCapture from 'expo-screen-capture';
 import React from 'react';
-import { Keyboard, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Keyboard, StyleSheet } from 'react-native';
 
 import ConnectScreen from '../connect';
 import { useCredentialStore } from '../../state/credential';
 import { givenCredential, renderScreen, resetApi, routerMock, waitFor } from '../../testing/screen';
+
+jest.mock('expo-screen-capture', () => ({
+  preventScreenCaptureAsync: jest.fn(async () => undefined),
+  allowScreenCaptureAsync: jest.fn(async () => undefined),
+}));
 
 jest.mock('expo-clipboard', () => ({
   setStringAsync: jest.fn(async () => true),
@@ -335,5 +341,68 @@ describe('success routing', () => {
     await fireEvent.press(result.getByLabelText('Done'));
     expect(routerMock.back).toHaveBeenCalledTimes(1);
     expect(routerMock.replace).not.toHaveBeenCalled();
+  });
+});
+
+describe('first-run layout and success announcement (items 37/38)', () => {
+  it('puts GET A KEY above PASTE A KEY on a genuine first run', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const tree = JSON.stringify(result.toJSON());
+    expect(tree.indexOf('GET A KEY')).toBeGreaterThan(-1);
+    expect(tree.indexOf('GET A KEY')).toBeLessThan(tree.indexOf('PASTE A KEY'));
+    expect(tree.indexOf('PASTE A KEY')).toBeLessThan(tree.indexOf('WHICH KEY DO YOU HAVE?'));
+  });
+
+  it('announces success exactly once and carries no duplicate Connected icon label', async () => {
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => undefined);
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      givenConnect('management');
+      const result = await renderScreen(<ConnectScreen />, { tier: null });
+      await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+      await fireEvent.press(result.getByText('Connect'));
+      await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
+      // iOS moves focus; other platforms announce. Never both.
+      const total = focusSpy.mock.calls.length + announceSpy.mock.calls.length;
+      expect(total).toBe(1);
+      expect(result.queryAllByLabelText('Connected')).toHaveLength(0);
+    } finally {
+      focusSpy.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('engages capture protection before reveal and does not churn it per keystroke', async () => {
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    const allow = ScreenCapture.allowScreenCaptureAsync as jest.Mock;
+    prevent.mockClear();
+    allow.mockClear();
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+    await fireEvent.changeText(field, VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Show'));
+    await waitFor(() => expect(prevent).toHaveBeenCalled());
+    allow.mockClear();
+    await fireEvent.changeText(field, VALID_KEY + 'x');
+    expect(allow).not.toHaveBeenCalled();
+  });
+});
+
+describe('capture protection unavailable', () => {
+  it('reveals anyway when prevention fails, and says protection is unavailable', async () => {
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    prevent.mockRejectedValueOnce(new Error('unavailable'));
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Show'));
+    await waitFor(() =>
+      expect(result.getByText(/Screen-capture protection is unavailable/)).toBeTruthy()
+    );
+    // The user's own key is not hidden from them by a protection failure.
+    expect(result.getByLabelText('Hide')).toBeTruthy();
   });
 });

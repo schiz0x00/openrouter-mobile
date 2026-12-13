@@ -49,6 +49,7 @@ import {
   Disclosure,
   EmptyState,
   ErrorState,
+  isOfflinePending,
   InlineLink,
   ListRow,
   NoKeyState,
@@ -77,7 +78,8 @@ import {
   useWorkspaces,
 } from '../hooks/queries';
 import { fetchByokCredentials, fetchProviders } from '../lib/api/openrouter';
-import { toApiError, type ApiError } from '../lib/api/errors';
+import { ApiError, toApiError } from '../lib/api/errors';
+import { useIsOnline } from '../hooks/useTabWarm';
 import type { ByokCredential, Provider } from '../lib/api/schemas';
 import { formatTimestamp } from '../lib/format/dates';
 import {
@@ -278,7 +280,7 @@ function FilterPill({
         void haptics.selection();
         onPress();
       }}
-      accessibilityRole="button"
+      accessibilityRole="radio"
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ selected }}
       style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
@@ -374,15 +376,20 @@ function CreateByokSheet({
   const [search, setSearch] = useState('');
   const [form, setForm] = useState<CreateState>(EMPTY_CREATE);
 
-  // Screen-capture protection while the provider key is revealed (item 46).
+  // Screen-capture protection while the provider key is revealed. The
+  // toggle handler awaits prevent BEFORE flipping reveal on (so no plaintext
+  // frame paints first); this effect is the deduped backstop + cleanup.
   useEffect(() => {
-    if (!form.reveal || form.secret.length === 0) return;
+    if (!form.reveal) return;
     void ScreenCapture.preventScreenCaptureAsync().catch(() => {});
     return () => {
       void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
     };
-  }, [form.reveal, form.secret.length]);
+  }, [form.reveal]);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  // See Connect: reveal still flips when capture protection cannot engage,
+  // but the secret field's hint then says protection is unavailable.
+  const [captureBlocked, setCaptureBlocked] = useState(false);
 
   const providerNames = useProviderNames(visible);
 
@@ -511,7 +518,25 @@ function CreateByokSheet({
 
   const setSecret = useCallback((secret: string) => {
     setForm((current) => ({ ...current, secret, reveal: false }));
+    setCaptureBlocked(false);
   }, []);
+
+  const toggleReveal = useCallback(async () => {
+    if (!form.reveal) {
+      // Turning reveal ON: engage capture protection first, flip after.
+      try {
+        await ScreenCapture.preventScreenCaptureAsync();
+        setCaptureBlocked(false);
+      } catch {
+        // Still flip: protection unavailable must not hide the user's own key.
+        setCaptureBlocked(true);
+      }
+    } else {
+      // Turning OFF flips immediately so masking paints before cleanup.
+      setCaptureBlocked(false);
+    }
+    setForm((current) => ({ ...current, reveal: !current.reveal }));
+  }, [form.reveal]);
 
   const trimmedSecret = form.secret.trim();
   const secretError =
@@ -529,6 +554,17 @@ function CreateByokSheet({
   const workspacesPending = workspaceRows === undefined && !workspaces.isError;
   const workspacesFailed = workspaceRows === undefined && workspaces.isError;
   const scopeBlocked = workspacesPending || workspacesFailed;
+  const online = useIsOnline();
+  const providersOfflinePending = isOfflinePending(
+    providers.isPending,
+    providers.fetchStatus,
+    online
+  );
+  const workspacesOfflinePending = isOfflinePending(
+    workspacesPending,
+    workspaces.fetchStatus,
+    online
+  );
 
   const canSubmit =
     form.provider != null && trimmedSecret.length > 0 && !create.isPending && !scopeBlocked;
@@ -586,21 +622,21 @@ function CreateByokSheet({
             title="Discard changes to this credential?"
             body="The provider key and details you entered will be lost. You would have to paste the key in again."
           />
-          <View style={styles.sheetActions}>
+          <View style={{ gap: theme.spacing.md }}>
             <Button
               label="Keep editing"
               variant="secondary"
+              block
               onPress={() => setConfirmDiscard(false)}
               disabled={create.isPending}
-              style={styles.sheetButton}
             />
             <Button
               label="Discard changes"
               variant="destructive"
               filledDanger
+              block
               onPress={forceClose}
               disabled={create.isPending}
-              style={styles.sheetButton}
             />
           </View>
         </View>
@@ -624,12 +660,22 @@ function CreateByokSheet({
             returnKeyType="search"
           />
 
-          {providers.isPending ? <SkeletonList rows={5} /> : null}
+          {providersOfflinePending ? (
+            <ErrorState
+              error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+              onRetry={() => void providers.refetch()}
+              busy={providers.isFetching}
+              compact
+            />
+          ) : providers.isPending ? (
+            <SkeletonList rows={5} />
+          ) : null}
 
           {providers.isError ? (
             <ErrorState
               error={providers.error as ApiError}
               onRetry={() => void providers.refetch()}
+              busy={providers.isFetching}
               compact
             />
           ) : null}
@@ -716,7 +762,11 @@ function CreateByokSheet({
           <TextField
             testID="byok-secret"
             label="Provider key"
-            hint="Paste the key from the provider's own dashboard. This app does not store it."
+            hint={
+              captureBlocked && form.reveal
+                ? 'Screen-capture protection is unavailable on this device, so this key can be captured while it is shown.'
+                : "Paste the key from the provider's own dashboard. This app does not store it."
+            }
             error={secretError}
             mono
             inputFontSize={16}
@@ -724,7 +774,7 @@ function CreateByokSheet({
             onChangeText={setSecret}
             editable={!create.isPending}
             secure={!form.reveal}
-            onSecureToggle={() => setForm((current) => ({ ...current, reveal: !current.reveal }))}
+            onSecureToggle={() => void toggleReveal()}
             secureToggleLabel={form.reveal ? 'Hide the provider key' : 'Show the provider key'}
             placeholder="The provider's API key"
             autoComplete="off"
@@ -745,7 +795,14 @@ function CreateByokSheet({
             <Text variant="overline" tone="tertiary">
               Workspace scope
             </Text>
-            {workspacesPending ? (
+            {workspacesOfflinePending ? (
+              <ErrorState
+                error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+                onRetry={() => void workspaces.refetch()}
+                busy={workspaces.isFetching}
+                compact
+              />
+            ) : workspacesPending ? (
               <>
                 <Text variant="caption" tone="tertiary">
                   Reading workspaces…
@@ -758,6 +815,7 @@ function CreateByokSheet({
               <ErrorState
                 error={workspaces.error as ApiError}
                 onRetry={() => void workspaces.refetch()}
+                busy={workspaces.isFetching}
                 compact
               />
             ) : workspaceRows && workspaceRows.length > 0 ? (
@@ -1044,6 +1102,7 @@ function ByokScreenInner() {
   const remove = useDeleteByokCredential(tier);
 
   const [creating, setCreating] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [filter, setFilter] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ByokCredential | null>(null);
 
@@ -1104,6 +1163,24 @@ function ByokScreenInner() {
     () => (filter ? all.filter((credential) => credential.provider === filter) : all),
     [all, filter]
   );
+
+  const providerCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const credential of all) {
+      if (credential.provider)
+        counts.set(credential.provider, (counts.get(credential.provider) ?? 0) + 1);
+    }
+    return counts;
+  }, [all]);
+
+  // Announce the settled filtered count (mirrors the Keys tab), debounced.
+  useEffect(() => {
+    if (filter === null || query.isPending || query.isError) return;
+    const timer = setTimeout(() => {
+      announce(`${visible.length} of ${all.length} credentials shown`);
+    }, ANNOUNCE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [filter, visible.length, all.length, query.isPending, query.isError]);
 
   const unrestrictedCount = useMemo(
     () => all.filter((credential) => !isRestricted(credential)).length,
@@ -1236,11 +1313,16 @@ function ByokScreenInner() {
    * refreshed first page plus Load more rebuilds the fetched set.
    */
   const handleRefresh = useCallback(async () => {
-    setExtraCredentials([]);
-    setFetchedTotal(null);
-    setLoadMoreExhausted(false);
-    setLoadMoreError(null);
-    await Promise.all([query.refetch(), workspacesQuery.refetch(), providersQuery.refetch()]);
+    setRefreshing(true);
+    try {
+      setExtraCredentials([]);
+      setFetchedTotal(null);
+      setLoadMoreExhausted(false);
+      setLoadMoreError(null);
+      await Promise.all([query.refetch(), workspacesQuery.refetch(), providersQuery.refetch()]);
+    } finally {
+      setRefreshing(false);
+    }
   }, [providersQuery, query, workspacesQuery]);
 
   /**
@@ -1344,7 +1426,7 @@ function ByokScreenInner() {
     <Screen
       testID="byok-screen"
       onRefresh={() => void handleRefresh()}
-      refreshing={query.isRefetching && !query.isPending}
+      refreshing={refreshing || (query.isRefetching && !query.isPending)}
     >
       <View style={{ gap: theme.spacing.xs }}>
         <Text variant="title1" accessibilityRole="header">
@@ -1375,13 +1457,15 @@ function ByokScreenInner() {
         </Text>
       </Disclosure>
 
-      <Button
-        label="Add a credential"
-        block
-        onPress={() => setCreating(true)}
-        leading={<Icon name="add" size={18} />}
-        accessibilityHint="Opens a provider picker, then a form that warns the key cannot be read back"
-      />
+      {!(!query.isPending && all.length === 0 && !(query.isError && query.data === undefined)) ? (
+        <Button
+          label="Add a credential"
+          block
+          onPress={() => setCreating(true)}
+          leading={<Icon name="add" size={18} />}
+          accessibilityHint="Opens a provider picker, then a form that warns the key cannot be read back"
+        />
+      ) : null}
 
       {unrestrictedCount > 0 && !query.isPending ? (
         <Notice
@@ -1408,21 +1492,22 @@ function ByokScreenInner() {
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.filterRow}
+            accessibilityRole="radiogroup"
             accessibilityLabel="Filter credentials by provider"
           >
             <FilterPill
-              label="All"
+              label={`All · ${all.length}`}
               selected={filter === null}
               onPress={() => setFilter(null)}
-              accessibilityLabel="Show credentials for every provider"
+              accessibilityLabel={`All providers, ${all.length} credentials${hasShortfall ? ' of those shown' : ''}`}
             />
             {presentProviders.map((slug) => (
               <FilterPill
                 key={slug}
-                label={providerNames.get(slug) ?? slug}
+                label={`${providerNames.get(slug) ?? slug} · ${providerCounts.get(slug) ?? 0}`}
                 selected={filter === slug}
                 onPress={() => setFilter(slug)}
-                accessibilityLabel={`Show only ${providerNames.get(slug) ?? slug} credentials`}
+                accessibilityLabel={`${providerNames.get(slug) ?? slug}, ${providerCounts.get(slug) ?? 0} credentials${hasShortfall ? ' of those shown' : ''}`}
               />
             ))}
           </ScrollView>
@@ -1434,7 +1519,11 @@ function ByokScreenInner() {
       {query.isPending ? <SkeletonList rows={4} /> : null}
 
       {query.isError && query.data === undefined ? (
-        <ErrorState error={query.error as ApiError} onRetry={() => void query.refetch()} />
+        <ErrorState
+          error={query.error as ApiError}
+          onRetry={() => void query.refetch()}
+          busy={query.isFetching}
+        />
       ) : null}
 
       {query.isError && query.data !== undefined ? (
@@ -1577,23 +1666,24 @@ function ByokScreenInner() {
             body="Until another credential covers the same provider, requests routed to it will error rather than quietly falling back to OpenRouter credit."
           />
           {remove.error ? <ErrorState error={remove.error as ApiError} compact /> : null}
-          <View style={styles.sheetActions}>
+          <View style={{ gap: theme.spacing.md }}>
             <Button
               label="Keep it"
-              variant="ghost"
+              variant="secondary"
+              block
               onPress={() => {
                 if (remove.isPending) return;
                 setPendingDelete(null);
               }}
               disabled={remove.isPending}
-              style={styles.sheetButton}
             />
             <Button
               label="Delete permanently"
               variant="destructive"
+              filledDanger
+              block
               onPress={handleConfirmDelete}
               loading={remove.isPending}
-              style={styles.sheetButton}
               accessibilityHint="Wipes the stored key material. This cannot be undone."
             />
           </View>

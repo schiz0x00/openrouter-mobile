@@ -115,7 +115,7 @@ describe('the list', () => {
     expect(result.getByText('Low spender')).toBeTruthy();
     // Exactly one meter track: the capped key's. The uncapped row has none.
     expect(result.getAllByTestId('progress-track')).toHaveLength(1);
-    expect(result.getByText('$20.00 of $50.00')).toBeTruthy();
+    expect(result.getByText('$10.00 of $50.00')).toBeTruthy();
     expect(result.queryByText('No spend cap')).toBeNull();
     expect(result.getByText('Uncapped')).toBeTruthy();
   });
@@ -409,6 +409,15 @@ describe('keyForm', () => {
     expect(isKeyCapped(keyFixture({ limit: null }))).toBe(false);
 
     expect(capMeterCaption(keyFixture({ usage: 10, limit: 50 }))).toBe('$10.00 of $50.00');
+    // Windowed numerator: lifetime $340 against a $10 monthly cap whose
+    // window has spent $0.50 reads that beside the 5% meter, never $340.
+    expect(capMeterCaption(keyFixture({ usage: 340, limit: 10, limit_remaining: 9.5 }))).toBe(
+      '$0.5000 of $10.00'
+    );
+    // Lifetime cap in-contract: windowed spend equals usage.
+    expect(capMeterCaption(keyFixture({ usage: 5, limit: 10, limit_remaining: 5 }))).toBe(
+      '$5.00 of $10.00'
+    );
     expect(capMeterCaption(keyFixture({ usage: 10, limit: null }))).toBe('No spend cap');
     // A summary result captions identically to the record it came from.
     const summary = summarizeKeyUsage({ usage: 10, limit: 50, limit_remaining: 40 });
@@ -464,5 +473,15 @@ describe('wide-screen width cap', () => {
       result.getByTestId('keys-pinned-create').props.style as never
     ) as Record<string, unknown>;
     expect(pinned.paddingTop).toBe(Platform.OS === 'ios' ? 47 + 8 : 8);
+  });
+});
+
+describe('empty state carries the sole create CTA (item 3)', () => {
+  it('suppresses the header Create key button when loaded-empty', async () => {
+    givenApi({ fetchApiKeys: [] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('No API keys yet')).toBeTruthy());
+    expect(result.queryByTestId('create-key-button')).toBeNull();
+    expect(result.getAllByText('Create key')).toHaveLength(1);
   });
 });

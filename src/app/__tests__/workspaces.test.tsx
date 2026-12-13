@@ -37,7 +37,7 @@
  * `{ data: [...] }` and a schema that once expected a bare array.
  */
 
-import { fireEvent, userEvent } from '@testing-library/react-native';
+import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
 
 import WorkspacesScreen from '../workspaces';
@@ -582,5 +582,27 @@ describe('a failing budgets read', () => {
     await waitFor(() =>
       expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
     );
+  });
+});
+
+describe('retained empty list on failed refetch (item 24)', () => {
+  it('keeps No workspaces instead of a full ErrorState', async () => {
+    givenApi({ fetchWorkspaces: { data: [], totalCount: 0 } });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('No workspaces')).toBeTruthy());
+    // The empty state carries the workspaces deep-link.
+    expect(result.getByText('Workspaces at openrouter.ai/workspaces')).toBeTruthy();
+
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const list = result.getByTestId('workspaces-list');
+    const refreshControl = list.props.refreshControl as { props: { onRefresh: () => void } };
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(result.getByText('No workspaces')).toBeTruthy();
+    expect(result.queryByText('OpenRouter returned a server error.')).toBeNull();
   });
 });

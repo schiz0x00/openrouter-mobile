@@ -13,7 +13,7 @@
 import type { RenderResult } from '@testing-library/react-native';
 import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
-import { Text as RNText } from 'react-native';
+import { PixelRatio, Text as RNText } from 'react-native';
 
 import type { RankedItem } from '../../../lib/analytics/series';
 import { formatMoney, formatPercent, formatTokens } from '../../../lib/format/numbers';
@@ -199,7 +199,7 @@ describe('RankedBars colour and columns', () => {
     expect(colors.size).toBe(1);
   });
 
-  it('fixes the value column at 84pt so label truncation is identical everywhere', async () => {
+  it('scales the value column with Dynamic Type so values never ellipsize', async () => {
     const result = await renderScreen(
       <RankedBars
         items={[item('a/very-long-model-name-model', 'a/very-long-model-name-model', 10)]}
@@ -208,11 +208,34 @@ describe('RankedBars colour and columns', () => {
       />
     );
 
+    const scale = Math.min(2, Math.max(1, PixelRatio.getFontScale()));
     const widths = allHosts(result).map((node) => flattenStyle(node.props.style).width);
-    expect(widths).toContain(84);
-    // Detail sits under the value, one line.
+    expect(widths).toContain(84 * scale);
+    // Detail may wrap to two lines at large Dynamic Type sizes.
     const detail = result.getByText('50% · 1.2M tok');
-    expect(detail.props.numberOfLines).toBe(1);
+    expect(detail.props.numberOfLines).toBe(2);
+  });
+
+  it('settles instantly without animating while its tab is blurred', async () => {
+    const router = jest.requireMock('expo-router') as Record<string, unknown>;
+    const routerMock = router as { useIsFocused: () => boolean };
+    const originalUseIsFocused = routerMock.useIsFocused;
+    routerMock.useIsFocused = () => false;
+    const reanimated = jest.requireMock('react-native-reanimated') as Record<string, unknown>;
+    const reanimatedMock = reanimated as { withTiming: (...args: unknown[]) => unknown };
+    const originalWithTiming = reanimatedMock.withTiming;
+    const timingSpy = jest.fn((...args: unknown[]) => originalWithTiming(...args));
+    reanimatedMock.withTiming = timingSpy;
+    try {
+      const result = await renderScreen(
+        <RankedBars items={[item('a/model', 'a/model', 10)]} formatValue={(v) => formatMoney(v)} />
+      );
+      expect(result.getByText('a/model')).toBeTruthy();
+      expect(timingSpy).not.toHaveBeenCalled();
+    } finally {
+      routerMock.useIsFocused = originalUseIsFocused;
+      reanimatedMock.withTiming = originalWithTiming;
+    }
   });
 });
 

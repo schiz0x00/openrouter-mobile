@@ -6,7 +6,10 @@
  *   - scroll content is capped at 640pt and centred, pixel-identical at
  *     phone widths;
  *   - the web-only ghost Refresh exists only on web — native keeps its
- *     pull gesture.
+ *     pull gesture;
+ *   - the RefreshLine precedes the scroll content in tree order (the order
+ *     a screen reader traverses) while `zIndex` keeps it painted above the
+ *     ScrollView it now precedes.
  */
 
 import React from 'react';
@@ -151,5 +154,71 @@ describe('Screen scroll chrome', () => {
       </Screen>
     );
     expect(result.queryByTestId('screen-web-refresh')).toBeNull();
+  });
+});
+
+describe('Screen RefreshLine order', () => {
+  /** Instance (tree / traversal) order, by identity — the walk `a11y.test` uses. */
+  function instancesInOrder(root: unknown): unknown[] {
+    const order: unknown[] = [];
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      order.push(node);
+      const children = (node as { children?: unknown[] }).children;
+      if (Array.isArray(children)) children.forEach(walk);
+    };
+    walk(root);
+    return order;
+  }
+
+  it('reaches a screen reader before the scroll content it sits above', async () => {
+    const result = await renderScreen(
+      <Screen testID="the-screen" onRefresh={() => {}} refreshing>
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const line = result.getByTestId('refresh-line');
+    expect(line.props.accessibilityRole).toBe('progressbar');
+    expect(line.props.accessibilityLabel).toBe('Refreshing');
+
+    // Tree order is traversal order: with the line after the ScrollView a
+    // screen reader heard every line of content first and "Refreshing" only
+    // after the last element, though the rule is pinned to the top edge.
+    const order = instancesInOrder(result.root);
+    const scroller = result.getByTestId('the-screen');
+    const heading = result.getByRole('header');
+    expect(order.indexOf(line)).toBeGreaterThan(-1);
+    expect(order.indexOf(line)).toBeLessThan(order.indexOf(scroller));
+    expect(order.indexOf(line)).toBeLessThan(order.indexOf(heading));
+  });
+
+  it('paints above the ScrollView ground where its top overlaps it', async () => {
+    // iOS native tabs: the screen adds no top padding (the host scrolls
+    // content under the status bar), so the line's top is the full status-bar
+    // inset (47 in this harness) and the line overlaps the ScrollView's
+    // bounds. As the earlier sibling it would be buried under the
+    // ScrollView's opaque ground without the elevation `zIndex` gives it
+    // (Android elevation, CSS z-index on web) — later siblings paint on top.
+    setPlatformOS('ios');
+    const result = await renderScreen(
+      <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
+        <Screen testID="the-screen" onRefresh={() => {}} refreshing>
+          <ScreenTitle title="Overview" />
+        </Screen>
+      </ScreenChromeProvider>
+    );
+    const style = flatStyleOf(result.getByTestId('refresh-line'));
+    expect(style.position).toBe('absolute');
+    expect(style.top).toBe(47);
+    expect(style.zIndex).toBe(1);
+  });
+
+  it('renders no refresh line when not refreshing', async () => {
+    const result = await renderScreen(
+      <Screen testID="the-screen" onRefresh={() => {}} refreshing={false}>
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    expect(result.queryByTestId('refresh-line')).toBeNull();
   });
 });

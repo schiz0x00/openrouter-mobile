@@ -44,6 +44,7 @@ import {
   Disclosure,
   EmptyState,
   ErrorState,
+  isOfflinePending,
   IconButton,
   ListRow,
   MoneyDisplay,
@@ -141,8 +142,8 @@ export default function ActivityScreen() {
           title={credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'}
           body={
             credentialStatus === 'invalid'
-              ? 'OpenRouter did not accept the stored key. Connect a different key to look up a request and read the rollup.'
-              : 'Connect an OpenRouter key to look up a request and to read the 30-day rollup.'
+              ? 'OpenRouter did not accept the stored key. Connect a different key to look up a request; the 30-day rollup needs a Management key.'
+              : 'Connect a key to look up a request. Reading the 30-day rollup needs a Management key.'
           }
           action={<Button label="Connect a key" block onPress={() => router.push('/connect')} />}
         />
@@ -373,6 +374,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
       <TextField
         accessibilityLabel="Generation ID"
         mono
+        inputFontSize={16}
         value={input}
         onChangeText={handleChange}
         onSubmitEditing={submit}
@@ -417,6 +419,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
             compact
             error={toApiError(query.error)}
             onRetry={() => void query.refetch()}
+            busy={query.isFetching}
           />
           <Text variant="micro" tone="tertiary" center style={{ marginTop: theme.spacing.sm }}>
             Nothing was opened. The id was not found, or this key cannot see it.
@@ -427,7 +430,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
       {/* Submitted while offline: the query is paused, not failed, and
           will run on reconnect (TanStack resumes paused queries). Say so
           instead of leaving a pressed button that appears to do nothing. */}
-      {lookup && query.isPending && (query.fetchStatus === 'paused' || !online) ? (
+      {lookup && isOfflinePending(query.isPending, query.fetchStatus, online) ? (
         <Text variant="caption" tone="secondary" center style={{ marginTop: theme.spacing.lg }}>
           Waiting for connection — the lookup runs when you are back online.
         </Text>
@@ -568,11 +571,12 @@ function RollupSection({
   // Paused-pending has no error to show — the read simply never starts
   // while there is no connection — so name that instead of holding the
   // skeletons indefinitely, as Overview/Models/Keys already do.
-  if (query.isPending && (query.fetchStatus === 'paused' || !online)) {
+  if (isOfflinePending(query.isPending, query.fetchStatus, online)) {
     return (
       <ErrorState
         error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
         onRetry={() => void query.refetch()}
+        busy={query.isFetching}
       />
     );
   }
@@ -587,7 +591,13 @@ function RollupSection({
   }
 
   if (query.isError && query.data === undefined) {
-    return <ErrorState error={toApiError(query.error)} onRetry={() => void query.refetch()} />;
+    return (
+      <ErrorState
+        error={toApiError(query.error)}
+        onRetry={() => void query.refetch()}
+        busy={query.isFetching}
+      />
+    );
   }
 
   // Only a settled read may claim an empty window: a pending/paused read
@@ -821,7 +831,7 @@ function RollupSection({
             modelDisplay.metric
               ? (item) =>
                   item.requestCount > 0 ? `${formatInteger(item.requestCount)} req` : undefined
-              : (item) => formatPercent(item.share, { decimals: 0 })
+              : (item) => (item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined)
           }
           onPressItem={openModel}
         />
@@ -851,7 +861,7 @@ function RollupSection({
             providerDisplay.metric
               ? (item) =>
                   item.requestCount > 0 ? `${formatInteger(item.requestCount)} req` : undefined
-              : (item) => formatPercent(item.share, { decimals: 0 })
+              : (item) => (item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined)
           }
         />
       </Section>

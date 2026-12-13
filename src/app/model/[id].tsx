@@ -40,6 +40,8 @@ import {
   Chip,
   EmptyState,
   ErrorState,
+  isOfflinePending,
+  InlineLink,
   Screen,
   Section,
   SectionHeader,
@@ -53,7 +55,10 @@ import {
 import { VendorLogo } from '../../components/VendorLogo';
 import { useModel, useModelEndpoints, useProviderIcons } from '../../hooks/queries';
 import { FreshnessNote } from '../../components/FreshnessNote';
-import { toApiError } from '../../lib/api/errors';
+import { ApiError, toApiError } from '../../lib/api/errors';
+import { modelPageUrl } from '../../lib/api/capabilities';
+import { openExternal } from '../../lib/external';
+import { useIsOnline } from '../../hooks/useTabWarm';
 import type { ModelEndpoint, Model, ModelPricingOverride } from '../../lib/api/schemas';
 import type { ProviderIconMap } from '../../lib/catalog/vendorLogos';
 import { formatDayLabel } from '../../lib/format/dates';
@@ -468,6 +473,7 @@ export default function ModelDetailScreen() {
 
   const modelQuery = useModel(modelId || null);
   const endpointsQuery = useModelEndpoints(modelId || null);
+  const online = useIsOnline();
   const model = modelQuery.data;
   // One icons-map build hoisted here and handed to every logo on the screen,
   // rather than each ProviderCard subscribing to the query itself.
@@ -503,6 +509,18 @@ export default function ModelDetailScreen() {
     );
   }
 
+  if (!model && isOfflinePending(modelQuery.isPending, modelQuery.fetchStatus, online)) {
+    return (
+      <Screen testID="model-detail-screen">
+        <ErrorState
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={() => void modelQuery.refetch()}
+          busy={modelQuery.isFetching}
+        />
+      </Screen>
+    );
+  }
+
   if (!model && modelQuery.isPending) {
     return (
       <Screen testID="model-detail-screen">
@@ -526,6 +544,7 @@ export default function ModelDetailScreen() {
           <ErrorState
             error={toApiError(modelQuery.error)}
             onRetry={() => void modelQuery.refetch()}
+            busy={modelQuery.isFetching}
           />
         ) : (
           <EmptyState
@@ -862,13 +881,21 @@ export default function ModelDetailScreen() {
           what routing is choosing between. Rates are base rates: a provider that charges more above
           a prompt-token threshold is marked.
         </Text>
-        {endpointsQuery.isPending ? (
+        {isOfflinePending(endpointsQuery.isPending, endpointsQuery.fetchStatus, online) ? (
+          <ErrorState
+            compact
+            error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+            onRetry={() => void endpointsQuery.refetch()}
+            busy={endpointsQuery.isFetching}
+          />
+        ) : endpointsQuery.isPending ? (
           <SkeletonList rows={3} />
         ) : endpointsQuery.isError && endpointsQuery.error && endpointsQuery.data === undefined ? (
           <ErrorState
             compact
             error={toApiError(endpointsQuery.error)}
             onRetry={() => void endpointsQuery.refetch()}
+            busy={endpointsQuery.isFetching}
           />
         ) : providers.length === 0 ? (
           <Surface level="base" padding={theme.spacing.lg}>
@@ -878,6 +905,11 @@ export default function ModelDetailScreen() {
               providers. The live provider list and its pricing is on the model page at
               openrouter.ai.
             </Text>
+            <InlineLink
+              role="link"
+              label="View this model on openrouter.ai"
+              onPress={() => openExternal(modelPageUrl(model.id))}
+            />
           </Surface>
         ) : (
           <>
@@ -925,10 +957,17 @@ export default function ModelDetailScreen() {
           <SectionHeader title={benchmarksTitle} />
           <BenchmarkCard rows={benchmarks} />
           {benchmarkOverflow > 0 ? (
-            <Text variant="caption" tone="tertiary">
-              {benchmarkOverflow} further {benchmarkOverflow === 1 ? 'index is' : 'indices are'} not
-              shown. The full set is on the model page at openrouter.ai.
-            </Text>
+            <View style={{ gap: theme.spacing.xs }}>
+              <Text variant="caption" tone="tertiary">
+                {benchmarkOverflow} further {benchmarkOverflow === 1 ? 'index is' : 'indices are'}{' '}
+                not shown. The full set is on the model page at openrouter.ai.
+              </Text>
+              <InlineLink
+                role="link"
+                label="View this model on openrouter.ai"
+                onPress={() => openExternal(modelPageUrl(model.id))}
+              />
+            </View>
           ) : null}
         </Section>
       ) : null}

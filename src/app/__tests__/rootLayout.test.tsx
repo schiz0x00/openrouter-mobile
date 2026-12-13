@@ -23,7 +23,7 @@
  */
 
 import { focusManager, onlineManager } from '@tanstack/react-query';
-import { act, render, waitFor } from '@testing-library/react-native';
+import { act, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { AppState } from 'react-native';
 
@@ -296,5 +296,49 @@ describe('root layout heading contract', () => {
     });
     expect(focusManager.isFocused()).toBe(true);
     expect(verifySpy).toHaveBeenCalledWith({ source: 'foreground' });
+  });
+});
+
+describe('query-client retry wiring and background cover (items 44/42)', () => {
+  it('wires the shared shouldRetryQuery predicate as the QueryClient default', () => {
+    const layout = require('../_layout') as typeof import('../_layout');
+    const errors = require('../../lib/api/errors') as typeof import('../../lib/api/errors');
+    const client = layout.createQueryClient();
+    const retry = client.getDefaultOptions().queries?.retry;
+    expect(retry).toBe(errors.shouldRetryQuery);
+    const retryFn = retry as (count: number, error: unknown) => boolean;
+    expect(retryFn(0, new errors.ApiError({ kind: 'server', message: 'x' }))).toBe(false);
+    expect(retryFn(0, new Error('boom'))).toBe(true);
+    expect(retryFn(2, new Error('boom'))).toBe(false);
+  });
+
+  it('covers the app while backgrounded and uncovers on active', async () => {
+    // The first describe's afterAll restored the AppState spy; reinstall the
+    // capturing implementation so this mount's registrations are reachable.
+    jest.spyOn(AppState, 'addEventListener').mockImplementation(((
+      event: string,
+      callback: (state: string) => void
+    ) => {
+      appStateRegistrations.push({ event, callback });
+      return { remove: jest.fn() };
+    }) as typeof AppState.addEventListener);
+    await renderRoot();
+    await waitFor(() => expect(appStateRegistrations.length).toBeGreaterThan(3));
+    await act(async () => {
+      fireAppState('background');
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryAllByTestId('background-cover', { includeHiddenElements: true }).length
+      ).toBeGreaterThan(0)
+    );
+    await act(async () => {
+      fireAppState('active');
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryAllByTestId('background-cover', { includeHiddenElements: true })
+      ).toHaveLength(0)
+    );
   });
 });

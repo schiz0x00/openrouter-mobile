@@ -23,8 +23,11 @@
  *   - Errors announce on transition only: a ref compares the previous error
  *     string and `announceForAccessibility` fires when it changes to a new
  *     non-empty value — never per keystroke while the same error stands.
- *     On web the same message rides an aria-live region instead (one speech
- *     mechanism per platform, so nothing double-speaks).
+ *     On web the message rides a permanent aria-live region that is mounted
+ *     (empty, visually hidden) from first render, so a null→error transition
+ *     changes text in place on an already-live node and announces; a region
+ *     mounted with its content would stay silent (one speech mechanism per
+ *     platform, so nothing double-speaks).
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -274,12 +277,13 @@ export function TextField(props: TextFieldProps) {
           ) : null)}
       </View>
 
+      {Platform.OS === 'web' ? (
+        <Text accessibilityLiveRegion="polite" style={styles.srOnly} testID="textfield-live-region">
+          {error ?? ''}
+        </Text>
+      ) : null}
       {error ? (
-        <Text
-          variant="caption"
-          tone="danger"
-          accessibilityLiveRegion={Platform.OS === 'web' ? 'polite' : undefined}
-        >
+        <Text variant="caption" tone="danger">
           {error}
         </Text>
       ) : hint ? (
@@ -295,4 +299,16 @@ export function TextField(props: TextFieldProps) {
 
 const styles = StyleSheet.create({
   row: { flexDirection: 'row' },
+  // Visually hidden but NOT display:none/visibility:hidden (which would
+  // remove the live region from the accessibility tree): a 1px clipped,
+  // transparent node that carries the web error announcement in place.
+  srOnly: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    left: -9999,
+    top: 0,
+    opacity: 0,
+    overflow: 'hidden',
+  },
 });

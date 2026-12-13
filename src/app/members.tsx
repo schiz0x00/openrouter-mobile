@@ -49,8 +49,10 @@ import {
   Button,
   EmptyState,
   ErrorState,
+  isOfflinePending,
   ListRow,
   Notice,
+  PartialNotice,
   Screen,
   SectionHeader,
   SkeletonList,
@@ -59,10 +61,11 @@ import {
   Text,
   TextField,
 } from '../components/ui';
-import { toApiError } from '../lib/api/errors';
+import { ApiError, toApiError } from '../lib/api/errors';
 import type { OrganizationMember } from '../lib/api/schemas';
 import { formatInteger } from '../lib/format/numbers';
 import { useOrganizationMembers } from '../hooks/queries';
+import { useIsOnline } from '../hooks/useTabWarm';
 import {
   useCan,
   useCredentialPending,
@@ -237,6 +240,7 @@ export default function MembersScreen() {
   const canReadMembers = useCan('organization.members');
   const tier = useCredentialTier();
   const query = useOrganizationMembers(tier, canReadMembers);
+  const online = useIsOnline();
   const [search, setSearch] = useState('');
 
   const members = useMemo<OrganizationMember[]>(() => query.data ?? [], [query.data]);
@@ -288,7 +292,7 @@ export default function MembersScreen() {
    */
   const apiError = query.isError ? toApiError(query.error) : null;
   const isNotVisible = apiError?.kind === 'not_found';
-  const isPersonalAccount = isNotVisible || (query.isSuccess && members.length === 0);
+  const isPersonalAccount = isNotVisible || (query.data !== undefined && members.length === 0);
 
   // The page held against the total the route reported. Derived from the
   // response itself rather than an assumed page size, which is the only
@@ -417,16 +421,27 @@ export default function MembersScreen() {
     </View>
   );
 
-  const listEmpty = query.isPending ? (
-    <SkeletonList rows={6} />
-  ) : apiError && !isNotVisible ? (
-    <ErrorState error={apiError} onRetry={refreshMembers} />
-  ) : isPersonalAccount ? (
-    <EmptyState
-      title="Personal account"
-      body="This account has no organization members. Nothing is broken."
-      action={<Button label="Check again" variant="secondary" onPress={refreshMembers} />}
+  const listEmpty = isOfflinePending(query.isPending, query.fetchStatus, online) ? (
+    <ErrorState
+      error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+      onRetry={refreshMembers}
+      busy={query.isFetching}
     />
+  ) : query.isPending ? (
+    <SkeletonList rows={6} />
+  ) : apiError && !isNotVisible && query.data === undefined ? (
+    <ErrorState error={apiError} onRetry={refreshMembers} busy={query.isFetching} />
+  ) : isPersonalAccount ? (
+    <View style={{ gap: theme.spacing.md }}>
+      {query.data !== undefined && apiError && !isNotVisible ? (
+        <PartialNotice failedCount={1} noun="refresh" onRetry={refreshMembers} />
+      ) : null}
+      <EmptyState
+        title="Personal account"
+        body="This account has no organization members. Nothing is broken."
+        action={<Button label="Check again" variant="secondary" onPress={refreshMembers} />}
+      />
+    </View>
   ) : needle && visibleMembers.length === 0 ? (
     <EmptyState
       compact
@@ -446,9 +461,9 @@ export default function MembersScreen() {
         keyExtractor={(item) => item.key}
         renderItem={renderRosterItem}
         ItemSeparatorComponent={ItemSeparator}
-        initialNumToRender={14}
-        maxToRenderPerBatch={16}
-        windowSize={9}
+        initialNumToRender={10}
+        maxToRenderPerBatch={10}
+        windowSize={5}
         removeClippedSubviews
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"

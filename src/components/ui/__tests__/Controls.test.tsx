@@ -17,7 +17,7 @@ import { I18nManager, StyleSheet } from 'react-native';
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
 
-import { ListRow, Segmented } from '../Controls';
+import { Avatar, ListRow, Segmented } from '../Controls';
 import { RowGroup } from '../GroupedList';
 
 function renderInTheme(element: React.ReactElement) {
@@ -223,5 +223,39 @@ describe('ListRow', () => {
     } finally {
       I18nManager.isRTL = original;
     }
+  });
+});
+
+describe('Segmented labels wrap at large Dynamic Type (item 31)', () => {
+  it('allows two lines instead of ellipsizing long option labels', async () => {
+    await renderInTheme(
+      <Segmented
+        options={[
+          { value: 'req', label: 'Requests' },
+          { value: 'lat', label: 'Latency' },
+        ]}
+        value="req"
+        onChange={jest.fn()}
+        accessibilityLabel="Metric"
+      />
+    );
+    expect(screen.getByText('Requests').props.numberOfLines).toBe(2);
+    expect(screen.getByText('Latency').props.numberOfLines).toBe(2);
+  });
+});
+
+describe('Avatar hides its monogram from TalkBack (item 34)', () => {
+  it('marks the tile no-hide-descendants so initials are not a stray stop', async () => {
+    const result = await renderInTheme(<Avatar label="Alice Example" />);
+    expect(result.getByText('AE', { includeHiddenElements: true })).toBeTruthy();
+    let found = false;
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const rec = node as { props?: Record<string, unknown>; children?: unknown[] };
+      if (rec.props?.importantForAccessibility === 'no-hide-descendants') found = true;
+      (rec.children ?? []).forEach(walk);
+    };
+    walk(result.root);
+    expect(found).toBe(true);
   });
 });

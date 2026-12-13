@@ -6,11 +6,70 @@
  * balance, a key list or a roster reaching the dehydrated state.
  */
 
-import { QueryClient } from '@tanstack/query-core';
+import { QueryClient, type Query } from '@tanstack/query-core';
 import { dehydrate } from '@tanstack/react-query';
+import { AppState, InteractionManager } from 'react-native';
 
 import { queryKeys } from '../../../hooks/queryKeys';
-import { isPersistedPublicQuery } from '../queryCache';
+import {
+  isPersistedPublicQuery,
+  PUBLIC_QUERY_CACHE_FILE,
+  PUBLIC_QUERY_CACHE_FILES,
+  PERSIST_MAX_DEFERRAL_MS,
+  WRITE_DEBOUNCE_MS,
+} from '../queryCache';
+
+const MODELS_URI = `file:///docs/${PUBLIC_QUERY_CACHE_FILES.models}`;
+const PROVIDERS_URI = `file:///docs/${PUBLIC_QUERY_CACHE_FILES.providers}`;
+const LEGACY_URI = `file:///docs/${PUBLIC_QUERY_CACHE_FILE}`;
+
+/** Spies installed by a test; restored by the top-level `afterEach` below. */
+const activeSpies: { mockRestore: () => unknown }[] = [];
+
+/**
+ * Holds `runAfterInteractions` callbacks instead of running them, so a test
+ * can prove a deferred write waits for interactions (and flushes at the
+ * bounded deferral, or on background) rather than on a fixed timer.
+ */
+function holdInteractions() {
+  const queued: (() => void)[] = [];
+  const cancels: jest.Mock[] = [];
+  const spy = jest.spyOn(InteractionManager, 'runAfterInteractions').mockImplementation((task) => {
+    queued.push(typeof task === 'function' ? task : () => {});
+    const cancel = jest.fn();
+    cancels.push(cancel);
+    return {
+      cancel,
+      then: () => Promise.resolve(undefined),
+    } as unknown as ReturnType<typeof InteractionManager.runAfterInteractions>;
+  });
+  activeSpies.push(spy);
+  return {
+    spy,
+    cancels,
+    release() {
+      for (const callback of queued.splice(0)) callback();
+    },
+  };
+}
+
+/** Captures the `AppState` listener the persister registers, to fire it manually. */
+function captureAppState() {
+  const registrations: { callback: (state: string) => void }[] = [];
+  const spy = jest.spyOn(AppState, 'addEventListener').mockImplementation(((
+    _event: string,
+    callback: (state: string) => void
+  ) => {
+    registrations.push({ callback });
+    return { remove: jest.fn() };
+  }) as typeof AppState.addEventListener);
+  activeSpies.push(spy);
+  return {
+    fire(state: string) {
+      for (const registration of registrations) registration.callback(state);
+    },
+  };
+}
 
 // A controllable in-memory filesystem. The module-scope suppression flag in
 // `queryCache` is process-lifetime by design, so the persist tests below run
@@ -37,6 +96,7 @@ jest.mock('expo-file-system/legacy', () => {
 
 const openClients: QueryClient[] = [];
 afterEach(() => {
+  for (const spy of activeSpies.splice(0)) spy.mockRestore();
   for (const client of openClients.splice(0)) client.clear();
 });
 
@@ -130,7 +190,7 @@ function freshQueryCache(): { qc: QueryCacheModule; fs: FileSystemMock } {
 
 function persistClient(): QueryClient {
   // A long gcTime, unlike the predicate tests above: `gcTime: 0` would
-  // collect the seeded query before the 1.5s debounce fires (the fake clock
+  // collect the seeded query before the debounce fires (the fake clock
   // advances straight past its collection timer), dehydrating an empty cache.
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: 60_000 } } });
   openClients.push(client);
@@ -154,17 +214,19 @@ describe('persistPublicQueryCache + clearPublicQueryCache', () => {
     client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
     expect(fs.writeAsStringAsync).not.toHaveBeenCalled();
 
-    await jest.advanceTimersByTimeAsync(1_500);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
     expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
-    const stored = JSON.parse(fs.__store.get('file:///docs/or.queryCache.v1.json') ?? '{}') as {
+    expect(fs.writeAsStringAsync).toHaveBeenCalledWith(MODELS_URI, expect.any(String));
+    const stored = JSON.parse(fs.__store.get(MODELS_URI) ?? '{}') as {
       state: { queries: { queryKey: unknown }[] };
     };
     expect(stored.state.queries).toHaveLength(1);
     stop();
   });
 
-  it('a persist:deferred query still persists, off the commit frame', async () => {
+  it('a persist:deferred query still persists, but only after interactions finish', async () => {
     const { qc, fs } = freshQueryCache();
+    const held = holdInteractions();
     const client = persistClient();
     client.getQueryCache().build(client, {
       queryKey: queryKeys.models(),
@@ -175,10 +237,155 @@ describe('persistPublicQueryCache + clearPublicQueryCache', () => {
     client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
     expect(fs.writeAsStringAsync).not.toHaveBeenCalled();
 
-    await jest.advanceTimersByTimeAsync(1_500);
-    // The deferred write yields one macrotask past the debounce before
-    // serializing; step the clock over that yield.
+    // Past the coalescing debounce the write must be queued behind the
+    // running interactions — not fired on a fixed timer, however long the
+    // old 1.5s delay was.
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(held.spy).toHaveBeenCalledTimes(1);
+    expect(fs.writeAsStringAsync).not.toHaveBeenCalled();
+
+    held.release();
     await jest.advanceTimersByTimeAsync(1);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledWith(MODELS_URI, expect.any(String));
+    stop();
+  });
+
+  it('a providers-only success writes only the providers file, never the catalog', async () => {
+    const { qc, fs } = freshQueryCache();
+    const client = persistClient();
+    // Seeded before subscribing, so no catalog success is pending: the
+    // providers event that follows is the only flush trigger.
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
+    const stop = qc.persistPublicQueryCache(client);
+
+    client.setQueryData(queryKeys.providerIcons(), [{ slug: 'openai' }]);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledWith(PROVIDERS_URI, expect.any(String));
+    expect(fs.__store.has(MODELS_URI)).toBe(false);
+    const stored = JSON.parse(fs.__store.get(PROVIDERS_URI) ?? '{}') as {
+      state: { queries: { queryKey: unknown }[] };
+    };
+    expect(stored.state.queries.map((q) => q.queryKey)).toEqual([queryKeys.providerIcons()]);
+    stop();
+  });
+
+  it('a providers change after the catalog was written leaves the catalog file untouched', async () => {
+    const { qc, fs } = freshQueryCache();
+    const client = persistClient();
+    const stop = qc.persistPublicQueryCache(client);
+
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
+    const catalogPayload = fs.__store.get(MODELS_URI);
+
+    client.setQueryData(queryKeys.providerIcons(), [{ slug: 'openai' }]);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(2);
+    expect(fs.writeAsStringAsync).toHaveBeenLastCalledWith(PROVIDERS_URI, expect.any(String));
+    // Byte-identical: the megabyte catalog was not re-serialised for a
+    // small providers change.
+    expect(fs.__store.get(MODELS_URI)).toBe(catalogPayload);
+    stop();
+  });
+
+  it('a providers event cannot downgrade a deferred catalog write (OR semantics)', async () => {
+    const { qc, fs } = freshQueryCache();
+    const held = holdInteractions();
+    const client = persistClient();
+    client.getQueryCache().build(client, {
+      queryKey: queryKeys.models(),
+      meta: { persist: 'deferred' },
+    });
+    const stop = qc.persistPublicQueryCache(client);
+
+    // Catalog first (deferred), then a plain providers success in the same
+    // burst. The old code assigned the flag per event, so the providers
+    // event silently undeferred the pending catalog write.
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
+    client.setQueryData(queryKeys.providerIcons(), [{ slug: 'openai' }]);
+
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(held.spy).toHaveBeenCalledTimes(1);
+    expect(fs.writeAsStringAsync).not.toHaveBeenCalled();
+
+    held.release();
+    await jest.advanceTimersByTimeAsync(1);
+    const writtenUris = fs.writeAsStringAsync.mock.calls.map(([uri]) => uri).sort();
+    expect(writtenUris).toEqual([MODELS_URI, PROVIDERS_URI].sort());
+    stop();
+  });
+
+  it('a deferred write held by endless interactions flushes at the bounded deferral', async () => {
+    const { qc, fs } = freshQueryCache();
+    const held = holdInteractions();
+    const client = persistClient();
+    client.getQueryCache().build(client, {
+      queryKey: queryKeys.models(),
+      meta: { persist: 'deferred' },
+    });
+    const stop = qc.persistPublicQueryCache(client);
+
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(fs.writeAsStringAsync).not.toHaveBeenCalled();
+
+    // Interactions never finish (continuous scroll): the bounded timer
+    // flushes anyway instead of deferring forever.
+    await jest.advanceTimersByTimeAsync(PERSIST_MAX_DEFERRAL_MS);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledWith(MODELS_URI, expect.any(String));
+    expect(held.cancels[0]).toHaveBeenCalled();
+    stop();
+  });
+
+  it('a pending write flushes immediately when the app backgrounds', async () => {
+    const { qc, fs } = freshQueryCache();
+    const held = holdInteractions();
+    const appState = captureAppState();
+    const client = persistClient();
+    client.getQueryCache().build(client, {
+      queryKey: queryKeys.models(),
+      meta: { persist: 'deferred' },
+    });
+    const stop = qc.persistPublicQueryCache(client);
+
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(fs.writeAsStringAsync).not.toHaveBeenCalled();
+
+    // No interaction release, no timer advance: backgrounding alone lands
+    // the held write (and cancels the queued interaction callback).
+    appState.fire('background');
+    await jest.advanceTimersByTimeAsync(1);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledWith(MODELS_URI, expect.any(String));
+    expect(held.cancels[0]).toHaveBeenCalled();
+    stop();
+  });
+
+  it('skips the serialisation when the bucket is unchanged since the last write', async () => {
+    const { qc, fs } = freshQueryCache();
+    const client = persistClient();
+    const stop = qc.persistPublicQueryCache(client);
+    const data = [{ id: 'openai/gpt' }];
+
+    client.setQueryData(queryKeys.models(), data);
+    const firstUpdatedAt = client.getQueryState(queryKeys.models())?.dataUpdatedAt;
+    if (typeof firstUpdatedAt !== 'number') throw new Error('expected a success timestamp');
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
+
+    // A duplicate success notification for the same data at the same
+    // `dataUpdatedAt` (rewind the fake clock to that instant): the
+    // fingerprint still matches, so no second dehydrate/stringify/write.
+    jest.setSystemTime(firstUpdatedAt);
+    client.setQueryData(queryKeys.models(), data);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
     expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
     stop();
   });
@@ -187,16 +394,20 @@ describe('persistPublicQueryCache + clearPublicQueryCache', () => {
     const { qc, fs } = freshQueryCache();
     const client = persistClient();
     const stop = qc.persistPublicQueryCache(client);
+    // Pre-existing files from an earlier session: the legacy single file
+    // and both bucket files must all go.
+    for (const uri of [LEGACY_URI, MODELS_URI, PROVIDERS_URI]) fs.__store.set(uri, '{}');
 
     client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
     await qc.clearPublicQueryCache();
-    expect(fs.deleteAsync).toHaveBeenCalledTimes(1);
+    expect(fs.deleteAsync).toHaveBeenCalledTimes(3);
+    expect(fs.__store.size).toBe(0);
 
-    // The debounce armed before the wipe must not fire the write after it.
+    // The schedule armed before the wipe must not fire the write after it.
     await jest.advanceTimersByTimeAsync(3_000);
     expect(fs.writeAsStringAsync).not.toHaveBeenCalled();
 
-    // Nor may a fresh catalog success after the wipe resurrect the file.
+    // Nor may a fresh catalog success after the wipe resurrect the files.
     client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt-again' }]);
     await jest.advanceTimersByTimeAsync(3_000);
     expect(fs.writeAsStringAsync).not.toHaveBeenCalled();
@@ -225,7 +436,7 @@ describe('persistPublicQueryCache + clearPublicQueryCache', () => {
 
     const stop = qc.persistPublicQueryCache(client);
     client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
-    await jest.advanceTimersByTimeAsync(1_500);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
     expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
     expect(writeEntered).toBe(true);
 
@@ -236,8 +447,78 @@ describe('persistPublicQueryCache + clearPublicQueryCache', () => {
 
     releaseWrite();
     await clearing;
-    expect(order).toEqual(['write', 'delete']);
-    expect(fs.__store.has('file:///docs/or.queryCache.v1.json')).toBe(false);
+    // One write landed first; then every stored file (legacy + both
+    // buckets) was deleted.
+    expect(order).toEqual(['write', 'delete', 'delete', 'delete']);
+    expect(fs.__store.has(MODELS_URI)).toBe(false);
     stop();
+  });
+});
+
+/* ------------------------------------------------------- restore paths -- */
+
+describe('restorePublicQueryCache', () => {
+  function storedPayload(
+    source: QueryClient,
+    shouldDehydrateQuery: (query: Pick<Query, 'queryKey' | 'state'>) => boolean,
+    savedAt = Date.now()
+  ): string {
+    return JSON.stringify({
+      version: 1,
+      savedAt,
+      state: dehydrate(source, { shouldDehydrateQuery }),
+    });
+  }
+
+  it('restores the per-bucket files', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([
+      { key: queryKeys.models(), data: [{ id: 'openai/gpt' }] },
+      { key: queryKeys.providerIcons(), data: [{ slug: 'openai' }] },
+    ]);
+    fs.__store.set(
+      MODELS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'models')
+    );
+    fs.__store.set(
+      PROVIDERS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'providers')
+    );
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
+    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+    expect(target.getQueryData(queryKeys.providerIcons())).toEqual([{ slug: 'openai' }]);
+  });
+
+  it('falls back to the legacy single file and migrates (deletes) it', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([
+      { key: queryKeys.models(), data: [{ id: 'openai/gpt' }] },
+      { key: queryKeys.providerIcons(), data: [{ slug: 'openai' }] },
+    ]);
+    fs.__store.set(LEGACY_URI, storedPayload(source, isPersistedPublicQuery));
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
+    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+    expect(target.getQueryData(queryKeys.providerIcons())).toEqual([{ slug: 'openai' }]);
+    // Migrated: the legacy file is gone so it can never shadow a bucket file.
+    expect(fs.__store.has(LEGACY_URI)).toBe(false);
+    expect(fs.deleteAsync).toHaveBeenCalledWith(LEGACY_URI, { idempotent: true });
+  });
+
+  it('ignores a stale bucket file instead of hydrating it', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([{ key: queryKeys.models(), data: [{ id: 'openai/gpt' }] }]);
+    const weekMs = 7 * 24 * 60 * 60 * 1000;
+    fs.__store.set(
+      MODELS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'models', Date.now() - weekMs - 1)
+    );
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(false);
+    expect(target.getQueryData(queryKeys.models())).toBeUndefined();
   });
 });

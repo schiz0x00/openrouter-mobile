@@ -35,6 +35,25 @@ const PROFILE_KEY = 'or.credentialProfile.v1';
 
 export type CredentialTier = 'regular' | 'management';
 
+/**
+ * A transient keychain read failure, distinct from "no credential stored".
+ * The native cause is kept private (never in `message`, which `toApiError`
+ * would otherwise render verbatim); callers map this to a retryable,
+ * non-auth error so a locked/busy keystore moment does not permanently
+ * disconnect a valid stored credential.
+ */
+export class VaultReadUnavailable extends Error {
+  constructor(cause?: unknown) {
+    super('Secure store unavailable. Try again.');
+    this.name = 'VaultReadUnavailable';
+    Object.defineProperty(this, 'cause', { value: cause, enumerable: false });
+  }
+}
+
+export function isVaultReadUnavailable(error: unknown): error is VaultReadUnavailable {
+  return error instanceof VaultReadUnavailable;
+}
+
 export interface CredentialProfile {
   /** Redacted form, e.g. `sk-or-v1-au7...890`. Never the raw key. */
   label: string;
@@ -374,8 +393,11 @@ export async function loadCredential(): Promise<string | null> {
     let value: string | null;
     try {
       value = await store.getItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE });
-    } catch {
-      return null;
+    } catch (err) {
+      // A throw is NOT authoritative absence: the secret may be intact and a
+      // later read may succeed. Throw typed-unavailable instead of null so
+      // callers stay retryable rather than disconnecting.
+      throw new VaultReadUnavailable(err);
     }
     if (requestedGeneration === generation) {
       if (value) memorySecret = value;

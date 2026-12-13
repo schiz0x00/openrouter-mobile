@@ -48,6 +48,7 @@ import {
   Chip,
   EmptyState,
   ErrorState,
+  isOfflinePending,
   ListRow,
   NoKeyState,
   Notice,
@@ -66,7 +67,7 @@ import {
   ToggleRow,
 } from '../components/ui';
 import {
-  useApiKeys,
+  useAllApiKeys,
   useAssignKeys,
   useAssignMembers,
   useCreateGuardrail,
@@ -74,13 +75,14 @@ import {
   useGuardrailAssignmentCounts,
   useGuardrailAssignments,
   useGuardrails,
-  useOrganizationMembers,
+  useAllOrganizationMembers,
   useUnassignKeys,
   useUnassignMembers,
   useUpdateGuardrail,
   useWorkspaces,
 } from '../hooks/queries';
 import { KEYS_URL } from '../lib/api/capabilities';
+import { useIsOnline } from '../hooks/useTabWarm';
 import type { ApiError } from '../lib/api/errors';
 import type {
   ContentFilterBuiltinSlug,
@@ -631,7 +633,12 @@ function GuardrailSheet({
               keyboardType="decimal-pad"
               editable={unknownReset === null}
               leading={
-                <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
+                <Text
+                  variant="bodyStrong"
+                  tone="tertiary"
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                >
                   $
                 </Text>
               }
@@ -796,19 +803,20 @@ function GuardrailSheet({
           <Text variant="caption" tone="secondary">
             Your unsaved edits to this guardrail will be lost.
           </Text>
-          <View style={styles.actionRow}>
+          <View style={{ gap: theme.spacing.sm }}>
             <Button
               label="Keep editing"
               variant="secondary"
+              block
               onPress={() => setConfirmingDiscard(false)}
-              style={styles.action}
               testID="keep-editing"
             />
             <Button
               label="Discard"
               variant="destructive"
+              filledDanger
+              block
               onPress={onClose}
-              style={styles.action}
               testID="discard-changes"
               accessibilityHint="Closes this form without saving any changes"
             />
@@ -909,8 +917,16 @@ function GuardrailCard({
   const assignMembers = useAssignMembers(tier);
   const unassignMembers = useUnassignMembers(tier);
   const remove = useDeleteGuardrail(tier);
-  const keys = useApiKeys(tier, expanded);
-  const members = useOrganizationMembers(tier, expanded);
+  const keys = useAllApiKeys(tier, expanded);
+  const members = useAllOrganizationMembers(tier, expanded);
+  const online = useIsOnline();
+  const membersList = useMemo(() => members.data?.data ?? [], [members.data]);
+  const keysOfflinePending =
+    isOfflinePending(keys.isPending, keys.fetchStatus, online) ||
+    isOfflinePending(assignments.keys.isPending, assignments.keys.fetchStatus, online);
+  const membersOfflinePending =
+    isOfflinePending(members.isPending, members.fetchStatus, online) ||
+    isOfflinePending(assignments.members.isPending, assignments.members.fetchStatus, online);
 
   const assignedKeys = assignments.keys.data?.data ?? [];
   const assignedMembers = assignments.members.data?.data ?? [];
@@ -938,11 +954,11 @@ function GuardrailCard({
    */
   const memberNameById = useMemo(() => {
     const map = new Map<string, string>();
-    for (const member of members.data ?? []) {
+    for (const member of membersList) {
       if (member.id) map.set(member.id, memberName(member));
     }
     return map;
-  }, [members.data]);
+  }, [membersList]);
 
   /**
    * The same join for keys, by hash. It is also what keeps an optimistic
@@ -983,6 +999,7 @@ function GuardrailCard({
           subtitle={guardrail.description ?? guardrailSummary(guardrail, assignedCount)}
           value={cap === 'No limit' ? 'Uncapped' : cap}
           valueTone={cap === 'No limit' ? 'tertiary' : 'primary'}
+          navigates
           trailing={
             isDefault ? (
               <View style={{ flexDirection: 'row', gap: theme.spacing.xs }}>
@@ -1059,13 +1076,26 @@ function GuardrailCard({
       ) : null}
 
       {/* ----------------------------------------------- assignments -- */}
-      <View style={{ paddingHorizontal: theme.spacing.lg }}>
+      <View
+        style={{
+          paddingHorizontal: theme.spacing.lg,
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          gap: theme.spacing.sm,
+        }}
+      >
+        <Button
+          label="Edit"
+          variant="secondary"
+          size="sm"
+          onPress={onEdit}
+          accessibilityHint="Opens the editor for this guardrail's policy"
+        />
         <Button
           label={expanded ? 'Hide what this governs' : 'Show what this governs'}
           variant="secondary"
           size="sm"
           onPress={() => setExpanded((v) => !v)}
-          style={{ alignSelf: 'flex-start' }}
           accessibilityHint="Lists the keys and members this guardrail applies to"
         />
       </View>
@@ -1078,7 +1108,12 @@ function GuardrailCard({
             totalCount={keysTotalCount}
             pending={assignKeys.isPending || unassignKeys.isPending}
             error={(assignKeys.error ?? unassignKeys.error) as ApiError | null}
-            isLoading={assignments.keys.isPending}
+            isLoading={assignments.keys.isPending && !keysOfflinePending}
+            offlinePending={keysOfflinePending}
+            onOfflineRetry={() => {
+              void assignments.keys.refetch();
+              void keys.refetch();
+            }}
             loadFailed={
               assignments.keys.isError || keys.isError
                 ? {
@@ -1131,7 +1166,12 @@ function GuardrailCard({
             totalCount={membersTotalCount}
             pending={assignMembers.isPending || unassignMembers.isPending}
             error={(assignMembers.error ?? unassignMembers.error) as ApiError | null}
-            isLoading={assignments.members.isPending}
+            isLoading={assignments.members.isPending && !membersOfflinePending}
+            offlinePending={membersOfflinePending}
+            onOfflineRetry={() => {
+              void assignments.members.refetch();
+              void members.refetch();
+            }}
             loadFailed={
               assignments.members.isError || members.isError
                 ? {
@@ -1144,11 +1184,7 @@ function GuardrailCard({
                 : null
             }
             addControl={
-              members.data === undefined
-                ? undefined
-                : members.data.length === 0
-                  ? 'none'
-                  : undefined
+              members.data === undefined ? undefined : membersList.length === 0 ? 'none' : undefined
             }
             onAdd={(ids, callbacks) =>
               assignMembers.mutate(
@@ -1174,7 +1210,7 @@ function GuardrailCard({
             // complete source of assignable ids. That is the join
             // `POST /workspaces/{id}/members/add` cannot make, because it
             // needs a `user_id` the roster does not expose under that name.
-            candidates={(members.data ?? [])
+            candidates={membersList
               .map((member) => ({ id: member.id, label: memberName(member) }))
               .filter((member): member is { id: string; label: string } => Boolean(member.id))
               .filter((member) => !assignedMembers.some((a) => a.user_id === member.id))}
@@ -1202,23 +1238,24 @@ function GuardrailCard({
               There is no restore, and the restriction does not come back on its own.
             </Text>
             {removeError ? <ErrorState error={removeError} compact /> : null}
-            <View style={styles.actionRow}>
+            <View style={{ gap: theme.spacing.sm }}>
               <Button
                 label="Keep it"
                 variant="secondary"
+                block
                 onPress={() => {
                   if (remove.isPending) return;
                   setConfirmingDelete(false);
                 }}
                 disabled={remove.isPending}
-                style={styles.action}
               />
               <Button
                 label="Delete permanently"
                 variant="destructive"
+                filledDanger
+                block
                 onPress={handleRemove}
                 loading={remove.isPending}
-                style={styles.action}
                 accessibilityHint="Deletes this guardrail and stops it restricting any key"
               />
             </View>
@@ -1301,6 +1338,8 @@ function AssignmentSection({
   pending,
   error,
   loadFailed,
+  offlinePending,
+  onOfflineRetry,
   onAdd,
   onRemove,
 }: {
@@ -1339,6 +1378,9 @@ function AssignmentSection({
    * carries the retry.
    */
   loadFailed?: { noun: string; onRetry: () => void } | null;
+  /** Paused-offline pending reads: chip/notice say so instead of "Reading…". */
+  offlinePending?: boolean;
+  onOfflineRetry?: () => void;
   onAdd: (ids: string[], callbacks?: { onSuccess?: () => void; onError?: () => void }) => void;
   onRemove: (ids: string[]) => void;
 }) {
@@ -1393,8 +1435,9 @@ function AssignmentSection({
    * count to the notice and the rows below. When the server reported a
    * total, the chip shows that total, never the page length.
    */
-  const countChip =
-    totalCount !== null
+  const countChip = offlinePending
+    ? { label: 'Offline — not read', tone: 'warning' as const }
+    : totalCount !== null
       ? {
           label: `${totalCount} assigned`,
           tone: totalCount > 0 ? ('accent' as const) : ('warning' as const),
@@ -1422,6 +1465,12 @@ function AssignmentSection({
 
       {loadFailed ? (
         <PartialNotice failedCount={1} noun={loadFailed.noun} onRetry={loadFailed.onRetry} />
+      ) : offlinePending ? (
+        <PartialNotice
+          failedCount={1}
+          noun={title === 'Keys' ? 'key list' : 'member list'}
+          onRetry={() => onOfflineRetry?.()}
+        />
       ) : null}
 
       {shortfall > 0 ? (
@@ -1430,13 +1479,13 @@ function AssignmentSection({
         </Text>
       ) : null}
 
-      {assigned.length === 0 && !loadFailed && !isLoading ? (
+      {assigned.length === 0 && !loadFailed && !offlinePending && !isLoading ? (
         <Text variant="caption" tone="warning">
           Nothing assigned. This guardrail is not restricting anything.
         </Text>
       ) : null}
 
-      {isLoading ? <SkeletonList rows={2} /> : null}
+      {isLoading && !offlinePending ? <SkeletonList rows={2} /> : null}
 
       {assigned.map((item) => (
         <View key={item.id} style={{ gap: theme.spacing.sm }}>
@@ -1674,14 +1723,22 @@ export default function GuardrailsScreen() {
    * key/member rosters an expanded card reads. Refetching only the headline
    * list left all of those stale under a fresh "Updated" stamp.
    */
-  const refresh = useCallback(() => {
-    void Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['guardrails'] }),
-      queryClient.invalidateQueries({ queryKey: ['guardrailAssignmentCounts'] }),
-      queryClient.invalidateQueries({ queryKey: ['workspaces'] }),
-      queryClient.invalidateQueries({ queryKey: ['keys'] }),
-      queryClient.invalidateQueries({ queryKey: ['organization'] }),
-    ]);
+  const [refreshing, setRefreshing] = useState(false);
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['guardrails'] }),
+        queryClient.invalidateQueries({ queryKey: ['guardrailAssignmentCounts'] }),
+        queryClient.invalidateQueries({ queryKey: ['workspaces'] }),
+        queryClient.invalidateQueries({ queryKey: ['keys'] }),
+        queryClient.invalidateQueries({ queryKey: ['organization'] }),
+      ]);
+    } catch {
+      // Invalidation failures surface on the queries themselves.
+    } finally {
+      setRefreshing(false);
+    }
   }, [queryClient]);
 
   // Refreshes the policies listed below, which the header summarises.
@@ -1730,7 +1787,7 @@ export default function GuardrailsScreen() {
     <Screen
       testID="guardrails-screen"
       onRefresh={canManage ? refresh : undefined}
-      refreshing={query.isRefetching && !query.isPending}
+      refreshing={refreshing || (query.isRefetching && !query.isPending)}
     >
       <Stack.Screen options={{ title: 'Guardrails' }} />
 
@@ -1761,7 +1818,12 @@ export default function GuardrailsScreen() {
 
       {!canManage ? <ManagementGate capability="guardrails.manage" /> : null}
 
-      {canManage ? (
+      {canManage &&
+      !(
+        !query.isPending &&
+        guardrails.length === 0 &&
+        !(query.isError && query.data === undefined)
+      ) ? (
         <Button
           label="Create guardrail"
           block
@@ -1774,7 +1836,11 @@ export default function GuardrailsScreen() {
       {canManage && query.isPending ? <SkeletonList rows={3} /> : null}
 
       {canManage && query.isError && query.data === undefined ? (
-        <ErrorState error={query.error as ApiError} onRetry={() => void query.refetch()} />
+        <ErrorState
+          error={query.error as ApiError}
+          onRetry={() => void query.refetch()}
+          busy={query.isFetching}
+        />
       ) : null}
 
       {canManage && query.isError && query.data !== undefined ? (

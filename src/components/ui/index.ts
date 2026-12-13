@@ -40,6 +40,7 @@ export {
   NoKeyState,
   Disclosure,
   announce,
+  isOfflinePending,
 } from './States';
 export {
   Screen,

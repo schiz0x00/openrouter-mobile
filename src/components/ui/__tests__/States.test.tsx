@@ -43,6 +43,7 @@ import {
   Text,
   SkeletonPulse,
   announce,
+  isOfflinePending,
 } from '@/components/ui';
 import { ApiError } from '@/lib/api/errors';
 import {
@@ -526,5 +527,49 @@ describe('SkeletonPulse / SkeletonBars', () => {
       </>
     );
     expect(screen.getAllByLabelText('Loading')).toHaveLength(1);
+  });
+});
+
+describe('isOfflinePending', () => {
+  it('is pending-and-paused, or pending-and-offline — nothing else', () => {
+    expect(isOfflinePending(true, 'paused', true)).toBe(true);
+    expect(isOfflinePending(true, 'fetching', false)).toBe(true);
+    expect(isOfflinePending(true, 'fetching', true)).toBe(false);
+    expect(isOfflinePending(true, 'idle', true)).toBe(false);
+    // Settled reads (data or error on screen) are never offline-pending:
+    // the freshness/partial lines own those states.
+    expect(isOfflinePending(false, 'paused', false)).toBe(false);
+  });
+});
+
+describe('ErrorState busy', () => {
+  it('shows the retry spinner and disables the button while busy', async () => {
+    const error = new ApiError({
+      kind: 'offline',
+      message: 'You are offline.',
+      retryable: true,
+    });
+    const onRetry = jest.fn();
+    await renderInTheme(<ErrorState error={error} onRetry={onRetry} busy />);
+    // Loading swaps the visible label for a spinner and reports
+    // busy+disabled, so a retry tap is acknowledged, not silently re-armed.
+    expect(screen.queryByText('Try again')).toBeNull();
+    const button = screen.getByLabelText('Try again');
+    expect(button.props.accessibilityState).toMatchObject({ busy: true, disabled: true });
+    await fireEvent.press(button);
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('is pressable and labelled normally when not busy', async () => {
+    const error = new ApiError({
+      kind: 'offline',
+      message: 'You are offline.',
+      retryable: true,
+    });
+    const onRetry = jest.fn();
+    await renderInTheme(<ErrorState error={error} onRetry={onRetry} />);
+    expect(screen.getByText('Try again')).toBeTruthy();
+    await fireEvent.press(screen.getByText('Try again'));
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 });

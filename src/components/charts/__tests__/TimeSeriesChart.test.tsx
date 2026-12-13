@@ -294,19 +294,21 @@ describe('series hardening', () => {
     expect(result.getByText('3 days')).toBeTruthy();
   });
 
-  it('clamps a negative bucket to the baseline but keeps its raw readout (charts#12)', async () => {
+  it('plots a negative bucket below the zero line in an extended domain, keeping its raw readout (charts#12)', async () => {
     const result = await renderChart([1, -2, 0.5]);
 
-    // No plotted point sits below the baseline rule's y.
+    // The domain extends below zero: the negative bucket plots under the
+    // zero rule (the last line) but stays inside the plot area.
     const lines = hosts(result, 'RNSVGLine');
     const baseline = lines[lines.length - 1];
-    const baselineY = Number(baseline?.props.y1);
+    const zeroY = Number(baseline?.props.y1);
     const paths = hosts(result, 'RNSVGPath');
-    for (const path of paths) {
+    const allYs = paths.flatMap((path) => {
       const coords = String(path.props.d).match(/-?[\d.]+/g) ?? [];
-      const ys = coords.filter((_, i) => i % 2 === 1).map(Number);
-      for (const y of ys) expect(y).toBeLessThanOrEqual(baselineY + 0.01);
-    }
+      return coords.filter((_, i) => i % 2 === 1).map(Number);
+    });
+    expect(Math.max(...allYs)).toBeGreaterThan(zeroY + 0.01);
+    expect(Math.max(...allYs)).toBeLessThanOrEqual(180);
 
     // Step onto the negative bucket: the readout still reports the raw
     // value the server sent.

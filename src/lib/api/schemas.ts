@@ -661,15 +661,6 @@ export const organizationMemberListSchema = z.looseObject({
   total_count: numeric,
 });
 
-/**
- * The same roster shape for `GET /workspaces/{id}/members`, where
- * `total_count` is always present.
- */
-export const memberListSchema = z.looseObject({
-  data: z.array(organizationMemberSchema),
-  total_count: numeric,
-});
-
 /* ------------------------------------------------------------------ byok -- */
 
 /**
@@ -753,28 +744,6 @@ export const workspaceListSchema = z.looseObject({
 });
 
 /**
- * `POST` and `PATCH /api/v1/workspaces` accept the same field set. Neither
- * route can change `include_byok_in_budgets`: it is **required** on the write
- * body but absent from the spec's property list, so it is deliberately left
- * out of both input types rather than sent as an unvalidated extra.
- */
-export interface WorkspaceWriteFields {
-  name?: string;
-  slug?: string;
-  description?: string | null;
-  default_text_model?: string | null;
-  default_image_model?: string | null;
-  default_provider_sort?: string | null;
-  disabled_server_tools?: string[] | null;
-  io_logging_sampling_rate?: number | null;
-  is_observability_io_logging_enabled?: boolean;
-  is_observability_broadcast_enabled?: boolean;
-  is_data_discount_logging_enabled?: boolean;
-  /** Note the spelling: `ids`, not `api_key_ids`, on the write body. */
-  io_logging_api_key_ids?: number[] | null;
-}
-
-/**
  * A per-workspace spend cap. This is the closest thing OpenRouter has to a
  * budget, and it is the answer to "what happens if something goes wrong in this
  * workspace" — the same question the per-key cap answers elsewhere in the app.
@@ -811,19 +780,6 @@ export const workspaceBudgetListSchema = z.union([
 
 /** The single-budget route: the same envelope, with one budget inside. */
 export const workspaceBudgetEnvelopeSchema = envelope(workspaceBudgetSchema);
-
-/** `GET`/`PATCH`/`DELETE` on one workspace all answer `{ data: Workspace }` or `{ deleted: true }`. */
-export const workspaceEnvelopeSchema = envelope(workspaceSchema);
-export const deleteWorkspaceResponseSchema = z.looseObject({ deleted: z.literal(true) });
-
-/** `POST /workspaces/{id}/members/add` answers the roster it produced. */
-export const workspaceMemberMutationSchema = z.looseObject({
-  added_count: numericRequired,
-  data: z.array(organizationMemberSchema).nullish(),
-});
-
-/** `POST /workspaces/{id}/members/remove` answers a count only. */
-export const workspaceMemberRemovalSchema = z.looseObject({ removed_count: numericRequired });
 
 /* ----------------------------------------------------------- guardrails -- */
 

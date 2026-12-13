@@ -13,11 +13,10 @@
  *
  * Web: all five pill labels render, every pill meets the 44pt touch minimum
  * in its rendered style, and the active pill rests on `accentSubtle`. The
- * hover/focus branches of the pill style callback are web-runtime state
- * (react-native-web supplies `hovered`/`focused`); the native jest renderer
- * collapses Pressable to a host View with the resting style already applied,
- * so those branches are pinned by typecheck plus the resting assertions
- * here rather than by simulating pointer state that does not exist natively.
+ * pressed branch is simulated with the responder grant `Button.test.tsx`
+ * uses; hover shares the same wash variable on web (react-native-web
+ * supplies `hovered`, the native renderer never does), so pinning the
+ * pressed wash pins the hover wash choice too. Focus remains typecheck-only.
  *
  * Both native modules (`unstable-native-tabs`, `expo-router/ui`) are mocked
  * as passthroughs that capture the props the layouts hand them — the real
@@ -25,7 +24,7 @@
  * contract under test is exactly those props plus the pill styles.
  */
 
-import { screen } from '@testing-library/react-native';
+import { fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
 import { PixelRatio, Platform, StyleSheet } from 'react-native';
 
@@ -141,6 +140,27 @@ function ThemeProbe() {
 function flatStyleOf(style: unknown): Record<string, unknown> {
   return (StyleSheet.flatten(style as never) ?? {}) as Record<string, unknown>;
 }
+
+/**
+ * The responder events a real touch drives through Pressability, as in
+ * `Button.test.tsx`: granting the responder flips the pill into its pressed
+ * state, so the host style re-resolves with the pressed wash applied.
+ */
+const touchEvent = {
+  persist: () => {},
+  stopPropagation: () => {},
+  preventDefault: () => {},
+  nativeEvent: {
+    timestamp: 1,
+    locationX: 10,
+    locationY: 10,
+    pageX: 10,
+    pageY: 10,
+    target: 1,
+    touches: [],
+    changedTouches: [],
+  },
+};
 
 const TAB_LABELS = ['Overview', 'Usage', 'Models', 'Keys', 'Settings'] as const;
 
@@ -309,5 +329,49 @@ describe('web tab layout', () => {
     for (const pill of pills.slice(1)) {
       expect(flatStyleOf(pill.props.style).backgroundColor).toBeUndefined();
     }
+  });
+
+  it('washes the pressed active pill with selectedSubtle, never accentMuted', async () => {
+    await renderScreen(
+      <>
+        <ThemeProbe />
+        <WebTabsLayout />
+      </>
+    );
+    const theme = capturedTheme;
+    if (!theme) throw new Error('web layout did not render under a theme');
+
+    const pills = screen.getAllByRole('link');
+    const activePill = pills[0];
+    if (!activePill) throw new Error('no web pills rendered');
+    await fireEvent(activePill, 'responderGrant', touchEvent);
+
+    // The focused label is `accent` on this wash in both themes, so the
+    // pressed/hover wash must be a ground `accent` clears 4.5:1 on.
+    // `accentMuted` fails that in light (4.24:1 — pinned in tokens.test.ts),
+    // while `selectedSubtle` is one step stronger than the resting
+    // `accentSubtle` and clears it in both themes. Hover uses the same
+    // `activeWash` variable on web, so this pins the hover wash as well.
+    const pressedWash = flatStyleOf(activePill.props.style).backgroundColor;
+    expect(pressedWash).toBe(theme.colors.selectedSubtle);
+    expect(pressedWash).not.toBe(theme.colors.accentMuted);
+  });
+
+  it('washes a pressed inactive pill with surfacePressed', async () => {
+    await renderScreen(
+      <>
+        <ThemeProbe />
+        <WebTabsLayout />
+      </>
+    );
+    const theme = capturedTheme;
+    if (!theme) throw new Error('web layout did not render under a theme');
+
+    const pills = screen.getAllByRole('link');
+    const inactivePill = pills[1];
+    if (!inactivePill) throw new Error('no inactive web pill rendered');
+    await fireEvent(inactivePill, 'responderGrant', touchEvent);
+
+    expect(flatStyleOf(inactivePill.props.style).backgroundColor).toBe(theme.colors.surfacePressed);
   });
 });

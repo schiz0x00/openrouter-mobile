@@ -22,6 +22,7 @@
 
 import * as Clipboard from 'expo-clipboard';
 import { fireEvent } from '@testing-library/react-native';
+import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
 import { AccessibilityInfo } from 'react-native';
 
@@ -35,6 +36,10 @@ import {
   setSearchParams,
   waitFor,
 } from '../../../testing/screen';
+import {
+  clearCopiedSecretNow,
+  resetClipboardSecretRegistry,
+} from '../../../lib/storage/clipboardSecret';
 
 jest.mock('expo-clipboard', () => ({
   setStringAsync: jest.fn(async () => true),
@@ -236,7 +241,9 @@ describe('copy actions in the header', () => {
       await fireEvent.press(result.getByLabelText(`Copy generation ID ${GEN_ID}`));
 
       expect(mockedClipboard.setStringAsync).toHaveBeenCalledWith(GEN_ID);
-      expect(spy).toHaveBeenCalledWith('Generation ID copied');
+      expect(spy).toHaveBeenCalledWith(
+        'Generation ID copied — the clipboard clears automatically in about a minute'
+      );
     } finally {
       spy.mockRestore();
     }
@@ -255,7 +262,9 @@ describe('copy actions in the header', () => {
       expect(mockedClipboard.setStringAsync).toHaveBeenCalledWith(
         expect.stringContaining('generation debug summary')
       );
-      expect(spy).toHaveBeenCalledWith('Debug summary copied');
+      expect(spy).toHaveBeenCalledWith(
+        'Debug summary copied — the clipboard clears automatically in about a minute'
+      );
       await waitFor(() => expect(result.getByLabelText('Debug summary copied')).toBeTruthy());
     } finally {
       spy.mockRestore();
@@ -366,7 +375,9 @@ describe('copy failures are honest', () => {
         expect(spy).toHaveBeenCalledWith('Copy failed — the clipboard refused the copy')
       );
       expect(result.queryByLabelText('Debug summary copied')).toBeNull();
-      expect(spy).not.toHaveBeenCalledWith('Debug summary copied');
+      expect(spy).not.toHaveBeenCalledWith(
+        'Debug summary copied — the clipboard clears automatically in about a minute'
+      );
     } finally {
       spy.mockRestore();
       mockedClipboard.setStringAsync.mockResolvedValue(true);
@@ -384,7 +395,9 @@ describe('copy failures are honest', () => {
       await waitFor(() =>
         expect(spy).toHaveBeenCalledWith('Copy failed — the clipboard refused the copy')
       );
-      expect(spy).not.toHaveBeenCalledWith('Generation ID copied');
+      expect(spy).not.toHaveBeenCalledWith(
+        'Generation ID copied — the clipboard clears automatically in about a minute'
+      );
     } finally {
       spy.mockRestore();
       mockedClipboard.setStringAsync.mockResolvedValue(true);
@@ -425,5 +438,45 @@ describe('copy failures are honest', () => {
     // rendered whole.
     await waitFor(() => expect(result.getByText(/chars\]/)).toBeTruthy());
     expect(result.queryByText(new RegExp(huge.slice(0, 500)))).toBeNull();
+  });
+});
+
+describe('header model line and clipboard registration (items 9/43)', () => {
+  it('shows the model slug as a selectable mono line under the Model overline', async () => {
+    const result = await renderGeneration(STORED);
+    const nodes = result.getAllByText(GENERATION.model);
+    const line = nodes.find((n) => n.props.selectable === true);
+    expect(line).toBeTruthy();
+    expect(line?.props.numberOfLines).toBe(2);
+  });
+
+  it('registers both copies for auto-clear', async () => {
+    const clip = mockedClipboard as unknown as {
+      setStringAsync: jest.Mock;
+      getStringAsync: jest.Mock;
+    };
+    clip.getStringAsync = jest.fn(async () => GEN_ID);
+    const result = await renderGeneration(STORED);
+    await fireEvent.press(result.getByLabelText(`Copy generation ID ${GEN_ID}`));
+    await waitFor(() => expect(clip.setStringAsync).toHaveBeenCalledWith(GEN_ID));
+    clip.getStringAsync.mockResolvedValue(GEN_ID);
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(clip.setStringAsync).toHaveBeenCalledWith('');
+    resetClipboardSecretRegistry();
+  });
+});
+
+describe('offline first load', () => {
+  it('shows the offline error instead of the skeleton when the read is paused', async () => {
+    givenApi({ fetchGeneration: GENERATION, fetchGenerationContent: FAILED });
+    setSearchParams({ id: GEN_ID });
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(<GenerationDetailScreen />);
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      expect(result.queryAllByLabelText('Loading')).toHaveLength(0);
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 });

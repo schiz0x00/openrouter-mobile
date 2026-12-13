@@ -116,8 +116,8 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
   }
 
   const toRanked = (totals: Map<string, GroupTotal>, limit: number): RankedItem[] => {
-    const grand = [...totals.values()].reduce((s, v) => s + v.cost, 0);
-    const hasShare = grand > 0;
+    const positiveTotal = [...totals.values()].reduce((s, v) => s + Math.max(0, v.cost), 0);
+    const hasShare = positiveTotal > 0;
     // Sort value desc -> tokens desc -> requests desc -> key asc (mirrors
     // buildRanked), so a zero-spend ranking orders by real activity.
     const sorted = [...totals.entries()].sort((a, b) => {
@@ -132,8 +132,10 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       key,
       label: key,
       value: g.cost,
-      share: grand > 0 ? g.cost / grand : 0,
-      hasShare,
+      // Negative (refund) values carry no share of the positive total;
+      // values themselves are never clamped (bars still show -$5.00).
+      share: g.cost > 0 && positiveTotal > 0 ? g.cost / positiveTotal : 0,
+      hasShare: g.cost < 0 ? false : hasShare,
       requestCount: g.requests,
       tokens: g.tokens,
     }));
@@ -148,8 +150,8 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
         key: '__other__',
         label: `${tail.length} more`,
         value: rest,
-        share: grand > 0 ? rest / grand : 0,
-        hasShare,
+        share: rest > 0 && positiveTotal > 0 ? rest / positiveTotal : 0,
+        hasShare: rest > 0 ? hasShare : false,
         requestCount: restRequests,
         tokens: restTokens,
       });
@@ -396,6 +398,16 @@ export interface KeyUsageSummary {
   limitRemaining: number | null;
   /** 0..1 of the cap consumed. `null` when the key is uncapped. */
   limitUsed: number | null;
+  /**
+   * Spend inside the current reset window (the meter numerator):
+   * `limit - limit_remaining`, floored at 0, falling back to lifetime
+   * `usage` only when no remaining figure was reported. `null` when the
+   * key is uncapped. This is what a cap caption must pair with `limit` —
+   * lifetime `usage` beside a windowed cap contradicts the meter.
+   */
+  windowedSpend: number | null;
+  /** Alias of {@link windowedSpend} (same value, same `null` when uncapped). */
+  spentInWindow: number | null;
   freeModelLimit: number | null;
   freeModelRemaining: number | null;
   isFreeTier: boolean;
@@ -431,6 +443,7 @@ export function summarizeKeyUsage(
   const freeQuota = key?.free_model_daily_requests ?? null;
 
   let limitUsed: number | null = null;
+  let windowedSpend: number | null = null;
   if (limit !== null && limit > 0) {
     // **The numerator is the spend inside the reset window, not the key's
     // lifetime spend.** `usage` is all-time; `limit` is a *windowed* allowance
@@ -447,8 +460,9 @@ export function summarizeKeyUsage(
     // life, and the subtraction then returns `usage`. A key that reports a limit
     // without a remaining figure is off-contract — both are required fields —
     // and `usage` is the best available estimate there rather than no meter.
-    const spentInWindow = limitRemaining !== null ? limit - limitRemaining : usage;
-    limitUsed = Math.min(1, Math.max(0, spentInWindow / limit));
+    const spent = limitRemaining !== null ? Math.max(0, limit - limitRemaining) : usage;
+    windowedSpend = spent;
+    limitUsed = Math.min(1, Math.max(0, spent / limit));
   }
   // **No fallback when `limit` is missing, and deliberately so.** A
   // `limit_remaining` without a denominator cannot produce a fraction of one:
@@ -470,6 +484,8 @@ export function summarizeKeyUsage(
     limit,
     limitRemaining,
     limitUsed,
+    windowedSpend,
+    spentInWindow: windowedSpend,
     freeModelLimit: freeQuota ? freeQuota.limit : null,
     freeModelRemaining: freeQuota ? freeQuota.remaining : null,
     isFreeTier: key?.is_free_tier ?? false,

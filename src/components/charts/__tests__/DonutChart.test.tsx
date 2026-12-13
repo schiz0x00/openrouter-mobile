@@ -364,3 +364,30 @@ describe('DonutChart legend', () => {
     expect(result.queryByText('A model')).toBeNull();
   });
 });
+
+describe('DonutChart blurred-tab entrance gate', () => {
+  it('settles instantly without animating while blurred', async () => {
+    const router = jest.requireMock('expo-router') as Record<string, unknown>;
+    const routerMock = router as { useIsFocused: () => boolean };
+    const originalUseIsFocused = routerMock.useIsFocused;
+    routerMock.useIsFocused = () => false;
+    const reanimated = jest.requireMock('react-native-reanimated') as Record<string, unknown>;
+    const reanimatedMock = reanimated as { withTiming: (...args: unknown[]) => unknown };
+    const originalWithTiming = reanimatedMock.withTiming;
+    const timingSpy = jest.fn((...args: unknown[]) => originalWithTiming(...args));
+    reanimatedMock.withTiming = timingSpy;
+    try {
+      const result = await renderScreen(
+        <DonutChart
+          items={[item('a/model', 'A', 10), item('b/model', 'B', 5)]}
+          formatValue={money}
+        />
+      );
+      expect(result.getByLabelText(/Spend by/)).toBeTruthy();
+      expect(timingSpy).not.toHaveBeenCalled();
+    } finally {
+      routerMock.useIsFocused = originalUseIsFocused;
+      reanimatedMock.withTiming = originalWithTiming;
+    }
+  });
+});

@@ -130,7 +130,7 @@ function VendorLogoWithIcons({
         style,
       ]}
       accessibilityElementsHidden
-      importantForAccessibility="no"
+      importantForAccessibility="no-hide-descendants"
     >
       {/* The white inner plate: the fixed light ground the glyph (and the
           initials, while it loads) sit on in both themes. */}

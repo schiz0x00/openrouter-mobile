@@ -63,6 +63,7 @@ import {
   RESET_TO_API,
 } from '../../components/keys/keyForm';
 import {
+  announce,
   Button,
   Chip,
   consumptionTone,
@@ -91,12 +92,13 @@ import {
 } from '../../hooks/queries';
 import { summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
-import { toApiError, type ApiError } from '../../lib/api/errors';
+import { ApiError, toApiError } from '../../lib/api/errors';
 import type { ApiKey, LimitReset } from '../../lib/api/schemas';
 import { expiryState, formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
 import { openRouterKeyUrl } from '../../lib/legal';
 import type { CredentialProfile } from '../../lib/storage/vault';
+import { useIsOnline } from '../../hooks/useTabWarm';
 import { useCan, useCredentialStore, useCredentialTier } from '../../state/credential';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
 
@@ -220,6 +222,7 @@ export default function KeyDetailScreen() {
   const detail = useApiKey(hash, tier, canManage && listed === null);
   const apiKey = listed ?? detail.data ?? null;
   const queryClient = useQueryClient();
+  const online = useIsOnline();
 
   /* ---------------------------------------------------------- edit form -- */
 
@@ -372,6 +375,7 @@ export default function KeyDetailScreen() {
       {
         onSuccess: () => {
           void haptics.success();
+          announce('Saved. OpenRouter applied the change to this key.');
           setSavedAt(Date.now());
           if (savedTimer.current) clearTimeout(savedTimer.current);
           savedTimer.current = setTimeout(() => setSavedAt(null), 2600);
@@ -521,6 +525,26 @@ export default function KeyDetailScreen() {
             void detail.refetch();
             void query.refetch();
           }}
+          busy={query.isFetching || detail.isFetching}
+        />
+      </Screen>
+    );
+  }
+
+  if (
+    !apiKey &&
+    (listLoading || detailLoading) &&
+    (query.fetchStatus === 'paused' || detail.fetchStatus === 'paused' || !online)
+  ) {
+    return (
+      <Screen testID="key-detail-screen">
+        <ErrorState
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={() => {
+            void detail.refetch();
+            void query.refetch();
+          }}
+          busy={query.isFetching || detail.isFetching}
         />
       </Screen>
     );
@@ -537,7 +561,11 @@ export default function KeyDetailScreen() {
   if (!apiKey && query.isError) {
     return (
       <Screen testID="key-detail-screen">
-        <ErrorState error={query.error as ApiError} onRetry={() => void query.refetch()} />
+        <ErrorState
+          error={query.error as ApiError}
+          onRetry={() => void query.refetch()}
+          busy={query.isFetching}
+        />
       </Screen>
     );
   }
@@ -555,9 +583,10 @@ export default function KeyDetailScreen() {
   }
 
   // Every displayed figure comes from the pure summary — no client-side cost
-  // arithmetic. `limitUsed` is the windowed fraction the meter renders;
-  // `capMeterCaption` (shared with the Keys tab) words the same two numbers
-  // both screens show.
+  // arithmetic. `limitUsed` is the windowed fraction the meter renders, and
+  // `capMeterCaption` (shared with the Keys tab) pairs the summary's windowed
+  // spend with the cap so caption and meter agree. Lifetime spend is the
+  // labelled "Total — since the key was created" row below.
   const keySummary = summarizeKeyUsage({
     usage: apiKey.usage,
     limit: apiKey.limit,
@@ -695,7 +724,7 @@ export default function KeyDetailScreen() {
             setNameTouched(true);
           }}
           placeholder="Name"
-          error={nameTouched ? nameError : null}
+          error={nameTouched || dirty ? nameError : null}
         />
 
         <View style={{ gap: theme.spacing.xs }}>
@@ -719,7 +748,12 @@ export default function KeyDetailScreen() {
           <TextField
             label="Cap amount"
             leading={
-              <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
+              <Text
+                variant="bodyStrong"
+                tone="tertiary"
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+              >
                 $
               </Text>
             }
@@ -777,7 +811,7 @@ export default function KeyDetailScreen() {
         />
 
         {savedAt ? (
-          <Text variant="caption" tone="success" center accessibilityLiveRegion="polite">
+          <Text variant="caption" tone="success" center>
             Saved. OpenRouter applied the change to this key.
           </Text>
         ) : null}

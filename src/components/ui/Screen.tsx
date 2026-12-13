@@ -298,6 +298,31 @@ function ScreenBody({
   return (
     <View style={[styles.flex, ground, { paddingTop: insets.opaqueTop }]}>
       {webRefreshRow}
+      {/*
+        §6.9's "refresh with data on screen": a 2 px accent rule at the top
+        inset edge and no blocking UI. It goes *outside* and *before* the
+        ScrollView so it is pinned to the screen rather than scrolling away
+        with the content — and so a screen reader traversing from the top
+        reaches the "Refreshing" progressbar first, instead of after every
+        line of content it visually sits above. Being first costs a paint
+        hazard: later siblings paint on top, and where the rule's top
+        (`edgeTop - opaqueTop`) overlaps the ScrollView's bounds (iOS native
+        tabs, and web without the refresh row) the ScrollView's opaque
+        ground would bury it. `zIndex: 1` lifts it back above — RN maps
+        `zIndex` to elevation on Android and to CSS z-index on web — without
+        moving it in traversal order. It is rendered for a programmatic
+        refresh (interval, foreground, invalidation) as well as a pulled one
+        — which is the case the spec's row is about, because a background
+        refetch has no gesture of its own to show progress from. The
+        `RefreshControl`'s own spinner is the pull gesture's affordance and
+        stays where it is. Deliberately no `announceForAccessibility` here:
+        background refetches arrive on interval and foreground, and speaking
+        "Refreshing" for each would interrupt a read the rule exists not to
+        block; first-in-traversal is the non-interrupting signal.
+      */}
+      {refreshing ? (
+        <RefreshLine style={{ top: insets.edgeTop - insets.opaqueTop, zIndex: 1 }} />
+      ) : null}
       <ScrollView
         testID={testID}
         style={[styles.flex, ground]}
@@ -352,17 +377,6 @@ function ScreenBody({
       >
         {children}
       </ScrollView>
-      {/*
-        §6.9's "refresh with data on screen": a 2 px accent rule at the top
-        inset edge and no blocking UI. It goes *outside* the ScrollView so it is
-        pinned to the screen rather than scrolling away with the content, and it
-        is rendered for a programmatic refresh (interval, foreground,
-        invalidation) as well as a pulled one — which is the case the spec's
-        row is about, because a background refetch has no gesture of its own to
-        show progress from. The `RefreshControl`'s own spinner is the pull
-        gesture's affordance and stays where it is.
-      */}
-      {refreshing ? <RefreshLine style={{ top: insets.edgeTop - insets.opaqueTop }} /> : null}
     </View>
   );
 }

@@ -599,3 +599,44 @@ describe('verify: profile identity and persistence', () => {
     expect(await loadProfile()).toMatchObject({ label: 'renamed-key' });
   });
 });
+
+describe('vault read unavailable: hydrate/verify stay retryable, never disconnected', () => {
+  it('hydrate settles checking with a retryable error, then verify recovers', async () => {
+    const route = stubKeyRoute();
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    secure.__store.set('or.credential.v1', KEY_A);
+    (SecureStore.getItemAsync as jest.Mock).mockImplementationOnce(() =>
+      Promise.reject(new Error('keystore locked native detail'))
+    );
+
+    await useCredentialStore.getState().hydrate();
+    let state = useCredentialStore.getState();
+    expect(state.status).toBe('checking');
+    expect(state.hydrated).toBe(true);
+    expect(state.error?.kind).toBe('unknown');
+    expect(state.error?.retryable).toBe(true);
+    expect(state.error?.message).not.toMatch(/native detail/);
+
+    // A second rejecting read inside verify() must not disconnect either.
+    (SecureStore.getItemAsync as jest.Mock).mockImplementationOnce(() =>
+      Promise.reject(new Error('still busy'))
+    );
+    await useCredentialStore.getState().verify();
+    state = useCredentialStore.getState();
+    expect(state.status).not.toBe('disconnected');
+    expect(state.status).not.toBe('invalid');
+
+    // A later read succeeds and verify recovers the session.
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await verifying;
+    state = useCredentialStore.getState();
+    expect(state.status).toBe('connected');
+    expect(state.profile?.tier).toBe('regular');
+  });
+});
