@@ -1,23 +1,25 @@
 /**
- * Guardrails — the policy editor.
+ * Guardrails — the policy editor, counts and assignments.
  *
- * Two things are defended here, both about the app not contradicting itself or
- * the account:
+ * The contracts defended here, all of them ways this screen used to
+ * contradict itself or the account:
  *
- *   - **The ZDR toggle is read from the per-provider flags, not the deprecated
- *     master.** `enforce_zdr` is copied into all five `enforce_zdr_*` fields
- *     when the server receives it, so it goes stale the moment one provider
- *     diverges. The card renders the five, the form used to seed from the
- *     master — so the editor could show "Off" for a guardrail whose own chip
- *     said "Enforced for OpenAI", and a save would then write that back.
- *   - **`enforce_zdr` is only ever written when the user moved the toggle.** It
- *     is a five-field write wearing one name: sending it as a matter of routine
- *     meant saving a guardrail to fix its name re-set zero-data-retention for
- *     every provider on the account.
- *
- * A third case is here because it is the same class of error: a *removed*
- * zero-data-retention setting has to be expressible, and the form can only do
- * that by writing the master deliberately.
+ *   - **Counts come from one bulk read, detail only on expand.** Collapsed
+ *     cards must fire zero per-guardrail assignment (and roster) requests;
+ *     the subject count is known only once the bulk read has answered both
+ *     sides, and the section chip shows the server total, not the page
+ *     length.
+ *   - **ZDR is written per provider, changed fields only.** The deprecated
+ *     master `enforce_zdr` is never sent — it would overwrite every
+ *     per-provider field the request did not name — and unchanged
+ *     per-provider fields are omitted, so saving a name fix cannot rewrite
+ *     the account's zero-data-retention settings.
+ *   - **`include_byok_in_budgets` is sent only when touched**, preserving
+ *     the null (unset) reading instead of writing the toggle's default.
+ *   - **The create sheet resets on every open**, and closing a dirty editor
+ *     asks before discarding.
+ *   - **Unassign asks first**, naming the subject; the assignment picker
+ *     closes and clears only on success, with its error rendered inside.
  */
 
 import { fireEvent, userEvent } from '@testing-library/react-native';
@@ -30,7 +32,6 @@ import {
   mockedOpenrouter,
   renderScreen,
   resetApi,
-  setSwitch,
   waitFor,
 } from '../../testing/screen';
 
@@ -44,18 +45,33 @@ const GUARDRAIL = {
   created_at: '2026-01-02T00:00:00.000Z',
 };
 
+const ZDR_FIELDS = [
+  'enforce_zdr',
+  'enforce_zdr_openai',
+  'enforce_zdr_anthropic',
+  'enforce_zdr_google',
+  'enforce_zdr_xai',
+  'enforce_zdr_other',
+] as const;
+
 /** Opens the editor for the one guardrail on the screen. */
 async function openEditor() {
   const result = await renderScreen(<GuardrailsScreen />);
-  // A generous timeout: this screen fans out to four queries before the first
-  // card renders, and react-query resolves them in separate ticks. The default
-  // one-second budget is the app's 20-second network timeout scaled down for
-  // CI, so it is not a failure threshold this screen can meet.
+  // A generous timeout: this screen fans out to several queries before the
+  // first card renders, and react-query resolves them in separate ticks.
   const card = await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
   await fireEvent.press(card);
   await waitFor(() => expect(result.getByLabelText('Guardrail name')).toBeTruthy(), {
     timeout: 5_000,
   });
+  return result;
+}
+
+/** Renders the screen and expands the one card on it. */
+async function showAssignments() {
+  const result = await renderScreen(<GuardrailsScreen />);
+  await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
+  await fireEvent.press(result.getByText('Show what this governs'));
   return result;
 }
 
@@ -71,27 +87,125 @@ function lastPatchBody(): Record<string, unknown> {
   return (last?.[1] ?? {}) as Record<string, unknown>;
 }
 
+/** Indexing that fails loudly instead of pressing `undefined`. */
+function nth<T>(items: readonly T[], index: number): T {
+  const item = items[index];
+  if (!item) throw new Error(`no element at index ${index}`);
+  return item;
+}
+
 beforeEach(() => {
   resetApi();
   givenApi({
     fetchGuardrails: { data: [GUARDRAIL], totalCount: 1 },
     fetchGuardrailKeyAssignments: { data: [], totalCount: 0 },
     fetchGuardrailMemberAssignments: { data: [], totalCount: 0 },
+    fetchAllKeyAssignments: { data: [], totalCount: 0 },
+    fetchAllMemberAssignments: { data: [], totalCount: 0 },
     fetchApiKeys: [],
     fetchOrganizationMembers: [],
+    fetchWorkspaces: [],
+  });
+});
+
+describe('bulk assignment counts', () => {
+  it('fires zero assignment-detail or roster requests while collapsed, bulk once', async () => {
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
+    // Wait until the bulk count has actually landed on the card, so "not
+    // called yet" cannot pass by racing an early render.
+    await waitFor(() => expect(result.getByLabelText(/0 subjects/)).toBeTruthy());
+
+    // No per-guardrail detail (the old 2N storm) and no rosters: the picker
+    // data is only needed once a card expands.
+    expect(mockedOpenrouter.fetchGuardrailKeyAssignments).not.toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchGuardrailMemberAssignments).not.toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchApiKeys).not.toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchOrganizationMembers).not.toHaveBeenCalled();
+    // The bulk reads happen exactly once for the whole screen.
+    expect(mockedOpenrouter.fetchAllKeyAssignments).toHaveBeenCalledTimes(1);
+    expect(mockedOpenrouter.fetchAllMemberAssignments).toHaveBeenCalledTimes(1);
+  });
+
+  it('states no subject count until both bulk sides have answered', async () => {
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.fetchAllMemberAssignments as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        })
+    );
+
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
+
+    // The keys side has answered; the members side has not. A half-read sum
+    // (keys + 0) would understate who this policy governs, so the card says
+    // the assignments are unknown rather than stating a number.
+    await waitFor(() => expect(result.getByLabelText(/assignments unknown/)).toBeTruthy());
+
+    deferred.resolve?.({
+      data: [
+        {
+          id: 'a1',
+          guardrail_id: 'g1',
+          user_id: 'user_2abc',
+          organization_id: 'org_1',
+          assigned_by: null,
+          created_at: null,
+        },
+      ],
+      totalCount: 1,
+    });
+
+    await waitFor(() => expect(result.getByLabelText(/1 subject(?!s)/)).toBeTruthy());
+  });
+
+  it('shows the server total in the section chip, with a shortfall note', async () => {
+    givenApi({
+      fetchGuardrailKeyAssignments: {
+        data: [
+          {
+            id: 'a1',
+            guardrail_id: 'g1',
+            key_hash: 'k1',
+            key_name: 'Alpha',
+            key_label: null,
+            assigned_by: null,
+            created_at: null,
+          },
+        ],
+        totalCount: 3,
+      },
+    });
+
+    const result = await showAssignments();
+
+    await waitFor(() => expect(result.getByText('3 assigned')).toBeTruthy());
+    expect(result.queryByText('1 assigned')).toBeNull();
+    expect(result.getByText(/Showing 1 of 3 assigned/)).toBeTruthy();
   });
 });
 
 describe('reading the ZDR setting', () => {
-  it('seeds the toggle from the per-provider flags, not the deprecated master', async () => {
-    // `enforce_zdr` is absent here, and OpenAI is on. A master-seeded form
-    // would open showing "off" while the card beside it says "Enforced for
-    // OpenAI" — and saving would write that disagreement back to the account.
+  it('seeds each toggle from its own per-provider flag', async () => {
+    // OpenAI is on, Anthropic is explicitly off, the rest are unset. A
+    // master-seeded form could not represent this at all.
     const result = await openEditor();
-    expect(result.getByLabelText('Enforce zero data retention').props.value).toBe(false);
+    expect(result.getByTestId('zdr-openai').props.accessibilityState).toMatchObject({
+      checked: true,
+    });
+    expect(result.getByTestId('zdr-anthropic').props.accessibilityState).toMatchObject({
+      checked: false,
+    });
+    expect(result.getByTestId('zdr-google').props.accessibilityState).toMatchObject({
+      checked: false,
+    });
+    // The section is labelled by what it can actually promise.
+    expect(result.getByText('ZDR where supported')).toBeTruthy();
   });
 
-  it('shows the master as on only when every provider is enforced', async () => {
+  it('shows every provider on when all five flags are enforced', async () => {
     givenApi({
       fetchGuardrails: {
         data: [
@@ -108,14 +222,18 @@ describe('reading the ZDR setting', () => {
       },
     });
     const result = await openEditor();
-    expect(result.getByLabelText('Enforce zero data retention').props.value).toBe(true);
+    for (const testID of ['zdr-openai', 'zdr-anthropic', 'zdr-google', 'zdr-xai', 'zdr-other']) {
+      expect(result.getByTestId(testID).props.accessibilityState).toMatchObject({
+        checked: true,
+      });
+    }
   });
 });
 
 describe('saving a guardrail', () => {
-  it('does not send the deprecated master when the toggle was not touched', async () => {
-    // Sending it unconditionally overwrote every per-provider ZDR setting the
-    // account had configured, just to fix a name.
+  it('sends no ZDR field at all when no provider toggle was touched', async () => {
+    // Sending any of them unconditionally would overwrite the account's
+    // per-provider settings just to fix a name.
     const result = await openEditor();
     const name = result.getByLabelText('Guardrail name');
     await userEvent.clear(name);
@@ -123,42 +241,76 @@ describe('saving a guardrail', () => {
     await fireEvent.press(result.getByText('Save changes'));
 
     await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
-    expect(lastPatchBody()).not.toHaveProperty('enforce_zdr');
+    const body = lastPatchBody();
+    for (const field of ZDR_FIELDS) expect(body).not.toHaveProperty(field);
   });
 
-  it('sends the master when the user deliberately turns ZDR on', async () => {
+  it('sends only the changed per-provider field when one toggle moves', async () => {
     const result = await openEditor();
-    await setSwitch(result, 'Enforce zero data retention', true);
+    await fireEvent.press(result.getByTestId('zdr-openai'));
     await fireEvent.press(result.getByText('Save changes'));
 
     await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
-    expect(lastPatchBody()).toMatchObject({ enforce_zdr: true });
+    const body = lastPatchBody();
+    expect(body).toMatchObject({ enforce_zdr_openai: false });
+    // Never the master alongside a per-provider field, and never the
+    // providers the user did not touch.
+    expect(body).not.toHaveProperty('enforce_zdr');
+    expect(body).not.toHaveProperty('enforce_zdr_anthropic');
+    expect(body).not.toHaveProperty('enforce_zdr_google');
+    expect(body).not.toHaveProperty('enforce_zdr_xai');
+    expect(body).not.toHaveProperty('enforce_zdr_other');
   });
 
-  it('sends the master as false to turn ZDR off everywhere', async () => {
-    givenApi({
-      fetchGuardrails: {
-        data: [
-          {
-            ...GUARDRAIL,
-            enforce_zdr_openai: true,
-            enforce_zdr_anthropic: true,
-            enforce_zdr_google: true,
-            enforce_zdr_xai: true,
-            enforce_zdr_other: true,
-          },
-        ],
-        totalCount: 1,
-      },
+  it('sends only that field when a provider is turned on', async () => {
+    const result = await openEditor();
+    await fireEvent.press(result.getByTestId('zdr-anthropic'));
+    await fireEvent.press(result.getByText('Save changes'));
+
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    const body = lastPatchBody();
+    expect(body).toMatchObject({ enforce_zdr_anthropic: true });
+    expect(body).not.toHaveProperty('enforce_zdr');
+    expect(body).not.toHaveProperty('enforce_zdr_openai');
+  });
+
+  it('"set all providers" submits the changed fields, never the master', async () => {
+    const result = await openEditor();
+    await fireEvent.press(result.getByText('Set all providers'));
+    await fireEvent.press(result.getByText('Save changes'));
+
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    const body = lastPatchBody();
+    expect(body).not.toHaveProperty('enforce_zdr');
+    // OpenAI was already on, so it is unchanged and omitted; the other four
+    // flip on and travel as their own fields.
+    expect(body).not.toHaveProperty('enforce_zdr_openai');
+    expect(body).toMatchObject({
+      enforce_zdr_anthropic: true,
+      enforce_zdr_google: true,
+      enforce_zdr_xai: true,
+      enforce_zdr_other: true,
     });
+  });
+
+  it('omits include_byok_in_budgets until its toggle is touched', async () => {
     const result = await openEditor();
-    await setSwitch(result, 'Enforce zero data retention', false);
     await fireEvent.press(result.getByText('Save changes'));
 
     await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
-    // The whole point of a master write: `false` is the only way to clear all
-    // five, so the form must be able to express it.
-    expect(lastPatchBody()).toMatchObject({ enforce_zdr: false });
+    // Untouched preserves the server's value — including a null (unset)
+    // reading, which a boolean toggle must never silently overwrite.
+    expect(lastPatchBody()).not.toHaveProperty('include_byok_in_budgets');
+  });
+
+  it('sends include_byok_in_budgets once its toggle moves', async () => {
+    const result = await openEditor();
+    await fireEvent.press(result.getByTestId('include-byok-in-budgets'));
+    await fireEvent.press(result.getByText('Save changes'));
+
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    // Seeded true (the fixture counts BYOK spend), so one tap sends false.
+    expect(lastPatchBody()).toMatchObject({ include_byok_in_budgets: false });
   });
 });
 
@@ -170,6 +322,42 @@ describe('an empty data-region list', () => {
     await fireEvent.press(result.getByText('Save changes'));
     await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
     expect(lastPatchBody()).toMatchObject({ allowed_data_regions: null });
+  });
+
+  it('sends the regions picked on the chips', async () => {
+    const result = await openEditor();
+    await fireEvent.press(result.getByText('US'));
+    await fireEvent.press(result.getByText('Save changes'));
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    expect(lastPatchBody()).toMatchObject({ allowed_data_regions: ['us'] });
+  });
+});
+
+describe('editor fields', () => {
+  it('labels the description field for assistive technology', async () => {
+    const result = await openEditor();
+    expect(result.getByLabelText('Guardrail description')).toBeTruthy();
+  });
+
+  it('shows web-managed fields read-only, with the web-editor notice', async () => {
+    const result = await openEditor();
+    expect(result.getByText(/Allowed models/)).toBeTruthy();
+    expect(result.getByText('Managed on the web')).toBeTruthy();
+    expect(result.getByText('Open web editor')).toBeTruthy();
+  });
+
+  it('does not show the name error on a fresh create sheet until touched', async () => {
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
+    await fireEvent.press(nth(result.getAllByText('Create guardrail'), 0));
+    const name = await waitFor(() => result.getByLabelText('Guardrail name'), {
+      timeout: 5_000,
+    });
+    expect(result.queryByText('A guardrail needs a name.')).toBeNull();
+
+    await userEvent.type(name, 'x');
+    await userEvent.clear(name);
+    await waitFor(() => expect(result.getByText('A guardrail needs a name.')).toBeTruthy());
   });
 });
 
@@ -193,9 +381,205 @@ describe('a half-read assignment list', () => {
     expect(
       result.getAllByText('Nothing assigned. This guardrail is not restricting anything.')
     ).toHaveLength(1);
-    // And the half-read count is reported as unknown rather than as a number
-    // that quietly understates the reach of the policy.
-    expect(result.getByLabelText(/assignments unknown/)).toBeTruthy();
+    // The failed side's chip claims no count; the bulk-backed card summary
+    // (both bulk sides answered) still states its server count.
+    expect(result.getByText('Not read')).toBeTruthy();
+    expect(result.getByLabelText(/0 subjects/)).toBeTruthy();
+  });
+});
+
+describe('the create sheet', () => {
+  it('opens blank the second time, with no stale field or error', async () => {
+    // A failed first attempt leaves typed fields and an error behind. The
+    // second open must start clean — the old constant-key sheet reopened
+    // pre-filled with both.
+    givenApiFailure('createGuardrail', new Error('create exploded'));
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
+
+    await fireEvent.press(nth(result.getAllByText('Create guardrail'), 0));
+    const name = await waitFor(() => result.getByLabelText('Guardrail name'), {
+      timeout: 5_000,
+    });
+    await userEvent.type(name, 'Second policy');
+    const submitButtons = result.getAllByText('Create guardrail');
+    await fireEvent.press(nth(submitButtons, submitButtons.length - 1));
+    await waitFor(() => expect(result.getByText('create exploded')).toBeTruthy());
+
+    // Close without saving (dirty, so the discard confirm gates it), reopen.
+    await fireEvent.press(result.getByText('Cancel'));
+    await fireEvent.press(result.getByTestId('discard-changes'));
+
+    await fireEvent.press(nth(result.getAllByText('Create guardrail'), 0));
+    const reopenedName = await waitFor(() => result.getByLabelText('Guardrail name'), {
+      timeout: 5_000,
+    });
+    expect(reopenedName.props.value).toBe('');
+    expect(result.queryByText('create exploded')).toBeNull();
+  });
+});
+
+describe('dirty guard', () => {
+  it('asks before discarding edits, and resumes editing on request', async () => {
+    const result = await openEditor();
+    const name = result.getByLabelText('Guardrail name');
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Changed mind');
+
+    await fireEvent.press(result.getByText('Cancel'));
+    await waitFor(() => expect(result.getByText('Discard changes?')).toBeTruthy());
+    expect(mockedOpenrouter.updateGuardrail).not.toHaveBeenCalled();
+
+    // Keep editing resumes with the typed value intact.
+    await fireEvent.press(result.getByTestId('keep-editing'));
+    await waitFor(() => expect(result.queryByText('Discard changes?')).toBeNull());
+    expect(result.getByLabelText('Guardrail name').props.value).toBe('Changed mind');
+
+    // Discard closes; reopening the editor reseeds from the server record.
+    await fireEvent.press(result.getByText('Cancel'));
+    await fireEvent.press(result.getByTestId('discard-changes'));
+    await fireEvent.press(result.getByText('Production'));
+    const reopened = await waitFor(() => result.getByLabelText('Guardrail name'), {
+      timeout: 5_000,
+    });
+    expect(reopened.props.value).toBe('Production');
+  });
+
+  it('closes without asking when nothing changed', async () => {
+    const result = await openEditor();
+    await fireEvent.press(result.getByText('Cancel'));
+    expect(result.queryByText('Discard changes?')).toBeNull();
+  });
+});
+
+describe('unassigning a subject', () => {
+  it('requires an inline confirm naming the subject before mutating', async () => {
+    givenApi({
+      fetchGuardrailKeyAssignments: {
+        data: [
+          {
+            id: 'a1',
+            guardrail_id: 'g1',
+            key_hash: 'k1',
+            key_name: 'Alpha',
+            key_label: null,
+            assigned_by: null,
+            created_at: null,
+          },
+        ],
+        totalCount: 1,
+      },
+      fetchApiKeys: [{ hash: 'k1', name: 'Alpha', label: null }],
+    });
+
+    const result = await showAssignments();
+    await waitFor(() => result.getByText('Alpha'), { timeout: 5_000 });
+
+    // First tap only arms the confirmation — removing a subject instantly
+    // un-restricts it, so one mistapped ghost button must not be enough.
+    await fireEvent.press(result.getByTestId('unassign-k1'));
+    expect(mockedOpenrouter.unassignKeysFromGuardrail).not.toHaveBeenCalled();
+    expect(result.getByText(/Stop governing Alpha\?/)).toBeTruthy();
+    expect(result.getByText(/no longer be restricted by Production/)).toBeTruthy();
+
+    // Keep stands the removal down, still without mutating.
+    await fireEvent.press(result.getByTestId('keep-k1'));
+    await waitFor(() => expect(result.queryByText(/Stop governing Alpha\?/)).toBeNull());
+    expect(mockedOpenrouter.unassignKeysFromGuardrail).not.toHaveBeenCalled();
+
+    // Re-arm and confirm: now the mutation fires for exactly that subject.
+    await fireEvent.press(result.getByTestId('unassign-k1'));
+    await fireEvent.press(result.getByTestId('confirm-unassign-k1'));
+    await waitFor(() =>
+      expect(mockedOpenrouter.unassignKeysFromGuardrail).toHaveBeenCalledWith('g1', ['k1'])
+    );
+  });
+});
+
+describe('the assignment picker', () => {
+  const TWO_KEYS = [
+    { hash: 'k1', name: 'Alpha', label: null },
+    { hash: 'k2', name: 'Beta', label: null },
+  ];
+
+  it('keeps the picker and the selection when the assign fails', async () => {
+    givenApi({ fetchApiKeys: TWO_KEYS });
+    givenApiFailure('assignKeysToGuardrail', new Error('assign exploded'));
+
+    const result = await showAssignments();
+    await waitFor(() => result.getByText('Assign keys'), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Assign keys'));
+    await fireEvent.press(result.getByText('Alpha'));
+    await fireEvent.press(result.getByText('Assign 1'));
+
+    // The error renders inside the still-open picker, picks intact — not
+    // discarded-and-closed with the failure buried at the section's foot.
+    await waitFor(() => expect(result.getByText('assign exploded')).toBeTruthy());
+    expect(result.getByText('Assign 1')).toBeTruthy();
+    expect(result.getByText('Alpha')).toBeTruthy();
+  });
+
+  it('closes on success and shows the subject by name, not hash', async () => {
+    givenApi({ fetchApiKeys: TWO_KEYS });
+    // First detail read: nothing assigned. The post-assign refetch echoes
+    // the server row, with its name — as it would against the real API.
+    (mockedOpenrouter.fetchGuardrailKeyAssignments as jest.Mock)
+      .mockResolvedValueOnce({ data: [], totalCount: 0 })
+      .mockResolvedValue({
+        data: [
+          {
+            id: 'a1',
+            guardrail_id: 'g1',
+            key_hash: 'k1',
+            key_name: 'Alpha',
+            key_label: null,
+            assigned_by: null,
+            created_at: null,
+          },
+        ],
+        totalCount: 1,
+      });
+
+    const result = await showAssignments();
+    await waitFor(() => result.getByText('Assign keys'), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Assign keys'));
+    await fireEvent.press(result.getByText('Alpha'));
+    await fireEvent.press(result.getByText('Assign 1'));
+
+    await waitFor(() =>
+      expect(mockedOpenrouter.assignKeysToGuardrail).toHaveBeenCalledWith('g1', ['k1'])
+    );
+    // Picker closed (its Assign action is gone, the opener is back) and the
+    // optimistic row reads "Alpha" — never the raw hash it was picked by.
+    await waitFor(() => expect(result.queryByText('Assign 1')).toBeNull());
+    expect(result.getByText('Assign keys')).toBeTruthy();
+    expect(result.getByText('Alpha')).toBeTruthy();
+    expect(result.queryByText('k1')).toBeNull();
+  });
+
+  it('caps the initial render, reveals more on request, and searches by label', async () => {
+    const manyKeys = Array.from({ length: 25 }, (_, i) => ({
+      hash: `k${i}`,
+      name: `Key ${i}`,
+      label: null,
+    }));
+    givenApi({ fetchApiKeys: manyKeys });
+
+    const result = await showAssignments();
+    await waitFor(() => result.getByText('Assign keys'), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Assign keys'));
+
+    // First page only: the 21st candidate is not mounted until asked for.
+    await waitFor(() => expect(result.getByText('Key 0')).toBeTruthy());
+    expect(result.queryByText('Key 20')).toBeNull();
+    await fireEvent.press(result.getByText(/Show more candidates \(5 more\)/));
+    await waitFor(() => expect(result.getByText('Key 24')).toBeTruthy());
+
+    // Search narrows by label immediately.
+    const search = result.getByLabelText('Search keys');
+    await userEvent.type(search, 'Key 24');
+    await waitFor(() => expect(result.queryByText('Key 0')).toBeNull());
+    expect(result.getByText('Key 24')).toBeTruthy();
   });
 });
 
@@ -216,14 +600,6 @@ describe('a regular key', () => {
  * — in which the list is empty for a reason that is not "there is none".
  */
 describe('what a guardrail governs', () => {
-  /** Expands the one card on the screen, where the assignment lists live. */
-  async function showAssignments() {
-    const result = await renderScreen(<GuardrailsScreen />);
-    await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
-    await fireEvent.press(result.getByText('Show what this governs'));
-    return result;
-  }
-
   it('does not call the policy empty while the assignments are still loading', async () => {
     const deferred: { resolve?: (value: unknown) => void } = {};
     const pending = () =>

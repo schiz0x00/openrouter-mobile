@@ -19,12 +19,20 @@
  * also pin the shape the hook parses.
  */
 
-import { fireEvent } from '@testing-library/react-native';
+import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
+import { Modal } from 'react-native';
 
 import ByokScreen from '../byok';
 import { ApiError } from '../../lib/api/errors';
-import { givenApi, givenApiFailure, renderScreen, resetApi, waitFor } from '../../testing/screen';
+import {
+  givenApi,
+  givenApiFailure,
+  mockedOpenrouter,
+  renderScreen,
+  resetApi,
+  waitFor,
+} from '../../testing/screen';
 
 /** An unremarkable credential: no allowlists, so it is unrestricted. */
 const OPENAI = {
@@ -54,6 +62,19 @@ const ANTHROPIC = {
   sort_order: 2,
 };
 
+/** A credential restricted on every axis that matters to the row label. */
+const RESTRICTED = {
+  ...OPENAI,
+  allowed_models: ['openai/gpt-5', 'anthropic/claude-sonnet-4'],
+  allowed_api_key_hashes: ['a1b2…'],
+  allowed_user_ids: null,
+};
+
+const PROVIDER_CATALOGUE = [
+  { slug: 'openai', name: 'OpenAI' },
+  { slug: 'anthropic', name: 'Anthropic' },
+];
+
 beforeEach(() => {
   resetApi();
   givenApi({
@@ -78,6 +99,59 @@ async function pressDelete(result: { getAllByText: (text: string) => unknown[] }
   await fireEvent.press(button as Parameters<typeof fireEvent.press>[0]);
 }
 
+type ScreenResult = Awaited<ReturnType<typeof renderScreen>>;
+
+/** Opens the create sheet and lands on the credential form for OpenAI. */
+async function openCreateForm(result: ScreenResult) {
+  await fireEvent.press(result.getByText('Add a credential'));
+  await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+  await fireEvent.press(result.getByText('OpenAI'));
+  await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
+}
+
+async function typeSecret(result: ScreenResult, secret = 'sk-proj-test') {
+  await fireEvent.changeText(result.getByTestId('byok-secret'), secret);
+}
+
+type TreeNode = { props?: Record<string, unknown>; children?: unknown[]; type?: unknown };
+
+/** Depth-first walk of the test-renderer tree (the removed findAllByType API). */
+function walk(node: unknown, visit: (node: TreeNode) => void): void {
+  if (!node || typeof node !== 'object') return;
+  const current = node as TreeNode;
+  visit(current);
+  (Array.isArray(current.children) ? current.children : []).forEach((child) => walk(child, visit));
+}
+
+/** Simulates Android hardware back on whichever sheet Modal is visible. */
+async function pressHardwareBack(result: ScreenResult) {
+  let onRequestClose: (() => void) | undefined;
+  walk(result.root, (node) => {
+    if (onRequestClose || !node.props) return;
+    const candidate = node.props.onRequestClose;
+    if (
+      typeof candidate === 'function' &&
+      (node.type === Modal || node.props.testID === 'byok-create-sheet')
+    ) {
+      onRequestClose = candidate as () => void;
+    }
+  });
+  if (!onRequestClose) throw new Error('No visible Modal to send hardware back to');
+  const handler: () => void = onRequestClose;
+  await act(async () => {
+    handler();
+  });
+}
+
+function submitDisabled(result: ScreenResult): boolean {
+  const state = (
+    result.getByLabelText('Add credential').props as {
+      accessibilityState?: { disabled?: boolean };
+    }
+  ).accessibilityState;
+  return state?.disabled === true;
+}
+
 describe('an account whose credentials page is short', () => {
   it('reports the page against the total the route returned', async () => {
     // 40 is what the account has; the page is not the account, and a header
@@ -86,7 +160,11 @@ describe('an account whose credentials page is short', () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 40 } });
     const result = await renderScreen(<ByokScreen />);
 
-    await waitFor(() => expect(result.getByText(/1 of 40 credentials/)).toBeTruthy());
+    // Anchored to the header line: the shortfall Notice ("Showing 1 of 40
+    // credentials") also matches the unanchored pattern and there are two.
+    await waitFor(() => expect(result.getByText(/^1 of 40 credentials ·/)).toBeTruthy());
+    expect(result.getByText('Showing 1 of 40 credentials')).toBeTruthy();
+    expect(result.getByText('Load more credentials')).toBeTruthy();
   });
 
   it('counts the page when the page is the account', async () => {
@@ -154,5 +232,242 @@ describe('a regular key', () => {
     await waitFor(() =>
       expect(result.getByText('Bring-your-own-key needs a Management key')).toBeTruthy()
     );
+  });
+});
+
+describe('a toggle the server refuses', () => {
+  it('surfaces the rollback instead of silently flipping the row back', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      updateByokCredential: { ...OPENAI, disabled: true },
+    });
+    givenApiFailure(
+      'updateByokCredential',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Disable'));
+
+    // The optimistic flip rolls back, and the failure is said out loud above
+    // the list — a Disable that silently undoes itself on a leaked provider
+    // key reads as a dead tap.
+    await waitFor(() => expect(result.getByText("Couldn't change this credential")).toBeTruthy());
+    expect(
+      result.getByText(/OpenRouter returned a server error\. The credential was restored/)
+    ).toBeTruthy();
+    expect(result.getByText('Disable')).toBeTruthy();
+    expect(result.queryByText('Enable')).toBeNull();
+
+    // Retry replays the same toggle (still failing here), and a fresh toggle
+    // attempt clears the stale error instead of leaving it above the list.
+    await fireEvent.press(result.getByLabelText('Retry'));
+    await waitFor(() =>
+      expect(
+        (mockedOpenrouter.updateByokCredential as jest.Mock).mock.calls.length
+      ).toBeGreaterThanOrEqual(2)
+    );
+    givenApi({ updateByokCredential: { ...OPENAI, disabled: true } });
+    await fireEvent.press(result.getByText('Disable'));
+    await waitFor(() => expect(result.queryByText("Couldn't change this credential")).toBeNull());
+  });
+
+  it('scopes the busy state to the credential being toggled', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
+    let resolveUpdate: (value: unknown) => void = () => {};
+    (mockedOpenrouter.updateByokCredential as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveUpdate = resolve as (value: unknown) => void;
+        })
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+
+    await fireEvent.press(result.getAllByText('Disable')[0] as never);
+
+    const stateOf = (label: string) =>
+      (result.getByLabelText(label).props as { accessibilityState?: { disabled?: boolean } })
+        .accessibilityState?.disabled;
+    // While the first toggle is in flight its row has flipped optimistically
+    // to "Enable" and is the busy one; the second row stays enabled.
+    await waitFor(() => expect(stateOf('Enable')).toBe(true));
+    expect(stateOf('Disable')).toBe(false);
+
+    await act(async () => {
+      resolveUpdate({ ...OPENAI, disabled: true });
+    });
+    // Settled: the refetched fixture has both rows enabled again (both read
+    // "Disable" and neither is busy).
+    await waitFor(() => expect(result.getAllByLabelText('Disable')).toHaveLength(2));
+    expect(result.queryByLabelText('Enable')).toBeNull();
+    for (const node of result.getAllByLabelText('Disable')) {
+      expect(
+        (node.props as { accessibilityState?: { disabled?: boolean } }).accessibilityState?.disabled
+      ).toBe(false);
+    }
+  });
+});
+
+describe('creating a credential', () => {
+  it('warns before submit that the new credential has no allowlists', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      createByokCredential: OPENAI,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await openCreateForm(result);
+
+    // Present on the final step, above the actions, before anything is sent.
+    expect(result.getByText('No allowlists on this credential')).toBeTruthy();
+    expect(
+      result.getByText(
+        /created with no allowlists — any key on this account can use it for any model/
+      )
+    ).toBeTruthy();
+    expect(result.getByText('Set allowlists at openrouter.ai/settings/integrations')).toBeTruthy();
+
+    await typeSecret(result);
+    expect(submitDisabled(result)).toBe(false);
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+    expect((mockedOpenrouter.createByokCredential as jest.Mock).mock.calls[0][0]).toMatchObject({
+      provider: 'openai',
+      key: 'sk-proj-test',
+    });
+  });
+
+  it('never claims "no workspaces" while workspaces are still loading', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(() => new Promise(() => {}));
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await openCreateForm(result);
+    await typeSecret(result);
+
+    expect(result.getByText('Reading workspaces…')).toBeTruthy();
+    expect(result.queryByText(/This account has no workspaces/)).toBeNull();
+    expect(submitDisabled(result)).toBe(true);
+  });
+
+  it('blocks submit with a retry when workspaces fail to load', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    givenApiFailure(
+      'fetchWorkspaces',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await openCreateForm(result);
+    await typeSecret(result);
+
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+    expect(result.queryByText(/This account has no workspaces/)).toBeNull();
+    expect(submitDisabled(result)).toBe(true);
+  });
+
+  it('confirms discarding a typed key, and hardware back steps back first', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await openCreateForm(result);
+    await typeSecret(result);
+
+    // Scrim tap on a dirty form confirms instead of discarding the pasted key.
+    // The scrim is hidden from assistive technology by design, so the query
+    // has to opt into hidden elements to reach it.
+    await fireEvent.press(
+      result.getByTestId('byok-create-sheet-scrim', { includeHiddenElements: true })
+    );
+    await waitFor(() =>
+      expect(result.getByText('Discard changes to this credential?')).toBeTruthy()
+    );
+    await fireEvent.press(result.getByText('Keep editing'));
+    await waitFor(() =>
+      expect(result.queryByText('Discard changes to this credential?')).toBeNull()
+    );
+    expect((result.getByTestId('byok-secret').props as { value?: string }).value).toBe(
+      'sk-proj-test'
+    );
+
+    // Hardware back on the form step returns to the provider picker with the
+    // typed key retained; a second back (through the picker) asks to discard.
+    await pressHardwareBack(result);
+    await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+    await fireEvent.press(result.getByText('OpenAI'));
+    await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
+    expect((result.getByTestId('byok-secret').props as { value?: string }).value).toBe(
+      'sk-proj-test'
+    );
+
+    await pressHardwareBack(result);
+    await pressHardwareBack(result);
+    await waitFor(() =>
+      expect(result.getByText('Discard changes to this credential?')).toBeTruthy()
+    );
+    await fireEvent.press(result.getByText('Discard changes'));
+    await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+  });
+});
+
+describe('a restricted credential row', () => {
+  it('puts the allowlist lines in the row accessibility label', async () => {
+    givenApi({ fetchByokCredentials: { data: [RESTRICTED], totalCount: 1 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    // The visible restriction text sits inside the grouped identity node, so
+    // it must be in the label or a screen-reader user can never reach it.
+    expect(result.getByLabelText(/Models: 2 allowed/)).toBeTruthy();
+    expect(
+      result.getByLabelText(/allowed models: openai\/gpt-5, anthropic\/claude-sonnet-4/)
+    ).toBeTruthy();
+    expect(result.getByLabelText(/added /)).toBeTruthy();
+  });
+});
+
+describe('loading more pages', () => {
+  it('appends the next page and only then drops the shortfall qualification', async () => {
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) =>
+        params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    expect(result.getByText('Showing 1 of 2 credentials')).toBeTruthy();
+    expect(result.queryByText('CI runner')).toBeNull();
+
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+
+    expect(result.queryByText('Showing 1 of 2 credentials')).toBeNull();
+    expect(result.getByText('2 credentials · 2 providers · 2 unrestricted')).toBeTruthy();
+    const calls = (mockedOpenrouter.fetchByokCredentials as jest.Mock).mock.calls;
+    expect(
+      calls.some(
+        (call) =>
+          (call[0] as { offset?: number; limit?: number } | undefined)?.offset === 1 &&
+          (call[0] as { limit?: number } | undefined)?.limit === 25
+      )
+    ).toBe(true);
   });
 });

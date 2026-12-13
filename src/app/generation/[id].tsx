@@ -774,9 +774,13 @@ function GenerationBody({
         <Text variant="overline" tone="tertiary">
           Model
         </Text>
-        <Text variant="title1" style={{ marginTop: theme.spacing.xs }} selectable>
-          {text(g.model, 'Model not reported')}
-        </Text>
+        {/*
+         * No in-body model-name heading: the in-file stack title already
+         * carries the model name, so a title1 here repeated the screen's
+         * one heading (org-screens#19 / visual#43, same resolution as
+         * model/[id]). The generation id below stays the selectable,
+         * copyable identity in the card.
+         */}
 
         <View style={styles.chips}>
           <Chip label={text(g.provider_name, 'No provider')} tone="accent" />

@@ -32,16 +32,8 @@
  * than allowed to fail with a 403.
  */
 
-import React, { useCallback, useMemo, useState } from 'react';
-import {
-  Linking,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  TextInput,
-  View,
-} from 'react-native';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { Linking, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useQuery } from '@tanstack/react-query';
 
 import { Icon } from '../components/ui/Icon';
@@ -49,9 +41,10 @@ import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
   Chip,
+  Disclosure,
   EmptyState,
   ErrorState,
-  IconButton,
+  InlineLink,
   ListRow,
   Notice,
   Screen,
@@ -59,9 +52,12 @@ import {
   SectionHeader,
   Segmented,
   Sheet,
+  Skeleton,
   SkeletonList,
   Surface,
   Text,
+  TextField,
+  ToggleRow,
 } from '../components/ui';
 import {
   useByokCredentials,
@@ -70,13 +66,12 @@ import {
   useUpdateByokCredential,
   useWorkspaces,
 } from '../hooks/queries';
-import { fetchProviders } from '../lib/api/openrouter';
-import type { ApiError } from '../lib/api/errors';
+import { fetchByokCredentials, fetchProviders } from '../lib/api/openrouter';
+import { toApiError, type ApiError } from '../lib/api/errors';
 import type { ByokCredential, Provider } from '../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
 import { useCan, useCredentialTier } from '../state/credential';
 import { haptics, useTheme } from '../theme/ThemeProvider';
-import type { Theme } from '../theme/tokens';
 
 /**
  * BYOK credentials are managed in the web UI. Not in `capabilities.ts` because
@@ -84,6 +79,15 @@ import type { Theme } from '../theme/tokens';
  * BYOK guide and the endpoint comment on `deleteByokCredential`.
  */
 const BYOK_SETTINGS_URL = 'https://openrouter.ai/settings/integrations';
+
+/**
+ * One Load-more page. The first page comes from `useByokCredentials` (the
+ * server's own page size); later pages are fetched at this size by offset
+ * until the server-reported `totalCount` is covered, so the counts, the
+ * unrestricted warning and the provider filter always describe the fetched
+ * set — and say so ("of those shown") while the set is short.
+ */
+const BYOK_PAGE_SIZE = 25;
 
 /* ------------------------------------------------------------- providers -- */
 
@@ -273,131 +277,6 @@ function FilterPill({
   );
 }
 
-/* ----------------------------------------------------------- toggle row -- */
-
-/**
- * A boolean behavioural flag, rendered as a switch-shaped control. The whole
- * 44pt row is the target rather than the pill alone, because these labels are
- * sentences and the sentence is the thing being read.
- */
-function FlagToggle({
-  label,
-  hint,
-  value,
-  onChange,
-}: {
-  label: string;
-  hint: string;
-  value: boolean;
-  onChange: (next: boolean) => void;
-}) {
-  const theme = useTheme();
-  return (
-    <Pressable
-      onPress={() => {
-        void haptics.selection();
-        onChange(!value);
-      }}
-      accessibilityRole="switch"
-      accessibilityLabel={label}
-      accessibilityHint={hint}
-      accessibilityState={{ checked: value }}
-      style={({ pressed }) => [
-        styles.toggleRow,
-        {
-          minHeight: 44,
-          gap: theme.spacing.md,
-          borderRadius: theme.radius.sm,
-          backgroundColor: pressed ? theme.colors.surfacePressed : 'transparent',
-        },
-      ]}
-    >
-      <View style={styles.toggleText}>
-        <Text variant="body">{label}</Text>
-        <Text variant="caption" tone="tertiary">
-          {hint}
-        </Text>
-      </View>
-      <View
-        style={[
-          styles.switchTrack,
-          {
-            width: 46,
-            height: 28,
-            borderRadius: 14,
-            backgroundColor: value ? theme.colors.accent : theme.colors.surfaceSunken,
-            borderColor: value ? theme.colors.accent : theme.colors.border,
-          },
-        ]}
-        accessibilityElementsHidden
-        importantForAccessibility="no-hide-descendants"
-      >
-        <View
-          style={[
-            styles.switchThumb,
-            {
-              width: 22,
-              height: 22,
-              borderRadius: 11,
-              backgroundColor: value ? theme.colors.onAccent : theme.colors.textTertiary,
-              alignSelf: value ? 'flex-end' : 'flex-start',
-            },
-          ]}
-        />
-      </View>
-    </Pressable>
-  );
-}
-
-/* --------------------------------------------------------------- sheet -- */
-
-/* --------------------------------------------------------------- field -- */
-
-function Field({
-  label,
-  hint,
-  error,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  error?: string | null;
-  children: React.ReactNode;
-}) {
-  const theme = useTheme();
-  return (
-    <View style={{ gap: theme.spacing.xs }}>
-      <Text variant="overline" tone="tertiary">
-        {label}
-      </Text>
-      {children}
-      {error ? (
-        <Text variant="caption" tone="danger">
-          {error}
-        </Text>
-      ) : hint ? (
-        <Text variant="caption" tone="tertiary">
-          {hint}
-        </Text>
-      ) : null}
-    </View>
-  );
-}
-
-function inputChrome(theme: Theme) {
-  return {
-    minHeight: 48,
-    borderRadius: theme.radius.sm,
-    borderWidth: theme.hairline,
-    borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surfaceSunken,
-    paddingHorizontal: theme.spacing.md,
-    paddingVertical: theme.spacing.sm,
-    color: theme.colors.text,
-    fontSize: theme.type.body.fontSize,
-  } as const;
-}
-
 /* ------------------------------------------------------- create sheet -- */
 
 const SCOPE_OPTIONS = [
@@ -452,6 +331,7 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
   const [step, setStep] = useState<'provider' | 'form'>('provider');
   const [search, setSearch] = useState('');
   const [form, setForm] = useState<CreateState>(EMPTY_CREATE);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   const providerNames = useProviderNames(visible);
 
@@ -471,6 +351,7 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
     setStep('provider');
     setSearch('');
     setForm(EMPTY_CREATE);
+    setConfirmDiscard(false);
     // The raw provider key lives in exactly two places: this component's state
     // and TanStack Query's `mutation.variables`. `POST /byok` is the one POST
     // in this app whose *request* rather than its response carries the secret,
@@ -482,14 +363,55 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
     create.reset();
   }, [create]);
 
+  /**
+   * Dirty means the user has typed something whose re-entry costs them:
+   * the pasted provider key above all, plus the name, the behaviour flags
+   * and the scope choice. Merely having picked a provider (or typed a
+   * search) is not dirty — closing then loses nothing they put in.
+   */
+  const isDirty =
+    form.secret !== '' ||
+    form.name !== '' ||
+    form.isFallback ||
+    form.isRequired ||
+    form.isByokOnly ||
+    form.scope !== 'global' ||
+    form.workspaceId !== null;
+
+  const forceClose = useCallback(() => {
+    reset();
+    onClose();
+  }, [onClose, reset]);
+
   const handleClose = useCallback(() => {
     // Same rule as the account-key sheet: a create in flight cannot be
     // abandoned, because the server-side credential would exist with nobody
     // holding a copy of its name in this app.
     if (create.isPending) return;
-    reset();
-    onClose();
-  }, [create, onClose, reset]);
+    // Scrim, X and Cancel all land here. A typed provider key is painful to
+    // re-acquire, so a dirty close confirms first instead of silently
+    // discarding it.
+    if (isDirty) {
+      setConfirmDiscard(true);
+      return;
+    }
+    forceClose();
+  }, [create.isPending, forceClose, isDirty]);
+
+  /**
+   * Hardware/predictive back (Sheet's `onBackRequest`, distinct from the
+   * scrim/X close above): on the form step it steps back to the provider
+   * picker with the typed form retained; on the picker step it closes —
+   * through the same discard confirmation when the retained form is dirty.
+   */
+  const handleBackRequest = useCallback(() => {
+    if (create.isPending) return;
+    if (step === 'form') {
+      setStep('provider');
+      return;
+    }
+    handleClose();
+  }, [create.isPending, handleClose, step]);
 
   const chooseProvider = useCallback((slug: string) => {
     setForm((current) => ({ ...current, provider: slug }));
@@ -507,7 +429,22 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
   const trimmedSecret = form.secret.trim();
   const secretError =
     form.secret.length > 0 && trimmedSecret === '' ? 'A key cannot be only whitespace.' : null;
-  const canSubmit = form.provider != null && trimmedSecret.length > 0 && !create.isPending;
+
+  /**
+   * The workspace-scope field's three honest states. "Still loading" and
+   * "failed to load" must never read as the verified fact "this account has
+   * no workspaces" (which silently submits a global credential), so pending
+   * shows a skeleton and a blocked submit, and error shows a retry with the
+   * submit blocked — mirroring the workspaces screen's capsKnown pattern.
+   * Only a settled, empty list earns the no-workspaces copy.
+   */
+  const workspaceRows = workspaces.data;
+  const workspacesPending = workspaceRows === undefined && !workspaces.isError;
+  const workspacesFailed = workspaceRows === undefined && workspaces.isError;
+  const scopeBlocked = workspacesPending || workspacesFailed;
+
+  const canSubmit =
+    form.provider != null && trimmedSecret.length > 0 && !create.isPending && !scopeBlocked;
   const needsWorkspace = form.scope === 'workspace' && form.workspaceId == null;
   const workspaceError = needsWorkspace
     ? 'Choose the workspace this credential is scoped to.'
@@ -543,7 +480,9 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
   return (
     <Sheet
       visible={visible}
+      testID="byok-create-sheet"
       onRequestClose={handleClose}
+      onBackRequest={handleBackRequest}
       dismissible={!create.isPending}
       title={step === 'provider' ? 'Choose a provider' : 'Add a provider credential'}
       subtitle={
@@ -552,23 +491,46 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
           : 'OpenRouter, via this Management key'
       }
     >
+      {confirmDiscard ? (
+        <View style={{ gap: theme.spacing.md }}>
+          <Notice
+            tone="warning"
+            title="Discard changes to this credential?"
+            body="The provider key and details you entered will be lost. You would have to paste the key in again."
+          />
+          <View style={styles.sheetActions}>
+            <Button
+              label="Keep editing"
+              variant="secondary"
+              onPress={() => setConfirmDiscard(false)}
+              disabled={create.isPending}
+              style={styles.sheetButton}
+            />
+            <Button
+              label="Discard changes"
+              variant="destructive"
+              filledDanger
+              onPress={forceClose}
+              disabled={create.isPending}
+              style={styles.sheetButton}
+            />
+          </View>
+        </View>
+      ) : null}
       {step === 'provider' ? (
         <View style={{ gap: theme.spacing.md }}>
-          <Field label="Search" hint="Matches provider names and slugs.">
-            <TextInput
-              value={search}
-              onChangeText={setSearch}
-              placeholder="OpenAI, Anthropic, Google…"
-              placeholderTextColor={theme.colors.textTertiary}
-              autoCapitalize="none"
-              autoCorrect={false}
-              autoComplete="off"
-              spellCheck={false}
-              returnKeyType="search"
-              accessibilityLabel="Search providers"
-              style={inputChrome(theme)}
-            />
-          </Field>
+          <TextField
+            variant="search"
+            label="Search"
+            hint="Matches provider names and slugs."
+            value={search}
+            onChangeText={setSearch}
+            onClear={() => setSearch('')}
+            clearAccessibilityLabel="Clear provider search"
+            placeholder="OpenAI, Anthropic, Google…"
+            returnKeyType="search"
+            accessibilityLabel="Search providers"
+          />
 
           {providers.isPending ? <SkeletonList rows={5} /> : null}
 
@@ -618,7 +580,10 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
             body="OpenRouter encrypts it at rest and never returns it again — not on this request, not on any later one. There is nothing to copy and nothing to reveal: this app can only ever show a masked snippet of the key. If you lose the key, delete the credential and add it again with a new one."
           />
 
-          <Field label="Provider">
+          <View style={{ gap: theme.spacing.xs }}>
+            <Text variant="overline" tone="tertiary">
+              Provider
+            </Text>
             <Pressable
               onPress={backToProviders}
               accessibilityRole="button"
@@ -644,77 +609,59 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
                 {form.provider} · tap to change
               </Text>
             </Pressable>
-          </Field>
+          </View>
 
-          <Field
+          <TextField
+            testID="byok-secret"
             label="Provider key"
             hint="Paste the key from the provider's own dashboard. This app does not store it."
             error={secretError}
-          >
-            <View style={styles.secretRow}>
-              <TextInput
-                value={form.secret}
-                onChangeText={setSecret}
-                editable={!create.isPending}
-                secureTextEntry={!form.reveal}
-                placeholder="The provider's API key"
-                placeholderTextColor={theme.colors.textTertiary}
-                autoCapitalize="none"
-                autoCorrect={false}
-                autoComplete="off"
-                importantForAutofill="no"
-                spellCheck={false}
-                // "none" rather than the absence of a value: RN falls back to
-                // `textContentType`'s mapping when `autoComplete` is unset, and
-                // offering to write a provider key into the iCloud Keychain is
-                // the one copy-outside-the-app this app's copy denies exists.
-                textContentType="none"
-                accessibilityLabel="The provider's API key"
-                accessibilityHint="Hidden. Activate the show or hide button to read it back before you submit."
-                style={[
-                  inputChrome(theme),
-                  {
-                    flex: 1,
-                    fontFamily: Platform.select({ ios: 'Menlo', default: 'monospace' }),
-                  },
-                ]}
-              />
-              <IconButton
-                label={form.reveal ? 'Hide the provider key' : 'Show the provider key'}
-                onPress={() => setForm((current) => ({ ...current, reveal: !current.reveal }))}
-              >
-                <Icon name={form.reveal ? 'lock' : 'key'} size={18} />
-              </IconButton>
-            </View>
-          </Field>
+            mono
+            inputFontSize={16}
+            value={form.secret}
+            onChangeText={setSecret}
+            editable={!create.isPending}
+            secure={!form.reveal}
+            onSecureToggle={() => setForm((current) => ({ ...current, reveal: !current.reveal }))}
+            secureToggleLabel={form.reveal ? 'Hide the provider key' : 'Show the provider key'}
+            placeholder="The provider's API key"
+            autoComplete="off"
+            accessibilityLabel="The provider's API key"
+          />
 
-          <Field label="Name" hint="Optional. Helps you tell two keys for the same provider apart.">
-            <TextInput
-              value={form.name}
-              onChangeText={(name) => setForm((current) => ({ ...current, name }))}
-              placeholder="Work laptop, personal, CI…"
-              placeholderTextColor={theme.colors.textTertiary}
-              autoCapitalize="words"
-              autoCorrect={false}
-              returnKeyType="done"
-              editable={!create.isPending}
-              accessibilityLabel="Name for this credential"
-              accessibilityHint="A short description of where this key is used"
-              style={inputChrome(theme)}
-            />
-          </Field>
+          <TextField
+            label="Name"
+            hint="Optional. Helps you tell two keys for the same provider apart."
+            value={form.name}
+            onChangeText={(name) => setForm((current) => ({ ...current, name }))}
+            placeholder="Work laptop, personal, CI…"
+            returnKeyType="done"
+            editable={!create.isPending}
+            accessibilityLabel="Name for this credential"
+          />
 
-          <Field
-            label="Workspace scope"
-            hint={
-              workspaces.data && workspaces.data.length > 0
-                ? 'Global means every workspace on the account can use this key.'
-                : 'This account has no workspaces, so a credential here is always global.'
-            }
-            error={workspaceError}
-          >
-            {workspaces.data && workspaces.data.length > 0 ? (
+          <View style={{ gap: theme.spacing.xs }}>
+            <Text variant="overline" tone="tertiary">
+              Workspace scope
+            </Text>
+            {workspacesPending ? (
               <>
+                <Text variant="caption" tone="tertiary">
+                  Reading workspaces…
+                </Text>
+                <Skeleton height={48} radius={theme.radius.sm} />
+              </>
+            ) : workspacesFailed ? (
+              <ErrorState
+                error={workspaces.error as ApiError}
+                onRetry={() => void workspaces.refetch()}
+                compact
+              />
+            ) : workspaceRows && workspaceRows.length > 0 ? (
+              <>
+                <Text variant="caption" tone="tertiary">
+                  Global means every workspace on the account can use this key.
+                </Text>
                 <Segmented
                   options={SCOPE_OPTIONS}
                   value={form.scope}
@@ -725,7 +672,7 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
                 />
                 {form.scope === 'workspace' ? (
                   <Surface level="sunken" style={{ marginTop: theme.spacing.sm }}>
-                    {(workspaces.data ?? []).map((workspace, index) => {
+                    {workspaceRows.map((workspace, index) => {
                       const selected = form.workspaceId === workspace.id;
                       return (
                         <ListRow
@@ -752,30 +699,54 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
                   </Surface>
                 ) : null}
               </>
+            ) : (
+              <Text variant="caption" tone="tertiary">
+                This account has no workspaces, so a credential here is always global.
+              </Text>
+            )}
+            {workspaceError && !scopeBlocked ? (
+              <Text variant="caption" tone="danger">
+                {workspaceError}
+              </Text>
             ) : null}
-          </Field>
+          </View>
 
           <View style={{ gap: theme.spacing.xs }}>
             <Text variant="overline" tone="tertiary">
               Behaviour
             </Text>
-            <FlagToggle
+            <ToggleRow
               label="Fallback"
-              hint="Only tried after the other credentials for this provider are exhausted."
+              detail="Only tried after the other credentials for this provider are exhausted."
               value={form.isFallback}
-              onChange={(isFallback) => setForm((current) => ({ ...current, isFallback }))}
+              onToggle={(isFallback) => setForm((current) => ({ ...current, isFallback }))}
             />
-            <FlagToggle
+            <ToggleRow
               label="Required"
-              hint="Requests must use this provider's key rather than fall back to OpenRouter credit."
+              detail="Requests must use this provider's key rather than fall back to OpenRouter credit."
               value={form.isRequired}
-              onChange={(isRequired) => setForm((current) => ({ ...current, isRequired }))}
+              onToggle={(isRequired) => setForm((current) => ({ ...current, isRequired }))}
             />
-            <FlagToggle
+            <ToggleRow
               label="BYOK only"
-              hint="This provider serves only requests backed by your own key."
+              detail="This provider serves only requests backed by your own key."
               value={form.isByokOnly}
-              onChange={(isByokOnly) => setForm((current) => ({ ...current, isByokOnly }))}
+              onToggle={(isByokOnly) => setForm((current) => ({ ...current, isByokOnly }))}
+            />
+          </View>
+
+          <View style={{ gap: theme.spacing.xs }}>
+            <Notice
+              tone="warning"
+              title="No allowlists on this credential"
+              body={`This credential is created with no allowlists — ${
+                form.scope === 'workspace' ? 'any key in this workspace' : 'any key on this account'
+              } can use it for any model.`}
+            />
+            <InlineLink
+              role="link"
+              label="Set allowlists at openrouter.ai/settings/integrations"
+              onPress={() => void Linking.openURL(BYOK_SETTINGS_URL)}
             />
           </View>
 
@@ -829,6 +800,10 @@ function CredentialRow({
   const name = displayName(credential, names);
   const mask = credential.label;
 
+  // Every visible fact inside the grouped identity node must be in this
+  // label or a screen-reader user can never reach it: the allowlist
+  // restriction lines, the allowed-models list, and the added date below
+  // are all collapsed into this one stop.
   const a11y = [
     name,
     providerTitle(credential, names),
@@ -838,7 +813,11 @@ function CredentialRow({
       ? 'try order not reported'
       : `try position ${credential.sort_order}`,
     ...flags.map((flag) => flag.label.toLowerCase()),
-    restricted ? null : 'no restrictions',
+    allowlistCaption(credential),
+    credential.allowed_models && credential.allowed_models.length > 0
+      ? `allowed models: ${credential.allowed_models.join(', ')}`
+      : null,
+    credential.created_at ? `added ${formatTimestamp(credential.created_at)}` : null,
     isDisabled ? 'disabled' : null,
   ]
     .filter(Boolean)
@@ -941,14 +920,45 @@ export default function ByokScreen() {
   const [filter, setFilter] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ByokCredential | null>(null);
 
-  const providerNames = useProviderNames(canManage);
+  // Pages beyond the hook's first page, appended by Load more. Kept in
+  // screen state (not the query cache) because the optimistic toggle/delete
+  // hooks patch the hook's `{data, totalCount}` list shape; extra pages are
+  // merged over that list by id below, and pruned/patched locally on
+  // toggle/delete so a row shown from an extra page never reads stale.
+  const [extraCredentials, setExtraCredentials] = useState<ByokCredential[]>([]);
+  const [fetchedTotal, setFetchedTotal] = useState<number | null>(null);
+  const [loadMoreExhausted, setLoadMoreExhausted] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<ApiError | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const lastToggleRef = useRef<{ id: string; disabled: boolean } | null>(null);
+
+  // The providers query is read here (not only through `useProviderNames`)
+  // so pull-to-refresh can refetch it too — the same query key, so this is
+  // the same cache entry the sheet's copy reads.
+  const providersQuery = useProviders(canManage);
+  const providerNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const provider of providersQuery.data ?? [])
+      map.set(provider.slug, provider.name ?? provider.slug);
+    return map;
+  }, [providersQuery.data]);
   const workspaceNames = useMemo(() => {
     const map = new Map<string, string>();
     for (const workspace of workspacesQuery.data ?? []) map.set(workspace.id, workspace.name);
     return map;
   }, [workspacesQuery.data]);
 
-  const all = useMemo(() => (query.data?.data ? sortByOrder(query.data.data) : []), [query.data]);
+  // The fetched set: the hook's first page merged with any Load-more pages,
+  // deduped by id (a refreshed first page wins over a stale extra copy) and
+  // in try-order. Header counts, the unrestricted warning and the provider
+  // filter are all computed over this set — and qualified as "of those
+  // shown" while the server total says more exist beyond it.
+  const all = useMemo(() => {
+    const page = query.data?.data ?? [];
+    const seen = new Set(page.map((credential) => credential.id));
+    const merged = [...page, ...extraCredentials.filter((c) => !seen.has(c.id))];
+    return sortByOrder(merged);
+  }, [query.data, extraCredentials]);
 
   // The filter offers only the providers the account actually has credentials
   // for. A filter over all ~60 catalogue providers would be a control that
@@ -977,25 +987,107 @@ export default function ByokScreen() {
     [all]
   );
 
-  const handleToggleDisabled = useCallback(
-    (credential: ByokCredential) => {
+  /**
+   * Enable/disable, with the failure path the security point of this screen
+   * needs: the hook rolls the row back optimistically on error, so without
+   * surfacing `update.error` a failed Disable reads as a dead tap — the row
+   * flips back with no message. The error renders as a Notice above the
+   * list (reset on the next toggle start), with an error haptic on the
+   * rollback and a Retry that replays the same toggle.
+   */
+  const runToggle = useCallback(
+    (id: string, disabled: boolean, previousDisabled: boolean) => {
+      lastToggleRef.current = { id, disabled };
+      // A new attempt clears the previous attempt's error first, so a stale
+      // failure never sits above a toggle that is now running.
+      update.reset();
+      // Rows shown from an extra page are not in the hook's cache list, so
+      // patch them locally (and roll that patch back on error below).
+      setExtraCredentials((current) =>
+        current.map((row) => (row.id === id ? { ...row, disabled } : row))
+      );
       update.mutate(
-        { id: credential.id, input: { disabled: credential.disabled !== true } },
-        { onSuccess: () => void haptics.success() }
+        { id, input: { disabled } },
+        {
+          onSuccess: () => void haptics.success(),
+          onError: () => {
+            void haptics.error();
+            setExtraCredentials((current) =>
+              current.map((row) => (row.id === id ? { ...row, disabled: previousDisabled } : row))
+            );
+          },
+        }
       );
     },
     [update]
   );
 
+  const handleToggleDisabled = useCallback(
+    (credential: ByokCredential) => {
+      runToggle(credential.id, credential.disabled !== true, credential.disabled === true);
+    },
+    [runToggle]
+  );
+
+  const retryToggle = useCallback(() => {
+    const last = lastToggleRef.current;
+    if (!last) return;
+    runToggle(last.id, last.disabled, !last.disabled);
+  }, [runToggle]);
+
   const handleConfirmDelete = useCallback(() => {
     if (!pendingDelete || remove.isPending) return;
-    remove.mutate(pendingDelete.id, {
+    const deletedId = pendingDelete.id;
+    remove.mutate(deletedId, {
       onSuccess: () => {
         void haptics.success();
+        setExtraCredentials((current) => current.filter((row) => row.id !== deletedId));
         setPendingDelete(null);
       },
     });
   }, [pendingDelete, remove]);
+
+  /**
+   * Append the next page (by offset into the fetched set) until the server
+   * total is covered. An empty or fully-duplicate page marks the list
+   * exhausted so Load more cannot loop against a total the rows belie.
+   */
+  const loadMoreCredentials = useCallback(async () => {
+    if (loadingMore) return;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const page = await fetchByokCredentials({ offset: all.length, limit: BYOK_PAGE_SIZE });
+      const rows = page.data ?? [];
+      if (page.totalCount != null) setFetchedTotal(page.totalCount);
+      const known = new Set(all.map((credential) => credential.id));
+      const fresh = rows.filter((row) => !known.has(row.id));
+      if (fresh.length === 0) {
+        setLoadMoreExhausted(true);
+      } else {
+        setExtraCredentials((current) => [...current, ...fresh]);
+      }
+    } catch (error) {
+      setLoadMoreError(toApiError(error));
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [all, loadingMore]);
+
+  /**
+   * Pull-to-refresh refetches everything the screen reads — credentials,
+   * workspaces (scope names) and the provider catalogue (provider names) —
+   * not just the headline list, so the "Updated" stamp never claims
+   * freshness for names it did not re-read. Extra pages are dropped; the
+   * refreshed first page plus Load more rebuilds the fetched set.
+   */
+  const handleRefresh = useCallback(async () => {
+    setExtraCredentials([]);
+    setFetchedTotal(null);
+    setLoadMoreExhausted(false);
+    setLoadMoreError(null);
+    await Promise.all([query.refetch(), workspacesQuery.refetch(), providersQuery.refetch()]);
+  }, [providersQuery, query, workspacesQuery]);
 
   /**
    * Opening the confirmation clears the previous attempt first.
@@ -1028,30 +1120,38 @@ export default function ByokScreen() {
   }
 
   /**
-   * The header count is the *page* the hook asked for, and `/byok` reports how
-   * many credentials the account actually has. Printing the page as the total
-   * ("12 credentials" for an account with 40) is a quiet understatement of the
-   * same list the reader is about to scroll; when the two disagree the header
-   * says so instead.
+   * The header count is the fetched set, and `/byok` reports how many
+   * credentials the account actually has. Printing the fetched set as the
+   * total ("12 credentials" for an account with 40) is a quiet understatement
+   * of the same list the reader is about to scroll; while the server total
+   * says more exist, the header says "X of Y", the counts are qualified
+   * "of those shown", and a shortfall Notice states the gap plainly.
    */
-  const totalCredentials = query.data?.totalCount ?? null;
+  const pageTotal = query.data?.totalCount ?? null;
+  const totalCredentials =
+    pageTotal !== null && fetchedTotal !== null
+      ? Math.max(pageTotal, fetchedTotal)
+      : (pageTotal ?? fetchedTotal);
+  const hasShortfall = totalCredentials !== null && totalCredentials > all.length;
+  const shownQualifier = hasShortfall ? ' of those shown' : '';
   const headerSummary = [
-    totalCredentials !== null && totalCredentials > all.length
+    hasShortfall
       ? `${all.length} of ${totalCredentials} credentials`
       : `${all.length} ${all.length === 1 ? 'credential' : 'credentials'}`,
     presentProviders.length > 0
-      ? `${presentProviders.length} ${presentProviders.length === 1 ? 'provider' : 'providers'}`
+      ? `${presentProviders.length} ${presentProviders.length === 1 ? 'provider' : 'providers'}${shownQualifier}`
       : null,
-    disabledCount > 0 ? `${disabledCount} disabled` : null,
-    unrestrictedCount > 0 ? `${unrestrictedCount} unrestricted` : null,
+    disabledCount > 0 ? `${disabledCount} disabled${shownQualifier}` : null,
+    unrestrictedCount > 0 ? `${unrestrictedCount} unrestricted${shownQualifier}` : null,
   ]
     .filter(Boolean)
     .join(' · ');
+  const toggleError = update.error ? toApiError(update.error) : null;
 
   return (
     <Screen
       testID="byok-screen"
-      onRefresh={() => void query.refetch()}
+      onRefresh={() => void handleRefresh()}
       refreshing={query.isRefetching && !query.isPending}
     >
       <View style={{ gap: theme.spacing.xs }}>
@@ -1067,8 +1167,17 @@ export default function ByokScreen() {
       <Notice
         tone="info"
         title="Your provider keys, held by OpenRouter"
-        body="A BYOK credential is an upstream provider's own key — OpenAI, Anthropic, Google — that OpenRouter calls on your behalf. OpenRouter encrypts it at rest and never returns it through any route, so this app can only ever show a masked snippet of it. Requests served this way are billed to the provider, not to OpenRouter credit, and Usage shows that spend separately from your credit balance."
+        body="An upstream provider's own key that OpenRouter calls with — encrypted at rest, never returned by any route, and billed to the provider, not your credit."
       />
+      <Disclosure>
+        <Text variant="caption" tone="secondary">
+          A BYOK credential is an upstream provider’s own key — OpenAI, Anthropic, Google — that
+          OpenRouter calls on your behalf. OpenRouter encrypts it at rest and never returns it
+          through any route, so this app can only ever show a masked snippet of it. Requests served
+          this way are billed to the provider, not to OpenRouter credit, and Usage shows that spend
+          separately from your credit balance.
+        </Text>
+      </Disclosure>
 
       <Button
         label="Add a credential"
@@ -1081,8 +1190,18 @@ export default function ByokScreen() {
       {unrestrictedCount > 0 && !query.isPending ? (
         <Notice
           tone="warning"
-          title={`${unrestrictedCount} ${unrestrictTitle(unrestrictedCount)}`}
+          title={`${unrestrictedCount} ${unrestrictTitle(unrestrictedCount, hasShortfall)}`}
           body="With no allowlist, any OpenRouter key on the account can spend this provider key on any model it can reach. The allowlists are set at openrouter.ai/settings/integrations; this app shows them but does not edit them."
+        />
+      ) : null}
+
+      {hasShortfall && totalCredentials !== null ? (
+        <Notice
+          tone="info"
+          title={`Showing ${all.length} of ${totalCredentials} credentials`}
+          body={`OpenRouter pages this list, so ${totalCredentials - all.length} ${
+            totalCredentials - all.length === 1 ? 'credential is' : 'credentials are'
+          } not listed here yet. The counts above are of those shown — load more to see the rest.`}
         />
       ) : null}
 
@@ -1152,6 +1271,25 @@ export default function ByokScreen() {
         />
       ) : null}
 
+      {toggleError ? (
+        <View style={{ gap: theme.spacing.sm }}>
+          <Notice
+            tone="danger"
+            alert
+            title="Couldn't change this credential"
+            body={`${toggleError.message} The credential was restored to its previous state — it was not changed.`}
+          />
+          <Button
+            label="Retry"
+            variant="secondary"
+            size="sm"
+            onPress={retryToggle}
+            style={{ alignSelf: 'flex-start' }}
+            accessibilityHint="Tries the same enable or disable again"
+          />
+        </View>
+      ) : null}
+
       {!query.isPending && !query.isError && visible.length > 0 ? (
         <Section gap={theme.spacing.sm}>
           {visible.map((credential) => (
@@ -1160,7 +1298,7 @@ export default function ByokScreen() {
               credential={credential}
               names={providerNames}
               workspaces={workspaceNames}
-              busy={update.isPending || remove.isPending}
+              busy={update.isPending && update.variables?.id === credential.id}
               onToggleDisabled={() => handleToggleDisabled(credential)}
               onDelete={() => confirmDelete(credential)}
             />
@@ -1168,12 +1306,33 @@ export default function ByokScreen() {
         </Section>
       ) : null}
 
+      {hasShortfall && !query.isPending && !query.isError ? (
+        <View style={{ gap: theme.spacing.sm }}>
+          {loadMoreError ? (
+            <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreCredentials()} />
+          ) : null}
+          {!loadMoreExhausted ? (
+            <Button
+              label="Load more credentials"
+              variant="secondary"
+              block
+              loading={loadingMore}
+              disabled={loadingMore}
+              onPress={() => void loadMoreCredentials()}
+              accessibilityHint="Fetches the next page of credentials from OpenRouter"
+            />
+          ) : (
+            <Text variant="caption" tone="tertiary">
+              OpenRouter returned no further credentials.
+            </Text>
+          )}
+        </View>
+      ) : null}
+
       <View style={{ gap: theme.spacing.sm }}>
         <Text variant="caption" tone="tertiary">
-          Sorted by sort order, lowest first — that is the order OpenRouter tries credentials in,
-          with fallback credentials held back until the others for the same provider are exhausted.
-          OpenRouter does not expose an endpoint for reordering them, and the web app is where that
-          is changed.
+          Sorted by sort order, lowest first — the order OpenRouter tries credentials in, with
+          fallback credentials held back. Reordering is changed in the web app.
         </Text>
         <Button
           label="Open BYOK settings"
@@ -1233,22 +1392,18 @@ export default function ByokScreen() {
   );
 }
 
-function unrestrictTitle(count: number): string {
-  return count === 1 ? 'credential has no allowlist' : 'credentials have no allowlist';
+function unrestrictTitle(count: number, qualified = false): string {
+  const noun = count === 1 ? 'credential has' : 'credentials have';
+  return qualified ? `of those shown ${noun} no allowlist` : `${noun} no allowlist`;
 }
 
 const styles = StyleSheet.create({
   pill: { justifyContent: 'center' },
   filterRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 8 },
-  toggleRow: { flexDirection: 'row', alignItems: 'center' },
-  toggleText: { flex: 1, gap: 2 },
-  switchTrack: { borderWidth: 0.5, justifyContent: 'center', paddingHorizontal: 2 },
-  switchThumb: {},
   sheetActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
   sheetButton: { flexGrow: 1, flexShrink: 1, flexBasis: 132 },
   sheetButtonWide: { flexBasis: 200 },
   providerButton: { justifyContent: 'center', paddingHorizontal: 14, paddingVertical: 10, gap: 2 },
-  secretRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   flagsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   restrictionRow: { paddingBottom: 10, gap: 2 },
   rowActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10 },

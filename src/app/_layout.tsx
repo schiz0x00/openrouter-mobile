@@ -161,24 +161,60 @@ function RootNavigator() {
         screenOptions={{
           headerStyle: { backgroundColor: theme.colors.background },
           headerTintColor: theme.colors.text,
-          headerTitleStyle: { color: theme.colors.text },
+          // The header title comes from the type scale (`headline`, 18/600),
+          // not a platform default or an ad-hoc metric: colour alone left the
+          // size and weight to the native header, off-scale with every other
+          // heading in the app (design-system#14).
+          headerTitleStyle: {
+            color: theme.colors.text,
+            fontSize: theme.type.headline.fontSize,
+            fontWeight: theme.type.headline.fontWeight,
+          },
           headerShadowVisible: false,
           contentStyle: { backgroundColor: theme.colors.background },
           headerBackButtonDisplayMode: 'minimal',
         }}
       >
+        {/*
+         * One visible heading per route — either the stack title below or an
+         * in-body title, never both (org-screens#19, visual#43). Route audit:
+         *
+         *   (tabs)        in-body `ScreenTitle` only — header suppressed here
+         *   connect       in-body title2 only — stack title suppressed ('')
+         *                 below; the modal header chrome (back) remains
+         *   model/[id]    stack title only — the screen's in-file
+         *                 `Stack.Screen` (model name) overrides the 'Model'
+         *                 fallback here; its hero carries the model id
+         *   key/[hash]    stack title only — in-file override (key name),
+         *                 'API key' fallback here
+         *   generation    stack title only — in-file override (model name),
+         *                 'Request' fallback here; the screen's header card
+         *                 keeps its overline, verdict and chips, with the
+         *                 generation id as the selectable identity
+         *   activity      stack title only — no in-body screen heading
+         *   byok          in-body title1 only — stack title suppressed ('')
+         *                 below, so 'BYOK credentials' is the one name shown
+         *                 (the two branches disagreed with the old stack
+         *                 name 'Bring-your-own-key')
+         *   workspaces    stack title only — in-body title1 drop is owned by
+         *                 the W4-3 workspaces package
+         *   members       stack title only — in-file `Stack.Screen` 'Members'
+         *                 in every branch; the fallback here is aligned to
+         *                 the same name (was 'Organization')
+         *   guardrails    stack title only — in-body title1 drop is owned by
+         *                 the W4-2 guardrails package
+         *   +not-found    stack title only — the EmptyState title is the
+         *                 screen's message, not a second screen name
+         */}
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-        <Stack.Screen
-          name="connect"
-          options={{ title: 'Connect account', presentation: 'modal' }}
-        />
+        <Stack.Screen name="connect" options={{ title: '', presentation: 'modal' }} />
         <Stack.Screen name="model/[id]" options={{ title: 'Model' }} />
         <Stack.Screen name="key/[hash]" options={{ title: 'API key' }} />
         <Stack.Screen name="generation/[id]" options={{ title: 'Request' }} />
         <Stack.Screen name="activity" options={{ title: 'Activity' }} />
-        <Stack.Screen name="byok" options={{ title: 'Bring-your-own-key' }} />
+        <Stack.Screen name="byok" options={{ title: '' }} />
         <Stack.Screen name="workspaces" options={{ title: 'Workspaces' }} />
-        <Stack.Screen name="members" options={{ title: 'Organization' }} />
+        <Stack.Screen name="members" options={{ title: 'Members' }} />
         <Stack.Screen name="guardrails" options={{ title: 'Guardrails' }} />
         <Stack.Screen name="+not-found" options={{ title: 'Not found' }} />
       </Stack>

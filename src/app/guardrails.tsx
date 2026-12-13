@@ -20,7 +20,10 @@
  *   2. **A guardrail with no assignments governs nothing.** That is a different
  *      policy from one that governs every key, so the list never shows a
  *      guardrail without saying what it applies to. The assignment count is
- *      server-reported, never inferred from the keys list.
+ *      server-reported, never inferred from the keys list: collapsed cards
+ *      read it from the one bulk count (`useGuardrailAssignmentCounts`,
+ *      grouped by guardrail), and the per-guardrail detail lists are fetched
+ *      only for the card the user expands — never 2N requests on mount.
  *   3. **The read side and the write side do not match.** A guardrail's read
  *      record carries `id` and `created_at`, which no write body accepts, and
  *      the write body takes a `name` that the read record echoes back. The
@@ -31,9 +34,10 @@
  * configuration, and a regular inference key gets a 403.
  */
 
+import { useQueryClient } from '@tanstack/react-query';
 import { Stack } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
-import { Pressable, StyleSheet, Switch, TextInput, View } from 'react-native';
+import { Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
 import { ManagementGate } from '../components/ManagementGate';
@@ -46,6 +50,7 @@ import {
   Notice,
   PartialNotice,
   PressableCard,
+  RowGroup,
   Screen,
   Section,
   SectionHeader,
@@ -54,6 +59,8 @@ import {
   SkeletonList,
   Surface,
   Text,
+  TextField,
+  ToggleRow,
 } from '../components/ui';
 import {
   useApiKeys,
@@ -61,19 +68,21 @@ import {
   useAssignMembers,
   useCreateGuardrail,
   useDeleteGuardrail,
+  useGuardrailAssignmentCounts,
   useGuardrailAssignments,
   useGuardrails,
   useOrganizationMembers,
   useUnassignKeys,
   useUnassignMembers,
   useUpdateGuardrail,
+  useWorkspaces,
 } from '../hooks/queries';
+import { KEYS_URL } from '../lib/api/capabilities';
 import type { ApiError } from '../lib/api/errors';
 import type {
   ContentFilterBuiltinSlug,
   Guardrail,
   GuardrailDataRegion,
-  KeyAssignment,
   MemberAssignment,
 } from '../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
@@ -81,7 +90,6 @@ import { formatCap, parseAmountInput } from '../lib/format/numbers';
 import { useCan, useCredentialTier } from '../state/credential';
 import type { CredentialTier } from '../lib/storage/vault';
 import { haptics, useTheme } from '../theme/ThemeProvider';
-import type { Theme } from '../theme/tokens';
 import { memberName } from './members';
 
 /* --------------------------------------------------------------- vocab -- */
@@ -155,25 +163,16 @@ const BUILTIN_FILTERS: readonly {
 
 /* -------------------------------------------------------------- helpers -- */
 
-function inputChrome(theme: Theme) {
-  return {
-    minHeight: 48,
-    borderRadius: theme.radius.sm,
-    borderWidth: theme.hairline,
-    borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surfaceSunken,
-    paddingHorizontal: theme.spacing.md,
-    paddingVertical: theme.spacing.sm,
-    color: theme.colors.text,
-    fontSize: theme.type.body.fontSize,
-  } as const;
-}
-
 /** A tri-state boolean. Absent is *not* false — it inherits the default. */
 function triState(value: boolean | null | undefined): 'on' | 'off' | 'unset' {
   if (value === true) return 'on';
   if (value === false) return 'off';
   return 'unset';
+}
+
+function triStateWord(value: boolean | null | undefined): string {
+  const state = triState(value);
+  return state === 'on' ? 'On' : state === 'off' ? 'Off' : 'Not set';
 }
 
 /**
@@ -188,12 +187,15 @@ function listState(list: string[] | null | undefined): {
   label: string;
   tone: 'neutral' | 'accent' | 'danger';
   body: string;
+  /** One-line form for the card's fact rows — the semantics, without the essay. */
+  short: string;
 } {
   if (list === null || list === undefined) {
     return {
       label: 'Default',
       tone: 'neutral',
       body: 'OpenRouter decides — this guardrail does not restrict this.',
+      short: 'OpenRouter default — not restricted here.',
     };
   }
   if (list.length === 0) {
@@ -201,13 +203,23 @@ function listState(list: string[] | null | undefined): {
       label: 'None',
       tone: 'danger',
       body: 'The list is empty, so nothing is permitted. This is not the same as leaving it unset.',
+      short: 'Empty — nothing permitted.',
     };
   }
   return {
     label: `${list.length}`,
     tone: 'accent',
     body: 'Only the listed entries are permitted.',
+    short: 'Only the listed entries are permitted.',
   };
+}
+
+/** One read-only list, stated in full for the editor's web-managed section. */
+function describeList(label: string, list: string[] | null | undefined): string {
+  const state = listState(list);
+  if (list === null || list === undefined) return `${label}: ${state.body}`;
+  if (list.length === 0) return `${label}: ${state.body}`;
+  return `${label}: ${list.join(', ')}`;
 }
 
 function filterActionLabel(guardrail: Guardrail, slug: ContentFilterBuiltinSlug): string {
@@ -239,6 +251,27 @@ function zdrProviders(guardrail: Guardrail): string[] {
   return ZDR_PROVIDERS.filter((provider) => guardrail[ZDR_FIELD[provider]] === true);
 }
 
+type ZdrProvider = (typeof ZDR_PROVIDERS)[number];
+
+/** The seed each per-provider toggle starts from: field === true, nothing else. */
+function zdrSeed(guardrail: Guardrail | null): Record<ZdrProvider, boolean> {
+  return {
+    OpenAI: guardrail?.enforce_zdr_openai === true,
+    Anthropic: guardrail?.enforce_zdr_anthropic === true,
+    Google: guardrail?.enforce_zdr_google === true,
+    xAI: guardrail?.enforce_zdr_xai === true,
+    Other: guardrail?.enforce_zdr_other === true,
+  };
+}
+
+const ZDR_TEST_ID: Record<ZdrProvider, string> = {
+  OpenAI: 'zdr-openai',
+  Anthropic: 'zdr-anthropic',
+  Google: 'zdr-google',
+  xAI: 'zdr-xai',
+  Other: 'zdr-other',
+};
+
 function guardrailSummary(guardrail: Guardrail, assigned: number | null): string {
   const parts: string[] = [];
   const cap = formatCap(guardrail.limit_usd);
@@ -252,10 +285,6 @@ function guardrailSummary(guardrail: Guardrail, assigned: number | null): string
       : `${assigned} ${assigned === 1 ? 'subject' : 'subjects'}`
   );
   return parts.join(' · ');
-}
-
-function keyLabel(assignment: KeyAssignment): string {
-  return assignment.key_name?.trim() || assignment.key_label || assignment.key_hash;
 }
 
 /* ---------------------------------------------------------------- sheet -- */
@@ -283,6 +312,7 @@ function GuardrailSheet({
   const update = useUpdateGuardrail(tier);
   const pending = create.isPending || update.isPending;
 
+  const [name, setName] = useState(existing?.name ?? '');
   const [description, setDescription] = useState(existing?.description ?? '');
   const [capMode, setCapMode] = useState<'unlimited' | 'capped'>(
     existing?.limit_usd ? 'capped' : 'unlimited'
@@ -295,52 +325,123 @@ function GuardrailSheet({
       ? existing.reset_interval
       : 'none'
   );
-  // Seeded from the **per-provider** flags, not the deprecated master.
-  //
-  // `enforce_zdr` is copied into all five per-provider fields when the server
-  // receives it, so it is stale the moment one provider diverges — and the
-  // card above this form reads those five, not the master. Seeding the toggle
-  // from the master meant the editor could show "Off" for a guardrail whose
-  // chip says "Enforced for OpenAI", and "On" for one enforcing everywhere
-  // after a provider was switched off individually. The switch now reflects
-  // what the card says, and `enforce_zdr` is only ever *written*, never read.
-  const [enforceZdr, setEnforceZdr] = useState(
-    existing ? zdrProviders(existing).length === ZDR_PROVIDERS.length : false
-  );
-  // Latched when the toggle moves, and from then on always sent. A master
-  // value with per-provider overrides already set behind it is a different
-  // fact from one that was never touched, and `enforce_zdr` alone cannot
-  // express that.
-  const [zdrTouched, setZdrTouched] = useState(false);
+  // Per-provider ZDR, seeded from each `enforce_zdr_*` field itself — never
+  // from the deprecated master. `enforce_zdr` is copied into all five fields
+  // when the server receives it, so it is stale the moment one provider
+  // diverges; the cards read the five, and so does this form. Each provider
+  // tracks its own touched flag: submit sends only the fields that changed,
+  // and never the master alongside them (the master would overwrite every
+  // field the request did not name). The master is neither read nor written.
+  const seedZdr = useMemo(() => zdrSeed(existing), [existing]);
+  const [zdrValues, setZdrValues] = useState<Record<ZdrProvider, boolean>>(seedZdr);
+  const [zdrTouched, setZdrTouched] = useState<Record<ZdrProvider, boolean>>({
+    OpenAI: false,
+    Anthropic: false,
+    Google: false,
+    xAI: false,
+    Other: false,
+  });
+  // `include_byok_in_budgets` is tri-state on the read side (null = unset,
+  // inheriting the account default). The toggle shows the boolean reading
+  // (`=== true`), but the field is sent only when touched, so an untouched
+  // editor preserves the null instead of silently writing false over it.
+  const seedByok = existing?.include_byok_in_budgets === true;
+  const [includeByok, setIncludeByok] = useState(seedByok);
+  const [byokTouched, setByokTouched] = useState(false);
   const [regions, setRegions] = useState<GuardrailDataRegion[]>(
     existing?.allowed_data_regions ?? []
   );
+  // Validation errors stay quiet until the field is touched — a freshly
+  // opened create sheet must not greet the user with "needs a name".
+  const [nameTouched, setNameTouched] = useState(false);
+  const [capTouched, setCapTouched] = useState(false);
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
 
   // The form is seeded from `existing` as *initial* state rather than being
   // synced by an effect. The parent gives this component a `key` that changes
-  // with the guardrail being edited, so opening a different one remounts it
-  // with fresh state — no cascading render, and no window where the form shows
-  // the previous guardrail's values.
-  const [name, setName] = useState(existing?.name ?? '');
+  // with the guardrail being edited (and, for create, with every open), so
+  // opening a different guardrail — or creating a second one — remounts it
+  // with fresh state: no cascading render, no stale fields or errors, and
+  // no window where the form shows the previous guardrail's values.
 
-  const changeZdr = useCallback((next: boolean) => {
-    setEnforceZdr(next);
-    setZdrTouched(true);
+  const changeName = useCallback((text: string) => {
+    setName(text);
+    setNameTouched(true);
+  }, []);
+
+  const changeCapText = useCallback((text: string) => {
+    setCapText(text);
+    setCapTouched(true);
+  }, []);
+
+  const changeCapMode = useCallback((mode: 'unlimited' | 'capped') => {
+    setCapMode(mode);
+    if (mode === 'capped') setCapTouched(true);
+  }, []);
+
+  const toggleZdrProvider = useCallback((provider: ZdrProvider, next: boolean) => {
+    setZdrValues((current) => ({ ...current, [provider]: next }));
+    setZdrTouched((current) => ({ ...current, [provider]: true }));
+  }, []);
+
+  // "Set all" only moves the local toggles; submit then sends the five
+  // per-provider fields that changed — never the master shortcut.
+  const setAllZdr = useCallback(() => {
+    setZdrValues({ OpenAI: true, Anthropic: true, Google: true, xAI: true, Other: true });
+    setZdrTouched({ OpenAI: true, Anthropic: true, Google: true, xAI: true, Other: true });
+  }, []);
+
+  const toggleByok = useCallback((next: boolean) => {
+    setIncludeByok(next);
+    setByokTouched(true);
   }, []);
 
   const parsedCap = useMemo(() => parseAmountInput(capText), [capText]);
-  const nameError = name.trim().length === 0 ? 'A guardrail needs a name.' : null;
-  const capError =
+  const rawNameError = name.trim().length === 0 ? 'A guardrail needs a name.' : null;
+  const rawCapError =
     capMode === 'capped' && (parsedCap === null || parsedCap <= 0)
       ? 'Enter a cap above $0, or choose No limit.'
       : null;
-  const canSubmit = !nameError && !capError && !pending;
+  const nameError = nameTouched ? rawNameError : null;
+  const capError = capTouched ? rawCapError : null;
+  const canSubmit = !rawNameError && !rawCapError && !pending;
 
   const toggleRegion = useCallback((region: GuardrailDataRegion) => {
     setRegions((current) =>
       current.includes(region) ? current.filter((r) => r !== region) : [...current, region]
     );
   }, []);
+
+  // Dirty = any field differs from its seed. Close attempts (scrim, X,
+  // Android back, Cancel) route through `attemptClose`, which asks first
+  // instead of silently dropping a half-typed edit.
+  const seedRegions = existing?.allowed_data_regions ?? [];
+  const isDirty =
+    name !== (existing?.name ?? '') ||
+    description !== (existing?.description ?? '') ||
+    capMode !== (existing?.limit_usd ? 'capped' : 'unlimited') ||
+    capText !== (existing?.limit_usd ? String(existing.limit_usd) : '') ||
+    reset !==
+      (existing?.reset_interval === 'daily' ||
+      existing?.reset_interval === 'weekly' ||
+      existing?.reset_interval === 'monthly'
+        ? existing.reset_interval
+        : 'none') ||
+    regions.length !== seedRegions.length ||
+    regions.some((region) => !seedRegions.includes(region)) ||
+    ZDR_PROVIDERS.some(
+      (provider) => zdrTouched[provider] && zdrValues[provider] !== seedZdr[provider]
+    ) ||
+    (byokTouched && includeByok !== seedByok);
+
+  const attemptClose = useCallback(() => {
+    if (pending) return;
+    if (isDirty && !confirmingDiscard) {
+      setConfirmingDiscard(true);
+      return;
+    }
+    onClose();
+  }, [pending, isDirty, confirmingDiscard, onClose]);
 
   const submit = useCallback(() => {
     if (!canSubmit) return;
@@ -352,14 +453,29 @@ function GuardrailSheet({
       // instead would leave the cap in place.
       limit_usd: capMode === 'capped' ? parsedCap : null,
       reset_interval: capMode === 'capped' ? RESET_TO_API[reset] : null,
-      // `enforce_zdr` is deprecated on the wire: when present it is *copied
-      // into* every per-provider field the request did not name. Sending it
-      // unconditionally — as this form did — meant saving a guardrail to fix
-      // its name overwrote every per-provider ZDR setting the account had
-      // configured, and, because the same body is a create, it set all five
-      // on a new guardrail too. Omitted entirely unless the user touched the
-      // toggle, so an unrelated edit leaves the per-provider fields alone.
-      ...(zdrTouched ? { enforce_zdr: enforceZdr } : {}),
+      // Only the per-provider ZDR fields the user actually changed. The
+      // deprecated master `enforce_zdr` is never sent: present, it is copied
+      // into every per-provider field the request did not name, so sending
+      // it (or sending unchanged fields unconditionally) would overwrite
+      // settings this edit never touched.
+      ...(zdrTouched.OpenAI && zdrValues.OpenAI !== seedZdr.OpenAI
+        ? { enforce_zdr_openai: zdrValues.OpenAI }
+        : {}),
+      ...(zdrTouched.Anthropic && zdrValues.Anthropic !== seedZdr.Anthropic
+        ? { enforce_zdr_anthropic: zdrValues.Anthropic }
+        : {}),
+      ...(zdrTouched.Google && zdrValues.Google !== seedZdr.Google
+        ? { enforce_zdr_google: zdrValues.Google }
+        : {}),
+      ...(zdrTouched.xAI && zdrValues.xAI !== seedZdr.xAI
+        ? { enforce_zdr_xai: zdrValues.xAI }
+        : {}),
+      ...(zdrTouched.Other && zdrValues.Other !== seedZdr.Other
+        ? { enforce_zdr_other: zdrValues.Other }
+        : {}),
+      // Sent only when touched, so a null (unset) reading stays unset rather
+      // than being overwritten with the toggle's boolean default.
+      ...(byokTouched ? { include_byok_in_budgets: includeByok } : {}),
       // An empty array means "no region at all", which is a lockdown, so the
       // unset state has to be sent as null rather than as [].
       allowed_data_regions: regions.length > 0 ? regions : null,
@@ -391,17 +507,21 @@ function GuardrailSheet({
     create,
     existing,
     description,
-    enforceZdr,
+    includeByok,
+    byokTouched,
     name,
     onClose,
     parsedCap,
     regions,
     reset,
+    seedZdr,
     update,
     zdrTouched,
+    zdrValues,
   ]);
 
   const error = (create.error ?? update.error) as ApiError | null;
+  const byokUnset = existing?.include_byok_in_budgets == null;
 
   return (
     <Sheet
@@ -412,37 +532,27 @@ function GuardrailSheet({
           ? 'Changes apply to every key and member this guardrail governs'
           : 'Policy is enforced by OpenRouter, not by this app'
       }
-      onRequestClose={onClose}
+      onRequestClose={attemptClose}
+      onBackRequest={attemptClose}
       dismissible={!pending}
     >
-      <Field label="Name">
-        <TextInput
-          value={name}
-          onChangeText={setName}
-          placeholder="e.g. Production"
-          placeholderTextColor={theme.colors.textTertiary}
-          autoCapitalize="words"
-          autoCorrect={false}
-          accessibilityLabel="Guardrail name"
-          style={inputChrome(theme)}
-        />
-        {nameError ? (
-          <Text variant="caption" tone="danger">
-            {nameError}
-          </Text>
-        ) : null}
-      </Field>
+      <TextField
+        label="Name"
+        accessibilityLabel="Guardrail name"
+        value={name}
+        onChangeText={changeName}
+        placeholder="e.g. Production"
+        error={nameError}
+      />
 
-      <Field label="Description" hint="What this policy is for. Shown on the list.">
-        <TextInput
-          value={description}
-          onChangeText={setDescription}
-          placeholder="Optional"
-          placeholderTextColor={theme.colors.textTertiary}
-          autoCapitalize="sentences"
-          style={inputChrome(theme)}
-        />
-      </Field>
+      <TextField
+        label="Description"
+        accessibilityLabel="Guardrail description"
+        hint="What this policy is for. Shown on the list."
+        value={description}
+        onChangeText={setDescription}
+        placeholder="Optional"
+      />
 
       <Field
         label="Spend cap"
@@ -455,29 +565,25 @@ function GuardrailSheet({
               key={option.value}
               label={option.label}
               variant={capMode === option.value ? 'primary' : 'secondary'}
-              onPress={() => setCapMode(option.value)}
+              onPress={() => changeCapMode(option.value)}
               style={styles.action}
             />
           ))}
         </View>
         {capMode === 'capped' ? (
           <>
-            <View style={styles.moneyRow}>
-              <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
-                $
-              </Text>
-              <TextInput
-                value={capText}
-                onChangeText={setCapText}
-                placeholder="e.g. 100"
-                placeholderTextColor={theme.colors.textTertiary}
-                keyboardType="decimal-pad"
-                inputMode="decimal"
-                autoCorrect={false}
-                accessibilityLabel="Guardrail cap in US dollars"
-                style={[inputChrome(theme), styles.moneyInput]}
-              />
-            </View>
+            <TextField
+              accessibilityLabel="Guardrail cap in US dollars"
+              value={capText}
+              onChangeText={changeCapText}
+              placeholder="e.g. 100"
+              keyboardType="decimal-pad"
+              leading={
+                <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
+                  $
+                </Text>
+              }
+            />
             <View style={styles.segments}>
               <Segmented
                 options={RESET_OPTIONS}
@@ -490,11 +596,43 @@ function GuardrailSheet({
         ) : null}
       </Field>
 
+      <View style={{ gap: theme.spacing.sm }}>
+        <Text variant="overline" tone="tertiary">
+          ZDR where supported
+        </Text>
+        <Text variant="caption" tone="tertiary">
+          Zero data retention is enforced per provider, and only where that provider supports it — a
+          provider that cannot honour ZDR is not covered by these toggles.
+        </Text>
+        {ZDR_PROVIDERS.map((provider) => (
+          <ToggleRow
+            key={provider}
+            testID={ZDR_TEST_ID[provider]}
+            label={provider}
+            value={zdrValues[provider]}
+            onToggle={(next) => toggleZdrProvider(provider, next)}
+            inset
+          />
+        ))}
+        <Button
+          label="Set all providers"
+          variant="ghost"
+          size="sm"
+          onPress={setAllZdr}
+          style={{ alignSelf: 'flex-start' }}
+          accessibilityHint="Turns zero data retention on for every provider listed"
+        />
+      </View>
+
       <ToggleRow
-        label="Enforce zero data retention"
-        value={enforceZdr}
-        onChange={changeZdr}
-        body="Sets zero-data-retention on every provider OpenRouter tracks, not just one. The per-provider settings this form reflects are the authority; turning this on sets all five at once, and turning it off clears all five. A request that cannot be served privately fails rather than quietly leaking."
+        testID="include-byok-in-budgets"
+        label="Count BYOK spend in this cap"
+        detail={
+          byokUnset ? 'Not set — the account default applies until you change this.' : undefined
+        }
+        value={includeByok}
+        onToggle={toggleByok}
+        inset
       />
 
       <Field
@@ -505,15 +643,12 @@ function GuardrailSheet({
           {REGION_OPTIONS.map((option) => {
             const active = regions.includes(option.value);
             return (
-              <Pressable
+              <Chip
                 key={option.value}
+                label={option.label}
+                tone={active ? 'accent' : 'neutral'}
                 onPress={() => toggleRegion(option.value)}
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: active }}
-                accessibilityLabel={option.label}
-              >
-                <Chip label={option.label} tone={active ? 'accent' : 'neutral'} />
-              </Pressable>
+              />
             );
           })}
         </View>
@@ -524,13 +659,105 @@ function GuardrailSheet({
         ) : null}
       </Field>
 
+      <View style={{ gap: theme.spacing.sm }}>
+        <Text variant="overline" tone="tertiary">
+          Read-only here
+        </Text>
+        {existing ? (
+          <View style={{ gap: theme.spacing.xxs }}>
+            <Text variant="caption" tone="secondary">
+              {describeList('Allowed models', existing.allowed_models)}
+            </Text>
+            {existing.ignored_models && existing.ignored_models.length > 0 ? (
+              <Text variant="caption" tone="secondary">
+                {describeList('Ignored models', existing.ignored_models)}
+              </Text>
+            ) : null}
+            <Text variant="caption" tone="secondary">
+              {describeList('Allowed providers', existing.allowed_providers)}
+            </Text>
+            {existing.ignored_providers && existing.ignored_providers.length > 0 ? (
+              <Text variant="caption" tone="secondary">
+                {describeList('Ignored providers', existing.ignored_providers)}
+              </Text>
+            ) : null}
+            <Text variant="caption" tone="secondary">
+              {`Free-model training: ${triStateWord(existing.enable_free_model_training)}`}
+            </Text>
+            <Text variant="caption" tone="secondary">
+              {`Paid-model training: ${triStateWord(existing.enable_paid_model_training)}`}
+            </Text>
+            <Text variant="caption" tone="secondary">
+              {`Free-model publication: ${triStateWord(existing.enable_free_model_publication)}`}
+            </Text>
+            {existing.content_filter_builtins && existing.content_filter_builtins.length > 0 ? (
+              <Text variant="caption" tone="secondary">
+                {`Built-in content filters: ${existing.content_filter_builtins
+                  .map((entry) => `${entry.slug} (${entry.action})`)
+                  .join(', ')}`}
+              </Text>
+            ) : null}
+            {existing.content_filters && existing.content_filters.length > 0 ? (
+              <Text variant="caption" tone="secondary">
+                {`${existing.content_filters.length} custom content ${
+                  existing.content_filters.length === 1 ? 'filter' : 'filters'
+                }`}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+        <Notice
+          tone="info"
+          compact
+          title="Managed on the web"
+          body="Allowed and ignored lists, training flags and content filters are edited in the web editor. This app shows them but does not change them."
+        />
+        <Button
+          label="Open web editor"
+          variant="secondary"
+          size="sm"
+          onPress={() => void Linking.openURL(KEYS_URL)}
+          leading={<Icon name="external" size={14} />}
+          style={{ alignSelf: 'flex-start' }}
+          accessibilityHint="Opens OpenRouter key settings in your browser, where these lists are managed"
+        />
+      </View>
+
       {error ? <ErrorState error={error} compact /> : null}
+
+      {confirmingDiscard ? (
+        <View style={{ gap: theme.spacing.sm }}>
+          <Text variant="bodyStrong" tone="danger">
+            Discard changes?
+          </Text>
+          <Text variant="caption" tone="secondary">
+            Your unsaved edits to this guardrail will be lost.
+          </Text>
+          <View style={styles.actionRow}>
+            <Button
+              label="Keep editing"
+              variant="secondary"
+              onPress={() => setConfirmingDiscard(false)}
+              style={styles.action}
+              testID="keep-editing"
+            />
+            <Button
+              label="Discard"
+              variant="destructive"
+              onPress={onClose}
+              style={styles.action}
+              testID="discard-changes"
+              accessibilityHint="Closes this form without saving any changes"
+            />
+          </View>
+        </View>
+      ) : null}
 
       <View style={styles.actionRow}>
         <Button
           label="Cancel"
           variant="ghost"
-          onPress={onClose}
+          onPress={attemptClose}
           disabled={pending}
           style={styles.action}
         />
@@ -581,76 +808,54 @@ function Field({
   );
 }
 
-function ToggleRow({
-  label,
-  value,
-  onChange,
-  body,
-}: {
-  label: string;
-  value: boolean;
-  onChange: (next: boolean) => void;
-  body: string;
-}) {
-  const theme = useTheme();
-  return (
-    <View style={styles.toggleRow}>
-      <View style={styles.toggleText}>
-        <Text variant="bodyStrong">{label}</Text>
-        <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-          {body}
-        </Text>
-      </View>
-      <Switch
-        value={value}
-        onValueChange={onChange}
-        accessibilityLabel={label}
-        accessibilityHint={body}
-        trackColor={{ false: theme.colors.track, true: theme.colors.accent }}
-        thumbColor={theme.colors.surfaceElevated}
-        ios_backgroundColor={theme.colors.track}
-      />
-    </View>
-  );
-}
-
 /* --------------------------------------------------------- guardrail card -- */
 
 function GuardrailCard({
   guardrail,
   tier,
+  assignedCount,
+  workspaceName,
+  isDefault,
   onEdit,
 }: {
   guardrail: Guardrail;
   tier: CredentialTier | null;
+  /**
+   * Subjects this guardrail governs, from the screen's one bulk count.
+   * `null` means not known yet (the bulk read has not answered, or failed
+   * with nothing cached) — never a guessed zero.
+   */
+  assignedCount: number | null;
+  /** The workspace this guardrail is scoped to, by name; null = unresolved. */
+  workspaceName: string | null;
+  /** True only when some workspace names this guardrail its default. */
+  isDefault: boolean;
   onEdit: () => void;
 }) {
   const theme = useTheme();
-  const assignments = useGuardrailAssignments(tier, guardrail.id);
+  const queryClient = useQueryClient();
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  // Detail reads fire only for the expanded card. Collapsed, every card
+  // costs zero assignment and roster requests — its count comes from the
+  // bulk grouping the screen already fetched once.
+  const assignments = useGuardrailAssignments(tier, guardrail.id, expanded);
   const assignKeys = useAssignKeys(tier);
   const unassignKeys = useUnassignKeys(tier);
   const assignMembers = useAssignMembers(tier);
   const unassignMembers = useUnassignMembers(tier);
   const remove = useDeleteGuardrail(tier);
-  const keys = useApiKeys(tier);
-  const members = useOrganizationMembers(tier);
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const keys = useApiKeys(tier, expanded);
+  const members = useOrganizationMembers(tier, expanded);
 
   const assignedKeys = assignments.keys.data?.data ?? [];
   const assignedMembers = assignments.members.data?.data ?? [];
-  // The count is the server's. A guardrail that governs nothing must not read
-  // as though it governs everything, so this is the *only* source — and a
-  // half-read count is not a count. If either list failed to load, the sum is
-  // "how many subjects we could read" rather than how many there are, so the
-  // summary says the assignments are unknown instead of quietly understating
-  // the reach of a policy.
-  const assignmentsKnown = !assignments.keys.isError && !assignments.members.isError;
-  const assignedCount =
-    !assignmentsKnown ||
-    (assignments.keys.data === undefined && assignments.members.data === undefined)
-      ? null
-      : (assignments.keys.data?.totalCount ?? 0) + (assignments.members.data?.totalCount ?? 0);
+  // Server totals for the section chips. `null` (unreported, or the side has
+  // not answered) never becomes a stated count; the chip falls back to the
+  // read's own state instead.
+  const keysTotalCount = assignments.keys.data?.totalCount ?? null;
+  const membersTotalCount = assignments.members.data?.totalCount ?? null;
 
   const zdrOn = zdrProviders(guardrail);
   const models = listState(guardrail.allowed_models);
@@ -658,6 +863,7 @@ function GuardrailCard({
   const regions = listState(guardrail.allowed_data_regions);
   const cap = formatCap(guardrail.limit_usd);
   const removeError = remove.error as ApiError | null;
+  const byokState = triState(guardrail.include_byok_in_budgets);
 
   /**
    * Assignment rows carry a `user_id` and nothing else, so the list used to
@@ -674,6 +880,24 @@ function GuardrailCard({
     }
     return map;
   }, [members.data]);
+
+  /**
+   * The same join for keys, by hash. It is also what keeps an optimistic
+   * assignment row readable: the optimistic row seeds `key_name: null`, so
+   * without the roster it flashed the raw hash that the picker had just
+   * shown by name. The server row's own fields still win when present.
+   */
+  const keyNameByHash = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const key of keys.data ?? []) {
+      if (key.hash) map.set(key.hash, key.name?.trim() || key.label || key.hash);
+    }
+    return map;
+  }, [keys.data]);
+
+  const invalidateCounts = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['guardrailAssignmentCounts'] });
+  }, [queryClient]);
 
   const handleRemove = useCallback(() => {
     remove.mutate(guardrail.id, {
@@ -697,72 +921,60 @@ function GuardrailCard({
           value={cap === 'No limit' ? 'Uncapped' : cap}
           valueTone={cap === 'No limit' ? 'tertiary' : 'primary'}
           trailing={
-            zdrOn.length === ZDR_PROVIDERS.length ? (
-              <Chip label="ZDR" tone="accent" />
-            ) : zdrOn.length > 0 ? (
-              <Chip label={`ZDR ×${zdrOn.length}`} tone="accent" />
+            isDefault ? (
+              <View style={{ flexDirection: 'row', gap: theme.spacing.xs }}>
+                <Chip label="Default" tone="neutral" />
+              </View>
             ) : undefined
           }
         />
       </PressableCard>
 
-      {/* ------------------------------------------------------ policy -- */}
-      <Surface
-        level="sunken"
-        padding={theme.spacing.md}
-        style={{ marginHorizontal: theme.spacing.lg, gap: theme.spacing.md }}
-      >
-        <Text variant="overline" tone="tertiary">
-          What this policy permits
+      <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.xxs }}>
+        <Text variant="caption" tone="secondary">
+          {workspaceName ?? (guardrail.workspace_id ? 'Workspace' : 'Account-wide')}
         </Text>
+        {guardrail.workspace_id ? (
+          <Text variant="mono" tone="tertiary" selectable>
+            {guardrail.workspace_id}
+          </Text>
+        ) : null}
+      </View>
 
-        <PolicyLine
+      {/* ------------------------------------------------------ policy -- */}
+      <RowGroup style={{ marginHorizontal: theme.spacing.lg }}>
+        <PolicyFactRow
           label="Models"
           state={models}
           detail={guardrail.allowed_models ? guardrail.allowed_models.join(', ') : null}
           ignored={guardrail.ignored_models}
         />
-        <PolicyLine
+        <PolicyFactRow
           label="Providers"
           state={providers}
           detail={guardrail.allowed_providers ? guardrail.allowed_providers.join(', ') : null}
           ignored={guardrail.ignored_providers}
         />
-        <PolicyLine
+        <PolicyFactRow
           label="Data regions"
           state={regions}
           detail={guardrail.allowed_data_regions ? guardrail.allowed_data_regions.join(', ') : null}
         />
-
-        <View style={styles.flagRow}>
-          <Text variant="caption" tone="tertiary" style={styles.flagLabel}>
-            Zero data retention
-          </Text>
-          <Chip
-            label={
-              zdrOn.length === ZDR_PROVIDERS.length
-                ? 'Enforced everywhere'
-                : zdrOn.length > 0
-                  ? `Enforced for ${zdrOn.join(', ')}`
-                  : 'Off'
-            }
-            tone={zdrOn.length > 0 ? 'success' : 'neutral'}
-          />
-        </View>
-
-        <View style={styles.flagRow}>
-          <Text variant="caption" tone="tertiary" style={styles.flagLabel}>
-            BYOK spend in this cap
-          </Text>
-          <Text variant="captionStrong" tone="secondary">
-            {triState(guardrail.include_byok_in_budgets) === 'on'
-              ? 'Counted'
-              : triState(guardrail.include_byok_in_budgets) === 'off'
-                ? 'Not counted'
-                : 'Not reported'}
-          </Text>
-        </View>
-      </Surface>
+        <ListRow
+          title="Zero data retention"
+          subtitle={zdrOn.length > 0 ? `Enforced for ${zdrOn.join(', ')}` : 'Not enforced'}
+          value={zdrOn.length > 0 ? `${zdrOn.length} of ${ZDR_PROVIDERS.length}` : 'Off'}
+          valueTone={zdrOn.length > 0 ? 'accent' : 'secondary'}
+        />
+        <ListRow
+          title="BYOK spend in this cap"
+          subtitle={byokState === 'unset' ? 'OpenRouter did not report this setting.' : undefined}
+          value={
+            byokState === 'on' ? 'Counted' : byokState === 'off' ? 'Not counted' : 'Not reported'
+          }
+          valueTone="secondary"
+        />
+      </RowGroup>
 
       {/* -------------------------------------------------- filters -- */}
       {guardrail.content_filter_builtins?.length ? (
@@ -774,7 +986,6 @@ function GuardrailCard({
               <ListRow
                 key={entry.slug}
                 title={known?.label ?? entry.slug}
-                subtitle={known?.body ?? entry.label ?? undefined}
                 value={filterActionLabel(guardrail, entry.slug)}
                 valueTone={entry.action === 'block' ? 'danger' : 'secondary'}
                 detail={entry.scan_scope ? entry.scan_scope.replace(/_/g, ' ') : undefined}
@@ -800,6 +1011,8 @@ function GuardrailCard({
         <View style={{ gap: theme.spacing.md }}>
           <AssignmentSection
             title="Keys"
+            guardrailName={guardrail.name}
+            totalCount={keysTotalCount}
             pending={assignKeys.isPending || unassignKeys.isPending}
             error={(assignKeys.error ?? unassignKeys.error) as ApiError | null}
             isLoading={assignments.keys.isPending}
@@ -816,8 +1029,24 @@ function GuardrailCard({
                   }
                 : null
             }
-            onAdd={(ids) => assignKeys.mutate({ guardrailId: guardrail.id, ids })}
-            onRemove={(ids) => unassignKeys.mutate({ guardrailId: guardrail.id, ids })}
+            onAdd={(ids, callbacks) =>
+              assignKeys.mutate(
+                { guardrailId: guardrail.id, ids },
+                {
+                  onSuccess: () => {
+                    invalidateCounts();
+                    callbacks?.onSuccess?.();
+                  },
+                  onError: () => callbacks?.onError?.(),
+                }
+              )
+            }
+            onRemove={(ids) =>
+              unassignKeys.mutate(
+                { guardrailId: guardrail.id, ids },
+                { onSuccess: invalidateCounts }
+              )
+            }
             candidates={(keys.data ?? [])
               .map((key) => ({
                 id: key.hash,
@@ -827,13 +1056,16 @@ function GuardrailCard({
               .filter((key) => !assignedKeys.some((a) => a.key_hash === key.id))}
             assigned={assignedKeys.map((a) => ({
               id: a.key_hash,
-              label: keyLabel(a),
+              label:
+                a.key_name?.trim() || a.key_label || keyNameByHash.get(a.key_hash) || a.key_hash,
               detail: a.key_label ?? undefined,
             }))}
           />
 
           <AssignmentSection
             title="Members"
+            guardrailName={guardrail.name}
+            totalCount={membersTotalCount}
             pending={assignMembers.isPending || unassignMembers.isPending}
             error={(assignMembers.error ?? unassignMembers.error) as ApiError | null}
             isLoading={assignments.members.isPending}
@@ -855,8 +1087,24 @@ function GuardrailCard({
                   ? 'none'
                   : undefined
             }
-            onAdd={(ids) => assignMembers.mutate({ guardrailId: guardrail.id, ids })}
-            onRemove={(ids) => unassignMembers.mutate({ guardrailId: guardrail.id, ids })}
+            onAdd={(ids, callbacks) =>
+              assignMembers.mutate(
+                { guardrailId: guardrail.id, ids },
+                {
+                  onSuccess: () => {
+                    invalidateCounts();
+                    callbacks?.onSuccess?.();
+                  },
+                  onError: () => callbacks?.onError?.(),
+                }
+              )
+            }
+            onRemove={(ids) =>
+              unassignMembers.mutate(
+                { guardrailId: guardrail.id, ids },
+                { onSuccess: invalidateCounts }
+              )
+            }
             // The assignment routes key on `user_id`, and
             // `OrganizationMember.id` *is* that user id — the spec calls it
             // "User ID of the organization member" — so this roster is a
@@ -925,46 +1173,48 @@ function GuardrailCard({
 }
 
 /**
- * One allow/deny line.
+ * One allow/deny fact row.
  *
- * The chip carries the *state* and the line below carries the meaning, because
- * a chip alone is the sort of thing people learn to read past. `ignored_*` is
- * rendered explicitly and separately: a deny-list and an allow-list are
- * opposites, and showing only the allow-list would hide the exclusions.
+ * The value carries the *count state* only when there is one to carry: an
+ * inherited ('Default') list renders no chip at all — the sentence under the
+ * title is the fact, and a shop-wide row of identical Default chips taught
+ * readers to skip the line entirely. `ignored_*` is folded into the same
+ * subtitle: a deny-list and an allow-list are opposites, and showing only
+ * the allow-list would hide the exclusions.
  */
-function PolicyLine({
+function PolicyFactRow({
   label,
   state,
   detail,
   ignored,
 }: {
   label: string;
-  state: { label: string; tone: 'neutral' | 'accent' | 'danger'; body: string };
+  state: { label: string; tone: 'neutral' | 'accent' | 'danger'; body: string; short: string };
   detail: string | null;
   ignored?: string[] | null;
 }) {
-  const theme = useTheme();
+  const base = detail && state.label !== 'Default' && state.label !== 'None' ? detail : state.short;
+  const subtitle = ignored && ignored.length > 0 ? `${base} Excluded: ${ignored.join(', ')}` : base;
   return (
-    <View style={{ gap: 2 }}>
-      <View style={styles.flagRow}>
-        <Text variant="captionStrong" style={styles.flagLabel}>
-          {label}
-        </Text>
-        <Chip label={state.label} tone={state.tone} />
-      </View>
-      <Text variant="micro" tone="tertiary">
-        {detail && state.label !== 'Default' ? `${detail} · ` : ''}
-        {state.body}
-      </Text>
-      {ignored && ignored.length > 0 ? (
-        <Text variant="micro" tone="warning">
-          Excluded: {ignored.join(', ')}
-        </Text>
-      ) : null}
-      <View style={{ height: theme.hairline, backgroundColor: theme.colors.separator }} />
-    </View>
+    <ListRow
+      title={label}
+      subtitle={subtitle}
+      value={state.label === 'Default' ? undefined : state.label}
+      valueTone={
+        state.label === 'Default'
+          ? 'secondary'
+          : state.tone === 'accent'
+            ? 'accent'
+            : state.tone === 'danger'
+              ? 'danger'
+              : 'secondary'
+      }
+    />
   );
 }
+
+/** How many picker rows render before the user asks for more. */
+const PICKER_PAGE_SIZE = 20;
 
 /**
  * Assign / unassign for one subject type.
@@ -975,6 +1225,8 @@ function PolicyLine({
  */
 function AssignmentSection({
   title,
+  guardrailName,
+  totalCount,
   assigned,
   candidates,
   addControl,
@@ -986,6 +1238,12 @@ function AssignmentSection({
   onRemove,
 }: {
   title: string;
+  guardrailName: string;
+  /**
+   * The server's total for this side, from the detail read — not the number
+   * of rows on the fetched page. `null` means the server did not report one.
+   */
+  totalCount: number | null;
   assigned: { id: string; label: string; detail?: string }[];
   candidates: { id: string; label: string }[];
   /**
@@ -1009,40 +1267,82 @@ function AssignmentSection({
    * `[]` and the candidate list to nothing, so the section announced "Nothing
    * assigned. This guardrail is not restricting anything." about data it had
    * never read. "We could not read it" and "there is none" are opposite claims
-   * and only one of them is true here.
+   * and only one of them is true here. Cached data kept after a failed
+   * refetch still counts as known — the chip shows its total and this notice
+   * carries the retry.
    */
   loadFailed?: { noun: string; onRetry: () => void } | null;
-  onAdd: (ids: string[]) => void;
+  onAdd: (ids: string[], callbacks?: { onSuccess?: () => void; onError?: () => void }) => void;
   onRemove: (ids: string[]) => void;
 }) {
   const theme = useTheme();
   const [picking, setPicking] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [visibleCount, setVisibleCount] = useState(PICKER_PAGE_SIZE);
 
-  const unassignOne = useCallback((id: string) => onRemove([id]), [onRemove]);
   const assignSelected = useCallback(() => {
     if (selected.length === 0) return;
-    onAdd(selected);
-    setSelected([]);
-    setPicking(false);
+    // Close and clear only on success. A failed assign keeps the picker open
+    // with the selection intact and the error rendered inside it — discarding
+    // the picks before the request settled lost the user's work on exactly
+    // the accounts (slow, flaky) where re-picking hurts most.
+    onAdd(selected, {
+      onSuccess: () => {
+        setSelected([]);
+        setSearch('');
+        setVisibleCount(PICKER_PAGE_SIZE);
+        setPicking(false);
+      },
+    });
   }, [onAdd, selected]);
+
+  const closePicker = useCallback(() => {
+    setPicking(false);
+    setSelected([]);
+    setSearch('');
+    setVisibleCount(PICKER_PAGE_SIZE);
+  }, []);
+
+  const changeSearch = useCallback((text: string) => {
+    setSearch(text);
+    setVisibleCount(PICKER_PAGE_SIZE);
+  }, []);
+
+  const query = search.trim().toLowerCase();
+  const filteredCandidates =
+    query.length === 0
+      ? candidates
+      : candidates.filter((item) => item.label.toLowerCase().includes(query));
+  const visibleCandidates = filteredCandidates.slice(0, visibleCount);
 
   /**
    * The count chip is a claim about what this guardrail governs, and "0
    * assigned" is the strongest claim on the screen: it says the policy is
-   * inert. Before the assignment read answers, and if it fails, the list behind
-   * this number is empty for a reason that is *not* "there is none" — so the
-   * chip reads as the read's state and leaves the count to the notice and the
-   * rows below, which already distinguish the two cases.
+   * inert. Before the assignment read answers, and if it fails with nothing
+   * cached, the list behind this number is empty for a reason that is *not*
+   * "there is none" — so the chip reads as the read's state and leaves the
+   * count to the notice and the rows below. When the server reported a
+   * total, the chip shows that total, never the page length.
    */
-  const countChip = isLoading
-    ? { label: 'Reading…', tone: 'neutral' as const }
-    : loadFailed
-      ? { label: 'Not read', tone: 'warning' as const }
-      : {
-          label: `${assigned.length} assigned`,
-          tone: assigned.length > 0 ? ('accent' as const) : ('warning' as const),
-        };
+  const countChip =
+    totalCount !== null
+      ? {
+          label: `${totalCount} assigned`,
+          tone: totalCount > 0 ? ('accent' as const) : ('warning' as const),
+        }
+      : isLoading
+        ? { label: 'Reading…', tone: 'neutral' as const }
+        : loadFailed
+          ? { label: 'Not read', tone: 'warning' as const }
+          : {
+              label: `${assigned.length} assigned`,
+              tone: assigned.length > 0 ? ('accent' as const) : ('warning' as const),
+            };
+
+  const shortfall =
+    totalCount !== null && assigned.length < totalCount ? totalCount - assigned.length : 0;
 
   return (
     <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.sm }}>
@@ -1057,6 +1357,12 @@ function AssignmentSection({
         <PartialNotice failedCount={1} noun={loadFailed.noun} onRetry={loadFailed.onRetry} />
       ) : null}
 
+      {shortfall > 0 ? (
+        <Text variant="caption" tone="tertiary">
+          Showing {assigned.length} of {totalCount} assigned — the rest are on later pages.
+        </Text>
+      ) : null}
+
       {assigned.length === 0 && !loadFailed && !isLoading ? (
         <Text variant="caption" tone="warning">
           Nothing assigned. This guardrail is not restricting anything.
@@ -1066,28 +1372,74 @@ function AssignmentSection({
       {isLoading ? <SkeletonList rows={2} /> : null}
 
       {assigned.map((item) => (
-        <ListRow
-          key={item.id}
-          title={item.label}
-          subtitle={item.detail}
-          trailing={
-            <Button
-              label="Remove"
-              variant="ghost"
-              size="sm"
-              onPress={() => unassignOne(item.id)}
-              disabled={pending}
-              accessibilityHint={`Stops ${item.label} being governed by this guardrail`}
-            />
-          }
-        />
+        <View key={item.id} style={{ gap: theme.spacing.sm }}>
+          <ListRow
+            title={item.label}
+            subtitle={item.detail}
+            trailing={
+              confirmingId === item.id ? undefined : (
+                <Button
+                  label="Remove"
+                  variant="ghost"
+                  size="sm"
+                  onPress={() => setConfirmingId(item.id)}
+                  disabled={pending}
+                  testID={`unassign-${item.id}`}
+                  accessibilityHint={`Stops ${item.label} being governed by this guardrail`}
+                />
+              )
+            }
+          />
+          {confirmingId === item.id ? (
+            <View style={{ gap: theme.spacing.sm }}>
+              <Text variant="bodyStrong">Stop governing {item.label}?</Text>
+              <Text variant="caption" tone="secondary">
+                It will no longer be restricted by {guardrailName}.
+              </Text>
+              <View style={styles.actionRow}>
+                <Button
+                  label="Keep"
+                  variant="secondary"
+                  onPress={() => setConfirmingId(null)}
+                  style={styles.action}
+                  testID={`keep-${item.id}`}
+                />
+                <Button
+                  label="Remove"
+                  variant="destructive"
+                  onPress={() => {
+                    setConfirmingId(null);
+                    onRemove([item.id]);
+                  }}
+                  disabled={pending}
+                  style={styles.action}
+                  testID={`confirm-unassign-${item.id}`}
+                  accessibilityHint={`Stops ${item.label} being governed by ${guardrailName}`}
+                />
+              </View>
+            </View>
+          ) : null}
+        </View>
       ))}
 
       {candidates.length > 0 ? (
         <View style={{ gap: theme.spacing.xs }}>
           {picking ? (
             <>
-              {candidates.map((item) => {
+              <TextField
+                accessibilityLabel={`Search ${title.toLowerCase()}`}
+                variant="search"
+                value={search}
+                onChangeText={changeSearch}
+                onClear={() => changeSearch('')}
+                placeholder={`Search by name`}
+              />
+              {filteredCandidates.length === 0 ? (
+                <Text variant="caption" tone="tertiary">
+                  No candidates match “{search.trim()}”.
+                </Text>
+              ) : null}
+              {visibleCandidates.map((item) => {
                 const on = selected.includes(item.id);
                 return (
                   <Pressable
@@ -1099,6 +1451,7 @@ function AssignmentSection({
                     }
                     accessibilityRole="checkbox"
                     accessibilityState={{ checked: on }}
+                    accessibilityLabel={item.label}
                   >
                     <ListRow
                       title={item.label}
@@ -1107,14 +1460,22 @@ function AssignmentSection({
                   </Pressable>
                 );
               })}
+              {filteredCandidates.length > visibleCount ? (
+                <Button
+                  label={`Show more candidates (${filteredCandidates.length - visibleCount} more)`}
+                  variant="ghost"
+                  size="sm"
+                  onPress={() => setVisibleCount((current) => current + PICKER_PAGE_SIZE)}
+                  style={{ alignSelf: 'flex-start' }}
+                  accessibilityHint="Shows more candidates in this picker"
+                />
+              ) : null}
+              {error ? <ErrorState error={error} compact /> : null}
               <View style={styles.actionRow}>
                 <Button
                   label="Cancel"
                   variant="ghost"
-                  onPress={() => {
-                    setPicking(false);
-                    setSelected([]);
-                  }}
+                  onPress={closePicker}
                   style={styles.action}
                 />
                 <Button
@@ -1143,7 +1504,7 @@ function AssignmentSection({
         </Text>
       ) : null}
 
-      {error ? <ErrorState error={error} compact /> : null}
+      {error && !picking ? <ErrorState error={error} compact /> : null}
     </View>
   );
 }
@@ -1154,9 +1515,26 @@ export default function GuardrailsScreen() {
   const theme = useTheme();
   const tier = useCredentialTier();
   const canManage = useCan('guardrails.manage');
+  const queryClient = useQueryClient();
   const query = useGuardrails(tier, canManage);
+  // One bulk read for every card's count, instead of two assignment
+  // requests per card on mount. The per-guardrail detail lists live in the
+  // cards, gated on expand.
+  const countsQuery = useGuardrailAssignmentCounts(tier, canManage);
+  // Workspace names + default-guardrail ids, for the scope line and the
+  // Default chip. One deduped read for the whole screen.
+  const workspacesQuery = useWorkspaces(tier, canManage);
   const [creating, setCreating] = useState(false);
+  const [createOpenCount, setCreateOpenCount] = useState(0);
   const [editing, setEditing] = useState<Guardrail | null>(null);
+
+  // Every open is a fresh sheet: the counter is part of the key, so the
+  // second creation starts blank instead of pre-filled with the first —
+  // fields and mutation errors alike (a remount resets both).
+  const openCreate = useCallback(() => {
+    setCreateOpenCount((count) => count + 1);
+    setCreating(true);
+  }, []);
 
   const guardrails = useMemo(() => query.data?.data ?? [], [query.data]);
   const total = query.data?.totalCount ?? null;
@@ -1177,6 +1555,55 @@ export default function GuardrailsScreen() {
     (g) => g.limit_usd !== null && g.limit_usd !== undefined && g.limit_usd !== 0
   ).length;
 
+  /**
+   * Bulk counts by guardrail id. *Known* only once the bulk read has
+   * answered (`data !== undefined` — the query settles both sides together,
+   * and cached data kept after a failed refetch still counts as known,
+   * with the PartialNotice below carrying the retry).
+   */
+  const countsByGuardrailId = countsQuery.data?.byGuardrailId;
+  const assignedCountFor = useCallback(
+    (guardrailId: string): number | null => {
+      if (countsByGuardrailId === undefined) return null;
+      const entry = countsByGuardrailId[guardrailId];
+      return (entry?.keyCount ?? 0) + (entry?.memberCount ?? 0);
+    },
+    [countsByGuardrailId]
+  );
+
+  const workspaceNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const workspace of workspacesQuery.data ?? []) {
+      if (workspace.id) map.set(workspace.id, workspace.name);
+    }
+    return map;
+  }, [workspacesQuery.data]);
+
+  const defaultGuardrailIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const workspace of workspacesQuery.data ?? []) {
+      if (workspace.default_guardrail_id) ids.add(workspace.default_guardrail_id);
+    }
+    return ids;
+  }, [workspacesQuery.data]);
+
+  /**
+   * Pull-to-refresh refreshes what the screen actually shows: the policy
+   * list and every per-guardrail assignment cache (both live under the
+   * `guardrails` prefix), the bulk counts, the workspace names, and the
+   * key/member rosters an expanded card reads. Refetching only the headline
+   * list left all of those stale under a fresh "Updated" stamp.
+   */
+  const refresh = useCallback(() => {
+    void Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['guardrails'] }),
+      queryClient.invalidateQueries({ queryKey: ['guardrailAssignmentCounts'] }),
+      queryClient.invalidateQueries({ queryKey: ['workspaces'] }),
+      queryClient.invalidateQueries({ queryKey: ['keys'] }),
+      queryClient.invalidateQueries({ queryKey: ['organization'] }),
+    ]);
+  }, [queryClient]);
+
   // Refreshes the policies listed below, which the header summarises.
   const summary = [
     query.isPending
@@ -1193,13 +1620,12 @@ export default function GuardrailsScreen() {
   return (
     <Screen
       testID="guardrails-screen"
-      onRefresh={canManage ? () => void query.refetch() : undefined}
+      onRefresh={canManage ? refresh : undefined}
       refreshing={query.isRefetching && !query.isPending}
     >
       <Stack.Screen options={{ title: 'Guardrails' }} />
 
       <View style={{ gap: theme.spacing.xs }}>
-        <Text variant="title1">Guardrails</Text>
         <Text variant="caption" tone="tertiary" tabular>
           {canManage ? summary : 'Management key required'}
         </Text>
@@ -1210,9 +1636,16 @@ export default function GuardrailsScreen() {
         ) : null}
       </View>
 
+      {canManage && countsQuery.isError ? (
+        <PartialNotice
+          failedCount={1}
+          noun="assignment count"
+          onRetry={() => void countsQuery.refetch()}
+        />
+      ) : null}
+
       <Text variant="callout" tone="secondary">
-        A guardrail is the only surface in this API that can refuse a request rather than merely
-        charge for it. OpenRouter enforces it; this app only reads and writes the policy.
+        The one surface that can refuse a request instead of merely charging for it.
       </Text>
 
       {!canManage ? <ManagementGate capability="guardrails.manage" /> : null}
@@ -1221,7 +1654,7 @@ export default function GuardrailsScreen() {
         <Button
           label="Create guardrail"
           block
-          onPress={() => setCreating(true)}
+          onPress={openCreate}
           leading={<Icon name="add" size={18} />}
           accessibilityHint="Opens a form that creates a policy on OpenRouter"
         />
@@ -1240,7 +1673,7 @@ export default function GuardrailsScreen() {
           action={
             <Button
               label="Create guardrail"
-              onPress={() => setCreating(true)}
+              onPress={openCreate}
               leading={<Icon name="add" size={16} />}
             />
           }
@@ -1263,6 +1696,13 @@ export default function GuardrailsScreen() {
               key={guardrail.id}
               guardrail={guardrail}
               tier={tier}
+              assignedCount={assignedCountFor(guardrail.id)}
+              workspaceName={
+                guardrail.workspace_id
+                  ? (workspaceNameById.get(guardrail.workspace_id) ?? null)
+                  : null
+              }
+              isDefault={defaultGuardrailIds.has(guardrail.id)}
               onEdit={() => setEditing(guardrail)}
             />
           ))}
@@ -1270,7 +1710,7 @@ export default function GuardrailsScreen() {
       ) : null}
 
       <GuardrailSheet
-        key="create"
+        key={`create-${createOpenCount}`}
         visible={creating}
         onClose={() => setCreating(false)}
         existing={null}
@@ -1290,17 +1730,8 @@ export default function GuardrailsScreen() {
 const styles = StyleSheet.create({
   actionRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
   action: { flexGrow: 1, flexShrink: 1, flexBasis: 120 },
-  moneyRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  moneyInput: { flex: 1, fontVariant: ['tabular-nums'] },
   segments: { flexDirection: 'row' },
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  toggleText: { flex: 1 },
   flagRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   flagLabel: { flex: 1 },
 });

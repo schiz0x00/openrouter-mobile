@@ -12,12 +12,21 @@
  *     is the value the route refuses, so the field rejects it and points at
  *     Remove cap instead.
  *   - A *lifetime* budget (`reset_interval: null`) is real and read-only. Its
- *     row must not offer an editor, because the `PUT` cannot address it.
+ *     row must not offer an editor, because the `PUT` cannot address it — and
+ *     it counts as a cap everywhere: a lifetime-only workspace is never
+ *     described as having no cap.
  *   - `limit_usd: 0` on the way back must read as "no cap", not as "$0.00",
  *     which reads as a cap that has been hit.
- *   - the card must not state a cap count at all before the budgets read that
- *     produces it has answered, or after it failed: "No caps" is a claim about
- *     a containment control, and an unread one is not an uncapped one.
+ *   - Cards rest collapsed and fetch budgets only on first expand; before
+ *     that read the header says "Caps not read" rather than guessing, and
+ *     while it is in flight or failed it must not answer "No caps" either.
+ *   - The editor lives in a `Sheet`: its errors render inside the sheet,
+ *     Cancel/Keep-cap are disabled while a write is pending, a dirty amount
+ *     asks before it is discarded, and Remove cap does not exist at all
+ *     when there is no cap to remove.
+ *   - When the server-reported total runs past the page held, a shortfall
+ *     notice says so and the counts are labelled "of those shown"; a null
+ *     total asserts nothing.
  *   - a field that cannot be parsed as an amount must say so, because the Save
  *     button beside it is disabled and a disabled button explains nothing.
  *   - a failed removal must not be rendered above the *next* interval's editor;
@@ -70,14 +79,20 @@ beforeEach(() => {
   });
 });
 
-/** Opens the inline editor for one interval row. */
+/** Expands the (only) workspace card, which rests collapsed. */
+async function expandCard(result: Awaited<ReturnType<typeof renderScreen>>, workspaceId = 'w1') {
+  await fireEvent.press(result.getByTestId(`workspace-expand-${workspaceId}`));
+}
+
+/** Opens the Sheet editor for one interval row. */
 async function openEditor(rowLabel: string) {
   const result = await renderScreen(<WorkspacesScreen />);
+  await expandCard(result);
   const row = await waitFor(() => result.getByTestId(`budget-${rowLabel.toLowerCase()}`));
   // The row, not the title text: `ListRow` puts its press handler and its
   // accessibility label on the container.
   await fireEvent.press(row);
-  // The editor replaces the row in the same commit, so this is a render
+  // The Sheet replaces the row in the same commit, so this is a render
   // boundary rather than a network one — but it is still a render, and
   // asserting before it lands is a race the test would lose intermittently.
   await waitFor(() =>
@@ -90,15 +105,64 @@ describe('a workspace with a monthly cap', () => {
   it('renders the cap the server reported', async () => {
     givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
     const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
     await waitFor(() => expect(result.getByText('$500.00')).toBeTruthy());
   });
 
   it('says the spend against the cap is not shown, rather than implying a percentage', async () => {
     givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
     const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
     // The budgets route returns the cap and nothing else, so any percentage
     // here would be a number the app does not have.
     await waitFor(() => expect(result.getByText(/Spend not shown/)).toBeTruthy());
+  });
+});
+
+describe('collapsed cards', () => {
+  it('rest collapsed, fetch budgets only on expand, and keep the read after collapsing again', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await renderScreen(<WorkspacesScreen />);
+
+    // Collapsed: no budgets request spent, no rows or flags mounted, and no
+    // in-body duplicate of the stack title.
+    await waitFor(() => expect(result.getByTestId('workspace-expand-w1')).toBeTruthy());
+    expect(mockedOpenrouter.fetchWorkspaceBudgets).not.toHaveBeenCalled();
+    expect(result.queryByTestId('budget-monthly')).toBeNull();
+    expect(result.queryByText('BYOK spend in budgets')).toBeNull();
+    expect(result.queryByText('Workspaces')).toBeNull();
+    expect(result.getByText('Caps not read')).toBeTruthy();
+
+    await expandCard(result);
+    await waitFor(() => expect(result.getByTestId('budget-monthly')).toBeTruthy());
+    expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(1);
+    expect(result.getByText('1 capped')).toBeTruthy();
+
+    // Collapsing hides the body but keeps the read: the header still knows,
+    // and no second request is spent on re-expand.
+    await expandCard(result);
+    await waitFor(() => expect(result.queryByTestId('budget-monthly')).toBeNull());
+    expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(1);
+    expect(result.getByText('1 capped')).toBeTruthy();
+  });
+});
+
+describe('a workspace with only a lifetime cap', () => {
+  it('is described as capped, never as having no cap', async () => {
+    // A lifetime budget never refills, but it is still the containment
+    // control on this workspace. Counting only resetting intervals made the
+    // header say "No caps" over its own lifetime row.
+    givenApi({
+      fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, reset_interval: null, limit_usd: 5000 }],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+
+    await waitFor(() => expect(result.getByText('1 capped · incl. lifetime')).toBeTruthy());
+    expect(result.queryByText('No caps')).toBeNull();
+    expect(result.queryByText(/No cap is set on this workspace/)).toBeNull();
+    expect(result.getByText(/reports the cap, not the spend against it/)).toBeTruthy();
+    expect(result.getByText('$5K')).toBeTruthy();
   });
 });
 
@@ -120,6 +184,13 @@ describe('clearing a cap', () => {
     expect(mockedOpenrouter.upsertWorkspaceBudget).not.toHaveBeenCalled();
   });
 
+  it('does not offer Remove cap at all when there is no cap to remove', async () => {
+    // A disabled destructive button over an absent cap reads as a broken
+    // control; the button simply is not there.
+    const result = await openEditor('Monthly');
+    expect(result.queryByTestId('budget-request-clear-monthly')).toBeNull();
+  });
+
   it('does not offer the editor for a lifetime budget', async () => {
     // `reset_interval: null` is a real budget, and `PUT` cannot address it, so
     // an editor for it would be a control that cannot work.
@@ -127,6 +198,7 @@ describe('clearing a cap', () => {
       fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, reset_interval: null, limit_usd: 5000 }],
     });
     const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
     const row = await waitFor(() => result.getByTestId('budget-lifetime'));
     // The reason is carried in the row's accessibility hint rather than as
     // visible text, so the observable is the row being disabled — a row that
@@ -149,7 +221,7 @@ describe('setting a cap', () => {
     });
   });
 
-  it('refuses zero and points at Remove cap, because the route does', async () => {
+  it('refuses zero, because the route does', async () => {
     // `$0` is the value `PUT` rejects, so accepting it here would only move
     // the failure from a clear message to a server error.
     const result = await openEditor('Monthly');
@@ -157,10 +229,103 @@ describe('setting a cap', () => {
     await userEvent.clear(field);
     await userEvent.type(field, '0');
 
-    await waitFor(() =>
-      expect(result.getByText(/A cap has to be above \$0\. Use Remove cap/)).toBeTruthy()
-    );
+    await waitFor(() => expect(result.getByText(/A cap has to be above \$0\./)).toBeTruthy());
     expect(mockedOpenrouter.upsertWorkspaceBudget).not.toHaveBeenCalled();
+  });
+
+  it('shows a failed save inside the sheet and rolls the row back', async () => {
+    // The error used to vanish with the editor that rendered it. Now the
+    // sheet stays open on failure, the error is in it, and the optimistic
+    // patch is rolled back so the row behind still shows the old cap.
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    givenApiFailure(
+      'upsertWorkspaceBudget',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, '250');
+    await fireEvent.press(result.getByTestId('budget-save-monthly'));
+
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+    expect(result.getByTestId('budget-input-monthly')).toBeTruthy();
+
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.getByText(/Discard changes\?/)).toBeTruthy());
+    await fireEvent.press(result.getByTestId('budget-discard-monthly'));
+    await waitFor(() => expect(result.getByText('$500.00')).toBeTruthy());
+  });
+
+  it('disables Cancel while the save is in flight', async () => {
+    // Cancelling mid-flight used to unmount the only place the mutation
+    // error rendered, so a failed save the user tried to abandon vanished.
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.upsertWorkspaceBudget as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        })
+    );
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, '250');
+    await fireEvent.press(result.getByTestId('budget-save-monthly'));
+
+    await waitFor(() =>
+      expect(result.getByLabelText('Cancel').props.accessibilityState).toMatchObject({
+        disabled: true,
+      })
+    );
+
+    deferred.resolve?.({ ...MONTHLY_CAP, limit_usd: 250 });
+  });
+
+  it('disables Keep cap while the removal is in flight', async () => {
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.deleteWorkspaceBudget as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        })
+    );
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await openEditor('Monthly');
+    await fireEvent.press(result.getByTestId('budget-request-clear-monthly'));
+    await waitFor(() => expect(result.getByTestId('budget-clear-monthly')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('budget-clear-monthly'));
+
+    await waitFor(() =>
+      expect(result.getByLabelText('Keep cap').props.accessibilityState).toMatchObject({
+        disabled: true,
+      })
+    );
+
+    deferred.resolve?.(undefined);
+  });
+
+  it('asks before discarding a typed amount, and cancelling the prompt keeps editing', async () => {
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.type(field, '250');
+
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.getByText(/Discard changes\?/)).toBeTruthy());
+    // The prompt replaces the form while it is up; the typed amount behind
+    // it is untouched, as the Keep-editing assertion below proves.
+    expect(result.queryByTestId('budget-input-monthly')).toBeNull();
+
+    await fireEvent.press(result.getByTestId('budget-keep-editing-monthly'));
+    await waitFor(() => expect(result.queryByText(/Discard changes\?/)).toBeNull());
+    expect(result.getByTestId('budget-input-monthly').props.value).toBe('250');
+
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.getByText(/Discard changes\?/)).toBeTruthy());
+    await fireEvent.press(result.getByTestId('budget-discard-monthly'));
+    await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
   });
 });
 
@@ -170,6 +335,7 @@ describe('a zero cap reported by the server', () => {
     // budget on a containment screen.
     givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, limit_usd: 0 }] });
     const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
     // Every uncapped interval reads "No limit", so this asserts on the count
     // rather than a single match — and on the *absence* of a zero-dollar cap,
     // which is the specific misreading being defended.
@@ -187,7 +353,7 @@ describe('a zero cap reported by the server', () => {
  * start, which is exactly when a reader is deciding whether to trust the screen.
  */
 describe('a workspace whose caps have not been read', () => {
-  it('says the read is in flight instead of answering "No caps"', async () => {
+  it('says the read has not happened, then that it is in flight, instead of answering "No caps"', async () => {
     const deferred: { resolve?: (value: unknown) => void } = {};
     (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockImplementation(
       () =>
@@ -197,12 +363,19 @@ describe('a workspace whose caps have not been read', () => {
     );
 
     const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Caps not read')).toBeTruthy());
+    expect(mockedOpenrouter.fetchWorkspaceBudgets).not.toHaveBeenCalled();
+    expect(result.queryByText('No caps')).toBeNull();
+
+    await expandCard(result);
     await waitFor(() => expect(result.getByText('Checking caps…')).toBeTruthy());
+    expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(1);
     expect(result.queryByText('No caps')).toBeNull();
     expect(result.queryByText(/No cap is set on this workspace/)).toBeNull();
     expect(result.getByText(/nothing on this card says whether a cap is set/)).toBeTruthy();
 
     deferred.resolve?.([]);
+    await waitFor(() => expect(result.getByText('No caps')).toBeTruthy());
   });
 
   it('says so when the read failed, instead of reading as an all-clear', async () => {
@@ -211,12 +384,39 @@ describe('a workspace whose caps have not been read', () => {
       new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
     );
     const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
 
     await waitFor(() => expect(result.getByText('Caps unread')).toBeTruthy());
     expect(result.getByText('Unread')).toBeTruthy();
     expect(result.queryByText('No caps')).toBeNull();
     expect(result.queryByText(/No cap is set on this workspace/)).toBeNull();
     expect(result.getByText(/This is a missing read, not an all-clear/)).toBeTruthy();
+  });
+});
+
+describe('a paged workspace list', () => {
+  it('shows a shortfall notice and labels its counts "of those shown"', async () => {
+    givenApi({
+      fetchWorkspaces: { data: [WORKSPACE], totalCount: 3 },
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+
+    await waitFor(() => expect(result.getByText(/Showing 1 of 3 workspaces/)).toBeTruthy());
+    // Both the summary line and the notice body carry the qualifier.
+    expect(result.getAllByText(/of those shown/).length).toBeGreaterThan(0);
+  });
+
+  it('asserts no total when the route reports none', async () => {
+    givenApi({
+      fetchWorkspaces: { data: [WORKSPACE], totalCount: null },
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+
+    await waitFor(() => expect(result.getByText('1 workspace')).toBeTruthy());
+    expect(result.queryByText(/Showing 1 of/)).toBeNull();
+    expect(result.queryByText(/of those shown/)).toBeNull();
   });
 });
 
@@ -256,10 +456,15 @@ describe('a failed removal', () => {
       expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
     );
 
-    // Leave the failure where it happened — "Keep cap" is the way back out of
-    // the panel, which stays up because the cap is still there — then open
-    // another interval and check the stale failure has not followed it.
-    await fireEvent.press(result.getByText('Keep cap'));
+    // Leave the failure where it happened — "Keep cap" is the way back to the
+    // untouched form, which stays up because the cap is still there — close
+    // the sheet, then open another interval and check the stale failure has
+    // not followed it.
+    await fireEvent.press(result.getByTestId('budget-keep-monthly'));
+    await waitFor(() => expect(result.getByTestId('budget-input-monthly')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
+
     const daily = await waitFor(() => result.getByTestId('budget-daily'));
     await fireEvent.press(daily);
     await waitFor(() => expect(result.getByTestId('budget-input-daily')).toBeTruthy());
@@ -285,6 +490,7 @@ describe('a failing budgets read', () => {
       new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
     );
     const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
     await waitFor(() =>
       expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
     );
