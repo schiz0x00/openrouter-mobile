@@ -38,8 +38,10 @@ import { Linking, StyleSheet, View } from 'react-native';
 import {
   Button,
   Chip,
+  Disclosure,
   EmptyState,
   ErrorState,
+  IconButton,
   MoneyDisplay,
   Screen,
   Section,
@@ -48,7 +50,9 @@ import {
   Stat,
   Surface,
   Text,
+  announce,
 } from '../../components/ui';
+import { Icon } from '../../components/ui/Icon';
 import { useGeneration, useGenerationContent } from '../../hooks/queries';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import type { Generation, GenerationContent } from '../../lib/api/schemas';
@@ -119,6 +123,10 @@ function truncate(value: string, limit = 1200): { text: string; clipped: boolean
 /**
  * A label/value pair. `unavailable` renders the value in the tertiary tone so
  * `Not reported` reads as an absence rather than as a figure.
+ *
+ * Display-only by design: this screen has no editable input, so the shared
+ * `TextField` (an entry control) does not apply — the pair composes from
+ * `Text` directly, with `mono` values taking the mono type token's family.
  */
 function Field({
   label,
@@ -154,7 +162,11 @@ function Field({
           {value}
         </Text>
         {note ? (
-          <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
+          // Notes are demoted to a two-line caption (visual prose cap): the
+          // full note stays in this row's accessibility label above, so
+          // capping the visible lines never deletes the explanation — it
+          // only stops it competing with the figure it annotates.
+          <Text variant="caption" tone="tertiary" numberOfLines={2} style={{ marginTop: 2 }}>
             {note}
           </Text>
         ) : null}
@@ -563,15 +575,25 @@ export default function GenerationDetailScreen() {
   const query = useGeneration(allowed ? id : null);
   const generation = query.data ?? null;
 
+  // Stored content is lifted to the screen (keyed by the route id, enabled
+  // once the generation itself exists) so the header can state the verdict
+  // up front and pull-to-refresh can fan out to both queries — the gesture
+  // used to refetch only the generation record while the content spinner
+  // had already dismissed.
+  const contentQuery = useGenerationContent(generation ? generation.id : null);
+
   const [copied, setCopied] = useState(false);
-  // The button reverts itself after a beat so the confirmation does not stick.
-  // The timer has to be owned and torn down: leaving it bare meant a screen
-  // dismissed inside those 2.2s kept the callback alive until it fired at a
-  // component that is no longer mounted.
+  const [idCopied, setIdCopied] = useState(false);
+  // The buttons revert themselves after a beat so the confirmation does not
+  // stick. The timers have to be owned and torn down: leaving them bare
+  // meant a screen dismissed inside those 2.2s kept the callbacks alive
+  // until they fired at a component that is no longer mounted.
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const idCopiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
       if (copiedTimer.current) clearTimeout(copiedTimer.current);
+      if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
     },
     []
   );
@@ -581,8 +603,20 @@ export default function GenerationDetailScreen() {
     void Clipboard.setStringAsync(buildDebugSummary(generation));
     setCopied(true);
     void haptics.success();
+    // The label swap alone is silent under VoiceOver — announce the copy so
+    // the screen's exit action confirms itself out loud too.
+    announce('Debug summary copied');
     if (copiedTimer.current) clearTimeout(copiedTimer.current);
     copiedTimer.current = setTimeout(() => setCopied(false), 2200);
+  }, [generation]);
+
+  const onCopyId = useCallback(() => {
+    if (!generation) return;
+    void Clipboard.setStringAsync(generation.id);
+    setIdCopied(true);
+    announce('Generation ID copied');
+    if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
+    idCopiedTimer.current = setTimeout(() => setIdCopied(false), 2200);
   }, [generation]);
 
   const title = generation?.model ?? 'Request';
@@ -623,9 +657,18 @@ export default function GenerationDetailScreen() {
     <Screen
       testID="generation-detail"
       onRefresh={() => {
-        void query.refetch();
+        // One gesture, both queries: the generation record and its stored
+        // content settle independently, so refreshing only the record left
+        // stale content under a dismissed spinner.
+        void Promise.allSettled([query.refetch(), ...(generation ? [contentQuery.refetch()] : [])]);
       }}
-      refreshing={query.isFetching && !query.isPending}
+      // Either query drives the spinner while a generation is on screen.
+      // The content term is gated on `!isPending` so its first-load skeleton
+      // does not also show the refresh line beside it.
+      refreshing={
+        (query.isFetching && !query.isPending) ||
+        (generation !== null && contentQuery.isFetching && !contentQuery.isPending)
+      }
     >
       <Stack.Screen options={{ title }} />
 
@@ -638,8 +681,11 @@ export default function GenerationDetailScreen() {
       {generation ? (
         <GenerationBody
           generation={generation}
+          content={contentQuery}
           onCopy={onCopy}
           copied={copied}
+          onCopyId={onCopyId}
+          idCopied={idCopied}
           fetchedAt={query.dataUpdatedAt || null}
         />
       ) : null}
@@ -649,31 +695,86 @@ export default function GenerationDetailScreen() {
 
 /* ------------------------------------------------------------------- body -- */
 
+/**
+ * The one-line verdict hoisted into the header card, derived from the same
+ * content query the sections below render from — so the header states the
+ * decisive fact ("why is there no content?" / "how did this fail?") before
+ * the user scrolls a single section to find it.
+ *
+ * Priority is failure first: a recorded error outranks the not-logged
+ * explanation, which outranks an empty payload. A still-pending content
+ * query yields no verdict at all — claiming "not logged" before the answer
+ * arrives would be a guess dressed as a fact. A stored completion needs no
+ * verdict line; the content itself is the good news.
+ */
+function headerVerdict(
+  content: ReturnType<typeof useGenerationContent>
+): { text: string; tone: 'warning' | 'secondary'; icon: 'warning' | 'info' } | null {
+  const error = content.data?.error;
+  if (error) {
+    const attempts = (error.previous_errors?.length ?? 0) + 1;
+    return {
+      text: `Failed after ${attempts} ${attempts === 1 ? 'attempt' : 'attempts'} — see error`,
+      tone: 'warning',
+      icon: 'warning',
+    };
+  }
+
+  if (content.isError && isContentUnavailable(toApiError(content.error))) {
+    return {
+      text: 'Content not logged — I/O logging was off',
+      tone: 'secondary',
+      icon: 'info',
+    };
+  }
+
+  const nothingStored =
+    !content.isPending &&
+    !content.isError &&
+    content.data !== undefined &&
+    content.data.input === null &&
+    content.data.output === null &&
+    (content.data.error === null || content.data.error === undefined);
+  if (nothingStored) {
+    return { text: 'No content stored for this request', tone: 'secondary', icon: 'info' };
+  }
+
+  return null;
+}
+
 function GenerationBody({
   generation: g,
+  content,
   onCopy,
   copied,
+  onCopyId,
+  idCopied,
   fetchedAt,
 }: {
   generation: Generation;
+  content: ReturnType<typeof useGenerationContent>;
   onCopy: () => void;
   copied: boolean;
+  onCopyId: () => void;
+  idCopied: boolean;
   fetchedAt: number | null;
 }) {
   const theme = useTheme();
-  const content = useGenerationContent(g.id);
 
   const createdMs = g.created_at ? new Date(g.created_at).getTime() : null;
   const validCreated = createdMs !== null && Number.isFinite(createdMs) ? createdMs : null;
+  const verdict = headerVerdict(content);
 
   return (
     <Section gap={theme.spacing.xl}>
-      {/* 1 — header */}
+      {/* 1 — header: identity, verdict, cost, and both copy actions. The
+          export actions used to sit after eight sections at the very
+          bottom; they are the screen's exit actions, so they live here. */}
       <Surface level="base" padding={theme.spacing.lg}>
         <Text variant="overline" tone="tertiary">
           Model
         </Text>
-        <Text variant="title1" style={{ marginTop: 4 }} selectable>
+        <Text variant="title1" style={{ marginTop: theme.spacing.xs }} selectable>
           {text(g.model, 'Model not reported')}
         </Text>
 
@@ -696,49 +797,75 @@ function GenerationBody({
             .join(' · ')}
         </Text>
 
-        <View style={{ marginTop: theme.spacing.xl }}>
+        {verdict ? (
+          <View style={[styles.verdictRow, { marginTop: theme.spacing.md, gap: theme.spacing.xs }]}>
+            <Icon name={verdict.icon} size={16} tone={verdict.tone} />
+            <Text variant="captionStrong" tone={verdict.tone} style={styles.verdictText}>
+              {verdict.text}
+            </Text>
+          </View>
+        ) : null}
+
+        <View style={{ marginTop: verdict ? theme.spacing.lg : theme.spacing.xl }}>
           <MoneyDisplay amount={g.total_cost} caption="Charged to your account · USD" />
         </View>
 
         <Divider />
-        <Text
-          variant="caption"
-          tone="tertiary"
-          selectable
-          numberOfLines={1}
-          style={{ marginTop: theme.spacing.md }}
-        >
-          {g.id}
-        </Text>
+        <View style={[styles.idRow, { marginTop: theme.spacing.md, gap: theme.spacing.sm }]}>
+          <Text
+            variant="mono"
+            tone="secondary"
+            selectable
+            numberOfLines={2}
+            style={styles.generationId}
+          >
+            {g.id}
+          </Text>
+          <IconButton
+            label={`Copy generation ID ${g.id}`}
+            testID="copy-generation-id"
+            onPress={onCopyId}
+          >
+            <Icon
+              name={idCopied ? 'check' : 'copy'}
+              size={20}
+              tone={idCopied ? 'success' : 'secondary'}
+            />
+          </IconButton>
+        </View>
+
+        <View style={{ marginTop: theme.spacing.md }}>
+          <Button
+            label={copied ? 'Debug summary copied' : 'Copy debug summary'}
+            variant={copied ? 'secondary' : 'primary'}
+            onPress={onCopy}
+            testID="copy-debug-summary"
+            accessibilityHint="Copies every reported field of this request as plain text."
+          />
+        </View>
       </Surface>
 
-      {/* 2 — cost */}
-      <CostSection g={g} />
-
-      {/* 3 — tokens */}
-      <TokenSection g={g} />
-
-      {/* 4 — performance */}
-      <PerformanceSection g={g} />
-
-      {/* 5 + identifiers + tools */}
-      <RoutingSection g={g} />
-
-      {/* 6 — provider waterfall */}
-      <WaterfallSection g={g} />
-
-      {/* 7 — stored content */}
-      <ContentSection query={content} />
-
-      {/* 8 — error, when the generation itself failed */}
+      {/* 2 — the failure itself, when the generation failed. It used to
+          render last, after the stored-content section it explains. */}
       {content.data?.error ? <GenerationErrorSection content={content.data} /> : null}
 
-      <Button
-        label={copied ? 'Debug summary copied' : 'Copy debug summary'}
-        variant={copied ? 'secondary' : 'primary'}
-        onPress={onCopy}
-        accessibilityHint="Copies every reported field of this request as plain text."
-      />
+      {/* 3 — stored content (or why there is none) */}
+      <ContentSection query={content} />
+
+      {/* 4 — provider waterfall */}
+      <WaterfallSection g={g} />
+
+      {/* 5 — cost */}
+      <CostSection g={g} />
+
+      {/* 6 — tokens */}
+      <TokenSection g={g} />
+
+      {/* 7 — performance */}
+      <PerformanceSection g={g} />
+
+      {/* 8 + identifiers + tools */}
+      <RoutingSection g={g} />
     </Section>
   );
 }
@@ -782,15 +909,27 @@ function CostSection({ g }: { g: Generation }) {
         <Divider />
         <View style={{ height: theme.spacing.md }} />
 
+        {/* The short reading stays visible (capped at two lines); the full
+            explanation sits behind the disclosure rather than spending the
+            fold on prose. Field names are plain text here — a caption is
+            not markdown, and literal backticks read as a rendering bug. */}
         <Text
           variant="caption"
           tone={costAndUsageAgree ? 'tertiary' : 'warning'}
+          numberOfLines={2}
           style={styles.explain}
         >
           {costAndUsageAgree
-            ? 'The two figures above are the same number: OpenRouter documents `usage` and `total_cost` as equal, and on this request they are.'
-            : 'OpenRouter documents `usage` and `total_cost` as equal, but they differ here. The cost charged is the one above them — `usage` is shown as reported, not corrected.'}
+            ? 'Usage and total_cost match on this request.'
+            : 'Usage differs from total_cost here — the charged cost is the first figure above.'}
         </Text>
+        <Disclosure title="Why these two figures can differ">
+          <Text variant="caption" tone="secondary" style={styles.explain}>
+            {costAndUsageAgree
+              ? 'The two figures above are the same number: OpenRouter documents usage and total_cost as equal, and on this request they are.'
+              : 'OpenRouter documents usage and total_cost as equal, but they differ here. The cost charged is the one above them — usage is shown as reported, not corrected.'}
+          </Text>
+        </Disclosure>
 
         <Field
           label="Upstream provider cost"
@@ -966,11 +1105,21 @@ function TokenSection({ g }: { g: Generation }) {
           </Text>
         )}
 
-        <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.lg }}>
-          OpenRouter normalises the counts for billing; the provider counts natively. The two
-          disagree whenever a provider merges, truncates, or adds tokens of its own — the accounted
-          figure above is the one you are charged on.
+        <Text
+          variant="caption"
+          tone="tertiary"
+          numberOfLines={2}
+          style={{ marginTop: theme.spacing.lg }}
+        >
+          OpenRouter counts tokens for billing; the provider counts natively — the two can differ.
         </Text>
+        <Disclosure title="Why the two counts can disagree">
+          <Text variant="caption" tone="secondary">
+            OpenRouter normalises the counts for billing; the provider counts natively. The two
+            disagree whenever a provider merges, truncates, or adds tokens of its own — the
+            accounted figure above is the one you are charged on.
+          </Text>
+        </Disclosure>
       </Surface>
     </View>
   );
@@ -1040,7 +1189,7 @@ function PerformanceSection({ g }: { g: Generation }) {
           label="Native finish reason"
           value={text(g.native_finish_reason)}
           unavailable={g.native_finish_reason === null || g.native_finish_reason === undefined}
-          note="The provider’s own value, verbatim. `tool_calls` and `stop` map onto different normalised names."
+          note="The provider’s own value, verbatim. tool_calls and stop map onto different normalised names."
         />
       </Surface>
     </View>
@@ -1242,40 +1391,35 @@ function WaterfallSection({ g }: { g: Generation }) {
             providerCount > failedProviders + 1 ? `, ${providerCount} providers in total.` : '.'
           }`;
 
-  const a11y = [
-    `Provider waterfall, ${total} ${total === 1 ? 'attempt' : 'attempts'}.`,
-    headline,
-    ...chain.map(
-      (entry, i) =>
-        `Attempt ${i + 1}: ${text(entry?.provider_name, 'unnamed provider')}, status ${statusLabel(
-          entry?.status
-        )}, ${
-          entry?.latency === null || entry?.latency === undefined
-            ? 'latency not reported'
-            : formatDuration(entry.latency)
-        }`
-    ),
-  ].join(' ');
-
+  // No grouped accessible wrapper: `accessible` on a container collapses
+  // the whole subtree into ONE screen-reader stop, swallowing each
+  // AttemptRow's richer per-attempt label (model, endpoint, BYOK, tier)
+  // into a single uninterrupted announcement. The headline is its own
+  // stop and every attempt row is individually focusable — the same
+  // pattern the retry-history rows in GenerationErrorSection use.
   return (
     <View>
       <SectionHeader title="Provider waterfall" />
-      <View accessible accessibilityLabel={a11y}>
-        <Text variant="callout" tone="secondary" style={{ marginBottom: theme.spacing.md }}>
-          {headline}
-        </Text>
-        <View style={{ gap: theme.spacing.sm }}>
-          {chain.map((entry, i) =>
-            entry ? (
-              <AttemptRow
-                key={`${i}-${entry.id ?? entry.endpoint_id ?? 'attempt'}`}
-                attempt={entry}
-                index={i}
-                total={total}
-              />
-            ) : null
-          )}
-        </View>
+      <Text
+        variant="callout"
+        tone="secondary"
+        accessible
+        accessibilityLabel={headline}
+        style={{ marginBottom: theme.spacing.md }}
+      >
+        {headline}
+      </Text>
+      <View style={{ gap: theme.spacing.sm }}>
+        {chain.map((entry, i) =>
+          entry ? (
+            <AttemptRow
+              key={`${i}-${entry.id ?? entry.endpoint_id ?? 'attempt'}`}
+              attempt={entry}
+              index={i}
+              total={total}
+            />
+          ) : null
+        )}
       </View>
     </View>
   );
@@ -1571,6 +1715,10 @@ const styles = StyleSheet.create({
   stacked: {},
   explain: { marginTop: 4 },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
+  verdictRow: { flexDirection: 'row', alignItems: 'center' },
+  verdictText: { flexShrink: 1 },
+  idRow: { flexDirection: 'row', alignItems: 'flex-start' },
+  generationId: { flex: 1, flexShrink: 1 },
   skeletonChips: { flexDirection: 'row', gap: 8, marginTop: 12 },
   // Three token counts side by side do not fit a 320pt phone — `formatTokens`
   // can return eight digits. The row wraps and each cell takes a basis, so a

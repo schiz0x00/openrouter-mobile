@@ -6,10 +6,19 @@
  * written anywhere. `useCredentialStore.connect` does that probe, and a failed
  * probe never reaches the vault, so a typo costs a retry and nothing else.
  *
- * The screen is deliberately shaped around the fact that OpenRouter's two
- * credential classes are not a subset relationship. A regular inference key and
- * a Management key can each do things the other cannot, so the choice is
- * explained up front rather than discovered as a 403 three screens later.
+ * Task-first order: the paste field and its Connect action sit directly under
+ * a one-line tier verdict, reachable without scrolling past reference material
+ * (and above the keyboard at small phone heights, via `Screen`'s keyboard
+ * insets — there is deliberately no bespoke keyboard-avoiding copy here). The
+ * two key types are selectable reference rows *below* the action: a user who
+ * already has a key must not scroll past an essay to reach the field, but a
+ * user about to paste the wrong class of key still gets the deciding sentence
+ * above the field, and the full can/cannot detail behind one disclosure.
+ *
+ * The two credential classes are not a subset relationship. A regular
+ * inference key and a Management key can each do things the other cannot, so
+ * the choice is explained — up front in one line, and in full below the
+ * action — rather than discovered as a 403 three screens later.
  *
  * Paste-a-key is the only path, and the only one this build offers. The OAuth
  * PKCE module (`lib/auth/pkce.ts`) is real and tested but unwired: sending the
@@ -20,14 +29,16 @@
  * comment.
  */
 
+import * as Clipboard from 'expo-clipboard';
 import { router } from 'expo-router';
 import React, { useCallback, useEffect, useState } from 'react';
-import { Linking, StyleSheet, TextInput, View } from 'react-native';
+import { Keyboard, Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
 import {
   Button,
   Chip,
+  Disclosure,
   ErrorState,
   ListRow,
   Screen,
@@ -35,6 +46,7 @@ import {
   SectionHeader,
   Surface,
   Text,
+  TextField,
 } from '../components/ui';
 import { ApiError, toApiError } from '../lib/api/errors';
 import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../lib/api/capabilities';
@@ -44,40 +56,55 @@ import { haptics, useTheme } from '../theme/ThemeProvider';
 
 interface TierCopy {
   title: string;
+  /** The one-line verdict shown above the field for the selected tier. */
   verdict: string;
+  /** At most two visible lines on the selectable row. */
+  summary: string;
   unlocks: string;
   cannot: string;
+  /** The single next-step sentence on the success screen, first-run branch. */
+  nextWhenNoBack: string;
 }
 
 const TIER_COPY: Record<CredentialTier, TierCopy> = {
   regular: {
     title: 'Regular inference key',
-    verdict: 'Recommended for almost everyone.',
+    verdict: 'Recommended: an inference key for completions and this key’s usage.',
+    summary: 'Runs completions; reads this key’s usage, limits and the catalog.',
     unlocks:
       'Runs completions, and reads your own key usage and limits, the model catalog, and the detail of a single generation when you look one up by id.',
     cannot:
       'Cannot read the account balance, the 30-day activity rollup, analytics, or the list of keys on the account. Those are Management-key surfaces.',
+    nextWhenNoBack: 'Next: browse the model catalog to run your first completion.',
   },
   management: {
     title: 'Management key',
-    verdict: 'Only if you want account-wide analytics and key management.',
+    verdict: 'Management: balance, analytics and key control — no completions.',
+    summary: 'Reads balance and analytics; manages keys. Cannot run completions.',
     unlocks:
       'Reads the account balance, the 30-day activity rollup, the full analytics query engine, and lets you create, edit and delete API keys.',
     cannot: 'Cannot run inference — a Management key is rejected by /chat/completions.',
+    nextWhenNoBack: 'Next: see your balance and analytics on Overview.',
   },
 };
+
+const NEXT_WHEN_BACK = 'Head back to pick up where you left off.';
+
+const TIER_ORDER: CredentialTier[] = ['regular', 'management'];
 
 export default function ConnectScreen() {
   const theme = useTheme();
 
   const connect = useCredentialStore((s) => s.connect);
   const clearError = useCredentialStore((s) => s.clearError);
-  const status = useCredentialStore((s) => s.status);
-  const existing = useCredentialStore((s) => s.profile);
 
   const [secret, setSecret] = useState('');
   const [revealed, setRevealed] = useState(false);
   const [busy, setBusy] = useState(false);
+  // The tier the reference rows are guiding toward. Regular is the default:
+  // it is the recommended key for almost everyone, and the verdict line above
+  // the field matches it before the user touches anything.
+  const [selectedTier, setSelectedTier] = useState<CredentialTier>('regular');
   // Seeded from the store only when it is *invalid*. `connect()` deliberately
   // does not write a rejected candidate's error into the store when a working
   // credential is still live, so this cannot resurface a stale rejection — but
@@ -88,17 +115,62 @@ export default function ConnectScreen() {
     return s.status === 'invalid' ? s.error : null;
   });
   const [connectedTier, setConnectedTier] = useState<CredentialTier | null>(null);
+  // autoFocus only on a genuine first run (no credential in the vault yet).
+  // On the reconnect / add-a-key paths the keyboard popping over the screen
+  // hides context the returning user may need before they paste anything.
+  // Frozen at mount: a successful connect must not retroactively focus.
+  const [isFirstRun] = useState(() => useCredentialStore.getState().profile === null);
 
   // The pasted secret lives in component state for exactly as long as the form
   // is on screen. Clearing it on the way out means it cannot be captured by a
   // later unmount, a screen recording of state, or a fast-refresh snapshot.
   useEffect(() => () => setSecret(''), []);
 
-  const trimmed = secret.trim();
+  // ONE normalization, used by the looks-valid check, the submit gate and the
+  // probe itself: strip every whitespace character. A key copied out of an
+  // email or a wrapped terminal line routinely carries stray spaces and
+  // newlines; `trim()` alone left interior breaks in the submitted secret
+  // while the length check happily called it valid. The raw display state is
+  // unchanged — what the user sees is what they pasted.
+  const trimmed = secret.replace(/\s+/g, '');
   const looksValid = trimmed.length === 0 || looksLikeOpenRouterKey(trimmed);
+  const showWarning = trimmed.length > 0 && !looksValid;
+  // The server stays authoritative: an off-pattern key can still be submitted
+  // (the pattern is a local heuristic, not a proof), it just *looks* different
+  // while the user decides — see the warning hint below.
   const canSubmit = trimmed.length > 0 && !busy;
 
+  // The single change path every entry route funnels through — typing, the
+  // system paste menu, and the explicit Paste button below — so validation
+  // and error clearing can never disagree between them.
+  const handleSecretChange = useCallback(
+    (next: string) => {
+      setSecret(next);
+      if (error) setError(null);
+    },
+    [error]
+  );
+
+  const onPaste = useCallback(async () => {
+    if (busy) return;
+    try {
+      // Reading the clipboard on an explicit tap is the consent case on both
+      // platforms — no permission prompt, no polling. An empty or refused
+      // read (web prompt denied, nothing copied yet) leaves the field exactly
+      // as it was: a dead Paste press must never clear what is already typed.
+      const pasted = await Clipboard.getStringAsync();
+      if (!pasted) return;
+      handleSecretChange(pasted.trim());
+    } catch {
+      // Nothing to surface: the field keeps its current contents and the
+      // system paste menu remains available as the fallback path.
+    }
+  }, [busy, handleSecretChange]);
+
   const onConnect = useCallback(async () => {
+    // Dismiss before the probe: the button that triggered verification should
+    // not stay hidden under the keyboard behind a spinner.
+    Keyboard.dismiss();
     if (!trimmed) {
       setError(
         new ApiError({
@@ -129,120 +201,123 @@ export default function ConnectScreen() {
 
   const finish = useCallback(() => {
     if (router.canGoBack()) router.back();
-    else router.replace('/(tabs)/settings');
   }, []);
 
   if (connectedTier) {
+    const canGoBack = router.canGoBack();
+    const primaryDestination = connectedTier === 'management' ? '/' : '/(tabs)/models';
     return (
       <Screen testID="connect-success">
-        <ResultNotice tier={connectedTier} />
-        <Button label="Done" onPress={finish} block accessibilityHint="Closes this screen" />
+        <ResultNotice tier={connectedTier} canGoBack={canGoBack} />
+        {canGoBack ? (
+          // A returning user (add/replace a key from Settings) goes back to
+          // exactly where they were — replacing their stack with a tier
+          // destination would hijack that return.
+          <Button label="Done" onPress={finish} block accessibilityHint="Closes this screen" />
+        ) : (
+          // First run: there is no back stack to return to, and landing on
+          // Settings proved nothing. Go where the just-connected tier is
+          // useful — Overview (balance) for management, the catalog for
+          // regular — with Done kept as the secondary route home.
+          <View style={{ gap: theme.spacing.sm }}>
+            <Button
+              label={connectedTier === 'management' ? 'Go to Overview' : 'Browse models'}
+              onPress={() => router.replace(primaryDestination)}
+              block
+              accessibilityHint="Goes to the first screen for this key type"
+            />
+            <Button
+              label="Done"
+              variant="secondary"
+              onPress={() => router.replace('/')}
+              block
+              accessibilityHint="Goes to Overview"
+            />
+          </View>
+        )}
       </Screen>
     );
   }
+
+  const selectedCopy = TIER_COPY[selectedTier];
 
   return (
     <Screen testID="connect">
       <Section gap={theme.spacing.sm}>
         <Text variant="title2">Connect an OpenRouter account</Text>
         <Text variant="callout" tone="secondary">
-          This app talks to the OpenRouter API with a key you paste in. Nothing is stored on
-          OpenRouter&apos;s side by connecting, and the key is never sent anywhere except
-          openrouter.ai.
+          {selectedCopy.verdict}
         </Text>
-      </Section>
-
-      {status === 'connected' && existing ? (
-        <Surface level="sunken" padding={theme.spacing.md}>
-          <Text variant="caption" tone="tertiary">
-            ALREADY CONNECTED
-          </Text>
-          <Text variant="callout" style={{ marginTop: 4 }}>
-            {existing.label} · {TIER_COPY[existing.tier].title}
-          </Text>
-          <Text variant="caption" tone="tertiary" style={{ marginTop: 4 }}>
-            Connecting another key replaces the stored one.
-          </Text>
-        </Surface>
-      ) : null}
-
-      <Section gap={theme.spacing.sm}>
-        <SectionHeader title="WHICH KEY DO YOU HAVE?" />
-        <KeyTypeCard tier="regular" copy={TIER_COPY.regular} recommended />
-        <KeyTypeCard tier="management" copy={TIER_COPY.management} />
       </Section>
 
       <Section gap={theme.spacing.md}>
         <SectionHeader title="PASTE A KEY" />
-        <View
-          style={[
-            styles.input,
-            {
-              backgroundColor: theme.colors.surfaceSunken,
-              borderColor: error ? theme.colors.danger : theme.colors.border,
-              borderRadius: theme.radius.md,
-            },
-          ]}
-        >
-          <TextInput
-            value={secret}
-            onChangeText={(next) => {
-              setSecret(next);
-              if (error) setError(null);
-            }}
-            editable={!busy}
-            // The key is a credential: masked by default, and never logged.
-            secureTextEntry={!revealed}
-            autoCapitalize="none"
-            autoCorrect={false}
-            autoComplete="off"
-            importantForAutofill="no"
-            spellCheck={false}
-            // Explicit "none", not the absence of a value. RN only falls back
-            // to `autoComplete`'s mapping when `textContentType` is
-            // null/undefined, and `autoComplete` is Android-only — so with
-            // "password" left in place, iOS treats this as a real password
-            // field and offers to write `sk-or-v1-…` into the user's iCloud
-            // Keychain. That is a copy of the credential outside this device's
-            // keychain, which the copy on this screen promises does not exist.
-            // `autoComplete`/`importantForAutofill` are the Android side of the
-            // same opt-out; an explicit `textContentType` wins on iOS by
-            // construction, so reordering props cannot undo it.
-            textContentType="none"
-            returnKeyType="go"
-            onSubmitEditing={() => {
-              if (canSubmit) void onConnect();
-            }}
-            placeholder="sk-or-v1-…"
-            placeholderTextColor={theme.colors.textTertiary}
-            accessibilityLabel="OpenRouter API key"
-            accessibilityHint="Paste the key you created on openrouter.ai"
-            style={[
-              styles.inputText,
-              {
-                color: theme.colors.text,
-                fontSize: theme.type.mono.fontSize,
-              },
-            ]}
-          />
-        </View>
-
-        <View style={styles.inputFooter}>
-          <Text variant="caption" tone="tertiary" style={styles.inputFooterText}>
-            {trimmed.length === 0
-              ? 'The key is checked against OpenRouter before it is saved.'
-              : looksValid
-                ? 'Looks like an OpenRouter key. It will be verified before it is stored.'
-                : 'This does not look like an OpenRouter key. You can still try — OpenRouter has the final say.'}
-          </Text>
-          <Button
-            label={revealed ? 'Hide' : 'Show'}
-            variant="ghost"
-            size="sm"
-            onPress={() => setRevealed((v) => !v)}
-            accessibilityHint="Toggles whether the pasted key is visible on screen"
-          />
-        </View>
+        <TextField
+          accessibilityLabel="OpenRouter API key"
+          mono
+          warning={showWarning}
+          inputFontSize={16}
+          secure={!revealed}
+          disabled={busy}
+          autoFocus={isFirstRun}
+          // `warning` + 16pt: an off-pattern paste gets the warning border
+          // (the footer carries the words), and 16pt stops the web build's
+          // focus zoom — see ui/TextField.
+          // `autoComplete="off"` is load-bearing, not decoration: RN maps it
+          // to iOS `textContentType="none"` (and Android autocomplete off),
+          // which is the opt-out that stops iOS offering to write the key
+          // into iCloud Keychain — a copy of the credential outside this
+          // device's keychain, which the copy on this screen promises does
+          // not exist.
+          autoComplete="off"
+          value={secret}
+          onChangeText={handleSecretChange}
+          editable={!busy}
+          returnKeyType="go"
+          onSubmitEditing={() => {
+            if (canSubmit) void onConnect();
+          }}
+          placeholder="sk-or-v1-…"
+          footer={
+            <View style={{ gap: theme.spacing.xs }}>
+              {showWarning ? (
+                <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
+                  <Icon name="warning" size={16} color={theme.colors.warning} />
+                  <Text variant="caption" tone="warning" style={styles.hintText}>
+                    This does not look like an OpenRouter key. You can still try — OpenRouter has
+                    the final say.
+                  </Text>
+                </View>
+              ) : (
+                <Text variant="caption" tone="tertiary">
+                  {trimmed.length === 0
+                    ? 'The key is checked against OpenRouter before it is saved.'
+                    : 'Looks like an OpenRouter key. It will be verified before it is stored.'}
+                </Text>
+              )}
+              <View style={[styles.footerActions, { gap: theme.spacing.sm }]}>
+                <Button
+                  label="Paste"
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onPress={() => {
+                    void onPaste();
+                  }}
+                  accessibilityHint="Fills the field from the clipboard"
+                />
+                <Button
+                  label={revealed ? 'Hide' : 'Show'}
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onPress={() => setRevealed((v) => !v)}
+                  accessibilityHint="Toggles whether the pasted key is visible on screen"
+                />
+              </View>
+            </View>
+          }
+        />
 
         <Button
           label="Connect"
@@ -280,6 +355,33 @@ export default function ConnectScreen() {
         ) : null}
       </Section>
 
+      <Section gap={theme.spacing.sm}>
+        <SectionHeader title="WHICH KEY DO YOU HAVE?" />
+        <View
+          accessibilityRole="radiogroup"
+          accessibilityLabel="Key type"
+          style={{ gap: theme.spacing.sm }}
+        >
+          {TIER_ORDER.map((tier) => (
+            <KeyTypeRow
+              key={tier}
+              tier={tier}
+              copy={TIER_COPY[tier]}
+              recommended={tier === 'regular'}
+              selected={selectedTier === tier}
+              disabled={busy}
+              onSelect={setSelectedTier}
+            />
+          ))}
+        </View>
+        <Disclosure title="Why this matters">
+          <View style={{ gap: theme.spacing.xs, marginTop: theme.spacing.xs }}>
+            <Bullet icon="add" tone="success" text={selectedCopy.unlocks} />
+            <Bullet icon="close" tone="warning" text={selectedCopy.cannot} />
+          </View>
+        </Disclosure>
+      </Section>
+
       <Section gap={theme.spacing.xxs}>
         <SectionHeader title="GET A KEY" />
         <Surface bordered={false}>
@@ -301,9 +403,9 @@ export default function ConnectScreen() {
             accessibilityHint="Opens openrouter.ai in your browser"
           />
         </Surface>
-        <Text variant="caption" tone="tertiary">
-          A Management key can create and delete every key on the account, including the one you
-          would use to recover it. Give it a spend limit and an expiry before you paste it here.
+        <Text variant="caption" tone="tertiary" numberOfLines={2}>
+          A Management key can create and delete every key. Add a spend limit and expiry before
+          pasting it.
         </Text>
       </Section>
     </Screen>
@@ -312,41 +414,108 @@ export default function ConnectScreen() {
 
 /* ------------------------------------------------------------ fragments -- */
 
-function KeyTypeCard({
+/**
+ * One key type as a selectable radio row. The recommended inference key
+ * carries the accent border when selected and a solid `accentSubtle` pill
+ * whose label is `captionStrong` — the old micro-label in chartreuse on a
+ * tinted wash was the deciding cue at 11pt and read as decoration. The
+ * Management row is deliberately neutral: naming it is enough, and selection
+ * is told by the radio state, never by colour alone.
+ */
+function KeyTypeRow({
   tier,
   copy,
   recommended = false,
+  selected,
+  disabled,
+  onSelect,
 }: {
   tier: CredentialTier;
   copy: TierCopy;
   recommended?: boolean;
+  selected: boolean;
+  disabled: boolean;
+  onSelect: (tier: CredentialTier) => void;
 }) {
   const theme = useTheme();
   return (
-    <Surface padding={theme.spacing.lg}>
-      <View style={styles.cardHeader}>
-        <Icon
-          name={tier === 'management' ? 'keys' : 'key'}
-          size={20}
-          tone={recommended ? 'accent' : 'secondary'}
-        />
-        <Text variant="bodyStrong" style={{ marginLeft: theme.spacing.sm, flex: 1 }}>
-          {copy.title}
+    <Pressable
+      testID={`key-tier-${tier}`}
+      onPress={() => {
+        void haptics.selection();
+        onSelect(tier);
+      }}
+      disabled={disabled}
+      accessibilityRole="radio"
+      accessibilityState={{ selected, disabled }}
+      accessibilityLabel={recommended ? `${copy.title}, recommended` : copy.title}
+      accessibilityHint={copy.verdict}
+      style={({ pressed }) => [
+        {
+          backgroundColor: theme.colors.surface,
+          borderRadius: theme.radius.md,
+          borderWidth: theme.hairline,
+          borderColor: selected ? theme.colors.accent : theme.colors.border,
+        },
+        pressed && !disabled ? { backgroundColor: theme.colors.surfacePressed } : null,
+      ]}
+    >
+      <View style={{ padding: theme.spacing.lg, gap: theme.spacing.sm }}>
+        <View style={styles.cardHeader}>
+          <View
+            accessibilityElementsHidden
+            importantForAccessibility="no"
+            style={[
+              styles.radio,
+              {
+                width: theme.spacing.lg,
+                height: theme.spacing.lg,
+                borderRadius: theme.radius.pill,
+                borderWidth: theme.hairline,
+                borderColor: selected ? theme.colors.accent : theme.colors.border,
+              },
+            ]}
+          >
+            {selected ? (
+              <View
+                style={{
+                  width: theme.spacing.sm,
+                  height: theme.spacing.sm,
+                  borderRadius: theme.radius.pill,
+                  backgroundColor: theme.colors.accent,
+                }}
+              />
+            ) : null}
+          </View>
+          <Icon
+            name={tier === 'management' ? 'keys' : 'key'}
+            size={20}
+            tone={recommended ? 'accent' : 'secondary'}
+            style={{ marginLeft: theme.spacing.sm }}
+          />
+          <Text variant="bodyStrong" style={{ marginLeft: theme.spacing.sm, flex: 1 }}>
+            {copy.title}
+          </Text>
+          {recommended ? (
+            <View
+              style={{
+                paddingHorizontal: theme.spacing.sm,
+                paddingVertical: theme.spacing.xxs,
+                backgroundColor: theme.colors.accentSubtle,
+                borderRadius: theme.radius.pill,
+              }}
+            >
+              <Text variant="captionStrong" tone="accent">
+                RECOMMENDED
+              </Text>
+            </View>
+          ) : null}
+        </View>
+        <Text variant="caption" tone="secondary" numberOfLines={2}>
+          {copy.summary}
         </Text>
-        {recommended ? <Chip label="RECOMMENDED" tone="accent" /> : null}
       </View>
-
-      <Text
-        variant="caption"
-        tone={recommended ? 'accent' : 'secondary'}
-        style={{ marginTop: theme.spacing.sm }}
-      >
-        {copy.verdict}
-      </Text>
-
-      <Bullet icon="add" tone="success" text={copy.unlocks} />
-      <Bullet icon="close" tone="warning" text={copy.cannot} />
-    </Surface>
+    </Pressable>
   );
 }
 
@@ -372,7 +541,7 @@ function Bullet({
   );
 }
 
-function ResultNotice({ tier }: { tier: CredentialTier }) {
+function ResultNotice({ tier, canGoBack }: { tier: CredentialTier; canGoBack: boolean }) {
   const theme = useTheme();
   const copy = TIER_COPY[tier];
   return (
@@ -387,7 +556,7 @@ function ResultNotice({ tier }: { tier: CredentialTier }) {
         <Chip label={copy.title.toUpperCase()} tone="success" />
       </View>
       <Text variant="callout" tone="secondary" center style={{ marginTop: theme.spacing.md }}>
-        {copy.unlocks}
+        {canGoBack ? NEXT_WHEN_BACK : copy.nextWhenNoBack}
       </Text>
       <Text variant="caption" tone="tertiary" center style={{ marginTop: theme.spacing.md }}>
         The key is stored on this device only and is never shown in full again.
@@ -397,16 +566,11 @@ function ResultNotice({ tier }: { tier: CredentialTier }) {
 }
 
 const styles = StyleSheet.create({
-  input: {
-    borderWidth: StyleSheet.hairlineWidth,
-    minHeight: 52,
-    justifyContent: 'center',
-    paddingHorizontal: 14,
-  },
-  inputText: { fontVariant: ['tabular-nums'], paddingVertical: 14 },
-  inputFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  inputFooterText: { flex: 1, paddingRight: 8 },
+  hintRow: { flexDirection: 'row', alignItems: 'flex-start' },
+  hintText: { flex: 1 },
+  footerActions: { flexDirection: 'row', justifyContent: 'flex-end' },
   cardHeader: { flexDirection: 'row', alignItems: 'center' },
+  radio: { alignItems: 'center', justifyContent: 'center' },
   bullet: { flexDirection: 'row', marginTop: 10 },
   bulletIcon: { width: 18, paddingTop: 2 },
   bulletText: { flex: 1 },

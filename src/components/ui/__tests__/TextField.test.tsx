@@ -1,7 +1,10 @@
 /**
  * TextField contracts (W1-5):
  *   - Focus switches the border to accent; an error switches it to danger
- *     (error wins over focus). Placeholder, selection and cursor are themed.
+ *     (error wins over focus); a flagged warning switches it to warning
+ *     (beats focus, loses to error). Placeholder, selection and cursor are
+ *     themed. `inputFontSize` overrides the token size when a caller needs
+ *     the web-build focus-zoom guard (16 on credential fields).
  *   - minHeight 48 floor, never a fixed height — multiline grows the field.
  *   - Hint+error are composed onto the real input's accessibilityHint, over
  *     the visible label as its accessibilityLabel.
@@ -31,6 +34,7 @@ function flatten(node: { props: { style?: unknown } }): Record<string, unknown> 
 const eitherBorder = [themes.light.colors.border, themes.dark.colors.border];
 const eitherAccent = [themes.light.colors.accent, themes.dark.colors.accent];
 const eitherDanger = [themes.light.colors.danger, themes.dark.colors.danger];
+const eitherWarning = [themes.light.colors.warning, themes.dark.colors.warning];
 const eitherTertiary = [themes.light.colors.textTertiary, themes.dark.colors.textTertiary];
 
 function field(error?: string | null) {
@@ -69,6 +73,56 @@ describe('TextField focus and error chrome', () => {
     const input = screen.getByTestId('field');
     await fireEvent(input, 'focus');
     expect(eitherDanger).toContain(flatten(input.parent as never).borderColor);
+  });
+
+  it('warning border beats focus but loses to an error', async () => {
+    const warned = (error?: string | null) => (
+      <TextField
+        label="API key"
+        error={error ?? null}
+        warning
+        value=""
+        onChangeText={jest.fn()}
+        placeholder="sk-or-…"
+        testID="field"
+      />
+    );
+    await renderInTheme(warned());
+    const input = screen.getByTestId('field');
+    expect(eitherWarning).toContain(flatten(input.parent as never).borderColor);
+    await fireEvent(input, 'focus');
+    expect(eitherWarning).toContain(flatten(input.parent as never).borderColor);
+  });
+
+  it('an error overrides the warning border', async () => {
+    await renderInTheme(
+      <TextField
+        label="API key"
+        error="Rejected by the server"
+        warning
+        value=""
+        onChangeText={jest.fn()}
+        placeholder="sk-or-…"
+        testID="field"
+      />
+    );
+    const input = screen.getByTestId('field');
+    expect(eitherDanger).toContain(flatten(input.parent as never).borderColor);
+  });
+
+  it('inputFontSize overrides the token size (the web focus-zoom guard)', async () => {
+    await renderInTheme(
+      <TextField
+        label="API key"
+        mono
+        inputFontSize={16}
+        value=""
+        onChangeText={jest.fn()}
+        placeholder="sk-or-…"
+        testID="field"
+      />
+    );
+    expect(flatten(screen.getByTestId('field')).fontSize).toBe(16);
   });
 
   it('themes placeholder, selection and cursor from the tokens', async () => {

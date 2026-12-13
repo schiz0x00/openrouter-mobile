@@ -8,9 +8,11 @@
  *
  *   - **Scope is stated, not assumed.** The list is the roster of the
  *     organization that owns the Management key the app is connected with.
- *     A personal account with no organization returns an empty array, and an
- *     empty array is a *normal* result here, not a failure — the empty state
- *     says exactly that instead of looking like something broke.
+ *     A personal account with no organization returns an empty array — or,
+ *     on some responses, the API's not-visible error — and both are *normal*
+ *     results here, not failures. They render the neutral personal-account
+ *     empty state; the danger `ErrorState` is reserved for genuine load
+ *     failures (network, 5xx) where retrying can help.
  *   - **The provenance is stated too.** These addresses come from the
  *     OpenRouter organization, not from anything this app collected, and
  *     membership is changed in OpenRouter. There is deliberately no invite and
@@ -21,11 +23,23 @@
  *     nullable and usually are, so a row falls back to the email's local part
  *     and finally to a neutral label. It is never blank, because a blank row
  *     in a roster reads as a rendering bug.
+ *   - **Counts are honest about paging.** The route is offset/limit paged and
+ *     reports `total_count`, which the hook threads through as `totalCount`.
+ *     When the page held is short of that total the header says so and labels
+ *     its counts as counts of those shown; when the route reports no total
+ *     (`null`) the screen never asserts one.
+ *
+ * The roster is a virtualized `FlatList` under `Screen scroll={false}` (the
+ * Models/Keys precedent): a large organization roster is hundreds of rows,
+ * and mounting all of them in a `ScrollView` is mount-time jank on a low-end
+ * phone. Role grouping is preserved by flattening the groups into list items
+ * — a header item per role only when more than one role is present, so the
+ * single-role roster stays one flat list with no heading over itself.
  */
 
 import { Stack, useRouter } from 'expo-router';
-import React, { useMemo } from 'react';
-import { StyleSheet, View } from 'react-native';
+import React, { useCallback, useMemo, useState } from 'react';
+import { FlatList, RefreshControl, StyleSheet, View, type ListRenderItem } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
 import { ManagementGate } from '../components/ManagementGate';
@@ -35,13 +49,14 @@ import {
   EmptyState,
   ErrorState,
   ListRow,
+  Notice,
   Screen,
-  Section,
   SectionHeader,
   SkeletonList,
   Stat,
   Surface,
   Text,
+  TextField,
 } from '../components/ui';
 import { toApiError } from '../lib/api/errors';
 import type { OrganizationMember } from '../lib/api/schemas';
@@ -49,6 +64,7 @@ import { formatLastUpdated } from '../lib/format/dates';
 import { formatInteger } from '../lib/format/numbers';
 import { useOrganizationMembers } from '../hooks/queries';
 import { useCan, useCredentialTier, useIsConnected } from '../state/credential';
+import { Spacing } from '../theme/tokens';
 import { useTheme } from '../theme/ThemeProvider';
 
 /* --------------------------------------------------------------- helpers -- */
@@ -106,7 +122,7 @@ interface RoleGroup {
  * One group per role present, in the order the API listed the members.
  *
  * When every member carries the same role this returns a single group, which
- * the screen renders as one flat section — a heading repeated over a list that
+ * the screen renders as one flat list — a heading repeated over a list that
  * is entirely that role is noise, and most personal organizations never have
  * more than one.
  *
@@ -128,6 +144,54 @@ function groupByRole(members: OrganizationMember[]): RoleGroup[] {
   return groups;
 }
 
+/**
+ * Whether a member matches the roster search. The needle is checked against
+ * the name the row actually shows (the full fallback chain) and the email, so
+ * a nameless member is findable by the local part they are listed under.
+ */
+function matchesSearch(member: OrganizationMember, needle: string): boolean {
+  if (!needle) return true;
+  const name = memberName(member).toLowerCase();
+  const email = member.email?.trim().toLowerCase() ?? '';
+  return name.includes(needle) || email.includes(needle);
+}
+
+/* --------------------------------------------------------- flattened rows -- */
+
+/**
+ * One `FlatList` item: either a role header (present only in the multi-role
+ * case) or a member row. Flattening the groups this way virtualizes the whole
+ * roster — headers included — instead of mounting every row of every group.
+ */
+type RosterItem =
+  | { type: 'header'; key: string; label: string; count: number }
+  | { type: 'member'; key: string; member: OrganizationMember };
+
+function buildRosterItems(groups: RoleGroup[], grouped: boolean): RosterItem[] {
+  const items: RosterItem[] = [];
+  for (const group of groups) {
+    const groupKey = group.key || 'unreported';
+    if (grouped) {
+      items.push({
+        type: 'header',
+        key: `header-${groupKey}`,
+        label: group.label,
+        count: group.members.length,
+      });
+    }
+    group.members.forEach((member, index) => {
+      items.push({
+        type: 'member',
+        // The API id when there is one; group + position otherwise, so two
+        // nameless, id-less rows can never collide on a key.
+        key: member.id ?? `member-${groupKey}-${index}`,
+        member,
+      });
+    });
+  }
+  return items;
+}
+
 /* ------------------------------------------------------------------ row -- */
 
 function MemberRow({ member }: { member: OrganizationMember }) {
@@ -145,6 +209,30 @@ function MemberRow({ member }: { member: OrganizationMember }) {
   );
 }
 
+function ItemSeparator() {
+  return <View style={styles.separator} />;
+}
+
+const renderRosterItem: ListRenderItem<RosterItem> = ({ item }) => {
+  if (item.type === 'header') {
+    return (
+      <SectionHeader
+        title={item.label}
+        action={
+          <Text variant="micro" tone="tertiary" tabular>
+            {formatInteger(item.count)}
+          </Text>
+        }
+      />
+    );
+  }
+  return (
+    <Surface level="base" bordered style={styles.rowCard}>
+      <MemberRow member={item.member} />
+    </Surface>
+  );
+};
+
 /* --------------------------------------------------------------- screen -- */
 
 export default function MembersScreen() {
@@ -155,15 +243,66 @@ export default function MembersScreen() {
   const canReadMembers = useCan('organization.members');
   const tier = useCredentialTier();
   const query = useOrganizationMembers(tier, canReadMembers);
+  const [search, setSearch] = useState('');
 
   const members = useMemo<OrganizationMember[]>(() => query.data ?? [], [query.data]);
-  const groups = useMemo(() => groupByRole(members), [members]);
+  // The server-reported roster total, or `null` when the route did not report
+  // one. `null` is not zero and not the page length: it means "no total was
+  // reported", so no copy on this screen may assert a total from it.
+  const totalCount: number | null = query.totalCount ?? null;
+
+  const needle = search.trim().toLowerCase();
+  const visibleMembers = useMemo(
+    () => (needle ? members.filter((member) => matchesSearch(member, needle)) : members),
+    [members, needle]
+  );
+  const groups = useMemo(() => groupByRole(visibleMembers), [visibleMembers]);
   const grouped = groups.length > 1;
+  const rosterItems = useMemo(() => buildRosterItems(groups, grouped), [groups, grouped]);
 
   // "Three members, one of whom has no role on the record" is a different
   // fact from "three members, all the same role", so the unreported ones are
   // counted rather than dropped.
   const rolesReported = members.filter((member) => Boolean(member.role?.trim())).length;
+  const rolesMissing = members.length - rolesReported;
+
+  /**
+   * The personal-account case, in both of its shapes: a successful response
+   * with no organization roster (empty array), and the API's not-visible
+   * error kind for this route (`not_found` — "that resource … is not visible
+   * to this key"). Neither is a failure: a Management key belonging to a
+   * personal account has no organization to list. Both render the same
+   * neutral empty state, with no danger icon, no danger title and no `alert`
+   * role. Every other error — network, 5xx, parse — is a genuine load
+   * failure and keeps the `ErrorState` with its retry.
+   */
+  const apiError = query.isError ? toApiError(query.error) : null;
+  const isNotVisible = apiError?.kind === 'not_found';
+  const isPersonalAccount = isNotVisible || (query.isSuccess && members.length === 0);
+
+  // The page held against the total the route reported. Derived from the
+  // response itself rather than an assumed page size, which is the only
+  // version of this that cannot be wrong (the guardrails shortfall pattern).
+  const shortfall =
+    totalCount !== null && totalCount > members.length ? totalCount - members.length : 0;
+  const hasShortfall = shortfall > 0;
+
+  const membersStatLabel = hasShortfall ? 'Members shown' : 'Members';
+  const membersStatDetail =
+    hasShortfall && totalCount !== null
+      ? `of ${formatInteger(totalCount)} total`
+      : 'In the response OpenRouter returned';
+  const roleStatDetail = hasShortfall
+    ? rolesReported === members.length
+      ? 'Every member shown carries one'
+      : `${formatInteger(rolesMissing)} with no role on the record · of those shown`
+    : rolesReported === members.length
+      ? 'Every member carries one'
+      : `${formatInteger(rolesMissing)} with no role on the record`;
+
+  const refreshMembers = useCallback(() => {
+    void query.refetch();
+  }, [query]);
 
   if (!connected) {
     return (
@@ -187,58 +326,36 @@ export default function MembersScreen() {
     );
   }
 
-  return (
-    <Screen
-      testID="members-screen"
-      onRefresh={() => void query.refetch()}
-      refreshing={query.isFetching && !query.isLoading}
-    >
-      <Stack.Screen options={{ title: 'Members' }} />
+  // The intro earns its place only while there is a roster (or one loading)
+  // to introduce. Over the personal-account empty state it would merely
+  // repeat that state in other words, and over an error it would sit above a
+  // failure it cannot explain.
+  const showIntro = query.isPending || (query.isSuccess && members.length > 0);
+  const showHeaderStats = query.isSuccess && members.length > 0;
 
-      <Text variant="callout" tone="secondary">
-        The roster of the OpenRouter organization that owns the Management key this app is connected
-        with. A personal account with no organization has no members, and an empty list here is a
-        normal result.
-      </Text>
-
-      {query.isLoading ? (
-        <Section>
-          <SkeletonList rows={6} />
-        </Section>
+  const listHeader = (
+    <View style={styles.header}>
+      {showIntro ? (
+        <Text variant="callout" tone="secondary">
+          The organization that owns this Management key. A personal account has no members — an
+          empty list is normal.
+        </Text>
       ) : null}
 
-      {query.isError ? (
-        <ErrorState error={toApiError(query.error)} onRetry={() => void query.refetch()} />
-      ) : null}
-
-      {query.isSuccess && members.length === 0 ? (
-        <EmptyState
-          title="No organization members"
-          body="The Management key in this app belongs to a personal account, or to an organization with no members on this response. Nothing is broken — an account without an organization returns an empty list, which is exactly what this is."
-          action={
-            <Button label="Check again" variant="secondary" onPress={() => void query.refetch()} />
-          }
-        />
-      ) : null}
-
-      {query.isSuccess && members.length > 0 ? (
-        <Section>
+      {showHeaderStats ? (
+        <View style={styles.headerGroup}>
           <Surface level="base" padding={theme.spacing.lg}>
             <View style={styles.statRow}>
               <Stat
-                label="Members"
+                label={membersStatLabel}
                 value={formatInteger(members.length)}
-                detail="In the response OpenRouter returned"
+                detail={membersStatDetail}
                 style={styles.statCell}
               />
               <Stat
                 label="With a role"
                 value={formatInteger(rolesReported)}
-                detail={
-                  rolesReported === members.length
-                    ? 'Every member carries one'
-                    : `${formatInteger(members.length - rolesReported)} with no role on the record`
-                }
+                detail={roleStatDetail}
                 style={styles.statCell}
               />
             </View>
@@ -246,39 +363,90 @@ export default function MembersScreen() {
             <Text variant="micro" tone="tertiary" style={{ marginTop: theme.spacing.lg }}>
               {formatLastUpdated(query.dataUpdatedAt)}
             </Text>
-            <Text variant="micro" tone="tertiary" style={{ marginTop: theme.spacing.xxs }}>
-              The app asks for this roster in one request and does not page it, so the count above
-              is exactly what GET /api/v1/organization/members returned.
-            </Text>
           </Surface>
 
-          {/* One group renders as one flat section; a single role repeated as
-              the title above every row would be a heading over itself, so the
-              flat case is titled plainly. */}
-          {groups.map((group) => (
-            <Section key={group.key || 'unreported'}>
-              <SectionHeader
-                title={grouped ? group.label : 'Members'}
-                action={
-                  <Text variant="micro" tone="tertiary" tabular>
-                    {formatInteger(group.members.length)}
-                  </Text>
-                }
-              />
-              <Surface level="base" bordered style={styles.list}>
-                {group.members.map((member, index) => (
-                  <MemberRow
-                    key={member.id ?? `${group.key || 'unreported'}-${index}`}
-                    member={member}
-                  />
-                ))}
-              </Surface>
-            </Section>
-          ))}
-        </Section>
-      ) : null}
+          {hasShortfall && totalCount !== null ? (
+            <Notice
+              tone="info"
+              title={`Showing ${formatInteger(members.length)} of ${formatInteger(totalCount)} members`}
+              body={`OpenRouter pages this roster and this screen reads one page per refresh, so ${formatInteger(shortfall)} ${shortfall === 1 ? 'member is' : 'members are'} not listed here. The counts above are of those shown.`}
+            />
+          ) : null}
 
-      <PrivacyNote />
+          <TextField
+            variant="search"
+            accessibilityLabel="Search members by name or email"
+            value={search}
+            onChangeText={setSearch}
+            placeholder="Search by name or email"
+            returnKeyType="search"
+            onClear={() => setSearch('')}
+            clearAccessibilityLabel="Clear search"
+            testID="members-search"
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+
+  const listEmpty = query.isPending ? (
+    <SkeletonList rows={6} />
+  ) : apiError && !isNotVisible ? (
+    <ErrorState error={apiError} onRetry={refreshMembers} />
+  ) : isPersonalAccount ? (
+    <EmptyState
+      title="Personal account"
+      body="This account has no organization members. Nothing is broken."
+      action={<Button label="Check again" variant="secondary" onPress={refreshMembers} />}
+    />
+  ) : needle && visibleMembers.length === 0 ? (
+    <EmptyState
+      compact
+      title={`No members match “${search.trim()}”`}
+      body="Search checks the name each member is listed under and their email address."
+      action={<Button label="Clear search" variant="secondary" onPress={() => setSearch('')} />}
+    />
+  ) : null;
+
+  return (
+    <Screen scroll={false} testID="members-screen">
+      <Stack.Screen options={{ title: 'Members' }} />
+      <FlatList
+        testID="members-list"
+        style={styles.flex}
+        data={rosterItems}
+        keyExtractor={(item) => item.key}
+        renderItem={renderRosterItem}
+        ItemSeparatorComponent={ItemSeparator}
+        initialNumToRender={14}
+        maxToRenderPerBatch={16}
+        windowSize={9}
+        removeClippedSubviews
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.listContent}
+        refreshControl={
+          <RefreshControl
+            refreshing={query.isRefetching}
+            onRefresh={refreshMembers}
+            // `textTertiary`, never the accent: a brand-bright spinner on a
+            // refresh the user already triggered reads as an error state.
+            tintColor={theme.colors.textTertiary}
+            colors={[theme.colors.accent]}
+            progressBackgroundColor={theme.colors.surfaceElevated}
+          />
+        }
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        ListFooterComponent={
+          members.length > 0 ? (
+            <View style={styles.footer}>
+              <PrivacyNote />
+            </View>
+          ) : null
+        }
+      />
     </Screen>
   );
 }
@@ -289,7 +457,8 @@ export default function MembersScreen() {
  * The privacy note is a real part of this screen, not fine print: it is the
  * only place in the app that shows a list of other people's email addresses,
  * and the user is entitled to know where they came from and that the app did
- * not gather them.
+ * not gather them. Kept to two sentences so the provenance is stated without
+ * the note becoming a second screen of prose under the roster.
  */
 function PrivacyNote() {
   const theme = useTheme();
@@ -302,10 +471,8 @@ function PrivacyNote() {
         </Text>
       </View>
       <Text variant="caption" tone="secondary">
-        This is the membership list of your OpenRouter organization, read straight from OpenRouter.
-        This app did not collect, store or share it, and it is not kept on the device once the
-        response is gone. Members are added and removed in OpenRouter — there is no way to change
-        membership from here.
+        From your OpenRouter organization, read directly — not collected or stored by this app. Add
+        or remove members in OpenRouter.
       </Text>
     </Surface>
   );
@@ -314,10 +481,16 @@ function PrivacyNote() {
 /* ---------------------------------------------------------------- styles -- */
 
 const styles = StyleSheet.create({
-  statRow: { flexDirection: 'row', gap: 12 },
+  flex: { flex: 1 },
+  listContent: { paddingHorizontal: Spacing.lg, paddingBottom: Spacing.huge },
+  header: { paddingTop: Spacing.sm, paddingBottom: Spacing.md, gap: Spacing.md },
+  headerGroup: { gap: Spacing.md },
+  footer: { paddingTop: Spacing.lg },
+  separator: { height: Spacing.sm },
+  rowCard: { overflow: 'hidden' },
+  statRow: { flexDirection: 'row', gap: Spacing.md },
   // Two stats on a 320pt phone would otherwise collide; each takes half the
   // width and the `Stat` on the right shrinks its own value to fit.
   statCell: { flex: 1, minWidth: 0 },
-  list: { overflow: 'hidden' },
-  noteHeader: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  noteHeader: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
 });

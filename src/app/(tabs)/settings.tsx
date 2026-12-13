@@ -7,34 +7,50 @@
  * is connected*, and that fact is not a detail — a regular key and a Management
  * key unlock different halves of the product. So the tier is stated plainly,
  * and the exact capability set that follows from it is listed, rather than
- * leaving the user to discover it as a locked screen three tabs away.
+ * leaving the user to discover it as a locked screen three tabs away. That
+ * card opens the ACCOUNT group, because it is the screen's reason to exist;
+ * the Organization admin links used to sit above it, so the first thing most
+ * users saw was four greyed-out rows belonging to the other key type.
  *
  * The second is security, and the rule there is honesty over reassurance. The
  * platform keychain raises the bar against casual extraction; it does not draw
  * a boundary. Uninstalling does not reliably revoke an iOS key. A Management
- * key is full account-admin access. This screen says all of that, because a
- * settings screen that only reassures is worse than one that does not exist.
+ * key is full account-admin access. This screen says all of that — visibly in
+ * a line or two, and in full behind a disclosure — because a settings screen
+ * that only reassures is worse than one that does not exist.
+ *
+ * Prose budget: every explainer here is at most two visible lines. Clarity
+ * that needs more than that goes behind `Disclosure`, so the controls a user
+ * came to act on (Re-verify, Theme, the unlisted-apps toggle) outrank the
+ * essays around them instead of blending into one grey wall.
  */
 
 import { useQueryClient } from '@tanstack/react-query';
 import Constants from 'expo-constants';
 import { router } from 'expo-router';
 import React, { useCallback, useState } from 'react';
-import { Linking, Platform, Switch, View } from 'react-native';
+import { Linking, Platform, View } from 'react-native';
 
 import {
   Button,
   Chip,
+  Disclosure,
   ErrorState,
   ListRow,
+  NoKeyState,
   Notice,
+  RowDivider,
+  RowGroup,
   Screen,
+  ScreenTitle,
   Section,
   SectionHeader,
   Segmented,
+  Sheet,
   Skeleton,
   Surface,
   Text,
+  ToggleRow,
   type TextTone,
 } from '../../components/ui';
 import { Icon } from '../../components/ui/Icon';
@@ -78,23 +94,29 @@ const THEME_OPTIONS: readonly { value: ThemePreference; label: string }[] = [
 
 interface TierCopy {
   title: string;
+  /** Visible unlocks line — two lines at most. */
   unlocks: string;
+  /** Visible cannot line — two lines at most, secondary tone (see below). */
   cannot: string;
+  /** Full copy behind the disclosure, for anyone who wants the whole list. */
+  detail: string;
 }
 
 const TIER_COPY: Record<CredentialTier, TierCopy> = {
   regular: {
     title: 'Regular inference key',
-    unlocks:
-      'Reads your own key usage and limits, the model catalog, and the detail of a single generation you look up by id.',
-    cannot:
-      'Cannot read the account balance, the 30-day activity rollup, analytics, or the list of keys on the account.',
+    unlocks: 'Reads your key usage and limits, the model catalog, and one generation by id.',
+    cannot: 'Cannot read balance, activity, analytics, or the list of keys.',
+    detail:
+      'A regular key reads your own key usage and limits, the model catalog, and the detail of a single generation you look up by id. It cannot read the account balance, the 30-day activity rollup, analytics, or the list of keys on the account.',
   },
   management: {
     title: 'Management key',
     unlocks:
-      'Reads the account balance, the 30-day activity rollup and the analytics query engine, and can create, edit and delete every API key on the account.',
-    cannot: 'Cannot run inference — OpenRouter rejects a Management key on /chat/completions.',
+      'Reads balance, activity and analytics, and can create, edit and delete every API key.',
+    cannot: 'Cannot run inference — a Management key is rejected on completions.',
+    detail:
+      'A Management key reads the account balance, the 30-day activity rollup and the analytics query engine, and can create, edit and delete every API key on the account. It cannot run inference — OpenRouter rejects a Management key on /chat/completions.',
   },
 };
 
@@ -105,30 +127,36 @@ const TIER_COPY: Record<CredentialTier, TierCopy> = {
  * The distinction is load-bearing for one row. `completions.send` is a real
  * capability of a regular inference key and a real impossibility for a
  * Management key, but this app has no completions surface at all, so "Run
- * completions · Unlocked" under a heading about what the API can tell *this
- * app* reads as a promise the app cannot keep. The heading below is therefore
- * about the credential, the row's note says plainly that no screen here calls
- * it, and a closing line repeats the distinction so the table cannot be
- * skimmed into a claim about the product.
+ * completions" under a heading about what the API can tell *this app* reads as
+ * a promise the app cannot keep. The summary below therefore lists only what
+ * this app surfaces for the connected tier, and the About disclosure repeats
+ * the distinction so the table cannot be skimmed into a claim about the
+ * product.
+ *
+ * One summary card, check glyphs in the tertiary tone, labels in secondary:
+ * the previous eight rows spent bright success green and undifferentiated
+ * "Unlocked" labels on a binary fact the user checks once, and a plus glyph
+ * read as "add" rather than "granted".
  */
-const CAPABILITY_ROWS: readonly { capability: Capability; label: string; note: string }[] = [
-  { capability: 'key.introspect', label: 'Your key usage and limits', note: 'GET /key' },
-  { capability: 'models.catalog', label: 'Model catalog', note: 'GET /models' },
-  { capability: 'generation.detail', label: 'One generation, by id', note: 'GET /generation' },
-  {
-    capability: 'completions.send',
-    label: 'Run completions',
-    note: 'POST /chat/completions — no screen in this app',
-  },
-  { capability: 'credits.balance', label: 'Account balance', note: 'GET /credits' },
-  { capability: 'activity.rollup', label: '30-day activity rollup', note: 'GET /activity' },
-  {
-    capability: 'analytics.query',
-    label: 'Spend, per model, per key',
-    note: 'POST /analytics/query',
-  },
-  { capability: 'keys.manage', label: 'Create and delete keys', note: '/keys' },
+const CAPABILITY_ROWS: readonly { capability: Capability; label: string }[] = [
+  { capability: 'key.introspect', label: 'Your key usage and limits' },
+  { capability: 'models.catalog', label: 'Model catalog' },
+  { capability: 'generation.detail', label: 'One generation, by id' },
+  { capability: 'completions.send', label: 'Run completions' },
+  { capability: 'credits.balance', label: 'Account balance' },
+  { capability: 'activity.rollup', label: '30-day activity rollup' },
+  { capability: 'analytics.query', label: 'Spend, per model, per key' },
+  { capability: 'keys.manage', label: 'Create and delete keys' },
 ];
+
+/** Short nouns for the one-line "not with this key" summary. */
+const CAPABILITY_SHORT: Partial<Record<Capability, string>> = {
+  'credits.balance': 'balance',
+  'activity.rollup': 'activity',
+  'analytics.query': 'analytics',
+  'keys.manage': 'key management',
+  'completions.send': 'inference',
+};
 
 const DISCONNECTED_ERROR = new ApiError({
   kind: 'unauthorized',
@@ -139,6 +167,9 @@ const DISCONNECTED_ERROR = new ApiError({
 export default function SettingsScreen() {
   const theme = useTheme();
   const [preference, setPreference] = useThemePreference();
+  // The preference genuinely applies: ThemeProvider persists it and resolves
+  // every palette from it, so the Segmented stays a real control — with a
+  // caption that says it applies now, instead of undercutting itself.
   const [hiddenFromMarketplace, setHiddenFromMarketplace] = useAppVisibility();
   const queryClient = useQueryClient();
 
@@ -155,7 +186,7 @@ export default function SettingsScreen() {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [showLegalDetail, setShowLegalDetail] = useState(false);
 
-  // Each of the three account screens is gated on its own capability, so a row
+  // Each of the four account screens is gated on its own capability, so a row
   // is visible but disabled with an explanation rather than hidden. A row that
   // appears and then shows a gate is worse than a row that says why up front.
   const canManageWorkspaces = useCan('workspaces');
@@ -172,14 +203,19 @@ export default function SettingsScreen() {
    * `'connected'` — moving it to `'checking'` would pull every gated route out
    * of its connected state for the length of a 20-second probe. `isRevalidating`
    * is then the *only* observable that says a probe is running, and nothing
-   * read it: "Verify now" and the pull-to-refresh control sat idle through it,
-   * so the press looked ignored and invited a second one. The probe is not
+   * read it: "Re-verify key" and the pull-to-refresh control sat idle through
+   * it, so the press looked ignored and invited a second one. The probe is not
    * cancellable, so a spinner is the honest answer here.
    */
   const revalidating = useIsRevalidating();
   const verifying = checking || revalidating;
 
-  /** Re-verifies the credential and drops every cached response in the app. */
+  /**
+   * The one refresh behaviour, shared by pull-to-refresh and the DATA & PRIVACY
+   * button: invalidate every cached response, then re-verify the credential.
+   * The identity card's Re-verify is a different, narrower action (check the
+   * stored key only) and says so in its hint and caption.
+   */
   const refresh = useCallback(async () => {
     setDataNote(null);
     try {
@@ -221,7 +257,7 @@ export default function SettingsScreen() {
    * report is shown rather than smoothed over.
    *
    * Deliberately does not navigate. Disconnecting flips the account card at
-   * the top of this same screen to "No key connected", which is clearer
+   * the top of this same screen to the shared no-key state, which is clearer
    * feedback than a redirect, and it leaves the result note readable.
    */
   const onDeleteAll = useCallback(async () => {
@@ -259,89 +295,57 @@ export default function SettingsScreen() {
     }
   }, [queryClient, setPreference, setHiddenFromMarketplace]);
 
+  const showOrganization = status !== 'disconnected' && status !== 'invalid';
+
+  // Capability summary for the connected tier: what this app surfaces, as
+  // quiet check rows, and what this key cannot do in one line. `completions`
+  // is excluded from the granted list on purpose (see CAPABILITY_ROWS above);
+  // for a Management key it appears in the not-available line instead.
+  const grantedCapabilities = tier
+    ? CAPABILITY_ROWS.filter(
+        (row) => can(tier, row.capability) && row.capability !== 'completions.send'
+      )
+    : [];
+  const lockedShort = tier
+    ? CAPABILITY_ROWS.filter((row) => !can(tier, row.capability))
+        .map((row) => CAPABILITY_SHORT[row.capability] ?? row.label.toLowerCase())
+        .filter(Boolean)
+    : [];
+
   return (
     <Screen
       testID="settings"
+      refreshTitle={formatLastUpdated(lastVerifiedAt)}
       onRefresh={() => {
         void refresh();
       }}
       refreshing={verifying && Boolean(profile)}
     >
+      <ScreenTitle title="Settings" />
+
       {/* ------------------------------------------------------- account -- */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="ACCOUNT" />
 
-        {status !== 'disconnected' && status !== 'invalid' ? (
-          <Surface padding={theme.spacing.lg}>
-            <Text variant="captionStrong" tone="tertiary">
-              ORGANIZATION
-            </Text>
-            <Text variant="caption" tone="secondary" style={{ marginTop: 4 }}>
-              Account administration. All four need a Management key.
-            </Text>
-            <View
-              style={[styles.rule, { backgroundColor: theme.colors.separator, marginVertical: 8 }]}
-            />
-            <ListRow
-              title="Workspaces and budgets"
-              subtitle="Which scope a key spends in, and what each one may spend"
-              navigates={canManageWorkspaces}
-              disabled={!canManageWorkspaces}
-              onPress={() => router.push('/workspaces')}
-              style={{ paddingHorizontal: 0 }}
-              accessibilityHint="Opens the workspaces screen, where you can read and set a per-workspace spending cap"
-            />
-            <ListRow
-              title="Bring-your-own-key"
-              subtitle="Upstream provider credentials OpenRouter spends for you"
-              navigates={canManageByok}
-              disabled={!canManageByok}
-              onPress={() => router.push('/byok')}
-              style={{ paddingHorizontal: 0 }}
-              accessibilityHint="Opens the bring-your-own-key screen, where you can add and remove provider credentials"
-            />
-            <ListRow
-              title="Organization members"
-              subtitle="Who has access to the account"
-              navigates={canReadMembers}
-              disabled={!canReadMembers}
-              onPress={() => router.push('/members')}
-              style={{ paddingHorizontal: 0 }}
-              accessibilityHint="Opens the list of members on the organization that owns this key"
-            />
-            <ListRow
-              title="Guardrails"
-              subtitle="Policy: which models, providers and regions keys may reach"
-              navigates={canManageGuardrails}
-              disabled={!canManageGuardrails}
-              onPress={() => router.push('/guardrails')}
-              style={{ paddingHorizontal: 0 }}
-              accessibilityHint="Opens the guardrail policies, which are the only controls that can refuse a request rather than charge for it"
-            />
-          </Surface>
-        ) : null}
-
         {status === 'disconnected' ? (
-          <Surface padding={theme.spacing.lg}>
-            <Text variant="headline">No key connected</Text>
-            <Text variant="callout" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
-              Paste an OpenRouter API key to see usage, and — with a Management key — your balance,
-              activity and analytics.
-            </Text>
-            <Button
-              label="Connect a key"
-              onPress={() => {
-                router.push('/connect');
-              }}
-              block
-              style={{ marginTop: theme.spacing.lg }}
-              accessibilityHint="Opens the connect screen"
-            />
-          </Surface>
+          <NoKeyState
+            headline="No key connected"
+            copy="Paste an OpenRouter API key to see usage, and — with a Management key — your balance, activity and analytics."
+            primaryAction={
+              <Button
+                label="Connect a key"
+                block
+                onPress={() => {
+                  router.push('/connect');
+                }}
+                accessibilityHint="Opens the connect screen"
+              />
+            }
+          />
         ) : null}
 
         {status === 'invalid' ? (
-          <View>
+          <View style={{ gap: theme.spacing.md }}>
             <ErrorState error={storeError ?? DISCONNECTED_ERROR} compact />
             <Button
               label="Connect a different key"
@@ -357,16 +361,16 @@ export default function SettingsScreen() {
         {status === 'checking' && !profile ? (
           <Surface padding={theme.spacing.lg}>
             <Skeleton width={180} height={15} />
-            <Skeleton width="70%" height={11} style={{ marginTop: 12 }} />
-            <Skeleton width="55%" height={11} style={{ marginTop: 8 }} />
+            <Skeleton width="70%" height={11} style={{ marginTop: theme.spacing.md }} />
+            <Skeleton width="55%" height={11} style={{ marginTop: theme.spacing.sm }} />
           </Surface>
         ) : null}
 
         {profile ? (
           <Surface padding={theme.spacing.lg}>
-            <View style={styles.identity}>
+            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
               <Icon name="key" size={20} tone="accent" />
-              <View style={styles.identityText}>
+              <View style={{ flex: 1, marginLeft: theme.spacing.md, minWidth: 0 }}>
                 <Text
                   variant="mono"
                   numberOfLines={1}
@@ -374,37 +378,60 @@ export default function SettingsScreen() {
                 >
                   {profile.label}
                 </Text>
-                <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
+                <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xxs }}>
                   {formatLastUpdated(lastVerifiedAt)}
                 </Text>
               </View>
+              {/* A tier is a privilege level, not a warning: MANAGEMENT takes
+                  the neutral management tone, never warning amber. Amber is
+                  reserved for states that need action. */}
               <Chip
                 label={profile.tier === 'management' ? 'MANAGEMENT' : 'REGULAR'}
-                tone={profile.tier === 'management' ? 'warning' : 'accent'}
+                tone={profile.tier === 'management' ? 'management' : 'neutral'}
               />
             </View>
 
-            <View style={[styles.rule, { backgroundColor: theme.colors.separator }]} />
+            <View
+              style={{
+                height: theme.hairline,
+                backgroundColor: theme.colors.separator,
+                marginVertical: theme.spacing.md,
+              }}
+            />
 
             <Text variant="bodyStrong">{TIER_COPY[profile.tier].title}</Text>
+            {/* Secondary, not tertiary: for a Management key the unlocks line
+                carries the screen's riskiest fact — it can delete every key —
+                and tertiary caption was burying it at reading-floor contrast. */}
             <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
               {TIER_COPY[profile.tier].unlocks}
             </Text>
-            <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xs }}>
+            <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
               {TIER_COPY[profile.tier].cannot}
             </Text>
+            <Disclosure style={{ marginTop: theme.spacing.xs }}>
+              <Text variant="caption" tone="tertiary">
+                {TIER_COPY[profile.tier].detail}
+              </Text>
+            </Disclosure>
 
+            {/* Demoted from the full-width chartreuse primary: an already
+                connected key that reads "Updated just now" is not broken, and
+                a primary here competed with create/connect actions elsewhere. */}
             <Button
-              label="Verify now"
+              label="Re-verify key"
+              variant="secondary"
               onPress={() => {
                 void verify();
               }}
               loading={verifying}
               disabled={verifying}
-              block
-              style={{ marginTop: theme.spacing.lg }}
-              accessibilityHint="Re-checks the stored key against OpenRouter"
+              style={{ alignSelf: 'flex-start', marginTop: theme.spacing.lg }}
+              accessibilityHint="Checks the stored key only — pull to refresh all data"
             />
+            <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xs }}>
+              Checks the stored key only — pull to refresh all data.
+            </Text>
 
             {/*
               §7.2's credential section, minus one thing: "add a Management
@@ -416,11 +443,11 @@ export default function SettingsScreen() {
               connected case ("connecting another key replaces the stored one").
             */}
             {profile.tier === 'regular' ? (
-              <View style={{ marginTop: theme.spacing.lg }}>
+              <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.md }}>
                 <Notice
                   tone="warning"
                   title="Account-wide analytics and key management"
-                  body="Those surfaces need a Management key. It is account-admin access — it can create, edit and delete every key on the account, including the one that would let you recover it — so create it with an expiry and a spend limit. It is kept in this device's keychain exactly like the key above, OpenRouter rejects it for inference, and uninstalling does not remove it on iOS."
+                  body="Requires a Management key — account-admin access that can delete every key."
                 />
                 <Button
                   label="Add a Management key"
@@ -428,45 +455,98 @@ export default function SettingsScreen() {
                   onPress={() => {
                     router.push('/connect');
                   }}
-                  block
-                  style={{ marginTop: theme.spacing.md }}
                   accessibilityHint="Opens the connect screen, which explains both key types and warns what a Management key can do"
+                  style={{ alignSelf: 'flex-start' }}
                 />
+                <Disclosure>
+                  <Text variant="caption" tone="tertiary">
+                    It is account-admin access — it can create, edit and delete every key on the
+                    account, including the one that would let you recover it — so create it with an
+                    expiry and a spend limit. It is kept in this device&apos;s keychain exactly like
+                    the key above, OpenRouter rejects it for inference, and uninstalling does not
+                    remove it on iOS.
+                  </Text>
+                </Disclosure>
               </View>
             ) : null}
           </Surface>
         ) : null}
 
         {tier ? (
-          <Surface bordered={false}>
-            {CAPABILITY_ROWS.map((row, i) => {
-              const allowed = can(tier, row.capability);
-              return (
-                <View key={row.capability}>
-                  {i > 0 ? (
-                    <View
-                      style={{ height: theme.hairline, backgroundColor: theme.colors.separator }}
-                    />
-                  ) : null}
-                  <ListRow
-                    title={row.label}
-                    subtitle={row.note}
-                    value={allowed ? 'Unlocked' : 'Locked'}
-                    valueTone={allowed ? 'success' : 'tertiary'}
-                    leading={
-                      <Icon
-                        name={allowed ? 'add' : 'close'}
-                        size={16}
-                        tone={allowed ? 'success' : 'tertiary'}
-                      />
-                    }
-                  />
-                </View>
-              );
-            })}
+          <Surface padding={theme.spacing.lg}>
+            {grantedCapabilities.map((row) => (
+              <View
+                key={row.capability}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: theme.spacing.sm,
+                  paddingVertical: theme.spacing.xxs,
+                }}
+              >
+                <Icon name="check" size={16} tone="tertiary" />
+                <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
+                  {row.label}
+                </Text>
+              </View>
+            ))}
+            {lockedShort.length > 0 ? (
+              <Text
+                variant="caption"
+                tone="tertiary"
+                numberOfLines={2}
+                style={{ marginTop: theme.spacing.sm }}
+              >
+                {`Not with this key: ${lockedShort.join(', ')}.`}
+              </Text>
+            ) : null}
           </Surface>
         ) : null}
       </Section>
+
+      {/* ---------------------------------------------- organization -- */}
+      {showOrganization ? (
+        <Section gap={theme.spacing.md}>
+          <SectionHeader title="ORGANIZATION" />
+          <Text variant="caption" tone="secondary">
+            All four need a Management key.
+          </Text>
+          <RowGroup>
+            <ListRow
+              title="Workspaces and budgets"
+              subtitle="Scopes and spending budgets"
+              navigates={canManageWorkspaces}
+              disabled={!canManageWorkspaces}
+              onPress={() => router.push('/workspaces')}
+              accessibilityHint="Opens the workspaces screen, where you can read and set a per-workspace spending cap"
+            />
+            <ListRow
+              title="Bring-your-own-key"
+              subtitle="Upstream provider credentials"
+              navigates={canManageByok}
+              disabled={!canManageByok}
+              onPress={() => router.push('/byok')}
+              accessibilityHint="Opens the bring-your-own-key screen, where you can add and remove provider credentials"
+            />
+            <ListRow
+              title="Organization members"
+              subtitle="Who can access the account"
+              navigates={canReadMembers}
+              disabled={!canReadMembers}
+              onPress={() => router.push('/members')}
+              accessibilityHint="Opens the list of members on the organization that owns this key"
+            />
+            <ListRow
+              title="Guardrails"
+              subtitle="Limits on models, providers, regions"
+              navigates={canManageGuardrails}
+              disabled={!canManageGuardrails}
+              onPress={() => router.push('/guardrails')}
+              accessibilityHint="Opens the guardrail policies, which are the only controls that can refuse a request rather than charge for it"
+            />
+          </RowGroup>
+        </Section>
+      ) : null}
 
       {/* ---------------------------------------------------- appearance -- */}
       <Section gap={theme.spacing.md}>
@@ -482,9 +562,9 @@ export default function SettingsScreen() {
           />
           <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
             {preference === 'system'
-              ? `Following the system. Currently ${theme.name === 'dark' ? 'dark' : 'light'}.`
+              ? `Following the system — currently ${theme.name === 'dark' ? 'dark' : 'light'}.`
               : `Always ${preference}.`}{' '}
-            Changes apply immediately and are remembered on this device.
+            Applies immediately and is remembered on this device.
           </Text>
         </Surface>
       </Section>
@@ -505,56 +585,86 @@ export default function SettingsScreen() {
 
         The two header values are printed verbatim from the client's own
         constants rather than restated here, so the disclosure cannot drift
-        from the wire.
+        from the wire. They render as definition rows — secondary label left,
+        mono value right — so the pairs scan as data, not prose; the essay
+        sits below them, trimmed to two lines, with the full caveat behind a
+        disclosure beside the toggle it qualifies.
       */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="ATTRIBUTION" />
         <Surface padding={theme.spacing.lg}>
           <Text variant="body">Sent with every request</Text>
-          <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
-            OpenRouter uses these two headers to attribute requests to this app in the public
-            rankings. They are cosmetic and client-controlled: they never affect what your key may
-            read, what you are charged, or who sees the request.
-          </Text>
 
           <View style={{ marginTop: theme.spacing.md }}>
-            {Object.entries(ATTRIBUTION_HEADERS).map(([header, value]) => (
-              <ListRow
-                key={header}
-                title={header}
-                subtitle={value}
-                style={{ paddingHorizontal: 0, paddingVertical: 0, minHeight: 40 }}
-              />
+            {Object.entries(ATTRIBUTION_HEADERS).map(([header, value], index) => (
+              <React.Fragment key={header}>
+                {index > 0 ? <RowDivider inset={0} /> : null}
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: theme.spacing.md,
+                    paddingVertical: theme.spacing.sm,
+                  }}
+                >
+                  <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
+                    {header}
+                  </Text>
+                  <Text variant="mono" tone="primary">
+                    {value}
+                  </Text>
+                </View>
+              </React.Fragment>
             ))}
-            <ListRow
-              title="X-OpenRouter-App-Visibility"
-              subtitle={hiddenFromMarketplace ? 'hidden' : 'not sent'}
-              style={{ paddingHorizontal: 0, paddingVertical: 0, minHeight: 40 }}
-            />
-          </View>
-
-          <View style={[styles.rule, { backgroundColor: theme.colors.separator }]} />
-
-          <View style={styles.toggleRow}>
-            <View style={styles.toggleText}>
-              <Text variant="bodyStrong">Create new apps unlisted</Text>
-              <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-                Sends X-OpenRouter-App-Visibility: hidden, which OpenRouter reads only on the
-                request that creates a brand-new app. It cannot un-hide an app that already exists —
-                your app was likely created with your first request — and it changes nothing about
-                attribution or your own analytics.
+            <RowDivider inset={0} />
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: theme.spacing.md,
+                paddingVertical: theme.spacing.sm,
+              }}
+            >
+              <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
+                X-OpenRouter-App-Visibility
+              </Text>
+              {/* 'not sent' is a real value here, so it gets the same mono
+                  treatment as an actual header value instead of masquerading
+                  as a caption. */}
+              <Text variant="mono" tone="primary">
+                {hiddenFromMarketplace ? 'hidden' : 'not sent'}
               </Text>
             </View>
-            <Switch
-              value={hiddenFromMarketplace}
-              onValueChange={setHiddenFromMarketplace}
-              accessibilityLabel="Create new apps unlisted"
-              accessibilityHint="Sends the hidden app-visibility header on requests that create a new app"
-              trackColor={{ false: theme.colors.track, true: theme.colors.accent }}
-              thumbColor={theme.colors.surfaceElevated}
-              ios_backgroundColor={theme.colors.track}
-            />
           </View>
+
+          <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.md }}>
+            For public rankings only — they don&apos;t affect access, charges, or who sees your
+            requests.
+          </Text>
+
+          <View
+            style={{
+              height: theme.hairline,
+              backgroundColor: theme.colors.separator,
+              marginVertical: theme.spacing.md,
+            }}
+          />
+
+          <ToggleRow
+            label="Create new apps unlisted"
+            detail="Read only when a new app is created."
+            value={hiddenFromMarketplace}
+            onToggle={setHiddenFromMarketplace}
+            inset
+          />
+          <Disclosure style={{ marginTop: theme.spacing.xs }}>
+            <Text variant="caption" tone="tertiary">
+              Sends X-OpenRouter-App-Visibility: hidden, which OpenRouter reads only on the request
+              that creates a brand-new app. It cannot un-hide an app that already exists — your app
+              was likely created with your first request — and it changes nothing about attribution
+              or your own analytics.
+            </Text>
+          </Disclosure>
         </Surface>
       </Section>
 
@@ -578,7 +688,8 @@ export default function SettingsScreen() {
             title="Last verified"
             value={formatLastUpdated(lastVerifiedAt)}
             valueTone="secondary"
-            style={{ paddingHorizontal: 0, paddingVertical: 0, minHeight: 44 }}
+            inset
+            style={{ paddingVertical: 0 }}
           />
           <Button
             label="Refresh account data"
@@ -598,8 +709,7 @@ export default function SettingsScreen() {
             </Text>
           ) : (
             <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
-              OpenRouter usage figures move continuously. Anything on screen is a snapshot, not a
-              live total.
+              Figures are snapshots from the last refresh, not live totals.
             </Text>
           )}
         </Surface>
@@ -607,54 +717,62 @@ export default function SettingsScreen() {
         <Surface padding={theme.spacing.lg}>
           <Text variant="body">What OpenRouter keeps</Text>
           <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
-            Prompts and responses go to OpenRouter and to the model provider your request is routed
-            to. OpenRouter keeps their content only when Input &amp; Output Logging was on for that
-            request — it is off by default, and a request that ran with it off left nothing to read
-            and nothing to backfill. Individual providers keep their own retention and training
-            policies, and some train on what they receive: that is between you and the provider, and
-            this app can neither see it nor change it.
+            Prompts go to OpenRouter and your provider. Content is kept only if I/O Logging was on —
+            off by default.
           </Text>
+          <Disclosure style={{ marginTop: theme.spacing.xs }}>
+            <Text variant="caption" tone="tertiary">
+              Prompts and responses go to OpenRouter and to the model provider your request is
+              routed to. OpenRouter keeps their content only when Input &amp; Output Logging was on
+              for that request — it is off by default, and a request that ran with it off left
+              nothing to read and nothing to backfill. Individual providers keep their own retention
+              and training policies, and some train on what they receive: that is between you and
+              the provider, and this app can neither see it nor change it.
+            </Text>
+          </Disclosure>
 
           <View
-            style={[styles.rule, { backgroundColor: theme.colors.separator, marginVertical: 12 }]}
+            style={{
+              height: theme.hairline,
+              backgroundColor: theme.colors.separator,
+              marginVertical: theme.spacing.md,
+            }}
           />
 
           <Text variant="captionStrong" tone="tertiary">
             Managed on the web, not by this app
           </Text>
-          <Text variant="caption" tone="tertiary" style={{ marginTop: 4 }}>
-            The API has no route for these preferences, so this app can neither read nor change
-            them. Each row opens openrouter.ai in your browser.
+          <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xxs }}>
+            This app can&apos;t read or change these. Each opens openrouter.ai in your browser.
           </Text>
           <View style={{ marginTop: theme.spacing.sm }}>
             <ListRow
               title="Prompt logging and privacy"
-              subtitle="openrouter.ai/settings/privacy"
-              navigates
+              external
+              inset
               onPress={() => {
                 void Linking.openURL(PRIVACY_SETTINGS_URL);
               }}
-              style={{ paddingHorizontal: 0 }}
               accessibilityHint="Opens openrouter.ai in your browser, where logging and privacy are managed"
             />
+            <RowDivider inset={0} />
             <ListRow
               title="Notifications"
-              subtitle="openrouter.ai/settings/notifications"
-              navigates
+              external
+              inset
               onPress={() => {
                 void Linking.openURL(NOTIFICATIONS_URL);
               }}
-              style={{ paddingHorizontal: 0 }}
               accessibilityHint="Opens openrouter.ai in your browser, where credit and key alerts are configured"
             />
+            <RowDivider inset={0} />
             <ListRow
               title="Credits and billing"
-              subtitle="openrouter.ai/settings/credits"
-              navigates
+              external
+              inset
               onPress={() => {
                 void Linking.openURL(CREDITS_URL);
               }}
-              style={{ paddingHorizontal: 0 }}
               accessibilityHint="Opens openrouter.ai in your browser; this app has no purchase flow"
             />
           </View>
@@ -668,23 +786,20 @@ export default function SettingsScreen() {
           typing the route, which is a dead end in the other direction. */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="HISTORY" />
-        <Surface padding={theme.spacing.lg}>
+        <RowGroup>
           <ListRow
-            leading={<Icon name="activity" size={18} tone="accent" />}
             title="Look up a request"
-            subtitle="By gen- id, plus the 30-day activity rollup"
+            subtitle="By gen-id, plus the 30-day rollup"
             navigates
             onPress={() => {
               router.push('/activity');
             }}
-            style={{ paddingHorizontal: 0 }}
             accessibilityHint="Opens the request lookup and the 30-day activity rollup"
           />
-          <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
-            OpenRouter has no endpoint that lists individual requests, so a per-request view needs
-            the id itself. The 30-day rollup is an aggregate, not a log.
-          </Text>
-        </Surface>
+        </RowGroup>
+        <Text variant="caption" tone="tertiary">
+          No endpoint lists individual requests, so lookup needs the id. The rollup is an aggregate.
+        </Text>
       </Section>
 
       {/* ------------------------------------------------------- security -- */}
@@ -693,49 +808,65 @@ export default function SettingsScreen() {
         <Surface padding={theme.spacing.lg}>
           <StorageFacts />
 
-          <View style={[styles.rule, { backgroundColor: theme.colors.separator }]} />
+          <View
+            style={{
+              height: theme.hairline,
+              backgroundColor: theme.colors.separator,
+              marginVertical: theme.spacing.md,
+            }}
+          />
 
           <SecurityFact
             title="The key is on this device"
-            body="Anyone with an unlocked device — or with malware, a jailbreak, or a compromised backup — can read it. The platform keychain raises the bar against casual extraction. It does not create a boundary, and this app is not sandboxed against an attacker who already owns the phone."
+            body="Anyone with an unlocked device can read it. The keychain helps; it isn't a boundary."
           />
-          <SecurityFact title="Uninstalling is not a revoke" body={UNINSTALL_NOTE} />
+          <SecurityFact title="Uninstalling is not a revoke" body={UNINSTALL_NOTE_SHORT} />
           <SecurityFact
             title="A Management key is account-admin access"
-            body="It can create, edit and delete every API key on the account, including the one you would use to recover it. Treat it like a password for the whole account, and give it a spend limit and an expiry."
+            body="It can create, edit and delete every API key. Treat it like an account password."
           />
+          <Disclosure style={{ marginTop: theme.spacing.md }}>
+            <Text variant="caption" tone="tertiary">
+              Anyone with an unlocked device — or with malware, a jailbreak, or a compromised backup
+              — can read it. The platform keychain raises the bar against casual extraction. It does
+              not create a boundary, and this app is not sandboxed against an attacker who already
+              owns the phone.
+            </Text>
+            <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
+              {UNINSTALL_NOTE}
+            </Text>
+            <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
+              A Management key can create, edit and delete every API key on the account, including
+              the one you would use to recover it. Treat it like a password for the whole account,
+              and give it a spend limit and an expiry.
+            </Text>
+          </Disclosure>
         </Surface>
 
         <Surface level="sunken" padding={theme.spacing.lg}>
-          <View style={styles.recommendHeader}>
-            <Icon name="warning" size={18} tone="warning" />
-            <Text variant="bodyStrong" style={{ marginLeft: theme.spacing.sm, flex: 1 }}>
-              Before you rely on this key
-            </Text>
-          </View>
+          <Text variant="bodyStrong">Before you rely on this key</Text>
           <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
-            OpenRouter keys are unlimited by default and do not expire on their own. A spend cap
-            with a reset interval is the one control that limits the damage a leaked key can do.
+            Keys are unlimited by default and don&apos;t expire. A spend cap limits a leaked
+            key&apos;s damage.
           </Text>
           <View style={{ marginTop: theme.spacing.md }}>
             <ListRow
               title="Set a spend limit on your keys"
-              subtitle="openrouter.ai/settings/keys"
-              navigates
+              external
+              inset
               onPress={() => {
                 void Linking.openURL(KEYS_URL);
               }}
-              style={{ paddingHorizontal: 0 }}
               accessibilityHint="Opens openrouter.ai in your browser"
             />
+            <RowDivider inset={0} />
             <ListRow
               title="Review your Management keys"
-              subtitle="openrouter.ai/settings/management-keys"
-              navigates
+              external
+              inset
               onPress={() => {
                 void Linking.openURL(MANAGEMENT_KEYS_URL);
               }}
-              style={{ paddingHorizontal: 0 }}
               accessibilityHint="Opens openrouter.ai in your browser"
             />
           </View>
@@ -747,52 +878,20 @@ export default function SettingsScreen() {
         <SectionHeader title="DISCONNECT" />
         <Surface padding={theme.spacing.lg}>
           <Text variant="callout" tone="secondary">
-            Removes the key from this device&apos;s keychain. It does not revoke the key at
-            OpenRouter — if you want it dead, delete it on openrouter.ai.
+            Removes the key from this device only. It doesn&apos;t revoke the key at OpenRouter.
           </Text>
-
-          {confirmingDisconnect ? (
-            <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.sm }}>
-              <Text variant="bodyStrong" tone="danger">
-                Delete the stored key from this device?
-              </Text>
-              <Text variant="caption" tone="tertiary">
-                {profile?.tier === 'management'
-                  ? 'Any key on the account can be re-created from openrouter.ai with your account password, so nothing is locked away from you.'
-                  : 'You will need to paste the key again to reconnect.'}
-              </Text>
-              <View style={styles.confirmRow}>
-                <Button
-                  label="Cancel"
-                  variant="secondary"
-                  onPress={() => setConfirmingDisconnect(false)}
-                  style={styles.confirmButton}
-                />
-                <Button
-                  label="Disconnect"
-                  variant="destructive"
-                  onPress={() => {
-                    void onDisconnect();
-                  }}
-                  loading={disconnecting}
-                  style={styles.confirmButton}
-                />
-              </View>
-            </View>
-          ) : (
-            <Button
-              label="Disconnect"
-              variant="destructive"
-              onPress={() => {
-                void haptics.warning();
-                setConfirmingDisconnect(true);
-              }}
-              disabled={!profile}
-              block
-              style={{ marginTop: theme.spacing.lg }}
-              accessibilityHint="Asks for confirmation before removing the stored key"
-            />
-          )}
+          <Button
+            label="Disconnect"
+            variant="destructive"
+            onPress={() => {
+              void haptics.warning();
+              setConfirmingDisconnect(true);
+            }}
+            disabled={!profile}
+            block
+            style={{ marginTop: theme.spacing.lg }}
+            accessibilityHint="Asks for confirmation before removing the stored key"
+          />
         </Surface>
       </Section>
 
@@ -806,46 +905,51 @@ export default function SettingsScreen() {
         credential clause is, and it is unconditional. Hence a real wipe —
         and hence copy that states outright what it cannot do.
 
-        The caveat is deliberately *not* inside the confirmation panel. The
-        panel is dismissed after one tap, and "revoke the key at openrouter.ai"
-        is a standing fact the user needs to read after the wipe, not before
-        it.
+        The caveat is deliberately *visible before* the confirmation, not only
+        inside it. The confirmation is dismissed after one tap, and "revoke the
+        key at openrouter.ai" is a standing fact the user needs to read after
+        the wipe, not before it.
       */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="PRIVACY" />
         <Surface padding={theme.spacing.lg}>
-          <View style={styles.recommendHeader}>
-            <Icon name="delete" size={18} tone="danger" />
-            <Text variant="bodyStrong" style={{ marginLeft: theme.spacing.sm, flex: 1 }}>
-              Delete all local data
-            </Text>
-          </View>
+          <Text variant="bodyStrong">Delete all local data</Text>
           <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
-            Removes every trace of your OpenRouter account from this device: the stored key, the
-            settings saved beside it, and the account data this app keeps in memory. It works
-            whether or not a key is connected.
+            Removes the stored key, saved settings, and cached account data from this device.
           </Text>
 
-          <View style={[styles.rule, { backgroundColor: theme.colors.separator }]} />
+          <View
+            style={{
+              height: theme.hairline,
+              backgroundColor: theme.colors.separator,
+              marginVertical: theme.spacing.md,
+            }}
+          />
 
           <Text variant="captionStrong" tone="danger">
             What this cannot delete
           </Text>
-          <Text variant="caption" tone="tertiary" style={{ marginTop: 4 }}>
-            Your OpenRouter account, and the API key itself. The key stays on your account and stays
-            usable by anything else holding it until you delete it at openrouter.ai. This app can
-            remove the copy on this device; only you can revoke the key.
+          <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xxs }}>
+            Your account and the key itself stay at OpenRouter until you revoke the key there.
           </Text>
-          <ListRow
-            title="Revoke the key at openrouter.ai"
-            subtitle="openrouter.ai/settings/keys"
-            navigates
-            onPress={() => {
-              void Linking.openURL(KEYS_URL);
-            }}
-            style={{ paddingHorizontal: 0 }}
-            accessibilityHint="Opens openrouter.ai in your browser so you can delete the key"
-          />
+          <Disclosure style={{ marginTop: theme.spacing.xs }}>
+            <Text variant="caption" tone="tertiary">
+              Your OpenRouter account, and the API key itself. The key stays on your account and
+              stays usable by anything else holding it until you delete it at openrouter.ai. This
+              app can remove the copy on this device; only you can revoke the key.
+            </Text>
+          </Disclosure>
+          <View style={{ marginTop: theme.spacing.sm }}>
+            <ListRow
+              title="Revoke the key at openrouter.ai"
+              external
+              inset
+              onPress={() => {
+                void Linking.openURL(KEYS_URL);
+              }}
+              accessibilityHint="Opens openrouter.ai in your browser so you can delete the key"
+            />
+          </View>
 
           {deleteResult ? (
             <Surface
@@ -865,65 +969,17 @@ export default function SettingsScreen() {
             </Surface>
           ) : null}
 
-          {confirmingDelete ? (
-            <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.sm }}>
-              <Text variant="bodyStrong" tone="danger">
-                Delete all local data on this device?
-              </Text>
-              <Text variant="caption" tone="tertiary">
-                This cannot be undone. You will need to paste a key again to reconnect.
-              </Text>
-
-              <Text variant="captionStrong" style={{ marginTop: theme.spacing.sm }}>
-                This removes
-              </Text>
-              <FactList
-                ok
-                text="The API key from this device's keychain — the only copy this app holds."
-              />
-              <FactList ok text="The saved key label, key type and account id from app storage." />
-              <FactList
-                ok
-                text="Every cached response in memory: your balance, the 30-day activity rollup, analytics, and the list of keys on the account."
-              />
-              <FactList ok text="Your theme preference, which resets to System." />
-              <FactList
-                ok={false}
-                text="Not your OpenRouter account, and not the key itself — both live at openrouter.ai. Revoke the key there if you want it dead."
-              />
-
-              <View style={styles.confirmRow}>
-                <Button
-                  label="Cancel"
-                  variant="secondary"
-                  onPress={() => setConfirmingDelete(false)}
-                  style={styles.confirmButton}
-                />
-                <Button
-                  label="Delete everything"
-                  variant="destructive"
-                  onPress={() => {
-                    void onDeleteAll();
-                  }}
-                  loading={deleting}
-                  style={styles.confirmButton}
-                  accessibilityHint="Erases the key, app storage, and cached account data from this device"
-                />
-              </View>
-            </View>
-          ) : (
-            <Button
-              label="Delete all local data"
-              variant="destructive"
-              onPress={() => {
-                void haptics.warning();
-                setConfirmingDelete(true);
-              }}
-              block
-              style={{ marginTop: theme.spacing.lg }}
-              accessibilityHint="Asks for confirmation, then erases the key, app storage, and cached account data from this device"
-            />
-          )}
+          <Button
+            label="Delete all local data"
+            variant="destructive"
+            onPress={() => {
+              void haptics.warning();
+              setConfirmingDelete(true);
+            }}
+            block
+            style={{ marginTop: theme.spacing.lg }}
+            accessibilityHint="Asks for confirmation, then erases the key, app storage, and cached account data from this device"
+          />
         </Surface>
       </Section>
 
@@ -937,79 +993,96 @@ export default function SettingsScreen() {
         expands to the policy's substance in-app, which satisfies the spirit of
         the guideline and is honest about the gap. A link that 404s on review
         day is a rejection; a stated policy is not.
+
+        The fallback is ONE row ("Privacy & terms — shown in app") for both
+        documents. The previous two rows toggled the same panel, so tapping
+        "Terms of service" revealed privacy content under a terms label and
+        tapping the second row collapsed the first row's panel — and inventing
+        separate in-app terms substance to go under the second row is exactly
+        the fabricated-legal-text risk `legal.ts` warns against. When a host
+        is configured the two rows return as separate external destinations.
       */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="LEGAL" />
         <Surface padding={theme.spacing.lg}>
           <Text variant="caption" tone="secondary">
-            {AFFILIATION_NOTICE}
+            An independent client — not affiliated with or endorsed by OpenRouter.
           </Text>
+          <Disclosure style={{ marginTop: theme.spacing.xs }}>
+            <Text variant="caption" tone="tertiary">
+              {AFFILIATION_NOTICE}
+            </Text>
+          </Disclosure>
 
-          <View style={[styles.rule, { backgroundColor: theme.colors.separator }]} />
-
-          <ListRow
-            title="Privacy policy"
-            subtitle={
-              isLegalConfigured ? PRIVACY_POLICY_URL : 'Shown below — no policy host configured yet'
-            }
-            navigates={isLegalConfigured}
-            onPress={
-              isLegalConfigured
-                ? () => {
-                    void Linking.openURL(PRIVACY_POLICY_URL);
-                  }
-                : () => setShowLegalDetail((v) => !v)
-            }
-            style={{ paddingHorizontal: 0 }}
-            accessibilityHint={
-              isLegalConfigured
-                ? 'Opens the full privacy policy in your browser'
-                : 'Shows what this app stores and where, without leaving the app'
-            }
-          />
-          <ListRow
-            title="Terms of service"
-            subtitle={
-              isLegalConfigured
-                ? TERMS_OF_SERVICE_URL
-                : 'Shown below — no policy host configured yet'
-            }
-            navigates={isLegalConfigured}
-            onPress={
-              isLegalConfigured
-                ? () => {
-                    void Linking.openURL(TERMS_OF_SERVICE_URL);
-                  }
-                : () => setShowLegalDetail((v) => !v)
-            }
-            style={{ paddingHorizontal: 0 }}
-            accessibilityHint={
-              isLegalConfigured
-                ? 'Opens the full terms of service in your browser'
-                : 'Shows the terms without leaving the app'
-            }
+          <View
+            style={{
+              height: theme.hairline,
+              backgroundColor: theme.colors.separator,
+              marginVertical: theme.spacing.md,
+            }}
           />
 
-          {showLegalDetail ? (
-            <View style={{ marginTop: theme.spacing.md }}>
-              <Text variant="bodyStrong">What this app stores</Text>
-              {DATA_SUMMARY.split('\n').map((line, i) => (
-                <View key={i} style={styles.bulletRow}>
-                  <View style={styles.bulletIcon}>
-                    <Icon name="check" size={12} tone="tertiary" />
-                  </View>
-                  <Text variant="caption" tone="secondary" style={styles.bulletText}>
-                    {line}
+          {isLegalConfigured ? (
+            <>
+              <ListRow
+                title="Privacy policy"
+                external
+                inset
+                onPress={() => {
+                  void Linking.openURL(PRIVACY_POLICY_URL);
+                }}
+                accessibilityHint="Opens the full privacy policy in your browser"
+              />
+              <RowDivider inset={0} />
+              <ListRow
+                title="Terms of service"
+                external
+                inset
+                onPress={() => {
+                  void Linking.openURL(TERMS_OF_SERVICE_URL);
+                }}
+                accessibilityHint="Opens the full terms of service in your browser"
+              />
+            </>
+          ) : (
+            <>
+              <ListRow
+                title="Privacy & terms — shown in app"
+                subtitle="What this app stores and where"
+                expanded={showLegalDetail}
+                onPress={() => setShowLegalDetail((v) => !v)}
+                inset
+                accessibilityHint="Shows what this app stores and where, without leaving the app"
+              />
+              {showLegalDetail ? (
+                <View style={{ marginTop: theme.spacing.md }}>
+                  <Text variant="bodyStrong">What this app stores</Text>
+                  {DATA_SUMMARY.split('\n').map((line, i) => (
+                    <View
+                      key={i}
+                      style={{
+                        flexDirection: 'row',
+                        gap: theme.spacing.sm,
+                        marginTop: theme.spacing.sm,
+                      }}
+                    >
+                      <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
+                        <Icon name="check" size={12} tone="tertiary" />
+                      </View>
+                      <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
+                        {line}
+                      </Text>
+                    </View>
+                  ))}
+                  <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
+                    OpenRouter&apos;s own terms and privacy policy govern your account, your usage
+                    and your billing. This app is a read-only client over OpenRouter&apos;s public
+                    API and does not mediate any of that.
                   </Text>
                 </View>
-              ))}
-              <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
-                OpenRouter&apos;s own terms and privacy policy govern your account, your usage and
-                your billing. This app is a read-only client over OpenRouter&apos;s public API and
-                does not mediate any of that.
-              </Text>
-            </View>
-          ) : null}
+              ) : null}
+            </>
+          )}
         </Surface>
       </Section>
 
@@ -1021,36 +1094,47 @@ export default function SettingsScreen() {
             title="Version"
             value={APP_VERSION}
             valueTone="secondary"
-            style={{ paddingHorizontal: 0, paddingVertical: 0, minHeight: 44 }}
+            inset
+            style={{ paddingVertical: 0 }}
           />
-          <View
-            style={[styles.rule, { backgroundColor: theme.colors.separator, marginVertical: 12 }]}
-          />
-          <Text variant="bodyStrong">What your key can do on OpenRouter&apos;s API</Text>
-          <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
-            This table describes the credential you connected, not the screens in this app. Two rows
-            are properties of the key alone: it can run completions, which this app has no screen
-            for, and OpenRouter may add capabilities this build does not know about. Everything the
-            app does show comes from OpenRouter&apos;s public API — no estimates, no scraped
-            dashboards, no invented screens.
-          </Text>
 
-          <FactList
-            ok={false}
-            text="There is no endpoint that lists individual requests. This app cannot show a request history — only the 30-day activity rollup a Management key can read, and a single generation when you have its id."
+          <View
+            style={{
+              height: theme.hairline,
+              backgroundColor: theme.colors.separator,
+              marginVertical: theme.spacing.md,
+            }}
           />
-          <FactList
-            ok={false}
-            text="Prompts and completions are stored only when Input & Output Logging was on when the request ran. If it was off, the content is simply not there to read."
-          />
-          <FactList
-            ok={false}
-            text="Analytics and the activity rollup cover completed UTC days. Today is never included, so the newest bucket is always yesterday."
-          />
-          <FactList
-            ok
-            text="With a Management key, this app can change four things on your account: create, edit and delete API keys; add, disable and delete bring-your-own-key provider credentials; set or clear a workspace spending cap; and create, edit and delete guardrails, including which keys and members each one governs. Workspaces themselves and their membership are created and edited at openrouter.ai — this app reads them. It never writes to your usage, your balance or your activity — every one of those is read-only here."
-          />
+
+          <Text variant="caption" tone="secondary">
+            This describes your connected key, not the screens in this app.
+          </Text>
+          <Disclosure title="What your key can do" style={{ marginTop: theme.spacing.xs }}>
+            <Text variant="caption" tone="tertiary">
+              This table describes the credential you connected, not the screens in this app. Two
+              rows are properties of the key alone: it can run completions, which this app has no
+              screen for, and OpenRouter may add capabilities this build does not know about.
+              Everything the app does show comes from OpenRouter&apos;s public API — no estimates,
+              no scraped dashboards, no invented screens.
+            </Text>
+
+            <FactList
+              ok={false}
+              text="There is no endpoint that lists individual requests. This app cannot show a request history — only the 30-day activity rollup a Management key can read, and a single generation when you have its id."
+            />
+            <FactList
+              ok={false}
+              text="Prompts and completions are stored only when Input & Output Logging was on when the request ran. If it was off, the content is simply not there to read."
+            />
+            <FactList
+              ok={false}
+              text="Analytics and the activity rollup cover completed UTC days. Today is never included, so the newest bucket is always yesterday."
+            />
+            <FactList
+              ok
+              text="With a Management key, this app can change four things on your account: create, edit and delete API keys; add, disable and delete bring-your-own-key provider credentials; set or clear a workspace spending cap; and create, edit and delete guardrails, including which keys and members each one governs. Workspaces themselves and their membership are created and edited at openrouter.ai — this app reads them. It never writes to your usage, your balance or your activity — every one of those is read-only here."
+            />
+          </Disclosure>
 
           <Button
             label="Open openrouter.ai"
@@ -1064,6 +1148,95 @@ export default function SettingsScreen() {
           />
         </Surface>
       </Section>
+
+      {/* ------------------------------------------- destructive sheets -- */}
+      {/*
+        Both destructive confirmations live in the shared Sheet, not in inline
+        panels below the fold: an inline panel deep in a ten-section scroll
+        frequently appeared off-screen, with the quieter outline button beside
+        it. In a sheet the consequence copy, the filled-danger action and the
+        stacked Cancel are guaranteed visible, and the destructive action
+        reads stronger than the safe one. While a mutation is in flight the
+        sheet is not dismissible — scrim, X and hardware back all hold.
+      */}
+      <Sheet
+        visible={confirmingDisconnect}
+        onRequestClose={() => setConfirmingDisconnect(false)}
+        dismissible={!disconnecting}
+        title="Delete the stored key from this device?"
+      >
+        <Text variant="caption" tone="secondary">
+          {profile?.tier === 'management'
+            ? 'This removes the key from this device. Any key on the account can be re-created from openrouter.ai with your account password, so nothing is locked away from you. It does not revoke the key at OpenRouter.'
+            : 'This removes the key from this device. You will need to paste the key again to reconnect. It does not revoke the key at OpenRouter.'}
+        </Text>
+        <Button
+          label="Disconnect"
+          filledDanger
+          testID="disconnect-confirm"
+          block
+          onPress={() => {
+            void onDisconnect();
+          }}
+          loading={disconnecting}
+          disabled={disconnecting}
+          accessibilityHint="Removes the stored key from this device"
+        />
+        <Button
+          label="Cancel"
+          variant="secondary"
+          block
+          onPress={() => setConfirmingDisconnect(false)}
+          disabled={disconnecting}
+        />
+      </Sheet>
+
+      <Sheet
+        visible={confirmingDelete}
+        onRequestClose={() => setConfirmingDelete(false)}
+        dismissible={!deleting}
+        title="Delete all local data on this device?"
+      >
+        <Text variant="caption" tone="secondary">
+          This cannot be undone. You will need to paste a key again to reconnect.
+        </Text>
+        <Text variant="captionStrong">This removes</Text>
+        <View>
+          <FactList
+            ok
+            text="The API key from this device's keychain — the only copy this app holds."
+          />
+          <FactList ok text="The saved key label, key type and account id from app storage." />
+          <FactList
+            ok
+            text="Every cached response in memory: your balance, the 30-day activity rollup, analytics, and the list of keys on the account."
+          />
+          <FactList ok text="Your theme preference, which resets to System." />
+          <FactList
+            ok={false}
+            text="Not your OpenRouter account, and not the key itself — both live at openrouter.ai. Revoke the key there if you want it dead."
+          />
+        </View>
+        <Button
+          label="Delete everything"
+          filledDanger
+          testID="delete-confirm"
+          block
+          onPress={() => {
+            void onDeleteAll();
+          }}
+          loading={deleting}
+          disabled={deleting}
+          accessibilityHint="Erases the key, app storage, and cached account data from this device"
+        />
+        <Button
+          label="Cancel"
+          variant="secondary"
+          block
+          onPress={() => setConfirmingDelete(false)}
+          disabled={deleting}
+        />
+      </Sheet>
     </Screen>
   );
 }
@@ -1096,7 +1269,8 @@ function describeWipe(result: ClearAllResult): string {
 /**
  * Where the key actually is, read from the vault rather than asserted. On web
  * `expo-secure-store` has no backend and the vault refuses to persist, so the
- * honest answer there is "memory only".
+ * honest answer there is "memory only". One visible line; the full posture
+ * sits behind the disclosure under it.
  */
 function StorageFacts() {
   const theme = useTheme();
@@ -1107,22 +1281,29 @@ function StorageFacts() {
     default: 'the platform keychain',
   });
 
+  const full = ephemeral
+    ? 'Memory only, for this browsing session. The web build has no secure store, and the app will not fall back to localStorage — anything running on the origin could read it. Closing the tab forgets the key.'
+    : `${storeName} on this device, and nowhere else. The app holds it in memory only for the life of the process; it is never written to app storage, a log line, or a URL.`;
+
   return (
     <>
-      <View style={styles.recommendHeader}>
-        <Icon name="lock" size={18} tone="accent" />
-        <Text variant="bodyStrong" style={{ marginLeft: theme.spacing.sm, flex: 1 }}>
-          Where this key is stored
-        </Text>
-      </View>
-      <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
+      <Text variant="bodyStrong">Where this key is stored</Text>
+      <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
         {ephemeral
-          ? 'Memory only, for this browsing session. The web build has no secure store, and the app will not fall back to localStorage — anything running on the origin could read it. Closing the tab forgets the key.'
-          : `${storeName} on this device, and nowhere else. The app holds it in memory only for the life of the process; it is never written to app storage, a log line, or a URL.`}
+          ? 'Memory only, for this browsing session — the web build has no secure store.'
+          : `${storeName} on this device only, and nowhere else.`}
       </Text>
+      <Disclosure title="How storage works" style={{ marginTop: theme.spacing.xs }}>
+        <Text variant="caption" tone="tertiary">
+          {full}
+        </Text>
+      </Disclosure>
     </>
   );
 }
+
+const UNINSTALL_NOTE_SHORT =
+  "Deleting the app doesn't reliably remove the key. Revoke it on openrouter.ai to be certain.";
 
 const UNINSTALL_NOTE =
   Platform.OS === 'ios'
@@ -1136,7 +1317,7 @@ function SecurityFact({ title, body }: { title: string; body: string }) {
   return (
     <View style={{ marginTop: theme.spacing.lg }}>
       <Text variant="captionStrong">{title}</Text>
-      <Text variant="caption" tone="tertiary" style={{ marginTop: 4 }}>
+      <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xxs }}>
         {body}
       </Text>
     </View>
@@ -1148,41 +1329,24 @@ function SecurityFact({ title, body }: { title: string; body: string }) {
  * privacy list and the about list can share one implementation — the about
  * list passes `ok={false}` for the capabilities this app does *not* have, and
  * the privacy list passes `ok={false}` for the one thing the wipe cannot do.
+ * A check glyph, never a plus: a plus reads as "add", not "granted".
  */
 function FactList({ ok, text }: { ok: boolean; text: string }) {
+  const theme = useTheme();
   return (
-    <View style={styles.aboutItem}>
-      <View style={styles.bulletIcon}>
-        <Icon name={ok ? 'add' : 'close'} size={13} tone={ok ? 'success' : 'warning'} />
+    <View
+      style={{
+        flexDirection: 'row',
+        gap: theme.spacing.sm,
+        marginTop: theme.spacing.md,
+      }}
+    >
+      <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
+        <Icon name={ok ? 'check' : 'close'} size={13} tone={ok ? 'tertiary' : 'warning'} />
       </View>
-      <Text variant="caption" tone="secondary" style={styles.aboutText}>
+      <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
         {text}
       </Text>
     </View>
   );
 }
-
-const styles = {
-  identity: { flexDirection: 'row', alignItems: 'center' },
-  identityText: { flex: 1, marginLeft: 12, minWidth: 0 },
-  rule: { height: 0.5, marginVertical: 16 },
-  recommendHeader: { flexDirection: 'row', alignItems: 'center' },
-  // The switch sits at the trailing edge of a full-width row, and the copy is
-  // inset from it rather than running underneath: a thumb mid-drag overlapping
-  // the sentence it is explaining is the one thing a settings toggle must not
-  // do.
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  toggleText: { flex: 1 },
-  confirmRow: { flexDirection: 'row', gap: 12, marginTop: 8 },
-  confirmButton: { flex: 1 },
-  aboutItem: { flexDirection: 'row', marginTop: 12 },
-  aboutText: { flex: 1 },
-  bulletIcon: { width: 18, paddingTop: 2 },
-  bulletRow: { flexDirection: 'row', gap: 8, marginTop: 6 },
-  bulletText: { flex: 1 },
-} as const;

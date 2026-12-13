@@ -10,26 +10,40 @@
  *
  * So this screen is two things, and it never pretends to be a third:
  *
- *   1. **A generation lookup** — the only per-request view the API supports. You
+ *   1. **The 30-day rollup** — `GET /activity`, one row per (day x model x
+ *      endpoint), over the last 30 *completed* UTC days. Today is never in it.
+ *      This is an aggregate, and every number on this screen is labelled as one.
+ *      It leads the screen: it is the part that answers without the user
+ *      supplying anything.
+ *   2. **A generation lookup** — the only per-request view the API supports. You
  *      supply a `gen-…` id and the app fetches the authoritative record before
  *      navigating, so a bad id produces a real error here rather than an
  *      error screen three taps away.
- *   2. **The 30-day rollup** — `GET /activity`, one row per (day x model x
- *      endpoint), over the last 30 *completed* UTC days. Today is never in it.
- *      This is an aggregate, and every number on this screen is labelled as one.
+ *
+ * The no-list-endpoint caveat is stated exactly twice screen-wide — the banner
+ * under the top edge and the method footer at the bottom. It used to be stated
+ * four times (banner, lookup card, stats paragraph, footer), and by the fourth
+ * statement the reader had stopped reading, including the footer — the one
+ * statement that carries new information (which endpoints, nothing cached).
+ * The lookup card and the stats paragraph therefore explain their own subject
+ * without re-litigating the API's shape.
  */
 
+import * as Clipboard from 'expo-clipboard';
 import { Link, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, TextInput, View } from 'react-native';
+import { View } from 'react-native';
 
 import { RankedBars } from '../components/charts';
 import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
+  Disclosure,
   EmptyState,
   ErrorState,
+  IconButton,
   ListRow,
+  MoneyDisplay,
   Screen,
   Section,
   SectionHeader,
@@ -38,7 +52,9 @@ import {
   Stat,
   Surface,
   Text,
+  TextField,
 } from '../components/ui';
+import { Icon } from '../components/ui/Icon';
 import { toApiError } from '../lib/api/errors';
 import type { ActivityItem } from '../lib/api/schemas';
 import type { RankedItem } from '../lib/analytics/series';
@@ -58,23 +74,40 @@ export default function ActivityScreen() {
   const router = useRouter();
 
   const connected = useIsConnected();
+  const tier = useCredentialTier();
   const canReadGeneration = useCan('generation.detail');
   const canReadActivity = useCan('activity.rollup');
 
+  // The rollup query lives here, not in `RollupSection`, because the root
+  // `Screen`'s pull-to-refresh has to name it: `onRefresh` and `refreshTitle`
+  // are the query's `refetch` and `dataUpdatedAt`. Down in the section it was
+  // unreachable from the screen edge, so the rollup — the one part of this
+  // screen that changes under the reader — could only be re-read by leaving
+  // and remounting.
+  const activityQuery = useActivity(tier, canReadActivity);
+  const canRefresh = connected && canReadActivity;
+
   return (
-    <Screen testID="activity-screen">
+    <Screen
+      testID="activity-screen"
+      onRefresh={canRefresh ? () => void activityQuery.refetch() : undefined}
+      refreshing={canRefresh && activityQuery.isFetching && activityQuery.data !== undefined}
+      // `0` is "never loaded", and `formatLastUpdated` would title that
+      // "Not loaded yet" over a pull the skeleton is already answering.
+      refreshTitle={
+        canRefresh && activityQuery.dataUpdatedAt
+          ? formatLastUpdated(activityQuery.dataUpdatedAt)
+          : undefined
+      }
+    >
       {connected ? (
-        <Text variant="callout" tone="secondary">
-          The OpenRouter public API has no endpoint that lists individual requests.{' '}
-          <Text variant="captionStrong">
-            Anything that looks like a request log on a phone is showing you something it did not
-            fetch.
-          </Text>
+        <Text variant="caption" tone="secondary">
+          The OpenRouter API has no list endpoint for individual requests.
         </Text>
       ) : null}
 
       {connected ? (
-        <LookupSection enabled={canReadGeneration} />
+        <RollupSection query={activityQuery} enabled={canReadActivity} />
       ) : (
         <EmptyState
           title="No account connected"
@@ -83,18 +116,21 @@ export default function ActivityScreen() {
         />
       )}
 
-      {connected ? <RollupSection enabled={canReadActivity} /> : null}
+      {connected ? <LookupSection enabled={canReadGeneration} /> : null}
 
-      <Text variant="micro" tone="tertiary" style={{ lineHeight: 16 }}>
-        Everything on this screen comes from GET /api/v1/activity (30 completed UTC days, one row
-        per day × model × endpoint) and GET /api/v1/generation?id=. Nothing is cached locally and
-        nothing is inferred.
+      <Text variant="micro" tone="tertiary">
+        Sources: GET /api/v1/activity (30 completed UTC days, one row per day × model × endpoint)
+        and GET /api/v1/generation?id= (one record; there is no list endpoint). Nothing is cached
+        locally and nothing is inferred.
       </Text>
     </Screen>
   );
 }
 
 /* ---------------------------------------------------------------- lookup -- */
+
+/** A generation id is `gen-` plus the URL-safe tail; anything else is not one. */
+const GENERATION_ID_PATTERN = /gen-[A-Za-z0-9_-]+/;
 
 /**
  * The only per-request view the API supports.
@@ -110,11 +146,12 @@ function LookupSection({ enabled }: { enabled: boolean }) {
 
   const [input, setInput] = useState('');
   const [lookup, setLookup] = useState<string | null>(null);
+  const [formatError, setFormatError] = useState<string | null>(null);
   const navigated = useRef<string | null>(null);
 
   const query = useGeneration(lookup);
   const { refetch } = query;
-  const trimmed = input.trim();
+  const isFetching = query.isFetching;
 
   const open = useCallback(
     (id: string, data: { id?: string | null } | undefined) => {
@@ -123,10 +160,57 @@ function LookupSection({ enabled }: { enabled: boolean }) {
     [router]
   );
 
-  const submit = useCallback(() => {
-    if (trimmed.length === 0) return;
+  // One change path for typing, the Paste button and Clear alike, so the
+  // stale-error rule below cannot be bypassed by pasting: editing the field
+  // to anything other than the submitted id clears that lookup immediately.
+  // The error block is keyed on `lookup`, so leaving it set rendered a failure
+  // under visibly new text — reading as though the new text had already
+  // failed. Clearing on divergence is what makes the error mean "this id".
+  const handleChange = useCallback(
+    (text: string) => {
+      setInput(text);
+      setFormatError(null);
+      if (lookup && text.trim() !== lookup) setLookup(null);
+    },
+    [lookup]
+  );
+
+  const clearInput = useCallback(() => {
+    setInput('');
+    setFormatError(null);
+    setLookup(null);
     navigated.current = null;
-    // A second press with the same id changes no state, so `setLookup(trimmed)`
+  }, []);
+
+  const pasteFromClipboard = useCallback(() => {
+    void (async () => {
+      try {
+        const text = await Clipboard.getStringAsync();
+        if (text) handleChange(text);
+      } catch {
+        // Clipboard reads can be denied or unavailable; the field stays
+        // editable by hand, which is the fallback that needs no permission.
+      }
+    })();
+  }, [handleChange]);
+
+  const submit = useCallback(() => {
+    // A pasted Logs/activity URL is the common way an id arrives here, and it
+    // is not itself an id. Extract the `gen-…` tail first; the field is then
+    // rewritten to the canonical id so what is shown is what was fetched.
+    const extracted = input.match(GENERATION_ID_PATTERN)?.[0] ?? null;
+    if (!extracted) {
+      // No id-shaped text at all — spaces, a truncated paste, the literal
+      // placeholder. Say so locally instead of spending a round-trip to be
+      // told the same thing generically ("not found, or this key cannot see
+      // it" is a server answer, and this is not a server question).
+      setFormatError('That is not a gen-… id — remove any spaces and paste only the id.');
+      return;
+    }
+    setFormatError(null);
+    if (extracted !== input) setInput(extracted);
+    navigated.current = null;
+    // A second press with the same id changes no state, so `setLookup(extracted)`
     // is a no-op and the effect below never runs again: "Open request" was a
     // dead button after a failed lookup (where the user has nothing else to
     // change but the id they just retyped) and after coming back from the
@@ -135,16 +219,21 @@ function LookupSection({ enabled }: { enabled: boolean }) {
     //
     // It has to: a refetch that answers with deeply-equal data keeps the
     // previous `data` reference, and the effect's guard is `lookup` — so
-    // neither dep would change and the navigation would be skipped.
-    if (trimmed === lookup) {
-      const id = trimmed;
+    // neither dep would change and the navigation would be skipped. The
+    // keyboard's Return key reaches this same handler while a fetch is in
+    // flight (the Button's `loading` disables only the Button), so the
+    // same-id re-read is skipped mid-flight; switching to a *new* id
+    // mid-flight is still allowed, and React Query answers by key change.
+    if (extracted === lookup) {
+      if (isFetching) return;
+      const id = extracted;
       void refetch().then((result) => {
         if (result.isSuccess) open(id, result.data);
       });
       return;
     }
-    setLookup(trimmed);
-  }, [lookup, open, refetch, trimmed]);
+    setLookup(extracted);
+  }, [input, isFetching, lookup, open, refetch]);
 
   useEffect(() => {
     if (!lookup || !query.isSuccess) return;
@@ -169,46 +258,51 @@ function LookupSection({ enabled }: { enabled: boolean }) {
     <Surface level="base" padding={theme.spacing.lg}>
       <SectionHeader title="Look up a request" />
 
-      <Text variant="callout" tone="secondary">
-        OpenRouter has no list endpoint for requests, so a per-request view needs the id itself. It
-        is returned in the SSE stream of a chat completion — the same `id` on every chunk, present
-        on the first one — as the `X-Generation-Id` response header, and in the body of{' '}
-        <Text variant="captionStrong">/generation</Text>. It is also listed in the Logs dashboard.
+      <Text variant="caption" tone="secondary">
+        Enter a gen-… id — from a completion stream or header, or the Logs dashboard.
       </Text>
+      <Disclosure title="Where the id appears">
+        <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
+          The same id is on every chunk of a chat completion (present on the first one), in the
+          X-Generation-Id response header, and in the body of /generation.
+        </Text>
+      </Disclosure>
 
-      <TextInput
+      <TextField
+        accessibilityLabel="Generation ID"
+        mono
         value={input}
-        onChangeText={setInput}
+        onChangeText={handleChange}
         onSubmitEditing={submit}
         placeholder="gen-…"
-        placeholderTextColor={theme.colors.textTertiary}
-        autoCapitalize="none"
-        autoCorrect={false}
+        hint="Format: gen-… followed by letters, digits, - or _"
+        error={formatError}
         autoComplete="off"
-        spellCheck={false}
         returnKeyType="go"
-        accessibilityLabel="Generation ID"
-        accessibilityHint="The gen- identifier for a request, as returned by a chat completion"
-        // 48pt, above the 44pt minimum, so the field is comfortable to hit
-        // one-handed while the keyboard is open.
-        style={{
-          marginTop: theme.spacing.md,
-          height: 48,
-          borderRadius: theme.radius.md,
-          borderWidth: theme.hairline,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surfaceSunken,
-          paddingHorizontal: theme.spacing.lg,
-          color: theme.colors.text,
-          fontSize: theme.type.mono.fontSize,
-        }}
+        trailing={
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: theme.spacing.xs }}>
+            {input.length > 0 ? (
+              <IconButton label="Clear generation ID" size={36} onPress={clearInput}>
+                <Icon name="close" size={16} tone="tertiary" />
+              </IconButton>
+            ) : null}
+            <Button
+              label="Paste"
+              variant="ghost"
+              size="sm"
+              onPress={pasteFromClipboard}
+              accessibilityHint="Paste a generation id from the clipboard"
+            />
+          </View>
+        }
+        style={{ marginTop: theme.spacing.md }}
       />
 
       <View style={{ marginTop: theme.spacing.md }}>
         <Button
           label="Open request"
           block
-          disabled={trimmed.length === 0}
+          disabled={input.trim().length === 0}
           loading={query.isFetching}
           onPress={submit}
           accessibilityHint="Fetches the request from OpenRouter, then opens its detail page"
@@ -228,8 +322,16 @@ function LookupSection({ enabled }: { enabled: boolean }) {
         </View>
       ) : null}
 
-      <View style={[styles.lookupFooter, { marginTop: theme.spacing.lg }]}>
-        <Text variant="micro" tone="tertiary" style={styles.lookupFooterText}>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: theme.spacing.md,
+          marginTop: theme.spacing.lg,
+        }}
+      >
+        <Text variant="micro" tone="tertiary" style={{ flex: 1 }}>
           Looking for an id you do not have? It is in every row of the Logs dashboard.
         </Text>
         {/* A bare `Text` inside a `Link` is a ~20pt hit area. The wrapper
@@ -240,7 +342,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
           accessibilityRole="link"
           accessibilityLabel="Open the logs"
           accessibilityHint="Opens openrouter.ai in your browser"
-          style={styles.logsLink}
+          style={{ minHeight: 44, justifyContent: 'center' }}
         >
           <Text variant="captionStrong" tone="accent">
             Open the logs
@@ -275,11 +377,15 @@ interface DayBucket {
   tokens: number;
 }
 
-function RollupSection({ enabled }: { enabled: boolean }) {
+function RollupSection({
+  enabled,
+  query,
+}: {
+  enabled: boolean;
+  query: ReturnType<typeof useActivity>;
+}) {
   const theme = useTheme();
   const router = useRouter();
-  const tier = useCredentialTier();
-  const query = useActivity(tier, enabled);
 
   const rows = useMemo<ActivityItem[]>(() => query.data ?? [], [query.data]);
   const summary = useMemo(() => summarizeActivity(rows), [rows]);
@@ -345,13 +451,19 @@ function RollupSection({ enabled }: { enabled: boolean }) {
     return (
       <EmptyState
         title="No activity in the last 30 days"
-        body="The rollup covers the last 30 completed UTC days. Anything OpenRouter routes for this account will show up here the day after it runs — so an account that made requests a few hours ago is genuinely empty, not broken."
+        body="Covers the last 30 completed UTC days — today's requests show up tomorrow."
         action={
           <Button label="Try again" variant="secondary" onPress={() => void query.refetch()} />
         }
       />
     );
   }
+
+  const cellStyle = {
+    width: '50%' as const,
+    paddingBottom: theme.spacing.lg,
+    paddingRight: theme.spacing.sm,
+  };
 
   return (
     <Section>
@@ -365,28 +477,49 @@ function RollupSection({ enabled }: { enabled: boolean }) {
       />
 
       <Surface level="base" padding={theme.spacing.lg}>
-        <View style={styles.statGrid}>
+        {/*
+         * Spend is the featured figure and takes the full width alone; the
+         * four supporting stats then tile a clean 2x2. The previous layout
+         * put all five in one wrapping 50% grid, stranding "Cost per
+         * request" alone in a half-width third row — and when BYOK spend
+         * existed it appended a second half-width cell outside the grid,
+         * breaking the rhythm the eye had just learned.
+         */}
+        <View testID="activity-spend-stat" style={{ width: '100%' }}>
+          <Text variant="overline" tone="tertiary">
+            Spend
+          </Text>
+          <MoneyDisplay amount={summary.totalCost} caption="OpenRouter credit spend only" />
+        </View>
+
+        <View
+          testID="activity-stat-grid"
+          style={{
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            marginTop: theme.spacing.lg,
+          }}
+        >
           <StatGridItem
-            label="Spend"
-            value={formatMoney(summary.totalCost)}
-            detail="OpenRouter credit spend only"
-          />
-          <StatGridItem
+            style={cellStyle}
             label="Requests"
             value={formatInteger(summary.requests)}
             detail="All endpoints"
           />
           <StatGridItem
+            style={cellStyle}
             label="Tokens"
             value={formatTokens(summary.promptTokens + summary.completionTokens)}
             detail={`${formatTokens(summary.reasoningTokens)} reasoning`}
           />
           <StatGridItem
+            style={cellStyle}
             label="Active days"
             value={`${summary.activeDays}/30`}
             detail="Days with at least one request"
           />
           <StatGridItem
+            style={cellStyle}
             label="Cost per request"
             value={formatMoney(summary.costPerRequest)}
             detail={
@@ -404,11 +537,20 @@ function RollupSection({ enabled }: { enabled: boolean }) {
          * estimated at market rates and billed to the provider rather than to
          * OpenRouter. Summing them is what OpenRouter's own `total_usage`
          * metric does, so this row is the only place the app can show the
-         * combined figure without pretending it came from one of them.
+         * combined figure without pretending it came from one of them. It is
+         * a divided row inside the same card — full width, below the grid —
+         * never another grid cell.
          */}
         {summary.byokCost > 0 ? (
-          <View style={{ marginTop: theme.spacing.sm }}>
-            <StatGridItem
+          <View
+            style={{
+              borderTopWidth: theme.hairline,
+              borderColor: theme.colors.separator,
+              paddingTop: theme.spacing.md,
+              marginTop: theme.spacing.xs,
+            }}
+          >
+            <Stat
               label="BYOK spend"
               value={formatMoney(summary.byokCost)}
               detail="Billed to your provider, not OpenRouter · estimated at market rates"
@@ -419,10 +561,10 @@ function RollupSection({ enabled }: { enabled: boolean }) {
         <Text
           variant="micro"
           tone="tertiary"
-          style={{ marginTop: theme.spacing.lg, lineHeight: 16 }}
+          style={{ marginTop: theme.spacing.lg, lineHeight: theme.type.micro.lineHeight }}
         >
           {[
-            'This is an aggregate, not a log. Reasoning tokens are already counted inside completion tokens.',
+            'Reasoning tokens are already counted inside completion tokens.',
             summary.byokCost > 0
               ? `Spend above is OpenRouter credit only. True total spend across both ledgers is ${formatMoney(summary.totalCost + summary.byokCost)}.`
               : null,
@@ -444,7 +586,7 @@ function RollupSection({ enabled }: { enabled: boolean }) {
             </Text>
           }
         />
-        <Surface level="base" bordered style={styles.dayList}>
+        <Surface level="base" bordered style={{ overflow: 'hidden' }}>
           {days.map((day) => (
             <ListRow
               key={day.date}
@@ -455,26 +597,18 @@ function RollupSection({ enabled }: { enabled: boolean }) {
                   : `${formatInteger(day.requests)} req · ${formatTokens(day.tokens)} tok`
               }
               value={formatMoney(day.cost)}
-              style={styles.dayRow}
+              style={{ paddingVertical: theme.spacing.sm, minHeight: 44 }}
             />
           ))}
         </Surface>
       </Section>
 
       <Section>
-        <SectionHeader
-          title="Spend by model"
-          action={
-            <Text variant="micro" tone="tertiary" tabular>
-              30D
-            </Text>
-          }
-        />
+        <SectionHeader title="Spend by model" scope="30D" />
         <RankedBars
           items={summary.topModels}
           maxRows={ROLLUP_BAR_LIMIT + 1}
           accessibilityLabel={`Spend by model, ${ROLLUP_WINDOW}`}
-          colors={theme.series}
           formatValue={(v) => formatMoney(v)}
           formatDetail={(item) => formatPercent(item.share, { decimals: 0 })}
           onPressItem={openModel}
@@ -482,19 +616,11 @@ function RollupSection({ enabled }: { enabled: boolean }) {
       </Section>
 
       <Section>
-        <SectionHeader
-          title="Spend by provider"
-          action={
-            <Text variant="micro" tone="tertiary" tabular>
-              30D
-            </Text>
-          }
-        />
+        <SectionHeader title="Spend by provider" scope="30D" />
         <RankedBars
           items={summary.topProviders}
           maxRows={ROLLUP_BAR_LIMIT + 1}
           accessibilityLabel={`Spend by provider, ${ROLLUP_WINDOW}`}
-          colors={theme.series}
           formatValue={(v) => formatMoney(v)}
           formatDetail={(item) => formatPercent(item.share, { decimals: 0 })}
         />
@@ -503,27 +629,20 @@ function RollupSection({ enabled }: { enabled: boolean }) {
   );
 }
 
-function StatGridItem({ label, value, detail }: { label: string; value: string; detail: string }) {
+function StatGridItem({
+  label,
+  value,
+  detail,
+  style,
+}: {
+  label: string;
+  value: string;
+  detail: string;
+  style?: React.ComponentProps<typeof View>['style'];
+}) {
   return (
-    <View style={styles.statCell}>
+    <View style={style}>
       <Stat label={label} value={value} detail={detail} />
     </View>
   );
 }
-
-/* ---------------------------------------------------------------- styles -- */
-
-const styles = StyleSheet.create({
-  lookupFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  lookupFooterText: { flex: 1 },
-  logsLink: { minHeight: 44, justifyContent: 'center' },
-  statGrid: { flexDirection: 'row', flexWrap: 'wrap' },
-  statCell: { width: '50%', paddingBottom: 18, paddingRight: 8 },
-  dayList: { overflow: 'hidden' },
-  dayRow: { paddingVertical: 10, minHeight: 44 },
-});

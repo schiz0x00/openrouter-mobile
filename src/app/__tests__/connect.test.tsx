@@ -1,0 +1,289 @@
+/**
+ * Connect — the credential entry flow.
+ *
+ * The behaviours pinned here are the ones a first run lives or dies by:
+ *
+ *   - whitespace-normalised submit: one `replace(/\s+/g, '')` feeds the
+ *     looks-valid check, the submit gate and the probe, so a key pasted from
+ *     a wrapped email connects stripped while the field keeps showing raw;
+ *   - the Paste button fills the field through the same change path;
+ *   - an off-pattern non-empty key is visibly distinct (warning tone, warning
+ *     glyph, warning border) while submit stays enabled — the server stays
+ *     authoritative;
+ *   - the recommended tier row is selected by default and selection drives
+ *     the guidance copy;
+ *   - success routing: tier-aware `replace` only when there is no back
+ *     stack, Done/back otherwise;
+ *   - task-first order: Connect reachable before the key-type reference, and
+ *     autoFocus only on a genuine first run.
+ */
+
+import { fireEvent } from '@testing-library/react-native';
+import * as Clipboard from 'expo-clipboard';
+import React from 'react';
+import { Keyboard, StyleSheet } from 'react-native';
+
+import ConnectScreen from '../connect';
+import { useCredentialStore } from '../../state/credential';
+import { givenCredential, renderScreen, resetApi, routerMock, waitFor } from '../../testing/screen';
+
+jest.mock('expo-clipboard', () => ({
+  setStringAsync: jest.fn(async () => true),
+  getStringAsync: jest.fn(async () => ''),
+}));
+
+const clipboard = Clipboard as unknown as {
+  setStringAsync: jest.Mock<Promise<boolean>, [string]>;
+  getStringAsync: jest.Mock<Promise<string>, []>;
+};
+
+const REAL_CONNECT = useCredentialStore.getState().connect;
+const VALID_KEY = 'sk-or-v1-abcdefghijklmnop';
+const WARNING_COLORS = ['#F0B429', '#8A5B00'];
+
+/**
+ * Replaces the store's `connect` with a stub that records its argument and
+ * lands in the connected state for `tier`, exactly as a successful probe
+ * would. The probe itself is credential-store territory and stays tested
+ * there; this suite pins what the *screen* hands it and does with the result.
+ */
+function givenConnect(tier: 'regular' | 'management') {
+  const mockConnect = jest.fn(async (_secret: string) => {
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: { label: 'sk-or-v1-test…test', tier, userId: 'user_1' },
+      error: null,
+    });
+  });
+  useCredentialStore.setState({
+    connect: mockConnect as unknown as (secret: string) => Promise<void>,
+  });
+  return mockConnect;
+}
+
+/** The router stub's `canGoBack` is a jest.fn behind the real router's types. */
+function setCanGoBack(value: boolean): void {
+  (routerMock.canGoBack as jest.Mock).mockReturnValue(value);
+}
+
+function flattenedColor(node: { props: { style?: unknown } }): string | undefined {
+  const flat = StyleSheet.flatten(node.props.style as never) as { color?: string };
+  return flat?.color;
+}
+
+beforeEach(() => {
+  resetApi();
+  useCredentialStore.setState({ connect: REAL_CONNECT });
+  setCanGoBack(true);
+  clipboard.getStringAsync.mockClear();
+  clipboard.getStringAsync.mockResolvedValue('');
+});
+
+describe('task-first layout', () => {
+  it('puts Connect before the key-type reference', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const tree = JSON.stringify(result.toJSON());
+    const connectAt = tree.indexOf('"Connect"');
+    expect(connectAt).toBeGreaterThan(-1);
+    // The only action a user who already has a key came for must not sit
+    // below the reference cards — on a small phone that meant scrolling past
+    // both explainer cards, then fighting the keyboard for the button.
+    expect(tree.indexOf('PASTE A KEY')).toBeLessThan(connectAt);
+    expect(connectAt).toBeLessThan(tree.indexOf('WHICH KEY DO YOU HAVE?'));
+  });
+
+  it('autoFocuses on a genuine first run', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    expect(result.getByLabelText('OpenRouter API key').props.autoFocus).toBe(true);
+  });
+
+  it('does not autoFocus when a credential already exists', async () => {
+    // Returning flow (add/replace a key): the keyboard must not pop over
+    // context the user may need to read first.
+    const result = await renderScreen(<ConnectScreen />, { tier: 'regular' });
+    expect(result.getByLabelText('OpenRouter API key').props.autoFocus).toBe(false);
+  });
+});
+
+describe('key-type rows', () => {
+  it('selects the recommended regular row by default and drives the guidance', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+
+    const regular = result.getByLabelText('Regular inference key, recommended');
+    const management = result.getByLabelText('Management key');
+    expect(regular.props.accessibilityRole).toBe('radio');
+    expect(regular.props.accessibilityState).toMatchObject({ selected: true });
+    expect(management.props.accessibilityState).toMatchObject({ selected: false });
+    expect(
+      result.getByText('Recommended: an inference key for completions and this key’s usage.')
+    ).toBeTruthy();
+
+    await fireEvent.press(result.getByTestId('key-tier-management'));
+    expect(result.getByLabelText('Management key').props.accessibilityState).toMatchObject({
+      selected: true,
+    });
+    expect(
+      result.getByLabelText('Regular inference key, recommended').props.accessibilityState
+    ).toMatchObject({ selected: false });
+    expect(
+      result.getByText('Management: balance, analytics and key control — no completions.')
+    ).toBeTruthy();
+
+    // The disclosure depth follows the selection too.
+    await fireEvent.press(result.getByLabelText('Why this matters'));
+    expect(
+      result.getByText('Cannot run inference — a Management key is rejected by /chat/completions.')
+    ).toBeTruthy();
+    expect(result.queryByText(/Cannot read the account balance/)).toBeNull();
+  });
+});
+
+describe('the looks-valid signal', () => {
+  it('renders an off-pattern key in the warning tone, and a good key is not warning', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+
+    await fireEvent.changeText(field, 'sk-or-v1-short');
+    const warningHint = result.getByText(/does not look like an OpenRouter key/);
+    expect(WARNING_COLORS).toContain(flattenedColor(warningHint));
+
+    // The field itself escalates too: warning border while off-pattern, and
+    // the 16pt input that stops the web build's focus zoom.
+    const rowStyle = () =>
+      StyleSheet.flatten(field.parent?.props.style as never) as { borderColor?: string };
+    expect(WARNING_COLORS).toContain(rowStyle().borderColor);
+    const inputStyle = StyleSheet.flatten(field.props.style as never) as { fontSize?: number };
+    expect(inputStyle.fontSize).toBe(16);
+
+    await fireEvent.changeText(field, VALID_KEY);
+    const validHint = result.getByText(/Looks like an OpenRouter key/);
+    expect(WARNING_COLORS).not.toContain(flattenedColor(validHint));
+    expect(WARNING_COLORS).not.toContain(rowStyle().borderColor);
+  });
+
+  it('keeps submit enabled for an off-pattern key (the server stays authoritative)', async () => {
+    const mockConnect = givenConnect('regular');
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), 'not-a-key-at-all');
+    const connectButton = result.getByLabelText('Connect');
+    expect(connectButton.props.accessibilityState).toMatchObject({ disabled: false });
+    await fireEvent.press(connectButton);
+    await waitFor(() => expect(mockConnect).toHaveBeenCalledWith('not-a-key-at-all'));
+  });
+});
+
+describe('paste', () => {
+  it('fills the field from the clipboard through the change path', async () => {
+    clipboard.getStringAsync.mockResolvedValue(`  ${VALID_KEY}\n`);
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.press(result.getByLabelText('Paste'));
+    await waitFor(() => {
+      expect(result.getByLabelText('OpenRouter API key').props.value).toBe(VALID_KEY);
+    });
+    expect(clipboard.getStringAsync).toHaveBeenCalledTimes(1);
+    // And the pasted value validates like typed input does.
+    expect(result.getByText(/Looks like an OpenRouter key/)).toBeTruthy();
+  });
+});
+
+describe('submit', () => {
+  it('connects the whitespace-stripped key and dismisses the keyboard first', async () => {
+    const dismissSpy = jest.spyOn(Keyboard, 'dismiss').mockImplementation(() => {});
+    try {
+      const mockConnect = givenConnect('regular');
+      const result = await renderScreen(<ConnectScreen />, { tier: null });
+      // Wrapped as if copied from an email: spaces and a newline inside the
+      // secret. Display stays raw; the probe must receive the stripped key.
+      const raw = ' sk-or-v1-abcd efgh\n ijklmnop ';
+      const field = result.getByLabelText('OpenRouter API key');
+      await fireEvent.changeText(field, raw);
+      expect(field.props.value).toBe(raw);
+      await waitFor(() =>
+        expect(result.getByLabelText('Connect').props.accessibilityState).toMatchObject({
+          disabled: false,
+        })
+      );
+
+      await fireEvent.press(result.getByLabelText('Connect'));
+      await waitFor(() => expect(mockConnect).toHaveBeenCalledWith(VALID_KEY));
+      expect(dismissSpy).toHaveBeenCalled();
+    } finally {
+      dismissSpy.mockRestore();
+    }
+  });
+
+  it('disables Show/Hide and Paste while verification is in flight', async () => {
+    let finishConnect: () => void = () => {};
+    const pending = new Promise<void>((resolve) => {
+      finishConnect = () => {
+        useCredentialStore.setState({
+          status: 'connected',
+          profile: { label: 'sk-or-v1-test…test', tier: 'regular', userId: 'user_1' },
+          error: null,
+        });
+        resolve();
+      };
+    });
+    useCredentialStore.setState({
+      connect: jest.fn(() => pending) as unknown as (secret: string) => Promise<void>,
+    });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+
+    await waitFor(() =>
+      expect(result.getByLabelText('Show').props.accessibilityState).toMatchObject({
+        disabled: true,
+      })
+    );
+    expect(result.getByLabelText('Paste').props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+
+    finishConnect();
+    await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
+  });
+});
+
+describe('success routing', () => {
+  it('replaces to Overview for a management key when there is no back stack', async () => {
+    givenCredential(null);
+    setCanGoBack(false);
+    givenConnect('management');
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+
+    await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
+    expect(result.getByText('Next: see your balance and analytics on Overview.')).toBeTruthy();
+    expect(result.queryByText(/Reads the account balance/)).toBeNull();
+
+    await fireEvent.press(result.getByLabelText('Go to Overview'));
+    expect(routerMock.replace).toHaveBeenCalledWith('/');
+    expect(routerMock.back).not.toHaveBeenCalled();
+  });
+
+  it('replaces to the model catalog for a regular key when there is no back stack', async () => {
+    setCanGoBack(false);
+    givenConnect('regular');
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+
+    await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
+    await fireEvent.press(result.getByLabelText('Browse models'));
+    expect(routerMock.replace).toHaveBeenCalledWith('/(tabs)/models');
+  });
+
+  it('keeps Done/back behaviour when there is a back stack', async () => {
+    givenConnect('management');
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+
+    await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
+    await fireEvent.press(result.getByLabelText('Done'));
+    expect(routerMock.back).toHaveBeenCalledTimes(1);
+    expect(routerMock.replace).not.toHaveBeenCalled();
+  });
+});

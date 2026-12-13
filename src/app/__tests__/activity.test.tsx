@@ -1,13 +1,25 @@
 /**
  * Activity screen — the generation lookup and the 30-day rollup.
  *
- * Two behaviours that only show up on the *second* interaction, which is why
- * neither had a test:
+ * Behaviours pinned here are the ones that only show up on the *second*
+ * interaction, or in the screen's shape rather than its data:
  *
  *   - "Open request" after a failed lookup. The id is unchanged, so setting the
  *     lookup state to it again changed nothing: no request, no spinner, the
  *     same error. A press with no effect is indistinguishable from a broken
  *     button, and the id is the one thing the user has not changed.
+ *   - The stale error after *editing* a failed id. The error block keyed on
+ *     the submitted lookup, so it rendered underneath visibly new text and
+ *     read as though the new text had already failed.
+ *   - Paste / Clear / URL extraction in the lookup field. A pasted Logs URL
+ *     is not an id; a malformed paste is a local format answer, not a
+ *     round-trip; and correcting a 30-character id must not mean precision
+ *     backspacing.
+ *   - The rollup's shape: Spend featured full-width, a clean 2x2 behind it,
+ *     BYOK spend as a divided row (never a fifth grid cell), the rollup
+ *     leading the lookup, and the no-list-endpoint caveat stated exactly
+ *     twice (banner + footer).
+ *   - Pull-to-refresh on the rollup, lifted to the root `Screen`.
  *   - The "By day" strip versus the rows under it. The rollup can carry a row
  *     with no date, which the list renders ("Row without a date") while the
  *     count excluded it — a strip that says "1 day" above two rows.
@@ -18,6 +30,7 @@
  */
 
 import { fireEvent, userEvent } from '@testing-library/react-native';
+import * as Clipboard from 'expo-clipboard';
 import React from 'react';
 
 import ActivityScreen from '../activity';
@@ -25,11 +38,21 @@ import { ApiError } from '../../lib/api/errors';
 import {
   givenApi,
   givenApiFailure,
+  mockedOpenrouter,
   renderScreen,
   resetApi,
   routerMock,
   waitFor,
 } from '../../testing/screen';
+
+jest.mock('expo-clipboard', () => ({
+  setStringAsync: jest.fn(async () => true),
+  getStringAsync: jest.fn(async () => ''),
+}));
+
+const clipboard = Clipboard as unknown as {
+  getStringAsync: jest.Mock<Promise<string>, []>;
+};
 
 const DATED = {
   date: '2026-10-01',
@@ -52,6 +75,7 @@ const UNDATED = { ...DATED, date: null, usage: 0.5, requests: 1 };
 beforeEach(() => {
   resetApi();
   givenApi({ fetchActivity: [], fetchGeneration: null });
+  clipboard.getStringAsync.mockResolvedValue('');
 });
 
 describe('the request lookup', () => {
@@ -82,6 +106,105 @@ describe('the request lookup', () => {
       })
     );
   });
+
+  it('paste fills the field through the same path as typing, and the value validates', async () => {
+    clipboard.getStringAsync.mockResolvedValue('gen-pasted1');
+    givenApi({ fetchGeneration: { id: 'gen-pasted1' } });
+    const result = await renderScreen(<ActivityScreen />);
+
+    await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.press(result.getByLabelText('Paste'));
+
+    await waitFor(() =>
+      expect(result.getByLabelText('Generation ID').props.value).toBe('gen-pasted1')
+    );
+    // Validation follows the pasted value: the action is enabled, and the
+    // press opens exactly the pasted id.
+    expect(result.getByLabelText('Open request').props.accessibilityState?.disabled).toBeFalsy();
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(routerMock.push).toHaveBeenCalledWith({
+        pathname: '/generation/[id]',
+        params: { id: 'gen-pasted1' },
+      })
+    );
+  });
+
+  it('clear resets the field and disables the lookup', async () => {
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => result.getByLabelText('Generation ID'));
+
+    await fireEvent.changeText(result.getByLabelText('Generation ID'), 'gen-1');
+    await waitFor(() => expect(result.getByLabelText('Generation ID').props.value).toBe('gen-1'));
+
+    await fireEvent.press(result.getByLabelText('Clear generation ID'));
+    await waitFor(() => expect(result.getByLabelText('Generation ID').props.value).toBe(''));
+    expect(result.getByLabelText('Open request').props.accessibilityState?.disabled).toBe(true);
+  });
+
+  it('a pasted URL submits only the gen-id it contains, and shows that id', async () => {
+    givenApi({ fetchGeneration: { id: 'gen-url123' } });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => result.getByLabelText('Generation ID'));
+
+    await fireEvent.changeText(
+      result.getByLabelText('Generation ID'),
+      'https://openrouter.ai/activity/gen-url123'
+    );
+    await fireEvent.press(result.getByLabelText('Open request'));
+
+    await waitFor(() =>
+      expect(routerMock.push).toHaveBeenCalledWith({
+        pathname: '/generation/[id]',
+        params: { id: 'gen-url123' },
+      })
+    );
+    const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
+    expect(fetchGeneration.mock.calls[0]?.[0]).toBe('gen-url123');
+    await waitFor(() =>
+      expect(result.getByLabelText('Generation ID').props.value).toBe('gen-url123')
+    );
+  });
+
+  it('malformed input gets an inline format answer and no round-trip', async () => {
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => result.getByLabelText('Generation ID'));
+
+    await fireEvent.changeText(result.getByLabelText('Generation ID'), 'gen abc');
+    await fireEvent.press(result.getByLabelText('Open request'));
+
+    await waitFor(() =>
+      expect(
+        result.getByText('That is not a gen-… id — remove any spaces and paste only the id.')
+      ).toBeTruthy()
+    );
+    const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
+    expect(fetchGeneration).not.toHaveBeenCalled();
+    expect(routerMock.push).not.toHaveBeenCalled();
+  });
+
+  it('editing a failed id clears its stale error immediately', async () => {
+    givenApiFailure(
+      'fetchGeneration',
+      new ApiError({ kind: 'not_found', message: 'That generation id is not on this account.' })
+    );
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => result.getByLabelText('Generation ID'));
+
+    await fireEvent.changeText(result.getByLabelText('Generation ID'), 'gen-bad1');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(result.getByText('That generation id is not on this account.')).toBeTruthy()
+    );
+
+    // The new text has not been submitted, so the old failure must not still
+    // be sitting under it claiming otherwise.
+    await fireEvent.changeText(result.getByLabelText('Generation ID'), 'gen-other2');
+    await waitFor(() =>
+      expect(result.queryByText('That generation id is not on this account.')).toBeNull()
+    );
+    expect(routerMock.push).not.toHaveBeenCalled();
+  });
 });
 
 describe('the 30-day rollup', () => {
@@ -93,5 +216,69 @@ describe('the 30-day rollup', () => {
     await waitFor(() => expect(result.getByText('1 day · 1 undated')).toBeTruthy());
     expect(result.getByText('Row without a date')).toBeTruthy();
     expect(result.queryByText('2 days')).toBeNull();
+  });
+
+  it('features Spend full-width, tiles a clean 2x2, leads with the rollup, and states the caveat exactly twice', async () => {
+    givenApi({ fetchActivity: [DATED] });
+    const result = await renderScreen(<ActivityScreen />);
+
+    await waitFor(() => expect(result.getByText('Last 30 completed days')).toBeTruthy());
+
+    // Spend is the featured hero stat: its own full-width row above the grid.
+    expect(result.getByTestId('activity-spend-stat').props.style).toMatchObject({
+      width: '100%',
+    });
+    expect(result.getByText('Spend')).toBeTruthy();
+    expect(result.getAllByText('$1.50').length).toBeGreaterThan(0);
+
+    // Exactly four supporting stats tile the grid — no orphan fifth cell.
+    const grid = result.getByTestId('activity-stat-grid');
+    expect(React.Children.count(grid.props.children)).toBe(4);
+    expect(result.getByText('Cost per request')).toBeTruthy();
+
+    // The rollup leads; the lookup card follows it.
+    const headings = result.getAllByRole('header').map((heading) => heading.props.children);
+    expect(headings.indexOf('Last 30 completed days')).toBeGreaterThanOrEqual(0);
+    expect(headings.indexOf('Last 30 completed days')).toBeLessThan(
+      headings.indexOf('Look up a request')
+    );
+
+    // Banner + footer, and nowhere else.
+    expect(result.queryAllByText(/no list endpoint/i)).toHaveLength(2);
+  });
+
+  it('renders BYOK spend as its own row when the rollup carries it', async () => {
+    givenApi({ fetchActivity: [{ ...DATED, byok_usage_inference: 2.5 }] });
+    const result = await renderScreen(<ActivityScreen />);
+
+    await waitFor(() => expect(result.getByText('BYOK spend')).toBeTruthy());
+    expect(result.getAllByText('$2.50').length).toBeGreaterThan(0);
+    // The grid behind it is still the clean 2x2.
+    expect(React.Children.count(result.getByTestId('activity-stat-grid').props.children)).toBe(4);
+  });
+
+  it('pull-to-refresh refetches the rollup with a freshness title', async () => {
+    givenApi({ fetchActivity: [DATED] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Last 30 completed days')).toBeTruthy());
+
+    const fetchActivity = mockedOpenrouter.fetchActivity as unknown as jest.Mock;
+    const calls = fetchActivity.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+
+    // The pull gesture's whole effect is the RefreshControl handler Screen
+    // mounts on its ScrollView (`refreshControl` prop); invoking it is the
+    // gesture, without simulating touch physics RNTL cannot express.
+    const scrollView = result.getByTestId('activity-screen');
+    const refreshControl = (
+      scrollView.props as {
+        refreshControl?: { props: { onRefresh?: () => void; title?: string } };
+      }
+    ).refreshControl;
+    expect(typeof refreshControl?.props.onRefresh).toBe('function');
+    expect(refreshControl?.props.title).toMatch(/^Updated /);
+
+    refreshControl?.props.onRefresh?.();
+    await waitFor(() => expect(fetchActivity.mock.calls.length).toBe(calls + 1));
   });
 });

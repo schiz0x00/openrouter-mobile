@@ -9,7 +9,9 @@
  *
  * Contract:
  *   - Focus is visible: the border goes accent on focus, danger whenever an
- *     error is present (error wins), over the sunken fill. The cursor and
+ *     error is present (error wins), warning for a local-format warning the
+ *     caller flags (warning beats focus, loses to error), over the sunken
+ *     fill. The cursor and
  *     selection are the accent, not the platform-default blue against a
  *     chartreuse brand, and the placeholder is `textTertiary`.
  *   - Height is a floor, never a frame: `minHeight: 48` in a growing row, so
@@ -52,6 +54,18 @@ interface TextFieldBaseProps {
   /** Slot under the hint/error line (e.g. connect's format-feedback row). */
   footer?: React.ReactNode;
   mono?: boolean;
+  /**
+   * Local-format warning (not an error): the border goes warning under the
+   * error priority. The caller keeps submit policy — a warning here never
+   * blocks anything by itself.
+   */
+  warning?: boolean;
+  /**
+   * Input font-size override. Credential-style fields pass 16 so the web
+   * build does not focus-zoom; harmless natively. Line height stays the
+   * token's.
+   */
+  inputFontSize?: number;
   variant?: 'field' | 'search';
   value: string;
   onChangeText: (text: string) => void;
@@ -101,6 +115,8 @@ export function TextField(props: TextFieldProps) {
     trailing,
     footer,
     mono = false,
+    warning = false,
+    inputFontSize,
     variant = 'field',
     value,
     onChangeText,
@@ -142,9 +158,11 @@ export function TextField(props: TextFieldProps) {
   const isSearch = variant === 'search';
   const borderColor = error
     ? theme.colors.danger
-    : focused
-      ? theme.colors.accent
-      : theme.colors.border;
+    : warning
+      ? theme.colors.warning
+      : focused
+        ? theme.colors.accent
+        : theme.colors.border;
 
   const showClear = isSearch && !trailing && Boolean(onClear) && value.length > 0 && !disabled;
   const showSecureToggle = !trailing && Boolean(onSecureToggle) && !isSearch;
@@ -154,7 +172,7 @@ export function TextField(props: TextFieldProps) {
     flex: 1,
     minWidth: 0,
     color: disabled ? theme.colors.textDisabled : theme.colors.text,
-    fontSize: mono ? theme.type.mono.fontSize : theme.type.body.fontSize,
+    fontSize: inputFontSize ?? (mono ? theme.type.mono.fontSize : theme.type.body.fontSize),
     lineHeight: mono ? theme.type.mono.lineHeight : theme.type.body.lineHeight,
     fontFamily: mono ? theme.type.mono.fontFamily : undefined,
     paddingVertical: theme.spacing.xxs,

@@ -1,35 +1,45 @@
 /**
- * Settings — the credential section, the management-key upgrade, and the
- * web-only privacy links.
+ * Settings — identity first, quiet capability summary, Sheet confirmations,
+ * and the one-line web/legal rows.
  *
- * Three things the screen is the only surface for:
- *
- *   - **A re-verify of an already-connected key.** It deliberately keeps
- *     `status: 'connected'` so gated routes do not blank for the length of the
- *     probe, which leaves `isRevalidating` as the only observable that says a
- *     probe is running. Nothing read it, so "Verify now" and pull-to-refresh
- *     sat still through a 20-second request and invited a second press.
- *   - **The upgrade path.** A regular key unlocks the inference half and
- *     nothing else. The screen listed what was locked and linked to
- *     openrouter.ai — where a key is *created*, not where this app's stored key
- *     is replaced. `§7.2` calls for "add a Management key" in this section.
- *   - **§7.2's Data & privacy block:** the retention posture, the
- *     prompt/response disclosure, and the three web-only deep links. The URLs
- *     were defined in `capabilities.ts` and imported by nothing.
+ * Pin list (W3-1):
+ *   - the identity/tier card precedes the Organization links (the screen's
+ *     central fact is which kind of key is connected, not the admin routes)
+ *   - MANAGEMENT is never warning-toned; amber means "needs action"
+ *   - "Re-verify key" is a secondary action, and reports the probe through
+ *     `isRevalidating` (status deliberately stays `connected`)
+ *   - both destructive confirmations open in a Sheet
+ *   - no `gen- id` string; one shared no-key state when disconnected
+ *   - Organization subtitles fit one line at 360dp (asserted as exact short
+ *     copy with a length bound — jest has no layout engine to ellipsize with)
  */
 
 import { fireEvent } from '@testing-library/react-native';
 import React from 'react';
-import { Linking } from 'react-native';
+import { Linking, StyleSheet } from 'react-native';
 
 import SettingsScreen from '../settings';
 import { useCredentialStore } from '../../../state/credential';
+import { themes } from '../../../theme/tokens';
 import { renderScreen, resetApi, routerMock, waitFor } from '../../../testing/screen';
 
 beforeEach(() => {
   resetApi();
   useCredentialStore.setState({ isRevalidating: false });
 });
+
+/** Flatten a rendered node's style (array or callback result) into one object. */
+function flattenStyle(style: unknown): Record<string, unknown> {
+  const resolved =
+    typeof style === 'function'
+      ? (style as (state: { pressed: boolean }) => unknown)({ pressed: false })
+      : style;
+  return (StyleSheet.flatten(resolved as never) ?? {}) as Record<string, unknown>;
+}
+
+function textColor(style: unknown): unknown {
+  return flattenStyle(style).color;
+}
 
 describe('a re-verify of a connected key', () => {
   it('shows the probe that the status alone cannot show', async () => {
@@ -40,7 +50,7 @@ describe('a re-verify of a connected key', () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
 
     await waitFor(() =>
-      expect(result.getByLabelText('Verify now').props.accessibilityState).toMatchObject({
+      expect(result.getByLabelText('Re-verify key').props.accessibilityState).toMatchObject({
         busy: true,
         disabled: true,
       })
@@ -53,11 +63,95 @@ describe('a re-verify of a connected key', () => {
     // The other half of the same fact: the spinner is driven by the flag, not
     // left on. A connected key that is not being re-checked has a live button.
     await waitFor(() =>
-      expect(result.getByLabelText('Verify now').props.accessibilityState).toMatchObject({
+      expect(result.getByLabelText('Re-verify key').props.accessibilityState).toMatchObject({
         busy: false,
         disabled: false,
       })
     );
+  });
+
+  it('is a secondary action, never the chartreuse primary', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+    const button = await waitFor(() => result.getByLabelText('Re-verify key'));
+    const background = flattenStyle(button.props.style).backgroundColor;
+    // Secondary fill in either theme — and emphatically not the accent fill a
+    // primary "Verify now" used to spend inside an already-connected card.
+    expect([themes.light.colors.surfacePressed, themes.dark.colors.surfacePressed]).toContain(
+      background
+    );
+    expect([themes.light.colors.accent, themes.dark.colors.accent]).not.toContain(background);
+    expect(result.queryByLabelText('Verify now')).toBeNull();
+  });
+});
+
+describe('the account hierarchy', () => {
+  it('puts the identity card before the Organization links', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
+
+    await waitFor(() => expect(result.getByText('ORGANIZATION')).toBeTruthy());
+    // Render order, walked rather than stringified: the host tree contains a
+    // circular context reference, so JSON.stringify cannot serialize it.
+    const texts: string[] = [];
+    const walk = (node: unknown): void => {
+      if (typeof node === 'string') {
+        texts.push(node);
+        return;
+      }
+      if (node && typeof node === 'object' && 'children' in node) {
+        const children = (node as { children?: unknown }).children;
+        if (Array.isArray(children)) children.forEach(walk);
+      }
+    };
+    walk(result.toJSON());
+    const rendered = texts.join('\n');
+    const identityAt = rendered.indexOf('Management key');
+    const organizationAt = rendered.indexOf('ORGANIZATION');
+    const firstLinkAt = rendered.indexOf('Workspaces and budgets');
+    expect(identityAt).toBeGreaterThan(-1);
+    expect(organizationAt).toBeGreaterThan(identityAt);
+    expect(firstLinkAt).toBeGreaterThan(organizationAt);
+  });
+
+  it('renders MANAGEMENT without the warning tone', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
+
+    const chip = await waitFor(() => result.getByText('MANAGEMENT'));
+    const color = textColor(chip.props.style);
+    expect([themes.light.colors.warning, themes.dark.colors.warning]).not.toContain(color);
+    expect(color).toBe(
+      // The management tone's ink is the secondary text colour in both themes.
+      themes.light.colors.textSecondary === color
+        ? themes.light.colors.textSecondary
+        : themes.dark.colors.textSecondary
+    );
+  });
+
+  it('summarises capabilities without green Unlocked rows', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
+
+    await waitFor(() => expect(result.getByText('Account balance')).toBeTruthy());
+    expect(result.queryByText('Unlocked')).toBeNull();
+    expect(result.queryByText('Locked')).toBeNull();
+    // What a Management key cannot do is one line, inference included.
+    expect(result.getByText(/Not with this key: inference/)).toBeTruthy();
+  });
+
+  it('keeps Organization subtitles to one short line at 360dp', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
+
+    const expected = [
+      'Scopes and spending budgets',
+      'Upstream provider credentials',
+      'Who can access the account',
+      'Limits on models, providers, regions',
+    ];
+    for (const subtitle of expected) {
+      await waitFor(() => expect(result.getByText(subtitle)).toBeTruthy());
+      // 40 caption characters is the widest subtitle that still fits one line
+      // beside the chevron at 360dp; anything longer ellipsized mid-word.
+      expect(subtitle.length).toBeLessThanOrEqual(40);
+    }
   });
 });
 
@@ -69,21 +163,27 @@ describe('a connected regular key', () => {
     // Account-admin access is the sentence that changes the decision, so it
     // travels with the button rather than being implied by the label.
     expect(result.getByText('Account-wide analytics and key management')).toBeTruthy();
+    expect(result.getByText(/can delete every key/)).toBeTruthy();
 
     await fireEvent.press(button);
     expect(routerMock.push).toHaveBeenCalledWith('/connect');
   });
 
-  it('sees the three web-only preferences as real links', async () => {
+  it('sees the three web-only preferences as real links, without raw URL subtitles', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
 
-      // The disclosure, not just the links: prompts and responses leave the
-      // device, and the app states where they go.
+      // The visible disclosure is two lines now; the full retention posture
+      // sits behind its disclosure row.
       await waitFor(() => expect(result.getByText('DATA & PRIVACY')).toBeTruthy());
-      expect(result.getByText(/Prompts and responses go to OpenRouter/)).toBeTruthy();
+      expect(result.getByText(/Prompts go to OpenRouter and your provider/)).toBeTruthy();
       expect(result.getByText('Managed on the web, not by this app')).toBeTruthy();
+      // No per-row raw URLs anywhere on the screen.
+      expect(result.queryByText('openrouter.ai/settings/privacy')).toBeNull();
+      expect(result.queryByText('openrouter.ai/settings/notifications')).toBeNull();
+      expect(result.queryByText('openrouter.ai/settings/credits')).toBeNull();
+      expect(result.queryByText('openrouter.ai/settings/keys')).toBeNull();
 
       await fireEvent.press(result.getByText('Prompt logging and privacy'));
       expect(openURL).toHaveBeenCalledWith('https://openrouter.ai/settings/privacy');
@@ -96,6 +196,83 @@ describe('a connected regular key', () => {
     } finally {
       openURL.mockRestore();
     }
+  });
+
+  it('fixes the History subtitle and drops its decorative icon copy', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+    await waitFor(() => expect(result.getByText('Look up a request')).toBeTruthy());
+    expect(result.getByText('By gen-id, plus the 30-day rollup')).toBeTruthy();
+    expect(result.queryByText(/gen- id/)).toBeNull();
+  });
+});
+
+describe('appearance', () => {
+  it('keeps a real Theme control whose caption says it applies immediately', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+    await waitFor(() => expect(result.getByLabelText('Theme preference')).toBeTruthy());
+    expect(result.getByText(/Applies immediately/)).toBeTruthy();
+  });
+});
+
+describe('destructive confirmations', () => {
+  it('opens Disconnect in a Sheet with a filled-danger confirm', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+    const trigger = await waitFor(() => result.getAllByLabelText('Disconnect')[0]);
+    await fireEvent.press(trigger!);
+
+    await waitFor(() => expect(result.getByTestId('disconnect-confirm')).toBeTruthy());
+    expect(result.getByText('Delete the stored key from this device?')).toBeTruthy();
+    expect(result.getByText(/paste the key again to reconnect/)).toBeTruthy();
+  });
+
+  it('opens Delete-all in a Sheet, not an inline below-fold panel', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+    const trigger = await waitFor(() => result.getByLabelText('Delete all local data'));
+    // Closed: the confirm is nowhere on screen.
+    expect(result.queryByTestId('delete-confirm')).toBeNull();
+
+    await fireEvent.press(trigger);
+
+    await waitFor(() => expect(result.getByTestId('delete-confirm')).toBeTruthy());
+    expect(result.getByText('Delete all local data on this device?')).toBeTruthy();
+    expect(result.getByText(/This cannot be undone/)).toBeTruthy();
+  });
+});
+
+describe('legal rows', () => {
+  it('uses one Privacy & terms row in the unconfigured fallback', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+    await waitFor(() => expect(result.getByText('Privacy & terms — shown in app')).toBeTruthy());
+    expect(result.queryByLabelText(/Terms of service/)).toBeNull();
+
+    const rowLabel = 'Privacy & terms — shown in app, What this app stores and where';
+    const row = result.getByLabelText(rowLabel);
+    expect(row.props.accessibilityState).toMatchObject({ expanded: false });
+
+    await fireEvent.press(result.getByText('Privacy & terms — shown in app'));
+
+    expect(result.getByText('What this app stores')).toBeTruthy();
+    expect(result.getByLabelText(rowLabel).props.accessibilityState).toMatchObject({
+      expanded: true,
+    });
+  });
+});
+
+describe('no key connected', () => {
+  it('renders the shared NoKeyState with one primary action', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: null });
+
+    await waitFor(() => expect(result.getByText('Settings')).toBeTruthy());
+    expect(result.getByText('No key connected')).toBeTruthy();
+
+    const connect = result.getByLabelText('Connect a key');
+    await fireEvent.press(connect);
+    expect(routerMock.push).toHaveBeenCalledWith('/connect');
   });
 });
 
