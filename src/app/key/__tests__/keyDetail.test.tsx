@@ -1,31 +1,90 @@
 /**
- * Key detail screen — the one link off the app that has to name a single key.
+ * Key detail screen — the one link off the app that has to name a single key,
+ * plus the Wave-2 behaviour pins:
  *
- * Spec §7.2 (Keys) and §4.2 (sign out) both land on the same requirement: this
- * app cannot revoke a key at the account level, so it owes the user a deep link
- * to `https://openrouter.ai/keys/<hash>`. The helper for that
- * (`openRouterKeyUrl`) existed, documented as "what spec §7.2 calls for", and
- * was wired to nothing — the screen sent users to the account's key *list*
- * instead, which on a page of keys is a hunt for the one that was just named.
+ *   - form-first hierarchy: Edit precedes the facts, the facts no longer
+ *     duplicate the editable Name/Status (keys-models#4);
+ *   - at most ONE status notice — connected > uncapped > disabled, the rest
+ *     chip-only;
+ *   - expiry is a read-only fact with a warning tone when past/soon, and BYOK
+ *     windows appear only for a key that spends through BYOK (keys-models#14);
+ *   - pull-to-refresh refetches BOTH the list and the per-hash detail
+ *     (keys-models#7);
+ *   - the delete sheet cannot be dismissed while the DELETE is in flight, its
+ *     actions stack Keep-over-filled-Danger, and the connected-key
+ *     acknowledgement gates Delete (keys-models#5/#6);
+ *   - leaving while dirty presents a discard confirmation instead of silently
+ *     dropping cap edits (keys-models#15).
  *
- * The hash is taken from the record when the record carries one and from the
- * route param otherwise: the per-hash route answers with the same object the
- * list does, but a key matched out of the list page always has a `hash` (it is
- * the route parameter that put the screen here).
+ * The deep-link tests from the original suite are preserved verbatim at the
+ * bottom.
+ *
+ * Navigation is mocked locally (not the shared setup stub) because this screen
+ * now reads two hooks the shared stub does not provide: `useNavigation` (the
+ * beforeRemove dirty guard — SDK 57 does not export `usePreventRemove` from
+ * the expo-router top level) and a controllable `useIsFocused` (the
+ * post-delete pop guard). Everything else mirrors the shared stub.
  */
 
 import { fireEvent } from '@testing-library/react-native';
 import React from 'react';
-import { Linking } from 'react-native';
+import { Linking, StyleSheet } from 'react-native';
 
+const mockUseIsFocused = jest.fn(() => true);
+
+type BeforeRemoveHandler = (event: {
+  preventDefault: () => void;
+  data: { action: unknown };
+}) => void;
+
+let mockBeforeRemoveHandler: BeforeRemoveHandler | null = null;
+
+const mockNavigation = {
+  addListener: jest.fn((_event: string, handler: BeforeRemoveHandler) => {
+    mockBeforeRemoveHandler = handler;
+    return () => {
+      if (mockBeforeRemoveHandler === handler) mockBeforeRemoveHandler = null;
+    };
+  }),
+  dispatch: jest.fn(),
+};
+
+jest.mock('expo-router', () => {
+  const React = require('react');
+  const { getSearchParams } = require('../../../testing/routerParams');
+  const router = {
+    push: jest.fn(),
+    back: jest.fn(),
+    replace: jest.fn(),
+    dismiss: jest.fn(),
+    canGoBack: jest.fn(() => true),
+  };
+  return {
+    router,
+    useRouter: () => router,
+    useLocalSearchParams: () => getSearchParams(),
+    useIsFocused: () => mockUseIsFocused(),
+    useNavigation: () => mockNavigation,
+    Link: ({ children }: { children: unknown }) =>
+      React.createElement(React.Fragment, null, children),
+    Stack: { Screen: () => null },
+  };
+});
+
+/* eslint-disable import/first -- the mock above must register first */
 import KeyDetailScreen from '../[hash]';
 import {
   givenApi,
   givenCredential,
+  mockedOpenrouter,
   renderScreen,
+  routerMock,
   setSearchParams,
   waitFor,
 } from '../../../testing/screen';
+import { formatTimestamp } from '../../../lib/format/dates';
+import { themes } from '../../../theme/tokens';
+/* eslint-enable import/first */
 
 const HASH = 'a'.repeat(64);
 
@@ -58,9 +117,311 @@ const KEY = {
   updated_at: '2026-02-01T00:00:00.000Z',
 };
 
+/** The harness profile label (`givenCredential`), i.e. the connected key. */
+const CONNECTED_LABEL = 'sk-or-v1-test…test';
+
 const LINK_ROW = 'Open this key on openrouter.ai';
 
-describe('the key detail screen', () => {
+beforeEach(() => {
+  mockUseIsFocused.mockReturnValue(true);
+  mockNavigation.addListener.mockClear();
+  mockNavigation.dispatch.mockClear();
+  mockBeforeRemoveHandler = null;
+});
+
+/**
+ * Index of an exact rendered text token in render order, for order pins.
+ * Walks `children` only: the JSON tree's props carry circular references
+ * (context providers), so stringifying the whole tree throws.
+ */
+function textIndex(result: Awaited<ReturnType<typeof renderScreen>>, token: string): number {
+  const texts: string[] = [];
+  const collect = (node: unknown): void => {
+    if (typeof node === 'string') {
+      texts.push(node);
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach(collect);
+      return;
+    }
+    if (node && typeof node === 'object') {
+      collect((node as { children?: unknown }).children);
+    }
+  };
+  collect(result.toJSON());
+  return texts.indexOf(token);
+}
+
+/** Index of an accessibility label in render order (loading buttons swap
+ * their text for a spinner, so label order is the stable pin). */
+function a11yLabelIndex(result: Awaited<ReturnType<typeof renderScreen>>, label: string): number {
+  const labels: string[] = [];
+  const collect = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      node.forEach(collect);
+      return;
+    }
+    if (node && typeof node === 'object') {
+      const record = node as { props?: { accessibilityLabel?: unknown }; children?: unknown };
+      if (typeof record.props?.accessibilityLabel === 'string') {
+        labels.push(record.props.accessibilityLabel);
+      }
+      collect(record.children);
+    }
+  };
+  collect(result.toJSON());
+  return labels.indexOf(label);
+}
+
+type KeyOverrides = {
+  [K in keyof typeof KEY]?: (typeof KEY)[K] | string | number | boolean | null;
+};
+
+async function renderKey(overrides: KeyOverrides = {}) {
+  const key = { ...KEY, ...overrides };
+  givenCredential('management');
+  givenApi({ fetchApiKeys: [key], fetchApiKey: key });
+  setSearchParams({ hash: HASH });
+  const result = await renderScreen(<KeyDetailScreen />);
+  await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+  return result;
+}
+
+describe('key detail hierarchy', () => {
+  it('puts Edit above the facts and stops duplicating Name/Status in the facts card', async () => {
+    const result = await renderKey();
+
+    // Edit (the job) precedes the Key facts card (below the fold).
+    expect(textIndex(result, 'Edit')).toBeGreaterThanOrEqual(0);
+    expect(textIndex(result, 'Edit')).toBeLessThan(textIndex(result, 'Key'));
+
+    // Status is carried by the chip alone now — the facts card's restating
+    // Status row is gone, as is the read-only Name row (the editable Name
+    // field carries the value; 'CI runner' as body text appears nowhere).
+    expect(result.getAllByText('Active')).toHaveLength(1);
+    expect(result.queryByText('CI runner')).toBeNull();
+
+    // No BYOK spend on this fixture, so no BYOK rows.
+    expect(result.queryByText('BYOK total')).toBeNull();
+
+    // Expiry is always stated: 'No expiry' when the API reports none.
+    expect(result.getByText('Expiry')).toBeTruthy();
+    expect(result.getByText('No expiry')).toBeTruthy();
+  });
+
+  it('shows at most one status notice — connected wins, the rest are chip-only', async () => {
+    const result = await renderKey({
+      label: CONNECTED_LABEL,
+      is_management_key: true,
+      disabled: true,
+      limit: null,
+      limit_remaining: null,
+    });
+
+    expect(result.getByText('This is the key this app is connected with')).toBeTruthy();
+    expect(result.queryByText('This key has no spend cap')).toBeNull();
+    expect(result.queryByText('This key is disabled')).toBeNull();
+    // …but both losing states still read as chips in the strip.
+    expect(result.getByText('Disabled')).toBeTruthy();
+    expect(result.getAllByText('No spend cap').length).toBeGreaterThan(0);
+  });
+
+  it('renders BYOK window rows only for windows with BYOK spend', async () => {
+    const result = await renderKey({
+      byok_usage: 2,
+      byok_usage_daily: 0.5,
+      byok_usage_weekly: 0,
+      byok_usage_monthly: 2,
+    });
+
+    expect(result.getByText('BYOK total')).toBeTruthy();
+    expect(result.getByText('BYOK today')).toBeTruthy();
+    expect(result.getByText('BYOK this month')).toBeTruthy();
+    expect(result.queryByText('BYOK this week')).toBeNull();
+  });
+
+  it('tones an expired key’s Expiry value as a warning', async () => {
+    const expired = '2020-01-01T00:00:00.000Z';
+    const result = await renderKey({ expires_at: expired });
+
+    // The Created row formats to the same string, so among the matches the
+    // Expiry one is the warning-toned value.
+    const matches = result.getAllByText(formatTimestamp(expired));
+    const warningColors = [themes.light.colors.warning, themes.dark.colors.warning];
+    const hasWarningTone = matches.some((value) => {
+      const flat = StyleSheet.flatten(value.props.style as never) as { color?: string };
+      return flat.color !== undefined && warningColors.includes(flat.color);
+    });
+    expect(hasWarningTone).toBe(true);
+  });
+
+  it('announces cap mode as a selected radio state, not colour alone', async () => {
+    const result = await renderKey();
+
+    const capped = result.getByLabelText('Set a cap');
+    expect(capped.props.accessibilityState.selected).toBe(true);
+    expect(result.getByLabelText('No limit').props.accessibilityState.selected).toBe(false);
+
+    await fireEvent.press(result.getByLabelText('No limit'));
+    expect(result.getByLabelText('No limit').props.accessibilityState.selected).toBe(true);
+  });
+});
+
+describe('key detail refresh', () => {
+  it('refetches both the list and the per-hash detail', async () => {
+    // The key is beyond the held list page, so the record on screen came from
+    // useApiKey — the query a list-only refresh used to skip (keys-models#7).
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [], fetchApiKey: KEY });
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />);
+    await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchApiKey as jest.Mock).mockClear();
+
+    const scroller = result.getByTestId('key-detail-screen');
+    const refreshControl = scroller.props.refreshControl as React.ReactElement<{
+      onRefresh: () => void;
+    }>;
+    // Direct invocation, deliberately NOT wrapped in act(): calling RNTL's
+    // act() around a bare handler here corrupts the act environment for every
+    // later render in this file (queries stop firing). The refetch itself is
+    // asserted via waitFor below, which wraps the updates properly.
+    refreshControl.props.onRefresh();
+
+    await waitFor(() => {
+      expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalled();
+      expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalled();
+    });
+  });
+});
+
+describe('key detail delete flow', () => {
+  it('cannot be dismissed while the DELETE is in flight, and stacks Keep over Delete', async () => {
+    // A DELETE that stays in flight until the assertions are done — then
+    // resolved, because a never-settling mutation keeps Jest's event loop
+    // alive via its gc timer long after the test ends.
+    let resolveDelete: (value: unknown) => void = () => {};
+    (mockedOpenrouter.deleteApiKey as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelete = resolve;
+        })
+    );
+    const result = await renderKey();
+
+    await fireEvent.press(result.getByText('Delete CI runner'));
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Delete permanently'));
+
+    // Keep is disabled while pending… (waitFor: the mutation's pending state
+    // lands on React Query's macrotask notify, after the press returns).
+    await waitFor(() =>
+      expect(result.getByLabelText('Keep the key').props.accessibilityState.disabled).toBe(true)
+    );
+
+    // …the scrim cannot dismiss either (its handler is unset while pending)…
+    await fireEvent.press(
+      result.getByTestId('delete-key-sheet-scrim', { includeHiddenElements: true })
+    );
+    // Still open: the Delete button is in its loading (spinner) state, so it
+    // answers to its accessibility label rather than visible text.
+    expect(result.getByLabelText('Delete permanently')).toBeTruthy();
+    expect(result.getByLabelText('Delete permanently').props.accessibilityState.busy).toBe(true);
+
+    // …and the way out stacks above the destructive confirm.
+    expect(a11yLabelIndex(result, 'Keep the key')).toBeLessThan(
+      a11yLabelIndex(result, 'Delete permanently')
+    );
+
+    // Let the DELETE land: the sheet closes and, still focused, we pop back.
+    resolveDelete({ deleted: true });
+    await waitFor(() => expect(routerMock.back).toHaveBeenCalled());
+  });
+
+  it('gates Delete behind the sign-out acknowledgement for the connected key', async () => {
+    const result = await renderKey({
+      label: CONNECTED_LABEL,
+      is_management_key: true,
+    });
+
+    await fireEvent.press(result.getByText('Delete CI runner'));
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+
+    expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
+      true
+    );
+
+    await fireEvent.press(
+      result.getByLabelText('I understand deleting this key signs the app out')
+    );
+
+    expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
+      false
+    );
+  });
+
+  it('pops back after a successful delete while still focused', async () => {
+    givenApi({ deleteApiKey: { deleted: true } });
+    const result = await renderKey();
+
+    await fireEvent.press(result.getByText('Delete CI runner'));
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await fireEvent.press(result.getByText('Delete permanently'));
+
+    await waitFor(() => expect(mockedOpenrouter.deleteApiKey).toHaveBeenCalled());
+    await waitFor(() => expect(routerMock.back).toHaveBeenCalled());
+  });
+
+  it('does not pop whatever is on top if the screen lost focus before the delete landed', async () => {
+    mockUseIsFocused.mockReturnValue(false);
+    givenApi({ deleteApiKey: { deleted: true } });
+    const result = await renderKey();
+
+    await fireEvent.press(result.getByText('Delete CI runner'));
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await fireEvent.press(result.getByText('Delete permanently'));
+
+    await waitFor(() => expect(mockedOpenrouter.deleteApiKey).toHaveBeenCalled());
+    // Give the success path its tick, then assert no pop happened.
+    await waitFor(() => expect(result.queryByText('Delete permanently')).toBeNull());
+    expect(routerMock.back).not.toHaveBeenCalled();
+  });
+});
+
+describe('key detail dirty guard', () => {
+  it('confirms discarding unsaved edits on back, and dispatches the removal on Discard', async () => {
+    const result = await renderKey();
+
+    await fireEvent.changeText(result.getByLabelText('Key name'), 'Renamed runner');
+
+    await waitFor(() => expect(result.getByText('Unsaved changes')).toBeTruthy());
+    await waitFor(() => expect(mockBeforeRemoveHandler).not.toBeNull());
+
+    const preventDefault = jest.fn();
+    const action = { type: 'GO_BACK' };
+    mockBeforeRemoveHandler?.({ preventDefault, data: { action } });
+
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(result.getByText('Discard changes to this key?')).toBeTruthy());
+
+    // Keep editing closes the sheet and stays on the screen, still dirty.
+    await fireEvent.press(result.getByText('Keep editing'));
+    await waitFor(() => expect(result.queryByText('Discard changes to this key?')).toBeNull());
+    expect(result.getByText('Unsaved changes')).toBeTruthy();
+
+    // A second back attempt is intercepted again; Discard lets it through.
+    mockBeforeRemoveHandler?.({ preventDefault: jest.fn(), data: { action } });
+    await waitFor(() => expect(result.getByText('Discard changes to this key?')).toBeTruthy());
+    await fireEvent.press(result.getByText('Discard changes'));
+    expect(mockNavigation.dispatch).toHaveBeenCalledWith(action);
+  });
+});
+
+describe('the key deep link', () => {
   it('links to this key’s own page, not the account’s key list', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
     try {

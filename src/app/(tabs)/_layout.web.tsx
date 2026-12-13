@@ -9,8 +9,13 @@
  * only way to silence it from inside the app is to own the web tab bar.
  *
  * This is that bar: the headless `expo-router/ui` tabs with the same floating
- * pill the shim drew — 24px from the top, 40px tall, 25px radius, the active
- * tab in `accentSubtle` with an `accent` label, the rest in `textTertiary`.
+ * pill the shim drew, grown to the house geometry — `Spacing.xxl` from the
+ * top, pill triggers with a 44pt minimum height inside a bar they pad by
+ * `Spacing.xs` on every side, the active tab in `accentSubtle` with an
+ * `accent` label, the rest in `textTertiary`. The old 30pt trigger inside a
+ * 40pt bar was the one navigation control exempt from the app's 44pt touch
+ * minimum; the bar height is now derived from the trigger minimum plus its
+ * padding, so raising either moves the bar (and `barClearance`) with it.
  * The triggers render as real links on web, so the static export still
  * navigates with JavaScript disabled. The bar is a navigation landmark of
  * links rather than an ARIA tab widget: each trigger has a URL and changes the
@@ -27,9 +32,9 @@ import { forwardRef, useEffect, type ForwardRefExoticComponent, type RefAttribut
 import {
   Pressable,
   StyleSheet,
-  Text,
   type GestureResponderEvent,
   type PressableProps,
+  type PressableStateCallbackType,
   type View,
   type ViewProps,
   type ViewStyle,
@@ -37,9 +42,9 @@ import {
 
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { ScreenChromeProvider, type ScreenChrome } from '../../components/ui';
+import { ScreenChromeProvider, Text, type ScreenChrome } from '../../components/ui';
 import { useTheme } from '../../theme/ThemeProvider';
-import { Spacing } from '../../theme/tokens';
+import { Radius, Spacing } from '../../theme/tokens';
 
 /**
  * The bar's geometry, in one place. `position: fixed` means it reserves no
@@ -47,8 +52,11 @@ import { Spacing } from '../../theme/tokens';
  * from the chrome below and pads that much (plus the top safe-area inset,
  * which the bar also sits below) above its content.
  */
-const BAR_TOP = 24;
-const BAR_HEIGHT = 40;
+/** The house touch minimum, applied to the pill trigger. */
+const TRIGGER_MIN_HEIGHT = 44;
+const BAR_PADDING = Spacing.xs;
+const BAR_TOP = Spacing.xxl;
+const BAR_HEIGHT = TRIGGER_MIN_HEIGHT + BAR_PADDING * 2;
 const CHROME: ScreenChrome = {
   kind: 'web-tabs',
   barClearance: BAR_TOP + BAR_HEIGHT + Spacing.lg,
@@ -84,11 +92,25 @@ interface TabPillProps extends ViewProps {
   label: string;
 }
 
+/**
+ * RN's Pressable state type only declares `pressed` upstream; the web build
+ * also supplies `hovered`/`focused` at runtime. Widened here, optional, so
+ * the callback stays assignable while web gets hover/focus parity (the same
+ * widening `ui/Button` uses).
+ */
+type WebPressState = PressableStateCallbackType & {
+  hovered?: boolean;
+  focused?: boolean;
+};
+
 const TabPill = forwardRef<View, TabPillProps>(function TabPill(
   { isFocused = false, href, onPress, label, style, ...rest },
   ref
 ) {
   const theme = useTheme();
+  // Hover and press read as the next step of the same wash the selected pill
+  // uses, so affordance never introduces a colour the bar does not own.
+  const activeWash = isFocused ? theme.colors.accentMuted : theme.colors.surfacePressed;
 
   return (
     <LinkPressable
@@ -97,28 +119,30 @@ const TabPill = forwardRef<View, TabPillProps>(function TabPill(
       onPress={onPress}
       role="link"
       aria-current={isFocused ? 'page' : undefined}
-      style={[
+      style={({ pressed, hovered, focused }: WebPressState) => [
         style,
         styles.trigger,
-        // The browser paints its focus ring with this colour; keeping it on
-        // the element means keyboard focus stays visible on both themes.
-        { outlineColor: theme.colors.accent },
         isFocused ? { backgroundColor: theme.colors.accentSubtle } : null,
+        hovered && !pressed ? { backgroundColor: activeWash } : null,
+        pressed ? { backgroundColor: activeWash } : null,
+        // A visible keyboard-focus outline in the accent (outline does not
+        // consume layout, unlike a border). This replaces leaning on the
+        // browser's default ring, whose colour neither theme owns.
+        focused
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid',
+            }
+          : null,
       ]}
       {...rest}
     >
       <Text
+        variant="micro"
+        tone={isFocused ? 'accent' : 'tertiary'}
         numberOfLines={1}
-        style={[
-          styles.label,
-          {
-            color: isFocused ? theme.colors.accent : theme.colors.textTertiary,
-            fontWeight: isFocused ? '600' : '500',
-            fontSize: theme.type.micro.fontSize,
-            lineHeight: theme.type.micro.lineHeight,
-            letterSpacing: theme.type.micro.letterSpacing,
-          },
-        ]}
+        style={{ fontWeight: isFocused ? '600' : '500' }}
       >
         {label}
       </Text>
@@ -203,22 +227,21 @@ const styles = StyleSheet.create({
     transform: [{ translateX: '-50%' }],
     height: BAR_HEIGHT,
     maxWidth: '90%',
-    borderRadius: 25,
-    padding: 5,
+    borderRadius: Radius.pill,
+    padding: BAR_PADDING,
     flexDirection: 'row',
     alignItems: 'center',
     zIndex: 10,
   },
   trigger: {
-    height: 30,
-    borderRadius: 20,
-    paddingHorizontal: 20,
+    // `minHeight`, never `height`: the 44pt floor holds the touch target
+    // while a wrapped or scaled label can still grow the pill.
+    minHeight: TRIGGER_MIN_HEIGHT,
+    borderRadius: Radius.pill,
+    paddingHorizontal: Spacing.xl,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     cursor: 'pointer',
-  },
-  label: {
-    // Colours, size and weight come from the active theme at the usage site.
   },
 });

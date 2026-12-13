@@ -29,24 +29,28 @@ import { StyleSheet, View } from 'react-native';
 import { DonutChart, RankedBars, TimeSeriesChart } from '../../components/charts';
 import { FreshnessNote } from '../../components/FreshnessNote';
 import { ManagementGate } from '../../components/ManagementGate';
+import { VendorLogo } from '../../components/VendorLogo';
 import {
   Button,
   EmptyState,
   ErrorState,
+  NoKeyState,
   Screen,
+  ScreenTitle,
   Section,
   SectionHeader,
   Segmented,
   Skeleton,
   SkeletonChart,
   SkeletonList,
+  Stat,
   Surface,
   Text,
 } from '../../components/ui';
 
 import { Icon } from '../../components/ui/Icon';
 import { toApiError } from '../../lib/api/errors';
-import { adaptRows, DIMENSIONS, readNumberOrZero, readString } from '../../lib/analytics/rows';
+import { adaptRows, DIMENSIONS } from '../../lib/analytics/rows';
 import {
   buildRanked,
   buildTimeSeries,
@@ -59,19 +63,20 @@ import { summarizeRows } from '../../lib/analytics/summary';
 import {
   buildTimeRange,
   formatBucketLabel,
-  formatLastUpdated,
   RANGE_OPTIONS,
   type RangeKey,
 } from '../../lib/format/dates';
 import {
   formatDuration,
+  formatDurationAxis,
   formatInteger,
   formatMoney,
   formatPercent,
   formatTokens,
 } from '../../lib/format/numbers';
-import { useAnalytics, useAnalyticsMeta } from '../../hooks/queries';
+import { useAnalytics, useAnalyticsMeta, useProviderIcons } from '../../hooks/queries';
 import { useTabWarm } from '../../hooks/useTabWarm';
+import { useAnalyticsRangeStore } from '../../state/analyticsRange';
 import { useCan, useCredentialTier, useIsConnected } from '../../state/credential';
 import { useTheme } from '../../theme/ThemeProvider';
 
@@ -168,6 +173,12 @@ const BAR_LIMIT = 8;
  */
 const LONG_RANGE_CAP_MS = 31 * 86_400_000;
 
+/** Ranges in widening order, for the empty chart's "View wider range" step. */
+const RANGE_ORDER: readonly RangeKey[] = ['24h', '7d', '30d', '90d'];
+
+/** Leading vendor mark in a ranked model row (visual#8: 20–24px scan glyph). */
+const MODEL_LOGO_SIZE = 20;
+
 /* ------------------------------------------------------------------ rows -- */
 
 /**
@@ -193,6 +204,26 @@ function plural(word: string, count: number): string {
   return `${word}${count === 1 ? '' : 's'}`;
 }
 
+/** `author/slug` -> `author`, for the ranked row's vendor mark. */
+function vendorOfModel(id: string): string {
+  const head = id.split('/')[0];
+  return head && head.length > 0 ? head : id;
+}
+
+/**
+ * The secondary line under a ranked row's value. The share exists only
+ * against a positive grand total — at exactly $0 every row is ranked by the
+ * secondary metric instead, and a printed "0%" twelve times over is the
+ * wall this screen used to show (visual#2/#18). `RankedBars` strips a bare
+ * percent segment in the same case; omitting it here keeps the caller's
+ * intent — and the accessibility summary built from it — honest too.
+ */
+function rankedDetail(item: RankedItem, secondary: string | undefined): string | undefined {
+  const parts = [item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined, secondary];
+  const kept = parts.filter((part): part is string => part !== undefined && part.length > 0);
+  return kept.length > 0 ? kept.join(' · ') : undefined;
+}
+
 /* ---------------------------------------------------------------- screen -- */
 
 export default function UsageScreen() {
@@ -209,7 +240,22 @@ export default function UsageScreen() {
   const warm = useTabWarm();
   const queriesEnabled = canQuery && connected && warm;
 
-  const [range, setRange] = useState<RangeKey>('30d');
+  // The Usage window is the shared per-tab store's `usage` scope (seeded
+  // 30D), not a private `useState`: Overview owns the `overview` scope the
+  // same way, and each screen labels its window once so the independence
+  // between the two tabs is honest.
+  const range = useAnalyticsRangeStore((state) => state.usageRange);
+  const setRangeForScope = useAnalyticsRangeStore((state) => state.setRange);
+  const setRange = useCallback(
+    (next: RangeKey) => {
+      setRangeForScope('usage', next);
+    },
+    [setRangeForScope]
+  );
+  // Hoisted once for the ranked model rows' vendor marks, so nine logos are
+  // one map build rather than nine query subscribers (VendorLogo `icons`).
+  const providerIcons = useProviderIcons();
+
   const [metric, setMetric] = useState<MetricKey>('spend');
   const [refreshing, setRefreshing] = useState(false);
 
@@ -241,6 +287,21 @@ export default function UsageScreen() {
       tokens: pick(METRIC_DEFS.tokens.candidates),
       latency: pick(METRIC_DEFS.latency.candidates),
     };
+  }, [knownMetrics]);
+
+  /**
+   * The token columns the rankings are ordered by when spend ties at zero.
+   * `buildRanked` reads prompt + completion tokens (never `tokens_total`),
+   * so a ranking that wants its `tieBreak: 'tokens'` order — and its
+   * "N tok" detail — must actually request them. Filtered by the account's
+   * advertised metrics like the series set below; when neither is
+   * advertised they are simply not requested and the tie-break falls
+   * through to request counts rather than failing the whole ranking.
+   */
+  const rankingTokenMetrics = useMemo((): string[] => {
+    const wanted = ['tokens_prompt', 'tokens_completion'];
+    if (!knownMetrics) return wanted;
+    return wanted.filter((column) => knownMetrics.has(column));
   }, [knownMetrics]);
 
   /**
@@ -289,7 +350,7 @@ export default function UsageScreen() {
     tier,
     range,
     timeRange,
-    metrics: [columns.spend, columns.requests, columns.tokens],
+    metrics: [columns.spend, columns.requests, ...rankingTokenMetrics],
     dimensions: [DIMENSIONS.model],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
     // A ranking, not a series: without a granularity the engine returns one row
@@ -306,7 +367,7 @@ export default function UsageScreen() {
     tier,
     range,
     timeRange,
-    metrics: [columns.spend, columns.requests],
+    metrics: [columns.spend, columns.requests, ...rankingTokenMetrics],
     dimensions: [DIMENSIONS.provider],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
     granular: false,
@@ -381,12 +442,17 @@ export default function UsageScreen() {
   // above is rendered above the whole screen rather than being a footnote,
   // and why the centre label says "Six models and everything else" rather
   // than claiming to be the period total.
+  // Every ranking carries its tie-break metric: at an all-zero grand total
+  // spend cannot order anything, so tokens (models/providers) and requests
+  // (keys) do — and the section titles below name the metric that ordered
+  // them, instead of claiming a spend ranking over identical $0.00 rows.
   const modelItems = useMemo(
     () =>
       buildRanked(modelRows, {
         dimension: DIMENSIONS.model,
         valueColumn: columns.spend,
         collapseRest: false,
+        tieBreak: 'tokens',
       }),
     [modelRows, columns.spend]
   );
@@ -397,17 +463,10 @@ export default function UsageScreen() {
         valueColumn: columns.spend,
         limit: BAR_LIMIT,
         collapseRest: true,
+        tieBreak: 'tokens',
       }),
     [modelRows, columns.spend]
   );
-  const modelTokens = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const row of modelRows) {
-      const key = readString(row, DIMENSIONS.model) ?? 'unknown';
-      map.set(key, (map.get(key) ?? 0) + readNumberOrZero(row, columns.tokens));
-    }
-    return map;
-  }, [modelRows, columns.tokens]);
 
   const modelTotal = useMemo(
     () => modelItems.reduce((sum, item) => sum + item.value, 0),
@@ -421,6 +480,7 @@ export default function UsageScreen() {
         valueColumn: columns.spend,
         limit: BAR_LIMIT,
         collapseRest: true,
+        tieBreak: 'tokens',
       }),
     [providerRows, columns.spend]
   );
@@ -432,9 +492,26 @@ export default function UsageScreen() {
         valueColumn: columns.spend,
         limit: BAR_LIMIT,
         collapseRest: true,
+        tieBreak: 'requests',
       }),
     [keyRows, columns.spend]
   );
+
+  // Section titles name the ordering metric whenever spend cannot: a header
+  // that still says only "Spend by model" over eight $0.00 rows claims an
+  // order the rows do not have.
+  const modelSectionTitle =
+    modelBars[0]?.hasShare === false
+      ? 'Spend by model — all $0, ranked by tokens'
+      : 'Spend by model';
+  const providerSectionTitle =
+    providerBars[0]?.hasShare === false
+      ? 'Spend by provider — all $0, ranked by tokens'
+      : 'Spend by provider';
+  const keySectionTitle =
+    keyBars[0]?.hasShare === false
+      ? 'Spend by API key — all $0, ranked by requests'
+      : 'Spend by API key';
 
   /* --------------------------------------------------------- truncation -- */
 
@@ -477,6 +554,24 @@ export default function UsageScreen() {
     if (keyQuery.data?.truncated) sections.push('the per-key breakdown');
     return sections;
   }, [seriesQuery.data, modelQuery.data, providerQuery.data, keyQuery.data]);
+
+  /**
+   * Total first-load failure: no section answered and at least three failed.
+   * Per-section `ErrorState`s are right for a partial failure, but when
+   * nothing loaded they stack five identical warning blocks (the model
+   * query's error even rendered twice, once for the donut and once for its
+   * bars). One screen-level state with one batch retry replaces the stack;
+   * a single failed section keeps its own error where it belongs.
+   */
+  const sectionQueries = [seriesQuery, modelQuery, providerQuery, keyQuery];
+  const erroredSections = sectionQueries.filter(
+    (query) => query.error !== null && query.data === undefined
+  );
+  const anySectionData = sectionQueries.some((query) => query.data !== undefined);
+  const totalFailureError =
+    !anySectionData && erroredSections.length >= 3 && erroredSections[0]?.error
+      ? toApiError(erroredSections[0].error)
+      : null;
 
   /* ------------------------------------------------------------ headline -- */
 
@@ -521,6 +616,21 @@ export default function UsageScreen() {
   const unit = bucketWord(timeRange.granularity);
   const peak = peakPoint(series);
 
+  /**
+   * Free-model traffic under the Spend metric: the $0.00 hero is demoted to
+   * a caption and the real activity (requests, tokens) takes the display
+   * slot. `spendFree` is the pure summary's verdict — requests happened and
+   * every one cost nothing — so an empty window never claims to be free.
+   */
+  const showFreeSpend = metric === 'spend' && seriesSummary.spendFree && !metricUnavailable;
+
+  /** The next wider range for the empty chart's remedy, if one exists. */
+  const widerIndex = RANGE_ORDER.indexOf(range);
+  const nextWiderRange: RangeKey | undefined =
+    widerIndex >= 0 && widerIndex < RANGE_ORDER.length - 1
+      ? RANGE_ORDER[widerIndex + 1]
+      : undefined;
+
   const chartA11y = useMemo(() => {
     if (latencyUnavailable) return 'Latency is not available over 90 days';
     if (metricColumn.length === 0 || !series.hasValue)
@@ -538,24 +648,38 @@ export default function UsageScreen() {
     ].join(', ');
   }, [metricColumn, def, series, timeRange.label, hasData, headline, unit, latencyUnavailable]);
 
-  const openModel = useCallback(
-    (item: RankedItem) => {
-      // The "N more" bucket and OpenRouter's `unknown` are not model ids.
-      if (item.key === '__other__' || !item.key.includes('/')) return;
-      router.push({ pathname: '/model/[id]', params: { id: item.key } });
+  const openModelByKey = useCallback(
+    (key: string) => {
+      // The "N more" bucket, the donut's folded "Other" slice and
+      // OpenRouter's `unknown` are not model ids.
+      if (key === '__other__' || key === '__rest__' || !key.includes('/')) return;
+      router.push({ pathname: '/model/[id]', params: { id: key } });
     },
     [router]
   );
+
+  const openModel = useCallback(
+    (item: RankedItem) => {
+      openModelByKey(item.key);
+    },
+    [openModelByKey]
+  );
+
+  /** Latency axis ticks are durations ("250ms", "1.2s"), never bare counts. */
+  const formatLatencyTick = useCallback((value: number) => formatDurationAxis(value), []);
 
   /* ------------------------------------------------------------- render -- */
 
   if (!connected) {
     return (
       <Screen testID="usage-screen">
-        <EmptyState
-          title="No account connected"
-          body="Usage analytics are read against an OpenRouter credential. Connect a key to see spend, requests and tokens."
-          action={<Button label="Connect a key" block onPress={() => router.push('/connect')} />}
+        <ScreenTitle title="Usage" />
+        <NoKeyState
+          headline="No account connected"
+          copy="Usage analytics are read against an OpenRouter credential. Connect a key to see spend, requests and tokens."
+          primaryAction={
+            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+          }
         />
       </Screen>
     );
@@ -564,6 +688,7 @@ export default function UsageScreen() {
   if (!canQuery) {
     return (
       <Screen testID="usage-screen">
+        <ScreenTitle title="Usage" />
         <ManagementGate capability="analytics.query" />
       </Screen>
     );
@@ -571,6 +696,7 @@ export default function UsageScreen() {
 
   return (
     <Screen testID="usage-screen" onRefresh={refresh} refreshing={refreshing}>
+      <ScreenTitle title="Usage" />
       <Segmented
         options={RANGE_SEGMENTS}
         value={range}
@@ -578,8 +704,11 @@ export default function UsageScreen() {
         accessibilityLabel="Time range"
       />
 
-      {/* §6.9: a failed re-read never replaces the data, so it has to be said
-          once, here, above the content it applies to. */}
+      {/* The screen's one freshness line (§6.9): a failed re-read never
+          replaces the data, so it has to be said once, here, above the
+          content it applies to. The hero below used to print a second
+          stamp — from a different query, so the two could disagree — plus
+          "day buckets · total across buckets" jargon; both are gone. */}
       <FreshnessNote timestamp={freshness} suffix={` · ${timeRange.label}`} error={staleError} />
 
       {truncatedSections.length > 0 ? (
@@ -589,38 +718,70 @@ export default function UsageScreen() {
         />
       ) : null}
 
-      <View style={{ gap: theme.spacing.xs }}>
-        <Text variant="overline" tone="tertiary">
-          {`${def.label} · ${timeRange.label}`}
-        </Text>
-        <Text variant="display" accessibilityLabel={`${def.label}: ${headline}, ${def.explain}`}>
-          {headline}
-        </Text>
-        <Text variant="caption" tone="secondary">
-          {latencyUnavailable
-            ? 'OpenRouter only reports latency for windows of 31 days or less, so it is not fetched over 90 days.'
-            : def.explain}
-        </Text>
-        <Text variant="caption" tone="tertiary">
-          {`${formatLastUpdated(seriesQuery.dataUpdatedAt)} · ${unit} buckets · ${
-            def.aggregate === 'mean'
-              ? latencyMean !== null
-                ? 'mean across every request'
-                : 'no request counts reported, so a weighted mean cannot be computed'
-              : 'total across buckets'
-          }`}
-        </Text>
-      </View>
+      {totalFailureError ? (
+        <ErrorState error={totalFailureError} onRetry={refresh} />
+      ) : (
+        <>
+          <View style={{ gap: theme.spacing.xs }}>
+            <Text variant="overline" tone="tertiary">
+              {def.label}
+            </Text>
+            {showFreeSpend ? (
+              <>
+                <Text variant="captionStrong" tone="secondary">
+                  All usage free in this window
+                </Text>
+                <Text variant="caption" tone="secondary">
+                  {def.explain}
+                </Text>
+                <View style={styles.promotedRow}>
+                  <Stat label="Requests" value={formatInteger(seriesSummary.requests)} />
+                  <Stat
+                    label="Tokens"
+                    value={formatTokens(
+                      seriesSummary.promptTokens + seriesSummary.completionTokens
+                    )}
+                  />
+                </View>
+              </>
+            ) : (
+              <>
+                <Text
+                  variant="display"
+                  accessibilityLabel={`${def.label}: ${headline}, ${def.explain}`}
+                >
+                  {headline}
+                </Text>
+                <Text variant="caption" tone="secondary">
+                  {latencyUnavailable
+                    ? 'OpenRouter only reports latency for windows of 31 days or less, so it is not fetched over 90 days.'
+                    : def.explain}
+                </Text>
+                {metric === 'latency' && latencyMean === null && !latencyUnavailable ? (
+                  <Text variant="caption" tone="tertiary">
+                    No request counts reported, so a weighted average cannot be computed.
+                  </Text>
+                ) : null}
+              </>
+            )}
+            {switching ? <PreviousWindowNote /> : null}
+          </View>
 
-      <Segmented
-        options={METRIC_OPTIONS}
-        value={metric}
-        onChange={setMetric}
-        accessibilityLabel="Metric"
-      />
+          <Segmented
+            options={METRIC_OPTIONS}
+            value={metric}
+            onChange={setMetric}
+            accessibilityLabel="Metric"
+          />
 
-      <Surface level="base" padding={theme.spacing.lg} style={switching ? styles.switching : null}>
-        {/* Order matters, and it used to be wrong in a way that could not be
+          {/* While a range switch is in flight the previous window's rows stay
+          on screen. Only the chart's own fills are muted (via its `color`
+          below) — never the text around it, whose contrast an opacity
+          crush would take under 3:1 — and the container announces `busy`
+          instead. The hero and each breakdown say "Showing previous
+          window" in words, which is the honest signal. */}
+          <Surface level="base" padding={theme.spacing.lg} accessibilityState={{ busy: switching }}>
+            {/* Order matters, and it used to be wrong in a way that could not be
             seen on a working connection: `series.hasValue` is `false` while the
             query is still in flight, so the "this account reported nothing"
             panel sat *ahead* of both the skeleton and the error and pre-empted
@@ -628,263 +789,300 @@ export default function UsageScreen() {
             made yet, and a failed request announced it permanently. Loading and
             failure are facts about the *request*; "nothing was recorded" is a
             fact about a *successful* one, and only the third branch may say it. */}
-        {latencyUnavailable ? (
-          <EmptyState
-            compact
-            title="Not available over 90 days"
-            body="OpenRouter exposes latency only for windows of 31 days or less. Switch to 30D or 7D to see how long requests take."
-          />
-        ) : seriesQuery.isPending ? (
-          <SkeletonChart height={200} />
-        ) : seriesQuery.data === undefined ? (
-          seriesQuery.error ? (
-            <ErrorState
-              compact
-              error={toApiError(seriesQuery.error)}
-              onRetry={() => void seriesQuery.refetch()}
-            />
-          ) : null
-        ) : metricColumn.length === 0 || !series.hasValue ? (
-          <EmptyState
-            compact
-            title={`No ${def.label.toLowerCase()} data in this range`}
-            body={
-              metricColumn.length === 0
-                ? "This account's analytics metadata does not list the metric this chart reads, so there is nothing to plot. The other metrics are unaffected."
-                : `This account reported no ${def.label.toLowerCase()} in this range. That is a measurement, not a zero.`
-            }
-          />
-        ) : !hasData ? (
-          <EmptyState
-            compact
-            title={def.empty}
-            body="OpenRouter answered for this range and recorded nothing in the column this metric reads. That is a measurement, not a failed load — widen the range, or send a request through OpenRouter."
-          />
-        ) : (
-          <TimeSeriesChart
-            timestamps={chartTimestamps}
-            values={chartValues}
-            granularity={timeRange.granularity}
-            valueKind={metric === 'spend' ? 'money' : 'count'}
-            formatValue={def.format}
-            accessibilityLabel={chartA11y}
-            height={200}
-          />
-        )}
-
-        {chartReady ? (
-          <Text
-            variant="caption"
-            tone="tertiary"
-            style={{ marginTop: theme.spacing.md }}
-            accessibilityLabel={`${describeShape(series)}, ${trendWord(trendDirection(series))}, peak ${def.format(series.peak)}${
-              peak ? ` on ${formatBucketLabel(new Date(peak.t), timeRange.granularity)}` : ''
-            }`}
-          >
-            {[
-              describeShape(series),
-              trendWord(trendDirection(series)),
-              peak
-                ? `peak ${def.format(peak.v)} ${formatBucketLabel(new Date(peak.t), timeRange.granularity)}`
-                : null,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
-          </Text>
-        ) : null}
-      </Surface>
-
-      {isWeeklyRange ? (
-        <Notice
-          tone="neutral"
-          title="Coarser buckets"
-          body="A 90-day window is bucketed by week, not by day. Each point is a whole week, so a single large request can look like a trend. Switch to 30D for daily detail."
-        />
-      ) : null}
-
-      <InsightCard summary={seriesSummary} />
-
-      <Section>
-        <SectionHeader title="Cost share by model" />
-        {modelQuery.isLoading ? (
-          <View style={styles.donutSkeleton}>
-            <Skeleton width={168} height={168} radius={theme.radius.lg} />
-          </View>
-        ) : modelQuery.data === undefined ? (
-          modelQuery.error ? (
-            <ErrorState
-              compact
-              error={toApiError(modelQuery.error)}
-              onRetry={() => void modelQuery.refetch()}
-            />
-          ) : null
-        ) : modelItems.length === 0 ? (
-          <EmptyState
-            compact
-            title="No spend to split"
-            body="Once this account bills a request, the donut divides the spend by model."
-          />
-        ) : (
-          <>
-            <View style={styles.donut}>
-              <DonutChart
-                items={modelItems}
-                colors={theme.series}
-                size={168}
-                maxSlices={6}
-                centerValue={formatMoney(modelTotal, { compact: true })}
-                centerLabel={timeRange.shortLabel}
-                formatValue={(v) => formatMoney(v)}
-              />
-            </View>
-            <Text variant="caption" tone="tertiary" center>
-              {`Six models and everything else, across ${timeRange.label.toLowerCase()}. Exact figures are in the breakdown below.`}
-            </Text>
-          </>
-        )}
-      </Section>
-
-      <Section>
-        <SectionHeader
-          title="Spend by model"
-          action={
-            <Text variant="micro" tone="tertiary" tabular>
-              {timeRange.shortLabel}
-            </Text>
-          }
-        />
-        {modelQuery.isLoading ? (
-          <SkeletonList rows={4} />
-        ) : modelQuery.data === undefined ? (
-          modelQuery.error ? (
-            <ErrorState
-              compact
-              error={toApiError(modelQuery.error)}
-              onRetry={() => void modelQuery.refetch()}
-            />
-          ) : null
-        ) : modelBars.length === 0 ? (
-          <EmptyState
-            compact
-            title="Nothing to rank"
-            body="No model recorded spend in this range."
-          />
-        ) : (
-          <RankedBars
-            items={modelBars}
-            maxRows={BAR_LIMIT + 1}
-            accessibilityLabel="Spend by model"
-            color={theme.colors.accent}
-            formatValue={(v) => formatMoney(v)}
-            formatDetail={(item) => {
-              const tokens = modelTokens.get(item.key) ?? 0;
-              const share = formatPercent(item.share, { decimals: 0 });
-              return item.key === '__other__'
-                ? share
-                : tokens > 0
-                  ? `${share} · ${formatTokens(tokens)} tok`
-                  : share;
-            }}
-            onPressItem={openModel}
-          />
-        )}
-      </Section>
-
-      <Section>
-        <SectionHeader
-          title="Spend by provider"
-          action={
-            <Text variant="micro" tone="tertiary" tabular>
-              {timeRange.shortLabel}
-            </Text>
-          }
-        />
-        {within31Days ? (
-          providerQuery.isLoading ? (
-            <SkeletonList rows={4} />
-          ) : providerQuery.data === undefined ? (
-            providerQuery.error ? (
-              <ErrorState
+            {latencyUnavailable ? (
+              <EmptyState
                 compact
-                error={toApiError(providerQuery.error)}
-                onRetry={() => void providerQuery.refetch()}
+                title="Not available over 90 days"
+                body="OpenRouter exposes latency only for windows of 31 days or less. Switch to 30D or 7D to see how long requests take."
               />
-            ) : null
-          ) : providerBars.length === 0 ? (
-            <EmptyState
-              compact
-              title="No provider split"
-              body="OpenRouter reports provider as a per-generation dimension. If nothing appears here, no provider recorded spend in this range."
-            />
-          ) : (
-            <RankedBars
-              items={providerBars}
-              maxRows={BAR_LIMIT + 1}
-              accessibilityLabel="Spend by provider"
-              colors={theme.series}
-              formatValue={(v) => formatMoney(v)}
-              formatDetail={(item) => formatPercent(item.share, { decimals: 0 })}
-            />
-          )
-        ) : (
-          <EmptyState
-            compact
-            title="Not available over 90 days"
-            body="OpenRouter exposes the provider dimension only for windows of 31 days or less. Switch to 30D or 7D to see which providers served your requests."
-          />
-        )}
-      </Section>
+            ) : seriesQuery.isPending ? (
+              <SkeletonChart height={200} />
+            ) : seriesQuery.data === undefined ? (
+              seriesQuery.error ? (
+                <ErrorState
+                  compact
+                  error={toApiError(seriesQuery.error)}
+                  onRetry={() => void seriesQuery.refetch()}
+                />
+              ) : null
+            ) : metricColumn.length === 0 || !series.hasValue ? (
+              <EmptyState
+                compact
+                icon="usage"
+                title={`No ${def.label.toLowerCase()} data in this range`}
+                body={
+                  metricColumn.length === 0
+                    ? 'This account does not report this metric, so there is nothing to plot. The other metrics are unaffected.'
+                    : `This account reported no ${def.label.toLowerCase()} in this range. That is a measurement, not a zero.`
+                }
+              />
+            ) : !hasData ? (
+              <EmptyState
+                compact
+                icon="usage"
+                title={def.empty}
+                body="OpenRouter answered for this range and recorded nothing. That is a measurement, not a failed load — widen the range, or send a request through OpenRouter."
+                action={
+                  nextWiderRange ? (
+                    <Button
+                      label="View wider range"
+                      variant="secondary"
+                      size="sm"
+                      onPress={() => setRange(nextWiderRange)}
+                    />
+                  ) : undefined
+                }
+              />
+            ) : (
+              <TimeSeriesChart
+                timestamps={chartTimestamps}
+                values={chartValues}
+                granularity={timeRange.granularity}
+                valueKind={metric === 'spend' ? 'money' : 'count'}
+                formatValue={def.format}
+                formatTick={metric === 'latency' ? formatLatencyTick : undefined}
+                color={switching ? theme.colors.textTertiary : undefined}
+                accessibilityLabel={chartA11y}
+                height={200}
+              />
+            )}
 
-      <Section>
-        <SectionHeader
-          title="Spend by API key"
-          action={
-            <Text variant="micro" tone="tertiary" tabular>
-              {timeRange.shortLabel}
-            </Text>
-          }
-        />
-        {keyQuery.isLoading ? (
-          <SkeletonList rows={4} />
-        ) : keyQuery.data === undefined ? (
-          keyQuery.error ? (
-            <ErrorState
-              compact
-              error={toApiError(keyQuery.error)}
-              onRetry={() => void keyQuery.refetch()}
+            {chartReady ? (
+              <Text
+                variant="caption"
+                tone="tertiary"
+                style={{ marginTop: theme.spacing.md }}
+                accessibilityLabel={`${describeShape(series)}, ${trendWord(trendDirection(series))}, peak ${def.format(series.peak)}${
+                  peak ? ` on ${formatBucketLabel(new Date(peak.t), timeRange.granularity)}` : ''
+                }`}
+              >
+                {[
+                  describeShape(series),
+                  trendWord(trendDirection(series)),
+                  peak
+                    ? `peak ${def.format(peak.v)} ${formatBucketLabel(new Date(peak.t), timeRange.granularity)}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </Text>
+            ) : null}
+          </Surface>
+
+          {isWeeklyRange ? (
+            <Notice
+              tone="neutral"
+              title="One point per week"
+              body="A 90-day window shows a single point per week, so one large request can look like a trend. Switch to 30D to see each day."
             />
-          ) : null
-        ) : keyBars.length === 0 ? (
-          <EmptyState
-            compact
-            title="No per-key spend"
-            body="This window has no billable requests to attribute to a key."
-          />
-        ) : (
-          <>
-            <RankedBars
-              items={keyBars}
-              maxRows={BAR_LIMIT + 1}
-              accessibilityLabel="Spend by API key"
-              color={theme.colors.info}
-              formatValue={(v) => formatMoney(v)}
-              formatDetail={(item) =>
-                item.requestCount > 0
-                  ? `${formatPercent(item.share, { decimals: 0 })} · ${formatInteger(item.requestCount)} req`
-                  : formatPercent(item.share, { decimals: 0 })
-              }
-            />
-            <Text variant="caption" tone="tertiary">
-              Keys are identified by their analytics id, not by the name shown in the Keys tab.
-            </Text>
-          </>
-        )}
-      </Section>
+          ) : null}
+
+          <Section>
+            <SectionHeader title="Cost share by model" scope={timeRange.shortLabel} />
+            {modelQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+            {modelQuery.isLoading ? (
+              <View style={styles.donutSkeleton}>
+                <Skeleton width={168} height={168} radius={theme.radius.lg} />
+              </View>
+            ) : modelQuery.data === undefined ? (
+              modelQuery.error ? (
+                <ErrorState
+                  compact
+                  error={toApiError(modelQuery.error)}
+                  onRetry={() => void modelQuery.refetch()}
+                />
+              ) : null
+            ) : modelItems.length === 0 ? (
+              <EmptyState
+                compact
+                title="No spend to split"
+                body="Once this account bills a request, the donut divides the spend by model."
+              />
+            ) : modelTotal <= 0 ? (
+              <Text variant="caption" tone="secondary">
+                All usage free in this window — no spend to split by model.
+              </Text>
+            ) : (
+              <View style={styles.donut}>
+                <DonutChart
+                  items={modelItems}
+                  colors={theme.series}
+                  size={168}
+                  maxSlices={6}
+                  centerValue={formatMoney(modelTotal, { compact: true })}
+                  centerLabel="total"
+                  formatValue={(v) => formatMoney(v)}
+                  legend
+                  onPressItem={openModelByKey}
+                />
+              </View>
+            )}
+          </Section>
+
+          <Section>
+            <SectionHeader title={modelSectionTitle} scope={timeRange.shortLabel} />
+            {modelQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+            {modelQuery.isLoading ? (
+              <SkeletonList rows={4} />
+            ) : modelQuery.data === undefined ? (
+              modelQuery.error ? (
+                <ErrorState
+                  compact
+                  error={toApiError(modelQuery.error)}
+                  onRetry={() => void modelQuery.refetch()}
+                />
+              ) : null
+            ) : modelBars.length === 0 ? (
+              <EmptyState
+                compact
+                title="Nothing to rank"
+                body="No model recorded spend in this range."
+              />
+            ) : (
+              <RankedBars
+                items={modelBars}
+                maxRows={BAR_LIMIT + 1}
+                accessibilityLabel={modelSectionTitle}
+                formatValue={(v) => formatMoney(v)}
+                formatDetail={(item) =>
+                  rankedDetail(
+                    item,
+                    item.tokens > 0 ? `${formatTokens(item.tokens)} tok` : undefined
+                  )
+                }
+                leading={(item) =>
+                  item.key === '__other__' ? (
+                    <View style={styles.logoSpacer} />
+                  ) : (
+                    <VendorLogo
+                      vendor={vendorOfModel(item.key)}
+                      kind="author"
+                      size={MODEL_LOGO_SIZE}
+                      icons={providerIcons}
+                    />
+                  )
+                }
+                onPressItem={openModel}
+                isItemPressable={(item) => item.key !== '__other__' && item.key.includes('/')}
+              />
+            )}
+          </Section>
+
+          <Section>
+            <SectionHeader title={providerSectionTitle} scope={timeRange.shortLabel} />
+            {providerQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+            {within31Days ? (
+              providerQuery.isLoading ? (
+                <SkeletonList rows={4} />
+              ) : providerQuery.data === undefined ? (
+                providerQuery.error ? (
+                  <ErrorState
+                    compact
+                    error={toApiError(providerQuery.error)}
+                    onRetry={() => void providerQuery.refetch()}
+                  />
+                ) : null
+              ) : providerBars.length === 0 ? (
+                <EmptyState
+                  compact
+                  title="No provider split"
+                  body="OpenRouter reports provider as a per-generation dimension. If nothing appears here, no provider recorded spend in this range."
+                />
+              ) : (
+                <RankedBars
+                  items={providerBars}
+                  maxRows={BAR_LIMIT + 1}
+                  accessibilityLabel={providerSectionTitle}
+                  formatValue={(v) => formatMoney(v)}
+                  formatDetail={(item) =>
+                    rankedDetail(
+                      item,
+                      item.tokens > 0 ? `${formatTokens(item.tokens)} tok` : undefined
+                    )
+                  }
+                />
+              )
+            ) : (
+              <EmptyState
+                compact
+                title="Not available over 90 days"
+                body="OpenRouter exposes the provider dimension only for windows of 31 days or less. Switch to 30D or 7D to see which providers served your requests."
+              />
+            )}
+          </Section>
+
+          <Section>
+            <SectionHeader title={keySectionTitle} scope={timeRange.shortLabel} />
+            {keyQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+            {keyQuery.isLoading ? (
+              <SkeletonList rows={4} />
+            ) : keyQuery.data === undefined ? (
+              keyQuery.error ? (
+                <ErrorState
+                  compact
+                  error={toApiError(keyQuery.error)}
+                  onRetry={() => void keyQuery.refetch()}
+                />
+              ) : null
+            ) : keyBars.length === 0 ? (
+              <EmptyState
+                compact
+                title="No per-key spend"
+                body="This window has no billable requests to attribute to a key."
+              />
+            ) : (
+              <>
+                <RankedBars
+                  items={keyBars}
+                  maxRows={BAR_LIMIT + 1}
+                  accessibilityLabel={keySectionTitle}
+                  formatValue={(v) => formatMoney(v)}
+                  formatDetail={(item) =>
+                    rankedDetail(
+                      item,
+                      item.requestCount > 0 ? `${formatInteger(item.requestCount)} req` : undefined
+                    )
+                  }
+                />
+                <Text variant="caption" tone="tertiary">
+                  Keys are identified by their analytics id, not by the name shown in the Keys tab.
+                </Text>
+              </>
+            )}
+          </Section>
+
+          {/* Below the breakdowns, and only once the series has actually
+          answered: while it is loading, failed or empty there is no per-
+          request shape to describe, and a card of dashes with readings
+          about requests that may not have been counted yet is a claim
+          about a measurement nobody has made. */}
+          {seriesQuery.data !== undefined &&
+          seriesQuery.error === null &&
+          !seriesSummary.isEmpty ? (
+            <InsightCard summary={seriesSummary} />
+          ) : null}
+        </>
+      )}
     </Screen>
   );
 }
 
 /* ------------------------------------------------------------ components -- */
+
+/**
+ * "Showing previous window" — said in words under each section whose query
+ * is serving the previous range's rows while the new ones load. The figures
+ * stay at full contrast beside it; dimming text to signal staleness would
+ * take it under readable contrast, so the caption carries the honesty and
+ * the chart carries the `busy` state.
+ */
+function PreviousWindowNote() {
+  return (
+    <Text variant="caption" tone="tertiary">
+      Showing previous window
+    </Text>
+  );
+}
 
 /**
  * The one thing on this screen that must never be missed. `metadata.truncated`
@@ -944,9 +1142,11 @@ function InsightCard({ summary }: { summary: ReturnType<typeof summarizeRows> })
       reading:
         summary.costPerRequest === null
           ? 'No requests in this range, so there is no average to divide.'
-          : summary.costPerRequest < 0.005
-            ? 'Each request costs a fraction of a cent. Batching many calls into one is where the savings are.'
-            : 'This is what one request costs on average across every model in the range.',
+          : summary.costPerRequest === 0
+            ? 'Free in this window.'
+            : summary.costPerRequest < 0.005
+              ? 'Each request costs a fraction of a cent. Batching many calls into one is where the savings are.'
+              : 'This is what one request costs on average across every model in the range.',
     },
     {
       label: 'Tokens per request',
@@ -977,7 +1177,7 @@ function InsightCard({ summary }: { summary: ReturnType<typeof summarizeRows> })
             <Text variant="caption" tone="secondary">
               {insight.label}
             </Text>
-            <Text variant="captionStrong" tabular>
+            <Text variant="title3" tabular>
               {insight.value}
             </Text>
           </View>
@@ -991,8 +1191,10 @@ function InsightCard({ summary }: { summary: ReturnType<typeof summarizeRows> })
 }
 
 const styles = StyleSheet.create({
-  /** The previous window's chart, while the selected one loads. */
-  switching: { opacity: 0.55 },
+  /** Requests/tokens promoted beside a demoted zero-spend hero. */
+  promotedRow: { flexDirection: 'row', gap: 32, marginTop: 8 },
+  /** Keeps the folded "N more" label aligned with logo-led model rows. */
+  logoSpacer: { width: MODEL_LOGO_SIZE, height: MODEL_LOGO_SIZE },
   donut: { alignItems: 'center', paddingVertical: 4 },
   donutSkeleton: { alignItems: 'center' },
   noticeHeader: { flexDirection: 'row', alignItems: 'center', gap: 6 },

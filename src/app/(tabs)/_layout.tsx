@@ -15,12 +15,26 @@
  *     strip glued to the bottom. It is confined to this one element; the rest
  *     of the app uses solid surfaces, so the glass means something.
  *
- *   indicatorColor — the Android active indicator, tinted to the accent.
+ *   indicatorColor — the Android active indicator. It uses the dedicated
+ *     `tabIndicatorActive` token rather than `accentSubtle`: the subtle wash
+ *     measured as a smudge on the near-black bar, so selected state was
+ *     carried almost entirely by tint. The token sits a full step further
+ *     from the bar ground in both themes.
+ *
+ *   labelVisibilityMode — Android's Material bar shows only the selected
+ *     label by default (`auto` flips to `selected` at five tabs), which left
+ *     the other four icon-only: mixed label presence reads as a bug. SDK 57's
+ *     types name the all-labels mode `labeled` (there is no `all`); iOS UITabBar
+ *     always shows every title, so `labeled` makes the platforms agree.
  *
  * Icons are SF Symbols on iOS and Material Symbols on Android, so each platform
  * reads as itself. Every glyph name below was verified against the shipped
  * symbol tables; an unknown name is a silent blank at runtime, not a type
- * error, so the check has to happen when the list is written.
+ * error, so the check has to happen when the list is written. Models is a cube
+ * on both platforms: SF `cube.fill` (verified in `sf-symbols-typescript`) and
+ * Material `box` (verified as a key of `expo-symbols`' shipped Android symbol
+ * table — the table has no literal `cube` key, and `box` is its cube glyph;
+ * the previous `inventory_2` read as an archive tray at tab size).
  *
  * Web does not use this file: `_layout.web.tsx` owns the floating pill bar
  * there. Keep the five tab names in sync when adding or renaming a route.
@@ -48,12 +62,20 @@ export default function TabsLayout() {
       <NativeTabs
         backgroundColor={theme.colors.background}
         tintColor={theme.colors.accent}
-        iconColor={{ default: theme.colors.textTertiary, selected: theme.colors.accent }}
+        // All five labels on Android (see the header note); iOS shows every
+        // title regardless, so this only pins the platform that defaults to
+        // selected-only.
+        labelVisibilityMode="labeled"
+        // Inactive icon and label share the `tabIconInactive` step (the
+        // `textSecondary` value, named for the tab bar) so the pair reads as
+        // one quieter neighbour to the accent-tinted selected tab, instead of
+        // a faint tertiary icon beside a brighter label.
+        iconColor={{ default: theme.colors.tabIconInactive, selected: theme.colors.accent }}
         labelStyle={{
           // Tab labels are set from the type scale rather than a literal, so a
           // change to `micro` moves them with everything else.
           default: {
-            color: theme.colors.textTertiary,
+            color: theme.colors.tabIconInactive,
             fontSize: theme.type.micro.fontSize,
             fontWeight: '500',
           },
@@ -63,7 +85,7 @@ export default function TabsLayout() {
             fontWeight: '600',
           },
         }}
-        indicatorColor={theme.colors.accentSubtle}
+        indicatorColor={theme.colors.tabIndicatorActive}
         rippleColor={theme.colors.accentSubtle}
         // iOS 26: shrink on scroll-down, restore on scroll-up.
         minimizeBehavior={Platform.OS === 'ios' ? 'onScrollDown' : 'never'}
@@ -82,7 +104,7 @@ export default function TabsLayout() {
 
         <NativeTabs.Trigger name="models">
           <NativeTabs.Trigger.Label>Models</NativeTabs.Trigger.Label>
-          <NativeTabs.Trigger.Icon sf="cube.fill" md="inventory_2" />
+          <NativeTabs.Trigger.Icon sf="cube.fill" md="box" />
         </NativeTabs.Trigger>
 
         <NativeTabs.Trigger name="keys">

@@ -27,18 +27,14 @@
  * completions surface, and a dead button is worse than no button.
  */
 
+import * as Clipboard from 'expo-clipboard';
 import { Stack, useLocalSearchParams } from 'expo-router';
-import React, { useMemo } from 'react';
-import { StyleSheet, View } from 'react-native';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Pressable, StyleSheet, View } from 'react-native';
 
+import { blendedPerMillion, isFreeVariant, pricePerMillion, vendorOf } from '../(tabs)/models';
 import {
-  blendedPerMillion,
-  formatPerMillion,
-  isFreeVariant,
-  pricePerMillion,
-  vendorOf,
-} from '../(tabs)/models';
-import {
+  Button,
   Chip,
   EmptyState,
   ErrorState,
@@ -47,24 +43,27 @@ import {
   SectionHeader,
   SkeletonList,
   SkeletonStats,
+  Stat,
   Surface,
   Text,
   type TextTone,
 } from '../../components/ui';
 import { VendorLogo } from '../../components/VendorLogo';
-import { useModel, useModelEndpoints } from '../../hooks/queries';
+import { useModel, useModelEndpoints, useProviderIcons } from '../../hooks/queries';
 import { toApiError } from '../../lib/api/errors';
 import type { ModelEndpoint, Model, ModelPricingOverride } from '../../lib/api/schemas';
+import type { ProviderIconMap } from '../../lib/catalog/vendorLogos';
 import { formatDayLabel, formatLastUpdated } from '../../lib/format/dates';
 import {
   compactNumber,
   formatDuration,
-  formatMoney,
   formatPercentValue,
+  formatPricePer1M,
   formatRate,
   formatTokens,
 } from '../../lib/format/numbers';
-import { useTheme } from '../../theme/ThemeProvider';
+import { haptics, useTheme } from '../../theme/ThemeProvider';
+import { Spacing } from '../../theme/tokens';
 
 /**
  * Model ids are `author/slug` and the `:free` variants carry a third segment,
@@ -223,25 +222,39 @@ function formatIndex(value: number): string {
   return compactNumber(Math.abs(value) >= 100 ? Math.round(value) : value);
 }
 
+interface BenchmarkRowData {
+  label: string;
+  /** Raw index value (nominally 0..100); formatting/clamping happens at render. */
+  value: number;
+  groupLabel: string;
+}
+
 /**
- * Flattens the open-shaped `benchmarks` object into label/value rows.
+ * Flattens the open-shaped `benchmarks` object into label/value rows, strongest
+ * first.
  *
  * The shape is `{ group: { metric: number } }` in practice, but the schema
  * admits anything, so this reads defensively and simply returns fewer rows when
  * there is less to say. It never invents a row and never renders a dash.
+ *
+ * The Artificial Analysis group drops its repeated `Artificial Analysis ·`
+ * prefix — when every row is AA the section header carries the name, and ten
+ * rows repeating it say nothing a header didn't. Other groups keep theirs:
+ * stripping `Design Arena ·` too would misattribute an ELO to AA. Sorting is
+ * by value descending (label as the tiebreak, so equal indices never reshuffle
+ * between renders), putting the strongest index where an eye lands first.
  */
-function benchmarkRows(
-  benchmarks: Record<string, unknown> | null | undefined
-): { label: string; value: string }[] {
+function benchmarkRows(benchmarks: Record<string, unknown> | null | undefined): BenchmarkRowData[] {
   if (!benchmarks) return [];
-  const rows: { label: string; value: string }[] = [];
+  const rows: BenchmarkRowData[] = [];
 
   for (const [group, groupValue] of Object.entries(benchmarks)) {
     const groupLabel = BENCHMARK_LABELS[group] ?? humanizeKey(group);
+    const isArtificialAnalysis = group === 'artificial_analysis';
 
     if (typeof groupValue === 'number') {
       if (Number.isFinite(groupValue))
-        rows.push({ label: groupLabel, value: formatIndex(groupValue) });
+        rows.push({ label: groupLabel, value: groupValue, groupLabel });
       continue;
     }
     if (typeof groupValue !== 'object' || groupValue === null || Array.isArray(groupValue))
@@ -251,11 +264,15 @@ function benchmarkRows(
       const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : Number.NaN;
       if (!Number.isFinite(n)) continue;
       const metricLabel = BENCHMARK_LABELS[metric] ?? humanizeKey(metric);
-      rows.push({ label: `${groupLabel} · ${metricLabel}`, value: formatIndex(n) });
+      rows.push({
+        label: isArtificialAnalysis ? metricLabel : `${groupLabel} · ${metricLabel}`,
+        value: n,
+        groupLabel,
+      });
     }
   }
 
-  return rows;
+  return rows.sort((a, b) => b.value - a.value || a.label.localeCompare(b.label));
 }
 
 /* ------------------------------------------------------------ providers -- */
@@ -375,13 +392,38 @@ function byPrice(a: ProviderRow, b: ProviderRow): number {
   return left < right ? -1 : 1;
 }
 
-function statusTone(status: string): 'success' | 'warning' | 'danger' | 'neutral' {
+/** Provider cards mount expanded only up to this many by blended price. */
+const PROVIDER_CARD_LIMIT = 12;
+
+/**
+ * Whether a status string is a live-state claim. Green is reserved for this
+ * and the cheapest-price chip — every other tag on the card takes the single
+ * neutral treatment, so colour on this row keeps meaning exactly two things.
+ */
+function isLiveStatus(status: string): boolean {
   const s = status.toLowerCase();
-  if (s.includes('down') || s.includes('offline') || s.includes('unavailable')) return 'danger';
-  if (s.includes('degraded') || s.includes('partial') || s.includes('maintenance'))
-    return 'warning';
-  if (s.includes('live') || s.includes('online') || s.includes('operational')) return 'success';
-  return 'neutral';
+  return s.includes('live') || s.includes('online') || s.includes('operational');
+}
+
+/** Sentence-case a wire status (`live` -> `Live`) to match its sibling chips. */
+function sentenceCaseStatus(status: string): string {
+  const trimmed = status.trim();
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+/**
+ * The price chip for the row at `index` in a price-sorted list: `Cheapest`
+ * only when that row is strictly below the next blended price, `Joint
+ * cheapest` on every row tied at the lowest price. Awarding the sole-winner
+ * chip to the alphabetically-first slug of a tie asserted a winner the data
+ * doesn't support. `null` for unpriced rows and for every row past the tie.
+ */
+function cheapestPriceLabel(rows: readonly ProviderRow[], index: number): string | null {
+  const lowest = rows[0]?.blended ?? null;
+  if (lowest === null) return null;
+  if (rows[index]?.blended !== lowest) return null;
+  const tied = rows.filter((row) => row.blended === lowest).length;
+  return tied > 1 ? 'Joint cheapest' : 'Cheapest';
 }
 
 /* --------------------------------------------------------------- screen -- */
@@ -395,11 +437,17 @@ export default function ModelDetailScreen() {
   const modelQuery = useModel(modelId || null);
   const endpointsQuery = useModelEndpoints(modelId || null);
   const model = modelQuery.data;
+  // One icons-map build hoisted here and handed to every logo on the screen,
+  // rather than each ProviderCard subscribing to the query itself.
+  const providerIcons = useProviderIcons();
+  const [showAllProviders, setShowAllProviders] = useState(false);
 
   const providers = useMemo(() => {
     const list = endpointsQuery.data ?? [];
     return list.map(toProviderRow).sort(byPrice);
   }, [endpointsQuery.data]);
+  const visibleProviders = showAllProviders ? providers : providers.slice(0, PROVIDER_CARD_LIMIT);
+  const hiddenProviderCount = providers.length - visibleProviders.length;
 
   const benchmarkData = useMemo(() => benchmarkRows(model?.benchmarks), [model?.benchmarks]);
   const benchmarks = benchmarkData.slice(0, BENCHMARK_LIMIT);
@@ -465,9 +513,10 @@ export default function ModelDetailScreen() {
   const extraPrices = PRICE_EXTRAS.flatMap((extra) => {
     const perToken = readPriceField(model, extra.key);
     return perToken !== null && perToken > 0
-      ? [{ label: extra.label, unit: extra.unit, value: perToken }]
+      ? [{ key: extra.key, label: extra.label, unit: extra.unit, value: perToken }]
       : [];
   });
+  const hasWebSearchPrice = extraPrices.some((extra) => extra.key === 'web_search');
 
   // Conditional rates. 80 of 464 models ship them, and the base rate is then
   // *half* the real price for any request the condition matches — so this is
@@ -489,8 +538,8 @@ export default function ModelDetailScreen() {
         label,
         // A missing side is dropped rather than rendered "$0.00 out".
         value: [
-          inPrice === null ? null : `in ${formatMoney(inPrice)}`,
-          outPrice === null ? null : `out ${formatMoney(outPrice)}`,
+          inPrice === null ? null : `in ${formatPricePer1M(inPrice)}`,
+          outPrice === null ? null : `out ${formatPricePer1M(outPrice)}`,
         ]
           .filter((part): part is string => part !== null)
           .join(' · '),
@@ -507,32 +556,142 @@ export default function ModelDetailScreen() {
   const completion = pricePerMillion(model.pricing?.completion);
   const blended = blendedPerMillion(model);
 
+  // One caption string, assembled here so the conditional sentences cannot
+  // drift apart in JSX: the threshold sentence only when a token-threshold
+  // override makes it true, and the web-search sentence only for the models
+  // that actually carry a web_search price (most do not).
+  const pricingCaption = `${
+    lowestThreshold !== null
+      ? `Base rate, for requests under ${formatTokens(lowestThreshold)} prompt tokens; a higher rate applies at or above it. `
+      : 'List rates, before provider routing. '
+  }${
+    hasWebSearchPrice ? 'Web search is a flat fee per call. ' : ''
+  }The figures OpenRouter actually bills may differ — a listed rate is a list price, and your account rate is what is charged.`;
+
+  // Surcharges and conditional rates, demoted below the Input/Output/Blended
+  // stat row that carries the comparison a reader came for.
+  const secondaryPriceItems = [
+    ...overrideRows,
+    ...extraPrices.map((row) => ({
+      label: row.label,
+      // The unit travels with the row, so a per-call fee is never multiplied
+      // by a million on its way to a "per 1M tokens" card.
+      value:
+        row.unit === 'call'
+          ? formatPricePer1M(row.value)
+          : formatPricePer1M(pricePerMillion(row.value)),
+    })),
+    ...(requestPrice !== null && requestPrice > 0
+      ? [{ label: 'Flat rate, per call', value: formatPricePer1M(requestPrice) }]
+      : []),
+  ];
+
+  // Capability rows for facts the API actually reported. An unknown field is
+  // omitted, not rendered as a `Not stated` row that widens the card with
+  // non-information; every omission is named once in a trailing caption.
+  const unsetCapabilityLabels: string[] = [];
+  if (!(model.context_length !== null && model.context_length > 0))
+    unsetCapabilityLabels.push('context window');
+  if (!(model.top_provider?.max_completion_tokens && model.top_provider.max_completion_tokens > 0))
+    unsetCapabilityLabels.push('max output tokens');
+  if (inputModalities.length === 0) unsetCapabilityLabels.push('input');
+  if (outputModalities.length === 0) unsetCapabilityLabels.push('output');
+
+  const capabilityItems = [
+    ...(model.context_length !== null && model.context_length > 0
+      ? [{ label: 'Context window', value: formatTokens(model.context_length) }]
+      : []),
+    ...(model.top_provider?.max_completion_tokens && model.top_provider.max_completion_tokens > 0
+      ? [
+          {
+            label: 'Max output tokens',
+            value: formatTokens(model.top_provider.max_completion_tokens),
+          },
+        ]
+      : []),
+    ...(inputModalities.length > 0 ? [{ label: 'Input', value: inputModalities.join(', ') }] : []),
+    ...(outputModalities.length > 0
+      ? [{ label: 'Output', value: outputModalities.join(', ') }]
+      : []),
+    ...(model.architecture?.tokenizer
+      ? [{ label: 'Tokenizer', value: model.architecture.tokenizer }]
+      : []),
+    ...(model.architecture?.instruct_type
+      ? [{ label: 'Instruct type', value: model.architecture.instruct_type }]
+      : []),
+    // An ISO date string (`"2026-02-16"`), rendered through the shared day
+    // formatter. The old `> 0` guard compared a date against a number, which
+    // is `false` for every one of them — so 180 of 464 models that do report
+    // a cutoff were rendering no row at all.
+    ...(model.knowledge_cutoff
+      ? [{ label: 'Knowledge cutoff', value: formatDayLabel(model.knowledge_cutoff) }]
+      : []),
+    ...(model.top_provider?.is_moderated !== null && model.top_provider?.is_moderated !== undefined
+      ? [
+          {
+            label: 'Moderated',
+            value: model.top_provider.is_moderated ? 'Yes' : 'No',
+          },
+        ]
+      : []),
+    ...(model.reasoning?.mandatory
+      ? [{ label: 'Reasoning', value: 'Always on — cannot be turned off' }]
+      : []),
+    ...(model.reasoning?.default_effort
+      ? [{ label: 'Default effort', value: model.reasoning.default_effort }]
+      : []),
+  ];
+
+  const description = model.description?.trim() ? model.description.trim() : null;
+  // AA rows shed their prefix, so when every row is AA the header carries the
+  // name instead; a mixed set keeps the plain heading and per-row attribution.
+  const benchmarksTitle =
+    benchmarkData.length > 0 &&
+    benchmarkData.every((row) => row.groupLabel === 'Artificial Analysis')
+      ? 'Artificial Analysis benchmarks'
+      : 'Benchmarks';
+
+  const vendorMeta = [
+    vendor,
+    model.canonical_slug && model.canonical_slug !== model.id
+      ? `canonical: ${model.canonical_slug}`
+      : null,
+  ]
+    .filter((part): part is string => part !== null)
+    .join(' · ');
+
   return (
     <Screen
       testID="model-detail-screen"
-      onRefresh={() => void modelQuery.refetch()}
-      refreshing={modelQuery.isRefetching}
+      onRefresh={() => void Promise.all([modelQuery.refetch(), endpointsQuery.refetch()])}
+      refreshing={modelQuery.isRefetching || endpointsQuery.isRefetching}
     >
       <Stack.Screen options={{ title: model.name ?? vendor }} />
 
       {/* ------------------------------------------------------- header -- */}
+      {/*
+       * The stack title above is the one place the model's name appears. The
+       * hero carries the routing id instead — the string a request is built
+       * from — at list weight, on the dark bordered tile: the old 48pt white
+       * squircle plus a repeated 30pt name said the same thing three times
+       * and blew out against the near-black ground.
+       */}
       <View style={styles.header}>
-        <VendorLogo vendor={vendor} size={48} />
-        <View style={styles.headerText}>
-          <Text variant="title1" numberOfLines={2}>
-            {model.name ?? model.id}
-          </Text>
-          <Text variant="mono" tone="tertiary" numberOfLines={1} style={styles.mono}>
-            {model.id}
-          </Text>
-          {model.canonical_slug && model.canonical_slug !== model.id ? (
+        <View style={[styles.headerRow, { gap: theme.spacing.md }]}>
+          <VendorLogo vendor={vendor} size={36} icons={providerIcons} />
+          <View style={styles.headerText}>
+            <CopyableText
+              value={model.id}
+              numberOfLines={2}
+              accessibilityLabel={`Copy model ID ${model.id}`}
+            />
             <Text variant="caption" tone="tertiary" numberOfLines={1}>
-              canonical: {model.canonical_slug}
+              {vendorMeta}
             </Text>
-          ) : null}
+          </View>
         </View>
         <View style={styles.chipRow}>
-          {free ? <Chip label="Free" tone="success" /> : null}
+          {free ? <Chip label="Free" tone="neutral" /> : null}
           {/*
            * 28 of 464 live models carry an `expiration_date`. A model that is
            * scheduled for removal is the one fact on this page that changes a
@@ -554,108 +713,56 @@ export default function ModelDetailScreen() {
         </View>
       </View>
 
+      {description ? (
+        <Text variant="callout" tone="secondary" numberOfLines={4}>
+          {description}
+        </Text>
+      ) : null}
+
       {/* ----------------------------------------------------- pricing -- */}
       <Section gap={theme.spacing.sm}>
         <SectionHeader title={`Pricing — per 1M tokens${free ? ' (free variant)' : ''}`} />
-        <FactCard
-          items={[
-            {
-              label: 'Input',
-              value: prompt === null ? 'Not priced' : formatMoney(prompt),
-              tone: prompt === null ? 'tertiary' : 'primary',
-            },
-            {
-              label: 'Output',
-              value: completion === null ? 'Not priced' : formatMoney(completion),
-              tone: completion === null ? 'tertiary' : 'primary',
-            },
-            ...overrideRows,
-            ...extraPrices.map((row) => ({
-              label: row.label,
-              // The unit travels with the row, so a per-call fee is never
-              // multiplied by a million on its way to a "per 1M tokens" card.
-              value:
-                row.unit === 'call'
-                  ? formatMoney(row.value, { decimals: 4 })
-                  : formatPerMillion(row.value),
-            })),
-            {
-              label: 'Blended, 1M in + 1M out',
-              value: blended === null ? 'Not priced' : formatMoney(blended),
-              tone: 'secondary' as TextTone,
-            },
-            ...(requestPrice !== null && requestPrice > 0
-              ? [{ label: 'Flat rate, per call', value: formatMoney(requestPrice) }]
-              : []),
-          ]}
-        />
+        <Surface level="base" padding={theme.spacing.lg}>
+          <View style={[styles.statRow, { gap: theme.spacing.md }]}>
+            <Stat
+              label="Input"
+              value={prompt === null ? 'Not priced' : formatPricePer1M(prompt)}
+              tone={prompt === null ? 'tertiary' : 'primary'}
+              tabular
+              style={styles.statCell}
+            />
+            <Stat
+              label="Output"
+              value={completion === null ? 'Not priced' : formatPricePer1M(completion)}
+              tone={completion === null ? 'tertiary' : 'primary'}
+              tabular
+              style={styles.statCell}
+            />
+            <Stat
+              label="Blended"
+              value={blended === null ? 'Not priced' : formatPricePer1M(blended)}
+              tone={blended === null ? 'tertiary' : 'primary'}
+              detail="1M in + 1M out"
+              tabular
+              style={styles.statCell}
+            />
+          </View>
+        </Surface>
+        {secondaryPriceItems.length > 0 ? <FactCard items={secondaryPriceItems} /> : null}
         <Text variant="caption" tone="tertiary">
-          {lowestThreshold !== null
-            ? `Base rate, for requests under ${formatTokens(lowestThreshold)} prompt tokens; a higher rate applies at or above it. `
-            : 'List rates, before provider routing. '}
-          Web search is a flat fee per call. The figures OpenRouter actually bills may differ — a
-          listed rate is a list price, and your account rate is what is charged.
+          {pricingCaption}
         </Text>
       </Section>
 
       {/* ------------------------------------------------- capabilities -- */}
       <Section gap={theme.spacing.sm}>
         <SectionHeader title="Capabilities" />
-        <FactCard
-          items={[
-            {
-              label: 'Context window',
-              value:
-                model.context_length !== null && model.context_length > 0
-                  ? formatTokens(model.context_length)
-                  : 'Not stated',
-            },
-            {
-              label: 'Max output tokens',
-              value:
-                model.top_provider?.max_completion_tokens &&
-                model.top_provider.max_completion_tokens > 0
-                  ? formatTokens(model.top_provider.max_completion_tokens)
-                  : 'Not stated',
-            },
-            {
-              label: 'Input',
-              value: inputModalities.length > 0 ? inputModalities.join(', ') : 'Not stated',
-            },
-            {
-              label: 'Output',
-              value: outputModalities.length > 0 ? outputModalities.join(', ') : 'Not stated',
-            },
-            ...(model.architecture?.tokenizer
-              ? [{ label: 'Tokenizer', value: model.architecture.tokenizer }]
-              : []),
-            ...(model.architecture?.instruct_type
-              ? [{ label: 'Instruct type', value: model.architecture.instruct_type }]
-              : []),
-            // An ISO date string (`"2026-02-16"`), rendered through the shared
-            // day formatter. The old `> 0` guard compared a date against a
-            // number, which is `false` for every one of them — so 180 of 464
-            // models that do report a cutoff were rendering no row at all.
-            ...(model.knowledge_cutoff
-              ? [{ label: 'Knowledge cutoff', value: formatDayLabel(model.knowledge_cutoff) }]
-              : []),
-            ...(model.top_provider?.is_moderated !== null &&
-            model.top_provider?.is_moderated !== undefined
-              ? [
-                  {
-                    label: 'Moderated',
-                    value: model.top_provider.is_moderated ? 'Yes' : 'No',
-                  },
-                ]
-              : []),
-            ...(model.reasoning?.mandatory
-              ? [{ label: 'Reasoning', value: 'Always on — cannot be turned off' }]
-              : []),
-            ...(model.reasoning?.default_effort
-              ? [{ label: 'Default effort', value: model.reasoning.default_effort }]
-              : []),
-          ]}
-        />
+        {capabilityItems.length > 0 ? <FactCard items={capabilityItems} /> : null}
+        {unsetCapabilityLabels.length > 0 ? (
+          <Text variant="caption" tone="tertiary">
+            {`Not stated — ${unsetCapabilityLabels.join(', ')}.`}
+          </Text>
+        ) : null}
       </Section>
 
       {parameters.length > 0 || efforts.length > 0 ? (
@@ -700,25 +807,43 @@ export default function ModelDetailScreen() {
             </Text>
           </Surface>
         ) : (
-          <View style={styles.providerList}>
-            {providers.map((provider, index) => (
-              <ProviderCard
-                key={provider.key}
-                provider={provider}
-                rank={index}
-                cheapest={index === 0 && provider.blended !== null}
-                modelContext={model.context_length}
+          <>
+            <View style={styles.providerList}>
+              {visibleProviders.map((provider, index) => (
+                <ProviderCard
+                  key={provider.key}
+                  provider={provider}
+                  rank={index}
+                  priceLabel={cheapestPriceLabel(providers, index)}
+                  modelContext={model.context_length}
+                  icons={providerIcons}
+                />
+              ))}
+            </View>
+            {hiddenProviderCount > 0 ? (
+              <Button
+                variant="ghost"
+                label={`Show ${hiddenProviderCount} more providers`}
+                onPress={() => setShowAllProviders(true)}
+                accessibilityHint="Shows every remaining provider, cheapest first"
               />
-            ))}
-          </View>
+            ) : showAllProviders && providers.length > PROVIDER_CARD_LIMIT ? (
+              <Button
+                variant="ghost"
+                label="Show fewer providers"
+                onPress={() => setShowAllProviders(false)}
+                accessibilityHint="Collapses back to the first providers by price"
+              />
+            ) : null}
+          </>
         )}
       </Section>
 
       {/* -------------------------------------------------- benchmarks -- */}
       {benchmarks.length > 0 ? (
         <Section gap={theme.spacing.sm}>
-          <SectionHeader title="Benchmarks" />
-          <FactCard items={benchmarks.map((row) => ({ label: row.label, value: row.value }))} />
+          <SectionHeader title={benchmarksTitle} />
+          <BenchmarkCard rows={benchmarks} />
           {benchmarkOverflow > 0 ? (
             <Text variant="caption" tone="tertiary">
               {benchmarkOverflow} further {benchmarkOverflow === 1 ? 'index is' : 'indices are'} not
@@ -732,6 +857,135 @@ export default function ModelDetailScreen() {
 }
 
 /* ------------------------------------------------------------ fragments -- */
+
+/** How long the transient `Copied` swap stays up after a press-to-copy. */
+const COPIED_FEEDBACK_MS = 2000;
+
+/**
+ * A mono identifier a request is built from (the model id here, the provider
+ * routing tag on its card), press-to-copy: the string a user must paste is
+ * never something they have to retype from a truncated label. The write is
+ * fire-and-forget with the house selection haptic and a transient `Copied`
+ * swap; there is deliberately NO auto-clear — unlike a secret key these are
+ * public identifiers, and clearing the user's clipboard under them would be
+ * a small betrayal for no gain.
+ */
+function CopyableText({
+  value,
+  numberOfLines = 1,
+  tone = 'primary',
+  accessibilityLabel,
+}: {
+  value: string;
+  numberOfLines?: number;
+  tone?: TextTone;
+  accessibilityLabel: string;
+}) {
+  const theme = useTheme();
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    []
+  );
+
+  const copy = () => {
+    void Clipboard.setStringAsync(value)
+      .then((written) => {
+        if (written === false) throw new Error('the clipboard refused the write');
+        void haptics.selection();
+        setCopied(true);
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
+      })
+      .catch(() => {
+        setCopied(false);
+      });
+  };
+
+  return (
+    <Pressable
+      onPress={copy}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityHint="Copies this identifier"
+      style={[
+        styles.copyable,
+        { minHeight: theme.spacing.xxl + theme.spacing.xl, justifyContent: 'center' },
+      ]}
+    >
+      <Text variant="mono" tone={tone} numberOfLines={numberOfLines}>
+        {copied ? 'Copied' : value}
+      </Text>
+    </Pressable>
+  );
+}
+
+/**
+ * Benchmark index rows, strongest first (see `benchmarkRows`): the label, a
+ * mini-bar normalised to the 0..100 index scale, and the value with its
+ * `/100` suffix spelled out — a bare `38` in white was a number with no scale.
+ */
+function BenchmarkCard({ rows }: { rows: readonly BenchmarkRowData[] }) {
+  const theme = useTheme();
+  return (
+    <Surface level="base" padding={0}>
+      {rows.map((row, index) => {
+        const widthPercent = Math.min(100, Math.max(0, row.value));
+        return (
+          <View
+            key={`${row.label}-${index}`}
+            style={[
+              styles.benchmarkRow,
+              {
+                paddingVertical: theme.spacing.md,
+                paddingHorizontal: theme.spacing.lg,
+                gap: theme.spacing.md,
+              },
+              index > 0
+                ? { borderTopWidth: theme.hairline, borderColor: theme.colors.separator }
+                : null,
+            ]}
+            accessible
+            accessibilityLabel={`${row.label}: ${formatIndex(row.value)} out of 100`}
+          >
+            <Text
+              variant="callout"
+              tone="secondary"
+              numberOfLines={1}
+              style={styles.benchmarkLabel}
+            >
+              {row.label}
+            </Text>
+            <View
+              style={[
+                styles.benchmarkTrack,
+                { borderRadius: theme.radius.pill, backgroundColor: theme.colors.surfacePressed },
+              ]}
+            >
+              <View
+                style={[
+                  styles.benchmarkFill,
+                  {
+                    width: `${widthPercent}%`,
+                    borderRadius: theme.radius.pill,
+                    backgroundColor: theme.colors.accent,
+                  },
+                ]}
+              />
+            </View>
+            <Text variant="callout" tabular style={styles.benchmarkValue}>
+              {`${formatIndex(row.value)}/100`}
+            </Text>
+          </View>
+        );
+      })}
+    </Surface>
+  );
+}
 
 /** A card of label/value rows, separated by hairlines rather than boxed twice. */
 function FactCard({
@@ -773,13 +1027,16 @@ function FactCard({
 function ProviderCard({
   provider,
   rank,
-  cheapest,
+  priceLabel,
   modelContext,
+  icons,
 }: {
   provider: ProviderRow;
   rank: number;
-  cheapest: boolean;
+  /** `Cheapest` / `Joint cheapest` for the lowest blended price, else `null`. */
+  priceLabel: string | null;
   modelContext: number | null;
+  icons: ProviderIconMap;
 }) {
   const theme = useTheme();
 
@@ -812,15 +1069,16 @@ function ProviderCard({
           provider.tag
             ? `${rank + 1}. ${provider.name}, route ${provider.tag}`
             : `${rank + 1}. ${provider.name}`,
+          priceLabel ? priceLabel.toLowerCase() : null,
           provider.blended === null
             ? 'price not published'
-            : `${formatMoney(provider.blended)} for 1M input and 1M output tokens`,
-          provider.input === null ? null : `input ${formatMoney(provider.input)}`,
-          provider.output === null ? null : `output ${formatMoney(provider.output)}`,
+            : `${formatPricePer1M(provider.blended)} for 1M input and 1M output tokens`,
+          provider.input === null ? null : `input ${formatPricePer1M(provider.input)}`,
+          provider.output === null ? null : `output ${formatPricePer1M(provider.output)}`,
           provider.latency === null ? null : `latency ${formatDuration(provider.latency)}`,
           provider.uptime === null
             ? 'uptime not reported'
-            : `uptime ${formatPercentValue(provider.uptime * 100)}% over ${provider.uptimeWindow}`,
+            : `uptime ${formatPercentValue(provider.uptime * 100)} over ${provider.uptimeWindow}`,
           truncated && provider.contextLength !== null
             ? `context limited to ${formatTokens(provider.contextLength)} tokens`
             : null,
@@ -829,7 +1087,7 @@ function ProviderCard({
           .join(', ')}
       >
         <View style={styles.providerHead}>
-          <VendorLogo vendor={provider.name} size={32} />
+          <VendorLogo vendor={provider.name} kind="provider" size={32} icons={icons} />
           <View style={styles.providerTitle}>
             <Text variant="bodyStrong" numberOfLines={1}>
               {provider.name}
@@ -837,10 +1095,13 @@ function ProviderCard({
             {provider.tag ? (
               // On its own line, not folded into `meta`: `meta` is
               // single-line and mostly latency/quantization, and the tag is the
-              // one field that must always be readable.
-              <Text variant="mono" tone="tertiary" numberOfLines={1}>
-                {provider.tag}
-              </Text>
+              // one field that must always be readable — and copyable, since
+              // it is what goes in a request.
+              <CopyableText
+                value={provider.tag}
+                tone="tertiary"
+                accessibilityLabel={`Copy provider tag ${provider.tag}`}
+              />
             ) : null}
             {meta.length > 0 ? (
               <Text variant="caption" tone="tertiary" numberOfLines={1}>
@@ -850,28 +1111,47 @@ function ProviderCard({
           </View>
           <View style={styles.providerPrice}>
             <Text variant="callout" tabular>
-              {provider.blended === null ? 'Not priced' : formatMoney(provider.blended)}
+              {provider.blended === null ? 'Not priced' : formatPricePer1M(provider.blended)}
             </Text>
+            {provider.blended !== null ? (
+              <Text
+                variant="micro"
+                tone="tertiary"
+                numberOfLines={2}
+                style={styles.providerPriceCaption}
+              >
+                / 1M blended (1M in + 1M out)
+              </Text>
+            ) : null}
             <Text variant="micro" tone="tertiary" tabular>
               {provider.uptime === null
                 ? 'uptime unknown'
-                : `${formatPercentValue(provider.uptime * 100)}% up · ${provider.uptimeWindow}`}
+                : `${formatPercentValue(provider.uptime * 100)} up · ${provider.uptimeWindow}`}
             </Text>
           </View>
         </View>
 
+        {/*
+         * One neutral treatment for every tag on the card, sentence case
+         * throughout. Green is reserved for the two states it means
+         * something on — the cheapest price and a live endpoint — so the
+         * row never mixes four colours in one line again.
+         */}
         <View style={styles.chipWrap}>
-          {cheapest ? <Chip label="Cheapest" tone="success" /> : null}
+          {priceLabel ? <Chip label={priceLabel} tone="success" /> : null}
           {truncated && provider.contextLength !== null ? (
-            <Chip label={`${formatTokens(provider.contextLength)} context`} tone="warning" />
+            <Chip label={`${formatTokens(provider.contextLength)} context`} tone="neutral" />
           ) : null}
-          {provider.implicitCaching ? <Chip label="Implicit caching" tone="info" /> : null}
-          {provider.toolChoice === true ? <Chip label="Tool choice" tone="info" /> : null}
+          {provider.implicitCaching ? <Chip label="Implicit caching" tone="neutral" /> : null}
+          {provider.toolChoice === true ? <Chip label="Tool choice" tone="neutral" /> : null}
           {provider.hasOverride ? (
-            <Chip label="Higher rate on long context" tone="warning" />
+            <Chip label="Higher rate on long context" tone="neutral" />
           ) : null}
           {provider.status ? (
-            <Chip label={provider.status} tone={statusTone(provider.status)} />
+            <Chip
+              label={sentenceCaseStatus(provider.status)}
+              tone={isLiveStatus(provider.status) ? 'success' : 'neutral'}
+            />
           ) : null}
         </View>
 
@@ -879,11 +1159,11 @@ function ProviderCard({
           {provider.blended === null
             ? provider.input === null && provider.output === null
               ? 'This endpoint publishes no per-token price.'
-              : `Input ${provider.input === null ? 'n/a' : formatMoney(provider.input)} · Output ${
-                  provider.output === null ? 'n/a' : formatMoney(provider.output)
+              : `Input ${provider.input === null ? 'n/a' : formatPricePer1M(provider.input)} · Output ${
+                  provider.output === null ? 'n/a' : formatPricePer1M(provider.output)
                 } · no combined price, because OpenRouter did not publish both`
-            : `Input ${formatMoney(provider.input ?? 0)} · Output ${formatMoney(
-                provider.output ?? 0
+            : `Input ${formatPricePer1M(provider.input)} · Output ${formatPricePer1M(
+                provider.output
               )} · total above is both, per 1M`}
         </Text>
       </View>
@@ -892,24 +1172,33 @@ function ProviderCard({
 }
 
 const styles = StyleSheet.create({
-  block: { paddingBottom: 8 },
-  header: { gap: 10 },
-  headerText: { gap: 2 },
-  mono: { marginTop: 2 },
-  chipRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 },
-  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  block: { paddingBottom: Spacing.sm },
+  header: { gap: Spacing.md },
+  headerRow: { flexDirection: 'row', alignItems: 'flex-start' },
+  headerText: { flex: 1, minWidth: 0, gap: Spacing.xxs },
+  copyable: { alignSelf: 'flex-start', maxWidth: '100%' },
+  chipRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: Spacing.sm },
+  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.xs + Spacing.xxs },
+  statRow: { flexDirection: 'row' },
+  statCell: { flex: 1 },
   factRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
     justifyContent: 'space-between',
-    gap: 16,
+    gap: Spacing.lg,
   },
   factLabel: { flexShrink: 1 },
   factValue: { textAlign: 'right', flexShrink: 0, maxWidth: '55%' },
-  paragraphTop: { marginTop: 6 },
-  providerList: { gap: 8 },
+  paragraphTop: { marginTop: Spacing.xs + Spacing.xxs },
+  benchmarkRow: { flexDirection: 'row', alignItems: 'center' },
+  benchmarkLabel: { flex: 1.4, flexShrink: 1 },
+  benchmarkTrack: { flex: 1, height: Spacing.xs, overflow: 'hidden' },
+  benchmarkFill: { height: '100%' },
+  benchmarkValue: { flex: 0.8, textAlign: 'right' },
+  providerList: { gap: Spacing.sm },
   provider: {},
-  providerHead: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  providerTitle: { flex: 1, minWidth: 0, gap: 2 },
+  providerHead: { flexDirection: 'row', alignItems: 'center', gap: Spacing.md },
+  providerTitle: { flex: 1, minWidth: 0, gap: Spacing.xxs },
   providerPrice: { alignItems: 'flex-end' },
+  providerPriceCaption: { textAlign: 'right' },
 });

@@ -7,33 +7,59 @@
  *      limit", never "$0". OpenRouter treats `limit: null` as unlimited, and a
  *      screen that quietly sent `0` would look like it capped the key while
  *      actually presenting a value the user never chose. The form therefore has
- *      an explicit No limit / Cap it choice, and $0 is rejected rather than
- *      silently reinterpreted.
+ *      an explicit No limit / Set a cap choice (a Segmented radio group, so the
+ *      choice is announced to screen readers, not just coloured), and $0 is
+ *      rejected rather than silently reinterpreted.
  *
  *   2. **Deletion is permanent and it is remote.** `DELETE /api/v1/keys/{hash}`
  *      has no undo, and every client holding the secret starts failing with 401
  *      on its next request. The confirmation says that in plain words before the
- *      request is made, and says something stronger when the key being deleted
- *      is the one this app is currently connected with — because that deletes
- *      the app's own ability to load anything.
+ *      request is made, says something stronger when the key being deleted is
+ *      the one this app is currently connected with — because that deletes the
+ *      app's own ability to load anything — and cannot be dismissed while the
+ *      DELETE is in flight.
  *
- * Data comes from `useApiKeys`, not a per-hash fetch: the list is the same cache
- * entry the keys tab fills, so this screen is one navigation away from data the
- * app has already loaded, and an edit is visible here the moment it saves.
+ * Hierarchy (keys-models#4): a compact status strip (chips + label + spend
+ * meter) and at most ONE status notice — connected > uncapped > disabled, the
+ * rest carried by their chips — then the Edit form immediately, then the facts
+ * (usage windows, key facts) below the fold. The previous layout stacked three
+ * simultaneous notices and a duplicated facts card above the form, so the job
+ * this screen exists for started below the fold. Unsaved edits are guarded
+ * (keys-models#15): leaving while dirty presents a discard confirmation.
+ *
+ * Data comes from `useApiKeys` (the same cache entry the keys tab fills, so an
+ * edit is visible here the moment it saves), falling back to the per-hash
+ * `useApiKey` route when the key is beyond the list page held. Pull-to-refresh
+ * refetches both (keys-models#7).
  *
  * Only the fields `PATCH /api/v1/keys/{hash}` accepts are editable here. The
  * update route is narrower than the create route — it has no `expires_at`,
  * `workspace_id` or `external`, and answers `400` to a body carrying one — so
  * the form is typed to the update body and cannot grow an unsavable control.
+ * Expiry is therefore shown read-only in the facts (keys-models#14).
+ *
+ * Key-domain form logic (reset options, display name, meter caption, capped
+ * check) lives in `components/keys/keyForm`, shared with the Keys tab
+ * (keys-models#16); this screen keeps only what is specific to it: the
+ * connected-key match, the unlisted-reset-cadence note, and the tri-state flag
+ * reading.
  */
 
 import { useQueryClient } from '@tanstack/react-query';
-import { router, Stack, useLocalSearchParams } from 'expo-router';
+import { router, Stack, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Linking, StyleSheet, Switch, TextInput, View } from 'react-native';
+import { Linking, View } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
 import { ManagementGate } from '../../components/ManagementGate';
+import {
+  capMeterCaption,
+  displayName,
+  isKeyCapped,
+  asResetChoice,
+  RESET_OPTIONS,
+  RESET_TO_API,
+} from '../../components/keys/keyForm';
 import {
   Button,
   Chip,
@@ -41,15 +67,18 @@ import {
   EmptyState,
   ErrorState,
   ListRow,
+  Notice,
   ProgressMeter,
+  RowGroup,
   Screen,
   Section,
   SectionHeader,
   Segmented,
   Sheet,
   SkeletonList,
-  Surface,
   Text,
+  TextField,
+  ToggleRow,
 } from '../../components/ui';
 import {
   deleteIsConverged,
@@ -62,67 +91,33 @@ import { summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
 import type { ApiError } from '../../lib/api/errors';
 import type { ApiKey, LimitReset } from '../../lib/api/schemas';
-import { formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
+import { expiryState, formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
 import { openRouterKeyUrl } from '../../lib/legal';
 import type { CredentialProfile } from '../../lib/storage/vault';
 import { useCan, useCredentialStore, useCredentialTier } from '../../state/credential';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
-import type { Theme } from '../../theme/tokens';
 
 /* --------------------------------------------------------------- helpers -- */
 
-const RESET_OPTIONS = [
-  { value: 'daily', label: 'Daily' },
-  { value: 'weekly', label: 'Weekly' },
-  { value: 'monthly', label: 'Monthly' },
-  { value: 'never', label: 'Never' },
-] as const;
-
 type ResetChoice = (typeof RESET_OPTIONS)[number]['value'];
 
-const RESET_TO_API: Record<ResetChoice, 'daily' | 'weekly' | 'monthly' | null> = {
-  daily: 'daily',
-  weekly: 'weekly',
-  monthly: 'monthly',
-  never: null,
-};
+const CAP_MODE_OPTIONS = [
+  { value: 'uncapped', label: 'No limit' },
+  { value: 'capped', label: 'Set a cap' },
+] as const;
 
 /**
- * Narrows the *read* side of `limit_reset` to the choices the form offers.
+ * The reported cadence, when it is one the selector cannot express.
  *
  * The wire type is an open string, so a cadence the app does not know about
  * ("yearly") must not be silently rendered as "Never" — that asserts a limit
- * policy the server never set. It maps to `never` for the *selector* and is
- * surfaced verbatim beside it as a read-only chip.
+ * policy the server never set. It maps to `never` for the *selector* (via
+ * `asResetChoice`) and is surfaced verbatim beside it as read-only text.
  */
-function asResetChoice(value: LimitReset): ResetChoice {
-  return value === 'daily' || value === 'weekly' || value === 'monthly' ? value : 'never';
-}
-
-/** The reported cadence, when it is one the selector cannot express. */
 function unlistedReset(value: LimitReset): string | null {
   if (value === null || value === undefined || value === '') return null;
   return value === 'daily' || value === 'weekly' || value === 'monthly' ? null : value;
-}
-
-function displayName(key: ApiKey): string {
-  return key.name?.trim() || key.label || 'Unnamed key';
-}
-
-/**
- * 0..1 of the cap consumed, or `null` for an uncapped key.
- *
- * The fields are picked explicitly rather than passing `key` wholesale:
- * `summarizeKeyUsage` was written against `GET /api/v1/key`, whose booleans are
- * `boolean | null`, while `ApiKey` is looser still.
- */
-function capUsed(key: ApiKey): number | null {
-  return summarizeKeyUsage({
-    usage: key.usage,
-    limit: key.limit,
-    limit_remaining: key.limit_remaining,
-  }).limitUsed;
 }
 
 /**
@@ -160,112 +155,29 @@ function onOff(value: boolean | null | undefined): string {
   return value ? 'On' : 'Off';
 }
 
-function inputChrome(theme: Theme) {
-  return {
-    minHeight: 48,
-    borderRadius: theme.radius.sm,
-    borderWidth: theme.hairline,
-    borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surfaceSunken,
-    paddingHorizontal: theme.spacing.md,
-    paddingVertical: theme.spacing.sm,
-    color: theme.colors.text,
-    fontSize: theme.type.body.fontSize,
-  } as const;
+/**
+ * The slice of the navigation prop the dirty guard uses. Typed structurally
+ * rather than via the generic `NavigationProp` because expo-router's
+ * `useNavigation` is unparameterised here and the guard only needs the
+ * `beforeRemove` listener pair.
+ *
+ * Why not `usePreventRemove`? It is not exported from the `expo-router` top
+ * level in SDK 57 (verified against its `build/exports.d.ts` — the hook lives
+ * in the vendored react-navigation core), so the guard is the documented
+ * `beforeRemove` equivalent: prevent the removal, present the confirmation,
+ * and dispatch the stored action once the user discards.
+ */
+interface BeforeRemoveEventLike {
+  preventDefault: () => void;
+  data: { action: unknown };
 }
 
-/* --------------------------------------------------------------- sheet -- */
-
-function Notice({
-  tone,
-  title,
-  body,
-}: {
-  tone: 'warning' | 'danger' | 'info';
-  title: string;
-  body: string;
-}) {
-  const theme = useTheme();
-  const color =
-    tone === 'warning'
-      ? theme.colors.warning
-      : tone === 'danger'
-        ? theme.colors.danger
-        : theme.colors.info;
-  return (
-    <Surface level="base" padding={theme.spacing.md} style={{ gap: theme.spacing.xs }}>
-      <View style={styles.noticeHeader}>
-        <Icon name={tone === 'info' ? 'info' : 'warning'} size={16} color={color} />
-        <Text variant="captionStrong" style={{ color, flexShrink: 1 }}>
-          {title}
-        </Text>
-      </View>
-      <Text variant="caption" tone="secondary">
-        {body}
-      </Text>
-    </Surface>
-  );
-}
-
-function Field({
-  label,
-  hint,
-  error,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  error?: string | null;
-  children: React.ReactNode;
-}) {
-  const theme = useTheme();
-  return (
-    <View style={{ gap: theme.spacing.xs }}>
-      <Text variant="overline" tone="tertiary">
-        {label}
-      </Text>
-      {children}
-      {error ? (
-        <Text variant="caption" tone="danger">
-          {error}
-        </Text>
-      ) : hint ? (
-        <Text variant="caption" tone="tertiary">
-          {hint}
-        </Text>
-      ) : null}
-    </View>
-  );
-}
-
-/** A hairline between stacked `ListRow`s, inset to the text column. */
-function RowDivider() {
-  const theme = useTheme();
-  return (
-    <View
-      accessibilityElementsHidden
-      importantForAccessibility="no-hide-descendants"
-      style={{
-        height: theme.hairline,
-        backgroundColor: theme.colors.separator,
-        marginLeft: theme.spacing.lg,
-      }}
-    />
-  );
-}
-
-/** Stacks rows in one Surface with hairline separation and no trailing rule. */
-function RowGroup({ children }: { children: React.ReactNode[] }) {
-  return (
-    <Surface>
-      {children.map((child, index) => (
-        <React.Fragment key={index}>
-          {child}
-          {index < children.length - 1 ? <RowDivider /> : null}
-        </React.Fragment>
-      ))}
-    </Surface>
-  );
+interface NavigationLike {
+  addListener?: (
+    event: 'beforeRemove',
+    handler: (event: BeforeRemoveEventLike) => void
+  ) => () => void;
+  dispatch?: (action: never) => void;
 }
 
 /* --------------------------------------------------------------- screen -- */
@@ -276,6 +188,8 @@ export default function KeyDetailScreen() {
   const canManage = useCan('keys.manage');
   const profile = useCredentialStore((s) => s.profile);
   const disconnect = useCredentialStore((s) => s.disconnect);
+  const isFocused = useIsFocused();
+  const navigation = useNavigation() as unknown as NavigationLike | null | undefined;
 
   const params = useLocalSearchParams<{ hash?: string | string[] }>();
   const hash = (Array.isArray(params.hash) ? params.hash[0] : params.hash) ?? '';
@@ -310,8 +224,14 @@ export default function KeyDetailScreen() {
   const [keyDisabled, setKeyDisabled] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastHashRef = useRef<string | null>(null);
+  // Dirty-guard bookkeeping: the removal action we prevented, and the
+  // allow-once flag that lets the confirmed dispatch through the same listener.
+  const pendingRemoveActionRef = useRef<unknown>(null);
+  const discardAllowedRef = useRef(false);
 
   // The "Saved" confirmation reverts itself. The timer is cleared before it is
   // re-armed, but nothing tore it down on unmount, so backing out of the screen
@@ -363,6 +283,43 @@ export default function KeyDetailScreen() {
     }
   }, [apiKey, dirty, syncForm]);
 
+  // Dirty guard (keys-models#15): while the form is dirty, intercept the
+  // removal (header back, swipe back, hardware back) and confirm the discard
+  // instead of silently losing cap edits. On Discard the stored action is
+  // dispatched once through the allow flag; on Keep editing the sheet closes
+  // and the user stays put. Subscribed only while dirty, so a clean screen
+  // navigates normally and a successful save (dirty flips false) disarms it.
+  useEffect(() => {
+    if (!dirty || !navigation?.addListener) return;
+    return navigation.addListener('beforeRemove', (event) => {
+      if (discardAllowedRef.current) {
+        discardAllowedRef.current = false;
+        pendingRemoveActionRef.current = null;
+        return;
+      }
+      event.preventDefault();
+      pendingRemoveActionRef.current = event.data?.action ?? null;
+      setConfirmingDiscard(true);
+    });
+  }, [dirty, navigation]);
+
+  const handleKeepEditing = useCallback(() => {
+    pendingRemoveActionRef.current = null;
+    setConfirmingDiscard(false);
+  }, []);
+
+  const handleDiscardConfirmed = useCallback(() => {
+    const action = pendingRemoveActionRef.current;
+    pendingRemoveActionRef.current = null;
+    discardAllowedRef.current = true;
+    setConfirmingDiscard(false);
+    if (action && navigation?.dispatch) {
+      navigation.dispatch(action as never);
+    } else {
+      router.back();
+    }
+  }, [navigation]);
+
   const canSave = dirty && !capError && !nameError && !updateKey.isPending;
 
   /**
@@ -406,6 +363,18 @@ export default function KeyDetailScreen() {
   const reportedReset = apiKey ? unlistedReset(apiKey.limit_reset) : null;
 
   /**
+   * Close the delete sheet — unless the DELETE is in flight. While pending the
+   * sheet is non-dismissible (scrim, X and hardware back all funnel here), and
+   * the in-sheet Keep button goes through the same guard, so there is no path
+   * that drops the sheet and then pops the stack from under the user when the
+   * mutation lands (keys-models#5).
+   */
+  const handleCloseDelete = useCallback(() => {
+    if (deleteKey.isPending) return;
+    setConfirmingDelete(false);
+  }, [deleteKey.isPending]);
+
+  /**
    * Everything that must happen once the account no longer holds this key.
    *
    * Shared by the success path and the converged-404 path rather than
@@ -428,8 +397,15 @@ export default function KeyDetailScreen() {
       await disconnect();
       queryClient.clear();
     }
-    router.back();
-  }, [connected, disconnect, queryClient]);
+    // The delete has landed; any unsaved edits die with the key, so the dirty
+    // guard must not intercept this one removal.
+    discardAllowedRef.current = true;
+    // Pop only if this screen is still on top. The mutation can outlive the
+    // sheet if the user backed out of it (the sheet now prevents that while
+    // pending, but focus is still the authority — never pop whatever screen
+    // the user has since navigated to).
+    if (isFocused) router.back();
+  }, [connected, disconnect, isFocused, queryClient]);
 
   const handleConfirmDelete = useCallback(() => {
     if (!apiKey?.hash || deleteKey.isPending) return;
@@ -531,30 +507,62 @@ export default function KeyDetailScreen() {
     );
   }
 
-  const used = capUsed(apiKey);
-  const uncapped = apiKey.limit === null;
+  // Every displayed figure comes from the pure summary — no client-side cost
+  // arithmetic. `limitUsed` is the windowed fraction the meter renders;
+  // `capMeterCaption` (shared with the Keys tab) words the same two numbers
+  // both screens show.
+  const keySummary = summarizeKeyUsage({
+    usage: apiKey.usage,
+    limit: apiKey.limit,
+    limit_remaining: apiKey.limit_remaining,
+  });
+  const used = keySummary.limitUsed;
+  const uncapped = !isKeyCapped(apiKey);
   const isDisabledKey = apiKey.disabled === true;
   const saveError = updateKey.error ? (updateKey.error as ApiError) : null;
   const deleteError = deleteKey.error ? (deleteKey.error as ApiError) : null;
 
+  // Read-only expiry (keys-models#14): the PATCH route rejects expiry edits,
+  // so this is a fact with a tone, never a control. Warning only when the
+  // expiry is past or inside 30 days — a permanent-looking key must not read
+  // identical to one about to die.
+  const expiry = expiryState(apiKey.expires_at);
+
+  // BYOK windows, shown only for a key that actually spends through BYOK —
+  // a wall of $0.00 BYOK rows on every other key reconciles nothing.
+  const byokWindows = [
+    { title: 'BYOK total', subtitle: 'Since the key was created', value: apiKey.byok_usage },
+    { title: 'BYOK today', subtitle: 'Current UTC day', value: apiKey.byok_usage_daily },
+    { title: 'BYOK this week', subtitle: 'Current week', value: apiKey.byok_usage_weekly },
+    { title: 'BYOK this month', subtitle: 'Current month', value: apiKey.byok_usage_monthly },
+  ].filter((row) => (row.value ?? 0) > 0);
+
   return (
     <Screen
       testID="key-detail-screen"
-      onRefresh={() => void query.refetch()}
-      refreshing={query.isRefetching && !query.isPending}
+      onRefresh={() => {
+        // Refresh everything this screen renders from (keys-models#7): the
+        // list, plus the per-hash detail when the record came from there. A
+        // refresh that skips the query actually on screen spins and changes
+        // nothing.
+        const tasks: Promise<unknown>[] = [query.refetch()];
+        if (listed === null) tasks.push(detail.refetch());
+        void Promise.all(tasks);
+      }}
+      refreshing={query.isRefetching || detail.isRefetching}
     >
       <Stack.Screen options={{ title: displayName(apiKey) }} />
 
-      {/* ------------------------------------------------------------ state */}
+      {/* ------------------------------------------------------ status strip */}
       <View style={{ gap: theme.spacing.sm }}>
-        <View style={styles.chipRow}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: theme.spacing.sm }}>
           {isDisabledKey ? (
             <Chip label="Disabled" tone="danger" />
           ) : (
             <Chip label="Active" tone="success" />
           )}
           {uncapped ? (
-            <Chip label="No spend cap" tone="warning" />
+            <Chip label="No spend cap" tone="neutral" />
           ) : (
             <Chip label={`${formatMoney(apiKey.limit)} cap`} tone="neutral" />
           )}
@@ -564,12 +572,42 @@ export default function KeyDetailScreen() {
         <Text variant="caption" tone="tertiary" tabular numberOfLines={1}>
           {apiKey.label ?? 'No label returned'}
         </Text>
+
+        <View style={{ gap: theme.spacing.xs }}>
+          <ProgressMeter
+            value={used}
+            tone={consumptionTone(used)}
+            caption={capMeterCaption(keySummary)}
+            height={8}
+          />
+          <Text variant="caption" tone="tertiary" tabular>
+            {uncapped
+              ? `${formatMoney(apiKey.usage)} spent, no ceiling`
+              : `${formatPercent(used)} of the cap used · ${formatMoney(apiKey.limit_remaining)} remaining`}
+          </Text>
+        </View>
+
         <Text variant="caption" tone="tertiary">
           {formatLastUpdated(query.dataUpdatedAt)}
         </Text>
       </View>
 
-      {isDisabledKey ? (
+      {/* At most one notice (keys-models#4): connected outranks uncapped
+          outranks disabled; the losers are carried by their chips above, so
+          alarm colour is spent once, on the fact that matters most. */}
+      {connected ? (
+        <Notice
+          tone="info"
+          title="This is the key this app is connected with"
+          body="Deleting it signs the app out. Every screen that needs a Management key stops loading until a new key is entered."
+        />
+      ) : uncapped ? (
+        <Notice
+          tone="warning"
+          title="This key has no spend cap"
+          body="OpenRouter will keep serving requests for it until the account balance runs out. An uncapped key has the largest blast radius on the account — set a cap and a reset period below if this key is not otherwise bounded."
+        />
+      ) : isDisabledKey ? (
         <Notice
           tone="warning"
           title="This key is disabled"
@@ -577,46 +615,115 @@ export default function KeyDetailScreen() {
         />
       ) : null}
 
-      {uncapped ? (
-        <Notice
-          tone="warning"
-          title="This key has no spend cap"
-          body="OpenRouter will keep serving requests for it until the account balance runs out. An uncapped key has the largest blast radius on the account — set a cap and a reset period below if this key is not otherwise bounded."
+      {/* ------------------------------------------------------------- edit */}
+      <Section gap={theme.spacing.md}>
+        <SectionHeader
+          title="Edit"
+          action={
+            dirty ? (
+              <Text variant="captionStrong" tone="warning">
+                Unsaved changes
+              </Text>
+            ) : undefined
+          }
         />
-      ) : null}
 
-      {connected ? (
-        <Notice
-          tone="info"
-          title="This is the key this app is connected with"
-          body="Deleting it signs the app out. Every screen that needs a Management key stops loading until a new key is entered."
+        <TextField
+          label="Name"
+          accessibilityLabel="Key name"
+          value={name}
+          onChangeText={setName}
+          placeholder="Name"
+          error={nameError}
         />
-      ) : null}
 
-      {/* ------------------------------------------------------------ usage */}
-      <Section gap={theme.spacing.sm}>
-        <SectionHeader title="Spend" />
-        <Surface>
-          <View style={[styles.meterBlock, { padding: theme.spacing.lg, gap: theme.spacing.sm }]}>
-            <ProgressMeter
-              value={used}
-              tone={consumptionTone(used)}
-              caption={
-                uncapped
-                  ? 'Uncapped'
-                  : `${formatMoney(apiKey.usage)} of ${formatMoney(apiKey.limit)}`
-              }
-              height={8}
-            />
-            <Text variant="caption" tone="tertiary" tabular>
-              {uncapped
-                ? `${formatMoney(apiKey.usage)} spent, no ceiling`
-                : `${formatPercent(used)} of the cap used · ${formatMoney(apiKey.limit_remaining)} remaining`}
+        <View style={{ gap: theme.spacing.xs }}>
+          <Text variant="overline" tone="tertiary">
+            Spend cap
+          </Text>
+          <Segmented
+            options={CAP_MODE_OPTIONS}
+            value={capMode}
+            onChange={setCapMode}
+            accessibilityLabel="Spend cap"
+          />
+          {capMode === 'uncapped' ? (
+            <Text variant="caption" tone="warning">
+              No limit — this key can spend the entire balance.
             </Text>
+          ) : null}
+        </View>
+
+        {capMode === 'capped' ? (
+          <TextField
+            label="Cap amount"
+            accessibilityLabel="Spend cap in US dollars"
+            leading={
+              <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
+                $
+              </Text>
+            }
+            value={capText}
+            onChangeText={setCapText}
+            placeholder="e.g. 25"
+            keyboardType="decimal-pad"
+            error={capError}
+            hint="OpenRouter rejects requests once the cap is reached, until the reset period refills it."
+          />
+        ) : null}
+
+        {capMode === 'capped' ? (
+          <View style={{ gap: theme.spacing.xs }}>
+            <Text variant="overline" tone="tertiary">
+              Reset period
+            </Text>
+            <Segmented
+              options={RESET_OPTIONS}
+              value={reset}
+              onChange={setReset}
+              accessibilityLabel="Cap reset period"
+            />
+            <Text variant="caption" tone="tertiary">
+              How often the cap refills to its full amount.
+            </Text>
+            {reportedReset ? (
+              // The server reports a cadence the picker cannot express. Say so
+              // rather than letting the selector's "Never" stand in for it.
+              <Text variant="caption" tone="warning">
+                {`OpenRouter reports this cap as resetting ${reportedReset}. The options above cannot express that, so saving will set it to no reset period.`}
+              </Text>
+            ) : null}
           </View>
-        </Surface>
+        ) : null}
+
+        <ToggleRow
+          label="Disabled"
+          detail="Rejects every request made with this key, without deleting it. Reversible."
+          value={keyDisabled}
+          onToggle={setKeyDisabled}
+          tone="danger"
+          inset
+        />
+
+        {saveError ? <ErrorState error={saveError} compact /> : null}
+
+        <Button
+          label="Save changes"
+          block
+          onPress={handleSave}
+          disabled={!canSave}
+          loading={updateKey.isPending}
+          accessibilityHint="Applies the name, spend cap, reset period and disabled state to this key"
+        />
+
+        {savedAt ? (
+          <Text variant="caption" tone="success" center accessibilityLiveRegion="polite">
+            Saved. OpenRouter applied the change to this key.
+          </Text>
+        ) : null}
       </Section>
 
+      {/* ------------------------------------------------------------ facts */}
       <Section gap={theme.spacing.sm}>
         <SectionHeader title="Usage by window" />
         <RowGroup>
@@ -640,24 +747,29 @@ export default function KeyDetailScreen() {
             subtitle="Current month"
             value={formatMoney(apiKey.usage_monthly)}
           />
+          {byokWindows.map((row) => (
+            <ListRow
+              key={row.title}
+              title={row.title}
+              subtitle={row.subtitle}
+              value={formatMoney(row.value ?? 0)}
+            />
+          ))}
         </RowGroup>
       </Section>
 
-      {/* ------------------------------------------------------------ state */}
+      {/* Facts only — nothing here restates the editable form above. Name,
+          status and label used to be duplicated here in read-only form
+          (keys-models#4); the strip carries the label, the chips carry the
+          status, and the form carries the name. */}
       <Section gap={theme.spacing.sm}>
         <SectionHeader title="Key" />
         <RowGroup>
-          <ListRow title="Name" value={displayName(apiKey)} />
-          <ListRow
-            title="Label"
-            subtitle="The redacted form, as OpenRouter returns it"
-            value={apiKey.label ?? '—'}
-          />
           <ListRow title="Type" value={keyTypeLabel(apiKey)} />
           <ListRow
-            title="Status"
-            value={isDisabledKey ? 'Disabled' : 'Active'}
-            valueTone={isDisabledKey ? 'danger' : 'success'}
+            title="Expiry"
+            value={apiKey.expires_at ? formatTimestamp(apiKey.expires_at) : 'No expiry'}
+            valueTone={expiry === 'expired' || expiry === 'soon' ? 'warning' : 'secondary'}
           />
           <ListRow
             title="Include BYOK spend in this cap"
@@ -682,119 +794,6 @@ export default function KeyDetailScreen() {
         </RowGroup>
       </Section>
 
-      {/* ------------------------------------------------------------- edit */}
-      <Section gap={theme.spacing.md}>
-        <SectionHeader title="Edit" />
-
-        <Field label="Name" error={nameError}>
-          <TextInput
-            value={name}
-            onChangeText={setName}
-            placeholder="Name"
-            placeholderTextColor={theme.colors.textTertiary}
-            autoCapitalize="words"
-            autoCorrect={false}
-            accessibilityLabel="Key name"
-            style={inputChrome(theme)}
-          />
-        </Field>
-
-        <Field
-          label="Spend cap"
-          hint="OpenRouter rejects requests once the cap is reached, until the reset period refills it."
-          error={capError}
-        >
-          <View style={styles.sheetActions}>
-            <Button
-              label="No limit"
-              variant={capMode === 'uncapped' ? 'primary' : 'secondary'}
-              onPress={() => setCapMode('uncapped')}
-              style={styles.sheetButton}
-              accessibilityHint="Removes the spend cap; this key can spend the whole balance"
-            />
-            <Button
-              label="Set a cap"
-              variant={capMode === 'capped' ? 'primary' : 'secondary'}
-              onPress={() => setCapMode('capped')}
-              style={styles.sheetButton}
-            />
-          </View>
-          {capMode === 'capped' ? (
-            <View style={styles.moneyRow}>
-              <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
-                $
-              </Text>
-              <TextInput
-                value={capText}
-                onChangeText={setCapText}
-                placeholder="e.g. 25"
-                placeholderTextColor={theme.colors.textTertiary}
-                keyboardType="decimal-pad"
-                inputMode="decimal"
-                autoCapitalize="none"
-                autoCorrect={false}
-                accessibilityLabel="Spend cap in US dollars"
-                accessibilityHint="The maximum this key can spend before requests are rejected"
-                style={[inputChrome(theme), styles.moneyInput]}
-              />
-            </View>
-          ) : null}
-        </Field>
-
-        {capMode === 'capped' ? (
-          <Field label="Reset period" hint="How often the cap refills to its full amount.">
-            <Segmented
-              options={RESET_OPTIONS}
-              value={reset}
-              onChange={setReset}
-              accessibilityLabel="Cap reset period"
-            />
-            {reportedReset ? (
-              // The server reports a cadence the picker cannot express. Say so
-              // rather than letting the selector's "Never" stand in for it.
-              <Text variant="caption" tone="warning" style={{ marginTop: 6 }}>
-                {`OpenRouter reports this cap as resetting ${reportedReset}. The options above cannot express that, so saving will set it to no reset period.`}
-              </Text>
-            ) : null}
-          </Field>
-        ) : null}
-
-        <View style={styles.toggleRow}>
-          <View style={styles.toggleText}>
-            <Text variant="bodyStrong">Disabled</Text>
-            <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-              Rejects every request made with this key, without deleting it. Reversible.
-            </Text>
-          </View>
-          <Switch
-            value={keyDisabled}
-            onValueChange={setKeyDisabled}
-            accessibilityLabel="Disable this key"
-            accessibilityHint="When on, every request using this key is rejected"
-            trackColor={{ false: theme.colors.track, true: theme.colors.danger }}
-            thumbColor={theme.colors.surfaceElevated}
-            ios_backgroundColor={theme.colors.track}
-          />
-        </View>
-
-        {saveError ? <ErrorState error={saveError} compact /> : null}
-
-        <Button
-          label="Save changes"
-          block
-          onPress={handleSave}
-          disabled={!canSave}
-          loading={updateKey.isPending}
-          accessibilityHint="Applies the name, spend cap, reset period and disabled state to this key"
-        />
-
-        {savedAt ? (
-          <Text variant="caption" tone="success" center accessibilityLiveRegion="polite">
-            Saved. OpenRouter applied the change to this key.
-          </Text>
-        ) : null}
-      </Section>
-
       {/* ---------------------------------------------------------- danger -- */}
       <Section gap={theme.spacing.sm}>
         <SectionHeader title="Danger zone" />
@@ -814,6 +813,7 @@ export default function KeyDetailScreen() {
           onPress={() => {
             // A failure from the last attempt is not evidence about this one.
             deleteKey.reset();
+            setDeleteAcknowledged(false);
             setConfirmingDelete(true);
           }}
           accessibilityHint="Opens a confirmation before permanently deleting this key"
@@ -830,7 +830,10 @@ export default function KeyDetailScreen() {
 
       <Sheet
         visible={confirmingDelete}
-        onRequestClose={() => setConfirmingDelete(false)}
+        testID="delete-key-sheet"
+        onRequestClose={handleCloseDelete}
+        onBackRequest={handleCloseDelete}
+        dismissible={!deleteKey.isPending}
         title={`Delete ${displayName(apiKey)}?`}
         subtitle="This cannot be undone"
       >
@@ -840,11 +843,22 @@ export default function KeyDetailScreen() {
           body="The key is invalid the moment OpenRouter accepts the deletion. Any app, script, CI job or server still holding it gets 401 Unauthorized on its next request and must be given a new key."
         />
         {connected ? (
-          <Notice
-            tone="danger"
-            title="This is the key this app is connected with"
-            body="Deleting it signs this app out immediately. Screens that need a Management key will stop loading until you connect a new one."
-          />
+          <>
+            <Notice
+              tone="danger"
+              title="This is the key this app is connected with"
+              body="Deleting it signs this app out immediately. Screens that need a Management key will stop loading until you connect a new one."
+            />
+            {/* Scaled friction for the sign-out case (keys-models#6): the
+                acknowledgement must be switched on before Delete enables. */}
+            <ToggleRow
+              label="I understand deleting this key signs the app out"
+              value={deleteAcknowledged}
+              onToggle={setDeleteAcknowledged}
+              tone="danger"
+              inset
+            />
+          </>
         ) : null}
         <Text variant="caption" tone="secondary">
           This key has spent {formatMoney(apiKey.usage)} since it was created on{' '}
@@ -855,43 +869,54 @@ export default function KeyDetailScreen() {
             rendered behind the modal was invisible, so a failed delete looked
             like a button that did nothing. */}
         {deleteError ? <ErrorState error={deleteError} compact /> : null}
-        <View style={styles.sheetActions}>
+        {/* Stacked, safe action first and full-width (keys-models#6): the
+            destructive confirm reads stronger than the way out — solid danger
+            fill against the neutral Keep — instead of two equal buttons where
+            the filled one was the safe choice. Keep is disabled (and the sheet
+            non-dismissible) while the DELETE is in flight. */}
+        <View style={{ gap: theme.spacing.sm }}>
           <Button
             label="Keep the key"
             variant="secondary"
-            onPress={() => setConfirmingDelete(false)}
-            style={styles.sheetButton}
+            block
+            disabled={deleteKey.isPending}
+            onPress={handleCloseDelete}
           />
           <Button
             label="Delete permanently"
             variant="destructive"
+            filledDanger
+            block
+            disabled={connected && !deleteAcknowledged}
             onPress={handleConfirmDelete}
             loading={deleteKey.isPending}
-            style={styles.sheetButton}
             accessibilityHint="Permanently deletes this key. This cannot be undone."
+          />
+        </View>
+      </Sheet>
+
+      <Sheet
+        visible={confirmingDiscard}
+        testID="discard-changes-sheet"
+        onRequestClose={handleKeepEditing}
+        title="Discard changes to this key?"
+        subtitle="Your edits have not been saved"
+      >
+        <Text variant="body" tone="secondary">
+          The name, spend cap, reset period and disabled state on this screen will return to their
+          saved values.
+        </Text>
+        <View style={{ gap: theme.spacing.sm }}>
+          <Button label="Keep editing" variant="secondary" block onPress={handleKeepEditing} />
+          <Button
+            label="Discard changes"
+            variant="destructive"
+            filledDanger
+            block
+            onPress={handleDiscardConfirmed}
           />
         </View>
       </Sheet>
     </Screen>
   );
 }
-
-const styles = StyleSheet.create({
-  chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  meterBlock: { width: '100%' },
-  toggleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  toggleText: { flex: 1 },
-  noticeHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  // `flexWrap` plus an explicit basis (rather than `flex: 1`, whose basis is
-  // 0% and therefore never wraps) so a long destructive label gets a
-  // full-width button on a 320pt phone instead of an ellipsised one.
-  sheetActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
-  sheetButton: { flexGrow: 1, flexShrink: 1, flexBasis: 132 },
-  moneyRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  moneyInput: { flex: 1, fontVariant: ['tabular-nums'] },
-});

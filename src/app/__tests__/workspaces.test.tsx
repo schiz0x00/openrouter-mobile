@@ -271,7 +271,7 @@ describe('a failed removal', () => {
 describe('a regular key', () => {
   it('sees the gate instead of a 403', async () => {
     const result = await renderScreen(<WorkspacesScreen />, { tier: 'regular' });
-    await waitFor(() => expect(result.getByText('Requires a Management key')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Workspaces need a Management key')).toBeTruthy());
     expect(mockedOpenrouter.fetchWorkspaces).not.toHaveBeenCalled();
   });
 });

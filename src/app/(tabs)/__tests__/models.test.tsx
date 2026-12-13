@@ -14,13 +14,22 @@
  * An empty *answer* from the route is a third state and gets its own copy
  * rather than borrowing the search wording plus a button that clears a filter
  * nobody applied.
+ *
+ * The Wave-2 contracts pinned below: whitespace-AND search over name/id/
+ * vendor/modalities/parameters, the free-only filter, scroll-to-top on sort
+ * and search clear/submit, the unit stated once (not per row), trimmed price
+ * formatting, vendor-only subtitles when the context is unknown, one
+ * provider-icons subscription for the whole list, and the debounced
+ * result-count announcement.
  */
 
 import { fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
+import { AccessibilityInfo, FlatList } from 'react-native';
 
 import ModelsScreen from '../models';
 import { ApiError } from '../../../lib/api/errors';
+import { useProviderIcons } from '../../../hooks/queries';
 import {
   givenApi,
   givenApiFailure,
@@ -28,6 +37,19 @@ import {
   resetApi,
   waitFor,
 } from '../../../testing/screen';
+
+// Wrap the real hook in a counting mock: the screen must subscribe to the
+// provider icons itself exactly once per render and hand the map to every
+// row, never letting each VendorLogo subscribe on its own (performance#6).
+// `requireActual` keeps every other query hook (`useModels` included) real.
+jest.mock('../../../hooks/queries', () => {
+  const actual = jest.requireActual(
+    '../../../hooks/queries'
+  ) as typeof import('../../../hooks/queries');
+  return { ...actual, useProviderIcons: jest.fn(actual.useProviderIcons) };
+});
+
+const mockedUseProviderIcons = useProviderIcons as jest.MockedFunction<typeof useProviderIcons>;
 
 const MODEL = {
   id: 'openai/gpt-4o',
@@ -37,6 +59,43 @@ const MODEL = {
   context_length: 128_000,
   pricing: { prompt: 0.0000025, completion: 0.00001 },
 };
+
+const VISION_FREE = {
+  id: 'acme/vision-1:free',
+  canonical_slug: 'acme/vision-1:free',
+  name: 'Vision One Free',
+  created: 1_700_000_100,
+  context_length: 32_000,
+  pricing: { prompt: 0, completion: 0 },
+  architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
+  supported_parameters: ['tools'],
+};
+
+const VISION_PRO = {
+  id: 'acme/vision-pro',
+  canonical_slug: 'acme/vision-pro',
+  name: 'Vision Pro',
+  created: 1_700_000_200,
+  // No context window reported: the row must degrade to a vendor-only
+  // subtitle instead of the dead-end "context unknown".
+  context_length: null,
+  pricing: { prompt: 0.000003, completion: 0.000015 },
+  architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
+  supported_parameters: ['tools'],
+};
+
+const TEXT_ONLY = {
+  id: 'acme/text-1',
+  canonical_slug: 'acme/text-1',
+  name: 'Text One',
+  created: 1_700_000_300,
+  context_length: 8_000,
+  pricing: { prompt: 0.000001, completion: 0.000002 },
+  architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+  supported_parameters: [],
+};
+
+const CATALOG = [MODEL, VISION_FREE, VISION_PRO, TEXT_ONLY];
 
 beforeEach(() => {
   resetApi();
@@ -85,5 +144,184 @@ describe('a search that matched nothing', () => {
     // empty state up: the fix the empty state offers has to work.
     await fireEvent.press(result.getByText('Clear search'));
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+  });
+});
+
+describe('catalog search', () => {
+  it('matches every whitespace token (AND), across capability fields', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    // "vision" alone is a name substring; "image" exists only in the
+    // modalities and "tools" only in supported_parameters. AND semantics
+    // over all of them leaves exactly the two vision-capable models.
+    await userEvent.type(await result.findByTestId('models-search'), 'image tools');
+
+    await waitFor(() => expect(result.getByText('Vision Pro')).toBeTruthy());
+    expect(result.getByText('Vision One Free')).toBeTruthy();
+    expect(result.queryByText('Text One')).toBeNull();
+    expect(result.queryByText('GPT-4o')).toBeNull();
+    expect(result.getByText(/2 of 4 models match/)).toBeTruthy();
+  });
+
+  it('matches multi-word queries against the id, not only as one substring', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    // "gpt 4o" is not a substring of "GPT-4o" or "openai/gpt-4o"; tokenised
+    // AND matching is what makes it findable.
+    await userEvent.type(await result.findByTestId('models-search'), 'gpt 4o');
+
+    await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+    expect(result.queryByText('Vision Pro')).toBeNull();
+    expect(result.getByText(/1 of 4 models match/)).toBeTruthy();
+  });
+});
+
+describe('free only', () => {
+  it('narrows the catalog to :free variants and back', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    await fireEvent.press(result.getByLabelText('Free only'));
+
+    await waitFor(() => expect(result.getByText('Vision One Free')).toBeTruthy());
+    expect(result.queryByText('GPT-4o')).toBeNull();
+    expect(result.queryByText('Vision Pro')).toBeNull();
+    expect(result.getByText(/1 of 4 models match/)).toBeTruthy();
+
+    await fireEvent.press(result.getByLabelText('Free only'));
+
+    await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+    expect(result.getByText(/4 models in the catalog/)).toBeTruthy();
+  });
+});
+
+describe('scrolling back to the top', () => {
+  // The list ref is internal to the screen, so the scroll contract is pinned
+  // at the prototype its ref points through: a sort change, a search clear
+  // and a search submit must each call it with the top offset, unanimated.
+  const prototype = FlatList.prototype as unknown as {
+    scrollToOffset: (params: { offset: number; animated?: boolean }) => void;
+  };
+  let scrollSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    scrollSpy = jest.spyOn(prototype, 'scrollToOffset').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    scrollSpy.mockRestore();
+  });
+
+  it('scrolls to the top when the sort changes', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    scrollSpy.mockClear();
+
+    await fireEvent.press(result.getByLabelText('Price'));
+
+    expect(scrollSpy).toHaveBeenCalledWith({ offset: 0, animated: false });
+  });
+
+  it('scrolls to the top when the search is cleared', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    await userEvent.type(await result.findByTestId('models-search'), 'gpt');
+    await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+    scrollSpy.mockClear();
+
+    await fireEvent.press(result.getByLabelText('Clear search'));
+
+    expect(scrollSpy).toHaveBeenCalledWith({ offset: 0, animated: false });
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+  });
+
+  it('scrolls to the top when the search is submitted', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    scrollSpy.mockClear();
+
+    await fireEvent(result.getByTestId('models-search'), 'submitEditing', {
+      nativeEvent: { text: '' },
+    });
+
+    expect(scrollSpy).toHaveBeenCalledWith({ offset: 0, animated: false });
+  });
+});
+
+describe('rows', () => {
+  it('states the price unit once, in the column header — never per row', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+
+    // Exactly one "per 1M tokens" in the whole tree: the section header.
+    expect(result.getAllByText(/per 1M tokens/i)).toHaveLength(1);
+    // Rates are trimmed (`$2.5 / $10`), not banded account money
+    // (`$2.50 / $10.00`) — visual#45.
+    expect(result.getByText('$2.5 / $10')).toBeTruthy();
+  });
+
+  it('shows a vendor-only subtitle when the context window is unknown', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('Vision Pro')).toBeTruthy());
+
+    expect(result.queryByText(/context unknown/)).toBeNull();
+    // Vision Pro reports no context_length: its subtitle is the vendor alone.
+    expect(result.getByText('acme')).toBeTruthy();
+    // A known window still earns its place beside the vendor.
+    expect(result.getByText(/128K context/)).toBeTruthy();
+  });
+});
+
+describe('provider icons', () => {
+  it('subscribes once per screen render, not once per row', async () => {
+    const many = Array.from({ length: 6 }, (_, i) => ({
+      ...MODEL,
+      id: `acme/model-${i}`,
+      canonical_slug: `acme/model-${i}`,
+      name: `Model ${i}`,
+    }));
+    givenApi({ fetchModels: many });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/6 models in the catalog/)).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Model 5')).toBeTruthy());
+
+    // The screen renders a handful of times while its two queries settle;
+    // per-row subscription would multiply that by six rows. Fewer calls
+    // than rows is the separation the hoist exists for.
+    const calls = mockedUseProviderIcons.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+    expect(calls).toBeLessThan(many.length);
+  });
+});
+
+describe('result-count announcement', () => {
+  it('announces the settled count after a typing pause', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchModels: CATALOG });
+      const result = await renderScreen(<ModelsScreen />);
+      await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+      await userEvent.type(await result.findByTestId('models-search'), 'vision');
+
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('2 of 4 models match'), {
+        timeout: 3000,
+      });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

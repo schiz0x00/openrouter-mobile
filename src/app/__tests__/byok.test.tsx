@@ -151,6 +151,8 @@ describe('a regular key', () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
     const result = await renderScreen(<ByokScreen />, { tier: 'regular' });
 
-    await waitFor(() => expect(result.getByText('Requires a Management key')).toBeTruthy());
+    await waitFor(() =>
+      expect(result.getByText('Bring-your-own-key needs a Management key')).toBeTruthy()
+    );
   });
 });

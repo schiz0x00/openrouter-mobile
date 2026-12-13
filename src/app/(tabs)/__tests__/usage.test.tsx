@@ -20,6 +20,7 @@ import React from 'react';
 
 import UsageScreen from '@/app/(tabs)/usage';
 import { ApiError } from '@/lib/api/errors';
+import { useAnalyticsRangeStore } from '@/state/analyticsRange';
 import { givenApi, mockedOpenrouter, renderScreen, resetApi, waitFor } from '@/testing/screen';
 
 /** Every `/analytics/query` body the screen has sent, in order. */
@@ -65,8 +66,49 @@ const emptyResponse = () => ({
   data: { data: [], metadata: { query_time_ms: 1, row_count: 0, truncated: false } },
 });
 
+/**
+ * Answers each analytics query by the dimension it was asked for, so a test
+ * can stage a trend, a model ranking, a provider ranking and a per-key
+ * ranking with different row sets behind one mock.
+ */
+function givenRowsByDimension(
+  rowsByDimension: Record<string, Record<string, unknown>[]>,
+  trendRows: Record<string, unknown>[] = []
+) {
+  (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+    async (body: { dimensions?: string[]; timeRange?: { start: string } }) => {
+      if (!body.dimensions) {
+        return {
+          data: {
+            data: trendRows.map((row) => ({ date__day: body.timeRange!.start, ...row })),
+            metadata: { query_time_ms: 1, row_count: trendRows.length, truncated: false },
+          },
+        };
+      }
+      const rows = rowsByDimension[body.dimensions[0] ?? ''] ?? [];
+      return {
+        data: {
+          data: rows,
+          metadata: { query_time_ms: 1, row_count: rows.length, truncated: false },
+        },
+      };
+    }
+  );
+}
+
+/** The visible text of every rendered node matching `pattern`, in tree order. */
+function textsOf(pattern: RegExp): string[] {
+  return screen
+    .getAllByText(pattern)
+    .map((node) => node.props.children as string)
+    .filter((child): child is string => typeof child === 'string');
+}
+
 beforeEach(() => {
   resetApi();
+  // The range lives in a module-level store now, so a test that widens it
+  // would otherwise leak its window into the next test's render.
+  useAnalyticsRangeStore.setState({ overviewRange: '7d', usageRange: '30d' });
   givenApi({
     queryAnalytics: emptyResponse(),
     fetchAnalyticsMeta: {
@@ -160,6 +202,11 @@ describe('the empty verdict is a claim about the data, not about the request', (
 
     await waitFor(() => expect(screen.getByText('No spend recorded in this period.')).toBeTruthy());
     expect(screen.queryByText('No requests in this period.')).toBeNull();
+    // The money hero is demoted: one honest caption, and the requests that
+    // actually happened promoted into the display slot beside it — not a
+    // 40pt "$0.00" over small print.
+    expect(screen.getByText('All usage free in this window')).toBeTruthy();
+    expect(screen.getAllByText('5').length).toBeGreaterThan(0);
   });
 
   it('reports a failed read as a failure, not as a measurement of nothing', async () => {
@@ -207,7 +254,200 @@ describe('the empty verdict is a claim about the data, not about the request', (
     await fireEvent.press(await screen.findByText('Latency'));
 
     await waitFor(() => expect(screen.getByLabelText(/^Latency: —,/)).toBeTruthy());
-    expect(screen.getByText(/no request counts reported/)).toBeTruthy();
+    expect(screen.getByText(/No request counts reported/)).toBeTruthy();
+  });
+});
+
+describe('the screen header', () => {
+  it('opens with a header-role title and exactly one freshness line', async () => {
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByLabelText(/Show absolute time/)).toBeTruthy());
+    const title = screen.getByText('Usage');
+    expect(title.props.accessibilityRole).toBe('header');
+    // One freshness timestamp on the whole screen — the hero used to print
+    // a second one from a different query, beside bucket jargon.
+    expect(screen.getAllByLabelText(/Show absolute time/)).toHaveLength(1);
+    expect(screen.queryByText(/buckets/)).toBeNull();
+    expect(screen.queryByText(/total across/)).toBeNull();
+  });
+
+  it('renders no per-request card before the series has answered', async () => {
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('No spend data in this range')).toBeTruthy());
+    expect(screen.queryByText('Per-request shape')).toBeNull();
+  });
+});
+
+describe('zero-spend rankings', () => {
+  it('orders by tokens/requests, names the metric, and shows no 0% share', async () => {
+    // Insertion order is deliberately wrong: at an all-$0 grand total the
+    // old sort left "4 req" sitting above 26,389 requests.
+    const modelRows = [
+      { model: 'vendor0/model-0', total_usage: 0, request_count: 9, tokens_prompt: 100 },
+      { model: 'vendor9/model-9', total_usage: 0, request_count: 1, tokens_prompt: 90_000 },
+      { model: 'vendor3/model-3', total_usage: 0, request_count: 2, tokens_prompt: 30_000 },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        model: `filler${i}/model-f${i}`,
+        total_usage: 0,
+        request_count: 1,
+        tokens_prompt: 10 + i,
+      })),
+    ];
+    givenRowsByDimension(
+      {
+        model: modelRows,
+        provider: [
+          { provider: 'SmallProvider', total_usage: 0, request_count: 2, tokens_prompt: 10 },
+          { provider: 'ScaleDown', total_usage: 0, request_count: 300, tokens_prompt: 5_000 },
+        ],
+        api_key_id: [
+          { api_key_id: 'key-small', total_usage: 0, request_count: 4 },
+          { api_key_id: 'key-big', total_usage: 0, request_count: 26_389 },
+        ],
+      },
+      [{ total_usage: 0, request_count: 26_393, tokens_prompt: 5_110_000, tokens_completion: 0 }]
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByText('Spend by model — all $0, ranked by tokens')).toBeTruthy()
+    );
+    expect(screen.getByText('Spend by provider — all $0, ranked by tokens')).toBeTruthy();
+    expect(screen.getByText('Spend by API key — all $0, ranked by requests')).toBeTruthy();
+
+    const modelOrder = textsOf(/\/model-[\df]+\b/);
+    expect(modelOrder[0]).toContain('model-9');
+    expect(modelOrder[1]).toContain('model-3');
+
+    const providerOrder = textsOf(/Provider|ScaleDown/);
+    expect(providerOrder.indexOf('ScaleDown')).toBeLessThan(providerOrder.indexOf('SmallProvider'));
+
+    const keyOrder = textsOf(/key-(big|small)/);
+    expect(keyOrder[0]).toBe('key-big');
+
+    // No "$0.00 0%" wall: shares are suppressed at a zero grand total, the
+    // donut is hidden behind the one honest line, and the folded tail is a
+    // plain tertiary row, not a dead button.
+    expect(screen.queryByText(/0%/)).toBeNull();
+    expect(screen.queryByText('total')).toBeNull();
+    expect(screen.getAllByText(/All usage free in this window/).length).toBeGreaterThan(0);
+    expect(screen.getByText('2 more')).toBeTruthy();
+    expect(screen.queryByLabelText(/2 more/)).toBeNull();
+
+    // Below the breakdowns, the per-request card reads the zero honestly.
+    expect(screen.getByText('Free in this window.')).toBeTruthy();
+  });
+});
+
+describe('the donut', () => {
+  it('labels its slices with a legend and the centre reads as the total', async () => {
+    givenRowsByDimension(
+      {
+        model: [
+          { model: 'openai/gpt-5', total_usage: 6, request_count: 60, tokens_prompt: 600 },
+          { model: 'anthropic/claude', total_usage: 4, request_count: 40, tokens_prompt: 400 },
+        ],
+      },
+      [
+        {
+          total_usage: 10,
+          request_count: 100,
+          tokens_prompt: 1_000,
+          tokens_completion: 500,
+          reasoning_tokens: 10,
+        },
+      ]
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    // The entity appears at least twice: legend row and ranked-bar label.
+    await waitFor(() =>
+      expect(screen.getAllByText('openai/gpt-5').length).toBeGreaterThanOrEqual(2)
+    );
+    expect(screen.getByText('total')).toBeTruthy();
+    expect(screen.getAllByText('60.0%').length).toBeGreaterThan(0);
+  });
+});
+
+describe('total first-load failure', () => {
+  it('shows one screen-level Try again instead of an ErrorState per section', async () => {
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(async () => {
+      throw failure;
+    });
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(screen.getAllByText('OpenRouter returned a server error.')).toHaveLength(1)
+    );
+    expect(screen.getAllByText('Try again')).toHaveLength(1);
+  });
+});
+
+describe('switching ranges', () => {
+  it('keeps the previous window labelled while the new one loads', async () => {
+    givenRowsByDimension({}, [
+      { total_usage: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 50 },
+    ]);
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+
+    // The next window never answers, so the screen is parked in the
+    // placeholder state a range switch passes through.
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      () => new Promise<never>(() => undefined)
+    );
+    await fireEvent.press(screen.getByText('7D'));
+
+    await waitFor(
+      () => {
+        expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0);
+        // The old window's figure is still the one on screen — labelled as
+        // such, not dressed in the new range's name at full opacity.
+        expect(screen.getByText('$5.00')).toBeTruthy();
+      },
+      { timeout: 5_000 }
+    );
+  });
+});
+
+describe('the empty chart', () => {
+  it('offers View wider range, stepping the shared range up', async () => {
+    givenRowsByDimension({}, [
+      { total_usage: 0, request_count: 0, tokens_prompt: 0, tokens_completion: 0 },
+    ]);
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('View wider range')).toBeTruthy());
+    await fireEvent.press(screen.getByText('View wider range'));
+    await waitFor(() => expect(useAnalyticsRangeStore.getState().usageRange).toBe('90d'));
+  });
+
+  it('is text-only at the widest range', async () => {
+    useAnalyticsRangeStore.setState({ usageRange: '90d' });
+    givenRowsByDimension({}, [
+      { total_usage: 0, request_count: 0, tokens_prompt: 0, tokens_completion: 0 },
+    ]);
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('No spend recorded in this period.')).toBeTruthy());
+    expect(screen.queryByText('View wider range')).toBeNull();
+  });
+});
+
+describe('no key connected', () => {
+  it('renders the shared NoKeyState with its single primary action', async () => {
+    await renderScreen(<UsageScreen />, { tier: null });
+    expect(screen.getByText('No account connected')).toBeTruthy();
+    expect(screen.getByText('Connect a key')).toBeTruthy();
+    expect(screen.getByText('Usage').props.accessibilityRole).toBe('header');
   });
 });
 
@@ -220,7 +460,7 @@ describe('a regular key', () => {
     // by the time the assertion ran on a slow machine and not on a fast one.
     // Once the gate is on screen and a tick has passed, the call count is a
     // fact rather than a race.
-    await waitFor(() => expect(screen.getByText('Requires a Management key')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Create a management key')).toBeTruthy());
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mockedOpenrouter.queryAnalytics).not.toHaveBeenCalled();
   });

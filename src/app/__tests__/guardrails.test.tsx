@@ -202,7 +202,7 @@ describe('a half-read assignment list', () => {
 describe('a regular key', () => {
   it('sees the gate and never reads the policy surface', async () => {
     const result = await renderScreen(<GuardrailsScreen />, { tier: 'regular' });
-    await waitFor(() => expect(result.getByText('Requires a Management key')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Guardrails need a Management key')).toBeTruthy());
     expect(mockedOpenrouter.fetchGuardrails).not.toHaveBeenCalled();
   });
 });

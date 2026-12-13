@@ -1,30 +1,40 @@
 /**
  * Overview tab — the home screen.
  *
- * Two things are defended here, and both of them are about *which* read is
- * allowed to speak for the screen:
+ * The contracts pinned here:
  *
- *   - The spend chart's empty verdict belongs to the series query. It used to
- *     be derived from the stat query's summary, so while that unrelated read
- *     was in flight the chart section announced "No requests · last 7 days" on
- *     a window with a full day of spend, and if that read failed it kept
- *     announcing it. A dashboard that reports an empty window it never
- *     measured is the most expensive kind of wrong.
- *   - The stat row's error belongs to the stat query, and this row's numbers
- *     belong to the reader: a failure in the *series* read must not replace
- *     totals that resolved fine.
- *
- * The third group covers the §7.2 key card — the cap meter's windowed
- * numerator, the `limit_reset` countdown and the free-model counter — because
- * all three are numbers about a limit, and a limit that reads wrong is a
- * containment control that reads wrong.
+ *   - One current-window analytics read feeds both the chart and the stat
+ *     row. The old split (a series-only query plus a stats query over the
+ *     identical window) is gone, and with it the failure mode where one
+ *     section announced an empty window measured by the other.
+ *   - Every error branch is gated on `data === undefined`. A failed
+ *     background refetch keeps the retained figures on screen under the
+ *     stale freshness line; only a total first-load failure collapses the
+ *     screen to a single ErrorState.
+ *   - The exhausted-balance hero states the overage in words and lets the
+ *     meter overflow instead of clamping silently; exactly-exhausted and
+ *     over-limit differ in copy, not just in tone.
+ *   - Volume deltas are bounded and neutral: a small previous base renders
+ *     the absolute previous figure ("from 366 requests"), never a
+ *     five-digit percent in danger red.
+ *   - Zero spend demotes the money: tokens take the chart's display slot,
+ *     the ranking re-values onto tokens, and the key card's all-zero trio
+ *     collapses to one line.
+ *   - A regular key renders exactly one combined ManagementGate, after the
+ *     Key limits content it can actually use.
  */
 
-import { fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Linking } from 'react-native';
 
 import OverviewScreen from '@/app/(tabs)/index';
 import { ApiError } from '@/lib/api/errors';
+import { buildTimeRange, formatPointRangeLabel, toApiTimestamp } from '@/lib/format/dates';
+import { formatTokens } from '@/lib/format/numbers';
+import { queryKeys } from '@/hooks/queryKeys';
+import { useAnalyticsRangeStore } from '@/state/analyticsRange';
 import { givenApi, mockedOpenrouter, renderScreen, routerMock, waitFor } from '@/testing/screen';
 
 type AnalyticsInput = {
@@ -32,6 +42,13 @@ type AnalyticsInput = {
   dimensions?: string[];
   timeRange?: { start: string; end: string };
 };
+
+const analyticsCalls: AnalyticsInput[] = [];
+
+/** The current 7D window's start, as the screen passes it to the API. */
+function currentWindowStart(): string {
+  return toApiTimestamp(buildTimeRange('7d').start);
+}
 
 /** A `/analytics/query` response, in the shape `useAnalytics` returns. */
 function response(rows: Record<string, unknown>[]) {
@@ -43,31 +60,39 @@ function response(rows: Record<string, unknown>[]) {
   };
 }
 
-/**
- * Routes the four analytics reads the screen fires.
- *
- * They are told apart by their metric sets, which is how they are built: the
- * trend asks for `total_usage` alone, the stat row and its comparison window
- * ask for `request_count` among others, and the model ranking is the only one
- * with a dimension. A row is keyed to the window the *screen* asked about, so
- * the fixture cannot land outside the grid `buildTimeSeries` zero-fills.
- */
-function routeAnalytics(handlers: {
-  series?: (input: AnalyticsInput) => Record<string, unknown>[];
+type AnalyticsHandlers = {
   stats?: (input: AnalyticsInput) => Record<string, unknown>[];
+  previous?: (input: AnalyticsInput) => Record<string, unknown>[];
   models?: (input: AnalyticsInput) => Record<string, unknown>[];
-}) {
+};
+
+/**
+ * Routes the analytics reads the screen fires.
+ *
+ * They are told apart by shape, which is how they are built: the model
+ * ranking is the only read with a dimension, and the previous-period
+ * comparison is the only read whose window starts before the current one.
+ * Everything else is the single current-window read behind chart + stats.
+ * A handler may throw to simulate a failed read.
+ */
+function routeAnalytics(handlers: AnalyticsHandlers) {
+  analyticsCalls.length = 0;
   (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
     async (input: AnalyticsInput) => {
-      if (input.dimensions?.includes('model'))
+      analyticsCalls.push({
+        metrics: [...input.metrics],
+        dimensions: input.dimensions ? [...input.dimensions] : undefined,
+        timeRange: input.timeRange,
+      });
+      if (input.dimensions?.includes('model')) {
         return response((handlers.models ?? (() => []))(input));
-      if (input.metrics.length === 1 && input.metrics[0] === 'total_usage') {
-        return response((handlers.series ?? (() => []))(input));
       }
-      if (input.metrics.includes('request_count')) {
-        return response((handlers.stats ?? (() => []))(input));
+      const isPrevious = input.timeRange?.start !== currentWindowStart();
+      if (isPrevious) {
+        const handler = handlers.previous ?? handlers.stats;
+        return response(handler ? handler(input) : []);
       }
-      return response([]);
+      return response((handlers.stats ?? (() => []))(input));
     }
   );
 }
@@ -90,61 +115,310 @@ beforeEach(() => {
   // The credit figures are deliberately different from the key card's
   // percentages, so an assertion on "25%" can only be the cap meter.
   givenApi({ fetchKeyInfo: KEY_FIXTURE, fetchCredits: { total_credits: 20, total_usage: 19 } });
+  useAnalyticsRangeStore.setState({ overviewRange: '7d', usageRange: '30d' });
 });
 
-describe('the spend chart reports what its own read returned', () => {
-  it('plots a funded window even when the stat read failed', async () => {
-    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
-      async (input: AnalyticsInput) => {
-        if (input.metrics.length === 1 && input.metrics[0] === 'total_usage') {
-          return response([{ date__day: input.timeRange!.start, total_usage: 12.5 }]);
-        }
-        throw new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' });
-      }
-    );
+describe('one analytics read feeds the chart and the stats', () => {
+  it('plots a funded window even when the model ranking read fails', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 12.5,
+          request_count: 7,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+      ],
+      models: () => {
+        throw new ApiError({ kind: 'server', message: 'Ranking unavailable.' });
+      },
+    });
 
     await renderScreen(<OverviewScreen />);
 
     // The chart is on screen with its own total...
     await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
-    // ...and the empty verdict, which no query produced, is not.
-    expect(screen.queryByText(/No spend recorded/)).toBeNull();
-    // The stat row states its own failure rather than hiding it. Three sections
-    // own this same read (stat row, comparison window, model ranking), so this
-    // is a "somewhere on the screen" assertion by necessity.
-    expect(screen.getAllByText('OpenRouter returned a server error.').length).toBeGreaterThan(0);
+    // ...and the stat row, fed by the same read, is there too.
+    expect(screen.getByText('Requests')).toBeTruthy();
+    // The ranking section owns its own failure rather than hiding the rest.
+    expect(screen.getByText('Ranking unavailable.')).toBeTruthy();
   });
 
-  it('calls an all-zero window a measurement, not a chart', async () => {
+  it('issues exactly one current-window analytics call and no series-only duplicate', async () => {
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('No activity in this window')).toBeTruthy());
+
+    const currentStatsCalls = analyticsCalls.filter(
+      (call) =>
+        !call.dimensions &&
+        call.timeRange?.start === currentWindowStart() &&
+        call.metrics.includes('request_count')
+    );
+    expect(currentStatsCalls).toHaveLength(1);
+    // The old series query asked for `total_usage` alone over the same
+    // window. That overlapping second poll must not come back.
+    expect(analyticsCalls.filter((call) => call.metrics.length === 1)).toHaveLength(0);
+  });
+
+  it('labels the chart caption from the plotted buckets, not the exclusive range end', async () => {
     routeAnalytics({
-      series: (input) => [{ date__day: input.timeRange!.start, total_usage: 0 }],
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 12.5,
+          request_count: 7,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+      ],
     });
 
     await renderScreen(<OverviewScreen />);
 
-    await waitFor(() => expect(screen.getByText('No spend recorded · last 7 days')).toBeTruthy());
+    const startMs = buildTimeRange('7d').start.getTime();
+    // Seven daily buckets: first start .. first start + 6 days. Labelling
+    // from the exclusive end would claim today (start + 7 days) as data.
+    const expected = formatPointRangeLabel(startMs, startMs + 6 * 86_400_000);
+    await waitFor(() => expect(screen.getByText(expected)).toBeTruthy());
   });
 
-  it('keeps the stat row when only the trend read fails', async () => {
-    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
-      async (input: AnalyticsInput) => {
-        if (input.metrics.length === 1 && input.metrics[0] === 'total_usage') {
-          throw new ApiError({ kind: 'server', message: 'Trend unavailable.' });
-        }
-        if (input.dimensions?.includes('model')) return response([]);
-        return response([{ date__day: input.timeRange!.start, total_usage: 2, request_count: 7 }]);
-      }
-    );
+  it('collapses a wholly empty window to one panel with a widen-the-period action', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 0,
+          tokens_prompt: 0,
+          tokens_completion: 0,
+        },
+      ],
+    });
 
     await renderScreen(<OverviewScreen />);
 
-    // The trend section owns its failure...
-    await waitFor(() => expect(screen.getByText('Trend unavailable.')).toBeTruthy());
-    // ...and the stat row, whose read succeeded, is still there.
-    expect(screen.getByText('Requests')).toBeTruthy();
+    await waitFor(() => expect(screen.getByText('No activity in this window')).toBeTruthy());
+    expect(screen.getAllByText('Show last 90 days')).toHaveLength(1);
+    // The three analytics sections collapsed into that one panel.
+    expect(screen.queryByText('This period')).toBeNull();
+
+    await fireEvent.press(screen.getByText('Show last 90 days'));
+    await waitFor(() => expect(useAnalyticsRangeStore.getState().overviewRange).toBe('90d'));
+    // Overview's scope only: Usage's window is untouched.
+    expect(useAnalyticsRangeStore.getState().usageRange).toBe('30d');
   });
 });
 
+describe('retained data survives a failed background refetch', () => {
+  it('keeps the balance figure when the credits refetch fails', async () => {
+    let creditsCalls = 0;
+    (mockedOpenrouter.fetchCredits as jest.Mock).mockImplementation(async () => {
+      creditsCalls += 1;
+      if (creditsCalls === 1) return { total_credits: 20, total_usage: 19 };
+      throw new ApiError({ kind: 'server', message: 'Credits refresh failed.' });
+    });
+    routeAnalytics({});
+
+    // A client owned by the test, so the background refetch can be driven
+    // through the public query-cache API: invalidate the credits query
+    // after its first successful load.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 0 } },
+    });
+    await renderScreen(
+      <QueryClientProvider client={client}>
+        <OverviewScreen />
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText('$19.00 of $20.00 used')).toBeTruthy());
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.credits('management', 1) });
+    });
+
+    await waitFor(() => expect(creditsCalls).toBeGreaterThan(1));
+    // The figure stays — the stale freshness line reports the failed read,
+    // the hero is not swapped for an ErrorState.
+    expect(screen.getByText('$19.00 of $20.00 used')).toBeTruthy();
+    expect(screen.queryByText('Credits refresh failed.')).toBeNull();
+  });
+
+  it('renders one screen-level ErrorState when every read fails on first load', async () => {
+    const failure = new ApiError({ kind: 'server', message: 'Server exploded.' });
+    (mockedOpenrouter.fetchCredits as jest.Mock).mockRejectedValue(failure);
+    (mockedOpenrouter.fetchKeyInfo as jest.Mock).mockRejectedValue(failure);
+    routeAnalytics({
+      stats: () => {
+        throw failure;
+      },
+      models: () => {
+        throw failure;
+      },
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getAllByText('Try again')).toHaveLength(1));
+    expect(screen.getAllByText('Server exploded.')).toHaveLength(1);
+    expect(screen.queryByText('Key limits')).toBeNull();
+  });
+});
+
+describe('the exhausted-balance hero', () => {
+  it('states the overage in words and overflows the meter when usage passes purchased credits', async () => {
+    givenApi({ fetchCredits: { total_credits: 20, total_usage: 20.48 } });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('$20.48 of $20.00 used')).toBeTruthy());
+    // formatMoney's sub-dollar band renders four decimals, by design.
+    expect(screen.getByText(/\$0\.4800 over purchased credits/)).toBeTruthy();
+    expect(screen.getByTestId('progress-overflow')).toBeTruthy();
+    expect(screen.getByText('Left')).toBeTruthy();
+  });
+
+  it('distinguishes exactly-exhausted from over-limit: no overage line, no overflow', async () => {
+    givenApi({ fetchCredits: { total_credits: 20, total_usage: 20 } });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('$20.00 of $20.00 used')).toBeTruthy());
+    expect(screen.queryByText(/over purchased credits/)).toBeNull();
+    expect(screen.queryByTestId('progress-overflow')).toBeNull();
+  });
+});
+
+describe('bounded, neutral volume deltas', () => {
+  it('shows the absolute previous figure instead of a huge percent off a small base', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 34288,
+          tokens_prompt: 5_000_000_000,
+          tokens_completion: 110_000_000,
+        },
+      ],
+      previous: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 366,
+          tokens_prompt: 366,
+          tokens_completion: 0,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('from 366 requests')).toBeTruthy());
+    expect(screen.getByText('from 366 tok')).toBeTruthy();
+    expect(screen.queryByText(/9294/)).toBeNull();
+    expect(screen.queryByText(/41937/)).toBeNull();
+  });
+
+  it('shows a percent delta when the previous base is meaningful', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 5,
+          request_count: 21000,
+          tokens_prompt: 2_000_000,
+          tokens_completion: 0,
+        },
+      ],
+      previous: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 5,
+          request_count: 20000,
+          tokens_prompt: 2_000_000,
+          tokens_completion: 0,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText(/↑ 5(\.0)?%/)).toBeTruthy());
+  });
+});
+
+describe('zero-spend demotion', () => {
+  it('promotes tokens to the display slot and ranks models by tokens', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 100,
+          tokens_prompt: 5_000_000_000,
+          tokens_completion: 110_000_000,
+        },
+      ],
+      models: () => [
+        {
+          model: 'anthropic/claude-sonnet-4.5',
+          total_usage: 0,
+          request_count: 10,
+          tokens_prompt: 3_000_000_000,
+          tokens_completion: 0,
+        },
+        {
+          model: 'openai/gpt-x',
+          total_usage: 0,
+          request_count: 5,
+          tokens_prompt: 1_000_000_000,
+          tokens_completion: 0,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('All requests free in this window')).toBeTruthy());
+    // Tokens take the display slot the $0.00 chart total used to occupy.
+    expect(screen.getAllByText(formatTokens(5_110_000_000)).length).toBeGreaterThan(0);
+    expect(screen.queryByText('$0.00 total')).toBeNull();
+    // The ranking re-values onto tokens instead of a $0.00 / 0% wall.
+    expect(screen.getByText('Ranked by tokens — no spend in this window')).toBeTruthy();
+    expect(screen.getAllByText(formatTokens(3_000_000_000)).length).toBeGreaterThan(0);
+    expect(screen.getByText(/claude-sonnet/)).toBeTruthy();
+  });
+});
+
+describe('a regular key sees its own limits and exactly one gate', () => {
+  it('renders one combined ManagementGate after Key limits', async () => {
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
+
+    // The regular-key hero keeps its honest caption...
+    await waitFor(() =>
+      expect(screen.getByText('Spend on this key — not your account balance')).toBeTruthy()
+    );
+    // ...Key limits (the content a regular key can use) render...
+    expect(screen.getByText('25%')).toBeTruthy();
+    // ...and the missing capabilities are named by exactly one gate.
+    expect(screen.getAllByText('Create a management key')).toHaveLength(1);
+    expect(screen.getAllByText('Paste a different key')).toHaveLength(1);
+  });
+});
+
+/**
+ * The §7.2 key card — the cap meter's windowed numerator, the `limit_reset`
+ * countdown and the free-model counter.
+ */
 describe('the key card states the cap, its reset and the free-model allowance', () => {
   it('measures the cap against the reset window, not the key lifetime', async () => {
     routeAnalytics({});
@@ -152,12 +426,11 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     await renderScreen(<OverviewScreen />);
 
     // $10 cap, $7.50 remaining => 25% of the window used. Lifetime usage is
-    // $4.50, which the old numerator would have rendered as 45% — a key that
-    // reset this morning reported as though it had spent half its allowance.
-    // (The fixture's credits are at 95%, so "25%" can only be this meter.)
+    // $4.50, which the old numerator would have rendered as 45%.
     await waitFor(() => expect(screen.getByText('25%')).toBeTruthy());
     expect(screen.getByText('Used against a $10.00 cap')).toBeTruthy();
     expect(screen.getByText('$7.50 left')).toBeTruthy();
+    expect(screen.getByText('UTC day')).toBeTruthy();
   });
 
   it('counts down to the next reset', async () => {
@@ -168,15 +441,13 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     await waitFor(() => expect(screen.getByText(/^Resets in /)).toBeTruthy());
   });
 
-  it('reports the free-model allowance the API returned', async () => {
+  it('gives the free-model allowance the same mini-meter treatment as the spend cap', async () => {
     routeAnalytics({});
 
     await renderScreen(<OverviewScreen />);
 
     await waitFor(() => expect(screen.getByText('Free-model requests today')).toBeTruthy());
     expect(screen.getByText('12 of 50 left')).toBeTruthy();
-    // The allowance is a different quantity from the spend cap, and the line
-    // says so rather than letting two bars imply one budget.
     expect(
       screen.getByText('Free models draw on this daily allowance instead of your credits.')
     ).toBeTruthy();
@@ -199,6 +470,42 @@ describe('the key card states the cap, its reset and the free-model allowance', 
 
     await waitFor(() => expect(screen.getByText('Resets: quarterly')).toBeTruthy());
   });
+
+  it('demotes the uncapped warning to a chip line and makes the remedy a real row', async () => {
+    givenApi({
+      fetchKeyInfo: { ...KEY_FIXTURE, limit: null, limit_remaining: null },
+    });
+    routeAnalytics({});
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('No spend cap')).toBeTruthy());
+    expect(screen.getByText('A runaway loop bills the account until you notice.')).toBeTruthy();
+    expect(screen.queryByText(/blast radius/)).toBeNull();
+    // No meter track for "no limit": the balance meter and the free-quota
+    // mini-meter are the only tracks on screen.
+    expect(screen.getAllByTestId('progress-track')).toHaveLength(2);
+    expect(screen.getByText('No limit')).toBeTruthy();
+
+    await fireEvent.press(screen.getByText('Set a limit at openrouter.ai/settings/keys'));
+    expect(openURL).toHaveBeenCalledWith('https://openrouter.ai/settings/keys');
+    openURL.mockRestore();
+  });
+
+  it('collapses the all-zero Today/Week/Month trio to one line', async () => {
+    givenApi({
+      fetchKeyInfo: { ...KEY_FIXTURE, usage_daily: 0, usage_weekly: 0, usage_monthly: 0 },
+    });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByText('No spend today, this week or this month')).toBeTruthy()
+    );
+    expect(screen.queryByText('Today')).toBeNull();
+  });
 });
 
 /**
@@ -206,16 +513,15 @@ describe('the key card states the cap, its reset and the free-model allowance', 
  *
  * It was `<Link href="/connect" asChild><Button …/></Link>`, which is the
  * documented way to make a button navigate and did not navigate in the web
- * build: on web `Link` hands the press to its child as `onClick` (a MouseEvent
- * handler) and its `onPress` refuses to navigate without one, while `Button`
- * forwards `onPress` only — so the single action a fresh install offers did
- * nothing at all. The suite cannot see the web event path; it can see whether
- * pressing the button routes anywhere, which is the requirement either way.
+ * build: on web `Link` hands the press to its child as `onClick` (a
+ * MouseEvent handler) and its `onPress` refuses to navigate without one,
+ * while `Button` forwards `onPress` only — so the single action a fresh
+ * install offers did nothing at all. The suite cannot see the web event
+ * path; it can see whether pressing the button routes anywhere, which is
+ * the requirement either way.
  */
 describe('the connect prompt offers a way to connect', () => {
   it('opens the connect screen from the disconnected state', async () => {
-    // `tier: null` is the disconnected case, which is the state a fresh
-    // install is in — the only screen it can reach.
     await renderScreen(<OverviewScreen />, { tier: null });
 
     const action = await waitFor(() => screen.getByText('Connect an API key'));
