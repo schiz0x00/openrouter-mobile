@@ -25,7 +25,7 @@
  *     value on a spend cap is worse than a brief stale row.
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 
 import { ApiError, shouldRetryApiError, toApiError } from '../lib/api/errors';
@@ -117,7 +117,7 @@ import {
 } from '../lib/format/dates';
 import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
 import type { CredentialTier } from '../lib/storage/vault';
-import { useCredentialEpoch } from '../state/credential';
+import { useCredentialEpoch, useCredentialStore } from '../state/credential';
 import { queryKeys } from './queryKeys';
 import { useTabFocused } from './useTabWarm';
 
@@ -138,7 +138,21 @@ export { useTabFocused };
  * restore, or invalidation in `onSuccess`/`onError`/`onSettled`: a superseded
  * mutation settles silently instead of resurrecting wiped data. A mutation
  * *started* after the wipe captures the new generation and is unaffected.
+ *
+ * The same shape guards the credential epoch. A mutation whose handlers read
+ * the hook body's `epoch`/`listKey` at settle time can write the *previous*
+ * account's rows under the *new* account's epoch keys when a swap lands
+ * mid-flight (TanStack re-reads observer options on re-render, so the closure
+ * follows the swap), and its optimistic snapshot belongs to the previous
+ * account. So each mutation below captures `epoch` — and its epoch-qualified
+ * keys — in `onMutate` context, and its settle handlers skip every cache
+ * write and invalidation unless the captured epoch is still the store's.
  */
+
+/** True when an epoch captured at mutation invocation is still the live one. */
+function isEpochCurrent(capturedEpoch: number): boolean {
+  return capturedEpoch === useCredentialStore.getState().epoch;
+}
 
 /**
  * Server state cadences. Spec §5.3: `refetchInterval` 30 s on Usage and on the
@@ -157,6 +171,41 @@ export const REFETCH_INTERVALS = {
   /** The key list, which changes only when the user changes it. */
   keyList: 5 * 60_000,
 } as const;
+
+/**
+ * Refetches once when a blurred tab returns to the foreground, if stale.
+ *
+ * Focus-gated polling (`refetchInterval: focused ? … : false`) stops a
+ * blurred mounted tab from polling, but nothing else refetched it on return:
+ * `refetchOnWindowFocus` fires on AppState transitions, not tab switches,
+ * and NativeTabs keeps screens mounted so there is no mount refetch either.
+ * Flipping the interval back on only restarted the timer — the first tick a
+ * full interval later. This rising-edge effect closes that gap: on a
+ * false→true focus transition it refetches when the data is older than the
+ * hook's `staleTime` (or absent). Comparing `dataUpdatedAt` rather than a
+ * stale flag also means `useKeyInfo` does not duplicate the credential
+ * store's foreground seed probe, which refreshes `dataUpdatedAt` first.
+ *
+ * Deliberately not driven by the global `focusManager`: that would refetch
+ * blurred tabs' queries too and defeat the gate.
+ */
+function useRefetchOnTabReturn(
+  query: { dataUpdatedAt: number; refetch: () => Promise<unknown> },
+  staleTime: number,
+  enabled: boolean
+): void {
+  const focused = useTabFocused();
+  const wasFocusedRef = useRef(focused);
+  const { dataUpdatedAt, refetch } = query;
+  useEffect(() => {
+    const wasFocused = wasFocusedRef.current;
+    wasFocusedRef.current = focused;
+    if (!enabled || wasFocused || !focused) return;
+    if (dataUpdatedAt === 0 || Date.now() - dataUpdatedAt > staleTime) {
+      void refetch();
+    }
+  }, [focused, enabled, staleTime, dataUpdatedAt, refetch]);
+}
 
 /**
  * Whether a failed query is worth replaying. **Kept for compatibility; the
@@ -207,7 +256,7 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
   // Blurred mounted tabs issue zero periodic requests; returning to the tab
   // refetches once if stale. Steady-state polling is the focused tab only.
   const focused = useTabFocused();
-  return useQuery<Awaited<ReturnType<typeof fetchKeyInfo>>, ApiError>({
+  const query = useQuery<Awaited<ReturnType<typeof fetchKeyInfo>>, ApiError>({
     queryKey: queryKeys.keyInfo(tier, epoch),
     enabled,
     queryFn: ({ signal }) => fetchKeyInfo(signal),
@@ -231,6 +280,11 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
     // server just named. Inheriting the shared predicate is both simpler and
     // correct.
   });
+  // Tab return refetches once if stale (see `useRefetchOnTabReturn`). The
+  // foreground seed probe refreshes `dataUpdatedAt` ahead of it, so an
+  // AppState return does not duplicate that probe.
+  useRefetchOnTabReturn(query, REFETCH_INTERVALS.live, enabled);
+  return query;
 }
 
 /* ------------------------------------------------------------- credits -- */
@@ -239,15 +293,18 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
 export function useCredits(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
   const focused = useTabFocused();
-  return useQuery<Awaited<ReturnType<typeof fetchCredits>>, ApiError>({
+  const creditsEnabled = enabled && tier === 'management';
+  const query = useQuery<Awaited<ReturnType<typeof fetchCredits>>, ApiError>({
     queryKey: queryKeys.credits(tier, epoch),
-    enabled: enabled && tier === 'management',
+    enabled: creditsEnabled,
     queryFn: ({ signal }) => fetchCredits(signal),
     // At the interval, for the same reason as `/key` above.
     staleTime: REFETCH_INTERVALS.credits,
     refetchInterval: focused ? REFETCH_INTERVALS.credits : false,
     refetchOnWindowFocus: true,
   });
+  useRefetchOnTabReturn(query, REFETCH_INTERVALS.credits, creditsEnabled);
+  return query;
 }
 
 /* ----------------------------------------------------------- analytics -- */
@@ -417,7 +474,6 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
     ...rest
   } = options;
   const epoch = useCredentialEpoch();
-  const focused = useTabFocused();
   // The derived window rolls with its bucket (hourly for 24h, UTC-daily for
   // 7d/30d/90d — see `useNowBucket`). One range object serves both the
   // request and the chart's bucket grid: built separately, the two would
@@ -449,15 +505,17 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
   const granularityKey = granular ? timeRange.granularity : 'none';
   const bucketIso = (explicitRange?.start ?? bucket).toISOString();
   // A previous-period window ends where the current one begins; it is
-  // complete and immutable, so it must never poll.
+  // complete and immutable, so it must never refetch on a timer or on
+  // foreground return. The comparison is made against a *live* bucket, not
+  // `derivedRange`: with an explicit window the hook's own bucket is parked
+  // at mount while the caller's window rolls with its own live bucket, so
+  // after the first roll `previous.end` would pass the parked start and the
+  // comparison would flip — resuming polls on an immutable window for the
+  // rest of the session. (Comparison only; the memoised `derivedRange`
+  // above is untouched.)
+  const liveCurrentStart = buildTimeRange(range, nowBucketStart(range, new Date())).start;
   const isPreviousPeriod =
-    explicitRange !== undefined && explicitRange.end.getTime() <= derivedRange.start.getTime();
-  // Only a mutable current window polls: `24h` (end is `now`) and `90d`
-  // (end deliberately stays at `now`). Completed `7d`/`30d` windows end at
-  // UTC midnight and cannot change until the bucket rolls, at which point
-  // the new key fetches once — polling them every 30s re-read byte-identical
-  // rows for the life of the session.
-  const mayPoll = focused && !isPreviousPeriod && (range === '24h' || range === '90d');
+    explicitRange !== undefined && explicitRange.end.getTime() <= liveCurrentStart.getTime();
 
   return useQuery<{ rows: AnalyticsRow[]; truncated: boolean; rowCount: number | null }, ApiError>({
     queryKey: queryKeys.analytics(
@@ -494,13 +552,22 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
       };
     },
     staleTime: REFETCH_INTERVALS.live,
-    refetchInterval: mayPoll ? REFETCH_INTERVALS.live : false,
+    // No polling. Every current window is bucket-derived — either here or by
+    // a caller rolling its own explicit window on `useNowBucket` — so its
+    // rows are frozen within the bucket and the roll re-keys the query,
+    // fetching exactly once. A 30s interval only re-read byte-identical rows
+    // on a focused tab for up to an hour/day. Tab-return staleness needs no
+    // timer either: a roll while blurred is a new key on return, and within
+    // a bucket the window cannot have changed.
+    refetchInterval: false,
     // Timestamp/bucket-keyed entries accumulate on every range toggle or
     // roll; five minutes is safely above the 30s staleTime and the
     // placeholder's needs, without retaining dead row sets for half an hour.
     // Public catalog and meta queries keep their deliberate long gcTimes.
     gcTime: 5 * 60_000,
-    refetchOnWindowFocus: true,
+    // A previous-period window is immutable: never refetch it on foreground
+    // return. Current windows keep the foreground policy.
+    refetchOnWindowFocus: !isPreviousPeriod,
   });
 }
 
@@ -765,9 +832,10 @@ export function useGenerationContent(id: string | null) {
 export function useApiKeys(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
   const focused = useTabFocused();
-  return useQuery<ApiKeyRecord[], ApiError>({
+  const keysEnabled = enabled && tier === 'management';
+  const query = useQuery<ApiKeyRecord[], ApiError>({
     queryKey: queryKeys.apiKeys(tier, epoch),
-    enabled: enabled && tier === 'management',
+    enabled: keysEnabled,
     // includeDisabled: a disabled key drops out of the default listing, and a
     // key the user disabled silently vanishing is how they lose track of it.
     queryFn: ({ signal }) => fetchApiKeys({ includeDisabled: true }, signal),
@@ -779,6 +847,8 @@ export function useApiKeys(tier: CredentialTier | null, enabled = true) {
     refetchInterval: focused ? REFETCH_INTERVALS.keyList : false,
     refetchOnWindowFocus: true,
   });
+  useRefetchOnTabReturn(query, 30_000, keysEnabled);
+  return query;
 }
 
 /**
@@ -854,16 +924,20 @@ export function useCreateApiKey(
 export function useUpdateApiKey(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
-  const listKey = queryKeys.apiKeys(tier, epoch);
   return useMutation({
     mutationFn: ({ hash, input }: { hash: string; input: KeyUpdateInput }) =>
       updateApiKey(hash, input),
     onMutate: async ({ hash, input }) => {
       // Captured before the first await: a wipe landing while the cancels below
       // are in flight bumps the generation, and the settle handlers then know
-      // this mutation has been superseded.
+      // this mutation has been superseded. The epoch and both keys are
+      // captured here too — the account this mutation started on — so a
+      // credential swap mid-flight cannot redirect the settle-time restore or
+      // server-record write under the new account's keys.
       const wipeGeneration = currentWipeGeneration();
-      const oneKey = queryKeys.apiKey(hash, tier, epoch);
+      const capturedEpoch = epoch;
+      const listKey = queryKeys.apiKeys(tier, capturedEpoch);
+      const oneKey = queryKeys.apiKey(hash, tier, capturedEpoch);
       // A refetch landing mid-edit would overwrite the optimistic row with the
       // pre-edit server state; cancelling first keeps the order honest.
       await Promise.all([
@@ -876,26 +950,42 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
         record.hash === hash ? { ...record, ...input } : record;
       if (previousList) client.setQueryData<ApiKeyRecord[]>(listKey, previousList.map(patch));
       if (previousOne) client.setQueryData<ApiKeyRecord>(oneKey, patch(previousOne));
-      return { previousList, previousOne, oneKey, wipeGeneration };
+      return { previousList, previousOne, listKey, oneKey, wipeGeneration, epoch: capturedEpoch };
     },
     onError: (_error, _variables, context) => {
-      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
-      if (context.previousList) client.setQueryData(listKey, context.previousList);
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      if (context.previousList) client.setQueryData(context.listKey, context.previousList);
       if (context.previousOne) client.setQueryData(context.oneKey, context.previousOne);
     },
     onSuccess: (updated, { hash }, context) => {
-      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
-      // The server's own record, including the recomputed cap fields.
-      const oneKey = queryKeys.apiKey(hash, tier, epoch);
-      client.setQueryData<ApiKeyRecord>(oneKey, updated);
-      client.setQueryData<ApiKeyRecord[]>(listKey, (list) =>
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      // The server's own record, including the recomputed cap fields — written
+      // under the keys captured at invocation, never recomputed from the
+      // (possibly swapped) closure epoch.
+      client.setQueryData<ApiKeyRecord>(context.oneKey, updated);
+      client.setQueryData<ApiKeyRecord[]>(context.listKey, (list) =>
         list?.map((record) => (record.hash === hash ? updated : record))
       );
     },
-    onSettled: (_data, _error, { hash }, context) => {
-      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
-      void client.invalidateQueries({ queryKey: listKey });
-      void client.invalidateQueries({ queryKey: queryKeys.apiKey(hash, tier, epoch) });
+    onSettled: (_data, _error, _variables, context) => {
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      void client.invalidateQueries({ queryKey: context.listKey });
+      void client.invalidateQueries({ queryKey: context.oneKey });
     },
   });
 }
@@ -997,6 +1087,13 @@ export function useCreateByokCredential(tier: CredentialTier | null) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (input: CreateByokInput) => createByokCredential(input),
+    // `gcTime: 0`, like `useCreateApiKey`: the mutation *variables* carry the
+    // raw upstream provider key, so the settled record must not sit in the
+    // mutation cache for TanStack's default five minutes after the sheet's
+    // `reset()` detaches its observer. The per-call `onSuccess` (the sheet's
+    // close/reset) fires before that detach, and the hook-level invalidation
+    // below is unaffected.
+    gcTime: 0,
     onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
     onSuccess: (_data, _variables, context) => {
       if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
@@ -1014,13 +1111,23 @@ export function useCreateByokCredential(tier: CredentialTier | null) {
 export function useUpdateByokCredential(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
-  const listKey = ['byok', tier ?? 'none', epoch] as const;
   type ByokList = { data: ByokCredential[]; totalCount: number | null };
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: ByokUpdateInput }) =>
       updateByokCredential(id, input),
+    // Defense in depth, mirroring the create mutation: `ByokUpdateInput` can
+    // carry a `key`, so a future key-rotating caller would otherwise leave it
+    // in the mutation cache for five minutes. Such a caller must *also*
+    // `reset()` on settle (per-call `onSettled`) to detach the observer, or
+    // the zero gc can never evict; no current caller passes a key here.
+    gcTime: 0,
     onMutate: async ({ id, input }) => {
       const wipeGeneration = currentWipeGeneration();
+      // Epoch and key captured at invocation, for the same swap reason as
+      // `useUpdateApiKey`: the settle handlers must never restore or write
+      // under the new account's key.
+      const capturedEpoch = epoch;
+      const listKey = ['byok', tier ?? 'none', capturedEpoch] as const;
       await client.cancelQueries({ queryKey: listKey });
       const previous = client.getQueryData<ByokList>(listKey);
       if (previous) {
@@ -1032,21 +1139,36 @@ export function useUpdateByokCredential(tier: CredentialTier | null) {
           data: previous.data.map((row) => (row.id === id ? { ...row, ...visible } : row)),
         });
       }
-      return { previous, wipeGeneration };
+      return { previous, listKey, wipeGeneration, epoch: capturedEpoch };
     },
     onError: (_error, _variables, context) => {
-      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
-      if (context.previous) client.setQueryData(listKey, context.previous);
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      if (context.previous) client.setQueryData(context.listKey, context.previous);
     },
     onSuccess: (updated, { id }, context) => {
-      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
-      client.setQueryData<ByokList>(listKey, (list) =>
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      client.setQueryData<ByokList>(context.listKey, (list) =>
         list ? { ...list, data: list.data.map((row) => (row.id === id ? updated : row)) } : list
       );
     },
     onSettled: (_data, _error, _variables, context) => {
-      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
-      void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      void client.invalidateQueries({ queryKey: context.listKey });
     },
   });
 }
@@ -1319,19 +1441,31 @@ export function useCreateGuardrail(tier: CredentialTier | null) {
 export function useUpdateGuardrail(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
-  const listKey = queryKeys.guardrails(tier, epoch);
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: GuardrailUpdateInput }) =>
       updateGuardrail(id, input),
-    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    // Epoch and list key captured at invocation (see `useUpdateApiKey`), so
+    // the response is never written under a swapped account's key.
+    onMutate: () => ({
+      listKey: queryKeys.guardrails(tier, epoch),
+      wipeGeneration: currentWipeGeneration(),
+      epoch,
+    }),
     onSuccess: (updated, { id }, context) => {
-      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
       // The response is the record: the list shows the edit now, and the
       // invalidation below only confirms it.
-      client.setQueryData<{ data: Guardrail[]; totalCount: number | null }>(listKey, (list) =>
-        list ? { ...list, data: list.data.map((row) => (row.id === id ? updated : row)) } : list
+      client.setQueryData<{ data: Guardrail[]; totalCount: number | null }>(
+        context.listKey,
+        (list) =>
+          list ? { ...list, data: list.data.map((row) => (row.id === id ? updated : row)) } : list
       );
-      void client.invalidateQueries({ queryKey: listKey });
+      void client.invalidateQueries({ queryKey: context.listKey });
     },
   });
 }
@@ -1341,6 +1475,11 @@ export function useDeleteGuardrail(tier: CredentialTier | null) {
   const epoch = useCredentialEpoch();
   const invalidate = () => {
     void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
+    // The bulk counts live under their own root key, so the list invalidation
+    // above does not match them — a deleted guardrail's counts would linger
+    // until staleTime. Invalidate them here, in the hook layer, beside the
+    // list they describe.
+    void client.invalidateQueries({ queryKey: queryKeys.guardrailAssignmentCounts(tier, epoch) });
   };
   return useMutation({
     mutationFn: (id: string) => deleteGuardrail(id),
@@ -1385,22 +1524,42 @@ function useAssignmentMutation(
      */
     onMutate: async (input) => {
       const wipeGeneration = currentWipeGeneration();
-      const base = queryKeys.guardrailAssignments(tier, input.guardrailId, epoch);
+      // Epoch captured at invocation, as in `useUpdateApiKey`: a swap
+      // mid-flight must not redirect the restore or the settled
+      // invalidations (which key off the closure epoch) at the new account.
+      const capturedEpoch = epoch;
+      const base = queryKeys.guardrailAssignments(tier, input.guardrailId, capturedEpoch);
       const key = optimistic.kind === 'members' ? [...base, 'members'] : base;
       await client.cancelQueries({ queryKey: key });
       const previous = client.getQueryData<AssignmentList>(key);
       if (previous) client.setQueryData<AssignmentList>(key, optimistic.apply(previous, input.ids));
-      return { key, previous, wipeGeneration };
+      return { key, previous, wipeGeneration, epoch: capturedEpoch };
     },
     onError: (_error, _input, context) => {
-      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
       if (context.previous) client.setQueryData(context.key, context.previous);
     },
     onSettled: (_data, _error, input, context) => {
-      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
-      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, context.epoch) });
       void client.invalidateQueries({
-        queryKey: queryKeys.guardrailAssignments(tier, input.guardrailId, epoch),
+        queryKey: queryKeys.guardrailAssignments(tier, input.guardrailId, context.epoch),
+      });
+      // The bulk counts are their own root key — neither invalidation above
+      // matches them, so without this the cards' "N assigned" labels stay
+      // stale after every assign/unassign until staleTime.
+      void client.invalidateQueries({
+        queryKey: queryKeys.guardrailAssignmentCounts(tier, context.epoch),
       });
     },
   });

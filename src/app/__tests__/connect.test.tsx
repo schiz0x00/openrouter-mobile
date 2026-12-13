@@ -10,12 +10,15 @@
  *   - an off-pattern non-empty key is visibly distinct (warning tone, warning
  *     glyph, warning border) while submit stays enabled — the server stays
  *     authoritative;
- *   - the recommended tier row is selected by default and selection drives
- *     the guidance copy;
+ *   - the tier rows are plain guidance buttons (never radios): pressing one
+ *     changes only the guidance copy, because the server decides the tier
+ *     from the pasted key;
+ *   - a stored key surfaces the replacement notice reactively;
  *   - success routing: tier-aware `replace` only when there is no back
  *     stack, Done/back otherwise;
  *   - task-first order: Connect reachable before the key-type reference, and
- *     autoFocus only on a genuine first run.
+ *     autoFocus only on a genuine first run (hydrated, disconnected,
+ *     epoch 0) — never after a disconnect.
  */
 
 import { fireEvent } from '@testing-library/react-native';
@@ -103,38 +106,85 @@ describe('task-first layout', () => {
     const result = await renderScreen(<ConnectScreen />, { tier: 'regular' });
     expect(result.getByLabelText('OpenRouter API key').props.autoFocus).toBe(false);
   });
+
+  it('does not autoFocus just after a disconnect (epoch has moved, profile has not)', async () => {
+    // Settings disconnects (epoch bumps) then `replace('/connect')` mounts a
+    // fresh screen with `profile === null` — indistinguishable from a first
+    // run by profile alone, and exactly the deliberate-disconnect context
+    // where the keyboard must not pop.
+    const result = await renderScreen(<ConnectScreen />, { tier: null, epoch: 2 });
+    expect(result.getByLabelText('OpenRouter API key').props.autoFocus).toBe(false);
+  });
+
+  it('does not autoFocus before hydration has settled', async () => {
+    // Cold-start deep link: mounted while `primeVault`/hydrate is still in
+    // flight, `profile` is null but that is the initial value, not a
+    // verdict — no keyboard until the vault has answered.
+    const result = await renderScreen(<ConnectScreen />, { tier: null, hydrated: false });
+    expect(result.getByLabelText('OpenRouter API key').props.autoFocus).toBe(false);
+  });
 });
 
 describe('key-type rows', () => {
-  it('selects the recommended regular row by default and drives the guidance', async () => {
+  it('are guidance buttons, never radios, and only change the guidance copy', async () => {
     const result = await renderScreen(<ConnectScreen />, { tier: null });
 
-    const regular = result.getByLabelText('Regular inference key, recommended');
-    const management = result.getByLabelText('Management key');
-    expect(regular.props.accessibilityRole).toBe('radio');
-    expect(regular.props.accessibilityState).toMatchObject({ selected: true });
-    expect(management.props.accessibilityState).toMatchObject({ selected: false });
+    const regular = result.getByLabelText('I have a Regular inference key — show what it unlocks');
+    const management = result.getByLabelText('I have a Management key — show what it unlocks');
+    // Plain buttons: no radio role, no selected state promising a submitted
+    // choice the screen never makes.
+    expect(regular.props.accessibilityRole).toBe('button');
+    expect(management.props.accessibilityRole).toBe('button');
+    expect(regular.props.accessibilityState?.selected).toBeUndefined();
+    expect(management.props.accessibilityState?.selected).toBeUndefined();
+    expect(result.queryByRole('radio')).toBeNull();
     expect(
       result.getByText('Recommended: an inference key for completions and this key’s usage.')
     ).toBeTruthy();
 
     await fireEvent.press(result.getByTestId('key-tier-management'));
-    expect(result.getByLabelText('Management key').props.accessibilityState).toMatchObject({
-      selected: true,
-    });
-    expect(
-      result.getByLabelText('Regular inference key, recommended').props.accessibilityState
-    ).toMatchObject({ selected: false });
     expect(
       result.getByText('Management: balance, analytics and key control — no completions.')
     ).toBeTruthy();
+    // Still buttons after the press — guidance changed, semantics did not.
+    expect(
+      result.getByLabelText('I have a Management key — show what it unlocks').props
+        .accessibilityRole
+    ).toBe('button');
+    expect(
+      result.getByLabelText('I have a Management key — show what it unlocks').props
+        .accessibilityState?.selected
+    ).toBeUndefined();
 
-    // The disclosure depth follows the selection too.
+    // The disclosure depth follows the guidance too.
     await fireEvent.press(result.getByLabelText('Why this matters'));
     expect(
       result.getByText('Cannot run inference — a Management key is rejected by /chat/completions.')
     ).toBeTruthy();
     expect(result.queryByText(/Cannot read the account balance/)).toBeNull();
+  });
+
+  it('states that the pasted key itself decides the tier', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    expect(
+      result.getByText(
+        'OpenRouter decides the key type from the key you paste — selecting a row below only changes this guidance.'
+      )
+    ).toBeTruthy();
+  });
+});
+
+describe('the already-connected notice', () => {
+  it('warns that connecting another key replaces the stored one', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: 'regular' });
+    expect(
+      result.getByText('A key is already stored on this device — connecting another replaces it.')
+    ).toBeTruthy();
+  });
+
+  it('shows no replacement notice on a genuine first run', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    expect(result.queryByText(/already stored on this device/)).toBeNull();
   });
 });
 

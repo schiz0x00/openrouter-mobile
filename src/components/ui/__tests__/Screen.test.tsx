@@ -12,7 +12,7 @@
 import React from 'react';
 import { Platform, StyleSheet } from 'react-native';
 
-import { Screen, ScreenTitle } from '@/components/ui';
+import { Screen, ScreenChromeProvider, ScreenTitle } from '@/components/ui';
 import { renderScreen } from '@/testing/screen';
 
 function flatStyleOf(node: { props: Record<string, unknown> }): Record<string, unknown> {
@@ -87,6 +87,60 @@ describe('Screen scroll chrome', () => {
     expect(flatStyleOf(button).minHeight).toBe(44);
     expect(button.props.accessibilityRole).toBe('button');
     await result.getByRole('button', { name: 'Refresh' });
+  });
+
+  it('reserves in-flow space for the web Refresh, aligned to the 640 column at the trailing edge', async () => {
+    setPlatformOS('web');
+    const result = await renderScreen(
+      <Screen testID="the-screen" onRefresh={() => {}} refreshing={false}>
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const button = result.getByTestId('screen-web-refresh');
+    // In flow, not absolutely positioned over the first content row.
+    const buttonStyle = flatStyleOf(button);
+    expect(buttonStyle.position).toBeUndefined();
+    expect(buttonStyle.top).toBeUndefined();
+    expect(buttonStyle.right).toBeUndefined();
+
+    // The row wrapping it is capped/centred with the content column and
+    // pins the pill to the trailing edge (flex-end follows direction, so
+    // RTL trailing is handled by layout, never a physical right inset).
+    const row = flatStyleOf(result.getByTestId('screen-web-refresh-row'));
+    expect(row.maxWidth).toBe(640);
+    expect(row.alignSelf).toBe('center');
+    expect(row.justifyContent).toBe('flex-end');
+    expect(row.flexDirection).toBe('row');
+
+    // The scroll content no longer spends the top clearance itself (the
+    // row above already did): it starts one standard step below the pill.
+    const scroller = result.getByTestId('the-screen');
+    const container = StyleSheet.flatten(scroller.props.contentContainerStyle as never) as Record<
+      string,
+      unknown
+    >;
+    expect(container.paddingTop).toBe(8);
+  });
+
+  it('clears the floating web tab pill before the Refresh row on web-tabs', async () => {
+    setPlatformOS('web');
+    // `barClearance` is the fixed pill bar's band (BAR_TOP + BAR_HEIGHT +
+    // spacing.lg in `_layout.web.tsx`). `edgeTop` for web-tabs is only the
+    // safe-area inset, so a Refresh positioned by `edgeTop` sat *inside*
+    // the pill's band — over its last tab trigger on narrow widths —
+    // instead of below it beside the title. The row must spend the full
+    // content clearance: safe-area top (47 in this harness) + barClearance
+    // + the standard breathing step (spacing.sm, 8).
+    const barClearance = 92;
+    const result = await renderScreen(
+      <ScreenChromeProvider chrome={{ kind: 'web-tabs', barClearance }}>
+        <Screen onRefresh={() => {}} refreshing={false}>
+          <ScreenTitle title="Overview" />
+        </Screen>
+      </ScreenChromeProvider>
+    );
+    const row = flatStyleOf(result.getByTestId('screen-web-refresh-row'));
+    expect(row.marginTop).toBe(47 + barClearance + 8);
   });
 
   it('shows no web refresh button when the screen has nothing to refresh', async () => {

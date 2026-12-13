@@ -348,9 +348,36 @@ function GuardrailSheet({
   const seedByok = existing?.include_byok_in_budgets === true;
   const [includeByok, setIncludeByok] = useState(seedByok);
   const [byokTouched, setByokTouched] = useState(false);
-  const [regions, setRegions] = useState<GuardrailDataRegion[]>(
-    existing?.allowed_data_regions ?? []
-  );
+  // `allowed_data_regions` keeps the server's null-vs-[] distinction raw:
+  // null is "unset — OpenRouter's default permits any region" and [] is a
+  // lockdown permitting nothing. Collapsing both into [] (then always
+  // submitting null for an empty selection) silently lifted a web-created
+  // lockdown on any save, rename included. The seed list is only the
+  // *display* selection; submission compares against it as a set (like ZDR /
+  // include_byok touched-only fields) and omits the field when unchanged, so
+  // an untouched PATCH preserves [] or null exactly as stored. Net-zero
+  // toggling on a [] seed therefore preserves the lockdown (fail-closed).
+  const seedRawRegions = existing?.allowed_data_regions ?? null;
+  const seedRegions = seedRawRegions ?? [];
+  const [regions, setRegions] = useState<GuardrailDataRegion[]>(seedRegions);
+  // An unknown (future) reset cadence arrives verbatim via the open enum.
+  // Seeding it as 'none' would PATCH reset_interval: null on any unrelated
+  // edit, silently converting it to a lifetime cap — so a capped-unknown
+  // editor shows the cadence read-only, disables cap/reset editing, and
+  // omits the limit/reset pair unless the user deliberately switches to
+  // No limit (which still sends the null pair as an explicit clear).
+  const existingReset = existing?.reset_interval ?? null;
+  const unknownReset =
+    existing !== null &&
+    existingReset !== null &&
+    existingReset !== 'daily' &&
+    existingReset !== 'weekly' &&
+    existingReset !== 'monthly' &&
+    existing.limit_usd !== null &&
+    existing.limit_usd !== undefined &&
+    existing.limit_usd !== 0
+      ? existingReset
+      : null;
   // Validation errors stay quiet until the field is touched — a freshly
   // opened create sheet must not greet the user with "needs a name".
   const [nameTouched, setNameTouched] = useState(false);
@@ -415,7 +442,9 @@ function GuardrailSheet({
   // Dirty = any field differs from its seed. Close attempts (scrim, X,
   // Android back, Cancel) route through `attemptClose`, which asks first
   // instead of silently dropping a half-typed edit.
-  const seedRegions = existing?.allowed_data_regions ?? [];
+  const regionsChanged =
+    regions.length !== seedRegions.length ||
+    regions.some((region) => !seedRegions.includes(region));
   const isDirty =
     name !== (existing?.name ?? '') ||
     description !== (existing?.description ?? '') ||
@@ -427,8 +456,7 @@ function GuardrailSheet({
       existing?.reset_interval === 'monthly'
         ? existing.reset_interval
         : 'none') ||
-    regions.length !== seedRegions.length ||
-    regions.some((region) => !seedRegions.includes(region)) ||
+    regionsChanged ||
     ZDR_PROVIDERS.some(
       (provider) => zdrTouched[provider] && zdrValues[provider] !== seedZdr[provider]
     ) ||
@@ -450,9 +478,16 @@ function GuardrailSheet({
       // The two travel together because the route rejects a body that sets
       // only one with a 400 — and `null` for both is a *set* pair, not an
       // absent one, so it is what clears an existing cap. Omitting them
-      // instead would leave the cap in place.
-      limit_usd: capMode === 'capped' ? parsedCap : null,
-      reset_interval: capMode === 'capped' ? RESET_TO_API[reset] : null,
+      // instead would leave the cap in place. The one omission: a capped
+      // guardrail whose reset cadence this app does not know keeps its pair
+      // untouched unless the user explicitly chose No limit (the deliberate
+      // clear, which still sends the null pair).
+      ...(unknownReset !== null && capMode === 'capped'
+        ? {}
+        : {
+            limit_usd: capMode === 'capped' ? parsedCap : null,
+            reset_interval: capMode === 'capped' ? RESET_TO_API[reset] : null,
+          }),
       // Only the per-provider ZDR fields the user actually changed. The
       // deprecated master `enforce_zdr` is never sent: present, it is copied
       // into every per-provider field the request did not name, so sending
@@ -476,9 +511,14 @@ function GuardrailSheet({
       // Sent only when touched, so a null (unset) reading stays unset rather
       // than being overwritten with the toggle's boolean default.
       ...(byokTouched ? { include_byok_in_budgets: includeByok } : {}),
-      // An empty array means "no region at all", which is a lockdown, so the
-      // unset state has to be sent as null rather than as [].
-      allowed_data_regions: regions.length > 0 ? regions : null,
+      // Sent only when the selection actually changed (as a set) from the
+      // seed — an untouched editor must not rewrite [] into null (lifting a
+      // lockdown) or null into anything else on an unrelated rename. When it
+      // did change: a non-empty selection travels as-is, and clearing a
+      // non-empty seed travels as null ("back to OpenRouter's default"). An
+      // empty-for-empty edit (seed [] untouched, or net-zero toggling) omits
+      // the field, preserving the lockdown.
+      ...(regionsChanged ? { allowed_data_regions: regions.length > 0 ? regions : null } : {}),
     };
     if (existing) {
       update.mutate(
@@ -513,8 +553,10 @@ function GuardrailSheet({
     onClose,
     parsedCap,
     regions,
+    regionsChanged,
     reset,
     seedZdr,
+    unknownReset,
     update,
     zdrTouched,
     zdrValues,
@@ -537,8 +579,7 @@ function GuardrailSheet({
       dismissible={!pending}
     >
       <TextField
-        label="Name"
-        accessibilityLabel="Guardrail name"
+        label="Guardrail name"
         value={name}
         onChangeText={changeName}
         placeholder="e.g. Production"
@@ -546,8 +587,7 @@ function GuardrailSheet({
       />
 
       <TextField
-        label="Description"
-        accessibilityLabel="Guardrail description"
+        label="Guardrail description"
         hint="What this policy is for. Shown on the list."
         value={description}
         onChangeText={setDescription}
@@ -565,6 +605,7 @@ function GuardrailSheet({
               key={option.value}
               label={option.label}
               variant={capMode === option.value ? 'primary' : 'secondary'}
+              selected={capMode === option.value}
               onPress={() => changeCapMode(option.value)}
               style={styles.action}
             />
@@ -578,20 +619,29 @@ function GuardrailSheet({
               onChangeText={changeCapText}
               placeholder="e.g. 100"
               keyboardType="decimal-pad"
+              editable={unknownReset === null}
               leading={
                 <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
                   $
                 </Text>
               }
             />
-            <View style={styles.segments}>
-              <Segmented
-                options={RESET_OPTIONS}
-                value={reset}
-                onChange={setReset}
-                accessibilityLabel="Cap reset period"
-              />
-            </View>
+            {unknownReset !== null ? (
+              <Text variant="caption" tone="secondary">
+                Reset period: {unknownReset}. This cadence was set on the account and cannot be
+                changed here — saving other changes leaves the cap and its reset exactly as they
+                are. Choose No limit above to clear the cap deliberately.
+              </Text>
+            ) : (
+              <View style={styles.segments}>
+                <Segmented
+                  options={RESET_OPTIONS}
+                  value={reset}
+                  onChange={setReset}
+                  accessibilityLabel="Cap reset period"
+                />
+              </View>
+            )}
           </>
         ) : null}
       </Field>
@@ -647,6 +697,7 @@ function GuardrailSheet({
                 key={option.value}
                 label={option.label}
                 tone={active ? 'accent' : 'neutral'}
+                selected={active}
                 onPress={() => toggleRegion(option.value)}
               />
             );
@@ -654,7 +705,9 @@ function GuardrailSheet({
         </View>
         {regions.length === 0 ? (
           <Text variant="caption" tone="tertiary">
-            No region selected — OpenRouter&apos;s default applies.
+            {Array.isArray(seedRawRegions) && seedRawRegions.length === 0
+              ? 'No region permitted — nothing is permitted. This guardrail currently permits no data region at all; selecting one lifts that lockdown.'
+              : 'No region selected — OpenRouter’s default applies.'}
           </Text>
         ) : null}
       </Field>
@@ -1143,7 +1196,11 @@ function GuardrailCard({
               <Button
                 label="Keep it"
                 variant="secondary"
-                onPress={() => setConfirmingDelete(false)}
+                onPress={() => {
+                  if (remove.isPending) return;
+                  setConfirmingDelete(false);
+                }}
+                disabled={remove.isPending}
                 style={styles.action}
               />
               <Button
@@ -1611,8 +1668,8 @@ export default function GuardrailsScreen() {
       : total !== null
         ? `${total} ${total === 1 ? 'guardrail' : 'guardrails'}`
         : `${guardrails.length} ${guardrails.length === 1 ? 'guardrail' : 'guardrails'}`,
-    zdrCount > 0 ? `${zdrCount} enforcing ZDR` : null,
-    cappedCount > 0 ? `${cappedCount} capped` : null,
+    zdrCount > 0 ? `${zdrCount} enforcing ZDR${pageShortfall > 0 ? ' of those shown' : ''}` : null,
+    cappedCount > 0 ? `${cappedCount} capped${pageShortfall > 0 ? ' of those shown' : ''}` : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -1684,7 +1741,7 @@ export default function GuardrailsScreen() {
         <Notice
           tone="info"
           title={`Showing ${guardrails.length} of ${total} guardrails`}
-          body={`OpenRouter pages this list and this screen reads one page per refresh, so ${pageShortfall} ${pageShortfall === 1 ? 'policy is' : 'policies are'} not listed here. They are enforced exactly as the ones shown — the list is a window on the account, not the whole of it. openrouter.ai pages through the rest.`}
+          body={`OpenRouter pages this list and this screen reads one page per refresh, so ${pageShortfall} ${pageShortfall === 1 ? 'policy is' : 'policies are'} not listed here. They are enforced exactly as the ones shown — the list is a window on the account, not the whole of it. The counts above are of those shown. openrouter.ai pages through the rest.`}
         />
       ) : null}
 

@@ -9,7 +9,7 @@
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { StyleSheet } from 'react-native';
+import { I18nManager, StyleSheet } from 'react-native';
 import * as Haptics from 'expo-haptics';
 
 import { themes } from '@/theme/tokens';
@@ -103,6 +103,52 @@ describe('ToggleRow', () => {
     expect(trackStyle).not.toBeNull();
     expect(eitherDanger).toContain(trackStyle?.backgroundColor);
     expect(eitherDanger).not.toContain(eitherAccent[0]);
+  });
+
+  /** The thumb's translateX in the rendered tree (seeded at the switch state). */
+  function thumbTranslateX(root: unknown): number | null {
+    let found: number | null = null;
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const current = node as { props?: { style?: unknown }; children?: unknown[] };
+      const style = flatten(current as never);
+      const transform = style.transform as { translateX?: number }[] | undefined;
+      transform?.forEach((entry) => {
+        if (typeof entry.translateX === 'number') found = entry.translateX;
+      });
+      (Array.isArray(current.children) ? current.children : []).forEach(walk);
+    };
+    walk(root);
+    return found;
+  }
+
+  it('signed thumb travel: the on thumb travels +19 in LTR', async () => {
+    const original = I18nManager.isRTL;
+    I18nManager.isRTL = false;
+    try {
+      const ltr = await renderInTheme(
+        <ToggleRow label="Flag" value onToggle={jest.fn()} testID="toggle" />
+      );
+      // 46 track − 22 thumb − 4 padding − 1 border = 19 of travel, positive.
+      expect(thumbTranslateX(ltr.root)).toBe(19);
+    } finally {
+      I18nManager.isRTL = original;
+    }
+  });
+
+  it('signed thumb travel: the on thumb travels −19 in RTL, inside the track', async () => {
+    const original = I18nManager.isRTL;
+    I18nManager.isRTL = true;
+    try {
+      const rtl = await renderInTheme(
+        <ToggleRow label="Flag" value onToggle={jest.fn()} testID="toggle" />
+      );
+      // In RTL the thumb rests at the right and travels left; an unsigned
+      // +19 would push it outside the track.
+      expect(thumbTranslateX(rtl.root)).toBe(-19);
+    } finally {
+      I18nManager.isRTL = original;
+    }
   });
 
   it('disabled rows do not toggle', async () => {

@@ -25,9 +25,10 @@
 
 import { fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
-import { AccessibilityInfo, FlatList, StyleSheet } from 'react-native';
+import { AccessibilityInfo, FlatList, Platform, StyleSheet } from 'react-native';
 
 import ModelsScreen from '../models';
+import { ScreenChromeProvider } from '../../../components/ui';
 import { ApiError } from '../../../lib/api/errors';
 import { useProviderIcons } from '../../../hooks/queries';
 import {
@@ -243,6 +244,22 @@ describe('scrolling back to the top', () => {
     await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
   });
 
+  it('scrolls to the top when the settled search term narrows the results', async () => {
+    // The search field is pinned, so it can be typed in at any scroll depth.
+    // Settling on a term that shrinks the list must return the viewport to
+    // the first matches — not strand it clamped at the bottom of the
+    // shrunken list, above the footer and below every match.
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    scrollSpy.mockClear();
+
+    await userEvent.type(await result.findByTestId('models-search'), 'vision');
+
+    await waitFor(() => expect(result.getByText('Vision Pro')).toBeTruthy());
+    expect(scrollSpy).toHaveBeenCalledWith({ offset: 0, animated: false });
+  });
+
   it('scrolls to the top when the search is submitted', async () => {
     givenApi({ fetchModels: CATALOG });
     const result = await renderScreen(<ModelsScreen />);
@@ -327,6 +344,53 @@ describe('result-count announcement', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('the pinned block and its freshness line', () => {
+  it('mounts the ticking FreshnessNote, with the count as its own caption', async () => {
+    // The age used to be a static `formatLastUpdated` fragment of the title
+    // caption, frozen at "just now" for the session. The note owns its own
+    // tick, so mounting it (separate from the count caption) is what lets
+    // the age escalate while the tab sits open.
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    expect(result.getByLabelText(/Show absolute time/)).toBeTruthy();
+    expect(result.getByText('4 models in the catalog')).toBeTruthy();
+    // The count caption no longer carries the age fragment with it.
+    expect(result.queryByText(/4 models in the catalog · Updated/)).toBeNull();
+  });
+
+  it('keeps the list out of automatic content-inset adjustment', async () => {
+    // The pinned block above the list (not this scroll view) is what must
+    // clear the iOS top inset under Screen's chrome contract; an automatic
+    // inset here would leave a dead band under the pinned controls.
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    expect(result.getByTestId('models-list').props.contentInsetAdjustmentBehavior).toBe('never');
+  });
+
+  it('pads the pinned block by the top inset the column did not spend (iOS native tabs)', async () => {
+    // On iOS native tabs Screen pads the column by 0 and credits the inset
+    // to the first scroll view. The pinned block is not a scroll view, so
+    // without this padding it would render under the status bar. The
+    // harness safe area reports a 47pt top inset.
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(
+      <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
+        <ModelsScreen />
+      </ScreenChromeProvider>
+    );
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    const pinned = flatStyleOf(result.getByTestId('models-pinned-controls'));
+    // iOS: full 47pt inset + the block's own 8pt top step. Other platforms
+    // already have the column padded by Screen, so only the step applies.
+    expect(pinned.paddingTop).toBe(Platform.OS === 'ios' ? 47 + 8 : 8);
   });
 });
 

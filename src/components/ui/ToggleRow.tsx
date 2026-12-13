@@ -21,14 +21,10 @@
  */
 
 import React, { useEffect } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
-import Animated, {
-  Easing,
-  useAnimatedStyle,
-  useSharedValue,
-  withTiming,
-} from 'react-native-reanimated';
+import { I18nManager, Pressable, StyleSheet, View } from 'react-native';
+import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 
+import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Text } from './Text';
 
@@ -80,15 +76,17 @@ export function ToggleRow({
     }
     progress.value = withTiming(value ? 1 : 0, {
       duration: theme.motion.duration.fast,
-      // The easeOut curve's neighbour in Reanimated's set (the token's
-      // cubic-bezier points are for RN Animated; every other animated
-      // component in the app uses this same out-cubic).
-      easing: Easing.out(Easing.cubic),
+      easing: easeOut(theme),
     });
   }, [value, reduceMotion, progress, theme]);
 
+  // Travel is signed by direction: in RTL the thumb rests at the right
+  // (cross-start) and the "on" end is to its left, so an always-positive
+  // translateX would push it ~19px outside the track. Mirroring the sign
+  // keeps the thumb on the track in both directions.
+  const travelSign = I18nManager.isRTL ? -1 : 1;
   const thumbTransform = useAnimatedStyle(() => ({
-    transform: [{ translateX: progress.value * THUMB_TRAVEL }],
+    transform: [{ translateX: progress.value * THUMB_TRAVEL * travelSign }],
   }));
 
   const onTrackColor = tone === 'danger' ? theme.colors.danger : theme.colors.accent;
@@ -122,7 +120,15 @@ export function ToggleRow({
       accessibilityRole="switch"
       accessibilityLabel={a11yLabel}
       accessibilityState={{ checked: value, disabled }}
-      style={({ pressed, hovered }) => [
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
         styles.row,
         {
           minHeight: 44,
@@ -131,6 +137,15 @@ export function ToggleRow({
           paddingHorizontal: inset ? 0 : theme.spacing.lg,
           backgroundColor: pressed || hovered ? theme.colors.surfacePressed : 'transparent',
         },
+        // Web keyboard focus: the accent outline `Button`/`ListRow` show, so
+        // the switch the keyboard lands on is visibly focused.
+        focused && !disabled
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+            }
+          : null,
       ]}
     >
       <View

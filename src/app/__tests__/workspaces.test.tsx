@@ -42,6 +42,7 @@ import React from 'react';
 
 import WorkspacesScreen from '../workspaces';
 import { ApiError } from '../../lib/api/errors';
+import { clearAllLocalData } from '../../lib/storage/clearAll';
 import {
   givenApi,
   givenApiFailure,
@@ -329,6 +330,55 @@ describe('setting a cap', () => {
   });
 });
 
+describe('a wipe landing while a budget save is in flight', () => {
+  it('does not roll the pre-wipe rows back into the cache when the save then fails', async () => {
+    // The optimistic patch/rollback here is screen-level, outside the
+    // mutation hooks' wipe guard — so it captures the generation itself. A
+    // save still in flight when `clearAllLocalData` bumps the generation
+    // (the harness owns the client, so the wipe is called without one: the
+    // generation bump is synchronous either way, and is the guard under
+    // test) must not write the pre-wipe rows back on failure — that is the
+    // resurrection the wipe exists to prevent, through the one write path
+    // the hook guard does not cover.
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    let rejectSave: ((error: unknown) => void) | undefined;
+    (mockedOpenrouter.upsertWorkspaceBudget as jest.Mock).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSave = reject;
+        })
+    );
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, '250');
+    await fireEvent.press(result.getByTestId('budget-save-monthly'));
+    await waitFor(() =>
+      expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalledWith('w1', 'monthly', 250)
+    );
+
+    await clearAllLocalData();
+    rejectSave?.(new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' }));
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+
+    // No discard prompt here, unlike the un-wiped failed-save flow: the
+    // editor seeds its "original" amount from the cached row, and the
+    // guarded rollback never restored that row — so the typed $250 now
+    // matches the seed and Cancel simply closes.
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
+
+    // The rollback was superseded by the wipe, so the cache was NOT restored
+    // to the pre-wipe $500.00 rows: the optimistic $250.00 patch is what
+    // remains (in the real flow the wipe's own cache clear has emptied it —
+    // either way, nothing pre-wipe was written back).
+    await waitFor(() => expect(result.getByText('$250.00')).toBeTruthy());
+    expect(result.queryByText('$500.00')).toBeNull();
+  });
+});
+
 describe('a zero cap reported by the server', () => {
   it('reads as no cap, not as a cap that has been hit', async () => {
     // `$0.00` would be the most expensive possible misreading of a cleared
@@ -478,6 +528,44 @@ describe('a regular key', () => {
     const result = await renderScreen(<WorkspacesScreen />, { tier: 'regular' });
     await waitFor(() => expect(result.getByText('Workspaces need a Management key')).toBeTruthy());
     expect(mockedOpenrouter.fetchWorkspaces).not.toHaveBeenCalled();
+  });
+});
+
+describe('an unknown future reset cadence', () => {
+  it('renders it read-only, verbatim, and counts it as a cap', async () => {
+    // The schema parses `reset_interval` as an open enum, so a cadence this
+    // app does not know ('yearly') arrives intact. It used to render no row
+    // at all and the card reported "No caps" about a set containment control.
+    givenApi({
+      fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, reset_interval: 'yearly', limit_usd: 900 }],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+
+    await waitFor(() => expect(result.getByText('yearly')).toBeTruthy());
+    expect(result.getByText('$900.00')).toBeTruthy();
+    expect(result.getByText(/cannot be changed here/)).toBeTruthy();
+    // Counted in the header, and the card carries the Capped chip.
+    expect(result.getByText('1 capped')).toBeTruthy();
+    expect(result.queryByText('No caps')).toBeNull();
+
+    // Read-only: tapping the row opens no editor (the PUT cannot address it).
+    await fireEvent.press(result.getByText('yearly'));
+    expect(result.queryByTestId('budget-input-daily')).toBeNull();
+  });
+
+  it('shows an uncapped unknown cadence as Open without counting it', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, reset_interval: 'yearly', limit_usd: 0 }],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+
+    await waitFor(() => expect(result.getByText('yearly')).toBeTruthy());
+    // The known intervals are Open too; the yearly row joins them as Open
+    // and, being uncapped, does not count toward the header.
+    expect(result.getAllByText('Open').length).toBeGreaterThan(0);
+    expect(result.getByText('No caps')).toBeTruthy();
   });
 });
 

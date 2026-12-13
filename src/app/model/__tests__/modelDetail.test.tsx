@@ -284,4 +284,102 @@ describe('model detail benchmarks', () => {
     expect(result.getByText('Coding index')).toBeTruthy();
     expect(result.getByText('Intelligence index')).toBeTruthy();
   });
+
+  it('renders a Design Arena ELO on its own scale — no /100, no full bar, no cross-scale sort', async () => {
+    // Design Arena deliberately FIRST in the payload and its ELO (1150) far
+    // above every AA value: a raw cross-scale sort would promote it to the
+    // top with a clamped-full `/100` bar, which is exactly the false claim
+    // this pins against.
+    const mixed = {
+      ...MODEL,
+      benchmarks: {
+        design_arena: { elo: 1150 },
+        artificial_analysis: { intelligence_index: 38, coding_index: 52 },
+      },
+    };
+    const result = await renderModel(mixed);
+
+    await waitFor(() => expect(result.getByText('Design Arena · ELO')).toBeTruthy());
+
+    // Plain value on its own scale: grouped integer, never compact, no suffix.
+    expect(result.getByText('1,150')).toBeTruthy();
+    expect(result.queryByText('1.15K/100')).toBeNull();
+    expect(result.queryByText(/1\.15K/)).toBeNull();
+    const eloRow = result.getByLabelText('Design Arena · ELO: 1,150');
+    expect(eloRow.props.accessibilityLabel).not.toContain('out of 100');
+
+    // No benchmark bar anywhere on the ELO row: walk its subtree and check
+    // no fill claims a 0..100 width (`100%` would be the clamped-full bar).
+    const widths: string[] = [];
+    const collect = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const record = node as { props?: { style?: unknown }; children?: unknown };
+      const style = record.props?.style;
+      const flat = Array.isArray(style)
+        ? Object.assign({}, ...style.map((s) => (typeof s === 'object' ? s : {})))
+        : style;
+      const width = (flat as { width?: unknown } | undefined)?.width;
+      if (typeof width === 'string') widths.push(width);
+      if (Array.isArray(record.children)) record.children.forEach(collect);
+      else if (record.children && typeof record.children === 'object') collect(record.children);
+    };
+    collect(eloRow);
+    expect(widths).not.toContain('100%');
+    expect(widths).toEqual([]);
+
+    // AA indices still sort strongest-first among themselves, and the ELO
+    // is not promoted above them by its raw magnitude: the /100 values
+    // render (in order) before the ELO value in the tree.
+    const texts: string[] = [];
+    const collectText = (node: unknown): void => {
+      if (typeof node === 'string') texts.push(node);
+      else if (Array.isArray(node)) node.forEach(collectText);
+      else if (node && typeof node === 'object')
+        collectText((node as { children?: unknown }).children);
+    };
+    collectText(result.toJSON());
+    expect(texts.indexOf('52/100')).toBeLessThan(texts.indexOf('1,150'));
+    expect(texts.indexOf('38/100')).toBeLessThan(texts.indexOf('1,150'));
+    const percentValues = texts.filter((t) => /\/100$/.test(t));
+    expect(percentValues).toEqual(['52/100', '38/100']);
+  });
+});
+
+describe('model detail provider copy accessibility', () => {
+  it('keeps Copy provider tag outside the merged card summary as its own stop', async () => {
+    const result = await renderModel();
+
+    await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
+
+    // The merged spoken summary still exists over the non-interactive head…
+    const summary = result.getByLabelText(/Amazon Bedrock, route amazon-bedrock/);
+    expect(summary.props.accessible).toBe(true);
+
+    // …and the copy button is a separate, activatable stop that is NOT a
+    // descendant of that accessible summary element.
+    const copy = result.getByLabelText('Copy provider tag amazon-bedrock');
+    expect(copy.props.accessibilityRole).toBe('button');
+    let ancestor: typeof copy | null = copy.parent;
+    while (ancestor) {
+      const label = ancestor.props.accessibilityLabel;
+      if (typeof label === 'string') expect(label).not.toMatch(/Amazon Bedrock, route/);
+      ancestor = ancestor.parent;
+    }
+
+    mockedClipboard.setStringAsync.mockClear();
+    await fireEvent.press(copy);
+    expect(mockedClipboard.setStringAsync).toHaveBeenCalledWith('amazon-bedrock');
+  });
+});
+
+describe('model detail description', () => {
+  it('renders a long description in full with no line cap', async () => {
+    const long =
+      'Sentence one about routing. Sentence two about latency. Sentence three about cost. ' +
+      'Sentence four about coverage. Sentence five about fallbacks. Sentence six about limits.';
+    const result = await renderModel({ ...MODEL, description: long });
+
+    const node = await waitFor(() => result.getByText(long));
+    expect(node.props.numberOfLines).toBeUndefined();
+  });
 });

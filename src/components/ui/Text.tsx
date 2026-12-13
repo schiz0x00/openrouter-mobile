@@ -15,6 +15,7 @@
  * code-aligned text in a proportional font.
  */
 
+import React, { forwardRef } from 'react';
 import {
   StyleSheet,
   Text as RNText,
@@ -61,22 +62,22 @@ export interface AppTextProps extends TextProps {
   style?: StyleProp<TextStyle>;
 }
 
-export function Text({
-  variant = 'body',
-  tone = 'primary',
-  tabular,
-  center,
-  style,
-  ...rest
-}: AppTextProps) {
+export const Text = forwardRef<RNText, AppTextProps>(function Text(
+  { variant = 'body', tone = 'primary', tabular, center, style, ...rest },
+  ref
+) {
   const theme = useTheme();
   const scale = theme.type[variant];
+  // `tabular ?? scale.tabular` already resolves the token default, so the
+  // render condition is this alone: an explicit `tabular={false}` on a
+  // tabular-by-default style (`mono`) must be able to turn figures off.
   const useTabular = tabular ?? scale.tabular;
   // Only `mono` carries a family today; the other styles have no such key.
   const fontFamily = 'fontFamily' in scale ? scale.fontFamily : undefined;
 
   return (
     <RNText
+      ref={ref}
       {...rest}
       style={[
         {
@@ -87,14 +88,14 @@ export function Text({
           fontFamily,
           color: theme.colors[TONE_COLOR[tone]],
         },
-        scale.tabular || useTabular ? styles.tabular : null,
+        useTabular ? styles.tabular : null,
         variant === 'overline' ? styles.uppercase : null,
         center ? styles.center : null,
         style,
       ]}
     />
   );
-}
+});
 
 const styles = StyleSheet.create({
   tabular: { fontVariant: ['tabular-nums'] },

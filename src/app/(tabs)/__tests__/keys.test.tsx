@@ -20,9 +20,10 @@
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import React from 'react';
-import { AccessibilityInfo, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Platform, StyleSheet } from 'react-native';
 
 import KeysScreen from '../keys';
+import { ScreenChromeProvider } from '../../../components/ui';
 import {
   RESET_OPTIONS,
   RESET_TO_API,
@@ -139,8 +140,11 @@ describe('the list', () => {
     );
     // One compact warning line, not the bordered card.
     expect(result.getByText('1 key uncapped — set a cap')).toBeTruthy();
-    // Fresh data says nothing about freshness.
-    expect(result.queryByText(/Updated/)).toBeNull();
+    // Fresh data still mounts the freshness note (it owns its own tick, so
+    // the age escalates while the tab sits open — the old screen-level
+    // clock gate could essentially never become true and was dead code).
+    expect(result.getByText(/Updated/)).toBeTruthy();
+    expect(result.getByLabelText(/Show absolute time/)).toBeTruthy();
   });
 
   it('says no spend yet at a genuine $0, and omits headroom it cannot sum honestly', async () => {
@@ -432,5 +436,33 @@ describe('wide-screen width cap', () => {
     expect(pinned.maxWidth).toBe(640);
     expect(pinned.width).toBe('100%');
     expect(pinned.alignSelf).toBe('center');
+  });
+
+  it('keeps the list out of automatic content-inset adjustment', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    expect(result.getByTestId('keys-list').props.contentInsetAdjustmentBehavior).toBe('never');
+  });
+
+  it('pads the pinned title/create block by the unspent top inset (iOS native tabs)', async () => {
+    // As on Models: under iOS native tabs the column pads 0 and credits the
+    // inset to the first scroll view — the list. The pinned block is not a
+    // scroll view, so it spends `edgeTop - top` itself (47pt in the harness
+    // safe area, plus its own 8pt top step); elsewhere the column padding
+    // already clears the bar and only the step applies.
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(
+      <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
+        <KeysScreen />
+      </ScreenChromeProvider>
+    );
+
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    const pinned = StyleSheet.flatten(
+      result.getByTestId('keys-pinned-create').props.style as never
+    ) as Record<string, unknown>;
+    expect(pinned.paddingTop).toBe(Platform.OS === 'ios' ? 47 + 8 : 8);
   });
 });

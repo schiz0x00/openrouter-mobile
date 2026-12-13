@@ -16,7 +16,8 @@ import { StyleSheet } from 'react-native';
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
 
-import { Button } from '../Button';
+import { Button, IconButton } from '../Button';
+import { Icon } from '../Icon';
 
 function renderInTheme(element: React.ReactElement) {
   return render(<ThemeProvider>{element}</ThemeProvider>);
@@ -179,5 +180,51 @@ describe('Button press feedback', () => {
     await renderInTheme(<Button label="Go" testID="btn" onPress={onPress} />);
     await fireEvent.press(screen.getByTestId('btn'));
     expect(onPress).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('IconButton disabled', () => {
+  it('re-tones the glyph to textDisabled with no blanket opacity dim', async () => {
+    const { root } = await renderInTheme(
+      <IconButton label="Close" disabled testID="icon-btn" onPress={jest.fn()}>
+        <Icon name="close" size={18} />
+      </IconButton>
+    );
+    const button = screen.getByTestId('icon-btn');
+    expect(button.props.accessibilityState).toEqual(expect.objectContaining({ disabled: true }));
+    // No opacity anywhere on the button host style (the old 0.4 dim blended
+    // the glyph under the non-text contrast floor).
+    const hostStyle = flatten(button);
+    expect(hostStyle.opacity).toBeUndefined();
+
+    // The glyph itself carries the disabled tint.
+    const tints: unknown[] = [];
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const current = node as { props?: Record<string, unknown>; children?: unknown[] };
+      if (current.props?.tintColor !== undefined) tints.push(current.props.tintColor);
+      (Array.isArray(current.children) ? current.children : []).forEach(walk);
+    };
+    walk(root);
+    expect(eitherDisabledInk).toContain(tints[0]);
+  });
+
+  it('enabled IconButton keeps the glyph secondary tint', async () => {
+    const { root } = await renderInTheme(
+      <IconButton label="Close" testID="icon-btn" onPress={jest.fn()}>
+        <Icon name="close" size={18} />
+      </IconButton>
+    );
+    const tints: unknown[] = [];
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const current = node as { props?: Record<string, unknown>; children?: unknown[] };
+      if (current.props?.tintColor !== undefined) tints.push(current.props.tintColor);
+      (Array.isArray(current.children) ? current.children : []).forEach(walk);
+    };
+    walk(root);
+    const eitherSecondary = [themes.light.colors.textSecondary, themes.dark.colors.textSecondary];
+    expect(eitherSecondary).toContain(tints[0]);
+    expect(screen.getByTestId('icon-btn')).toBeTruthy();
   });
 });

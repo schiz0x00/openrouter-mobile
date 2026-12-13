@@ -31,6 +31,25 @@ function largeArcFlag(path: string): string {
   return match?.[1] ?? '';
 }
 
+/** Outer-arc endpoints of an arc path: the `M` start and each outer `A` end. */
+function outerArcEndpoints(path: string, outerRadius: number): [number, number][] {
+  const start = /^M (-?[\d.]+) (-?[\d.]+)/.exec(path);
+  const points: [number, number][] = start ? [[Number(start[1]), Number(start[2])]] : [];
+  // The outer arcs come first, all at the outer radius; the inner arcs
+  // follow the `L` to the inner radius and end the walk.
+  for (const m of path.matchAll(/A ([\d.]+) [\d.]+ 0 \d \d (-?[\d.]+) (-?[\d.]+)/g)) {
+    if (Number(m[1]) !== outerRadius) break;
+    points.push([Number(m[2]), Number(m[3])]);
+  }
+  return points;
+}
+
+/** Angle (0 at 12 o'clock, clockwise) of a point around the test centre. */
+function angleOf([x, y]: [number, number]): number {
+  const a = Math.atan2(x - 84, -(y - 84));
+  return a < 0 ? a + Math.PI * 2 : a;
+}
+
 describe('niceTicks', () => {
   it('keeps sub-cent steps distinct at max = 0.004 (charts#2)', () => {
     const ticks = niceTicks(0, 0.004);
@@ -119,11 +138,29 @@ describe('arcPath', () => {
   const OUTER = 82;
   const INNER = 60;
 
-  it('draws a full ring with the large-arc flag set', () => {
+  it('draws a full ring as two half-turn arcs per radius, not one degenerate arc', () => {
+    // A single arc with coincident endpoints is omitted entirely by SVG
+    // semantics — the flag alone gave false confidence in a path that drew
+    // nothing. The full turn must arrive as multiple arc commands whose
+    // midpoint endpoint is distinct from the seam endpoints.
     const full = arcPath(CX, CY, OUTER, INNER, 0, Math.PI * 2);
     expect(full.startsWith('M ')).toBe(true);
-    expect(largeArcFlag(full)).toBe('1');
     expect(full.endsWith('Z')).toBe(true);
+    expect(full.match(/A /g)).toHaveLength(4);
+    const outer = outerArcEndpoints(full, OUTER);
+    expect(outer).toHaveLength(3);
+    // Start and end meet at the seam (12 o'clock)…
+    expect(outer[0]).toEqual(outer[2]);
+    // …but the half-turn midpoint is a genuinely different point.
+    expect(outer[1]).not.toEqual(outer[0]);
+    const [midX, midY] = outer[1] ?? [0, 0];
+    expect(midX).toBeCloseTo(CX, 0);
+    expect(midY).toBeCloseTo(CY + OUTER, 0);
+    // With an inset, the seam stays open: endpoints pulled apart by delta.
+    const insetFull = arcPath(CX, CY, OUTER, INNER, 0, Math.PI * 2, 1);
+    expect(insetFull.match(/A /g)).toHaveLength(4);
+    const insetOuter = outerArcEndpoints(insetFull, OUTER);
+    expect(insetOuter[0]).not.toEqual(insetOuter[2]);
   });
 
   it('sets the large-arc flag only past a half turn', () => {
@@ -141,17 +178,38 @@ describe('arcPath', () => {
     expect(x).toBeGreaterThan(CX);
   });
 
-  it('clamps a huge inset to half the sweep instead of inverting the arc', () => {
+  it('clamps a huge inset to a quarter of the sweep instead of inverting the arc', () => {
     const plain = arcPath(CX, CY, OUTER, INNER, 0, 1);
     const clamped = arcPath(CX, CY, OUTER, INNER, 0, 1, 10_000);
-    // The start point moved inward (not past the end point): the arc
-    // collapsed toward the midpoint rather than wrapping backwards.
+    // The start point moved inward (not past the end point), and stops at
+    // the quarter-sweep angle (0.25 rad) — not the midpoint: at least half
+    // of any slice's sweep always draws.
     expect(startPoint(clamped)).not.toBe(startPoint(plain));
+    const outer = outerArcEndpoints(clamped, OUTER);
+    const angles = outer.map(angleOf);
+    const span = (angles[1] ?? 0) - (angles[0] ?? 0);
+    expect(angles[0]).toBeCloseTo(0.25, 1);
+    expect(span).toBeGreaterThanOrEqual(0.5 - 0.001);
     const [x1, y1] = startPoint(clamped).split(' ').map(Number);
     const [px] = startPoint(plain).split(' ').map(Number);
-    // Midpoint angle 0.5 rad puts x well past the plain start at angle 0.
     expect(x1).toBeGreaterThan(px ?? 0);
     expect(Number.isFinite(y1)).toBe(true);
+  });
+
+  it('keeps a tiny slice visible: at least half its sweep draws under the inset', () => {
+    // A 0.02 rad slice (~0.32% of the ring — under the old ~0.45% swallow
+    // threshold) with the donut's 1pt inset: the inset angle (1/71 ≈
+    // 0.0141 rad per side) exceeds half the sweep, so the old half-sweep
+    // clamp collapsed it to a hair and the slice vanished behind the track.
+    const sweep = 0.02;
+    const path = arcPath(CX, CY, OUTER, INNER, 0, sweep, 1);
+    const outer = outerArcEndpoints(path, OUTER);
+    expect(outer).toHaveLength(2);
+    // Distinct outer endpoints spanning at least half the slice's sweep.
+    expect(outer[0]).not.toEqual(outer[1]);
+    const start = angleOf(outer[0] ?? [0, 0]);
+    const end = angleOf(outer[1] ?? [0, 0]);
+    expect(end - start).toBeGreaterThanOrEqual(sweep / 2 - 0.001);
   });
 
   it('still draws a zero-sweep segment (the single-slice case)', () => {

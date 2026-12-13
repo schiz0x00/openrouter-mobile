@@ -15,11 +15,12 @@
  * granularity, or it has no time axis at all.
  */
 
-import { fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
 
 import UsageScreen from '@/app/(tabs)/usage';
 import { ApiError } from '@/lib/api/errors';
+import { buildTimeRange, formatBucketLabel } from '@/lib/format/dates';
 import { useAnalyticsRangeStore } from '@/state/analyticsRange';
 import { givenApi, mockedOpenrouter, renderScreen, resetApi, waitFor } from '@/testing/screen';
 
@@ -73,7 +74,8 @@ const emptyResponse = () => ({
  */
 function givenRowsByDimension(
   rowsByDimension: Record<string, Record<string, unknown>[]>,
-  trendRows: Record<string, unknown>[] = []
+  trendRows: Record<string, unknown>[] = [],
+  options: { truncatedModel?: boolean } = {}
 ) {
   (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
     async (body: { dimensions?: string[]; timeRange?: { start: string } }) => {
@@ -85,11 +87,16 @@ function givenRowsByDimension(
           },
         };
       }
-      const rows = rowsByDimension[body.dimensions[0] ?? ''] ?? [];
+      const dimension = body.dimensions[0] ?? '';
+      const rows = rowsByDimension[dimension] ?? [];
       return {
         data: {
           data: rows,
-          metadata: { query_time_ms: 1, row_count: rows.length, truncated: false },
+          metadata: {
+            query_time_ms: 1,
+            row_count: rows.length,
+            truncated: dimension === 'model' ? (options.truncatedModel ?? false) : false,
+          },
         },
       };
     }
@@ -370,6 +377,41 @@ describe('the donut', () => {
     expect(screen.getByText('total')).toBeTruthy();
     expect(screen.getAllByText('60.0%').length).toBeGreaterThan(0);
   });
+
+  it('labels a capped centre as a partial total, with the note at the donut', async () => {
+    // The centre figure is the sum of a `limit: 200` query. When OpenRouter
+    // reports the result truncated, calling that sum "total" at the donut —
+    // far below the top-of-screen notice that may have scrolled away —
+    // presents a partial sum as the period total.
+    givenRowsByDimension(
+      {
+        model: [
+          { model: 'openai/gpt-5', total_usage: 6, request_count: 60, tokens_prompt: 600 },
+          { model: 'anthropic/claude', total_usage: 4, request_count: 40, tokens_prompt: 400 },
+        ],
+      },
+      [
+        {
+          total_usage: 10,
+          request_count: 100,
+          tokens_prompt: 1_000,
+          tokens_completion: 500,
+          reasoning_tokens: 10,
+        },
+      ],
+      { truncatedModel: true }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(screen.getAllByText('openai/gpt-5').length).toBeGreaterThanOrEqual(2)
+    );
+    expect(screen.getByText('partial total')).toBeTruthy();
+    expect(screen.queryByText('total')).toBeNull();
+    expect(screen.getByText('Partial total')).toBeTruthy();
+    expect(screen.getByText(/centre figure excludes smaller models/)).toBeTruthy();
+  });
 });
 
 describe('total first-load failure', () => {
@@ -415,6 +457,100 @@ describe('switching ranges', () => {
       },
       { timeout: 5_000 }
     );
+
+    // The chart stays on the *previous* window's axis: its peak caption
+    // names the previous window's first bucket, not the new window's start
+    // (into which a rebased series would clamp the old rows). The caption
+    // text matches at more than one level of the ui `Text` tree, so every
+    // match's flattened text is checked rather than one node.
+    const flattenText = (value: unknown): string =>
+      typeof value === 'string'
+        ? value
+        : Array.isArray(value)
+          ? value.map(flattenText).join('')
+          : '';
+    const captionTexts = screen
+      .getAllByText(/peak \$5\.00/)
+      .map((node) => flattenText(node.props.children));
+    const previousStartLabel = formatBucketLabel(buildTimeRange('30d').start, 'day');
+    const newStartLabel = formatBucketLabel(buildTimeRange('7d').start, 'day');
+    expect(captionTexts.some((text) => text.includes(previousStartLabel))).toBe(true);
+    expect(captionTexts.every((text) => !text.includes(newStartLabel))).toBe(true);
+
+    // The per-request card is marked busy while its window is the previous
+    // one, like every other section on the screen.
+    let node: unknown = screen.getByText('Per-request shape');
+    let busy = false;
+    while (node && typeof node === 'object' && 'props' in node) {
+      const props = (node as { props?: { accessibilityState?: { busy?: boolean } } }).props;
+      if (props?.accessibilityState?.busy) {
+        busy = true;
+        break;
+      }
+      node = (node as { parent?: unknown }).parent;
+    }
+    expect(busy).toBe(true);
+  });
+});
+
+describe('the rolling window', () => {
+  const trendEnds = (): string[] =>
+    sentBodies()
+      .filter((body) => !body.dimensions)
+      .map((body) => (body.timeRange as { end: string }).end);
+
+  it('rolls the 30d window at UTC midnight instead of polling the frozen one', async () => {
+    // The explicit `timeRange` this screen passes the hook used to be
+    // memoised on `[range]` alone, so mounted-all-session (NativeTabs) the
+    // window froze at mount: after midnight the closed days never aged out
+    // and every later request repeated the stale window. The bucket roll
+    // must re-issue the queries over the rolled window.
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date('2026-01-08T23:59:30.000Z'));
+      await renderScreen(<UsageScreen />);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(trendEnds()).toContain('2026-01-08T00:00:00Z');
+
+      await act(async () => {
+        jest.advanceTimersByTime(30_000);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+
+      expect(trendEnds()).toContain('2026-01-09T00:00:00Z');
+      expect(trendEnds().at(-1)).toBe('2026-01-09T00:00:00Z');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('rolls the 24h window across the hour', async () => {
+    jest.useFakeTimers();
+    try {
+      useAnalyticsRangeStore.setState({ usageRange: '24h' });
+      jest.setSystemTime(new Date('2026-01-08T10:59:30.000Z'));
+      await renderScreen(<UsageScreen />);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(trendEnds()).toContain('2026-01-08T10:00:00Z');
+
+      await act(async () => {
+        jest.advanceTimersByTime(30_000);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+
+      expect(trendEnds()).toContain('2026-01-08T11:00:00Z');
+      expect(trendEnds().at(-1)).toBe('2026-01-08T11:00:00Z');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 

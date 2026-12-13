@@ -62,7 +62,18 @@ export function Surface({
           borderRadius,
           padding,
         },
-        shouldBorder ? { borderWidth: theme.hairline, borderColor: theme.colors.border } : null,
+        // An elevated surface separates with the elevated outline (the
+        // strong border on the lifted fill — in dark, where shadow is a
+        // no-op, this is the separation) plus its elevation level; a base
+        // surface keeps the plain border. Dark elevation is all zeros, so
+        // spreading it costs nothing there.
+        shouldBorder
+          ? {
+              borderWidth: theme.hairline,
+              borderColor: level === 'elevated' ? theme.colors.borderElevated : theme.colors.border,
+            }
+          : null,
+        level === 'elevated' ? theme.elevation.elevated : null,
         style,
       ]}
     >

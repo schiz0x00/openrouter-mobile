@@ -417,7 +417,12 @@ export function trendDirection(series: Series): 'up' | 'down' | 'flat' {
   const second = series.points.slice(half).reduce((s, p) => s + p.v, 0);
   if (first === 0 && second === 0) return 'flat';
   if (first === 0) return 'up';
-  const ratio = (second - first) / first;
+  // Divide by |first|, exactly as `percentChange` divides by |previous|: a
+  // signed denominator inverts the verdict whenever the first half is
+  // negative — a rise from a credit-adjustment bucket into positive
+  // territory computed a large negative ratio ("down"), and a deepening
+  // negative computed a positive one ("up").
+  const ratio = (second - first) / Math.abs(first);
   if (ratio > 0.1) return 'up';
   if (ratio < -0.1) return 'down';
   return 'flat';

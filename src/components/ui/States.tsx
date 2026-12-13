@@ -34,7 +34,6 @@ import {
   type ViewStyle,
 } from 'react-native';
 import Animated, {
-  Easing,
   useAnimatedStyle,
   useSharedValue,
   withRepeat,
@@ -50,6 +49,7 @@ import {
   type GatedCapability,
 } from '../../lib/api/capabilities';
 import { formatLastUpdated, formatRelative } from '../../lib/format/dates';
+import { easeInOut } from '../../theme/motion';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Button } from './Button';
 import { Surface, type SurfaceLevel } from './Surface';
@@ -91,10 +91,15 @@ const PulseContext = React.createContext(false);
  * frame. On a low-end phone that is a measurable share of the frame budget
  * spent on placeholders. A pulse wraps the group in a single animated view,
  * so the group costs one animation and one native prop write per frame, and
- * the blocks inside are plain views. `SkeletonList`, `SkeletonStats` and
- * `SkeletonChart` wrap themselves; a screen composing bare `Skeleton`s wraps
- * them in one of these, and a lone `Skeleton` with no pulse above it still
- * animates on its own, so the component is never silently static.
+ * the blocks inside are plain views. `SkeletonList`, `SkeletonStats`,
+ * `SkeletonChart` and `SkeletonBars` wrap themselves — or join this pulse
+ * when one is already above them — and a screen composing bare `Skeleton`s
+ * wraps them in one of these. A bare `Skeleton` with no pulse above it is
+ * deliberately *static*: the old fallback (each block wrapping itself in
+ * its own infinite pulse, with its own "Loading" announcement) turned a
+ * cluster of adjacent blocks into dozens of independent, visibly desynced
+ * animations, which is the exact cost this grouping exists to remove. One
+ * animation per loading region, declared by the region — never per block.
  */
 /**
  * The pulse trough and peak. The floor is a contrast floor, not an aesthetic
@@ -118,6 +123,7 @@ export function SkeletonPulse({
   /** Announced for the group. Defaults to "Loading". The blocks inside are silent. */
   accessibilityLabel?: string;
 }) {
+  const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const opacity = useSharedValue(PULSE_TROUGH);
 
@@ -128,13 +134,13 @@ export function SkeletonPulse({
     }
     opacity.value = withRepeat(
       withSequence(
-        withTiming(PULSE_PEAK, { duration: 750 }),
-        withTiming(PULSE_TROUGH, { duration: 750 })
+        withTiming(PULSE_PEAK, { duration: 750, easing: easeInOut(theme) }),
+        withTiming(PULSE_TROUGH, { duration: 750, easing: easeInOut(theme) })
       ),
       -1,
       false
     );
-  }, [opacity, reduceMotion]);
+  }, [opacity, reduceMotion, theme]);
 
   const animatedStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
 
@@ -163,8 +169,10 @@ export function Skeleton({
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
-  const pulsed = React.useContext(PulseContext);
-  const block = (
+  // Static by construction, pulsed or not: the pulse (if any) is owned by
+  // the enclosing `SkeletonPulse` region. A self-wrapping fallback here is
+  // what made adjacent bare blocks animate independently and out of sync.
+  return (
     <View
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
@@ -179,25 +187,31 @@ export function Skeleton({
       ]}
     />
   );
-  // A lone block animates itself; one inside a group leaves that to the group.
-  return pulsed ? block : <SkeletonPulse>{block}</SkeletonPulse>;
 }
 
 /** A stack of skeleton lines matching a list row's proportions. */
 export function SkeletonList({ rows = 6, style }: { rows?: number; style?: StyleProp<ViewStyle> }) {
   const theme = useTheme();
-  return (
-    <SkeletonPulse style={[{ gap: theme.spacing.sm }, style]} accessibilityLabel="Loading">
-      {Array.from({ length: rows }).map((_, i) => (
-        <View key={i} style={styles.skeletonRow}>
-          <Skeleton width={44} height={44} radius={theme.radius.sm} />
-          <View style={styles.skeletonText}>
-            <Skeleton width="55%" height={13} />
-            <Skeleton width="35%" height={11} style={{ marginTop: 8 }} />
-          </View>
-          <Skeleton width={56} height={13} />
-        </View>
-      ))}
+  // Join an enclosing pulse instead of nesting a second one: an outer region
+  // (the Overview's initial skeleton) already animates as one, and a nested
+  // pulse would multiply opacity animations and deepen the trough.
+  const pulsed = React.useContext(PulseContext);
+  const groupStyle: StyleProp<ViewStyle> = [{ gap: theme.spacing.sm }, style];
+  const content = Array.from({ length: rows }).map((_, i) => (
+    <View key={i} style={styles.skeletonRow}>
+      <Skeleton width={44} height={44} radius={theme.radius.sm} />
+      <View style={styles.skeletonText}>
+        <Skeleton width="55%" height={13} />
+        <Skeleton width="35%" height={11} style={{ marginTop: 8 }} />
+      </View>
+      <Skeleton width={56} height={13} />
+    </View>
+  ));
+  return pulsed ? (
+    <View style={groupStyle}>{content}</View>
+  ) : (
+    <SkeletonPulse style={groupStyle} accessibilityLabel="Loading">
+      {content}
     </SkeletonPulse>
   );
 }
@@ -210,19 +224,22 @@ export function SkeletonList({ rows = 6, style }: { rows?: number; style?: Style
  */
 export function SkeletonStats({ count = 3 }: { count?: number }) {
   const theme = useTheme();
-  return (
-    <SkeletonPulse style={[styles.skeletonStats, { gap: theme.spacing.lg }]}>
-      {Array.from({ length: count }).map((_, i) => (
-        <View key={i} style={styles.skeletonStat}>
-          <Skeleton width={56} height={theme.type.overline.lineHeight} />
-          <Skeleton
-            width={84}
-            height={theme.type.title2.lineHeight}
-            style={{ marginTop: theme.spacing.xs + 2 }}
-          />
-        </View>
-      ))}
-    </SkeletonPulse>
+  const pulsed = React.useContext(PulseContext);
+  const groupStyle: StyleProp<ViewStyle> = [styles.skeletonStats, { gap: theme.spacing.lg }];
+  const content = Array.from({ length: count }).map((_, i) => (
+    <View key={i} style={styles.skeletonStat}>
+      <Skeleton width={56} height={theme.type.overline.lineHeight} />
+      <Skeleton
+        width={84}
+        height={theme.type.title2.lineHeight}
+        style={{ marginTop: theme.spacing.xs + 2 }}
+      />
+    </View>
+  ));
+  return pulsed ? (
+    <View style={groupStyle}>{content}</View>
+  ) : (
+    <SkeletonPulse style={groupStyle}>{content}</SkeletonPulse>
   );
 }
 
@@ -239,8 +256,10 @@ const SKELETON_CHART_BARS = [0.45, 0.7, 0.55, 0.85, 0.62] as const;
  */
 export function SkeletonChart({ height = 190 }: { height?: number }) {
   const theme = useTheme();
-  return (
-    <SkeletonPulse style={{ gap: theme.spacing.sm }}>
+  const pulsed = React.useContext(PulseContext);
+  const groupStyle: StyleProp<ViewStyle> = { gap: theme.spacing.sm };
+  const content = (
+    <>
       <Skeleton width="42%" height={22} />
       <View style={{ height, gap: theme.spacing.xs }}>
         <View
@@ -268,7 +287,12 @@ export function SkeletonChart({ height = 190 }: { height?: number }) {
         />
       </View>
       <Skeleton width="100%" height={22} />
-    </SkeletonPulse>
+    </>
+  );
+  return pulsed ? (
+    <View style={groupStyle}>{content}</View>
+  ) : (
+    <SkeletonPulse style={groupStyle}>{content}</SkeletonPulse>
   );
 }
 
@@ -280,15 +304,18 @@ export function SkeletonChart({ height = 190 }: { height?: number }) {
  */
 export function SkeletonBars({ rows = 3, style }: { rows?: number; style?: StyleProp<ViewStyle> }) {
   const theme = useTheme();
-  return (
-    <SkeletonPulse style={[{ gap: theme.spacing.md }, style]}>
-      {Array.from({ length: rows }).map((_, i) => (
-        <View key={i} style={{ gap: theme.spacing.sm }}>
-          <Skeleton width="45%" height={theme.type.caption.lineHeight} />
-          <Skeleton height={8} radius={theme.radius.pill} />
-        </View>
-      ))}
-    </SkeletonPulse>
+  const pulsed = React.useContext(PulseContext);
+  const groupStyle: StyleProp<ViewStyle> = [{ gap: theme.spacing.md }, style];
+  const content = Array.from({ length: rows }).map((_, i) => (
+    <View key={i} style={{ gap: theme.spacing.sm }}>
+      <Skeleton width="45%" height={theme.type.caption.lineHeight} />
+      <Skeleton height={8} radius={theme.radius.pill} />
+    </View>
+  ));
+  return pulsed ? (
+    <View style={groupStyle}>{content}</View>
+  ) : (
+    <SkeletonPulse style={groupStyle}>{content}</SkeletonPulse>
   );
 }
 
@@ -334,13 +361,13 @@ export function RefreshLine({
     // instant reset is a zero-duration timing instead.
     sweep.value = withRepeat(
       withSequence(
-        withTiming(1, { duration: 700, easing: Easing.inOut(Easing.cubic) }),
+        withTiming(1, { duration: 700, easing: easeInOut(theme) }),
         withTiming(0, { duration: 0 })
       ),
       -1,
       false
     );
-  }, [sweep, reduceMotion]);
+  }, [sweep, reduceMotion, theme]);
 
   const animatedStyle = useAnimatedStyle(() => ({
     // A fixed third of the width travelling the full width: the rule is always
@@ -521,7 +548,7 @@ export function InlineLink({
         onPress={onPress}
         accessibilityRole={role}
         accessibilityLabel={label}
-        style={({ pressed }) => [
+        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
           styles.inlineLinkRow,
           {
             minHeight: 44,
@@ -531,7 +558,14 @@ export function InlineLink({
             borderRadius: theme.radius.md,
             paddingHorizontal: theme.spacing.md,
           },
-          pressed ? styles.pressed : null,
+          pressed ? { opacity: theme.press.opacity } : null,
+          focused
+            ? {
+                outlineColor: theme.colors.accent,
+                outlineWidth: 2,
+                outlineStyle: 'solid' as const,
+              }
+            : null,
           style,
         ]}
       >
@@ -553,7 +587,16 @@ export function InlineLink({
       accessibilityRole={role}
       accessibilityLabel={label}
       hitSlop={13}
-      style={({ pressed }) => (pressed ? styles.pressed : null)}
+      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+        pressed ? { opacity: theme.press.opacity } : null,
+        focused
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+            }
+          : null,
+      ]}
     >
       <RNText
         style={[
@@ -1031,10 +1074,17 @@ export function Disclosure({
         accessibilityRole="button"
         accessibilityLabel={title}
         accessibilityState={{ expanded: open }}
-        style={({ pressed }) => [
+        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
           styles.disclosureRow,
           { minHeight: 44, gap: theme.spacing.sm },
-          pressed ? styles.pressed : null,
+          pressed ? { opacity: theme.press.opacity } : null,
+          focused
+            ? {
+                outlineColor: theme.colors.accent,
+                outlineWidth: 2,
+                outlineStyle: 'solid' as const,
+              }
+            : null,
         ]}
       >
         <Text variant="captionStrong" tone="secondary" style={styles.noticeText}>
@@ -1084,7 +1134,6 @@ const styles = StyleSheet.create({
   noticeRow: { flexDirection: 'row', alignItems: 'center' },
   noticeText: { flexShrink: 1 },
   inlineLink: { fontWeight: '600' },
-  pressed: { opacity: 0.6 },
   // §6.9: "a full-width explanatory card". Two actions side by side on a 320pt
   // phone is 150pt each, which the Button label layer already ellipsizes; a
   // column would be safer and is what a narrow phone really wants.

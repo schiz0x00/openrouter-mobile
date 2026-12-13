@@ -87,6 +87,16 @@ function stubKeyRoute() {
   };
 }
 
+/**
+ * The `fetch` in place before any test stubs it. Restored after every test
+ * (below) and in the deadline tests' own `finally`: those tests install
+ * fake timers *and* replace `globalThis.fetch`, and a failure in exactly
+ * the hang/throw path they guard against must not leave either behind for
+ * every subsequent test in the file to trip over as a cascade of
+ * misleading timeouts.
+ */
+const originalFetch = globalThis.fetch;
+
 beforeEach(async () => {
   useCredentialStore.setState({
     status: 'disconnected',
@@ -99,6 +109,11 @@ beforeEach(async () => {
   await clearCredential();
   setQueryClient(null);
   jest.clearAllMocks();
+});
+
+afterEach(() => {
+  jest.useRealTimers();
+  (globalThis as { fetch: unknown }).fetch = originalFetch;
 });
 
 describe('epoch: an in-flight verify cannot resurrect a signed-out credential', () => {
@@ -408,20 +423,24 @@ describe('the key probe has a deadline', () => {
         })
     );
 
-    const connecting = useCredentialStore
-      .getState()
-      .connect(KEY_A)
-      .catch((e: unknown) => e);
-    // Past the probe's own deadline, which the test cannot wait out in real
-    // time.
-    await jest.advanceTimersByTimeAsync(20_000);
-    const error = (await connecting) as ApiError;
-    jest.useRealTimers();
+    try {
+      const connecting = useCredentialStore
+        .getState()
+        .connect(KEY_A)
+        .catch((e: unknown) => e);
+      // Past the probe's own deadline, which the test cannot wait out in real
+      // time.
+      await jest.advanceTimersByTimeAsync(20_000);
+      const error = (await connecting) as ApiError;
 
-    expect(error.kind).toBe('timeout');
-    expect(error.retryable).toBe(true);
-    // A rejected candidate never reaches the keychain, whatever went wrong.
-    expect(await loadCredential()).toBeNull();
+      expect(error.kind).toBe('timeout');
+      expect(error.retryable).toBe(true);
+      // A rejected candidate never reaches the keychain, whatever went wrong.
+      expect(await loadCredential()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+      (globalThis as { fetch: unknown }).fetch = originalFetch;
+    }
   });
 
   it('rejects on a body that never arrives — the deadline covers the parse, not just headers', async () => {
@@ -436,16 +455,20 @@ describe('the key probe has a deadline', () => {
       json: () => new Promise(() => {}),
     }));
 
-    const connecting = useCredentialStore
-      .getState()
-      .connect(KEY_A)
-      .catch((e: unknown) => e);
-    await jest.advanceTimersByTimeAsync(20_000);
-    const error = (await connecting) as ApiError;
-    jest.useRealTimers();
+    try {
+      const connecting = useCredentialStore
+        .getState()
+        .connect(KEY_A)
+        .catch((e: unknown) => e);
+      await jest.advanceTimersByTimeAsync(20_000);
+      const error = (await connecting) as ApiError;
 
-    expect(error.kind).toBe('timeout');
-    expect(await loadCredential()).toBeNull();
+      expect(error.kind).toBe('timeout');
+      expect(await loadCredential()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+      (globalThis as { fetch: unknown }).fetch = originalFetch;
+    }
   });
 
   it('passes an abort signal to the probe, so a deadline is possible at all', async () => {

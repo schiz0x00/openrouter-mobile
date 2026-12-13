@@ -186,6 +186,44 @@ describe('spendFree / hasActivity / spendIsZero', () => {
   });
 });
 
+describe('reasoningShare: unreported is unavailable, not 0%', () => {
+  it('is null when completion tokens exist but reasoning_tokens was never reported', () => {
+    // The column is absent because the query never asked for it (or the
+    // metric is unsupported upstream): totalling it as 0 rendered a
+    // confident "Reasoning share 0%".
+    const summary = summarizeRows([
+      { total_usage: 1, request_count: 4, tokens_completion: 100, tokens_prompt: 50 },
+    ]);
+    expect(summary.completionTokens).toBe(100);
+    expect(summary.reasoningShare).toBeNull();
+  });
+
+  it('is a measured 0 when the column was reported as zero', () => {
+    const summary = summarizeRows([
+      { total_usage: 1, request_count: 4, tokens_completion: 100, reasoning_tokens: 0 },
+    ]);
+    expect(summary.reasoningShare).toBe(0);
+  });
+
+  it('is the measured ratio when both sides were reported', () => {
+    const summary = summarizeRows([
+      { total_usage: 1, request_count: 4, tokens_completion: 200, reasoning_tokens: 50 },
+    ]);
+    expect(summary.reasoningShare).toBeCloseTo(0.25, 10);
+  });
+
+  it('mirrors the rule in the activity rollup', () => {
+    const absent = summarizeActivity([
+      { date: '2026-09-27', usage: 1, requests: 4, completion_tokens: 100 },
+    ] as never[]);
+    expect(absent.reasoningShare).toBeNull();
+    const reportedZero = summarizeActivity([
+      { date: '2026-09-27', usage: 1, requests: 4, completion_tokens: 100, reasoning_tokens: 0 },
+    ] as never[]);
+    expect(reportedZero.reasoningShare).toBe(0);
+  });
+});
+
 describe('summarizeKeyUsage over a missing response', () => {
   it('returns the same shape as an empty key object', () => {
     expect(summarizeKeyUsage(null)).toEqual(summarizeKeyUsage(undefined));

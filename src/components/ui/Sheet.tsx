@@ -32,9 +32,14 @@
  *     Escape, or hardware back.
  *   - The sheet panel is modal (`accessibilityViewIsModal` on iOS,
  *     `accessibilityModal` on web) so focus is confined to it, and on open
- *     accessibility focus is moved to the header programmatically. On web
- *     the Modal focus trap landing on the first focusable control (the X)
- *     is the accepted fallback.
+ *     the header is announced programmatically — platform-split, because
+ *     RN's `setAccessibilityFocus` is iOS-only (on Android it is an empty
+ *     stub, so TalkBack focus simply lands wherever the Modal puts it and
+ *     the title is *announced* instead; no first field is auto-focused, so
+ *     no keyboard pops in on confirm sheets that have no field). On iOS the
+ *     focus call targets the title/subtitle group, a real accessibility
+ *     element with the `header` role. On web the Modal focus trap landing
+ *     on the first focusable control (the X) is the accepted fallback.
  *   - `onBackRequest` is distinct from `onRequestClose`: the Modal callback
  *     (Android hardware/predictive back) routes to `onBackRequest` when one
  *     is supplied — wizard/dirty sheets step back or confirm instead of
@@ -42,7 +47,7 @@
  *     `onRequestClose`.
  */
 
-import React, { useEffect, useRef } from 'react';
+import React, { useRef } from 'react';
 import {
   AccessibilityInfo,
   KeyboardAvoidingView,
@@ -109,21 +114,33 @@ export function Sheet({
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const insets = useSafeAreaInsets();
+  // The title/subtitle group — a real accessibility element (`accessible`
+  // with the `header` role), so VoiceOver has something to land on. (A plain
+  // View is not an accessibility element on iOS, so focusing the header row
+  // was a no-op; the title Text alone was better but left the subtitle a
+  // separate stop and the group unannounced.) The Close button stays a
+  // sibling stop outside the group, so nothing is grouped away.
   const headerRef = useRef<View>(null);
 
-  // Move accessibility focus to the sheet header when it opens, so a
-  // screen-reader user lands on the title ("New key") rather than whatever
-  // sat behind the sheet. Native only: on web the focus trap owns this.
-  useEffect(() => {
-    if (!visible || Platform.OS === 'web') return;
-    const node = headerRef.current ? findNodeHandle(headerRef.current) : null;
-    // Fall back to the component instance itself where findNodeHandle has
-    // no native tag for it (test renderer); RN accepts either form.
-    const target = node ?? headerRef.current;
-    if (target != null) {
-      AccessibilityInfo.setAccessibilityFocus(target as never);
+  // Move to the header when the Modal has *presented* (`onShow`, fired at
+  // presentation end), not the instant `visible` flips — focusing mid-slide
+  // races the presentation. Platform-split: `setAccessibilityFocus` is
+  // iOS-only in RN (an empty stub on Android), so Android announces the
+  // title instead (`TYPE_ANNOUNCEMENT`) and TalkBack's initial focus is
+  // wherever the Modal lands it. Web's focus trap owns its landing.
+  const focusTitle = () => {
+    if (Platform.OS === 'ios') {
+      const node = headerRef.current ? findNodeHandle(headerRef.current) : null;
+      // Fall back to the component instance itself where findNodeHandle has
+      // no native tag for it (test renderer); RN accepts either form.
+      const target = node ?? headerRef.current;
+      if (target != null) {
+        AccessibilityInfo.setAccessibilityFocus(target as never);
+      }
+    } else if (Platform.OS === 'android') {
+      AccessibilityInfo.announceForAccessibility(title);
     }
-  }, [visible]);
+  };
 
   const handleBack = !dismissible ? noop : (onBackRequest ?? onRequestClose);
 
@@ -135,6 +152,7 @@ export function Sheet({
       statusBarTranslucent
       navigationBarTranslucent
       onRequestClose={handleBack}
+      onShow={focusTitle}
       testID={testID}
     >
       <View style={styles.root}>
@@ -161,7 +179,10 @@ export function Sheet({
               styles.sheet,
               {
                 backgroundColor: theme.colors.surfaceElevated,
-                borderColor: theme.colors.border,
+                // `borderElevated`, not the weakest `border`: the sheet sits
+                // above `surface`, and in dark the plain border is 1.03:1
+                // on the elevated fill — effectively no outline at all.
+                borderColor: theme.colors.borderElevated,
                 borderWidth: theme.hairline,
                 borderTopLeftRadius: theme.radius.xl,
                 borderTopRightRadius: theme.radius.xl,
@@ -173,11 +194,15 @@ export function Sheet({
               elevatedShadow(theme),
             ]}
           >
-            <View ref={headerRef} style={[styles.header, { gap: theme.spacing.md }]}>
-              <View style={styles.title}>
-                <Text variant="headline" accessibilityRole="header">
-                  {title}
-                </Text>
+            <View style={[styles.header, { gap: theme.spacing.md }]}>
+              <View
+                ref={headerRef}
+                accessible
+                accessibilityRole="header"
+                accessibilityLabel={subtitle ? `${title}. ${subtitle}` : title}
+                style={styles.title}
+              >
+                <Text variant="headline">{title}</Text>
                 {subtitle ? (
                   <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
                     {subtitle}

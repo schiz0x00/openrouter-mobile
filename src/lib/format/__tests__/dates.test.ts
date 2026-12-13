@@ -166,6 +166,40 @@ describe('formatPointRangeLabel', () => {
     expect(formatPointRangeLabel(Number.NaN, 0)).toBe('—');
     expect(formatPointRangeLabel(0, Number.POSITIVE_INFINITY)).toBe('—');
   });
+
+  it('renders hourly bounds in the local zone and collapses a same-local-day range', () => {
+    // Hourly buckets are instants (the 24H range), and instants stay local
+    // everywhere else in the app. The bounds are built from *local*
+    // components, so they are the same local day in whatever zone this
+    // runs in (the TZ-pinned equivalent of America/New_York: a window
+    // contained in one local day, whose UTC dates can differ) — the
+    // expectation is computed with a default-zone formatter, which is the
+    // zone the implementation renders in.
+    const localFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+    const first = new Date(2026, 8, 28, 2, 0);
+    const last = new Date(2026, 8, 28, 22, 0);
+    expect(formatPointRangeLabel(first.getTime(), last.getTime(), 'hour')).toBe(
+      localFmt.format(first)
+    );
+    // Spanning two local days renders both ends, still local.
+    const nextDay = new Date(2026, 8, 29, 1, 0);
+    expect(formatPointRangeLabel(first.getTime(), nextDay.getTime(), 'hour')).toBe(
+      `${localFmt.format(first)} – ${localFmt.format(nextDay)}`
+    );
+    // Day granularity keeps the UTC formatters for the same instants.
+    const utcFmt = new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC',
+    });
+    expect(formatPointRangeLabel(first.getTime(), last.getTime(), 'day')).toBe(
+      `${utcFmt.format(first)} – ${utcFmt.format(last)}`
+    );
+    // The two-argument default is the historical UTC behaviour.
+    expect(formatPointRangeLabel(first, last)).toBe(
+      `${utcFmt.format(first)} – ${utcFmt.format(last)}`
+    );
+  });
 });
 
 describe('expiryState', () => {

@@ -152,6 +152,15 @@ export type ConnectionStatus =
 interface CredentialState {
   status: ConnectionStatus;
   profile: CredentialProfile | null;
+  /**
+   * True once `hydrate()` has read the vault and settled the opening state.
+   * Until then `profile === null` / `status === 'disconnected'` are the
+   * *initial* values, not a verdict — a screen that autofocuses its key
+   * field on `profile === null` alone pops the keyboard over a
+   * still-hydrating deep link to /connect. Readers that need "genuinely
+   * never connected" gate on `hydrated` (plus `epoch === 0`) instead.
+   */
+  hydrated: boolean;
   error: ApiError | null;
   /** Epoch ms of the last successful `GET /api/v1/key`. */
   lastVerifiedAt: number | null;
@@ -195,6 +204,7 @@ interface CredentialState {
 export const useCredentialStore = create<CredentialState>((set, get) => ({
   status: 'disconnected',
   profile: null,
+  hydrated: false,
   error: null,
   lastVerifiedAt: null,
   isRevalidating: false,
@@ -210,7 +220,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // connect the user is still waiting on, throwing away the key they pasted.
     if (superseded(mine)) return;
     if (!secret) {
-      set({ status: 'disconnected', profile: null, isRevalidating: false });
+      set({ status: 'disconnected', profile: null, hydrated: true, isRevalidating: false });
       return;
     }
     // A stored profile is the last thing OpenRouter said about this key, so
@@ -223,9 +233,9 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // status moves to `invalid`. Without a profile there is nothing to start
     // from, and `checking` is the honest first state.
     if (profile) {
-      set({ status: 'connected', profile, isRevalidating: true });
+      set({ status: 'connected', profile, hydrated: true, isRevalidating: true });
     } else {
-      set({ status: 'checking', profile });
+      set({ status: 'checking', profile, hydrated: true });
     }
     await get().verify();
   },
@@ -414,6 +424,10 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     set({
       status: 'disconnected',
       profile: null,
+      // A disconnect is a settled vault read by definition — and it bumps
+      // `epoch`, which is what keeps a post-disconnect /connect mount from
+      // mistaking itself for a first run.
+      hydrated: true,
       error: null,
       isRevalidating: false,
       epoch: get().epoch + 1,

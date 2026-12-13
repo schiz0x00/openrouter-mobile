@@ -11,17 +11,21 @@
  */
 
 import React, { useEffect } from 'react';
-import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
-import Animated, {
-  Easing,
-  useAnimatedStyle,
-  useSharedValue,
-  withTiming,
-} from 'react-native-reanimated';
+import {
+  I18nManager,
+  Pressable,
+  StyleSheet,
+  View,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
+import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 
 import { type Theme } from '../../theme/tokens';
+import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { formatExact, formatMoney, formatPercent } from '../../lib/format/numbers';
+import { Icon } from './Icon';
 import { Surface } from './Surface';
 import { Text, type TextTone } from './Text';
 
@@ -242,8 +246,9 @@ export function ProgressMeter({
       : 0;
   const over = overflowShare > 0;
   // The fill's share of the track: everything except the overflow segment
-  // reserved at the right edge. This is the value the animation drives, so
-  // crossing the cap animates the fill back as the overflow segment appears.
+  // reserved at the logical end edge. This is the value the animation
+  // drives, so crossing the cap animates the fill back as the overflow
+  // segment appears.
   const fillFraction = clamped * (1 - overflowShare);
 
   // The fill animates between refreshes instead of jumping: a meter that
@@ -252,8 +257,11 @@ export function ProgressMeter({
   // its true width (no entrance sweep — cards mount and remount constantly,
   // and a fill that grows from empty on every tab visit is noise, not
   // feedback); later changes `withTiming` to the new fraction over
-  // `motion.duration.base`. Width only — the one property this animation
-  // may touch. Reduce Motion settles instantly, as everywhere else.
+  // `motion.duration.base`. The fill is a static full-width box scaled by
+  // `scaleX` from the start edge — a transform the compositor runs for
+  // free — never a width percentage, which would relayout the track on
+  // every frame of every meter in a list on every poll. Reduce Motion
+  // settles instantly, as everywhere else.
   const fillProgress = useSharedValue(fillFraction);
   useEffect(() => {
     if (reduceMotion) {
@@ -262,13 +270,13 @@ export function ProgressMeter({
     }
     fillProgress.value = withTiming(fillFraction, {
       duration: theme.motion.duration.base,
-      // The easeOut curve's neighbour in Reanimated's set (the token's
-      // cubic-bezier points are for RN Animated; every animated component
-      // in the app uses this same out-cubic).
-      easing: Easing.out(Easing.cubic),
+      easing: easeOut(theme),
     });
   }, [fillFraction, reduceMotion, fillProgress, theme]);
-  const fillStyle = useAnimatedStyle(() => ({ width: `${fillProgress.value * 100}%` }));
+  const fillStyle = useAnimatedStyle(() => ({
+    transform: [{ scaleX: fillProgress.value }],
+  }));
+  const isRTL = I18nManager.isRTL;
 
   // No cap, or a consumption nobody measured: **no track at all**. An empty
   // grey track beside a "—" reads as a broken or still-loading meter (the
@@ -328,9 +336,13 @@ export function ProgressMeter({
           testID="progress-fill"
           style={[
             {
+              width: '100%',
               height: '100%',
               borderRadius: height / 2,
               backgroundColor: fill,
+              // Grow from the start edge: left in LTR, right in RTL, so the
+              // scaled fill always anchors where the meter starts filling.
+              transformOrigin: isRTL ? 'right center' : 'left center',
             },
             fillStyle,
           ]}
@@ -340,7 +352,10 @@ export function ProgressMeter({
             testID="progress-overflow"
             style={{
               position: 'absolute',
-              right: 0,
+              // The logical end edge: in RTL the fill starts at the right,
+              // so the overflow segment belongs at the left — anchoring it
+              // physically right there would overlap the fill it marks past.
+              ...(isRTL ? { left: 0 } : { right: 0 }),
               top: 0,
               bottom: 0,
               width: `${overflowShare * 100}%`,
@@ -376,11 +391,27 @@ export function Chip({
   label,
   tone = 'neutral',
   onPress,
+  selected,
+  selectionRole = 'checkbox',
+  disabled = false,
   style,
 }: {
   label: string;
   tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' | 'info' | 'management';
   onPress?: () => void;
+  /**
+   * Toggle-chip selected state (pressable only). When set — even to
+   * `false` — the chip is a toggle: `checkbox` role (multi-select, the
+   * guardrails region selector) or `radio` (single-select), announced in
+   * `accessibilityState.selected`/`checked`, and shown with a check glyph
+   * and bold label so selection is never tone-colour alone. Omit it for a
+   * plain button chip. Non-pressable chips are badges and ignore it.
+   */
+  selected?: boolean;
+  /** Toggle semantics when `selected` is set. Defaults to `checkbox`. */
+  selectionRole?: 'checkbox' | 'radio';
+  /** Pressable only: disabled chips announce it and ink from the disabled tokens. */
+  disabled?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
@@ -393,11 +424,27 @@ export function Chip({
     info: { bg: theme.colors.infoSubtle, fg: theme.colors.info },
     management: { bg: theme.colors.infoSubtle, fg: theme.colors.textSecondary },
   };
-  const c = map[tone] ?? map.neutral!;
+  const base = map[tone] ?? map.neutral!;
+  const c = disabled ? { bg: theme.colors.surfacePressed, fg: theme.colors.textDisabled } : base;
+  const isToggle = selected !== undefined;
+  const showCheck = isToggle && selected && Boolean(onPress);
 
   const body = (
-    <View style={[styles.chip, { borderRadius: theme.radius.pill, backgroundColor: c.bg }]}>
-      <Text variant="micro" style={{ color: c.fg }}>
+    <View
+      style={[
+        styles.chip,
+        {
+          borderRadius: theme.radius.pill,
+          backgroundColor: c.bg,
+          ...(showCheck ? { borderWidth: theme.hairline, borderColor: c.fg } : null),
+        },
+      ]}
+    >
+      {showCheck ? <Icon name="check" size={11} color={c.fg} /> : null}
+      <Text
+        variant="micro"
+        style={{ color: c.fg, ...(showCheck ? { fontWeight: '700' as const } : null) }}
+      >
         {label}
       </Text>
     </View>
@@ -405,18 +452,37 @@ export function Chip({
 
   if (!onPress) return body;
   // The visual chip stays ~22pt; the touch target is brought up to the 44pt
-  // house minimum with hitSlop alone, so the next caller cannot ship a
-  // tappable chip (a guardrail region selector did) below the floor. The
-  // hitSlop is derived from the chip's own measured height, not hardcoded.
+  // house minimum vertically with hitSlop alone, so the next caller cannot
+  // ship a tappable chip (a guardrail region selector did) below the
+  // floor. Horizontal slop stays 0: in a dense wrap row a ~11pt sideways
+  // slop overlaps the neighbouring chip in the gap, while the vertical
+  // slop is what reaches the 44pt floor the house rule measures.
   const chipHeight = theme.type.micro.lineHeight + theme.spacing.xs * 2;
-  const hitSlop = Math.max(0, Math.ceil((44 - chipHeight) / 2));
+  const verticalSlop = Math.max(0, Math.ceil((44 - chipHeight) / 2));
   return (
     <Pressable
       onPress={onPress}
-      accessibilityRole="button"
+      disabled={disabled}
+      accessibilityRole={isToggle ? selectionRole : 'button'}
       accessibilityLabel={label}
-      hitSlop={hitSlop}
-      style={({ pressed }) => [pressed ? styles.pressedChip : null, style]}
+      accessibilityState={{
+        selected: selected ?? false,
+        disabled,
+        ...(isToggle && selectionRole === 'checkbox' ? { checked: selected } : null),
+      }}
+      hitSlop={{ top: verticalSlop, bottom: verticalSlop, left: 0, right: 0 }}
+      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+        pressed && !disabled ? { opacity: theme.press.opacity } : null,
+        focused && !disabled
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+              borderRadius: theme.radius.pill,
+            }
+          : null,
+        style,
+      ]}
     >
       {body}
     </Pressable>
@@ -593,11 +659,17 @@ const styles = StyleSheet.create({
   meterCaption: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
   meterCaptionText: { flexShrink: 1, marginRight: 8 },
   track: { overflow: 'hidden', width: '100%' },
-  chip: { paddingHorizontal: 8, paddingVertical: 4, alignSelf: 'flex-start' },
+  chip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    alignSelf: 'flex-start',
+  },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   sectionHeaderRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   sectionTitle: { flexShrink: 1 },
-  pressedChip: { opacity: 0.7 },
   centered: { alignItems: 'center' },
 });
 

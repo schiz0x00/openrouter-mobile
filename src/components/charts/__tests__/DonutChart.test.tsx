@@ -14,7 +14,7 @@ import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
 import { PixelRatio, StyleSheet } from 'react-native';
 
-import type { RankedItem } from '../../../lib/analytics/series';
+import { buildRanked, type RankedItem } from '../../../lib/analytics/series';
 import { formatMoney } from '../../../lib/format/numbers';
 import { TypeScale } from '../../../theme/tokens';
 import { renderScreen } from '../../../testing/screen';
@@ -142,7 +142,11 @@ describe('DonutChart colours and totals', () => {
     expect(result.getByLabelText(/Total \$20\.00 \(negative values excluded\)/)).toBeTruthy();
   });
 
-  it('suppresses share text when an item has no share', async () => {
+  it('recomputes the share against the filtered total even when the producer reported none', async () => {
+    // The producer's `hasShare: false` was computed against a grand total
+    // that included negatives; the ring the donut draws (one positive
+    // slice against a positive filtered total) is fully shareable, so the
+    // donut derives the share itself — 100% here, not suppressed text.
     const result = await renderScreen(
       <DonutChart
         items={[item('a/model', 'A model', 10, { hasShare: false })]}
@@ -152,8 +156,56 @@ describe('DonutChart colours and totals', () => {
     );
 
     const label = result.getByLabelText(/Spend by 1 category/).props.accessibilityLabel as string;
-    expect(label).not.toContain('%');
-    expect(label).toContain('A model $10.00');
+    expect(label).toContain('A model 100% $10.00');
+    expect(result.getByText('100%')).toBeTruthy();
+  });
+
+  it('labels slices with shares against the filtered-positive total, summing to 100%', async () => {
+    // Producer shares are correct against the grand total *including* the
+    // negative bucket: grand = 80, so A/B/C carry 0.75/0.375/0.125. The
+    // ring excludes the negative and angles against 100 — the legend and
+    // the spoken percentages must use that same denominator, or the two
+    // bases mix in one legend and sum well past 100%.
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 60, { share: 0.75 }),
+          item('b/model', 'B model', 30, { share: 0.375 }),
+          item('c/model', 'C model', 10, { share: 0.125 }),
+          item('refund/bucket', 'Refund', -20),
+        ]}
+        formatValue={money}
+        legend
+      />
+    );
+
+    expect(result.getByText('60.0%')).toBeTruthy();
+    expect(result.getByText('30.0%')).toBeTruthy();
+    expect(result.getByText('10.0%')).toBeTruthy();
+    const label = result.getByLabelText(/Spend by 3 categories/).props.accessibilityLabel as string;
+    const spoken = [...label.matchAll(/([\d.]+)%/g)].map((m) => Number(m[1]));
+    expect(spoken.reduce((s, v) => s + v, 0)).toBeCloseTo(100, 5);
+  });
+
+  it('shows shares when the producer grand total was non-positive but the filtered ring is positive', async () => {
+    // Grand total including the refund is -10, so the producer marks
+    // `hasShare: false` — yet the filtered ring (10 + 10) is positive and
+    // its shares are perfectly defined. Suppressing them described nothing.
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 10, { share: 0, hasShare: false }),
+          item('b/model', 'B model', 10, { share: 0, hasShare: false }),
+          item('refund/bucket', 'Refund', -30, { share: 0, hasShare: false }),
+        ]}
+        formatValue={money}
+        legend
+      />
+    );
+
+    expect(result.getAllByText('50.0%')).toHaveLength(2);
+    const label = result.getByLabelText(/Spend by 2 categories/).props.accessibilityLabel as string;
+    expect(label).toContain('A model 50.0% $10.00');
   });
 });
 
@@ -244,15 +296,62 @@ describe('DonutChart legend', () => {
     expect(result.getAllByRole('button')).toHaveLength(6);
     expect(result.getByText('Other')).toBeTruthy();
     expect(result.queryByRole('button', { name: /Other/ })).toBeNull();
-    // Exact money is on the rows (formatExact), share beside it.
+    // Exact money is on the rows (formatExact), share beside it. The shares
+    // are recomputed against the filtered total (130), not the hand-set
+    // producer shares on the fixtures: 60/130 = 46.2%.
     expect(result.getByText('$60.00')).toBeTruthy();
-    expect(result.getByText('60.0%')).toBeTruthy();
+    expect(result.getByText('46.2%')).toBeTruthy();
 
     // A model legend row routes by key, like the ranked bars below it.
     await act(async () => {
       await fireEvent(result.getByRole('button', { name: /Model One/ }), 'press');
     });
     expect(onPressItem).toHaveBeenCalledWith('m1/model');
+  });
+
+  it("treats a producer's '__other__' folded row as tertiary and inert, labelled Other", async () => {
+    // The natural donut input is the same `buildRanked(..., {collapseRest:
+    // true})` list handed to RankedBars — whose folded tail is keyed
+    // `__other__`. The donut must recognise that sentinel (as RankedBars
+    // does): neutral tertiary, no palette slot, never a pressable routing
+    // the meaningless key.
+    const onPressItem = jest.fn();
+    const ranked = buildRanked(
+      [
+        { model: 'a/model', total_usage: 50, request_count: 5 },
+        { model: 'b/model', total_usage: 30, request_count: 3 },
+        { model: 'c/model', total_usage: 10, request_count: 1 },
+        { model: 'd/model', total_usage: 6, request_count: 1 },
+        { model: 'e/model', total_usage: 4, request_count: 1 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage', limit: 2, collapseRest: true }
+    );
+    expect(ranked[ranked.length - 1]?.key).toBe('__other__');
+
+    const result = await renderScreen(
+      <DonutChart items={ranked} formatValue={money} legend onPressItem={onPressItem} />
+    );
+
+    // Label normalised from the producer's "3 more" to the category name.
+    expect(result.getByText('Other')).toBeTruthy();
+    expect(result.queryByText(/3 more/)).toBeNull();
+    // Inert: only the two real models are buttons; Other routes nowhere.
+    expect(result.getAllByRole('button')).toHaveLength(2);
+    expect(result.queryByRole('button', { name: /Other/ })).toBeNull();
+    await act(async () => {
+      await fireEvent(result.getByRole('button', { name: /A model|a\/model/ }), 'press');
+    });
+    expect(onPressItem).toHaveBeenCalledWith('a/model');
+    expect(onPressItem).not.toHaveBeenCalledWith('__other__');
+    // Tertiary: the Other row's label resolves through the tertiary tone,
+    // where a real model's label is secondary — a different resolved ink.
+    const textColor = (text: string): unknown => {
+      const style = result.getByText(text).props.style as unknown[];
+      const first = (Array.isArray(style) ? style[0] : style) as { color?: unknown } | undefined;
+      return first?.color;
+    };
+    expect(textColor('Other')).not.toBe(textColor('a/model'));
+    expect(svgHosts(result, 'RNSVGPath')).toHaveLength(3);
   });
 
   it('renders no legend rows unless asked', async () => {

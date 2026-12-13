@@ -94,6 +94,36 @@ describe('Segmented', () => {
     await fireEvent.press(screen.getByRole('radio', { name: '30D' }));
     expect(onChange).toHaveBeenCalledWith('30d');
   });
+
+  it('disabled segments map to disabled tones with no container opacity dim', async () => {
+    const { root } = await renderInTheme(
+      <Segmented options={options} value="7d" onChange={jest.fn()} disabled />
+    );
+    // No node on the track carries a blanket opacity (tokens pin
+    // textDisabled ≥3:1 on the condition nothing dims it a second time).
+    const stack: { props?: { style?: unknown }; children?: unknown[] }[] = [root as never];
+    while (stack.length > 0) {
+      const node = stack.pop() as { props?: { style?: unknown }; children?: unknown[] };
+      if (!node || typeof node !== 'object') continue;
+      const style = flatten(node as unknown as StyleNode);
+      if (typeof style.flexDirection === 'string' || style.backgroundColor !== undefined) {
+        expect(style.opacity).toBeUndefined();
+      }
+      (node.children ?? []).forEach((c) => stack.push(c as never));
+    }
+    // Labels ink from textDisabled; the selected fill drops to surfacePressed.
+    expect(eitherDisabledInk).toContain(textColor('7D'));
+    expect(eitherDisabledInk).toContain(textColor('30D'));
+    const eitherPressedFill = [
+      themes.light.colors.surfacePressed,
+      themes.dark.colors.surfacePressed,
+    ];
+    const selectedStyle = flatten(
+      screen.getByRole('radio', { name: '7D' }) as unknown as StyleNode
+    );
+    expect(eitherPressedFill).toContain(selectedStyle.backgroundColor);
+    expect(selectedStyle.opacity).toBeUndefined();
+  });
 });
 
 describe('ListRow', () => {

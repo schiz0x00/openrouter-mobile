@@ -22,7 +22,7 @@
  *     closes and clears only on success, with its error rendered inside.
  */
 
-import { fireEvent, userEvent } from '@testing-library/react-native';
+import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
 
 import GuardrailsScreen from '../guardrails';
@@ -315,13 +315,14 @@ describe('saving a guardrail', () => {
 });
 
 describe('an empty data-region list', () => {
-  it('is sent as null, because [] would mean "no region at all"', async () => {
-    // `allowed_data_regions: []` is a lockdown, not an unset. The inherited
-    // state has to travel as null.
+  it('is omitted when untouched, preserving the server null', async () => {
+    // The fixture carries no `allowed_data_regions` (null = unset/default).
+    // An untouched save must not rewrite it — the field is sent only when the
+    // selection actually changed from its seed.
     const result = await openEditor();
     await fireEvent.press(result.getByText('Save changes'));
     await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
-    expect(lastPatchBody()).toMatchObject({ allowed_data_regions: null });
+    expect(lastPatchBody()).not.toHaveProperty('allowed_data_regions');
   });
 
   it('sends the regions picked on the chips', async () => {
@@ -330,6 +331,112 @@ describe('an empty data-region list', () => {
     await fireEvent.press(result.getByText('Save changes'));
     await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
     expect(lastPatchBody()).toMatchObject({ allowed_data_regions: ['us'] });
+  });
+
+  it('preserves a [] lockdown on an unrelated rename, and says so', async () => {
+    // `allowed_data_regions: []` created on the web permits nothing. The
+    // editor used to collapse it into null ("default applies") and PATCH null
+    // on any save, silently lifting the lockdown.
+    givenApi({
+      fetchGuardrails: { data: [{ ...GUARDRAIL, allowed_data_regions: [] }], totalCount: 1 },
+    });
+    const result = await openEditor();
+    expect(result.getByText(/No region permitted — nothing is permitted/)).toBeTruthy();
+    expect(result.queryByText(/OpenRouter’s default applies/)).toBeNull();
+
+    const name = result.getByLabelText('Guardrail name');
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Renamed lockdown');
+    await fireEvent.press(result.getByText('Save changes'));
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    expect(lastPatchBody()).not.toHaveProperty('allowed_data_regions');
+  });
+
+  it('keeps the lockdown after net-zero toggling on a [] seed', async () => {
+    givenApi({
+      fetchGuardrails: { data: [{ ...GUARDRAIL, allowed_data_regions: [] }], totalCount: 1 },
+    });
+    const result = await openEditor();
+    await fireEvent.press(result.getByText('US'));
+    await fireEvent.press(result.getByText('US'));
+    await fireEvent.press(result.getByText('Save changes'));
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    // Fail-closed: toggling on and back off is no change, so [] is preserved
+    // by omission rather than converted to the permissive null.
+    expect(lastPatchBody()).not.toHaveProperty('allowed_data_regions');
+  });
+
+  it('sends null only on an explicit clear of a non-empty selection', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, allowed_data_regions: ['us'] }],
+        totalCount: 1,
+      },
+    });
+    const result = await openEditor();
+    await fireEvent.press(result.getByText('US'));
+    // An explicit clear is a deliberate return to the default, and says so.
+    expect(result.getByText(/No region selected — OpenRouter’s default applies/)).toBeTruthy();
+    await fireEvent.press(result.getByText('Save changes'));
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    expect(lastPatchBody()).toMatchObject({ allowed_data_regions: null });
+  });
+
+  it('announces chip and cap-mode selection to assistive technology', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, allowed_data_regions: ['us'] }],
+        totalCount: 1,
+      },
+    });
+    const result = await openEditor();
+    expect(result.getByLabelText('US').props.accessibilityState).toMatchObject({
+      selected: true,
+    });
+    expect(result.getByLabelText('Europe').props.accessibilityState).toMatchObject({
+      selected: false,
+    });
+    // The fixture is uncapped, so "No limit" is the selected cap mode.
+    expect(result.getByLabelText('No limit').props.accessibilityState).toMatchObject({
+      selected: true,
+    });
+    expect(result.getByLabelText('Cap it').props.accessibilityState).toMatchObject({
+      selected: false,
+    });
+  });
+});
+
+describe('an unknown future reset cadence', () => {
+  const YEARLY = { ...GUARDRAIL, limit_usd: 100, reset_interval: 'yearly' };
+
+  it('shows the cadence verbatim, read-only, and omits the cap pair on save', async () => {
+    givenApi({ fetchGuardrails: { data: [YEARLY], totalCount: 1 } });
+    const result = await openEditor();
+    expect(result.getByText(/Reset period: yearly/)).toBeTruthy();
+    expect(result.getByText(/cannot be changed here/)).toBeTruthy();
+    expect(
+      (result.getByLabelText('Guardrail cap in US dollars').props as { editable?: boolean })
+        .editable
+    ).toBe(false);
+
+    // An unrelated rename must not rewrite the unknown cadence to lifetime.
+    const name = result.getByLabelText('Guardrail name');
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Still yearly');
+    await fireEvent.press(result.getByText('Save changes'));
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    const body = lastPatchBody();
+    expect(body).not.toHaveProperty('limit_usd');
+    expect(body).not.toHaveProperty('reset_interval');
+  });
+
+  it('sends the null pair only on a deliberate switch to No limit', async () => {
+    givenApi({ fetchGuardrails: { data: [YEARLY], totalCount: 1 } });
+    const result = await openEditor();
+    await fireEvent.press(result.getByText('No limit'));
+    await fireEvent.press(result.getByText('Save changes'));
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    expect(lastPatchBody()).toMatchObject({ limit_usd: null, reset_interval: null });
   });
 });
 
@@ -662,5 +769,42 @@ describe('what a guardrail governs', () => {
 
     await waitFor(() => expect(result.getByText('Showing 1 of 42 guardrails')).toBeTruthy());
     expect(result.getByText(/are enforced exactly as the ones shown/)).toBeTruthy();
+    // The header mixes the server total with page-only ZDR/capped counts, so
+    // those segments must carry the same "of those shown" qualifier the
+    // notice states — otherwise they read as account-wide.
+    expect(result.getByText(/enforcing ZDR of those shown/)).toBeTruthy();
+    expect(result.getByText(/The counts above are of those shown/)).toBeTruthy();
+  });
+});
+
+describe('deleting a guardrail', () => {
+  it('keeps Keep it disabled while the delete is in flight, so a failure stays visible', async () => {
+    let resolveDelete: (value: unknown) => void = () => {};
+    (mockedOpenrouter.deleteGuardrail as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveDelete = resolve as (value: unknown) => void;
+        })
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
+
+    await fireEvent.press(result.getByText('Delete guardrail'));
+    await waitFor(() => expect(result.getByText(/Delete Production\?/)).toBeTruthy());
+    await fireEvent.press(result.getByText('Delete permanently'));
+
+    await waitFor(() =>
+      expect(result.getByLabelText('Keep it').props.accessibilityState).toMatchObject({
+        disabled: true,
+      })
+    );
+    // Tapping Keep mid-flight must not dismiss the surface that renders the
+    // (eventual) failure.
+    await fireEvent.press(result.getByLabelText('Keep it'));
+    expect(result.getByText(/Delete Production\?/)).toBeTruthy();
+
+    await act(async () => {
+      resolveDelete({});
+    });
   });
 });

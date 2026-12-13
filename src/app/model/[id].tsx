@@ -57,6 +57,7 @@ import { formatDayLabel, formatLastUpdated } from '../../lib/format/dates';
 import {
   compactNumber,
   formatDuration,
+  formatInteger,
   formatPercentValue,
   formatPricePer1M,
   formatRate,
@@ -222,11 +223,28 @@ function formatIndex(value: number): string {
   return compactNumber(Math.abs(value) >= 100 ? Math.round(value) : value);
 }
 
+/**
+ * The scale a benchmark row's value lives on. Only Artificial Analysis
+ * publishes 0..100 indices; every other group (Design Arena ELOs run
+ * ~1100–1400) is on its own scale, and stamping it `/100` or sorting it
+ * against a percentage asserts a comparison the data does not support.
+ */
+type BenchmarkScale = 'percent100' | 'other';
+
 interface BenchmarkRowData {
   label: string;
-  /** Raw index value (nominally 0..100); formatting/clamping happens at render. */
+  /** Raw index value; formatting (and any 0..100 clamping) happens at render. */
   value: number;
   groupLabel: string;
+  scale: BenchmarkScale;
+}
+
+/**
+ * A non-AA value as plain text: integers grouped (`1,150`, never the compact
+ * `1.15K`), decimals kept at the precision they arrived with.
+ */
+function formatOtherBenchmarkValue(value: number): string {
+  return Number.isInteger(value) ? formatInteger(value) : formatIndex(value);
 }
 
 /**
@@ -240,9 +258,13 @@ interface BenchmarkRowData {
  * The Artificial Analysis group drops its repeated `Artificial Analysis ·`
  * prefix — when every row is AA the section header carries the name, and ten
  * rows repeating it say nothing a header didn't. Other groups keep theirs:
- * stripping `Design Arena ·` too would misattribute an ELO to AA. Sorting is
- * by value descending (label as the tiebreak, so equal indices never reshuffle
- * between renders), putting the strongest index where an eye lands first.
+ * stripping `Design Arena ·` too would misattribute an ELO to AA.
+ *
+ * Order is scale-aware, never a single raw-value sort across scales: the
+ * 0..100 AA indices sort strongest first (label as the tiebreak, so equal
+ * indices never reshuffle between renders) and every other row follows in
+ * server order. Sorting an ELO (~1150) against a percentage (~52) put the
+ * ELO first with a full `/100` bar — a number and a unit the API never sent.
  */
 function benchmarkRows(benchmarks: Record<string, unknown> | null | undefined): BenchmarkRowData[] {
   if (!benchmarks) return [];
@@ -251,10 +273,11 @@ function benchmarkRows(benchmarks: Record<string, unknown> | null | undefined): 
   for (const [group, groupValue] of Object.entries(benchmarks)) {
     const groupLabel = BENCHMARK_LABELS[group] ?? humanizeKey(group);
     const isArtificialAnalysis = group === 'artificial_analysis';
+    const scale: BenchmarkScale = isArtificialAnalysis ? 'percent100' : 'other';
 
     if (typeof groupValue === 'number') {
       if (Number.isFinite(groupValue))
-        rows.push({ label: groupLabel, value: groupValue, groupLabel });
+        rows.push({ label: groupLabel, value: groupValue, groupLabel, scale });
       continue;
     }
     if (typeof groupValue !== 'object' || groupValue === null || Array.isArray(groupValue))
@@ -268,11 +291,18 @@ function benchmarkRows(benchmarks: Record<string, unknown> | null | undefined): 
         label: isArtificialAnalysis ? metricLabel : `${groupLabel} · ${metricLabel}`,
         value: n,
         groupLabel,
+        scale,
       });
     }
   }
 
-  return rows.sort((a, b) => b.value - a.value || a.label.localeCompare(b.label));
+  const percentRows = rows
+    .filter((row) => row.scale === 'percent100')
+    .sort((a, b) => b.value - a.value || a.label.localeCompare(b.label));
+  // `filter` preserves creation order, so the other-scale rows stay grouped
+  // exactly as the server sent them — never raw-sorted against a percentage.
+  const otherRows = rows.filter((row) => row.scale === 'other');
+  return [...percentRows, ...otherRows];
 }
 
 /* ------------------------------------------------------------ providers -- */
@@ -714,7 +744,10 @@ export default function ModelDetailScreen() {
       </View>
 
       {description ? (
-        <Text variant="callout" tone="secondary" numberOfLines={4}>
+        // Uncapped: vendor descriptions are routinely six-plus lines, and a
+        // four-line cap with no expansion path simply deletes the rest for
+        // sighted readers. Full text, selectable so it can be copied whole.
+        <Text variant="callout" tone="secondary" selectable>
           {description}
         </Text>
       ) : null}
@@ -925,30 +958,52 @@ function CopyableText({
 }
 
 /**
- * Benchmark index rows, strongest first (see `benchmarkRows`): the label, a
- * mini-bar normalised to the 0..100 index scale, and the value with its
- * `/100` suffix spelled out — a bare `38` in white was a number with no scale.
+ * Benchmark rows (see `benchmarkRows` for the ordering). Only the 0..100
+ * Artificial Analysis rows get the visual scale claim — the mini-bar
+ * normalised to 0..100, the `/100` suffix, "out of 100" for a screen
+ * reader. Every other row renders as a plain label/value pair with its own
+ * scale unstated, exactly as the pre-bar FactCard did: a Design Arena ELO
+ * is `1,150`, not `1.15K/100` under a full bar.
  */
 function BenchmarkCard({ rows }: { rows: readonly BenchmarkRowData[] }) {
   const theme = useTheme();
   return (
     <Surface level="base" padding={0}>
       {rows.map((row, index) => {
+        const rowStyle = [
+          {
+            paddingVertical: theme.spacing.md,
+            paddingHorizontal: theme.spacing.lg,
+          },
+          index > 0
+            ? { borderTopWidth: theme.hairline, borderColor: theme.colors.separator }
+            : null,
+        ];
+
+        if (row.scale === 'other') {
+          const displayValue = formatOtherBenchmarkValue(row.value);
+          return (
+            <View
+              key={`${row.label}-${index}`}
+              style={[styles.factRow, ...rowStyle]}
+              accessible
+              accessibilityLabel={`${row.label}: ${displayValue}`}
+            >
+              <Text variant="callout" tone="secondary" style={styles.factLabel}>
+                {row.label}
+              </Text>
+              <Text variant="callout" tabular style={styles.factValue}>
+                {displayValue}
+              </Text>
+            </View>
+          );
+        }
+
         const widthPercent = Math.min(100, Math.max(0, row.value));
         return (
           <View
             key={`${row.label}-${index}`}
-            style={[
-              styles.benchmarkRow,
-              {
-                paddingVertical: theme.spacing.md,
-                paddingHorizontal: theme.spacing.lg,
-                gap: theme.spacing.md,
-              },
-              index > 0
-                ? { borderTopWidth: theme.hairline, borderColor: theme.colors.separator }
-                : null,
-            ]}
+            style={[styles.benchmarkRow, { gap: theme.spacing.md }, ...rowStyle]}
             accessible
             accessibilityLabel={`${row.label}: ${formatIndex(row.value)} out of 100`}
           >
@@ -1059,77 +1114,92 @@ function ProviderCard({
 
   return (
     <Surface level="base" padding={0} bordered>
-      <View
-        style={[styles.provider, { padding: theme.spacing.lg, gap: theme.spacing.sm }]}
-        accessible
-        accessibilityLabel={[
-          // The routing slug is the actionable fact — it is what goes in the
-          // request — and it is the only thing distinguishing four endpoints
-          // that all display as "Google".
-          provider.tag
-            ? `${rank + 1}. ${provider.name}, route ${provider.tag}`
-            : `${rank + 1}. ${provider.name}`,
-          priceLabel ? priceLabel.toLowerCase() : null,
-          provider.blended === null
-            ? 'price not published'
-            : `${formatPricePer1M(provider.blended)} for 1M input and 1M output tokens`,
-          provider.input === null ? null : `input ${formatPricePer1M(provider.input)}`,
-          provider.output === null ? null : `output ${formatPricePer1M(provider.output)}`,
-          provider.latency === null ? null : `latency ${formatDuration(provider.latency)}`,
-          provider.uptime === null
-            ? 'uptime not reported'
-            : `uptime ${formatPercentValue(provider.uptime * 100)} over ${provider.uptimeWindow}`,
-          truncated && provider.contextLength !== null
-            ? `context limited to ${formatTokens(provider.contextLength)} tokens`
-            : null,
-        ]
-          .filter(Boolean)
-          .join(', ')}
-      >
-        <View style={styles.providerHead}>
-          <VendorLogo vendor={provider.name} kind="provider" size={32} icons={icons} />
-          <View style={styles.providerTitle}>
-            <Text variant="bodyStrong" numberOfLines={1}>
-              {provider.name}
-            </Text>
-            {provider.tag ? (
-              // On its own line, not folded into `meta`: `meta` is
-              // single-line and mostly latency/quantization, and the tag is the
-              // one field that must always be readable — and copyable, since
-              // it is what goes in a request.
-              <CopyableText
-                value={provider.tag}
-                tone="tertiary"
-                accessibilityLabel={`Copy provider tag ${provider.tag}`}
-              />
-            ) : null}
-            {meta.length > 0 ? (
-              <Text variant="caption" tone="tertiary" numberOfLines={1}>
-                {meta.join(' · ')}
+      {/*
+       * The merged spoken summary wraps only the non-interactive head row.
+       * The copy-tag Pressable below sits OUTSIDE that accessible view as
+       * its own sibling stop: an `accessible` ancestor collapses its whole
+       * subtree into one element (notably on iOS, where
+       * `accessibilityElementsHidden={false}` on the child does not win),
+       * so nesting the button inside the summary made "Copy provider tag"
+       * unreachable by VoiceOver/TalkBack even though sighted taps worked.
+       */}
+      <View style={[styles.provider, { padding: theme.spacing.lg, gap: theme.spacing.sm }]}>
+        <View
+          accessible
+          accessibilityLabel={[
+            // The routing slug is the actionable fact — it is what goes in the
+            // request — and it is the only thing distinguishing four endpoints
+            // that all display as "Google".
+            provider.tag
+              ? `${rank + 1}. ${provider.name}, route ${provider.tag}`
+              : `${rank + 1}. ${provider.name}`,
+            priceLabel ? priceLabel.toLowerCase() : null,
+            provider.blended === null
+              ? 'price not published'
+              : `${formatPricePer1M(provider.blended)} for 1M input and 1M output tokens`,
+            provider.input === null ? null : `input ${formatPricePer1M(provider.input)}`,
+            provider.output === null ? null : `output ${formatPricePer1M(provider.output)}`,
+            provider.latency === null ? null : `latency ${formatDuration(provider.latency)}`,
+            provider.uptime === null
+              ? 'uptime not reported'
+              : `uptime ${formatPercentValue(provider.uptime * 100)} over ${provider.uptimeWindow}`,
+            truncated && provider.contextLength !== null
+              ? `context limited to ${formatTokens(provider.contextLength)} tokens`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(', ')}
+        >
+          <View style={styles.providerHead}>
+            <VendorLogo vendor={provider.name} kind="provider" size={32} icons={icons} />
+            <View style={styles.providerTitle}>
+              <Text variant="bodyStrong" numberOfLines={1}>
+                {provider.name}
               </Text>
-            ) : null}
-          </View>
-          <View style={styles.providerPrice}>
-            <Text variant="callout" tabular>
-              {provider.blended === null ? 'Not priced' : formatPricePer1M(provider.blended)}
-            </Text>
-            {provider.blended !== null ? (
-              <Text
-                variant="micro"
-                tone="tertiary"
-                numberOfLines={2}
-                style={styles.providerPriceCaption}
-              >
-                / 1M blended (1M in + 1M out)
+              {meta.length > 0 ? (
+                <Text variant="caption" tone="tertiary" numberOfLines={1}>
+                  {meta.join(' · ')}
+                </Text>
+              ) : null}
+            </View>
+            <View style={styles.providerPrice}>
+              <Text variant="callout" tabular>
+                {provider.blended === null ? 'Not priced' : formatPricePer1M(provider.blended)}
               </Text>
-            ) : null}
-            <Text variant="micro" tone="tertiary" tabular>
-              {provider.uptime === null
-                ? 'uptime unknown'
-                : `${formatPercentValue(provider.uptime * 100)} up · ${provider.uptimeWindow}`}
-            </Text>
+              {provider.blended !== null ? (
+                <Text
+                  variant="micro"
+                  tone="tertiary"
+                  numberOfLines={2}
+                  style={styles.providerPriceCaption}
+                >
+                  / 1M blended (1M in + 1M out)
+                </Text>
+              ) : null}
+              <Text variant="micro" tone="tertiary" tabular>
+                {provider.uptime === null
+                  ? 'uptime unknown'
+                  : `${formatPercentValue(provider.uptime * 100)} up · ${provider.uptimeWindow}`}
+              </Text>
+            </View>
           </View>
         </View>
+
+        {provider.tag ? (
+          // Sibling of the accessible summary above, never inside it (see
+          // the note at the card root), on its own line indented to sit
+          // under the provider name: the tag is the one field that must
+          // always be readable — and copyable, since it is what goes in a
+          // request. Not folded into `meta`, which is mostly
+          // latency/quantization.
+          <View style={{ marginLeft: 32 + theme.spacing.md }}>
+            <CopyableText
+              value={provider.tag}
+              tone="tertiary"
+              accessibilityLabel={`Copy provider tag ${provider.tag}`}
+            />
+          </View>
+        ) : null}
 
         {/*
          * One neutral treatment for every tag on the card, sentence case

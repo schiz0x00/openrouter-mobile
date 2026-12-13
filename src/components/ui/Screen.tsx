@@ -222,9 +222,18 @@ function ScreenBody({
   const ground = { backgroundColor: theme.chart.plane };
 
   // Web has no pull gesture, so a screen with something to re-read gets a
-  // visible 44pt ghost Refresh pinned at the top-right instead of a remedy
-  // that only exists on touch devices. Native keeps the `RefreshControl`
-  // below and renders nothing here.
+  // visible 44pt ghost Refresh instead of a remedy that only exists on
+  // touch devices. Native keeps the `RefreshControl` below and renders
+  // nothing here.
+  //
+  // The pill is *in flow*, in a row that ends at the trailing edge of the
+  // centred 640pt content column (`flex-end` flips with direction, so in
+  // RTL the pill sits at the trailing — left — edge, never over the title
+  // at the leading edge). The old absolutely-positioned pill floated over
+  // the first content row with no reserved space, ran under the title, and
+  // detached from the column on wide viewports; in flow, the row above the
+  // scroll content reserves exactly its own height, and on web-tabs its
+  // top margin clears the floating pill bar's band first.
   const webRefresh =
     onRefresh && Platform.OS === 'web' ? (
       <Pressable
@@ -234,11 +243,9 @@ function ScreenBody({
         accessibilityRole="button"
         accessibilityLabel="Refresh"
         accessibilityState={{ disabled: refreshing, busy: refreshing }}
-        style={({ pressed }) => [
+        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
           styles.webRefresh,
           {
-            top: insets.edgeTop - insets.opaqueTop + theme.spacing.sm,
-            right: theme.spacing.lg,
             minHeight: 44,
             paddingHorizontal: theme.spacing.lg,
             borderRadius: theme.radius.pill,
@@ -246,7 +253,14 @@ function ScreenBody({
             borderWidth: theme.hairline,
             borderColor: theme.colors.border,
           },
-          pressed ? styles.webRefreshPressed : null,
+          pressed && !refreshing ? { opacity: theme.press.opacity } : null,
+          focused && !refreshing
+            ? {
+                outlineColor: theme.colors.accent,
+                outlineWidth: 2,
+                outlineStyle: 'solid' as const,
+              }
+            : null,
         ]}
       >
         <Text variant="captionStrong" tone="accent">
@@ -254,6 +268,20 @@ function ScreenBody({
         </Text>
       </Pressable>
     ) : null;
+  const webRefreshRow = webRefresh ? (
+    <View
+      testID="screen-web-refresh-row"
+      style={[
+        styles.webRefreshRow,
+        {
+          paddingHorizontal: theme.spacing.lg,
+          marginTop: scroll ? insets.top - insets.opaqueTop + theme.spacing.sm : theme.spacing.sm,
+        },
+      ]}
+    >
+      {webRefresh}
+    </View>
+  ) : null;
 
   if (!scroll) {
     return (
@@ -261,15 +289,15 @@ function ScreenBody({
         testID={testID}
         style={[styles.flex, ground, { paddingTop: insets.top, paddingBottom: insets.bottom }]}
       >
+        {webRefreshRow}
         {children}
-        {webRefresh}
       </View>
     );
   }
 
   return (
     <View style={[styles.flex, ground, { paddingTop: insets.opaqueTop }]}>
-      {webRefresh}
+      {webRefreshRow}
       <ScrollView
         testID={testID}
         style={[styles.flex, ground]}
@@ -283,7 +311,13 @@ function ScreenBody({
             maxWidth: 640,
             width: '100%',
             alignSelf: 'center',
-            paddingTop: insets.top - insets.opaqueTop + theme.spacing.sm,
+            // With the web Refresh row in flow above, its own margin already
+            // spent the top clearance (incl. the web-tabs bar band), so the
+            // content adds just the standard breathing step; without it,
+            // the full clearance lands here as before.
+            paddingTop: webRefreshRow
+              ? theme.spacing.sm
+              : insets.top - insets.opaqueTop + theme.spacing.sm,
             paddingHorizontal: theme.spacing.lg,
             // The consistent bottom-inset token: `insets.bottom` (whatever
             // chrome sits below, incl. NativeTabs) plus one `huge` step of
@@ -336,10 +370,17 @@ function ScreenBody({
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   webRefresh: {
-    position: 'absolute',
-    zIndex: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  webRefreshPressed: { opacity: 0.7 },
+  // The Refresh row: capped and centred with the content column it belongs
+  // to, pill pinned to the trailing edge (`flex-end` follows direction).
+  webRefreshRow: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    width: '100%',
+    maxWidth: 640,
+    alignSelf: 'center',
+    minHeight: 44,
+  },
 });

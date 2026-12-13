@@ -60,6 +60,7 @@ import {
   Screen,
   Sheet,
   Skeleton,
+  SkeletonPulse,
   Text,
 } from '../components/ui';
 import {
@@ -78,6 +79,7 @@ import {
   formatPercentValue,
   parseAmountInput,
 } from '../lib/format/numbers';
+import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
 import { useCredentialEpoch, useCredentialTier } from '../state/credential';
 import { useTheme } from '../theme/ThemeProvider';
 import type { Theme } from '../theme/tokens';
@@ -554,8 +556,11 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
    * workspace id, and reopening a workspace re-reads the cache rather than
    * the network.
    */
+  // Keyed by the raw cadence string, not `IntervalState`: the schema parses
+  // `reset_interval` as an open enum, so a future cadence ('yearly', say)
+  // arrives verbatim. Typing the map narrowly used to drop it on the floor.
   const byInterval = useMemo(() => {
-    const map = new Map<IntervalState, WorkspaceBudget>();
+    const map = new Map<string, WorkspaceBudget>();
     for (const budget of budgets.data ?? []) {
       const key = budget.reset_interval ?? 'lifetime';
       if (!map.has(key)) map.set(key, budget);
@@ -575,10 +580,26 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
     ...(lifetime ? [{ state: 'lifetime' as IntervalState, budget: lifetime }] : []),
   ];
 
+  // Unknown (future) cadences — present on the server, not daily/weekly/
+  // monthly/lifetime. They are real caps this app cannot edit (the PUT only
+  // takes the three known intervals), so they render as read-only rows below
+  // and count as caps: hiding one would report "No caps" about a containment
+  // control that is set.
+  const unknownBudgets = useMemo(
+    () =>
+      [...byInterval.entries()]
+        .filter(
+          ([key]) => key !== 'lifetime' && !(EDITABLE_INTERVALS as readonly string[]).includes(key)
+        )
+        .map(([, budget]) => budget),
+    [byInterval]
+  );
+
   // A lifetime cap is a cap. Counting it (and saying so) is the difference
-  // between "uncapped" and a containment control nobody mentioned.
+  // between "uncapped" and a containment control nobody mentioned. Unknown
+  // cadences count the same way.
   const cappedRows = rows.filter((row) => isCapped(row.budget));
-  const cappedCount = cappedRows.length;
+  const cappedCount = cappedRows.length + unknownBudgets.filter(isCapped).length;
   const anyCapped = cappedCount > 0;
   const hasLifetimeCapped = isCapped(lifetime);
 
@@ -652,16 +673,27 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
    */
   const patchBudgets = useCallback(
     async (update: (rows: WorkspaceBudget[]) => WorkspaceBudget[]) => {
+      // Captured before the first await: this screen-level patch lives
+      // outside the mutation hooks' wipe guard, so it carries its own. A
+      // wipe landing while the cancel below is in flight bumps the
+      // generation; the re-check then refuses the optimistic write, and the
+      // caller aborts the mutate entirely — a superseded write must not
+      // resurrect pre-wipe rows into the just-cleared cache.
+      const wipeGeneration = currentWipeGeneration();
       await client.cancelQueries({ queryKey: budgetsKey });
+      if (!isWipeGenerationCurrent(wipeGeneration)) {
+        return { previous: undefined, wipeGeneration, superseded: true as const };
+      }
       const previous = client.getQueryData<WorkspaceBudget[]>(budgetsKey);
       if (previous) client.setQueryData<WorkspaceBudget[]>(budgetsKey, update(previous));
-      return previous;
+      return { previous, wipeGeneration, superseded: false as const };
     },
     [budgetsKey, client]
   );
 
   const rollbackBudgets = useCallback(
-    (previous: WorkspaceBudget[] | undefined) => () => {
+    (previous: WorkspaceBudget[] | undefined, wipeGeneration: number) => () => {
+      if (!isWipeGenerationCurrent(wipeGeneration)) return;
       if (previous) client.setQueryData(budgetsKey, previous);
     },
     [budgetsKey, client]
@@ -688,12 +720,14 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
         return index >= 0
           ? rows.map((budget, i) => (i === index ? optimistic : budget))
           : [...rows, optimistic];
-      }).then((previous) => {
+      }).then(({ previous, wipeGeneration, superseded }) => {
+        if (superseded || !isWipeGenerationCurrent(wipeGeneration)) return;
         upsert.mutate(
           { workspaceId: workspace.id, interval: state, limitUsd },
           {
-            onError: rollbackBudgets(previous),
+            onError: rollbackBudgets(previous, wipeGeneration),
             onSettled: () => {
+              if (!isWipeGenerationCurrent(wipeGeneration)) return;
               void client.invalidateQueries({
                 queryKey: ['workspaces', 'budgets', workspace.id],
               });
@@ -719,12 +753,14 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
     (state: IntervalState) => {
       if (state === 'lifetime') return;
       void patchBudgets((rows) => rows.filter((budget) => budget.reset_interval !== state)).then(
-        (previous) => {
+        ({ previous, wipeGeneration, superseded }) => {
+          if (superseded || !isWipeGenerationCurrent(wipeGeneration)) return;
           remove.mutate(
             { workspaceId: workspace.id, interval: state },
             {
-              onError: rollbackBudgets(previous),
+              onError: rollbackBudgets(previous, wipeGeneration),
               onSettled: () => {
+                if (!isWipeGenerationCurrent(wipeGeneration)) return;
                 void client.invalidateQueries({
                   queryKey: ['workspaces', 'budgets', workspace.id],
                 });
@@ -896,9 +932,11 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
                 accessibilityLabel="Loading budgets"
                 accessible
               >
-                <Skeleton width="100%" height={14} />
-                <Skeleton width="100%" height={14} />
-                <Skeleton width="100%" height={14} />
+                <SkeletonPulse accessibilityLabel={undefined} style={{ gap: theme.spacing.md }}>
+                  <Skeleton width="100%" height={14} />
+                  <Skeleton width="100%" height={14} />
+                  <Skeleton width="100%" height={14} />
+                </SkeletonPulse>
               </View>,
             ]
           : []),
@@ -912,6 +950,32 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
               />
             ))
           : []),
+        // Unknown cadences: read-only plain rows (no editor — the PUT cannot
+        // address them), cadence verbatim, counted as caps above.
+        ...unknownBudgets.map((budget) => {
+          const capped = isCapped(budget);
+          const cadence = budget.reset_interval ?? '';
+          return (
+            <ListRow
+              key={`unknown-${cadence}`}
+              testID={`budget-unknown-${cadence}`}
+              title={cadence}
+              subtitle="Set on account — cannot be changed here. OpenRouter does not accept an edit for it through this app"
+              value={formatCap(budget.limit_usd)}
+              valueTone={capped ? 'primary' : 'tertiary'}
+              detail={capped ? 'Spend not shown' : 'Unlimited at this interval'}
+              trailing={
+                capped ? (
+                  <Chip label="Capped" tone="accent" />
+                ) : (
+                  <Chip label="Open" tone="neutral" />
+                )
+              }
+              disabled
+              accessibilityHint="This budget cannot be changed from this app"
+            />
+          );
+        }),
         <View
           key="created-updated"
           style={{
@@ -1027,8 +1091,10 @@ function WorkspaceSkeleton() {
           paddingVertical: theme.spacing.md,
         }}
       >
-        <Skeleton width="45%" height={16} />
-        <Skeleton width="70%" height={13} />
+        <SkeletonPulse accessibilityLabel={undefined} style={{ gap: theme.spacing.sm }}>
+          <Skeleton width="45%" height={16} />
+          <Skeleton width="70%" height={13} />
+        </SkeletonPulse>
       </View>
     </RowGroup>
   );

@@ -149,35 +149,66 @@ export function arcPath(
    * Inset in points along the arc, applied to *both* ends of the slice.
    * Adjacent slices sharing exact boundary points show the track through
    * the anti-aliased seam as a hairline gap; insetting each slice by
-   * `deltaAngle = inset / midRadius` (clamped to at most half the sweep,
-   * so a huge inset can never invert the arc) trades that artefact for a
-   * deliberate, even separator. Defaults to 0 — the exact shared-boundary
-   * path existing callers/tests were built on.
+   * `deltaAngle = inset / midRadius` (clamped to at most a *quarter* of
+   * the sweep, so at least half of any slice always draws) trades that
+   * artefact for a deliberate, even separator. The quarter cap matters:
+   * clamping at half the sweep collapsed every slice under ~0.45% of the
+   * ring to a 0.0001rad hair at its midpoint — the small slice vanished
+   * and only the grey track showed, contradicting the donut's reason for
+   * existing ("small slices stay visible as thin arcs"). Defaults to 0 —
+   * the exact shared-boundary path existing callers/tests were built on.
    */
   inset = 0
 ): string {
   const rawSweep = Math.max(endAngle - startAngle, 0);
   const midRadius = (outerRadius + innerRadius) / 2;
-  const delta = inset > 0 && midRadius > 0 ? Math.min(inset / midRadius, rawSweep / 2) : 0;
+  const delta = inset > 0 && midRadius > 0 ? Math.min(inset / midRadius, rawSweep / 4) : 0;
+
+  const p = (r: number, a: number): Point => ({
+    x: cx + r * Math.sin(a),
+    y: cy - r * Math.cos(a),
+  });
+
+  // A full-turn sweep: a single arc whose start and end points coincide is
+  // omitted entirely by SVG semantics, so the "full ring" path would draw
+  // nothing. Split into two half-turn arcs per radius (split at the
+  // midpoint angle), honouring the inset at the seam ends so a caller
+  // asking for a separator keeps the seam gap.
+  if (rawSweep >= Math.PI * 2 - 1e-6) {
+    const effStart = startAngle + delta;
+    const effEnd = endAngle - delta;
+    const midAngle = (effStart + effEnd) / 2;
+    const o0 = p(outerRadius, effStart);
+    const oMid = p(outerRadius, midAngle);
+    const o1 = p(outerRadius, effEnd);
+    const i1 = p(innerRadius, effEnd);
+    const iMid = p(innerRadius, midAngle);
+    const i0 = p(innerRadius, effStart);
+    const fmt = (pt: Point): string => `${round(pt.x)} ${round(pt.y)}`;
+    return [
+      `M ${fmt(o0)}`,
+      `A ${outerRadius} ${outerRadius} 0 0 1 ${fmt(oMid)}`,
+      `A ${outerRadius} ${outerRadius} 0 0 1 ${fmt(o1)}`,
+      `L ${fmt(i1)}`,
+      `A ${innerRadius} ${innerRadius} 0 0 0 ${fmt(iMid)}`,
+      `A ${innerRadius} ${innerRadius} 0 0 0 ${fmt(i0)}`,
+      'Z',
+    ].join(' ');
+  }
+
   let effectiveStart = startAngle + delta;
   let effectiveEnd = endAngle - delta;
   if (effectiveEnd - effectiveStart < 0.0001) {
     // A zero-length arc renders as nothing in SVG; nudge it (centred on the
-    // slice midpoint) so a single 100%-share segment — or a slice the inset
-    // clamp has consumed — still draws. This also covers the clamped-to-
-    // half-sweep case: the arc collapses to a hair at the midpoint rather
-    // than inverting.
+    // slice midpoint) so a zero-sweep segment still draws *something*.
+    // Non-degenerate slices never reach here: the quarter-sweep inset cap
+    // above guarantees at least half the sweep survives the inset.
     const mid = (startAngle + endAngle) / 2;
     effectiveStart = mid - 0.00005;
     effectiveEnd = mid + 0.00005;
   }
   const sweep = effectiveEnd - effectiveStart;
   const largeArc = sweep > Math.PI ? 1 : 0;
-
-  const p = (r: number, a: number): Point => ({
-    x: cx + r * Math.sin(a),
-    y: cy - r * Math.cos(a),
-  });
 
   const o0 = p(outerRadius, effectiveStart);
   const o1 = p(outerRadius, effectiveEnd);

@@ -48,6 +48,7 @@ import {
   Segmented,
   Sheet,
   Skeleton,
+  SkeletonPulse,
   Surface,
   Text,
   ToggleRow,
@@ -209,6 +210,14 @@ export default function SettingsScreen() {
    */
   const revalidating = useIsRevalidating();
   const verifying = checking || revalidating;
+  // The bulk refresh's own flag: `invalidateQueries()` awaits every active
+  // refetch *before* `verify()` starts, so a spinner bound only to
+  // `verifying` was idle through exactly the phase the pull exists to
+  // report, then popped back for the verify. Held here for the whole
+  // `refresh()` call (the Usage pattern) and OR-ed everywhere `verifying`
+  // drives a spinner for this action.
+  const [bulkRefreshing, setBulkRefreshing] = useState(false);
+  const refreshing = bulkRefreshing || (verifying && Boolean(profile));
 
   /**
    * The one refresh behaviour, shared by pull-to-refresh and the DATA & PRIVACY
@@ -218,10 +227,12 @@ export default function SettingsScreen() {
    */
   const refresh = useCallback(async () => {
     setDataNote(null);
+    setBulkRefreshing(true);
     try {
       await queryClient.invalidateQueries();
       await verify();
     } finally {
+      setBulkRefreshing(false);
       const after = useCredentialStore.getState();
       if (after.status === 'disconnected') {
         setDataNote({
@@ -284,8 +295,12 @@ export default function SettingsScreen() {
       // would keep sending a header derived from a value the user was told had
       // been deleted.
       setHiddenFromMarketplace(false);
+      // Close on *both* outcomes: on a partial failure the explanation is
+      // the inline result note in the PRIVACY section, and a still-open
+      // confirmation sheet would cover exactly the text that says what
+      // failed, leaving only a re-enabled retry button with no reason.
+      setConfirmingDelete(false);
       if (result.ok) {
-        setConfirmingDelete(false);
         void haptics.success();
       } else {
         void haptics.warning();
@@ -319,7 +334,7 @@ export default function SettingsScreen() {
       onRefresh={() => {
         void refresh();
       }}
-      refreshing={verifying && Boolean(profile)}
+      refreshing={refreshing}
     >
       <ScreenTitle title="Settings" />
 
@@ -360,9 +375,11 @@ export default function SettingsScreen() {
 
         {status === 'checking' && !profile ? (
           <Surface padding={theme.spacing.lg}>
-            <Skeleton width={180} height={15} />
-            <Skeleton width="70%" height={11} style={{ marginTop: theme.spacing.md }} />
-            <Skeleton width="55%" height={11} style={{ marginTop: theme.spacing.sm }} />
+            <SkeletonPulse>
+              <Skeleton width={180} height={15} />
+              <Skeleton width="70%" height={11} style={{ marginTop: theme.spacing.md }} />
+              <Skeleton width="55%" height={11} style={{ marginTop: theme.spacing.sm }} />
+            </SkeletonPulse>
           </Surface>
         ) : null}
 
@@ -370,7 +387,10 @@ export default function SettingsScreen() {
           <Surface padding={theme.spacing.lg}>
             <View style={{ flexDirection: 'row', alignItems: 'center' }}>
               <Icon name="key" size={20} tone="accent" />
-              <View style={{ flex: 1, marginLeft: theme.spacing.md, minWidth: 0 }}>
+              {/* Logical start margin: in RTL the icon/text gap is the
+                  inline-start side, so a physical left margin would leave
+                  the icon touching the label with stray space trailing. */}
+              <View style={{ flex: 1, marginStart: theme.spacing.md, minWidth: 0 }}>
                 <Text
                   variant="mono"
                   numberOfLines={1}
@@ -697,7 +717,7 @@ export default function SettingsScreen() {
             onPress={() => {
               void refresh();
             }}
-            loading={verifying && Boolean(profile)}
+            loading={refreshing}
             disabled={!profile}
             block
             style={{ marginTop: theme.spacing.md }}

@@ -14,14 +14,26 @@
  *     copy with a length bound — jest has no layout engine to ellipsize with)
  */
 
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent } from '@testing-library/react-native';
 import React from 'react';
 import { Linking, StyleSheet } from 'react-native';
 
 import SettingsScreen from '../settings';
+import { clearAllLocalData } from '../../../lib/storage/clearAll';
 import { useCredentialStore } from '../../../state/credential';
-import { themes } from '../../../theme/tokens';
-import { renderScreen, resetApi, routerMock, waitFor } from '../../../testing/screen';
+import { Spacing, themes } from '../../../theme/tokens';
+import {
+  registerHarnessQueryClient,
+  renderScreen,
+  resetApi,
+  routerMock,
+  waitFor,
+} from '../../../testing/screen';
+
+jest.mock('../../../lib/storage/clearAll', () => ({ clearAllLocalData: jest.fn() }));
+
+const mockedClearAllLocalData = clearAllLocalData as jest.Mock;
 
 beforeEach(() => {
   resetApi();
@@ -240,6 +252,100 @@ describe('destructive confirmations', () => {
     await waitFor(() => expect(result.getByTestId('delete-confirm')).toBeTruthy());
     expect(result.getByText('Delete all local data on this device?')).toBeTruthy();
     expect(result.getByText(/This cannot be undone/)).toBeTruthy();
+  });
+
+  it('closes the confirmation sheet on a partial failure so the reason is visible', async () => {
+    // The failure explanation lives in the inline result note on the page
+    // behind the sheet. Keeping the sheet open on failure covered exactly
+    // that note, leaving a re-enabled "Delete everything" button with no
+    // visible reason it had not worked.
+    mockedClearAllLocalData.mockResolvedValue({
+      ok: false,
+      keychainCleared: false,
+      cacheCleared: false,
+      storageKeysRemoved: [],
+      queriesDiscarded: 0,
+      mutationsDiscarded: 0,
+      queriesInCacheAtStart: 0,
+      errors: ['Storage refused to clear.'],
+    });
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+    const trigger = await waitFor(() => result.getByLabelText('Delete all local data'));
+    await fireEvent.press(trigger);
+    await fireEvent.press(await result.findByTestId('delete-confirm'));
+
+    await waitFor(() => expect(result.queryByTestId('delete-confirm')).toBeNull());
+    expect(result.getByText(/Could not delete everything/)).toBeTruthy();
+    expect(result.getByText(/Storage refused to clear/)).toBeTruthy();
+  });
+});
+
+describe('the bulk refresh', () => {
+  it('keeps its spinner through the invalidate phase, not only the verify', async () => {
+    // `refresh()` awaits `invalidateQueries()` (every active refetch) before
+    // `verify()` starts. A spinner bound only to the credential store's
+    // verifying flag is idle through that whole phase — the pull dismisses
+    // instantly, then the spinner pops back for the verify.
+    let releaseInvalidate: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseInvalidate = resolve;
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 0 } },
+    });
+    // Registered for teardown-after-unmount in the setup's `afterEach`;
+    // a `client.clear()` at the end of this test would destroy the queries
+    // while still mounted and let their unmount reschedule gc timers on
+    // orphans no later clear can reach (see `registerHarnessQueryClient`).
+    registerHarnessQueryClient(client);
+    jest.spyOn(client, 'invalidateQueries').mockImplementation(() => gate);
+
+    const result = await renderScreen(
+      <QueryClientProvider client={client}>
+        <SettingsScreen />
+      </QueryClientProvider>,
+      { tier: 'regular' }
+    );
+
+    const button = await waitFor(() => result.getByLabelText('Refresh account data'));
+    await fireEvent.press(button);
+
+    await waitFor(() =>
+      expect(result.getByLabelText('Refresh account data').props.accessibilityState).toMatchObject({
+        busy: true,
+      })
+    );
+
+    releaseInvalidate();
+    await waitFor(() =>
+      expect(result.getByLabelText('Refresh account data').props.accessibilityState).toMatchObject({
+        busy: false,
+      })
+    );
+  });
+
+  it('gaps the account identity icon from its label with a logical margin', async () => {
+    // In RTL the icon/text gap is the inline-start side; a physical left
+    // margin would leave the icon touching the label.
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+    const label = await waitFor(() => result.getByText('sk-or-v1-test…test'));
+    let node: unknown = label;
+    let found: Record<string, unknown> | null = null;
+    while (node && typeof node === 'object' && 'props' in node) {
+      const style = (node as { props?: { style?: unknown } }).props?.style;
+      if (style) {
+        const flat = (StyleSheet.flatten(style as never) ?? {}) as Record<string, unknown>;
+        if ('marginStart' in flat || 'marginLeft' in flat) {
+          found = flat;
+          break;
+        }
+      }
+      node = (node as { parent?: unknown }).parent;
+    }
+    expect(found?.marginStart).toBe(Spacing.md);
+    expect(found?.marginLeft).toBeUndefined();
   });
 });
 

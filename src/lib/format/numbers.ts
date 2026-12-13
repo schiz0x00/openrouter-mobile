@@ -126,12 +126,13 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
 
   // A bound, not an amount: `$0.00` for a spend that happened reads as "free",
   // and no number of decimals between "false zero" and "a full column of
-  // trailing zeros" is honest for a value this small. Unsigned because it is a
-  // statement about magnitude, not about direction — `-$0.01` would be a
-  // different claim entirely. `formatExact` is where the signed figure lives.
+  // trailing zeros" is honest for a value this small. The sign is kept in
+  // front of it, mirroring `formatPercent`'s bound: an unsigned bound turns a
+  // negative adjustment (a credit of -$0.0042) into what reads as a tiny
+  // positive spend. `formatExact` is where the signed figure lives in full.
   // The unit rides along here too: this was the one branch that dropped it,
   // so a sub-cent figure asked to name its currency came back unitless.
-  if (abs > 0 && abs < 0.01) return `<${symbol}0.01${unit}`;
+  if (abs > 0 && abs < 0.01) return `${value < 0 ? '-' : ''}<${symbol}0.01${unit}`;
 
   if (compact && abs >= 1000) {
     return `${sign}${symbol}${compactNumber(abs)}${unit}`;
@@ -316,21 +317,20 @@ export function formatPercent(
   const sign = withSign && pct > 0 ? '+' : '';
   const abs = Math.abs(pct);
 
-  // The bound is only for values that would otherwise round to a flat "0.0%".
-  // A real 0.01% must survive as 0.01%, not be flattened into "<0.1%". The
-  // direction is kept in front of it, because a bound rendered unsigned turns a
-  // 3% *drop* into what reads as a tiny positive — the opposite of the delta the
-  // pill exists to show.
-  if (abs > 0 && abs < 0.01) return `${pct < 0 ? '-' : sign}<0.01%`;
-
+  // The caller's requested precision is resolved *first*, below: an explicit
+  // `decimals` owns the bound (at that precision's resolution), and the
+  // adaptive `<0.01%` bound only fires on the adaptive path. Checking the
+  // fixed 0.01 bound before the decimals branch pre-empted it — a caller
+  // asking for 4 dp on a 0.005% share got `<0.01%`, and a 0 dp share list
+  // mixed `<1%` (0.4%) with `<0.01%` (0.005%) in one column.
   const places = sanitiseDecimals(options.decimals, undefined, 4);
   if (places !== undefined) {
     const resolution = 10 ** -places;
     // A share that would round to a flat "0%" at the requested precision is
     // still a real share — 0.4 % of a spend breakdown is not nothing, and
     // printing "0%" next to a bar that has length states the opposite. The
-    // bound is the same answer the adaptive path gives below 0.01 %, carried
-    // into fixed-precision mode, with the direction kept in front of it.
+    // bound sits at the *requested* resolution (`10^-places`) — the only
+    // precision arithmetic in this call — with the direction kept in front.
     if (abs > 0 && abs < resolution) return `${pct < 0 ? '-' : sign}<${resolution}%`;
     const prefix = pct < 0 ? '-' : sign;
     return `${prefix}${abs.toLocaleString('en-US', {
@@ -338,6 +338,11 @@ export function formatPercent(
       maximumFractionDigits: places,
     })}%`;
   }
+  // Adaptive path only: the bound is for values that would otherwise round to
+  // a flat "0.0%". A real 0.01% must survive as 0.01%, not be flattened into
+  // "<0.1%". The direction is kept in front of it, because a bound rendered
+  // unsigned turns a 3% *drop* into what reads as a tiny positive.
+  if (abs > 0 && abs < 0.01) return `${pct < 0 ? '-' : sign}<0.01%`;
   if (abs === 0) return `${sign}0%`;
   if (abs < 1) return `${sign}${pct.toFixed(2)}%`;
   if (abs < 100) return `${sign}${pct.toFixed(1)}%`;
@@ -365,13 +370,17 @@ export function formatPercent(
  */
 export function formatPercentValue(pct: number | null | undefined, decimals = 1): string {
   if (pct === null || pct === undefined || !Number.isFinite(pct)) return '—';
-  // Signed for the same reason as `formatPercent`'s bound: an unsigned `<0.1%`
-  // on a negative delta states the opposite of what happened.
-  if (pct !== 0 && Math.abs(pct) < 0.1) return `${pct < 0 ? '-' : ''}<0.1%`;
   // `toFixed` throws a RangeError for a negative or >100 `decimals` and
   // treats NaN as 0; sanitise to the documented 0..4 window, defaulting to
   // this function's own 1 dp when the request is not a finite number.
   const places = sanitiseDecimals(decimals, 1, 4) ?? 1;
+  // The bound is derived from the requested precision (`10^-places`), not a
+  // fixed 0.1: a fixed bound ignored `decimals` entirely, so a 4 dp caller
+  // was told `<0.1%` for a share it could have named exactly. Signed for the
+  // same reason as `formatPercent`'s bound: an unsigned bound on a negative
+  // delta states the opposite of what happened.
+  const resolution = 10 ** -places;
+  if (pct !== 0 && Math.abs(pct) < resolution) return `${pct < 0 ? '-' : ''}<${resolution}%`;
   return `${pct.toFixed(places)}%`;
 }
 
@@ -399,7 +408,7 @@ export function formatTickValue(
     if (domainMax !== undefined) return formatMoneyAxis(value, domainMax);
     const abs = Math.abs(value);
     if (abs === 0) return '$0';
-    if (abs < 0.01) return '<$0.01';
+    if (abs < 0.01) return `${value < 0 ? '-' : ''}<$0.01`;
     return formatMoney(value, { compact: true });
   }
   if (value === 0) return '0';
@@ -463,6 +472,19 @@ export function formatMoneyAxis(value: number | null | undefined, domainMax?: nu
     domainMax !== undefined && Number.isFinite(domainMax) && Math.abs(domainMax) > 0
       ? Math.abs(domainMax)
       : abs;
+  // The *uncapped* places this domain needs: `tickDecimalsForMax` clamps to
+  // 12, and past that clamp two neighbouring ticks below ~1e-11 dollars
+  // round (at 12 dp) up into the next tick's label — duplicates on the axis,
+  // which is the failure this formatter exists to prevent. When the domain
+  // needs more places than fixed notation can name, name the magnitude
+  // exponentially for the whole domain instead of clamping into collisions.
+  const uncappedPlaces = ((): number => {
+    const step = domain / 4;
+    if (step >= 10) return 0;
+    if (step >= 1) return 1;
+    return Math.ceil(-Math.log10(step)) + 1;
+  })();
+  if (uncappedPlaces > 12) return `${sign}$${trimmedExponential(abs, false)}`;
   const places = tickDecimalsForMax(domain, 'money');
   const text = abs.toLocaleString('en-US', {
     minimumFractionDigits: 0,
@@ -488,11 +510,17 @@ export function formatDurationAxis(ms: number | null | undefined): string {
   const sign = ms < 0 ? '-' : '';
   const roundedMs = Math.round(Math.abs(ms));
   if (roundedMs < 1000) return `${sign}${roundedMs}ms`;
+  // Round to display precision (1 decimal) *first*, then promote: checking
+  // the unrounded value against 60 let 59,950ms print "60s" (and ~3,599,500ms
+  // print "60m") while the next millisecond printed "1m"/"1h".
+  const round1 = (n: number): number => Math.round(n * 10) / 10;
   const seconds = roundedMs / 1000;
-  if (seconds < 60) return `${sign}${trimTrailingZeros(seconds.toFixed(1))}s`;
+  const roundedSeconds = round1(seconds);
+  if (roundedSeconds < 60) return `${sign}${trimTrailingZeros(roundedSeconds.toFixed(1))}s`;
   const minutes = seconds / 60;
-  if (minutes < 60) return `${sign}${trimTrailingZeros(minutes.toFixed(1))}m`;
-  return `${sign}${trimTrailingZeros((minutes / 60).toFixed(1))}h`;
+  const roundedMinutes = round1(minutes);
+  if (roundedMinutes < 60) return `${sign}${trimTrailingZeros(roundedMinutes.toFixed(1))}m`;
+  return `${sign}${trimTrailingZeros(round1(minutes / 60).toFixed(1))}h`;
 }
 
 /** `1.2 s`, `840 ms`, `2 m 05 s`. Latency is stored in milliseconds. */

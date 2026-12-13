@@ -275,13 +275,21 @@ export default function RootLayout() {
   // promise keeps running after the race settles and hydrates the catalog
   // underneath the first frame, well before the Models tab is warm.
   useEffect(() => {
-    const softDeadline = new Promise<void>((resolve) =>
-      setTimeout(resolve, RESTORE_SOFT_DEADLINE_MS)
-    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const softDeadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, RESTORE_SOFT_DEADLINE_MS);
+    });
     void Promise.race([restorePublicQueryCache(queryClient), softDeadline]).catch(() => {
       // `restorePublicQueryCache` never rejects by contract; this only keeps
       // a future regression there from becoming an unhandled rejection.
     });
+    // The restore itself is never cancelled (it hydrates whenever the read
+    // lands), but the deadline timer must not outlive the effect: an
+    // uncleared 250ms handle after unmount is exactly the kind of dangling
+    // timer that keeps a jest worker alive.
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [queryClient]);
 
   // The boot gate. Nothing renders until the theme preference has answered
@@ -293,12 +301,16 @@ export default function RootLayout() {
   useEffect(() => {
     if (booted) return;
     let cancelled = false;
-    const deadline = new Promise<void>((resolve) => setTimeout(resolve, BOOT_DEADLINE_MS));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, BOOT_DEADLINE_MS);
+    });
     void Promise.race([themePreferenceReady, deadline]).finally(() => {
       if (!cancelled) setBooted(true);
     });
     return () => {
       cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
     };
   }, [booted, queryClient]);
 

@@ -30,7 +30,7 @@ import { useIsFocused } from 'expo-router';
 import * as openrouter from '../../lib/api/openrouter';
 import { useCredentialStore } from '../../state/credential';
 import { queryKeys } from '../queryKeys';
-import { useCredits, useModels } from '../queries';
+import { useApiKeys, useCredits, useModels } from '../queries';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
@@ -84,6 +84,104 @@ describe('blurred tabs issue zero periodic requests', () => {
       await jest.advanceTimersByTimeAsync(61_000);
     });
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+    client.clear();
+  });
+});
+
+describe('tab return (blurred \u2192 focused)', () => {
+  // Focus flips through real component state, not `rerender()`: the hook
+  // re-renders exactly as it would when navigation focus changes, and no
+  // scheduler work is left pending on the fake clock when the test ends
+  // (a mid-test `rerender()` commits on a macrotask that leaks into the
+  // next test's mount under fake timers).
+  function useCreditsWithFlippableFocus() {
+    const [focused, setFocused] = React.useState(false);
+    mockUseIsFocused.mockReturnValue(focused);
+    return { query: useCredits('management'), setFocused };
+  }
+
+  function useApiKeysWithFlippableFocus() {
+    const [focused, setFocused] = React.useState(false);
+    mockUseIsFocused.mockReturnValue(focused);
+    return { query: useApiKeys('management'), setFocused };
+  }
+
+  it('refetches a stale query immediately on return, not a full interval later', async () => {
+    mockedOpenrouter.fetchCredits.mockResolvedValue({} as never);
+    const client = makeClient();
+
+    const { result } = await renderHook(() => useCreditsWithFlippableFocus(), {
+      wrapper: wrapper(client),
+    });
+    await settleInitial();
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+
+    // The 60s stale window passes blurred: no poll fires\u2026
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(61_000);
+    });
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+
+    // \u2026and returning to the tab refetches at once. Before the rising-edge
+    // effect this waited for the restarted interval's first tick, up to a
+    // full 60s after the user was already looking at the tab.
+    await act(async () => {
+      result.current.setFocused(true);
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(2);
+    client.clear();
+  });
+
+  it('does not refetch on return while the data is still fresh', async () => {
+    mockedOpenrouter.fetchCredits.mockResolvedValue({} as never);
+    const client = makeClient();
+
+    const { result } = await renderHook(() => useCreditsWithFlippableFocus(), {
+      wrapper: wrapper(client),
+    });
+    await settleInitial();
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(10_000);
+    });
+    await act(async () => {
+      result.current.setFocused(true);
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    // 10s < 60s staleTime: the return is free.
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+    client.clear();
+  });
+
+  it('the key list refetches on return instead of waiting out its 5-minute cadence', async () => {
+    mockedOpenrouter.fetchApiKeys.mockResolvedValue([] as never);
+    const client = makeClient();
+
+    const { result } = await renderHook(() => useApiKeysWithFlippableFocus(), {
+      wrapper: wrapper(client),
+    });
+    await settleInitial();
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
+
+    // Past the list's 30s staleTime, far short of its 5-minute interval.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(31_000);
+    });
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      result.current.setFocused(true);
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(2);
     client.clear();
   });
 });

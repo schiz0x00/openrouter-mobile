@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -8,14 +8,11 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
-import Animated, {
-  Easing,
-  useAnimatedStyle,
-  useSharedValue,
-  withTiming,
-} from 'react-native-reanimated';
+import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 
+import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { Icon } from './Icon';
 import { Text } from './Text';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'destructive';
@@ -77,38 +74,44 @@ export function Button({
   const reduceMotion = useReduceMotion();
   const isDisabled = disabled || loading;
 
-  // Press scale is animated on the UI thread from a shared value driven by
-  // press-in/out, not swapped in the Pressable style function: a style swap
-  // lands in one frame (the button teleports to 0.97 and back), while a
-  // `withTiming` over `motion.duration.fast` settles and releases. Press
-  // state is React state set from `onPressIn`/`onPressOut` and the effect
-  // below writes the shared value (the ToggleRow pattern — shared values
-  // are mutated in effects, never in render-scope handlers). The animated
-  // style lives on a wrapper `Animated.View` because a plain `Pressable`
-  // never re-renders from the UI thread — the Pressable keeps the pressed
-  // wash via its style function, the wrapper only scales. The wrapper
-  // carries `block` and the caller's `style` (flex/alignment/margin
-  // layouts such as the sheet-row `flexGrow` buttons target the wrapper,
-  // which is the box the parent lays out), and the Pressable stretches to
-  // fill it (`styles.base`), so layout is identical to the unwrapped button.
-  // Reduce Motion (and a button that becomes disabled mid-press) settles to
-  // scale 1 instantly — the wash still communicates the press.
-  const [pressActive, setPressActive] = useState(false);
+  // Press scale is animated on the UI thread from a shared value mutated
+  // directly in `onPressIn`/`onPressOut` below — no React state in between.
+  // Routing the press through `useState` + an effect forced a full Button
+  // re-render (palette, styles, leading subtree) and an effect round-trip
+  // before `withTiming` even started, adding JS-thread latency to the very
+  // animation the shared value exists to make immediate on the low-end
+  // target. The animated style lives on a wrapper `Animated.View` because a
+  // plain `Pressable` never re-renders from the UI thread — the Pressable
+  // keeps the pressed wash via its style function, the wrapper only scales.
+  // The wrapper carries `block` and the caller's `style` (flex/alignment/
+  // margin layouts such as the sheet-row `flexGrow` buttons target the
+  // wrapper, which is the box the parent lays out), and the Pressable
+  // stretches to fill it (`styles.base`), so layout is identical to the
+  // unwrapped button. The effect below only settles the scale instantly
+  // when Reduce Motion flips on or the button becomes disabled mid-press.
   const pressScale = useSharedValue(1);
+  const handlePressIn = () => {
+    if (isDisabled || reduceMotion) return;
+    pressScale.value = withTiming(theme.press.scale, {
+      duration: theme.motion.duration.fast,
+      easing: easeOut(theme),
+    });
+  };
+  const handlePressOut = () => {
+    if (isDisabled || reduceMotion) {
+      pressScale.value = 1;
+      return;
+    }
+    pressScale.value = withTiming(1, {
+      duration: theme.motion.duration.fast,
+      easing: easeOut(theme),
+    });
+  };
   useEffect(() => {
-    // One assignment, settled instantly under Reduce Motion / disabled,
-    // animated otherwise (see the ToggleRow effect for the same shape).
-    pressScale.value =
-      reduceMotion || isDisabled
-        ? 1
-        : withTiming(pressActive ? theme.press.scale : 1, {
-            duration: theme.motion.duration.fast,
-            // The easeOut curve's neighbour in Reanimated's set (the token's
-            // cubic-bezier points are for RN Animated; every animated
-            // component in the app uses this same out-cubic).
-            easing: Easing.out(Easing.cubic),
-          });
-  }, [pressActive, reduceMotion, isDisabled, pressScale, theme]);
+    if (reduceMotion || isDisabled) {
+      pressScale.value = 1;
+    }
+  }, [reduceMotion, isDisabled, pressScale]);
   const pressScaleStyle = useAnimatedStyle(() => ({
     transform: [{ scale: pressScale.value }],
   }));
@@ -162,10 +165,8 @@ export function Button({
       <Pressable
         testID={testID}
         hitSlop={hitSlop}
-        onPressIn={() => {
-          if (!isDisabled && !reduceMotion) setPressActive(true);
-        }}
-        onPressOut={() => setPressActive(false)}
+        onPressIn={handlePressIn}
+        onPressOut={handlePressOut}
         onPress={() => {
           if (isDisabled) return;
           void (variant === 'destructive' || filledDanger ? haptics.warning() : haptics.light());
@@ -267,6 +268,19 @@ export function IconButton({
   testID?: string;
 }) {
   const theme = useTheme();
+  // Disabled glyphs re-tone to `textDisabled` instead of the old blanket
+  // 0.4 container opacity (which blended the glyph to ~1.9:1, under the
+  // non-text floor the tokens pin). `Icon` children take the disabled tone
+  // here so a caller passing a default `tone="secondary"` glyph still reads
+  // disabled; other children keep their own contract.
+  const glyphs = disabled
+    ? React.Children.map(children, (child) => {
+        if (React.isValidElement(child) && child.type === Icon) {
+          return React.cloneElement(child, { tone: 'disabled', color: undefined } as never);
+        }
+        return child;
+      })
+    : children;
   return (
     <Pressable
       testID={testID}
@@ -279,21 +293,27 @@ export function IconButton({
       accessibilityLabel={label}
       accessibilityState={{ disabled }}
       hitSlop={Math.max(0, Math.round((44 - size) / 2))}
-      style={({ pressed, hovered }: ButtonPressState) => [
+      style={({ pressed, hovered, focused }: ButtonPressState) => [
         {
           width: size,
           height: size,
           alignItems: 'center',
           justifyContent: 'center',
           borderRadius: theme.radius.sm,
-          opacity: disabled ? 0.4 : 1,
         },
         pressed && !disabled ? { backgroundColor: theme.colors.surfacePressed } : null,
         hovered && !disabled && !pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+        focused && !disabled
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+            }
+          : null,
         style,
       ]}
     >
-      {children}
+      {glyphs}
     </Pressable>
   );
 }

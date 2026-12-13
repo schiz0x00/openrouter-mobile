@@ -96,7 +96,11 @@ interface TextFieldBaseProps {
 /**
  * A visible label *is* the accessibility label. Without one, the caller must
  * say what the field is — an unlabelled input announces as "edit box" and a
- * placeholder is not a label.
+ * placeholder is not a label. When a visible `label` is present it always
+ * wins over a passed `accessibilityLabel` (which is ignored): the announced
+ * name must contain the visible label or voice-control users saying the
+ * visible words ("tap Provider key") cannot match the element (WCAG 2.5.3,
+ * label-in-name). `accessibilityLabel` is for label-less fields only.
  */
 export type TextFieldProps = TextFieldBaseProps &
   (
@@ -140,13 +144,20 @@ export function TextField(props: TextFieldProps) {
     style,
     testID,
   } = props;
+  // Label-in-name: a visible label is the announced name, always. A
+  // divergent `accessibilityLabel` passed beside it is ignored (see the
+  // props type) — reserved for label-less fields, where it is the only name.
   const accessibilityLabel =
-    'accessibilityLabel' in props && props.accessibilityLabel ? props.accessibilityLabel : label;
+    label ?? ('accessibilityLabel' in props ? props.accessibilityLabel : undefined);
   const theme = useTheme();
   const [focused, setFocused] = useState(false);
 
   // Announce the error on string transition only (see the header contract).
-  const previousError = useRef<string | null>(null);
+  // Seeded from the first-render error: an error already present at mount
+  // (derived from server state, before the user edits anything) is not a
+  // transition and must never be announced as one — the reader is greeted
+  // with an error for a field they have not touched.
+  const previousError = useRef<string | null>(error ?? null);
   useEffect(() => {
     const current = error ?? null;
     if (current && current !== previousError.current && Platform.OS !== 'web') {
@@ -163,6 +174,12 @@ export function TextField(props: TextFieldProps) {
       : focused
         ? theme.colors.accent
         : theme.colors.border;
+  // The search variant rests borderless, but focus (or an error/warning
+  // state) must still be *visible* — the models search field is the primary
+  // web search control, and a borderless field with no focus indication is
+  // a keyboard trap with no tell. A hairline appears only in those states,
+  // so the resting look is unchanged.
+  const searchBorderShown = isSearch && (focused || Boolean(error) || warning);
 
   const showClear = isSearch && !trailing && Boolean(onClear) && value.length > 0 && !disabled;
   const showSecureToggle = !trailing && Boolean(onSecureToggle) && !isSearch;
@@ -193,7 +210,7 @@ export function TextField(props: TextFieldProps) {
           {
             minHeight: theme.spacing.huge,
             borderRadius: isSearch ? theme.radius.md : theme.radius.sm,
-            borderWidth: isSearch ? 0 : theme.hairline,
+            borderWidth: isSearch ? (searchBorderShown ? theme.hairline : 0) : theme.hairline,
             borderColor,
             backgroundColor: theme.colors.surfaceSunken,
             paddingHorizontal: theme.spacing.md,

@@ -54,10 +54,11 @@ describe('formatMoney', () => {
     expect(formatMoney(0.0000002)).toBe('<$0.01');
     expect(formatMoney(0.0000042)).toBe('<$0.01');
     expect(formatMoney(0.0042)).toBe('<$0.01');
-    // The bound is a magnitude claim, so it carries no sign of its own: a
-    // credit of the same size is still a sub-cent amount, and `-$0.01` would be
-    // a different (and false) statement about direction.
-    expect(formatMoney(-0.0042)).toBe('<$0.01');
+    // The bound keeps its sign, mirroring `formatPercent`: an unsigned bound
+    // turns a negative adjustment (a -$0.0042 credit bucket) into what reads
+    // as a tiny positive spend in lists, readouts and the chart scrubber.
+    expect(formatMoney(-0.0042)).toBe('-<$0.01');
+    expect(formatMoney(-0.0042, { withUnit: true })).toBe('-<$0.01 USD');
   });
 
   it('keeps the exact figure in formatExact, which is what it is for', () => {
@@ -233,6 +234,22 @@ describe('formatMoneyAxis', () => {
     expect(formatMoneyAxis(Number.POSITIVE_INFINITY)).toBe('—');
     expect(formatMoneyAxis(null)).toBe('—');
   });
+
+  it('stays distinct below ~1e-11 dollars instead of clamping into duplicates', () => {
+    // Past the 12-place cap, fixed notation rounds neighbouring sub-1e-11
+    // ticks up into the next tick's label. The domain switches to
+    // exponential naming rather than clamping to 12 dp.
+    const domain = 1e-12;
+    const ticks = [0, 2.5e-13, 5e-13, 7.5e-13, 1e-12];
+    const labels = ticks.map((t) => formatMoneyAxis(t, domain));
+    expect(new Set(labels).size).toBe(labels.length);
+    expect(labels[0]).toBe('$0');
+    expect(labels[1]).toBe('$2.5e-13');
+    expect(labels[4]).toBe('$1e-12');
+    // And at a 1e-11 domain (13 places needed) the labels still never repeat.
+    const labels11 = [0, 2.5e-12, 5e-12, 7.5e-12, 1e-11].map((t) => formatMoneyAxis(t, 1e-11));
+    expect(new Set(labels11).size).toBe(labels11.length);
+  });
 });
 
 describe('tickDecimalsForMax', () => {
@@ -279,6 +296,20 @@ describe('formatDurationAxis', () => {
     expect(formatDurationAxis(Number.POSITIVE_INFINITY)).toBe('—');
     expect(formatDurationAxis(null)).toBe('—');
   });
+
+  it('promotes at the display-precision seam instead of printing 60s/60m', () => {
+    // Checking the unrounded value against 60 printed "60s" for
+    // 59,950-59,999ms and "60m" just under an hour, while the next
+    // millisecond printed "1m"/"1h". Round first, then promote.
+    expect(formatDurationAxis(59_949)).toBe('59.9s');
+    expect(formatDurationAxis(59_950)).toBe('1m');
+    expect(formatDurationAxis(59_999)).toBe('1m');
+    expect(formatDurationAxis(3_599_499)).toBe('1h');
+    expect(formatDurationAxis(3_599_500)).toBe('1h');
+    expect(formatDurationAxis(3_599_999)).toBe('1h');
+    // Just below the minute seam the seconds form still stands.
+    expect(formatDurationAxis(59_000)).toBe('59s');
+  });
 });
 
 describe('formatPricePer1M', () => {
@@ -312,6 +343,18 @@ describe('formatPercentValue', () => {
     expect(formatPercentValue(0.05)).toBe('<0.1%');
     expect(formatPercentValue(0)).toBe('0.0%');
     expect(formatPercentValue(73.42)).toBe('73.4%');
+  });
+
+  it('derives the bound from the requested precision, consistently per call', () => {
+    // The fixed `<0.1%` bound ignored `decimals`: at 4 dp a 0.005% share was
+    // still told `<0.1%`. One bound precision per call, at 10^-places.
+    expect(formatPercentValue(0.4, 0)).toBe('<1%');
+    expect(formatPercentValue(0.005, 0)).toBe('<1%');
+    expect(formatPercentValue(0.005, 2)).toBe('<0.01%');
+    expect(formatPercentValue(0.05, 2)).toBe('0.05%');
+    expect(formatPercentValue(0.005, 4)).toBe('0.0050%');
+    expect(formatPercentValue(0.00005, 4)).toBe('<0.0001%');
+    expect(formatPercentValue(-0.05)).toBe('-<0.1%');
   });
 
   it('owns the % suffix and survives an unusable decimals request', () => {
@@ -427,6 +470,22 @@ describe('formatPercent', () => {
 
   it('renders an explicit sign on request', () => {
     expect(formatPercent(0.12, { withSign: true })).toBe('+12.0%');
+  });
+
+  it('honours the requested precision for tiny values, with one bound per call', () => {
+    // The adaptive `<0.01%` bound used to fire before the decimals branch,
+    // overriding explicit precision and mixing bound precisions in one
+    // column (`<1%` for 0.4% beside `<0.01%` for 0.005% at 0 dp).
+    // 0 dp: every sub-1% share takes the same `<1%` bound.
+    expect(formatPercent(0.004, { decimals: 0 })).toBe('<1%');
+    expect(formatPercent(0.00005, { decimals: 0 })).toBe('<1%');
+    // 2 dp: sub-0.01% shares take `<0.01%`.
+    expect(formatPercent(0.00005, { decimals: 2 })).toBe('<0.01%');
+    // 4 dp: a 0.005% share is named exactly, not bounded away.
+    expect(formatPercent(0.00005, { decimals: 4 })).toBe('0.0050%');
+    expect(formatPercent(0.0000005, { decimals: 4 })).toBe('<0.0001%');
+    // Adaptive (no decimals): the `<0.01%` bound still stands.
+    expect(formatPercent(0.00005)).toBe('<0.01%');
   });
 
   it('compacts past 999% instead of printing a raw five-digit percent', () => {

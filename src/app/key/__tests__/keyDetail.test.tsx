@@ -268,6 +268,29 @@ describe('key detail hierarchy', () => {
   });
 });
 
+describe('key detail name validation', () => {
+  it('shows no name error on mount for an unnamed key, then validates after an edit', async () => {
+    const result = await renderKey({ name: null });
+
+    // A label-only key is the common case: the field opens empty and must
+    // not greet the reader with a red (and screen-reader-announced) error
+    // for a field they have not touched.
+    expect(result.queryByText('A key needs a name.')).toBeNull();
+    // …while Save stays gated by the internal validation + dirty state.
+    expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(true);
+  });
+
+  it('shows the name error after clearing a named key', async () => {
+    const result = await renderKey();
+
+    // Clearing the name is an edit away from the server value: the error
+    // appears now, and only now.
+    await fireEvent.changeText(result.getByLabelText('Name'), '');
+    await waitFor(() => expect(result.getByText('A key needs a name.')).toBeTruthy());
+    expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(true);
+  });
+});
+
 describe('key detail refresh', () => {
   it('refetches both the list and the per-hash detail', async () => {
     // The key is beyond the held list page, so the record on screen came from
@@ -396,7 +419,7 @@ describe('key detail dirty guard', () => {
   it('confirms discarding unsaved edits on back, and dispatches the removal on Discard', async () => {
     const result = await renderKey();
 
-    await fireEvent.changeText(result.getByLabelText('Key name'), 'Renamed runner');
+    await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed runner');
 
     await waitFor(() => expect(result.getByText('Unsaved changes')).toBeTruthy());
     await waitFor(() => expect(mockBeforeRemoveHandler).not.toBeNull());

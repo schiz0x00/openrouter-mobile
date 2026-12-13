@@ -44,7 +44,9 @@ export function RowDivider({ inset, style, testID }: RowDividerProps) {
         {
           height: theme.hairline,
           backgroundColor: theme.colors.separator,
-          marginLeft: resolvedInset,
+          // Logical start, not physical left: in RTL the text column insets
+          // from the right, and a physical margin would inset the wrong side.
+          marginStart: resolvedInset,
         },
         style,
       ]}
@@ -85,7 +87,12 @@ export function RowGroup({ children, density = 'comfortable', style, testID }: R
         ]}
       >
         {rows.map((child, index) => (
-          <React.Fragment key={index}>
+          // Key by the child's own assigned key (preserved by
+          // `Children.toArray`), never the position: keying by index would
+          // re-associate stateful rows (Disclosure open state, ToggleRow
+          // shared values, TextField focus) with the wrong row on insert,
+          // remove or reorder.
+          <React.Fragment key={React.isValidElement(child) ? (child.key ?? index) : index}>
             {child}
             {index < rows.length - 1 ? <RowDivider /> : null}
           </React.Fragment>

@@ -15,7 +15,7 @@
  */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, renderHook } from '@testing-library/react-native';
+import { act, cleanup, renderHook } from '@testing-library/react-native';
 import React from 'react';
 
 jest.mock('expo-router', () => ({
@@ -55,7 +55,14 @@ function makeClient(): QueryClient {
   return client;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  // Unmount *before* clearing, explicitly: this hook can run ahead of the
+  // setup's cleanup `afterEach`, and clearing first destroys the queries
+  // while their observers are still mounted — the unmount that follows
+  // then reschedules a gc timer on each orphaned query, which no later
+  // clear can reach because it is no longer in the cache. That orphaned
+  // 60s timer is what kept this suite's worker alive past teardown.
+  await cleanup();
   while (openClients.length > 0) {
     const client = openClients.pop();
     client?.clear();
@@ -130,8 +137,6 @@ describe('wipe-generation guard', () => {
     expect(client.getQueryCache().getAll()).toHaveLength(0);
     expect(client.getQueryData(listKey)).toBeUndefined();
     expect(client.getQueryData(oneKey)).toBeUndefined();
-    client.clear();
-    client.unmount();
   }, 20_000);
 
   it('does not resurrect an assignment list when the mutation fails after the wipe settle bound', async () => {
@@ -170,8 +175,6 @@ describe('wipe-generation guard', () => {
 
     expect(client.getQueryCache().getAll()).toHaveLength(0);
     expect(client.getQueryData(key)).toBeUndefined();
-    client.clear();
-    client.unmount();
   }, 20_000);
 
   it('still writes cache data for a mutation started after the wipe', async () => {
@@ -201,7 +204,5 @@ describe('wipe-generation guard', () => {
 
     expect(client.getQueryData(oneKey)).toEqual({ hash: 'hash_1', name: 'After' });
     expect(client.getQueryData(listKey)).toEqual([{ hash: 'hash_1', name: 'After' }]);
-    client.clear();
-    client.unmount();
   });
 });

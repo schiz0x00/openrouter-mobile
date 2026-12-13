@@ -14,16 +14,12 @@
 
 import React, { useMemo, useRef } from 'react';
 import { PixelRatio, Pressable, StyleSheet, View } from 'react-native';
-import Animated, {
-  Easing,
-  useAnimatedStyle,
-  useSharedValue,
-  withTiming,
-} from 'react-native-reanimated';
+import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import Svg, { Circle, Path } from 'react-native-svg';
 
 import type { RankedItem } from '../../lib/analytics/series';
 import { formatExact, formatPercent } from '../../lib/format/numbers';
+import { easeOut } from '../../theme/motion';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Text } from '../ui/Text';
 import { arcPath } from './geometry';
@@ -76,12 +72,12 @@ export interface DonutChartProps {
    * Render a legend under the ring: one row per slice in slice order — colour
    * dot, one-line label, share (only when the item has one), exact money.
    * Without it the slices are identifiable only by fragile position-matching
-   * against the bars below (overview-usage#3). The folded `__rest__` row is
-   * last and tertiary.
+   * against the bars below (overview-usage#3). The folded row (`__rest__`, or
+   * a producer's `__other__`) is tertiary and inert.
    */
   legend?: boolean;
   /**
-   * Makes legend rows pressable (the folded `__rest__` row stays inert).
+   * Makes legend rows pressable (the folded row stays inert).
    * Receives the slice's `key`, so a model row can route to its detail the
    * same way the ranked bars below it do.
    */
@@ -143,8 +139,8 @@ export function DonutChart({
     }
     entrancePlayedRef.current = true;
     progress.value = 0;
-    progress.value = withTiming(1, { duration: 560, easing: Easing.out(Easing.cubic) });
-  }, [progress, reduceMotion]);
+    progress.value = withTiming(1, { duration: 560, easing: easeOut(theme) });
+  }, [progress, reduceMotion, theme]);
 
   const entranceStyle = useAnimatedStyle(() => {
     // A scale-in, not a rotation.
@@ -285,7 +281,7 @@ export function DonutChart({
       {legend ? (
         <View style={styles.legend}>
           {slices.map((slice) => {
-            const isRest = slice.key === OTHER_KEY;
+            const isRest = isFoldedKey(slice.key);
             const shareText = slice.hasShare === false ? undefined : formatPercent(slice.share);
             const exact = formatExact(slice.value);
             const row = (
@@ -356,6 +352,19 @@ interface Slice extends RankedItem {
 const OTHER_KEY = '__rest__';
 
 /**
+ * Both folded-tail sentinels: this component's own `__rest__`, and the
+ * producers' `__other__` (`buildRanked` with `collapseRest`, and
+ * `summarizeActivity`'s ranked rows). A caller feeding the natural donut
+ * input — the same `buildRanked(..., {collapseRest: true})` items passed to
+ * `RankedBars` as model bars — must not see the producer's folded row take a
+ * categorical colour or route its meaningless key to a press handler, which
+ * is exactly what `RankedBars` already guards against for `__other__`.
+ */
+function isFoldedKey(key: string): boolean {
+  return key === OTHER_KEY || key === '__other__';
+}
+
+/**
  * Collapses a long tail into one neutral slice so nothing is dropped.
  *
  * §6.4: "a 9th series folds into an explicit **'Other'** row in
@@ -388,7 +397,7 @@ function prepareSlices(
   const tail = withValue.slice(maxSlices);
   const total = withValue.reduce((s, i) => s + i.value, 0);
 
-  const finalItems: RankedItem[] =
+  const rawFinal: RankedItem[] =
     tail.length > 0
       ? [
           ...head,
@@ -396,20 +405,52 @@ function prepareSlices(
             key: OTHER_KEY,
             label: 'Other',
             value: tail.reduce((s, i) => s + i.value, 0),
-            share: total > 0 ? tail.reduce((s, i) => s + i.value, 0) / total : 0,
-            hasShare: total > 0,
+            share: 0,
+            hasShare: false,
             requestCount: 0,
             tokens: 0,
           },
         ]
       : head;
 
+  // Normalise every folded-tail sentinel (ours and the producers'
+  // `__other__`) into the one neutral "Other" slice — merging if a head
+  // somehow carries both — and recompute *every* slice's share against the
+  // filtered-positive total the angles use. The producer's `share`/`hasShare`
+  // were computed against the grand total *including* negatives, so keeping
+  // them labelled a different ring from the one drawn: legend percentages
+  // used a different denominator from their angles, the folded slice alone
+  // used the filtered base, and the mixed bases could sum well past 100%.
+  // A producer grand total <= 0 (negatives dominating) likewise suppressed
+  // shares even though the filtered ring is positive and fully shareable.
+  const merged: RankedItem[] = [];
+  let folded: RankedItem | null = null;
+  for (const item of rawFinal) {
+    if (isFoldedKey(item.key)) {
+      if (!folded) {
+        folded = { ...item, key: OTHER_KEY, label: 'Other' };
+        merged.push(folded);
+      } else {
+        folded.value += item.value;
+        folded.requestCount += item.requestCount;
+        folded.tokens += item.tokens;
+      }
+    } else {
+      merged.push(item);
+    }
+  }
+  const finalItems: RankedItem[] = merged.map((item) => ({
+    ...item,
+    share: total > 0 ? item.value / total : 0,
+    hasShare: total > 0,
+  }));
+
   // Stable entity colours: sort the displayed (non-folded) keys alphabetically
   // and deal palette slots in that order. Re-sorting the ranking by value —
   // a range switch — moves angles but not hues, and every displayed key gets
   // a distinct slot while the set fits the palette (charts#6).
   const sortedKeys = finalItems
-    .filter((item) => item.key !== OTHER_KEY)
+    .filter((item) => !isFoldedKey(item.key))
     .map((item) => item.key)
     .sort();
   const slotByKey = new Map<string, number>();
@@ -419,7 +460,7 @@ function prepareSlices(
   return finalItems.map((item) => {
     const sweep = total > 0 ? (item.value / total) * Math.PI * 2 : 0;
     const slice: Slice = { ...item, startAngle: angle, endAngle: angle + sweep };
-    if (item.key === OTHER_KEY) {
+    if (isFoldedKey(item.key)) {
       slice.color = otherColor;
     } else {
       const slot = slotByKey.get(item.key);

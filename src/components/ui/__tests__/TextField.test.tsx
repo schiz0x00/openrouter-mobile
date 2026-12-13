@@ -143,6 +143,50 @@ describe('TextField focus and error chrome', () => {
 });
 
 describe('TextField error announcement', () => {
+  it('never announces an error that is already present at mount', async () => {
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      // Server-derived error on first paint (e.g. an unnamed key's Name
+      // field): present at mount, so not a transition — silent.
+      const { rerender } = await renderInTheme(field('A key needs a name.'));
+      expect(announce).not.toHaveBeenCalled();
+
+      // The same error standing across a re-render stays silent…
+      await rerender(
+        <ThemeProvider>
+          <TextField
+            label="API key"
+            error="A key needs a name."
+            value="sk"
+            onChangeText={jest.fn()}
+            placeholder="sk-or-…"
+            testID="field"
+          />
+        </ThemeProvider>
+      );
+      expect(announce).not.toHaveBeenCalled();
+
+      // …but a NEW error string after mount is a transition and announces.
+      await rerender(
+        <ThemeProvider>
+          <TextField
+            label="API key"
+            error="Key is disabled"
+            value="sk"
+            onChangeText={jest.fn()}
+            placeholder="sk-or-…"
+            testID="field"
+          />
+        </ThemeProvider>
+      );
+      expect(announce).toHaveBeenCalledWith('Key is disabled');
+    } finally {
+      announce.mockRestore();
+    }
+  });
+
   it('announces on transition only — re-renders with the same error stay silent', async () => {
     const announce = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -216,6 +260,64 @@ describe('TextField variants', () => {
     );
     await fireEvent.press(screen.getByLabelText('Clear text'));
     expect(onClear).toHaveBeenCalledTimes(1);
+  });
+
+  it('search variant shows a hairline accent border only while focused', async () => {
+    await renderInTheme(
+      <TextField
+        variant="search"
+        accessibilityLabel="Search models"
+        value=""
+        onChangeText={jest.fn()}
+        placeholder="Search name or id"
+        testID="search"
+      />
+    );
+    const input = screen.getByTestId('search');
+    const row = () => flatten(input.parent as never);
+    // Resting: borderless, exactly as before.
+    expect(row().borderWidth).toBe(0);
+
+    await fireEvent(input, 'focus');
+    // Focused: the hairline appears in the accent — keyboard focus on the
+    // primary web search control is visible, not a borderless guess.
+    expect(row().borderWidth).toBe(themes.light.hairline);
+    expect(eitherAccent).toContain(row().borderColor);
+
+    await fireEvent(input, 'blur');
+    expect(row().borderWidth).toBe(0);
+  });
+
+  it('search variant shows the danger hairline while an error stands, unfocused', async () => {
+    await renderInTheme(
+      <TextField
+        variant="search"
+        accessibilityLabel="Search models"
+        error="Query rejected"
+        value="x"
+        onChangeText={jest.fn()}
+        placeholder="Search"
+        testID="search"
+      />
+    );
+    const rowStyle = flatten(screen.getByTestId('search').parent as never);
+    expect(rowStyle.borderWidth).toBe(themes.light.hairline);
+    expect(eitherDanger).toContain(rowStyle.borderColor);
+  });
+
+  it('a visible label always wins over a divergent accessibilityLabel (label-in-name)', async () => {
+    await renderInTheme(
+      <TextField
+        label="Provider key"
+        accessibilityLabel="The provider's API key"
+        value="secret"
+        onChangeText={jest.fn()}
+        placeholder="Paste key"
+        testID="secret"
+      />
+    );
+    // Voice control says the visible words; the announced name must match.
+    expect(screen.getByTestId('secret').props.accessibilityLabel).toBe('Provider key');
   });
 
   it('secure toggle renders a labelled button and calls onSecureToggle', async () => {

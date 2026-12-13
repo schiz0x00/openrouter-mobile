@@ -306,6 +306,30 @@ describe('pull-to-refresh', () => {
   });
 });
 
+describe('field notes', () => {
+  it('renders Field notes in full with no line cap truncating them for sighted readers', async () => {
+    const result = await renderGeneration(STORED);
+
+    await waitFor(() =>
+      expect(
+        result.getByText(
+          'You paid this much more than the provider charged OpenRouter — OpenRouter margin, before any cache discount.'
+        )
+      ).toBeTruthy()
+    );
+    // The full sentence is the rendered text (not just the accessibility
+    // label), and no numberOfLines cap cuts it off at two lines.
+    const note = result.getByText(
+      'You paid this much more than the provider charged OpenRouter — OpenRouter margin, before any cache discount.'
+    );
+    expect(note.props.numberOfLines).toBeUndefined();
+    const upstreamNote = result.getByText(
+      'upstream_inference_cost — what the provider billed OpenRouter. Not charged to you.'
+    );
+    expect(upstreamNote.props.numberOfLines).toBeUndefined();
+  });
+});
+
 describe('cost prose', () => {
   it('keeps backticks out of user-facing copy and depths behind disclosure', async () => {
     const result = await renderGeneration(STORED);

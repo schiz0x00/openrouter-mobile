@@ -17,7 +17,7 @@
  */
 
 import type { ActivityItem, AnalyticsRow } from '../api/schemas';
-import { firstReported, readNumberOrZero } from './rows';
+import { firstReported, readNumber, readNumberOrZero } from './rows';
 import { percentile, type RankedItem } from './series';
 
 export interface ActivitySummary {
@@ -27,7 +27,11 @@ export interface ActivitySummary {
   promptTokens: number;
   completionTokens: number;
   reasoningTokens: number;
-  /** reasoning / completion. `null` when there were no completion tokens. */
+  /**
+   * reasoning / completion. `null` when there were no completion tokens or
+   * no row ever reported `reasoning_tokens` — unreported is unavailable,
+   * not a measured 0%.
+   */
   reasoningShare: number | null;
   /** Days in the window that had at least one request. */
   activeDays: number;
@@ -70,6 +74,9 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
   let promptTokens = 0;
   let completionTokens = 0;
   let reasoningTokens = 0;
+  // Presence, not magnitude: a rollup that never reported `reasoning_tokens`
+  // has no reasoning share to state — unavailable (null), not a confident 0%.
+  let hasReasoning = false;
 
   for (const row of rows) {
     const cost = row.usage ?? 0;
@@ -78,6 +85,7 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     requests += row.requests ?? 0;
     promptTokens += row.prompt_tokens ?? 0;
     completionTokens += row.completion_tokens ?? 0;
+    if (row.reasoning_tokens != null) hasReasoning = true;
     reasoningTokens += row.reasoning_tokens ?? 0;
 
     if (row.date) days.add(row.date);
@@ -136,7 +144,8 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     promptTokens,
     completionTokens,
     reasoningTokens,
-    reasoningShare: completionTokens > 0 ? reasoningTokens / completionTokens : null,
+    reasoningShare:
+      hasReasoning && completionTokens > 0 ? reasoningTokens / completionTokens : null,
     activeDays: days.size,
     distinctModels: modelTotals.size,
     distinctProviders: providerTotals.size,
@@ -182,6 +191,12 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
   let promptTokens = 0;
   let completionTokens = 0;
   let reasoningTokens = 0;
+  // Presence is tracked separately from the sum: `readNumberOrZero` folds an
+  // absent column to 0, so a query that never returned `reasoning_tokens`
+  // totalled 0 and — with any completion tokens — reported a confident
+  // "Reasoning share 0%" for a quantity nobody reported. Absent is
+  // unavailable (null); a reported 0 is a measured 0%.
+  let hasReasoning = false;
 
   for (const row of rows) {
     // The analytics engine's cost metric is `total_usage`. `usage` is the
@@ -202,6 +217,7 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     // correctly instead of reporting zero.
     promptTokens += firstReported(row, 'tokens_prompt', 'prompt_tokens');
     completionTokens += firstReported(row, 'tokens_completion', 'completion_tokens');
+    if (readNumber(row, 'reasoning_tokens') !== null) hasReasoning = true;
     reasoningTokens += readNumberOrZero(row, 'reasoning_tokens');
   }
 
@@ -211,7 +227,8 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     promptTokens,
     completionTokens,
     reasoningTokens,
-    reasoningShare: completionTokens > 0 ? reasoningTokens / completionTokens : null,
+    reasoningShare:
+      hasReasoning && completionTokens > 0 ? reasoningTokens / completionTokens : null,
     costPerRequest: requests > 0 ? totalCost / requests : null,
     tokensPerRequest: requests > 0 ? (promptTokens + completionTokens) / requests : null,
     isEmpty: rows.length === 0 || (requests === 0 && totalCost === 0),

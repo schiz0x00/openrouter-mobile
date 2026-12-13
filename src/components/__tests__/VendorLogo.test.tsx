@@ -7,7 +7,9 @@
  *   - without the prop the subscribing fallback still serves the logo;
  *   - the image carries `recyclingKey={uri}` for cell reuse;
  *   - initials sit behind the image while it loads, and scale with `size`;
- *   - the tile is the dark muted ground, never the old pure-white flash.
+ *   - the tile chrome is the dark muted ground, but the glyph sits on a
+ *     fixed white inner plate in both themes, so black-on-transparent
+ *     marks (OpenAI, Anthropic) cannot vanish on the dark tile.
  */
 
 import type { RenderResult } from '@testing-library/react-native';
@@ -115,6 +117,27 @@ describe('VendorLogo with a hoisted icons map', () => {
         tile?.borderColor === theme.colors.borderStrong
     );
     expect(pair).toBe(true);
+  });
+
+  it('puts a fixed white plate behind the glyph in both themes, with dark-ink initials on it', async () => {
+    const result = await renderScreen(<VendorLogo vendor="openai" size={48} icons={{}} />);
+
+    // The white inner plate: 48 − inset(8) = 40pt, centred inside the dark
+    // tile chrome, present behind the (transparent, black) mark.
+    const plate = allHosts(result)
+      .map((node) => flattenStyle(node.props.style))
+      .find(
+        (style) =>
+          style.backgroundColor === '#FFFFFF' && style.position === 'absolute' && style.width === 40
+      );
+    expect(plate).toBeTruthy();
+    expect(plate?.width).toBe(40);
+    expect(plate?.height).toBe(40);
+
+    // Initials on the plate are set in the plate's fixed dark ink, readable
+    // on white in both themes (never the theme secondary tone).
+    const initials = result.getByText('O', { includeHiddenElements: true });
+    expect(flattenStyle(initials.props.style).color).toBe('#09090B');
   });
 
   it('scales the initials with size, capped (caption at 36, title2 at 48)', async () => {

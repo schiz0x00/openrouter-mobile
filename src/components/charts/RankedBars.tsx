@@ -22,7 +22,6 @@
 import React, { useMemo, useRef, type ReactNode } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
-  Easing,
   useAnimatedStyle,
   useSharedValue,
   withDelay,
@@ -30,6 +29,7 @@ import Animated, {
 } from 'react-native-reanimated';
 
 import type { RankedItem } from '../../lib/analytics/series';
+import { easeOut } from '../../theme/motion';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Text } from '../ui/Text';
 import { Icon } from '../ui/Icon';
@@ -288,12 +288,12 @@ function RankedBar({
       hasAnimatedRef.current = true;
       progress.value = withDelay(
         index * 45,
-        withTiming(ratio, { duration: 420, easing: Easing.out(Easing.cubic) })
+        withTiming(ratio, { duration: 420, easing: easeOut(theme) })
       );
       return;
     }
-    progress.value = withTiming(ratio, { duration: 420, easing: Easing.out(Easing.cubic) });
-  }, [ratio, index, animate, progress]);
+    progress.value = withTiming(ratio, { duration: 420, easing: easeOut(theme) });
+  }, [ratio, index, animate, progress, theme]);
 
   const fillStyle = useAnimatedStyle(() => ({ width: `${progress.value * 100}%` }));
 

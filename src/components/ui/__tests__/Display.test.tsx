@@ -14,8 +14,9 @@
  */
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
+import { SymbolView } from 'expo-symbols';
 import React from 'react';
-import { StyleSheet } from 'react-native';
+import { I18nManager, StyleSheet } from 'react-native';
 
 import {
   Chip,
@@ -90,12 +91,17 @@ describe('ProgressMeter', () => {
     expect(screen.getByText('38%')).toBeTruthy();
   });
 
-  it('seeds the fill at its true width on mount', async () => {
+  it('seeds the fill at its true fraction on mount via scaleX, never a width', async () => {
     await renderInTheme(<ProgressMeter value={0.38} caption="Credits used" />);
-    expect(flatStyleOf(screen.getByTestId('progress-fill')).width).toBe('38%');
+    const fill = flatStyleOf(screen.getByTestId('progress-fill'));
+    // Static full-width box; the fraction is a compositor transform from
+    // the start edge, so a poll relayouts nothing.
+    expect(fill.width).toBe('100%');
+    expect(fill.transform).toEqual([{ scaleX: 0.38 }]);
+    expect(fill.transformOrigin).toBe('left center');
   });
 
-  it('animates the fill to the new fraction on refresh instead of jumping', async () => {
+  it('animates the fill scaleX to the new fraction on refresh instead of jumping', async () => {
     const { rerender } = await renderInTheme(<ProgressMeter value={0.38} caption="Credits used" />);
     const next = (
       <ThemeProvider>
@@ -107,7 +113,7 @@ describe('ProgressMeter', () => {
     // animated style is a render-time snapshot, so one more render observes
     // the settled shared value (the real runtime updates on the UI thread).
     await rerender(next);
-    expect(flatStyleOf(screen.getByTestId('progress-fill')).width).toBe('75%');
+    expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([{ scaleX: 0.75 }]);
     expect(screen.getByText('75%')).toBeTruthy();
   });
 
@@ -115,8 +121,32 @@ describe('ProgressMeter', () => {
     await renderInTheme(<ProgressMeter value={2} caption="Credits used" />);
     // Fill reserves the usual share minus the capped overflow segment:
     // 1 × (1 − 0.35) = 65% fill beside a 35% ticked overflow.
-    expect(flatStyleOf(screen.getByTestId('progress-fill')).width).toBe('65%');
+    expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([{ scaleX: 0.65 }]);
     expect(flatStyleOf(screen.getByTestId('progress-overflow')).width).toBe('35%');
+  });
+
+  it('anchors the overflow at the logical end and grows the fill from the start in RTL', async () => {
+    const original = I18nManager.isRTL;
+    I18nManager.isRTL = true;
+    try {
+      await renderInTheme(<ProgressMeter value={1.5} caption="Credits used" />);
+      const overflow = flatStyleOf(screen.getByTestId('progress-overflow'));
+      // RTL: the fill starts at the right, so the past-the-cap segment
+      // belongs at the left — a physical `right: 0` would overlap the fill.
+      expect(overflow.left).toBe(0);
+      expect(overflow.right).toBeUndefined();
+      const fill = flatStyleOf(screen.getByTestId('progress-fill'));
+      expect(fill.transformOrigin).toBe('right center');
+    } finally {
+      I18nManager.isRTL = original;
+    }
+  });
+
+  it('anchors the overflow at the right in LTR', async () => {
+    await renderInTheme(<ProgressMeter value={1.5} caption="Credits used" />);
+    const overflow = flatStyleOf(screen.getByTestId('progress-overflow'));
+    expect(overflow.right).toBe(0);
+    expect(overflow.left).toBeUndefined();
   });
 });
 
@@ -167,17 +197,89 @@ describe('Delta', () => {
 });
 
 describe('Chip', () => {
-  it('gives an interactive chip a 44pt effective target via hitSlop', async () => {
+  it('gives an interactive chip a 44pt effective target via vertical hitSlop only', async () => {
     const onPress = jest.fn();
     await renderInTheme(<Chip label="ZDR" tone="accent" onPress={onPress} />);
     const chip = screen.getByRole('button', { name: 'ZDR' });
-    const hitSlop = chip.props.hitSlop as number | Record<string, number>;
-    const inset = typeof hitSlop === 'number' ? hitSlop : (hitSlop.top ?? 0);
-    // Visual height is micro lineHeight (14) + 2x4 padding = 22; the slop
-    // must cover the remaining 22pt to reach the 44pt floor.
-    expect(inset * 2 + 22).toBeGreaterThanOrEqual(44);
+    const hitSlop = chip.props.hitSlop as Record<string, number>;
+    // Visual height is micro lineHeight (14) + 2x4 padding = 22; the
+    // vertical slop must cover the remaining 22pt to reach the 44pt floor.
+    expect((hitSlop.top ?? 0) * 2 + 22).toBeGreaterThanOrEqual(44);
+    // No horizontal slop: sideways overlap would steal taps from the
+    // neighbouring chip in a dense wrap row.
+    expect(hitSlop.left).toBe(0);
+    expect(hitSlop.right).toBe(0);
     await fireEvent.press(chip);
     expect(onPress).toHaveBeenCalledTimes(1);
+  });
+
+  it('announces the selected state of a pressable chip to assistive technology', async () => {
+    await renderInTheme(<Chip label="US" tone="accent" selected onPress={() => {}} />);
+    const chip = screen.getByLabelText('US');
+    expect(chip.props.accessibilityState).toMatchObject({ selected: true });
+  });
+
+  /** Whether the rendered instance tree carries a SymbolView check glyph. */
+  function hasCheckGlyph(root: unknown): boolean {
+    let found = false;
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const current = node as {
+        type?: unknown;
+        props?: Record<string, unknown>;
+        children?: unknown[];
+      };
+      const spec = current.props?.name as string | { android?: string } | undefined;
+      const specAndroid = typeof spec === 'object' ? spec?.android : undefined;
+      if (current.type === SymbolView || spec === 'checkmark' || specAndroid === 'check') {
+        found = true;
+      }
+      (Array.isArray(current.children) ? current.children : []).forEach(walk);
+    };
+    walk(root);
+    return found;
+  }
+
+  it('exposes selection as a checkbox with a check and bold label, never tone alone', async () => {
+    const { root } = await renderInTheme(
+      <Chip label="US" tone="accent" selected onPress={jest.fn()} />
+    );
+    const chip = screen.getByRole('checkbox', { name: 'US' });
+    expect(chip.props.accessibilityState).toEqual(
+      expect.objectContaining({ selected: true, checked: true, disabled: false })
+    );
+    // Non-colour cue: a check glyph beside a bold label.
+    expect(hasCheckGlyph(root)).toBe(true);
+    expect(flatStyleOf(screen.getByText('US')).fontWeight).toBe('700');
+  });
+
+  it('an unselected toggle chip has no check and announces unchecked', async () => {
+    const { root } = await renderInTheme(
+      <Chip label="EU" tone="neutral" selected={false} onPress={jest.fn()} />
+    );
+    const chip = screen.getByRole('checkbox', { name: 'EU' });
+    expect(chip.props.accessibilityState).toEqual(
+      expect.objectContaining({ selected: false, checked: false })
+    );
+    expect(hasCheckGlyph(root)).toBe(false);
+  });
+
+  it('supports radio semantics for a single-choice chip', async () => {
+    await renderInTheme(<Chip label="All" selected selectionRole="radio" onPress={jest.fn()} />);
+    const chip = screen.getByRole('radio', { name: 'All' });
+    expect(chip.props.accessibilityState).toEqual(expect.objectContaining({ selected: true }));
+    // RN normalizes a `checked` key in; a radio must not claim one.
+    expect(chip.props.accessibilityState.checked).toBeFalsy();
+  });
+
+  it('disabled pressable chips announce disabled, ink disabled and do not fire', async () => {
+    const onPress = jest.fn();
+    await renderInTheme(<Chip label="US" selected disabled onPress={onPress} />);
+    const chip = screen.getByRole('checkbox', { name: 'US' });
+    expect(chip.props.accessibilityState).toEqual(expect.objectContaining({ disabled: true }));
+    expect(flatStyleOf(screen.getByText('US')).color).toBe(capturedTheme?.colors.textDisabled);
+    await fireEvent.press(chip);
+    expect(onPress).not.toHaveBeenCalled();
   });
 
   it('the management tone is neutral, never warning amber', async () => {

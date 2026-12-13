@@ -293,10 +293,55 @@ function errorFromSuccessEnvelope(status: number, body: unknown): ApiError | nul
 }
 
 /**
+ * Reads the credential once for a whole logical request (all of `request`'s
+ * attempts), raced against the caller's signal and the per-attempt deadline —
+ * the same race `attempt` uses for its per-attempt read. Any failure (hang,
+ * abort, vault error) rejects; the caller falls back to per-attempt reads,
+ * which surface the failure through `attempt`'s own mapping.
+ *
+ * The pin exists because a retry loop that re-read the vault per attempt
+ * could send attempt two under a *different* credential than attempt one when
+ * the user swapped accounts mid-flight: a PATCH/PUT/DELETE retry would then
+ * be a write against the new account with the old account's payload. Pinning
+ * keeps every attempt of one logical request on the credential it started
+ * with. The secret stays a local variable — never state, never a log.
+ */
+async function readPinnedCredential(
+  signal: AbortSignal | undefined,
+  timeoutMs: number
+): Promise<string | null> {
+  if (signal?.aborted) throw cancelled();
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  signal?.addEventListener('abort', onOuterAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const aborted = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener('abort', () => reject(abortError()), { once: true });
+  });
+  // Handled before it can be observed unhandled, exactly as in `attempt`.
+  void aborted.catch(() => {});
+  try {
+    return await Promise.race([loadCredential(), aborted]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+/**
  * Performs one HTTP attempt. Exported for tests; application code should use
  * `request`, which adds retry.
+ *
+ * `pinnedSecret` is internal: `request` passes the credential it read once
+ * before its retry loop so every attempt authenticates as the same account.
+ * `undefined` (the direct-call default) reads the vault per attempt, as
+ * before; `null` means "read once, nothing was stored" and fails fast as
+ * unauthorized without a second vault round-trip.
  */
-export async function attempt(options: RequestOptions): Promise<unknown> {
+export async function attempt(
+  options: RequestOptions,
+  pinnedSecret?: string | null
+): Promise<unknown> {
   const {
     method = 'GET',
     path,
@@ -373,27 +418,34 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
 
   if (auth) {
     let secret: string | null;
-    try {
-      secret = await Promise.race([loadCredential(), aborted]);
-    } catch (err) {
-      cleanup();
-      // The caller's abort is checked first, for the same reason as in the
-      // fetch catch below: it is a lifecycle fact, never a timeout.
-      if (signal?.aborted) {
-        throw new ApiError({
-          kind: 'cancelled',
-          message: 'The request was cancelled.',
-          cause: err,
-        });
+    if (pinnedSecret !== undefined) {
+      // The logical request's credential, read once by `request` before its
+      // retry loop. Reused verbatim on every attempt so a mid-flight account
+      // swap cannot re-authenticate a retry as the new account.
+      secret = pinnedSecret;
+    } else {
+      try {
+        secret = await Promise.race([loadCredential(), aborted]);
+      } catch (err) {
+        cleanup();
+        // The caller's abort is checked first, for the same reason as in the
+        // fetch catch below: it is a lifecycle fact, never a timeout.
+        if (signal?.aborted) {
+          throw new ApiError({
+            kind: 'cancelled',
+            message: 'The request was cancelled.',
+            cause: err,
+          });
+        }
+        if (timedOut) throw timedOutError(err);
+        throw toApiError(err);
       }
-      if (timedOut) throw timedOutError(err);
-      throw toApiError(err);
-    }
-    // The signal may have aborted while the read was in flight and won its
-    // own race against the already-resolved credential; honour it here.
-    if (signal?.aborted) {
-      cleanup();
-      throw cancelled();
+      // The signal may have aborted while the read was in flight and won its
+      // own race against the already-resolved credential; honour it here.
+      if (signal?.aborted) {
+        cleanup();
+        throw cancelled();
+      }
     }
     if (!secret) {
       cleanup();
@@ -504,11 +556,30 @@ export async function request(options: RequestOptions): Promise<unknown> {
   // request (`API_MAX_ATTEMPTS`, from `errors.ts`). React Query retries no
   // `ApiError`, so the worst case per logical query is exactly that many
   // HTTP attempts, never a multiple of it.
+  //
+  // The credential is pinned before the loop (see `readPinnedCredential`):
+  // every attempt of this logical request authenticates as the account it
+  // started with, even if the user swaps credentials while a retry is in
+  // flight. A failed pin falls back to per-attempt reads inside `attempt`,
+  // which keep their existing deadline/abort mapping.
+  let pinnedSecret: string | null | undefined;
+  if (options.auth ?? true) {
+    if (options.signal?.aborted) throw cancelled();
+    try {
+      pinnedSecret = await readPinnedCredential(
+        options.signal,
+        options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+      );
+    } catch {
+      pinnedSecret = undefined;
+    }
+  }
+
   for (let n = 0; n < API_MAX_ATTEMPTS; n++) {
     // A signal aborted during the backoff sleep must not start another attempt.
     if (options.signal?.aborted) throw cancelled();
     try {
-      return await attempt(options);
+      return await attempt(options, pinnedSecret);
     } catch (err) {
       const apiError = toApiError(err);
       // A non-idempotent call fails fast: the user decides whether a timed-out

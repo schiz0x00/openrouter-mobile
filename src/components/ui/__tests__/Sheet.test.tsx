@@ -2,8 +2,9 @@
  * Sheet contracts (W1-5):
  *   - The scrim is hidden from assistive technology (no duplicate invisible
  *     "Close" stop); the labelled X remains the one close control.
- *   - The panel is modal (accessibilityViewIsModal) and accessibility focus
- *     moves to the header on open.
+ *   - The panel is modal (accessibilityViewIsModal) and the header is
+ *     focused on open on iOS, announced on Android (where
+ *     `setAccessibilityFocus` is an iOS-only stub).
  *   - Hardware/predictive back (`onBackRequest`, the Modal callback) is
  *     distinct from close (`onRequestClose`): scrim/X close, back steps back.
  *   - The sheet carries the elevated shadow token.
@@ -11,7 +12,7 @@
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { AccessibilityInfo, StyleSheet, Text as RNText } from 'react-native';
+import { AccessibilityInfo, Platform, StyleSheet, Text as RNText } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { themes } from '@/theme/tokens';
@@ -40,6 +41,32 @@ function walk(node: unknown, visit: (node: TreeNode) => void): void {
   const current = node as TreeNode;
   visit(current);
   (Array.isArray(current.children) ? current.children : []).forEach((child) => walk(child, visit));
+}
+
+const originalOS = Platform.OS;
+
+function setPlatformOS(os: string) {
+  Object.defineProperty(Platform, 'OS', { value: os, configurable: true });
+}
+
+afterEach(() => {
+  setPlatformOS(originalOS);
+});
+
+/** Fires the Modal's `onShow` (presentation end), where the header move lives. */
+function fireOnShow(root: unknown): void {
+  const holder: { node: TreeNode | null } = { node: null };
+  walk(root, (node) => {
+    if (
+      !holder.node &&
+      typeof node.props?.onShow === 'function' &&
+      'visible' in (node.props ?? {})
+    ) {
+      holder.node = node;
+    }
+  });
+  expect(holder.node).not.toBeNull();
+  (holder.node?.props?.onShow as (() => void) | undefined)?.();
 }
 
 function findStyleWith(
@@ -83,21 +110,101 @@ describe('Sheet scrim and modal traits', () => {
     expect(found).toBe(true);
   });
 
-  it('moves accessibility focus to the header on open', async () => {
+  it('on iOS moves accessibility focus to the header group, on presentation (onShow)', async () => {
+    setPlatformOS('ios');
     const focus = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
       .mockImplementation(() => {});
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
     try {
-      await renderSheet(
+      const { root } = await renderSheet(
         <Sheet visible testID="sheet" title="New key" onRequestClose={jest.fn()}>
           <RNText>Sheet body</RNText>
         </Sheet>
       );
-      expect(focus.mock.calls.length).toBeGreaterThan(0);
-      expect(focus.mock.calls[0]?.[0]).not.toBeNull();
+      // Not on the `visible` flip: focus moves when the Modal has presented.
+      expect(focus).not.toHaveBeenCalled();
+      expect(announce).not.toHaveBeenCalled();
+
+      fireOnShow(root);
+
+      expect(focus).toHaveBeenCalledTimes(1);
+      expect(announce).not.toHaveBeenCalled();
+      // The focused target is the title/subtitle group — the actual
+      // accessibility element with the header role — not the plain header
+      // row View (not an accessibility element on iOS, so focusing it was
+      // a no-op) and not the bare title Text. In this renderer the focus
+      // target is the View instance, identifiable by its props.
+      const actual = focus.mock.calls[0]?.[0] as {
+        props?: {
+          children?: unknown;
+          accessibilityRole?: unknown;
+          accessible?: unknown;
+          accessibilityLabel?: unknown;
+        };
+      } | null;
+      expect(actual).not.toBeNull();
+      expect(actual?.props?.accessibilityRole).toBe('header');
+      expect(actual?.props?.accessible).toBe(true);
+      expect(actual?.props?.accessibilityLabel).toBe('New key');
+      // The Close button stays a sibling stop outside the focused group.
+      expect(screen.getAllByLabelText('Close')).toHaveLength(1);
     } finally {
       focus.mockRestore();
+      announce.mockRestore();
     }
+  });
+
+  it('on Android announces the title instead of calling the iOS-only focus stub', async () => {
+    setPlatformOS('android');
+    const focus = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const { root } = await renderSheet(
+        <Sheet visible testID="sheet" title="New key" onRequestClose={jest.fn()}>
+          <RNText>Sheet body</RNText>
+        </Sheet>
+      );
+      expect(announce).not.toHaveBeenCalled();
+
+      fireOnShow(root);
+
+      // RN's Android `setAccessibilityFocus` is an empty iOS-only stub, so
+      // calling it would silently never land TalkBack on the title. The
+      // Android path announces the title instead and never relies on the
+      // no-op.
+      expect(announce).toHaveBeenCalledTimes(1);
+      expect(announce).toHaveBeenCalledWith('New key');
+      expect(focus).not.toHaveBeenCalled();
+    } finally {
+      focus.mockRestore();
+      announce.mockRestore();
+    }
+  });
+
+  it('paints the panel with the borderElevated outline token', async () => {
+    const { root } = await renderSheet(
+      <Sheet visible testID="sheet" title="New key" onRequestClose={jest.fn()}>
+        <RNText>Sheet body</RNText>
+      </Sheet>
+    );
+    const eitherElevatedBorder = [
+      themes.light.colors.borderElevated,
+      themes.dark.colors.borderElevated,
+    ];
+    let panelBorder: unknown;
+    walk(root, (node) => {
+      if (!node.props) return;
+      const flat = (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
+      if (eitherElevatedBorder.includes(flat.borderColor as never)) panelBorder = flat.borderColor;
+    });
+    expect(eitherElevatedBorder).toContain(panelBorder as never);
   });
 
   it('carries the elevated sheet shadow token', async () => {

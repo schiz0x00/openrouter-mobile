@@ -218,6 +218,12 @@ export default function KeyDetailScreen() {
   /* ---------------------------------------------------------- edit form -- */
 
   const [name, setName] = useState('');
+  // The name error is *displayed* only after the user has touched the field:
+  // an unnamed (label-only) key is the common case, and greeting the reader
+  // with a red "A key needs a name." — announced aloud by the shared
+  // TextField — for a field they have not edited is a false alarm. The
+  // internal `nameError` still gates Save either way.
+  const [nameTouched, setNameTouched] = useState(false);
   const [capMode, setCapMode] = useState<'capped' | 'uncapped'>('uncapped');
   const [capText, setCapText] = useState('');
   const [reset, setReset] = useState<ResetChoice>('never');
@@ -245,6 +251,9 @@ export default function KeyDetailScreen() {
 
   const syncForm = useCallback((key: ApiKey) => {
     setName(key.name ?? '');
+    // A fresh sync (mount, a different key, a landed save) is server state,
+    // not an edit — the untouched error suppression starts over with it.
+    setNameTouched(false);
     setCapMode(key.limit === null ? 'uncapped' : 'capped');
     setCapText(key.limit === null ? '' : String(key.limit));
     setReset(asResetChoice(key.limit_reset));
@@ -630,11 +639,13 @@ export default function KeyDetailScreen() {
 
         <TextField
           label="Name"
-          accessibilityLabel="Key name"
           value={name}
-          onChangeText={setName}
+          onChangeText={(text) => {
+            setName(text);
+            setNameTouched(true);
+          }}
           placeholder="Name"
-          error={nameError}
+          error={nameTouched ? nameError : null}
         />
 
         <View style={{ gap: theme.spacing.xs }}>
@@ -657,7 +668,6 @@ export default function KeyDetailScreen() {
         {capMode === 'capped' ? (
           <TextField
             label="Cap amount"
-            accessibilityLabel="Spend cap in US dollars"
             leading={
               <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
                 $

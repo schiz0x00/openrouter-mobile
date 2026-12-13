@@ -36,7 +36,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
-  I18nManager,
   PixelRatio,
   Platform,
   StyleSheet,
@@ -46,7 +45,6 @@ import {
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
-  Easing,
   useAnimatedProps,
   useAnimatedStyle,
   useSharedValue,
@@ -71,6 +69,7 @@ import {
   formatTickValue,
   formatTokens,
 } from '../../lib/format/numbers';
+import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Text } from '../ui/Text';
 import {
@@ -454,17 +453,21 @@ export function TimeSeriesChart({
 
   const onPlotKeyDown = (event: { key: string; preventDefault?: () => void }) => {
     if (!scrubbable || n === 0) return;
-    const rtl = I18nManager.isRTL ? -1 : 1;
+    // The axis is *not* mirrored in RTL — bucket x positions are computed
+    // LTR with no RTL transform — so the keys are not either: ArrowRight
+    // steps to the next bucket, exactly like the AT increment action and
+    // Home/End. Flipping by `isRTL` here moved the visible handle left on
+    // Right while increment moved it right: two paths, opposite directions.
     switch (event.key) {
       case 'ArrowRight':
       case 'ArrowUp':
         event.preventDefault?.();
-        stepBucket(event.key === 'ArrowRight' ? rtl : 1);
+        stepBucket(1);
         break;
       case 'ArrowLeft':
       case 'ArrowDown':
         event.preventDefault?.();
-        stepBucket(event.key === 'ArrowLeft' ? -rtl : -1);
+        stepBucket(-1);
         break;
       case 'Home':
         event.preventDefault?.();
@@ -521,8 +524,8 @@ export function TimeSeriesChart({
     }
     revealPlayedRef.current = true;
     drawProgress.value = 0;
-    drawProgress.value = withTiming(1, { duration: 520, easing: Easing.out(Easing.cubic) });
-  }, [geometry.line, reduceMotion, drawProgress]);
+    drawProgress.value = withTiming(1, { duration: 520, easing: easeOut(theme) });
+  }, [geometry.line, reduceMotion, drawProgress, theme]);
 
   const revealStyle = useAnimatedStyle(() => ({ width: `${drawProgress.value * 100}%` }));
 

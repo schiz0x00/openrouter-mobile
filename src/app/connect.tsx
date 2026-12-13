@@ -10,10 +10,13 @@
  * a one-line tier verdict, reachable without scrolling past reference material
  * (and above the keyboard at small phone heights, via `Screen`'s keyboard
  * insets — there is deliberately no bespoke keyboard-avoiding copy here). The
- * two key types are selectable reference rows *below* the action: a user who
- * already has a key must not scroll past an essay to reach the field, but a
- * user about to paste the wrong class of key still gets the deciding sentence
- * above the field, and the full can/cannot detail behind one disclosure.
+ * two key types are guidance rows *below* the action — plain buttons that
+ * only change the explanatory copy, never the submission: OpenRouter decides
+ * the tier from the pasted key itself, so radio semantics promising a
+ * submitted choice would be a lie. A user who already has a key must not
+ * scroll past an essay to reach the field, but a user about to paste the
+ * wrong class of key still gets the deciding sentence above the field, and
+ * the full can/cannot detail behind one disclosure.
  *
  * The two credential classes are not a subset relationship. A regular
  * inference key and a Management key can each do things the other cannot, so
@@ -56,7 +59,7 @@ import { haptics, useTheme } from '../theme/ThemeProvider';
 
 interface TierCopy {
   title: string;
-  /** The one-line verdict shown above the field for the selected tier. */
+  /** The one-line verdict shown above the field for the guidance tier. */
   verdict: string;
   /** At most two visible lines on the selectable row. */
   summary: string;
@@ -97,14 +100,19 @@ export default function ConnectScreen() {
 
   const connect = useCredentialStore((s) => s.connect);
   const clearError = useCredentialStore((s) => s.clearError);
+  // Reactive, not a mount-frozen read: a profile that lands after late
+  // hydration must still surface the replacement notice below.
+  const profile = useCredentialStore((s) => s.profile);
 
   const [secret, setSecret] = useState('');
   const [revealed, setRevealed] = useState(false);
   const [busy, setBusy] = useState(false);
-  // The tier the reference rows are guiding toward. Regular is the default:
+  // The tier whose guidance the rows are showing. Regular is the default:
   // it is the recommended key for almost everyone, and the verdict line above
-  // the field matches it before the user touches anything.
-  const [selectedTier, setSelectedTier] = useState<CredentialTier>('regular');
+  // the field matches it before the user touches anything. This state only
+  // ever changes explanatory copy — `onConnect` submits the pasted key and
+  // the server decides the tier from it.
+  const [guidanceTier, setGuidanceTier] = useState<CredentialTier>('regular');
   // Seeded from the store only when it is *invalid*. `connect()` deliberately
   // does not write a rejected candidate's error into the store when a working
   // credential is still live, so this cannot resurface a stale rejection — but
@@ -115,11 +123,19 @@ export default function ConnectScreen() {
     return s.status === 'invalid' ? s.error : null;
   });
   const [connectedTier, setConnectedTier] = useState<CredentialTier | null>(null);
-  // autoFocus only on a genuine first run (no credential in the vault yet).
-  // On the reconnect / add-a-key paths the keyboard popping over the screen
-  // hides context the returning user may need before they paste anything.
-  // Frozen at mount: a successful connect must not retroactively focus.
-  const [isFirstRun] = useState(() => useCredentialStore.getState().profile === null);
+  // autoFocus only on a genuine first run. `profile === null` alone cannot
+  // say that: it is also true just after a disconnect, after the stored key
+  // was rejected, and on a cold-start deep link that mounts before hydration
+  // settles — and Settings' disconnect flow lands here via
+  // `router.replace('/connect')`, where the keyboard popping up over the
+  // screen is exactly the context-hiding this guard exists to avoid. So the
+  // gate is the full first-run signature at mount: vault hydrated, still
+  // disconnected, and epoch 0 (every disconnect/invalid bumps it). Frozen
+  // at mount: a successful connect must not retroactively focus.
+  const [isFirstRun] = useState(() => {
+    const s = useCredentialStore.getState();
+    return s.profile === null && s.status === 'disconnected' && s.epoch === 0 && s.hydrated;
+  });
 
   // The pasted secret lives in component state for exactly as long as the form
   // is on screen. Clearing it on the way out means it cannot be captured by a
@@ -239,15 +255,24 @@ export default function ConnectScreen() {
     );
   }
 
-  const selectedCopy = TIER_COPY[selectedTier];
+  const guidanceCopy = TIER_COPY[guidanceTier];
 
   return (
     <Screen testID="connect">
       <Section gap={theme.spacing.sm}>
         <Text variant="title2">Connect an OpenRouter account</Text>
         <Text variant="callout" tone="secondary">
-          {selectedCopy.verdict}
+          {guidanceCopy.verdict}
         </Text>
+        <Text variant="caption" tone="tertiary">
+          OpenRouter decides the key type from the key you paste — selecting a row below only
+          changes this guidance.
+        </Text>
+        {profile ? (
+          <Text variant="caption" tone="warning">
+            A key is already stored on this device — connecting another replaces it.
+          </Text>
+        ) : null}
       </Section>
 
       <Section gap={theme.spacing.md}>
@@ -357,27 +382,23 @@ export default function ConnectScreen() {
 
       <Section gap={theme.spacing.sm}>
         <SectionHeader title="WHICH KEY DO YOU HAVE?" />
-        <View
-          accessibilityRole="radiogroup"
-          accessibilityLabel="Key type"
-          style={{ gap: theme.spacing.sm }}
-        >
+        <View style={{ gap: theme.spacing.sm }}>
           {TIER_ORDER.map((tier) => (
             <KeyTypeRow
               key={tier}
               tier={tier}
               copy={TIER_COPY[tier]}
               recommended={tier === 'regular'}
-              selected={selectedTier === tier}
+              active={guidanceTier === tier}
               disabled={busy}
-              onSelect={setSelectedTier}
+              onSelect={setGuidanceTier}
             />
           ))}
         </View>
         <Disclosure title="Why this matters">
           <View style={{ gap: theme.spacing.xs, marginTop: theme.spacing.xs }}>
-            <Bullet icon="add" tone="success" text={selectedCopy.unlocks} />
-            <Bullet icon="close" tone="warning" text={selectedCopy.cannot} />
+            <Bullet icon="add" tone="success" text={guidanceCopy.unlocks} />
+            <Bullet icon="close" tone="warning" text={guidanceCopy.cannot} />
           </View>
         </Disclosure>
       </Section>
@@ -415,25 +436,29 @@ export default function ConnectScreen() {
 /* ------------------------------------------------------------ fragments -- */
 
 /**
- * One key type as a selectable radio row. The recommended inference key
- * carries the accent border when selected and a solid `accentSubtle` pill
- * whose label is `captionStrong` — the old micro-label in chartreuse on a
- * tinted wash was the deciding cue at 11pt and read as decoration. The
- * Management row is deliberately neutral: naming it is enough, and selection
- * is told by the radio state, never by colour alone.
+ * One key type as a plain guidance button — deliberately NOT a radio. The
+ * row changes only the explanatory copy above the field; `onConnect`
+ * submits whatever key was pasted and the server decides the tier from it.
+ * Radio semantics (radiogroup + selected state) promise a submitted choice
+ * this screen never makes, so the label says what the press actually does:
+ * "show what it unlocks". The recommended inference key carries a solid
+ * `accentSubtle` pill whose label is `captionStrong` — the old micro-label
+ * in chartreuse on a tinted wash was the deciding cue at 11pt and read as
+ * decoration. The accent border marks whose guidance is on screen; it is
+ * never the only cue, because the label itself announces the action.
  */
 function KeyTypeRow({
   tier,
   copy,
   recommended = false,
-  selected,
+  active,
   disabled,
   onSelect,
 }: {
   tier: CredentialTier;
   copy: TierCopy;
   recommended?: boolean;
-  selected: boolean;
+  active: boolean;
   disabled: boolean;
   onSelect: (tier: CredentialTier) => void;
 }) {
@@ -446,52 +471,26 @@ function KeyTypeRow({
         onSelect(tier);
       }}
       disabled={disabled}
-      accessibilityRole="radio"
-      accessibilityState={{ selected, disabled }}
-      accessibilityLabel={recommended ? `${copy.title}, recommended` : copy.title}
-      accessibilityHint={copy.verdict}
+      accessibilityRole="button"
+      accessibilityState={{ disabled }}
+      accessibilityLabel={`I have a ${copy.title} — show what it unlocks`}
+      accessibilityHint="Changes only the guidance above. OpenRouter decides the key type from the key you paste."
       style={({ pressed }) => [
         {
           backgroundColor: theme.colors.surface,
           borderRadius: theme.radius.md,
           borderWidth: theme.hairline,
-          borderColor: selected ? theme.colors.accent : theme.colors.border,
+          borderColor: active ? theme.colors.accent : theme.colors.border,
         },
         pressed && !disabled ? { backgroundColor: theme.colors.surfacePressed } : null,
       ]}
     >
       <View style={{ padding: theme.spacing.lg, gap: theme.spacing.sm }}>
         <View style={styles.cardHeader}>
-          <View
-            accessibilityElementsHidden
-            importantForAccessibility="no"
-            style={[
-              styles.radio,
-              {
-                width: theme.spacing.lg,
-                height: theme.spacing.lg,
-                borderRadius: theme.radius.pill,
-                borderWidth: theme.hairline,
-                borderColor: selected ? theme.colors.accent : theme.colors.border,
-              },
-            ]}
-          >
-            {selected ? (
-              <View
-                style={{
-                  width: theme.spacing.sm,
-                  height: theme.spacing.sm,
-                  borderRadius: theme.radius.pill,
-                  backgroundColor: theme.colors.accent,
-                }}
-              />
-            ) : null}
-          </View>
           <Icon
             name={tier === 'management' ? 'keys' : 'key'}
             size={20}
             tone={recommended ? 'accent' : 'secondary'}
-            style={{ marginLeft: theme.spacing.sm }}
           />
           <Text variant="bodyStrong" style={{ marginLeft: theme.spacing.sm, flex: 1 }}>
             {copy.title}
@@ -570,7 +569,6 @@ const styles = StyleSheet.create({
   hintText: { flex: 1 },
   footerActions: { flexDirection: 'row', justifyContent: 'flex-end' },
   cardHeader: { flexDirection: 'row', alignItems: 'center' },
-  radio: { alignItems: 'center', justifyContent: 'center' },
   bullet: { flexDirection: 'row', marginTop: 10 },
   bulletIcon: { width: 18, paddingTop: 2 },
   bulletText: { flex: 1 },

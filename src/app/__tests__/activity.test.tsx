@@ -166,6 +166,70 @@ describe('the request lookup', () => {
     );
   });
 
+  it('joins a wrapped pasted id instead of truncating it at the whitespace', async () => {
+    givenApi({ fetchGeneration: { id: 'gen-abcd123xyz' } });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => result.getByLabelText('Generation ID'));
+
+    // As copied from a wrapped terminal/email line: the break is mid-id.
+    await fireEvent.changeText(result.getByLabelText('Generation ID'), 'gen-ab\ncd123xyz');
+    await fireEvent.press(result.getByLabelText('Open request'));
+
+    // The full joined id is fetched — never the `gen-ab` fragment, which
+    // would only earn a generic not-found for a perfectly good paste.
+    // (First-arg check: the client also forwards a signal argument.)
+    const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
+    await waitFor(() =>
+      expect(fetchGeneration.mock.calls.map((call) => call[0])).toContain('gen-abcd123xyz')
+    );
+    expect(fetchGeneration.mock.calls.map((call) => call[0])).not.toContain('gen-ab');
+    await waitFor(() =>
+      expect(routerMock.push).toHaveBeenCalledWith({
+        pathname: '/generation/[id]',
+        params: { id: 'gen-abcd123xyz' },
+      })
+    );
+    await waitFor(() =>
+      expect(result.getByLabelText('Generation ID').props.value).toBe('gen-abcd123xyz')
+    );
+  });
+
+  it('does not substring-match gen- inside an unrelated word', async () => {
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => result.getByLabelText('Generation ID'));
+
+    await fireEvent.changeText(result.getByLabelText('Generation ID'), 'oxygen-abc123');
+    await fireEvent.press(result.getByLabelText('Open request'));
+
+    await waitFor(() =>
+      expect(
+        result.getByText('That is not a gen-… id — remove any spaces and paste only the id.')
+      ).toBeTruthy()
+    );
+    const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
+    expect(fetchGeneration).not.toHaveBeenCalled();
+    expect(routerMock.push).not.toHaveBeenCalled();
+    // The field is never rewritten to a confidently-unextracted fragment.
+    expect(result.getByLabelText('Generation ID').props.value).toBe('oxygen-abc123');
+  });
+
+  it('still extracts an id from surrounding prose at a word boundary', async () => {
+    givenApi({ fetchGeneration: { id: 'gen-prose123' } });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => result.getByLabelText('Generation ID'));
+
+    await fireEvent.changeText(
+      result.getByLabelText('Generation ID'),
+      'the request id is gen-prose123 in the header'
+    );
+    await fireEvent.press(result.getByLabelText('Open request'));
+
+    const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
+    await waitFor(() =>
+      expect(fetchGeneration.mock.calls.map((call) => call[0])).toContain('gen-prose123')
+    );
+  });
+
   it('malformed input gets an inline format answer and no round-trip', async () => {
     const result = await renderScreen(<ActivityScreen />);
     await waitFor(() => result.getByLabelText('Generation ID'));

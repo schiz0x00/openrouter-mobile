@@ -38,8 +38,58 @@ const mockedOpenrouter = openrouter as jest.Mocked<typeof openrouter>;
  * is the useful half: every query is immediately stale, so a refetch is
  * always allowed without a wait.
  */
+/**
+ * Every client `makeClient` has created and not yet torn down.
+ *
+ * Reachable through `globalThis` because `jest.setup.ts` — which owns the
+ * `afterEach` that must clear them — cannot import this module without
+ * dragging the whole harness (and its own `beforeEach`) into every suite,
+ * including the unit suites that never render a screen.
+ *
+ * Clearing matters beyond tidiness: a query whose observer unmounts leaves
+ * a gc timer pending for the client's `gcTime` (5 minutes by default, up to
+ * 7 days for the catalog). A worker that ran screen suites used to stay
+ * alive on those timers until jest-worker force-killed it — the baseline
+ * "worker process has failed to exit gracefully" warning — and
+ * `--detectOpenHandles` never identified them (silent in band mode, a hang
+ * on a single screen suite), so the suite had no working diagnostic for its
+ * own loudest symptom. `client.clear()` destroys each query/mutation,
+ * which clears its gc timer (`Removable.destroy`), while leaving the
+ * deliberate default-`gcTime` semantics above untouched during the test.
+ */
+const harnessClientsStore = globalThis as unknown as {
+  __openrouterHarnessQueryClients?: QueryClient[];
+};
+export const harnessQueryClients: QueryClient[] =
+  (harnessClientsStore.__openrouterHarnessQueryClients ??= []);
+
+/** Destroys every harness client created so far, clearing their gc timers. */
+export function clearHarnessQueryClients(): void {
+  for (const client of harnessQueryClients.splice(0)) {
+    client.clear();
+  }
+}
+
+/**
+ * Registers a client a test created itself (e.g. to spy on
+ * `invalidateQueries`) for the same after-cleanup teardown.
+ *
+ * Registering rather than calling `client.clear()` at the end of the test
+ * is load-bearing: clearing while observers are still mounted destroys the
+ * queries, but the later unmount then reschedules a gc timer on the
+ * orphaned query objects (`removeObserver` → `scheduleGc`), which no
+ * subsequent `clear()` can reach because they are no longer in the cache.
+ * The setup's `afterEach` clears in the only safe order — unmount first,
+ * destroy second.
+ */
+export function registerHarnessQueryClient(client: QueryClient): void {
+  harnessQueryClients.push(client);
+}
+
 function makeClient(): QueryClient {
-  return new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } });
+  harnessQueryClients.push(client);
+  return client;
 }
 
 export interface ScreenHarnessOptions {
@@ -50,6 +100,20 @@ export interface ScreenHarnessOptions {
   tier?: 'regular' | 'management' | null;
   /** The connected key's redacted label, shown on the account surfaces. */
   label?: string;
+  /**
+   * The credential epoch to seed. Defaults to the state a real session is
+   * in: `0` for a never-connected disconnected store (the first-run case
+   * Connect's autoFocus gate reads), `1` once a credential exists. Pass it
+   * explicitly to model a just-disconnected store (`epoch >= 1`, no
+   * profile), which is a different state from never-connected.
+   */
+  epoch?: number;
+  /**
+   * Whether the credential vault has settled. Defaults to `true` (a settled
+   * store); pass `false` to model a cold-start deep link that mounts while
+   * hydration is still in flight.
+   */
+  hydrated?: boolean;
 }
 
 /**
@@ -60,13 +124,20 @@ export interface ScreenHarnessOptions {
  * different branches on most of these screens, and a shared default would hide
  * which one is under test.
  */
-export function givenCredential(tier: 'regular' | 'management' | null): void {
+export function givenCredential(
+  tier: 'regular' | 'management' | null,
+  epoch: number = tier === null ? 0 : 1,
+  hydrated = true
+): void {
   useCredentialStore.setState({
     status: tier === null ? 'disconnected' : 'connected',
     profile: tier === null ? null : { label: 'sk-or-v1-test…test', tier, userId: 'user_1' },
+    // Seeded hydrated by default: `renderScreen` mounts against a settled
+    // store; `hydrated: false` models a load still in flight.
+    hydrated,
     error: null,
     lastVerifiedAt: 1_757_000_000_000,
-    epoch: 1,
+    epoch,
   });
 }
 
@@ -75,13 +146,13 @@ export async function renderScreen(
   element: React.ReactElement,
   options: ScreenHarnessOptions = {}
 ): Promise<RenderResult> {
-  const { tier = 'management' } = options;
+  const { tier = 'management', epoch, hydrated } = options;
   // Stated here rather than left to `givenCredential` because this is the last
   // word before the render: a test that sets a tier and then calls
   // `renderScreen(el)` *without* `options` gets the management tier, silently,
   // and every capability branch on the screen takes the wrong arm. Passing it
   // twice is cheap; discovering it from a green test is not.
-  givenCredential(tier);
+  givenCredential(tier, epoch, hydrated);
   // Awaited: `@testing-library/react-native` 14 made `render` asynchronous, and
   // returning the pending promise meant the caller's `waitFor` began before
   // the tree was committed. Assertions then raced the first render and failed
@@ -300,9 +371,59 @@ export function effectiveTouchTargetHeight(node: AnyNode): number {
   return box + slopVertical;
 }
 
-/** Asserts a control presents at least `min` points of effective touch target. */
-export function expectMinTouchTarget(node: AnyNode, min = 44): number {
+/**
+ * Asserts a control presents at least `min` points of effective touch-target
+ * **height**. Height only — see `expectDeclaredMinTouchTargetWidth` for the
+ * width half and why it cannot be asserted symmetrically for every control.
+ */
+export function expectMinTouchTargetHeight(node: AnyNode, min = 44): number {
   const effective = effectiveTouchTargetHeight(node);
+  expect(effective).toBeGreaterThanOrEqual(min);
+  return effective;
+}
+
+/**
+ * The style-declared touch-target width of a node: its declared box
+ * (`width`/`minWidth`) or its horizontal padding box, whichever is larger,
+ * plus any horizontal `hitSlop`.
+ *
+ * Only meaningful where the style actually declares a horizontal floor —
+ * an explicit `width`/`minWidth`, or `paddingHorizontal` wide enough to
+ * clear the minimum on its own. Auto-width controls have no such floor to
+ * read: a `Button`'s width is its label plus `paddingHorizontal`, and a
+ * `Segmented` option is `flex: 1` of a track whose width no style here
+ * declares. RNTL performs no layout, so flattened styles cannot measure
+ * either rendered width; a true width guarantee for those controls needs
+ * layout-driven node bounds (e.g. `onLayout` measurements), not style
+ * flattening. Call `expectDeclaredMinTouchTargetWidth` only on controls
+ * that declare the floor (the default `IconButton`'s `width: 44` is the
+ * current example) so the assertion name stays honest about what it proves.
+ */
+export function effectiveTouchTargetWidth(node: AnyNode): number {
+  const flat = flattenNodeStyle(node);
+  const num = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  const padLeft = num(flat.paddingLeft ?? flat.paddingHorizontal ?? flat.padding);
+  const padRight = num(flat.paddingRight ?? flat.paddingHorizontal ?? flat.padding);
+  const box = Math.max(num(flat.minWidth), num(flat.width), padLeft + padRight);
+  const hitSlop = node.props.hitSlop;
+  const slopHorizontal =
+    typeof hitSlop === 'number'
+      ? hitSlop * 2
+      : hitSlop && typeof hitSlop === 'object'
+        ? num((hitSlop as { left?: number }).left) + num((hitSlop as { right?: number }).right)
+        : 0;
+  return box + slopHorizontal;
+}
+
+/**
+ * Asserts a control's style-declared width floor clears `min` points. Only
+ * call this where the style declares that floor — see
+ * `effectiveTouchTargetWidth` for why a blanket width assertion would
+ * false-fail the legitimate auto-width controls.
+ */
+export function expectDeclaredMinTouchTargetWidth(node: AnyNode, min = 44): number {
+  const effective = effectiveTouchTargetWidth(node);
   expect(effective).toBeGreaterThanOrEqual(min);
   return effective;
 }

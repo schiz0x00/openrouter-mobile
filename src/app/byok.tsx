@@ -55,12 +55,14 @@ import {
   Sheet,
   Skeleton,
   SkeletonList,
+  SkeletonPulse,
   Surface,
   Text,
   TextField,
   ToggleRow,
 } from '../components/ui';
 import {
+  deleteIsConverged,
   useByokCredentials,
   useCreateByokCredential,
   useDeleteByokCredential,
@@ -331,7 +333,16 @@ const EMPTY_CREATE: CreateState = {
  * because there is nothing to reveal: `POST /byok` returns the credential with
  * a masked label and nothing else, forever. The key dies with the sheet.
  */
-function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+function CreateByokSheet({
+  visible,
+  onClose,
+  onCreated,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  /** Fired on create success so the screen can reconcile pagination state. */
+  onCreated?: () => void;
+}) {
   const theme = useTheme();
   const tier = useCredentialTier();
   const create = useCreateByokCredential(tier);
@@ -392,9 +403,10 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
     // in this app whose *request* rather than its response carries the secret,
     // so clearing the state alone would leave a copy of somebody else's
     // provider key sitting in a mutation record. `reset()` detaches the sheet
-    // from that record, which is then unreferenced and collected on the query
-    // client's GC window. Nothing here is ever written to storage or a log —
-    // the sheet is the only place the plaintext key exists in this app.
+    // from that record, and the create mutation's `gcTime: 0` evicts the
+    // record on the next tick — the copy does not outlive this sheet. Nothing
+    // here is ever written to storage or a log — the sheet is the only place
+    // the plaintext key exists in this app.
     create.reset();
   }, [create]);
 
@@ -448,14 +460,24 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
     handleClose();
   }, [create.isPending, handleClose, step]);
 
-  const chooseProvider = useCallback((slug: string) => {
-    setForm((current) => ({ ...current, provider: slug }));
-    setStep('form');
-  }, []);
+  // While a create is in flight the user cannot step back to the picker or
+  // pick a different provider: the create error renders only on the form
+  // step (stepping back would hide it), and picking another provider would
+  // retain the typed secret — a retry would then send the first provider's
+  // key to the second provider.
+  const chooseProvider = useCallback(
+    (slug: string) => {
+      if (create.isPending) return;
+      setForm((current) => ({ ...current, provider: slug }));
+      setStep('form');
+    },
+    [create.isPending]
+  );
 
   const backToProviders = useCallback(() => {
+    if (create.isPending) return;
     setStep('provider');
-  }, []);
+  }, [create.isPending]);
 
   const setSecret = useCallback((secret: string) => {
     setForm((current) => ({ ...current, secret, reveal: false }));
@@ -500,12 +522,13 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
       {
         onSuccess: () => {
           void haptics.success();
+          onCreated?.();
           reset();
           onClose();
         },
       }
     );
-  }, [canSubmit, create, form, needsWorkspace, onClose, reset, trimmedSecret]);
+  }, [canSubmit, create, form, needsWorkspace, onClose, onCreated, reset, trimmedSecret]);
 
   const createError = create.error ? (create.error as ApiError) : null;
   const selectedProvider = form.provider
@@ -554,9 +577,14 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
       ) : null}
       {step === 'provider' ? (
         <View style={{ gap: theme.spacing.md }}>
+          {/* Defense in depth: the create error normally renders on the form
+              step, but if the user is somehow on the picker while a create
+              failed or is in flight, the failure must still be visible here
+              rather than silently hidden. */}
+          {createError ? <ErrorState error={createError} compact /> : null}
           <TextField
             variant="search"
-            label="Search"
+            label="Search providers"
             hint="Matches provider names and slugs."
             value={search}
             onChangeText={setSearch}
@@ -564,7 +592,6 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
             clearAccessibilityLabel="Clear provider search"
             placeholder="OpenAI, Anthropic, Google…"
             returnKeyType="search"
-            accessibilityLabel="Search providers"
           />
 
           {providers.isPending ? <SkeletonList rows={5} /> : null}
@@ -595,6 +622,7 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
                   value="Select"
                   valueTone="accent"
                   navigates
+                  disabled={create.isPending}
                   onPress={() => chooseProvider(provider.slug)}
                   accessibilityHint="Picks this provider and moves to the credential form"
                   style={
@@ -621,7 +649,9 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
             </Text>
             <Pressable
               onPress={backToProviders}
+              disabled={create.isPending}
               accessibilityRole="button"
+              accessibilityState={{ disabled: create.isPending }}
               accessibilityLabel={`Provider ${selectedProvider?.name ?? form.provider}. Tap to change`}
               accessibilityHint="Returns to the provider list"
               style={({ pressed }) => [
@@ -661,7 +691,6 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
             secureToggleLabel={form.reveal ? 'Hide the provider key' : 'Show the provider key'}
             placeholder="The provider's API key"
             autoComplete="off"
-            accessibilityLabel="The provider's API key"
           />
 
           <TextField
@@ -672,7 +701,6 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
             placeholder="Work laptop, personal, CI…"
             returnKeyType="done"
             editable={!create.isPending}
-            accessibilityLabel="Name for this credential"
           />
 
           <View style={{ gap: theme.spacing.xs }}>
@@ -684,7 +712,9 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
                 <Text variant="caption" tone="tertiary">
                   Reading workspaces…
                 </Text>
-                <Skeleton height={48} radius={theme.radius.sm} />
+                <SkeletonPulse accessibilityLabel={undefined}>
+                  <Skeleton height={48} radius={theme.radius.sm} />
+                </SkeletonPulse>
               </>
             ) : workspacesFailed ? (
               <ErrorState
@@ -700,6 +730,7 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
                 <Segmented
                   options={SCOPE_OPTIONS}
                   value={form.scope}
+                  disabled={create.isPending}
                   onChange={(scope) =>
                     setForm((current) => ({ ...current, scope, workspaceId: null }))
                   }
@@ -716,6 +747,7 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
                           subtitle={workspace.slug ?? undefined}
                           value={selected ? 'Selected' : 'Select'}
                           valueTone={selected ? 'accent' : 'secondary'}
+                          disabled={create.isPending}
                           onPress={() =>
                             setForm((current) => ({ ...current, workspaceId: workspace.id }))
                           }
@@ -754,18 +786,21 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
               label="Fallback"
               detail="Only tried after the other credentials for this provider are exhausted."
               value={form.isFallback}
+              disabled={create.isPending}
               onToggle={(isFallback) => setForm((current) => ({ ...current, isFallback }))}
             />
             <ToggleRow
               label="Required"
               detail="Requests must use this provider's key rather than fall back to OpenRouter credit."
               value={form.isRequired}
+              disabled={create.isPending}
               onToggle={(isRequired) => setForm((current) => ({ ...current, isRequired }))}
             />
             <ToggleRow
               label="BYOK only"
               detail="This provider serves only requests backed by your own key."
               value={form.isByokOnly}
+              disabled={create.isPending}
               onToggle={(isByokOnly) => setForm((current) => ({ ...current, isByokOnly }))}
             />
           </View>
@@ -1070,17 +1105,41 @@ export default function ByokScreen() {
     runToggle(last.id, last.disabled, !last.disabled);
   }, [runToggle]);
 
+  /**
+   * After a credential is created or deleted, the local Load-more pagination
+   * state is stale authority: `fetchedTotal` (from an earlier page fetch)
+   * would keep winning the `Math.max(pageTotal, fetchedTotal)` long after the
+   * invalidated first page reported the new total — a phantom shortfall with
+   * a dead Load-more after delete, or a stranded "no further credentials"
+   * after create. Clearing both makes the refetched first page the sole
+   * authority (never a decrement: other-account changes make that wrong too).
+   */
+  const reconcilePagination = useCallback(() => {
+    setFetchedTotal(null);
+    setLoadMoreExhausted(false);
+  }, []);
+
   const handleConfirmDelete = useCallback(() => {
     if (!pendingDelete || remove.isPending) return;
     const deletedId = pendingDelete.id;
+    const finishDelete = () => {
+      void haptics.success();
+      setExtraCredentials((current) => current.filter((row) => row.id !== deletedId));
+      setPendingDelete(null);
+      reconcilePagination();
+    };
     remove.mutate(deletedId, {
-      onSuccess: () => {
-        void haptics.success();
-        setExtraCredentials((current) => current.filter((row) => row.id !== deletedId));
-        setPendingDelete(null);
+      onSuccess: finishDelete,
+      // A 404 means the record is already gone (e.g. the success response
+      // was lost): the delete converged, so run the same cleanup instead of
+      // leaving the sheet open with an error for a credential that no longer
+      // exists — and, for a Load-more row, resurrecting it from
+      // `extraCredentials` indefinitely.
+      onError: (error) => {
+        if (deleteIsConverged(error)) finishDelete();
       },
     });
-  }, [pendingDelete, remove]);
+  }, [pendingDelete, reconcilePagination, remove]);
 
   /**
    * Append the next page (by offset into the fetched set) until the server
@@ -1384,11 +1443,18 @@ export default function ByokScreen() {
         />
       </View>
 
-      <CreateByokSheet visible={creating} onClose={() => setCreating(false)} />
+      <CreateByokSheet
+        visible={creating}
+        onClose={() => setCreating(false)}
+        onCreated={reconcilePagination}
+      />
 
       <Sheet
         visible={pendingDelete !== null}
-        onRequestClose={() => setPendingDelete(null)}
+        onRequestClose={() => {
+          if (remove.isPending) return;
+          setPendingDelete(null);
+        }}
         dismissible={!remove.isPending}
         title={
           pendingDelete
@@ -1413,7 +1479,11 @@ export default function ByokScreen() {
             <Button
               label="Keep it"
               variant="ghost"
-              onPress={() => setPendingDelete(null)}
+              onPress={() => {
+                if (remove.isPending) return;
+                setPendingDelete(null);
+              }}
+              disabled={remove.isPending}
               style={styles.sheetButton}
             />
             <Button

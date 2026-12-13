@@ -35,6 +35,28 @@ console.error = (...args: unknown[]) => {
 // isolation a property of the setup rather than of import order.
 afterEach(async () => {
   await cleanup();
+  // Destroy every screen-harness QueryClient the suite created, *after*
+  // cleanup has unmounted its observers. A client left alive keeps a gc
+  // timer pending per removed query (5min default, far longer for catalog
+  // queries), and a worker that ran screen suites then stayed alive on
+  // those timers until jest-worker force-killed it — the baseline "worker
+  // process has failed to exit gracefully" warning that
+  // `--detectOpenHandles` could not attribute (silent in band mode, a hang
+  // on a single screen suite). `clear()` destroys the queries, which
+  // clears their gc timers. The clients are reached through the registry
+  // `src/testing/screen.tsx` owns, so this file need not import the harness
+  // (and its `beforeEach`) into suites that never render a screen. An
+  // unref'd `timeoutManager` provider was rejected instead: capturing the
+  // real `setTimeout` at setup would bypass jest fake timers and break the
+  // fake-timer suites (focusPolling/queries).
+  const clients = (
+    globalThis as unknown as { __openrouterHarnessQueryClients?: { clear(): void }[] }
+  ).__openrouterHarnessQueryClients;
+  if (clients) {
+    for (const client of clients.splice(0)) {
+      client.clear();
+    }
+  }
 });
 
 // --- Secure storage ---------------------------------------------------------

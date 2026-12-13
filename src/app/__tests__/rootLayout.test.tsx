@@ -12,13 +12,28 @@
  * so `expo-router`'s `Stack` is mocked as a passthrough capturing its props
  * plus every `Stack.Screen` child's name/options — the same pattern as
  * `(tabs)/__tests__/tabsLayout.test.tsx`, for the same reason.
+ *
+ * The platform wiring `_layout` installs at module scope — `focusManager`
+ * bound to `AppState`, `onlineManager` bound to NetInfo's `isConnected` —
+ * is pinned behaviourally below by invoking the captured callbacks. Those
+ * two predicates are what make `refetchOnWindowFocus` and offline pausing
+ * fire on native at all; with the callbacks swallowed by noop mocks (the
+ * previous shape here), inverting either one broke foreground refresh on
+ * device while all 849 tests stayed green.
  */
 
-import { render, waitFor } from '@testing-library/react-native';
+import { focusManager, onlineManager } from '@tanstack/react-query';
+import { act, render, waitFor } from '@testing-library/react-native';
 import React from 'react';
+import { AppState } from 'react-native';
 
-import RootLayout from '../_layout';
-import { TypeScale } from '../../theme/tokens';
+// `_layout` is imported lazily in `renderRoot`, *after* the AppState spy
+// below is installed: its module scope registers the focusManager wiring
+// (`AppState.addEventListener('change', …)` → `handleFocus(state ===
+// 'active')`) at import time, so a spy installed afterwards would miss the
+// very registration under test and the callback would be unreachable.
+import { useCredentialStore } from '../../state/credential';
+import { TypeScale, themes } from '../../theme/tokens';
 
 interface CapturedRoute {
   name?: string;
@@ -94,10 +109,28 @@ jest.mock('expo-splash-screen', () => ({
   hideAsync: jest.fn(async () => undefined),
 }));
 
+type NetInfoListener = (state: { isConnected: boolean | null }) => void;
+
+function netInfoListeners(): NetInfoListener[] {
+  const store = globalThis as unknown as { __rootLayoutNetInfoListeners?: NetInfoListener[] };
+  return store.__rootLayoutNetInfoListeners ?? [];
+}
+
 jest.mock('@react-native-community/netinfo', () => ({
   __esModule: true,
   default: {
-    addEventListener: jest.fn(() => () => undefined),
+    // Capture the callback instead of swallowing it: `_layout` binds
+    // `onlineManager` to it at module scope (`setOnline(state.isConnected
+    // !== false)`), and that predicate is the behaviour under test below.
+    // The returned unsubscribe is deliberately a noop that keeps the
+    // registry — the suite reads the historical registration after the
+    // shared render has been cleaned up between tests.
+    addEventListener: jest.fn((callback: NetInfoListener) => {
+      const store = globalThis as unknown as { __rootLayoutNetInfoListeners?: NetInfoListener[] };
+      store.__rootLayoutNetInfoListeners ??= [];
+      store.__rootLayoutNetInfoListeners.push(callback);
+      return () => undefined;
+    }),
   },
 }));
 
@@ -109,10 +142,48 @@ jest.mock('react-native-gesture-handler', () => {
   };
 });
 
+interface AppStateRegistration {
+  event: string;
+  callback: (state: string) => void;
+}
+
+/**
+ * Every `AppState.addEventListener` registration, captured rather than
+ * swallowed. Two registrations carry behaviour: focusManager's
+ * module-scope binding (`handleFocus(state === 'active')`) and
+ * `useForegroundVerification`'s mount-time listener (a `verify` on
+ * `'active'` only). Inverting either predicate broke foreground refresh
+ * on device while every test stayed green — `focusPolling.test.tsx`
+ * drives `focusManager` directly and never exercised this wiring.
+ */
+const appStateRegistrations: AppStateRegistration[] = [];
+const appStateSpy = jest.spyOn(AppState, 'addEventListener').mockImplementation(((
+  event: string,
+  callback: (state: string) => void
+) => {
+  appStateRegistrations.push({ event, callback });
+  // Deliberately does not unregister from the registry above: the suite
+  // renders once in `beforeAll` and the setup's `afterEach` cleanup
+  // unmounts it after the first test, but the captured callbacks (and the
+  // behaviour they pin) remain the ones the wiring registered.
+  return { remove: jest.fn() };
+}) as typeof AppState.addEventListener);
+
+function fireAppState(state: string): void {
+  for (const registration of appStateRegistrations) {
+    if (registration.event === 'change') registration.callback(state);
+  }
+}
+
 async function renderRoot(): Promise<CapturedStack> {
   (globalThis as unknown as { __rootLayoutCapture?: CapturedStack }).__rootLayoutCapture = {
     routes: [],
   };
+  // `require`, not dynamic `import()`: this jest/babel transform has no
+  // dynamic-import support ("invoked without --experimental-vm-modules").
+  // Laziness is what matters — the first require evaluates `_layout`'s
+  // module scope, after the AppState spy above is installed.
+  const RootLayout = (require('../_layout') as typeof import('../_layout')).default;
   await render(<RootLayout />);
   await waitFor(() => expect(capture().routes.length).toBeGreaterThan(0));
   return capture();
@@ -129,23 +200,35 @@ describe('root layout heading contract', () => {
   // each read, and re-rendering per test would only multiply the boot
   // deadline timers below.
   let captured: CapturedStack;
+  let verifySpy: jest.SpyInstance;
 
   beforeAll(async () => {
+    // Spied before the first render so the foreground listener the
+    // navigator registers on mount closes over the spy: invoking the
+    // captured AppState callback with 'active' must reach it.
+    verifySpy = jest.spyOn(useCredentialStore.getState(), 'verify');
     captured = await renderRoot();
   });
 
-  afterAll(async () => {
-    // The boot gate races the preference read against a 1_500ms deadline
-    // timer that nothing clears on unmount; let it fire so the worker exits
-    // clean instead of being force-exited over the dangling handle.
-    await new Promise((resolve) => setTimeout(resolve, 1_600));
+  afterAll(() => {
+    // focusManager/onlineManager are process singletons and the wiring
+    // tests below drive them offline/unfocused; restore them so no state
+    // leaks into the next suite sharing this worker.
+    onlineManager.setOnline(true);
+    focusManager.setFocused(true);
+    verifySpy.mockRestore();
+    appStateSpy.mockRestore();
+    // No fixed sleep for the boot/restore deadline timers: `_layout` now
+    // clears both on unmount, and the setup's cleanup unmounts this render
+    // after the first test.
   });
 
   it('sets the stack header title from the headline type token', () => {
     const titleStyle = captured.screenOptions?.headerTitleStyle;
     expect(titleStyle?.fontSize).toBe(TypeScale.headline.fontSize);
     expect(titleStyle?.fontWeight).toBe(TypeScale.headline.fontWeight);
-    expect(typeof titleStyle?.color).toBe('string');
+    // The rendered theme under jest is the light system scheme.
+    expect(titleStyle?.color).toBe(themes.light.colors.text);
   });
 
   it('suppresses the stack header for the tabs (in-body ScreenTitle is sole)', () => {
@@ -171,5 +254,47 @@ describe('root layout heading contract', () => {
 
   it("aligns the members fallback with the screen's own 'Members' title", () => {
     expect(routeOptions(captured, 'members').title).toBe('Members');
+  });
+
+  it('wires NetInfo connectivity into onlineManager (null counts as online)', async () => {
+    const listeners = netInfoListeners();
+    expect(listeners.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      listeners.forEach((listener) => listener({ isConnected: false }));
+    });
+    expect(onlineManager.isOnline()).toBe(false);
+
+    await act(async () => {
+      listeners.forEach((listener) => listener({ isConnected: true }));
+    });
+    expect(onlineManager.isOnline()).toBe(true);
+
+    // `null` means "not known yet" and must not hold queries back: the
+    // predicate is `!== false`, not truthiness. Inverting it would pause
+    // every query on an unanswered radio check.
+    await act(async () => {
+      listeners.forEach((listener) => listener({ isConnected: null }));
+    });
+    expect(onlineManager.isOnline()).toBe(true);
+  });
+
+  it('wires AppState into focusManager and foreground credential verification', async () => {
+    expect(appStateRegistrations.some((registration) => registration.event === 'change')).toBe(
+      true
+    );
+    verifySpy.mockClear();
+
+    await act(async () => {
+      fireAppState('background');
+    });
+    expect(focusManager.isFocused()).toBe(false);
+    expect(verifySpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireAppState('active');
+    });
+    expect(focusManager.isFocused()).toBe(true);
+    expect(verifySpy).toHaveBeenCalledWith({ source: 'foreground' });
   });
 });

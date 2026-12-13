@@ -35,7 +35,11 @@ import {
   PartialNotice,
   PreviousWindowNote,
   RefreshLine,
+  Skeleton,
   SkeletonBars,
+  SkeletonChart,
+  SkeletonList,
+  SkeletonStats,
   Text,
   SkeletonPulse,
   announce,
@@ -464,5 +468,42 @@ describe('SkeletonPulse / SkeletonBars', () => {
   it('renders bar-shaped rows under one Loading announcement', async () => {
     await renderInTheme(<SkeletonBars rows={2} />);
     expect(screen.getByLabelText('Loading')).toBeTruthy();
+  });
+
+  it('a bare Skeleton is static: no self-pulse and no Loading announcement of its own', async () => {
+    await renderInTheme(
+      <>
+        <Skeleton width={80} height={14} />
+        <Skeleton width={60} height={14} />
+      </>
+    );
+    // Each block used to wrap itself in an infinite pulse with its own
+    // accessible "Loading" group — dozens of desynced animations in a
+    // cluster. Unwrapped blocks are plain static views now; grouping (and
+    // its one announcement) is the region's job via SkeletonPulse.
+    expect(screen.queryByLabelText('Loading')).toBeNull();
+  });
+
+  it('compound skeletons join an enclosing pulse instead of nesting a second', async () => {
+    await renderInTheme(
+      <SkeletonPulse>
+        <SkeletonChart height={100} />
+        <SkeletonStats count={2} />
+        <SkeletonList rows={2} />
+        <SkeletonBars rows={2} />
+      </SkeletonPulse>
+    );
+    // Exactly one Loading announcement (the outer pulse's) — nested pulses
+    // would each announce Loading and multiply the opacity animations.
+    expect(screen.getAllByLabelText('Loading')).toHaveLength(1);
+  });
+
+  it('compound skeletons outside a pulse still announce Loading once', async () => {
+    await renderInTheme(
+      <>
+        <SkeletonList rows={1} />
+      </>
+    );
+    expect(screen.getAllByLabelText('Loading')).toHaveLength(1);
   });
 });

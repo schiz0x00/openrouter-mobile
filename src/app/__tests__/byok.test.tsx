@@ -508,3 +508,161 @@ describe('loading more pages', () => {
     ).toBe(true);
   });
 });
+
+describe('a delete that already converged server-side', () => {
+  it('closes the sheet and drops the row instead of reporting failure', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
+    // A lost success response surfaces as not_found on a retry: the record is
+    // already gone, so the delete converged.
+    givenApiFailure(
+      'deleteByokCredential',
+      new ApiError({ kind: 'not_found', message: 'The credential was not found.' })
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await pressDelete(result, 0);
+    await waitFor(() => expect(result.getByText('Delete Work laptop?')).toBeTruthy());
+    await fireEvent.press(result.getByText('Delete permanently'));
+
+    // Same cleanup as success: sheet closed, no error for a deletion that
+    // happened.
+    await waitFor(() => expect(result.queryByText('Delete Work laptop?')).toBeNull());
+    expect(result.queryByText('The credential was not found.')).toBeNull();
+  });
+
+  it('keeps Keep it disabled while a delete is pending, so the failure stays visible', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
+    let rejectDelete: (reason: unknown) => void = () => {};
+    (mockedOpenrouter.deleteByokCredential as jest.Mock).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDelete = reject as (reason: unknown) => void;
+        })
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await pressDelete(result, 0);
+    await waitFor(() => expect(result.getByText('Delete Work laptop?')).toBeTruthy());
+    await fireEvent.press(result.getByText('Delete permanently'));
+
+    await waitFor(() =>
+      expect(result.getByLabelText('Keep it').props.accessibilityState).toMatchObject({
+        disabled: true,
+      })
+    );
+    await fireEvent.press(result.getByLabelText('Keep it'));
+    expect(result.getByText('Delete Work laptop?')).toBeTruthy();
+
+    await act(async () => {
+      rejectDelete(
+        new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+      );
+    });
+    // The failure renders in the still-open sheet, ready to retry.
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+  });
+});
+
+describe('pagination state after a mutation', () => {
+  it('drops the stale fetched total after deleting a Load-more row', async () => {
+    let serverTotal = 2;
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) =>
+        params?.offset
+          ? { data: [ANTHROPIC], totalCount: serverTotal }
+          : { data: [OPENAI], totalCount: serverTotal }
+    );
+    (mockedOpenrouter.deleteByokCredential as jest.Mock).mockImplementation(async () => {
+      serverTotal = 1;
+      return {};
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+
+    await pressDelete(result, 1);
+    await waitFor(() => expect(result.getByText('Delete CI runner?')).toBeTruthy());
+    await fireEvent.press(result.getByText('Delete permanently'));
+
+    // The refetched first page (total 1) is sole authority: no phantom
+    // "1 of 2" shortfall and no dead Load-more fetching an empty page.
+    await waitFor(() =>
+      expect(result.getByText('1 credential · 1 provider · 1 unrestricted')).toBeTruthy()
+    );
+    expect(result.queryByText('Load more credentials')).toBeNull();
+    expect(result.queryByText(/of 2 credentials/)).toBeNull();
+  });
+
+  it('clears load-more exhaustion after a create', async () => {
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) =>
+        params?.offset ? { data: [], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+    );
+    givenApi({ fetchProviders: PROVIDER_CATALOGUE, createByokCredential: ANTHROPIC });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned no further credentials.')).toBeTruthy()
+    );
+
+    await openCreateForm(result);
+    await typeSecret(result);
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+
+    // Exhaustion was reset by the create, so Load more is offered again
+    // instead of stranding the shortfall behind "no further credentials".
+    await waitFor(() => expect(result.getByText('Load more credentials')).toBeTruthy());
+    expect(result.queryByText('OpenRouter returned no further credentials.')).toBeNull();
+  });
+});
+
+describe('creating while a create is in flight', () => {
+  it('blocks stepping back to the provider picker mid-submit', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    let resolveCreate: (value: unknown) => void = () => {};
+    (mockedOpenrouter.createByokCredential as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCreate = resolve as (value: unknown) => void;
+        })
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await openCreateForm(result);
+    await typeSecret(result);
+    await fireEvent.press(result.getByLabelText('Add credential'));
+
+    const providerButton = () => result.getByLabelText(/Tap to change/);
+    await waitFor(() =>
+      expect(providerButton().props.accessibilityState).toMatchObject({ disabled: true })
+    );
+    expect(result.getByLabelText(/Fallback/).props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+
+    // Stepping back is blocked: the typed secret stays on the form step with
+    // its provider, rather than landing on a picker where a different
+    // provider could be chosen under the retained secret.
+    await fireEvent.press(providerButton());
+    expect(result.getByTestId('byok-secret')).toBeTruthy();
+    expect(result.queryByText('Choose a provider')).toBeNull();
+
+    await act(async () => {
+      resolveCreate(OPENAI);
+    });
+    await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+  });
+});

@@ -23,8 +23,10 @@
  * a few screens and can only be reached by scrolling all the way back, and a
  * sort applied mid-list used to strand the reader halfway down a reordered
  * catalog. Pinning the compact search+sort block (and returning to the top on
- * sort, clear and submit) keeps the primary catalog interaction always at
- * hand; the title, count and explainer still scroll with the list.
+ * sort, clear, submit and a settled search change) keeps the primary catalog
+ * interaction always at hand. The screen title leads that pinned block, so
+ * the heading is the first stop on every tab state; the explainer and the
+ * column header still scroll with the list.
  */
 
 import { useRouter } from 'expo-router';
@@ -43,12 +45,13 @@ import {
   Text,
   TextField,
   announce,
+  useScreenInsets,
 } from '../../components/ui';
+import { FreshnessNote } from '../../components/FreshnessNote';
 import { useProviderIcons, useModels } from '../../hooks/queries';
 import { useTabWarm } from '../../hooks/useTabWarm';
 import type { ProviderIconMap } from '../../lib/catalog/vendorLogos';
 import type { Model } from '../../lib/api/schemas';
-import { formatLastUpdated } from '../../lib/format/dates';
 import {
   formatInteger,
   formatMoney,
@@ -220,6 +223,18 @@ function comparatorFor(sortKey: SortKey): (a: Model, b: Model) => number {
 export default function ModelsScreen() {
   const theme = useTheme();
   const router = useRouter();
+  // The pinned block is a non-scroll sibling: under iOS native tabs `Screen`
+  // pads the column by `top` (0) on purpose, because UIKit credits the top
+  // inset to the first *scroll view* — which here is the list below the
+  // pinned block, not the block itself. The pinned block therefore owes the
+  // difference between the physical top edge and what the column already
+  // padded (`edgeTop - top`: the full inset on iOS native tabs, 0 on
+  // Android/stack/web where the column padding already clears it). Derived
+  // from `Screen`'s own insets hook — never a raw safe-area read here. The
+  // list's `contentInsetAdjustmentBehavior="never"` below stops UIKit from
+  // padding the list a second time inside its frame.
+  const screenInsets = useScreenInsets();
+  const pinnedTopPadding = Math.max(0, screenInsets.edgeTop - screenInsets.top);
 
   // The catalog is the largest read the app makes. Restored from disk at
   // launch when there is a stored copy; otherwise read once this tab is
@@ -284,8 +299,9 @@ export default function ModelsScreen() {
   // A reordered or refiltered list always lands at its top (keys-models#1):
   // keeping the old offset would strand the reader mid-list in a result whose
   // first rows they never saw. Applied on sort change, on the free-only
-  // toggle, and on search clear/submit — deliberately not per keystroke,
-  // which would fight the reader's own typing position.
+  // toggle, on search clear/submit, and when the *settled* (deferred) search
+  // term changes (below) — deliberately not per raw keystroke, which would
+  // fight the reader's own typing position.
   const handleSortChange = useCallback(
     (key: SortKey) => {
       setSortKey(key);
@@ -340,12 +356,17 @@ export default function ModelsScreen() {
         ? `${visible.length} of ${totalCount} ${modelNoun} match`
         : `${formatInteger(totalCount)} ${modelNoun} in the catalog`;
 
-  const headerCaption =
+  // The title's caption is the count line alone. The age used to be folded
+  // into this static string (`formatLastUpdated` at render time), which froze
+  // at "Updated just now" for the whole session while the tab sat idle — the
+  // `FreshnessNote` in the pinned block owns its own tick, so the age
+  // escalates without re-rendering this screen.
+  const titleCaption =
     countLine === null
       ? query.isError
         ? 'The catalog did not load'
         : 'Loading the public catalog'
-      : `${countLine} · ${formatLastUpdated(query.dataUpdatedAt)}`;
+      : countLine;
 
   // Announce the settled result count (a11y-platform#9): the visible count
   // line updates silently while typing, and `accessibilityLiveRegion` never
@@ -367,13 +388,29 @@ export default function ModelsScreen() {
     return () => clearTimeout(timer);
   }, [countLine, filtering]);
 
+  // Searching while scrolled deep must not strand the viewport at the bottom
+  // of the shrunken result list (the search is pinned, so typing is possible
+  // at any offset). Keyed on the *settled* deferred term, not the raw
+  // keystroke state: when `needle` actually changes, the first matches are
+  // the whole point of the search, so the list returns to its top. Mount
+  // (needle still at its initial value) does not scroll.
+  const previousNeedleRef = useRef(needle);
+  useEffect(() => {
+    if (needle === previousNeedleRef.current) return;
+    previousNeedleRef.current = needle;
+    scrollToTop();
+  }, [needle, scrollToTop]);
+
   return (
     <Screen scroll={false} testID="models-screen">
-      {/* Pinned search + sort: the two controls that refine the catalog stay
-          reachable no matter how far the reader has scrolled (keys-models#1).
-          Only this block is pinned — the title/count/explainer below still
-          scroll away with the list, so the pinned chrome costs the viewport
-          two rows, not a quarter of a small phone. */}
+      {/* Pinned title + search + sort: the heading leads so it is the first
+          stop in visual and VoiceOver order on every state, and the two
+          controls that refine the catalog stay reachable no matter how far
+          the reader has scrolled (keys-models#1). Only this block is pinned
+          — the explainer and column header below still scroll with the
+          list, so the pinned chrome costs the viewport a few rows, not a
+          quarter of a small phone. The freshness line rides here, under the
+          title, ticking on its own clock (see `titleCaption`). */}
       <View
         testID="models-pinned-controls"
         style={[
@@ -381,9 +418,14 @@ export default function ModelsScreen() {
           {
             borderBottomWidth: theme.hairline,
             borderBottomColor: theme.colors.border,
+            paddingTop: pinnedTopPadding + theme.spacing.sm,
           },
         ]}
       >
+        <ScreenTitle title="Models" caption={titleCaption} />
+        {query.dataUpdatedAt > 0 ? (
+          <FreshnessNote timestamp={query.dataUpdatedAt} suffix="" />
+        ) : null}
         <TextField
           variant="search"
           accessibilityLabel="Search models by name, id, vendor, modality or supported parameter"
@@ -405,6 +447,12 @@ export default function ModelsScreen() {
       <FlatList
         ref={listRef}
         testID="models-list"
+        // The list is not the first scroll descendant credited with the iOS
+        // top inset — the pinned block above it is what must clear the
+        // status bar (see `Screen`'s chrome contract) — so UIKit must not
+        // also pad this list's content, which would leave a dead band
+        // under the pinned controls.
+        contentInsetAdjustmentBehavior="never"
         data={visible}
         keyExtractor={(item) => item.id}
         renderItem={renderItem}
@@ -428,8 +476,6 @@ export default function ModelsScreen() {
         }
         ListHeaderComponent={
           <View style={styles.header}>
-            <ScreenTitle title="Models" caption={headerCaption} />
-
             <Text variant="caption" tone="tertiary">
               The catalog is public — it works with no API key connected. Prices are the published
               list rates, before provider routing.

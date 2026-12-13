@@ -27,7 +27,7 @@
 import { act, fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Linking } from 'react-native';
+import { Linking, StyleSheet } from 'react-native';
 
 import OverviewScreen from '@/app/(tabs)/index';
 import { ApiError } from '@/lib/api/errors';
@@ -35,7 +35,14 @@ import { buildTimeRange, formatPointRangeLabel, toApiTimestamp } from '@/lib/for
 import { formatTokens } from '@/lib/format/numbers';
 import { queryKeys } from '@/hooks/queryKeys';
 import { useAnalyticsRangeStore } from '@/state/analyticsRange';
-import { givenApi, mockedOpenrouter, renderScreen, routerMock, waitFor } from '@/testing/screen';
+import {
+  givenApi,
+  mockedOpenrouter,
+  registerHarnessQueryClient,
+  renderScreen,
+  routerMock,
+  waitFor,
+} from '@/testing/screen';
 
 type AnalyticsInput = {
   metrics: string[];
@@ -229,6 +236,11 @@ describe('retained data survives a failed background refetch', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: 0 } },
     });
+    // Registered for teardown-after-unmount in the setup's `afterEach`;
+    // a `client.clear()` at the end of this test would destroy the queries
+    // while still mounted and let their unmount reschedule gc timers on
+    // orphans no later clear can reach (see `registerHarnessQueryClient`).
+    registerHarnessQueryClient(client);
     await renderScreen(
       <QueryClientProvider client={client}>
         <OverviewScreen />
@@ -525,6 +537,67 @@ describe('the key card states the cap, its reset and the free-model allowance', 
  * path; it can see whether pressing the button routes anywhere, which is
  * the requirement either way.
  */
+describe('a range switch keeps the previous window on its own axis', () => {
+  it('does not rebase placeholder rows onto the new window grid', async () => {
+    // While the new window loads, the previous window's rows are served as
+    // placeholder data. Rebuilding the series against the *new* grid clamps
+    // every out-of-window bucket into the new first bucket — fabricating
+    // the first point, the peak date and the plotted range. The rendered
+    // series must stay the previous window's, on its own axis.
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 12.5,
+          request_count: 7,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+
+    const start7d = buildTimeRange('7d').start.getTime();
+    const start30d = buildTimeRange('30d').start.getTime();
+    const expectedRangeLabel = formatPointRangeLabel(start7d, start7d + 6 * 86_400_000);
+    const rebasedRangeLabel = formatPointRangeLabel(start30d, start30d + 29 * 86_400_000);
+    expect(screen.getByText(expectedRangeLabel)).toBeTruthy();
+
+    // The next window never answers, parking the screen in placeholder data.
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      () => new Promise<never>(() => undefined)
+    );
+    await fireEvent.press(screen.getByText('30D'));
+
+    await waitFor(
+      () => {
+        expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0);
+        // Still the previous window's plotted range and total...
+        expect(screen.getByText(expectedRangeLabel)).toBeTruthy();
+        expect(screen.getByText(/\$12\.50 total/)).toBeTruthy();
+        // ...not the new window's range with the old total clamped into it.
+        expect(screen.queryByText(rebasedRangeLabel)).toBeNull();
+      },
+      { timeout: 5_000 }
+    );
+  });
+
+  it('gives the key-label gutter a logical margin, not a physical one', async () => {
+    // In RTL the label sits at the inline-start edge; a physical
+    // `marginRight` would collapse the gutter between label and figure.
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    const label = await waitFor(() => screen.getByText(KEY_FIXTURE.label));
+    const style = StyleSheet.flatten(label.props.style as never) as Record<string, unknown>;
+    expect(style.marginEnd).toBe(12);
+    expect(style.marginRight).toBeUndefined();
+  });
+});
+
 describe('the connect prompt offers a way to connect', () => {
   it('opens the connect screen from the disconnected state', async () => {
     await renderScreen(<OverviewScreen />, { tier: null });

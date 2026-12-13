@@ -9,7 +9,14 @@
  */
 
 import { buildTimeRange, fillTimeBuckets, RANGE_OPTIONS, type RangeKey } from '../../format/dates';
-import { boundedDelta, buildRanked, buildTimeSeries, percentChange } from '../series';
+import {
+  boundedDelta,
+  buildRanked,
+  buildTimeSeries,
+  percentChange,
+  trendDirection,
+  type Series,
+} from '../series';
 import { readNumber } from '../rows';
 import { summarizeBalance } from '../summary';
 
@@ -365,6 +372,37 @@ describe('buildRanked: zero totals and deterministic order', () => {
       { dimension: 'model', valueColumn: 'total_usage' }
     );
     expect(ranked[0]?.tokens).toBe(0);
+  });
+});
+
+describe('trendDirection with a negative first half', () => {
+  const seriesOf = (values: number[]): Series => ({
+    points: values.map((v, i) => ({ t: i * DAY_MS, v })),
+    total: values.reduce((s, v) => s + v, 0),
+    peak: Math.max(0, ...values),
+    mean: values.length ? values.reduce((s, v) => s + v, 0) / values.length : 0,
+    weightedMean: null,
+    hasValue: true,
+    peakShare: 0,
+    granularity: 'day',
+  });
+
+  it('reports a rise from a negative first half into positive territory as up', () => {
+    // Signed division gave (20 - (-20)) / -20 = -2 — "down" for a rise.
+    expect(trendDirection(seriesOf([-10, -10, 10, 10]))).toBe('up');
+    // Recovering toward zero from deep in credit territory is also up.
+    expect(trendDirection(seriesOf([-30, -30, -10, -10]))).toBe('up');
+  });
+
+  it('reports a deepening negative second half as down', () => {
+    // Signed division gave (-60 - (-20)) / -20 = +2 — "up" for a deepening.
+    expect(trendDirection(seriesOf([-10, -10, -30, -30]))).toBe('down');
+  });
+
+  it('keeps the ordinary positive-base verdicts unchanged', () => {
+    expect(trendDirection(seriesOf([10, 10, 30, 30]))).toBe('up');
+    expect(trendDirection(seriesOf([30, 30, 10, 10]))).toBe('down');
+    expect(trendDirection(seriesOf([10, 10, 10, 10]))).toBe('flat');
   });
 });
 

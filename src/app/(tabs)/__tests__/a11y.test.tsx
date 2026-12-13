@@ -5,7 +5,8 @@
  * against the Wave 1–4 primitives, so a later restyle cannot silently drop
  * them: radiogroup/radio semantics, busy/disabled state, a single switch
  * stop, `header` roles on the tab titles, search-result announcements,
- * 44pt effective targets, and the no-cap meter rendering no track.
+ * 44pt effective target heights (and the width floor where a control
+ * declares one), and the no-cap meter rendering no track.
  *
  * Pins only — no production behaviour is defined here. Screens are rendered
  * through the shared harness with the API stubbed at the module boundary,
@@ -17,17 +18,19 @@ import { fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
 
 import OverviewScreen from '@/app/(tabs)/index';
+import KeysScreen from '@/app/(tabs)/keys';
 import ModelsScreen from '@/app/(tabs)/models';
 import SettingsScreen from '@/app/(tabs)/settings';
 import UsageScreen from '@/app/(tabs)/usage';
-import { Button } from '@/components/ui/Button';
+import { Button, IconButton } from '@/components/ui/Button';
 import { Segmented } from '@/components/ui/Controls';
 import { ProgressMeter, SectionHeader } from '@/components/ui/Display';
 import { ToggleRow } from '@/components/ui/ToggleRow';
 import { themes } from '@/theme/tokens';
 import {
   expectContrastPair,
-  expectMinTouchTarget,
+  expectDeclaredMinTouchTargetWidth,
+  expectMinTouchTargetHeight,
   findHeading,
   givenApi,
   renderScreen,
@@ -136,6 +139,100 @@ describe('tab screen headings', () => {
     await waitFor(() => expect(findHeading(result, 'Settings')).toBeTruthy());
   });
 
+  /** Visible text nodes in tree (visual / VoiceOver swipe) order. */
+  function textsInOrder(result: Awaited<ReturnType<typeof renderScreen>>): string[] {
+    const texts: string[] = [];
+    const walk = (node: unknown): void => {
+      if (typeof node === 'string') {
+        texts.push(node);
+        return;
+      }
+      if (node && typeof node === 'object' && 'children' in node) {
+        const children = (node as { children?: unknown }).children;
+        if (Array.isArray(children)) children.forEach(walk);
+      }
+    };
+    walk(result.toJSON());
+    return texts;
+  }
+
+  it('Models leads with its title, ahead of the pinned search controls', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          id: 'openai/gpt-4o',
+          canonical_slug: 'openai/gpt-4o',
+          name: 'GPT-4o',
+          created: 1_700_000_000,
+          context_length: 128_000,
+          pricing: { prompt: 0.0000025, completion: 0.00001 },
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    const heading = await waitFor(() => findHeading(result, 'Models'));
+
+    // Tree order, by instance: the heading instance must precede the search
+    // field instance (whose placeholder is a prop, not a text node).
+    const order: unknown[] = [];
+    const walkInstances = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      order.push(node);
+      const children = (node as { children?: unknown[] }).children;
+      if (Array.isArray(children)) children.forEach(walkInstances);
+    };
+    walkInstances(result.root);
+    expect(order.indexOf(heading)).toBeGreaterThan(-1);
+    expect(order.indexOf(heading)).toBeLessThan(order.indexOf(result.getByTestId('models-search')));
+  });
+
+  it('Keys leads with its title, ahead of the pinned Create button', async () => {
+    givenApi({
+      fetchApiKeys: [
+        {
+          hash: 'hash-alpha',
+          name: 'Alpha key',
+          label: 'sk-or-v1-alpha…alpha',
+          limit: 50,
+          limit_remaining: 40,
+          limit_reset: 'monthly',
+          usage: 10,
+          usage_daily: 1,
+          usage_weekly: 2,
+          usage_monthly: 3,
+          byok_usage: 0,
+          byok_usage_daily: 0,
+          byok_usage_weekly: 0,
+          byok_usage_monthly: 0,
+          is_management_key: false,
+          disabled: false,
+          include_byok_in_limit: null,
+          expires_at: null,
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: null,
+        },
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(findHeading(result, 'API keys')).toBeTruthy());
+
+    const texts = textsInOrder(result);
+    expect(texts.indexOf('API keys')).toBeGreaterThan(-1);
+    expect(texts.indexOf('API keys')).toBeLessThan(texts.indexOf('Create key'));
+  });
+
+  it('Keys carries its title in the regular-key gate state too', async () => {
+    const result = await renderScreen(<KeysScreen />, { tier: 'regular' });
+    await waitFor(() => expect(findHeading(result, 'API keys')).toBeTruthy());
+    expect(result.getByText('Create a management key')).toBeTruthy();
+  });
+
+  it('Overview carries its title in the disconnected state too', async () => {
+    const result = await renderScreen(<OverviewScreen />, { tier: null });
+    await waitFor(() => expect(findHeading(result, 'Overview')).toBeTruthy());
+    expect(result.getByText('No API key connected')).toBeTruthy();
+  });
+
   it('SectionHeader carries the header role', async () => {
     const result = await renderScreen(<SectionHeader title="Limits" />);
     expect(findHeading(result, 'Limits')).toBeTruthy();
@@ -205,29 +302,57 @@ describe('search announcements', () => {
 });
 
 describe('effective touch targets', () => {
-  it('primary controls present at least 44pt', async () => {
+  // Height only, and named so: flattened styles cannot measure the rendered
+  // width of auto-width controls (`Button` sizes to its label, a
+  // `Segmented` option is `flex: 1` of its track), so these assertions prove
+  // a 44pt height floor, not a full 44pt target. Width is pinned only where
+  // a style declares the floor — see `expectDeclaredMinTouchTargetWidth`.
+  it('primary controls present at least 44pt of height', async () => {
     const buttonResult = await renderScreen(<Button label="Continue" onPress={jest.fn()} />);
-    expectMinTouchTarget(buttonResult.getByRole('button', { name: 'Continue' }));
+    expectMinTouchTargetHeight(buttonResult.getByRole('button', { name: 'Continue' }));
 
     // The small variant's 36pt box is brought to an effective 44pt by its
     // hitSlop — the geometry a finger gets, which is what is pinned here.
     const smallResult = await renderScreen(
       <Button label="Details" onPress={jest.fn()} size="sm" />
     );
-    expectMinTouchTarget(smallResult.getByRole('button', { name: 'Details' }));
+    expectMinTouchTargetHeight(smallResult.getByRole('button', { name: 'Details' }));
 
+    // The real multi-option track, not a lone flex:1 option occupying the
+    // whole width: sharing is at least exercised structurally, and every
+    // segment carries the height floor.
     const segmentedResult = await renderScreen(
       <Segmented
-        options={[{ value: '7d', label: '7D' }]}
+        options={[
+          { value: '7d', label: '7D' },
+          { value: '30d', label: '30D' },
+          { value: '90d', label: '90D' },
+        ]}
         value="7d"
         onChange={jest.fn()}
         accessibilityLabel="Range"
       />
     );
-    expectMinTouchTarget(segmentedResult.getByRole('radio', { name: '7D' }));
+    for (const label of ['7D', '30D', '90D']) {
+      expectMinTouchTargetHeight(segmentedResult.getByRole('radio', { name: label }));
+    }
 
     const toggleResult = await renderScreen(<ToggleRow label="Wi-Fi" value onToggle={jest.fn()} />);
-    expectMinTouchTarget(toggleResult.getByRole('switch'));
+    expectMinTouchTargetHeight(toggleResult.getByRole('switch'));
+  });
+
+  it('a control that declares a width floor presents at least 44pt of it', async () => {
+    // `IconButton`'s default size declares `width: 44` — a floor a
+    // flattened style can honestly measure, unlike `Button`'s
+    // label-sized auto width or `Segmented`'s `flex: 1` share.
+    const result = await renderScreen(
+      <IconButton label="Close" onPress={jest.fn()} testID="close-button">
+        <></>
+      </IconButton>
+    );
+    const control = result.getByRole('button', { name: 'Close' });
+    expectDeclaredMinTouchTargetWidth(control);
+    expectMinTouchTargetHeight(control);
   });
 
   it('a disabled primary control stays inert to presses', async () => {

@@ -465,12 +465,45 @@ export function formatCountdown(ms: number): string {
  * 24h. `Date`s are accepted too, for callers holding them. An unusable
  * bound renders `—`; a reversed pair is swapped rather than printed
  * backwards.
+ *
+ * `granularity` decides the zone: `'hour'` bounds are instants and render
+ * (and compare) in the device's zone, collapsing a same-local-day window
+ * to one label; `'day'`/`'week'` (and the two-argument default) are UTC
+ * calendar buckets and keep the UTC formatters. Callers holding a series
+ * pass `series.granularity`.
  */
-export function formatPointRangeLabel(first: number | Date, last: number | Date): string {
+export function formatPointRangeLabel(
+  first: number | Date,
+  last: number | Date,
+  granularity?: TimeRange['granularity'] | { granularity?: TimeRange['granularity'] }
+): string {
   const firstMs = first instanceof Date ? first.getTime() : first;
   const lastMs = last instanceof Date ? last.getTime() : last;
   if (!Number.isFinite(firstMs) || !Number.isFinite(lastMs)) return '—';
   const [startMs, endMs] = firstMs <= lastMs ? [firstMs, lastMs] : ([lastMs, firstMs] as const);
+  const gran =
+    typeof granularity === 'string' ? granularity : (granularity?.granularity ?? undefined);
+  if (gran === 'hour') {
+    // Hourly buckets are *instants* on the 24H range, and instants stay local
+    // everywhere else in the app (`formatBucketLabel` uses the local time
+    // formatter for hours). Delegating to the UTC range label captioned a
+    // single-local-day window as spanning two UTC dates, disagreeing with
+    // the peak day the chart announces. Compare and format in the device
+    // zone, collapsing a same-local-day range to its one day label.
+    const start = new Date(startMs);
+    const end = new Date(endMs);
+    const sameLocalDay =
+      start.getFullYear() === end.getFullYear() &&
+      start.getMonth() === end.getMonth() &&
+      start.getDate() === end.getDate();
+    if (sameLocalDay) return LOCAL_DAY_FMT.format(start);
+    const sameLocalYear = start.getFullYear() === end.getFullYear();
+    const left = LOCAL_DAY_FMT.format(start);
+    const right = sameLocalYear ? LOCAL_DAY_FMT.format(end) : LOCAL_DAY_YEAR_FMT.format(end);
+    return `${left} – ${right}`;
+  }
+  // Day/week buckets are UTC calendar buckets, so the UTC range label is
+  // correct for them (and remains the default for two-argument callers).
   return formatRangeLabel(new Date(startMs), new Date(endMs));
 }
 

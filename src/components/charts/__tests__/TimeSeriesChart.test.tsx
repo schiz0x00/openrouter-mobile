@@ -12,7 +12,7 @@
  *     data — which is exactly the defect these tests exist to hold down.
  */
 
-import { AccessibilityInfo } from 'react-native';
+import { AccessibilityInfo, I18nManager, Platform } from 'react-native';
 
 import type { RenderResult } from '@testing-library/react-native';
 import { act, fireEvent } from '@testing-library/react-native';
@@ -200,6 +200,42 @@ describe('the adjustable plot (a11y-platform#0)', () => {
     }
   });
 
+  it('steps ArrowRight to the next bucket on web even when RTL is on', async () => {
+    // The axis itself is never mirrored (bucket x positions are LTR), so
+    // the keyboard must not flip either: flipping by `isRTL` moved the
+    // visible handle left on ArrowRight while the AT increment action in
+    // the same component stepped right — two paths, opposite directions.
+    const originalOS = Platform.OS;
+    const originalIsRTL = I18nManager.isRTL;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    I18nManager.isRTL = true;
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      const plot = result.getByRole('adjustable');
+      // Peak is index 2 (Jan 7): ArrowRight increments to index 3, RTL or not.
+      await act(async () => {
+        await fireEvent(plot, 'onKeyDown', { key: 'ArrowRight', preventDefault: jest.fn() });
+      });
+      expect(announce).toHaveBeenCalledWith('Jan 8: $0.6000');
+      expect(result.getByRole('adjustable').props.accessibilityValue).toMatchObject({ now: 3 });
+      // ArrowLeft decrements back to the peak.
+      await act(async () => {
+        await fireEvent(result.getByRole('adjustable'), 'onKeyDown', {
+          key: 'ArrowLeft',
+          preventDefault: jest.fn(),
+        });
+      });
+      expect(result.getByRole('adjustable').props.accessibilityValue).toMatchObject({ now: 2 });
+    } finally {
+      announce.mockRestore();
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+      I18nManager.isRTL = originalIsRTL;
+    }
+  });
+
   it('clamps stepping at both ends instead of walking off the axis', async () => {
     const result = await renderChart([0.4, 0.6]);
     const plot = result.getByRole('adjustable');
@@ -215,6 +251,27 @@ describe('the adjustable plot (a11y-platform#0)', () => {
 });
 
 describe('series hardening', () => {
+  it('reads a negative sub-cent bucket as a signed bound in the readout', async () => {
+    // A -$0.0042 credit bucket rendered through the unsigned `<$0.01` bound
+    // read as a tiny positive spend — in the readout exactly as in lists.
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderChart([0.5, -0.0042, 0.25]);
+      // Peak is index 0: increment steps onto the negative sub-cent bucket.
+      await act(async () => {
+        await fireEvent(result.getByRole('adjustable'), 'accessibilityAction', {
+          nativeEvent: { actionName: 'increment' },
+        });
+      });
+      expect(announce).toHaveBeenCalledWith('Jan 6: -<$0.01');
+      expect(result.getByText('-<$0.01')).toBeTruthy();
+    } finally {
+      announce.mockRestore();
+    }
+  });
+
   it('renders an accent dot for a single-bucket series (charts#8)', async () => {
     const result = await renderChart([0.75]);
 

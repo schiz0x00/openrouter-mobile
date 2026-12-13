@@ -31,7 +31,7 @@
  */
 
 import { useRouter } from 'expo-router';
-import React, { useCallback, useMemo } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { I18nManager, Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { RankedBars, TimeSeriesChart } from '../../components/charts';
@@ -69,6 +69,7 @@ import {
   useKeyInfo,
   useOverviewAnalytics,
   useProviderIcons,
+  type OverviewAnalyticsData,
 } from '../../hooks/queries';
 import { useTabWarm } from '../../hooks/useTabWarm';
 import { adaptRows, DIMENSIONS, METRICS } from '../../lib/analytics/rows';
@@ -298,8 +299,41 @@ export default function OverviewScreen() {
   // derived from it (the series is the `total_usage` column of the same
   // response), instead of two overlapping polls per tick.
   const overviewQuery = useOverviewAnalytics(tier, range, analyticsEnabled);
-  const timeRange = overviewQuery.timeRange;
-  const previous = useMemo(() => previousPeriod(timeRange), [timeRange]);
+  // Carry the window with the data. While a range switch is in flight,
+  // `overviewQuery.data` is the *previous* window's payload served as
+  // placeholder data, but `overviewQuery.timeRange` is already the new
+  // window — and the hook rebuilds the series against the new grid, so
+  // `fillTimeBuckets` clamps ~23 days of out-of-window buckets into the new
+  // first bucket: a fabricated spike, peak and total. Freezing the last
+  // settled `{data, timeRange}` pair and rendering that pair (on its own
+  // axis, under its own label) while placeholder data is served keeps every
+  // figure describing the window it was actually read over.
+  // Render-phase adjustment (the `useNowBucket` pattern): a settled payload
+  // re-freezes the pair before the commit that renders it, so a later
+  // placeholder render already holds the previous window.
+  const [frozenOverview, setFrozenOverview] = useState<{
+    data: OverviewAnalyticsData;
+    timeRange: TimeRange;
+  } | null>(null);
+  if (
+    !overviewQuery.isPlaceholderData &&
+    overviewQuery.data &&
+    frozenOverview?.data !== overviewQuery.data
+  ) {
+    setFrozenOverview({
+      data: overviewQuery.data,
+      timeRange: overviewQuery.timeRange,
+    });
+  }
+  const displayedFrozenOverview = overviewQuery.isPlaceholderData ? frozenOverview : null;
+  const displayedOverviewData = displayedFrozenOverview?.data ?? overviewQuery.data;
+  // `timeRange` below is the *displayed* window (the frozen pair's, while a
+  // switch is in flight) and is what render labels read. Queries are still
+  // issued for the *requested* window (`overviewQuery.timeRange`), so a
+  // switch fetches the new period instead of re-asking for the frozen one.
+  const requestedTimeRange = overviewQuery.timeRange;
+  const timeRange = displayedFrozenOverview?.timeRange ?? requestedTimeRange;
+  const previous = useMemo(() => previousPeriod(requestedTimeRange), [requestedTimeRange]);
   const previousQuery = useAnalytics({
     tier,
     range,
@@ -312,7 +346,7 @@ export default function OverviewScreen() {
   const modelsQuery = useAnalytics({
     tier,
     range,
-    timeRange,
+    timeRange: requestedTimeRange,
     metrics: [...MODEL_METRICS],
     dimensions: [MODEL_DIMENSION],
     // `order_by` has to name a column the *server* returned, which is
@@ -357,11 +391,11 @@ export default function OverviewScreen() {
     (query) => query.isFetching && query.data !== undefined && !query.isPlaceholderData
   );
 
-  const series = overviewQuery.data?.series ?? null;
+  const series = displayedOverviewData?.series ?? null;
 
   const stats = useMemo(
-    () => (overviewQuery.data ? summarizeRows(overviewQuery.data.adaptedRows) : null),
-    [overviewQuery.data]
+    () => (displayedOverviewData ? summarizeRows(displayedOverviewData.adaptedRows) : null),
+    [displayedOverviewData]
   );
 
   /*
@@ -438,22 +472,31 @@ export default function OverviewScreen() {
     ? previousStats.promptTokens + previousStats.completionTokens
     : null;
 
+  // A delta is only meaningful between a coherent pair: both windows settled,
+  // or both still serving the previous pair as placeholder data. Exactly one
+  // side placeholder means the two windows belong to different range
+  // selections, and their difference describes neither.
+  const deltaPairCoherent = overviewQuery.isPlaceholderData === previousQuery.isPlaceholderData;
   // Volume deltas are neutral facts (tone="neutral" at the Stat); semantic
   // colour is reserved for cost per request, the one delta with a worth.
   const requestsDelta = deltaForStat(
-    stats && previousStats
+    deltaPairCoherent && stats && previousStats
       ? boundedDelta(stats.requests, previousStats.requests, { minBase: MIN_REQUESTS_BASE })
       : NO_DELTA,
     (previous) => `${formatInteger(previous)} requests`
   );
   const tokensDelta = deltaForStat(
-    stats && previousStats && totalTokens !== null && previousTotalTokens !== null
+    deltaPairCoherent &&
+      stats &&
+      previousStats &&
+      totalTokens !== null &&
+      previousTotalTokens !== null
       ? boundedDelta(totalTokens, previousTotalTokens, { minBase: MIN_TOKENS_BASE })
       : NO_DELTA,
     (previous) => `${formatTokens(previous)} tok`
   );
   const costPerRequestDelta = deltaForStat(
-    stats?.costPerRequest != null && previousStats?.costPerRequest != null
+    deltaPairCoherent && stats?.costPerRequest != null && previousStats?.costPerRequest != null
       ? boundedDelta(stats.costPerRequest, previousStats.costPerRequest)
       : NO_DELTA,
     (previous) => formatMoney(previous)
@@ -561,6 +604,7 @@ export default function OverviewScreen() {
   if (status === 'disconnected' || status === 'invalid') {
     return (
       <Screen testID="overview-connect-prompt" contentStyle={FILL}>
+        <ScreenTitle title="Overview" />
         <View style={{ flex: 1, justifyContent: 'center', paddingBottom: theme.spacing.huge }}>
           <EmptyState
             title={status === 'invalid' ? 'That key was rejected' : 'No API key connected'}
@@ -622,7 +666,7 @@ export default function OverviewScreen() {
   // window), so it renders as one panel instead of three stacked empties.
   const analyticsAllEmpty =
     canAnalytics &&
-    overviewQuery.data !== undefined &&
+    displayedOverviewData !== undefined &&
     seriesEmpty &&
     stats?.isEmpty === true &&
     modelsQuery.data !== undefined &&
@@ -630,7 +674,7 @@ export default function OverviewScreen() {
 
   const creditsSettled = creditsQuery.data !== undefined;
   const keySettled = keyQuery.data !== undefined;
-  const overviewSettled = overviewQuery.data !== undefined;
+  const overviewSettled = displayedOverviewData !== undefined;
   const modelsSettled = modelsQuery.data !== undefined;
 
   // A range change keeps the previous window's rows on screen (see
@@ -659,7 +703,9 @@ export default function OverviewScreen() {
   const firstPoint = series?.points[0];
   const lastPoint = series?.points.at(-1);
   const chartRangeLabel =
-    firstPoint && lastPoint ? formatPointRangeLabel(firstPoint.t, lastPoint.t) : null;
+    firstPoint && lastPoint
+      ? formatPointRangeLabel(firstPoint.t, lastPoint.t, series?.granularity)
+      : null;
 
   const peak = series ? peakPoint(series) : null;
   const chartAccessibilityLabel =
@@ -743,7 +789,9 @@ export default function OverviewScreen() {
         {canBalance ? (
           !creditsSettled ? (
             creditsQuery.isPending || !creditsQuery.error ? (
-              <Skeleton height={44} width="55%" />
+              <SkeletonPulse>
+                <Skeleton height={44} width="55%" />
+              </SkeletonPulse>
             ) : (
               <ErrorState
                 compact
@@ -802,7 +850,9 @@ export default function OverviewScreen() {
           )
         ) : !keySettled ? (
           keyQuery.isPending || !keyQuery.error ? (
-            <Skeleton height={44} width="55%" />
+            <SkeletonPulse>
+              <Skeleton height={44} width="55%" />
+            </SkeletonPulse>
           ) : (
             <ErrorState
               compact
@@ -847,10 +897,10 @@ export default function OverviewScreen() {
               {overviewQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
               {!overviewSettled ? (
                 overviewQuery.isPending ? (
-                  <View style={{ gap: theme.spacing.md }}>
+                  <SkeletonPulse style={{ gap: theme.spacing.md }}>
                     <SkeletonChart height={190} />
                     <Skeleton width="70%" height={13} />
-                  </View>
+                  </SkeletonPulse>
                 ) : overviewQuery.error ? (
                   // The chart section owns this read's failure. The stats
                   // section below renders nothing in this state rather than a
@@ -1001,7 +1051,7 @@ export default function OverviewScreen() {
                     />
                   )}
                 </View>
-                {overviewQuery.data?.truncated ? <TruncationNote /> : null}
+                {displayedOverviewData?.truncated ? <TruncationNote /> : null}
               </Surface>
             )}
           </View>
@@ -1017,7 +1067,9 @@ export default function OverviewScreen() {
         <SectionHeader title="Key limits" />
         {!keySettled ? (
           keyQuery.isPending || !keyQuery.error ? (
-            <Skeleton width="100%" height={64} radius={theme.radius.md} />
+            <SkeletonPulse>
+              <Skeleton width="100%" height={64} radius={theme.radius.md} />
+            </SkeletonPulse>
           ) : (
             <ErrorState
               compact
@@ -1215,11 +1267,11 @@ export default function OverviewScreen() {
             {modelsQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
             {!modelsSettled ? (
               modelsQuery.isPending ? (
-                <View style={{ gap: theme.spacing.md }}>
+                <SkeletonPulse style={{ gap: theme.spacing.md }}>
                   <Skeleton width="80%" height={13} />
                   <Skeleton width="65%" height={13} />
                   <Skeleton width="70%" height={13} />
-                </View>
+                </SkeletonPulse>
               ) : modelsQuery.error ? (
                 <ErrorState
                   compact
@@ -1291,7 +1343,10 @@ const styles = StyleSheet.create({
   // below that, with no per-cell margin double-counting the row rhythm.
   cell: { flexBasis: '47%', flexGrow: 1, minWidth: 0 },
   spread: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  spreadText: { flexShrink: 1, marginRight: 12 },
+  // Logical, not physical: in RTL the label sits at the inline-start edge,
+  // so a physical right margin would become outer-edge space and the gutter
+  // between label and figure would collapse.
+  spreadText: { flexShrink: 1, marginEnd: 12 },
   chipLine: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   remedyRow: {
     flexDirection: 'row',

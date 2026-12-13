@@ -26,6 +26,7 @@ import {
   createApiKey,
   createGuardrail,
   fetchAllKeyAssignments,
+  fetchAllMemberAssignments,
   fetchByokCredentials,
   fetchModel,
   fetchOrganizationMembers,
@@ -713,5 +714,60 @@ describe('fetchAllKeyAssignments paging', () => {
     expect(res.data).toHaveLength(1);
     expect(res.totalCount).toBe(50);
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe('fetchAllMemberAssignments paging', () => {
+  // The member twin of the suite above. Screen suites mock both assignment
+  // fetchers at the module boundary, so without this the members path and
+  // schema were never exercised against a fake fetch at all: a wrong path,
+  // a wrong field name, or a paging loop that stopped after page one
+  // passed the whole suite while guardrail member counts silently
+  // under-reported.
+  it('walks pages until the server total is satisfied', async () => {
+    const page1 = {
+      data: [
+        { id: 'a1', guardrail_id: 'g1', user_id: 'u1', organization_id: 'org1' },
+        { id: 'a2', guardrail_id: 'g1', user_id: 'u2', organization_id: 'org1' },
+      ],
+      total_count: 3,
+    };
+    const page2 = {
+      data: [{ id: 'a3', guardrail_id: 'g2', user_id: 'u3', organization_id: 'org1' }],
+      total_count: 3,
+    };
+    const bodies = [page1, page2];
+    const calls: { url: string; init: RequestInit }[] = [];
+    (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify(bodies.shift() ?? page2),
+      } as unknown as Response;
+    };
+
+    const res = await fetchAllMemberAssignments({ limit: 2 });
+    expect(res.data.map((a) => a.user_id)).toEqual(['u1', 'u2', 'u3']);
+    expect(res.data.map((a) => a.organization_id)).toEqual(['org1', 'org1', 'org1']);
+    expect(res.totalCount).toBe(3);
+    expect(calls).toHaveLength(2);
+    expect(String(calls[0]?.url)).toContain('/guardrails/assignments/members');
+    expect(String(calls[1]?.url)).toContain('offset=2');
+  });
+
+  it('keeps an explicit offset a single-page read', async () => {
+    const calls = interceptFetch({
+      data: [{ id: 'a1', guardrail_id: 'g1', user_id: 'u1', organization_id: 'org1' }],
+      total_count: 50,
+    });
+    const res = await fetchAllMemberAssignments({ offset: 3, limit: 1 });
+    expect(res.data).toHaveLength(1);
+    expect(res.data[0]?.user_id).toBe('u1');
+    expect(res.totalCount).toBe(50);
+    expect(calls).toHaveLength(1);
+    expect(String(calls[0]?.url)).toContain('/guardrails/assignments/members');
+    expect(String(calls[0]?.url)).toContain('offset=3');
   });
 });

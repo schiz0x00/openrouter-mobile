@@ -289,7 +289,11 @@ export function Segmented<T extends string>({
           backgroundColor: theme.colors.surfaceSunken,
           borderRadius: theme.radius.sm,
           padding: 2,
-          opacity: disabled ? 0.5 : 1,
+          // No container opacity when disabled: the tokens raised
+          // `textDisabled` to clear 3:1 on its hardest ground on the
+          // condition that primitives do not dim a second time (the
+          // `ListRow`/`Button` rule). Disabled segments map their label
+          // and fill to the disabled tones below instead.
         },
         style,
       ]}
@@ -310,7 +314,7 @@ export function Segmented<T extends string>({
             // screen-reader user could not tell it was inert.
             accessibilityState={{ selected, disabled }}
             accessibilityLabel={option.label}
-            style={({ pressed }) => [
+            style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
               {
                 flex: 1,
                 // 44pt, the house minimum for every interactive control. This is
@@ -327,7 +331,14 @@ export function Segmented<T extends string>({
                 alignItems: 'center',
                 justifyContent: 'center',
                 borderRadius: theme.radius.xs,
-                backgroundColor: selected ? selectedFill(theme) : 'transparent',
+                // Disabled selected segments drop to the pressed surface
+                // tone rather than the accent-tinted selected fill — the
+                // disabled mapping `ListRow`/`Button` use, with no opacity.
+                backgroundColor: selected
+                  ? disabled
+                    ? theme.colors.surfacePressed
+                    : selectedFill(theme)
+                  : 'transparent',
                 borderWidth: selected ? theme.hairline : 0,
                 borderColor: theme.colors.border,
               },
@@ -336,13 +347,22 @@ export function Segmented<T extends string>({
               // control that re-queries a whole screen felt like it had
               // swallowed the press. Opacity rather than a fill, so the
               // press does not also change which segment reads as selected.
-              pressed && !disabled ? { opacity: 0.6 } : null,
+              pressed && !disabled ? { opacity: theme.press.opacity } : null,
+              // Web keyboard focus: the same accent outline `Button` shows,
+              // so focus is visible on the radio the keyboard lands on.
+              focused && !disabled
+                ? {
+                    outlineColor: theme.colors.accent,
+                    outlineWidth: 2,
+                    outlineStyle: 'solid' as const,
+                  }
+                : null,
             ]}
           >
             <Text
               variant="caption"
-              tone={selected ? 'accent' : 'tertiary'}
-              style={selected ? { fontWeight: '700' } : undefined}
+              tone={disabled ? 'disabled' : selected ? 'accent' : 'tertiary'}
+              style={selected && !disabled ? { fontWeight: '700' } : undefined}
               numberOfLines={1}
             >
               {option.label}

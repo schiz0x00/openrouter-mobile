@@ -47,6 +47,7 @@ import {
   Section,
   SectionHeader,
   Skeleton,
+  SkeletonPulse,
   Stat,
   Surface,
   Text,
@@ -162,11 +163,12 @@ function Field({
           {value}
         </Text>
         {note ? (
-          // Notes are demoted to a two-line caption (visual prose cap): the
-          // full note stays in this row's accessibility label above, so
-          // capping the visible lines never deletes the explanation — it
-          // only stops it competing with the figure it annotates.
-          <Text variant="caption" tone="tertiary" numberOfLines={2} style={{ marginTop: 2 }}>
+          // Uncapped: the note is the explanation for the figure it sits
+          // under, and a two-line cap truncated most of them mid-sentence
+          // at phone widths with no expansion path for sighted readers —
+          // the accessibility label alone carried the full text, which
+          // sighted users never see. The note wraps in full.
+          <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
             {note}
           </Text>
         ) : null}
@@ -476,29 +478,31 @@ function MessageList({ items }: { items: readonly unknown[] }) {
 function RequestSkeleton() {
   const theme = useTheme();
   return (
-    <Section gap={theme.spacing.xl}>
-      <Surface level="base" padding={theme.spacing.lg}>
-        <Skeleton width="60%" height={22} />
-        <View style={styles.skeletonChips}>
-          <Skeleton width={78} height={22} radius={theme.radius.pill} />
-          <Skeleton width={64} height={22} radius={theme.radius.pill} />
-        </View>
-        <Skeleton width="42%" height={40} style={{ marginTop: theme.spacing.xl }} />
-        <Skeleton width="55%" height={12} style={{ marginTop: theme.spacing.md }} />
-      </Surface>
-      {[0, 1, 2, 3].map((i) => (
-        <View key={i} style={{ gap: theme.spacing.md }}>
-          <Skeleton width={96} height={11} />
-          <Surface level="base" padding={theme.spacing.lg}>
-            {[0, 1, 2].map((j) => (
-              <View key={j} style={{ marginTop: j === 0 ? 0 : theme.spacing.md }}>
-                <Skeleton width="100%" height={15} />
-              </View>
-            ))}
-          </Surface>
-        </View>
-      ))}
-    </Section>
+    <SkeletonPulse>
+      <Section gap={theme.spacing.xl}>
+        <Surface level="base" padding={theme.spacing.lg}>
+          <Skeleton width="60%" height={22} />
+          <View style={styles.skeletonChips}>
+            <Skeleton width={78} height={22} radius={theme.radius.pill} />
+            <Skeleton width={64} height={22} radius={theme.radius.pill} />
+          </View>
+          <Skeleton width="42%" height={40} style={{ marginTop: theme.spacing.xl }} />
+          <Skeleton width="55%" height={12} style={{ marginTop: theme.spacing.md }} />
+        </Surface>
+        {[0, 1, 2, 3].map((i) => (
+          <View key={i} style={{ gap: theme.spacing.md }}>
+            <Skeleton width={96} height={11} />
+            <Surface level="base" padding={theme.spacing.lg}>
+              {[0, 1, 2].map((j) => (
+                <View key={j} style={{ marginTop: j === 0 ? 0 : theme.spacing.md }}>
+                  <Skeleton width="100%" height={15} />
+                </View>
+              ))}
+            </Surface>
+          </View>
+        ))}
+      </Section>
+    </SkeletonPulse>
   );
 }
 
@@ -1452,9 +1456,11 @@ function ContentSection({ query }: { query: ReturnType<typeof useGenerationConte
 
       {query.isPending ? (
         <Surface level="base" padding={theme.spacing.lg}>
-          <Skeleton width="40%" height={11} />
-          <Skeleton width="100%" height={64} style={{ marginTop: theme.spacing.md }} />
-          <Skeleton width="100%" height={64} style={{ marginTop: theme.spacing.md }} />
+          <SkeletonPulse>
+            <Skeleton width="40%" height={11} />
+            <Skeleton width="100%" height={64} style={{ marginTop: theme.spacing.md }} />
+            <Skeleton width="100%" height={64} style={{ marginTop: theme.spacing.md }} />
+          </SkeletonPulse>
         </Surface>
       ) : null}
 

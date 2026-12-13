@@ -44,7 +44,7 @@ import React, {
 } from 'react';
 import { FlatList, Linking, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
 
-import { FreshnessNote, FRESH_WINDOW_MS } from '../../components/FreshnessNote';
+import { FreshnessNote } from '../../components/FreshnessNote';
 import {
   RESET_OPTIONS,
   RESET_TO_API,
@@ -74,6 +74,7 @@ import {
   Surface,
   Text,
   TextField,
+  useScreenInsets,
 } from '../../components/ui';
 import { useApiKeys, useCreateApiKey } from '../../hooks/queries';
 import { useTabWarm } from '../../hooks/useTabWarm';
@@ -625,7 +626,6 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
             onChangeText={setName}
             placeholder="What this key is for"
             returnKeyType="next"
-            accessibilityLabel="Key name"
             hint="A short description of what this key is used for"
             testID="create-key-name"
           />
@@ -733,6 +733,13 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
 
 export default function KeysScreen() {
   const theme = useTheme();
+  // As on Models: the pinned title/create block is a non-scroll sibling, so
+  // under iOS native tabs it — not the list below it — must spend the part
+  // of the top inset the column did not already pad (`edgeTop - top`, 0
+  // wherever `Screen` already clears the bar). The list's
+  // `contentInsetAdjustmentBehavior="never"` prevents a second UIKit pad.
+  const screenInsets = useScreenInsets();
+  const pinnedTopPadding = Math.max(0, screenInsets.edgeTop - screenInsets.top);
   const tier = useCredentialTier();
   const canManage = useCan('keys.manage');
   const warm = useTabWarm();
@@ -742,22 +749,6 @@ export default function KeysScreen() {
   const [filter, setFilter] = useState<KeyFilter>('all');
   const deferredSearch = useDeferredValue(search);
   const needle = deferredSearch.trim().toLowerCase();
-
-  // The screen owns its own list, so it owns its own clock only for the
-  // stale gate below: re-stamping on every successful read keeps the age
-  // comparison honest without an interval re-rendering up to 100 rows. The
-  // render-phase adjustment is the FreshnessNote pattern — a changed read
-  // timestamp re-stamps the clock before the commit that renders it.
-  const [freshnessNow, setFreshnessNow] = useState(() => Date.now());
-  const [previousUpdatedAt, setPreviousUpdatedAt] = useState(query.dataUpdatedAt);
-  if (query.dataUpdatedAt !== previousUpdatedAt) {
-    setPreviousUpdatedAt(query.dataUpdatedAt);
-    // eslint-disable-next-line react-hooks/purity -- a read-timestamp edge is an external event, fired once per fetch, so the stamp is stable for the frame it adjusts
-    setFreshnessNow(Date.now());
-  }
-  const showFreshness =
-    query.dataUpdatedAt > 0 &&
-    (freshnessNow - query.dataUpdatedAt > FRESH_WINDOW_MS || !!(query.isError && query.data));
 
   const keys = useMemo(() => (query.data ? sortBySpend(query.data) : []), [query.data]);
   // At the assumed page size, "N keys" would be a count of a page presented as
@@ -875,6 +866,7 @@ export default function KeysScreen() {
   if (!canManage) {
     return (
       <Screen testID="keys-screen">
+        <ScreenTitle title="API keys" />
         <ManagementGate capability="keys.manage" />
       </Screen>
     );
@@ -901,8 +893,23 @@ export default function KeysScreen() {
   return (
     <Screen scroll={false} testID="keys-screen">
       {/* Pinned above the list, outside it: over up to 100 rows a create
-          button inside the list header scrolls away with the title. */}
-      <View testID="keys-pinned-create" style={styles.pinnedCreate}>
+          button inside the list header scrolls away with the title. The
+          title leads the pinned block so the heading is the first stop in
+          visual and VoiceOver order, ahead of the create control. */}
+      <View
+        testID="keys-pinned-create"
+        style={[styles.pinnedCreate, { paddingTop: pinnedTopPadding + theme.spacing.sm }]}
+      >
+        <ScreenTitle
+          title="API keys"
+          caption={
+            query.isPending
+              ? 'Loading keys…'
+              : query.isError && !query.data
+                ? 'Keys did not load'
+                : headerSummary
+          }
+        />
         <Button
           label="Create key"
           block
@@ -916,6 +923,11 @@ export default function KeysScreen() {
       <FlatList
         testID="keys-list"
         style={styles.flex}
+        // As on Models: the pinned block above the list (not this scroll
+        // view's content) is what clears the iOS top inset under
+        // `Screen`'s chrome contract, so UIKit must not pad this list
+        // again and leave a dead band under the pinned title/create row.
+        contentInsetAdjustmentBehavior="never"
         data={visible}
         // Hash-less keys (bulk-provisioned rows the list cannot open) can
         // share a label and a second-precision `created_at`, so the index is
@@ -946,18 +958,13 @@ export default function KeysScreen() {
         }
         ListHeaderComponent={
           <View style={styles.header}>
-            <ScreenTitle
-              title="API keys"
-              caption={
-                query.isPending
-                  ? 'Loading keys…'
-                  : query.isError && !query.data
-                    ? 'Keys did not load'
-                    : headerSummary
-              }
-            />
-
-            {showFreshness ? (
+            {/* Rendered whenever a read has landed, fresh or stale: the note
+                owns its own 30s tick and focus snap, so its age escalates
+                while this tab sits open with no screen-level clock. (The
+                old gate re-stamped a screen clock on every read beside
+                `dataUpdatedAt`, so the age branch could essentially never
+                become true and the note was dead code while fresh.) */}
+            {query.dataUpdatedAt > 0 ? (
               <FreshnessNote
                 timestamp={query.dataUpdatedAt}
                 suffix=""
@@ -1110,6 +1117,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.sm,
     paddingBottom: Spacing.sm,
+    gap: Spacing.md,
   },
   listContent: {
     maxWidth: 640,

@@ -129,8 +129,40 @@ export default function ActivityScreen() {
 
 /* ---------------------------------------------------------------- lookup -- */
 
-/** A generation id is `gen-` plus the URL-safe tail; anything else is not one. */
-const GENERATION_ID_PATTERN = /gen-[A-Za-z0-9_-]+/;
+/**
+ * A generation id is `gen-` plus the URL-safe tail; anything else is not one.
+ *
+ * The match must be *anchored* at a non-id boundary — start of the input,
+ * whitespace, or a URL/prose delimiter (`/`, `?`, `#`, `=`, a quote, …) — so
+ * `oxygen-…` cannot match by containing `gen-…` as a substring.
+ */
+const GENERATION_ID_PATTERN = /(?:^|[\s/?#'"=(<:])(gen-[A-Za-z0-9_-]+)/;
+
+/**
+ * Extracts the id from whatever was pasted, in two steps:
+ *
+ *   1. anchored extraction on the raw input, so Logs URLs and prose still
+ *      work;
+ *   2. if that only found a fragment (or nothing), strip ALL whitespace and
+ *      retry — a wrapped paste (`gen-ab\ncd123…`, copied from a terminal or
+ *      email line break) joins back into the full id instead of silently
+ *      truncating at the break and fetching a fragment that 404s. The
+ *      joined match is preferred only when it extends the raw match, so an
+ *      ordinary prose hit followed by other words is not glued to them.
+ *
+ * `null` means neither step found a confident id: the caller shows the
+ * format error rather than fetching a fragment or rewriting the field to
+ * one. The field is only ever rewritten to a confidently extracted id.
+ */
+function extractGenerationId(input: string): string | null {
+  const raw = input.match(GENERATION_ID_PATTERN)?.[1] ?? null;
+  const joined = input.replace(/\s+/g, '');
+  const joinedMatch = joined.match(GENERATION_ID_PATTERN)?.[1] ?? null;
+  if (joinedMatch && (!raw || (joinedMatch.length > raw.length && joinedMatch.startsWith(raw)))) {
+    return joinedMatch;
+  }
+  return raw ?? joinedMatch;
+}
 
 /**
  * The only per-request view the API supports.
@@ -196,9 +228,10 @@ function LookupSection({ enabled }: { enabled: boolean }) {
 
   const submit = useCallback(() => {
     // A pasted Logs/activity URL is the common way an id arrives here, and it
-    // is not itself an id. Extract the `gen-…` tail first; the field is then
+    // is not itself an id. Extract the `gen-…` tail first (see
+    // `extractGenerationId` for the wrapped-paste join); the field is then
     // rewritten to the canonical id so what is shown is what was fetched.
-    const extracted = input.match(GENERATION_ID_PATTERN)?.[0] ?? null;
+    const extracted = extractGenerationId(input);
     if (!extracted) {
       // No id-shaped text at all — spaces, a truncated paste, the literal
       // placeholder. Say so locally instead of spending a round-trip to be
