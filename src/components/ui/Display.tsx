@@ -413,14 +413,32 @@ export function PressableCard({
       accessibilityLabel={accessibilityLabel}
       accessibilityHint={accessibilityHint}
       accessibilityState={{ disabled }}
-      style={({ pressed }) => [
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
         {
           borderRadius: theme.radius.md,
           backgroundColor: theme.colors.surface,
           borderWidth: theme.hairline,
           borderColor: theme.colors.border,
         },
-        pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+        // Web parity, matching `Button`/`ListRow`: hover reads the press
+        // wash, keyboard focus gets an accent outline that consumes no
+        // layout (a border change would shift the card's contents).
+        pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
+        focused && !disabled
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+            }
+          : null,
         style,
       ]}
     >

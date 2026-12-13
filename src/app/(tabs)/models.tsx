@@ -748,7 +748,9 @@ const styles = StyleSheet.create({
   columnHeaderPrice: {
     width: PRICE_COLUMN_WIDTH,
     alignItems: 'flex-end',
-    marginRight: Spacing.lg + Spacing.md,
+    // Logical, not physical: in RTL the price column sits at the inline-end
+    // edge, so the pull-back must follow the writing direction.
+    marginEnd: Spacing.lg + Spacing.md,
   },
   sortRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm },
   sortPill: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 14 },
@@ -772,5 +774,7 @@ const styles = StyleSheet.create({
   },
   rowMain: { flex: 1, minWidth: 0 },
   priceColumn: { width: PRICE_COLUMN_WIDTH, alignItems: 'flex-end', flexShrink: 0 },
-  separator: { marginLeft: TEXT_COLUMN_INSET, marginRight: Spacing.lg },
+  // Logical insets: the separator aligns under the row text in both
+  // writing directions.
+  separator: { marginStart: TEXT_COLUMN_INSET, marginEnd: Spacing.lg },
 });

@@ -17,6 +17,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, waitFor, type RenderResult } from '@testing-library/react-native';
 import React from 'react';
+import { StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import * as openrouter from '../lib/api/openrouter';
@@ -243,4 +244,117 @@ export async function setSwitch(result: RenderResult, label: string, next: boole
   await act(async () => {
     handler({ nativeEvent: { value: next } });
   });
+}
+
+/**
+ * Accessibility assertions shared by screen suites (Wave 5 test closure).
+ *
+ * design#13 (magic-literal sweep) is deliberately *deferred*: as of this
+ * writing a grep for raw numeric layout values (`minHeight`/`height`/
+ * `padding*`/`margin*`/`gap`/`borderRadius` set to a literal) still finds
+ * ~90 occurrences across `components/ui` primitives and the screens. That
+ * count is recorded here as information only — no snapshot or count
+ * assertion pins it, because a brittle count would fail on unrelated work
+ * and teach nobody anything. Tokenise opportunistically in owned files.
+ */
+
+type AnyNode = {
+  props: { style?: unknown; hitSlop?: unknown; children?: unknown };
+};
+
+/** Flattens a node's style, invoking a Pressable style callback in its rest state. */
+function flattenNodeStyle(node: AnyNode): Record<string, number> {
+  const style = node.props.style;
+  const resolved =
+    typeof style === 'function'
+      ? (style as (state: { pressed: boolean; hovered: boolean; focused: boolean }) => unknown)({
+          pressed: false,
+          hovered: false,
+          focused: false,
+        })
+      : style;
+  return (StyleSheet.flatten(resolved as never) ?? {}) as Record<string, number>;
+}
+
+/**
+ * The effective touch-target height of a node: its declared box
+ * (`height`/`minHeight`, whichever the style asserts) or its vertical
+ * padding box, whichever is larger, plus any vertical `hitSlop`. This is
+ * the geometry a finger actually gets, which is why the small `Button`
+ * variant (36pt box + 4pt hitSlop each side) honestly measures 44.
+ */
+export function effectiveTouchTargetHeight(node: AnyNode): number {
+  const flat = flattenNodeStyle(node);
+  const num = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  const padTop = num(flat.paddingTop ?? flat.paddingVertical ?? flat.padding);
+  const padBottom = num(flat.paddingBottom ?? flat.paddingVertical ?? flat.padding);
+  const box = Math.max(num(flat.minHeight), num(flat.height), padTop + padBottom);
+  const hitSlop = node.props.hitSlop;
+  const slopVertical =
+    typeof hitSlop === 'number'
+      ? hitSlop * 2
+      : hitSlop && typeof hitSlop === 'object'
+        ? num((hitSlop as { top?: number }).top) + num((hitSlop as { bottom?: number }).bottom)
+        : 0;
+  return box + slopVertical;
+}
+
+/** Asserts a control presents at least `min` points of effective touch target. */
+export function expectMinTouchTarget(node: AnyNode, min = 44): number {
+  const effective = effectiveTouchTargetHeight(node);
+  expect(effective).toBeGreaterThanOrEqual(min);
+  return effective;
+}
+
+/** Recursively collects the string children of a rendered node. */
+function textOf(node: unknown): string {
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) return node.map(textOf).join('');
+  if (node && typeof node === 'object') {
+    const children = (node as { props?: { children?: unknown } }).props?.children;
+    return children === undefined ? '' : textOf(children);
+  }
+  return '';
+}
+
+/**
+ * Finds the screen heading (`accessibilityRole="header"`) carrying `text`.
+ * Throws via the underlying query when absent, so a missing title fails
+ * with the heading list it actually found rather than a bare `undefined`.
+ */
+export function findHeading(result: RenderResult, text: string) {
+  const headings = result.getAllByRole('header');
+  const match = headings.find((heading) => textOf(heading.props.children).includes(text));
+  if (!match) {
+    const found = headings.map((heading) => textOf(heading.props.children)).join('", "');
+    throw new Error(`No heading containing "${text}". Headings found: "${found}"`);
+  }
+  return match;
+}
+
+/** WCAG relative-luminance contrast ratio between two `#RRGGBB` colours. */
+export function contrastRatio(foreground: string, background: string): number {
+  const luminance = (hex: string): number => {
+    const channel = (start: number): number => {
+      const value = parseInt(hex.slice(start, start + 2), 16) / 255;
+      return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+  };
+  const sorted = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
+  const lighter = sorted[0] ?? 0;
+  const darker = sorted[1] ?? 0;
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Asserts a foreground/background token pair clears `minRatio` (4.5:1 for
+ * text by default). Callers pass pairs straight from the theme tokens, e.g.
+ * `themes.dark.colors.text` on `themes.dark.colors.surface`.
+ */
+export function expectContrastPair(foreground: string, background: string, minRatio = 4.5): number {
+  const ratio = contrastRatio(foreground, background);
+  expect(ratio).toBeGreaterThanOrEqual(minRatio);
+  return ratio;
 }

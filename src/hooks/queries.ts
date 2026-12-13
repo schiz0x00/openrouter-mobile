@@ -244,6 +244,10 @@ export function useAnalyticsMeta(tier: CredentialTier | null, enabled = true) {
     queryFn: ({ signal }) => fetchAnalyticsMeta(signal),
     staleTime: 24 * 60 * 60 * 1000,
     gcTime: 7 * 24 * 60 * 60 * 1000,
+    // Credential-scoped (epoch-tagged key): refetch on foreground return when
+    // the day-old staleTime has elapsed. Explicit, like every other
+    // credential query here, rather than inherited from a client default.
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -611,6 +615,10 @@ export function useModels(
     queryFn: ({ signal }) => fetchModels(signal),
     staleTime: 60 * 60_000,
     gcTime: 24 * 60 * 60_000,
+    // Public catalog: never refetch on foreground return (the app client's
+    // default is already `false`; stated here so the exclusion is per-query
+    // and survives a default change).
+    refetchOnWindowFocus: false,
     // The catalog is hundreds of rows; structural sharing deep-compares it on
     // every refetch for no visible gain, and the persisted-cache layer defers
     // this query's stringify off the commit frame (`meta.persist: 'deferred'`,
@@ -634,6 +642,8 @@ export function useProviderIcons(): ProviderIconMap {
     select: (providers) => buildProviderIconMap(providers ?? []),
     staleTime: 24 * 60 * 60_000,
     gcTime: 7 * 24 * 60 * 60_000,
+    // Public, decoration-only read: no foreground refetch (see `useModels`).
+    refetchOnWindowFocus: false,
     // No `retry` override: the shared client/QueryClient policy applies. A
     // failed icon read still yields the empty map above — the error never
     // reaches a screen either way.
@@ -652,6 +662,8 @@ export function useUserModels(tier: CredentialTier | null, enabled = true) {
     queryFn: ({ signal }) => fetchUserModels(signal),
     staleTime: 60 * 60_000,
     gcTime: 24 * 60 * 60_000,
+    // Credential-scoped (epoch-tagged key): explicit foreground policy.
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -678,6 +690,8 @@ export function useModel(modelId: string | null) {
     enabled: Boolean(modelId),
     queryFn: ({ signal }) => fetchModel(modelId as string, signal),
     staleTime: 60 * 60_000,
+    // Public record (see `useModels`): no foreground refetch.
+    refetchOnWindowFocus: false,
     initialData: listed?.model,
     initialDataUpdatedAt: listed?.updatedAt,
   });
@@ -689,6 +703,8 @@ export function useModelEndpoints(modelId: string | null) {
     enabled: Boolean(modelId),
     queryFn: ({ signal }) => fetchModelEndpoints(modelId as string, signal),
     staleTime: 60 * 60_000,
+    // Public record (see `useModels`): no foreground refetch.
+    refetchOnWindowFocus: false,
   });
 }
 

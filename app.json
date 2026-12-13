@@ -4,7 +4,7 @@
     "slug": "openrouter-mobile",
     "scheme": "openrouter",
     "version": "1.0.0",
-    "orientation": "portrait",
+    "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
@@ -69,8 +69,7 @@
           "configureAndroidBackup": true,
           "faceIDPermission": false
         }
-      ],
-      "expo-font"
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

@@ -192,11 +192,27 @@ export function ListRow({
         disabled,
         ...(expanded !== undefined ? { expanded } : null),
       }}
-      style={({ pressed, hovered }) => [
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
         // One press language: pressed fills surfacePressed, and web hover
         // reads the same fill so mouse users get the affordance sighted
-        // touch users already had.
+        // touch users already had. Web keyboard focus gets the same accent
+        // outline as `Button` (outline consumes no layout, unlike a border).
         pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
+        focused && !disabled
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+            }
+          : null,
       ]}
     >
       {body}
