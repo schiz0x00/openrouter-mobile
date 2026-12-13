@@ -427,7 +427,7 @@ describe('a regular key sees its own limits and exactly one gate', () => {
     // The combined gate lists BOTH missing capabilities — balance and
     // analytics — not just the first one the ternary happened to pick.
     expect(screen.getByText('Account balance and history need a Management key')).toBeTruthy();
-    expect(screen.getByText('Usage analytics needs a management key.')).toBeTruthy();
+    expect(screen.getByText('Usage analytics needs a Management key')).toBeTruthy();
     expect(screen.getAllByRole('link')).toHaveLength(1);
   });
 });

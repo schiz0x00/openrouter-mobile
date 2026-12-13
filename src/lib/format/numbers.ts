@@ -188,7 +188,15 @@ export function formatExact(value: number | null | undefined, options: MoneyOpti
     return `${sign}${symbol}${text}${unit}`;
   }
 
-  return formatMoney(value, options);
+  // Above a cent the exact figure must be genuinely non-compact: delegating
+  // with the caller's options would still compact >= $1,000 to `$12.35K`,
+  // which is a rounded display, not the exact figure this function promises.
+  // An explicit `decimals` still wins (it forces the non-compact branch in
+  // formatMoney anyway).
+  return formatMoney(value, {
+    ...options,
+    compact: options.decimals !== undefined ? options.compact : false,
+  });
 }
 
 /**

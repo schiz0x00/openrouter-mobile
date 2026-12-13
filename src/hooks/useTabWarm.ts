@@ -18,8 +18,10 @@
  * reports every screen focused.
  */
 
+import { onlineManager } from '@tanstack/react-query';
 import { useIsFocused } from 'expo-router';
-import { useEffect, useState } from 'react';
+import { AppState, InteractionManager } from 'react-native';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 
 /** Long enough for the focused tab's first burst of requests to be answered. */
 export const WARM_AFTER_MS = 4_000;
@@ -43,7 +45,19 @@ export function useTabFocused(): boolean {
   return focused ?? true;
 }
 
-export function useTabWarm(): boolean {
+/** Maximum deferral of a settled warm-up while interactions are running. */
+export const WARM_MAX_DEFERRAL_MS = 3_000;
+
+/** Online signal from React Query's onlineManager (NetInfo-wired in _layout). */
+export function useIsOnline(): boolean {
+  return useSyncExternalStore(
+    (onChange) => onlineManager.subscribe(onChange),
+    () => onlineManager.isOnline(),
+    () => true
+  );
+}
+
+export function useTabWarm(delayMs: number = WARM_AFTER_MS): boolean {
   const focused = useIsFocused();
   // Latched during render: once focused, always warm. A render-phase state
   // update is what React prescribes for state derived from a prop change, and
@@ -54,9 +68,38 @@ export function useTabWarm(): boolean {
   const [settled, setSettled] = useState(false);
   useEffect(() => {
     if (everFocused) return;
-    const timer = setTimeout(() => setSettled(true), WARM_AFTER_MS);
-    return () => clearTimeout(timer);
-  }, [everFocused]);
+    let delivered = false;
+    let pending = false;
+    let maxTimer: ReturnType<typeof setTimeout> | undefined;
+    let handle: { cancel: () => void } | undefined;
+    const deliver = () => {
+      if (delivered) return;
+      delivered = true;
+      if (maxTimer) clearTimeout(maxTimer);
+      setSettled(true);
+    };
+    const scheduleDeliver = () => {
+      handle = InteractionManager.runAfterInteractions(deliver);
+      maxTimer = setTimeout(deliver, WARM_MAX_DEFERRAL_MS);
+    };
+    const timer = setTimeout(() => {
+      // Defer-not-drop: if backgrounded at the deadline, hold pending and
+      // flush on the next 'active' transition (a plain return would
+      // permanently un-warm this tab).
+      const appState = AppState.currentState as string | null | undefined;
+      if (appState !== 'background' && appState !== 'inactive') scheduleDeliver();
+      else pending = true;
+    }, delayMs);
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && pending && !delivered) scheduleDeliver();
+    });
+    return () => {
+      clearTimeout(timer);
+      if (maxTimer) clearTimeout(maxTimer);
+      handle?.cancel();
+      sub?.remove?.();
+    };
+  }, [everFocused, delayMs]);
 
   return focused || everFocused || settled;
 }

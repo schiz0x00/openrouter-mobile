@@ -32,13 +32,16 @@
  * comment.
  */
 
+import { openExternal } from '../lib/external';
 import * as Clipboard from 'expo-clipboard';
-import { router } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
-import { Keyboard, Linking, Pressable, StyleSheet, View } from 'react-native';
+import * as ScreenCapture from 'expo-screen-capture';
+import { router, useNavigation } from 'expo-router';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Keyboard, Pressable, StyleSheet, View } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
 import {
+  announce,
   Button,
   Chip,
   Disclosure,
@@ -46,6 +49,7 @@ import {
   ListRow,
   Screen,
   Section,
+  Sheet,
   SectionHeader,
   Surface,
   Text,
@@ -95,6 +99,18 @@ const NEXT_WHEN_BACK = 'Head back to pick up where you left off.';
 
 const TIER_ORDER: CredentialTier[] = ['regular', 'management'];
 
+interface BeforeRemoveEventLike {
+  preventDefault: () => void;
+  data: { action: unknown };
+}
+interface NavigationLike {
+  addListener?: (
+    event: 'beforeRemove',
+    handler: (event: BeforeRemoveEventLike) => void
+  ) => () => void;
+  dispatch?: (action: never) => void;
+}
+
 export default function ConnectScreen() {
   const theme = useTheme();
 
@@ -104,8 +120,13 @@ export default function ConnectScreen() {
   // hydration must still surface the replacement notice below.
   const profile = useCredentialStore((s) => s.profile);
 
+  const navigation = useNavigation?.() as unknown as NavigationLike | null | undefined;
   const [secret, setSecret] = useState('');
   const [revealed, setRevealed] = useState(false);
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const [confirmingBusy, setConfirmingBusy] = useState(false);
+  const pendingRemoveActionRef = useRef<unknown>(null);
+  const discardAllowedRef = useRef(false);
   const [busy, setBusy] = useState(false);
   // The tier whose guidance the rows are showing. Regular is the default:
   // it is the recommended key for almost everyone, and the verdict line above
@@ -142,6 +163,16 @@ export default function ConnectScreen() {
   // later unmount, a screen recording of state, or a fast-refresh snapshot.
   useEffect(() => () => setSecret(''), []);
 
+  // Screen-capture protection while the pasted secret is revealed (item 46),
+  // mirroring the created-key sheet in keys.tsx.
+  useEffect(() => {
+    if (!revealed || secret.length === 0) return;
+    void ScreenCapture.preventScreenCaptureAsync().catch(() => {});
+    return () => {
+      void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
+    };
+  }, [revealed, secret.length]);
+
   // ONE normalization, used by the looks-valid check, the submit gate and the
   // probe itself: strip every whitespace character. A key copied out of an
   // email or a wrapped terminal line routinely carries stray spaces and
@@ -155,6 +186,25 @@ export default function ConnectScreen() {
   // (the pattern is a local heuristic, not a proof), it just *looks* different
   // while the user decides — see the warning hint below.
   const canSubmit = trimmed.length > 0 && !busy;
+
+  // Back/swipe guard for a half-entered secret or an in-flight connect
+  // (item 40). Armed while there is something to lose; on success the secret
+  // is cleared before any programmatic navigation, so it disarms itself.
+  const guardArmed = trimmed.length > 0 || busy;
+  useEffect(() => {
+    if (!guardArmed || !navigation?.addListener) return;
+    return navigation.addListener('beforeRemove', (event) => {
+      if (discardAllowedRef.current) {
+        discardAllowedRef.current = false;
+        pendingRemoveActionRef.current = null;
+        return;
+      }
+      event.preventDefault();
+      pendingRemoveActionRef.current = event.data?.action ?? null;
+      if (busy) setConfirmingBusy(true);
+      else setConfirmingDiscard(true);
+    });
+  }, [guardArmed, busy, navigation]);
 
   // The single change path every entry route funnels through — typing, the
   // system paste menu, and the explicit Paste button below — so validation
@@ -215,6 +265,20 @@ export default function ConnectScreen() {
     }
   }, [clearError, connect, trimmed]);
 
+  const handleKeepEditing = useCallback(() => {
+    pendingRemoveActionRef.current = null;
+    setConfirmingDiscard(false);
+    setConfirmingBusy(false);
+  }, []);
+  const handleDiscardConnect = useCallback(() => {
+    const action = pendingRemoveActionRef.current;
+    pendingRemoveActionRef.current = null;
+    discardAllowedRef.current = true;
+    setConfirmingDiscard(false);
+    if (action && navigation?.dispatch) navigation.dispatch(action as never);
+    else router.back();
+  }, [navigation]);
+
   const finish = useCallback(() => {
     if (router.canGoBack()) router.back();
   }, []);
@@ -242,13 +306,15 @@ export default function ConnectScreen() {
               block
               accessibilityHint="Goes to the first screen for this key type"
             />
-            <Button
-              label="Done"
-              variant="secondary"
-              onPress={() => router.replace('/')}
-              block
-              accessibilityHint="Goes to Overview"
-            />
+            {primaryDestination !== '/' ? (
+              <Button
+                label="Done"
+                variant="secondary"
+                onPress={() => router.replace('/')}
+                block
+                accessibilityHint="Goes to Overview"
+              />
+            ) : null}
           </View>
         )}
       </Screen>
@@ -260,7 +326,9 @@ export default function ConnectScreen() {
   return (
     <Screen testID="connect">
       <Section gap={theme.spacing.sm}>
-        <Text variant="title2">Connect an OpenRouter account</Text>
+        <Text variant="title2" accessibilityRole="header">
+          Connect an OpenRouter account
+        </Text>
         <Text variant="callout" tone="secondary">
           {guidanceCopy.verdict}
         </Text>
@@ -403,6 +471,44 @@ export default function ConnectScreen() {
         </Disclosure>
       </Section>
 
+      <Sheet
+        visible={confirmingDiscard}
+        testID="connect-discard-sheet"
+        onRequestClose={handleKeepEditing}
+        title="Discard the pasted key?"
+        subtitle="The key you pasted has not been connected yet"
+      >
+        <Text variant="body" tone="secondary">
+          Going back now will clear the pasted key from this screen. It will not be stored unless
+          you connect it.
+        </Text>
+        <View style={{ gap: theme.spacing.sm }}>
+          <Button label="Keep editing" variant="secondary" block onPress={handleKeepEditing} />
+          <Button
+            label="Discard"
+            variant="destructive"
+            filledDanger
+            block
+            onPress={handleDiscardConnect}
+          />
+        </View>
+      </Sheet>
+      <Sheet
+        visible={confirmingBusy}
+        testID="connect-busy-sheet"
+        onRequestClose={handleKeepEditing}
+        dismissible={false}
+        title="Still connecting…"
+        subtitle="Your key is being checked"
+      >
+        <Text variant="body" tone="secondary">
+          Wait for the check to finish before leaving — going back now would interrupt it.
+        </Text>
+        <View style={{ gap: theme.spacing.sm }}>
+          <Button label="Keep waiting" variant="secondary" block onPress={handleKeepEditing} />
+        </View>
+      </Sheet>
+
       <Section gap={theme.spacing.xxs}>
         <SectionHeader title="GET A KEY" />
         <Surface bordered={false}>
@@ -410,7 +516,7 @@ export default function ConnectScreen() {
             title="Create a regular key"
             subtitle="openrouter.ai/settings/keys"
             onPress={() => {
-              void Linking.openURL(KEYS_URL);
+              openExternal(KEYS_URL);
             }}
             accessibilityHint="Opens openrouter.ai in your browser"
           />
@@ -419,7 +525,7 @@ export default function ConnectScreen() {
             title="Create a Management key"
             subtitle="openrouter.ai/settings/management-keys"
             onPress={() => {
-              void Linking.openURL(MANAGEMENT_KEYS_URL);
+              openExternal(MANAGEMENT_KEYS_URL);
             }}
             accessibilityHint="Opens openrouter.ai in your browser"
           />
@@ -468,6 +574,7 @@ function KeyTypeRow({
       testID={`key-tier-${tier}`}
       onPress={() => {
         void haptics.selection();
+        if (!active) announce(copy.verdict);
         onSelect(tier);
       }}
       disabled={disabled}
@@ -475,7 +582,7 @@ function KeyTypeRow({
       accessibilityState={{ disabled }}
       accessibilityLabel={`I have a ${copy.title} — show what it unlocks`}
       accessibilityHint="Changes only the guidance above. OpenRouter decides the key type from the key you paste."
-      style={({ pressed }) => [
+      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
         {
           backgroundColor: theme.colors.surface,
           borderRadius: theme.radius.md,
@@ -483,6 +590,9 @@ function KeyTypeRow({
           borderColor: active ? theme.colors.accent : theme.colors.border,
         },
         pressed && !disabled ? { backgroundColor: theme.colors.surfacePressed } : null,
+        focused && !disabled
+          ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
+          : null,
       ]}
     >
       <View style={{ padding: theme.spacing.lg, gap: theme.spacing.sm }}>
@@ -548,7 +658,12 @@ function ResultNotice({ tier, canGoBack }: { tier: CredentialTier; canGoBack: bo
       <View style={styles.resultIcon}>
         <Icon name="lock" size={26} tone="success" accessibilityLabel="Connected" />
       </View>
-      <Text variant="title2" center style={{ marginTop: theme.spacing.lg }}>
+      <Text
+        variant="title2"
+        center
+        accessibilityRole="header"
+        style={{ marginTop: theme.spacing.lg }}
+      >
         Connected
       </Text>
       <View style={styles.resultChip}>

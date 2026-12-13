@@ -35,6 +35,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { View } from 'react-native';
 
 import { RankedBars } from '../components/charts';
+import { FreshnessNote } from '../components/FreshnessNote';
 import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
@@ -44,6 +45,7 @@ import {
   IconButton,
   ListRow,
   MoneyDisplay,
+  PartialNotice,
   Screen,
   Section,
   SectionHeader,
@@ -55,15 +57,22 @@ import {
   TextField,
 } from '../components/ui';
 import { Icon } from '../components/ui/Icon';
-import { toApiError } from '../lib/api/errors';
+import { ApiError, toApiError } from '../lib/api/errors';
 import type { ActivityItem } from '../lib/api/schemas';
 import type { RankedItem } from '../lib/analytics/series';
 import { summarizeActivity } from '../lib/analytics/summary';
 import { formatDayLabel, formatLastUpdated } from '../lib/format/dates';
 import { formatInteger, formatMoney, formatPercent, formatTokens } from '../lib/format/numbers';
 import { useActivity, useGeneration } from '../hooks/queries';
+import { useIsOnline } from '../hooks/useTabWarm';
 import { LOGS_URL as LOGS } from '../lib/api/capabilities';
-import { useCan, useCredentialTier, useIsConnected } from '../state/credential';
+import {
+  useCan,
+  useCredentialPending,
+  useCredentialStore,
+  useCredentialTier,
+  useIsConnected,
+} from '../state/credential';
 import { useTheme } from '../theme/ThemeProvider';
 
 const LOGS_URL = LOGS;
@@ -74,6 +83,8 @@ export default function ActivityScreen() {
   const router = useRouter();
 
   const connected = useIsConnected();
+  const credentialPending = useCredentialPending();
+  const credentialStatus = useCredentialStore((s) => s.status);
   const tier = useCredentialTier();
   const canReadGeneration = useCan('generation.detail');
   const canReadActivity = useCan('activity.rollup');
@@ -106,12 +117,18 @@ export default function ActivityScreen() {
         </Text>
       ) : null}
 
-      {connected ? (
+      {!connected && credentialPending ? (
+        <SkeletonList rows={4} />
+      ) : connected ? (
         <RollupSection query={activityQuery} enabled={canReadActivity} />
       ) : (
         <EmptyState
-          title="No account connected"
-          body="Connect an OpenRouter key to look up a request and to read the 30-day rollup."
+          title={credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'}
+          body={
+            credentialStatus === 'invalid'
+              ? 'OpenRouter did not accept the stored key. Connect a different key to look up a request and read the rollup.'
+              : 'Connect an OpenRouter key to look up a request and to read the 30-day rollup.'
+          }
           action={<Button label="Connect a key" block onPress={() => router.push('/connect')} />}
         />
       )}
@@ -175,11 +192,24 @@ function extractGenerationId(input: string): string | null {
 function LookupSection({ enabled }: { enabled: boolean }) {
   const theme = useTheme();
   const router = useRouter();
+  const online = useIsOnline();
 
   const [input, setInput] = useState('');
   const [lookup, setLookup] = useState<string | null>(null);
   const [formatError, setFormatError] = useState<string | null>(null);
   const navigated = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const submitTokenRef = useRef(0);
+  const lookupRef = useRef<string | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    lookupRef.current = lookup;
+  }, [lookup]);
 
   const query = useGeneration(lookup);
   const { refetch } = query;
@@ -200,6 +230,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
   // failed. Clearing on divergence is what makes the error mean "this id".
   const handleChange = useCallback(
     (text: string) => {
+      submitTokenRef.current += 1;
       setInput(text);
       setFormatError(null);
       if (lookup && text.trim() !== lookup) setLookup(null);
@@ -208,6 +239,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
   );
 
   const clearInput = useCallback(() => {
+    submitTokenRef.current += 1;
     setInput('');
     setFormatError(null);
     setLookup(null);
@@ -257,10 +289,14 @@ function LookupSection({ enabled }: { enabled: boolean }) {
     // flight (the Button's `loading` disables only the Button), so the
     // same-id re-read is skipped mid-flight; switching to a *new* id
     // mid-flight is still allowed, and React Query answers by key change.
+    submitTokenRef.current += 1;
+    const token = submitTokenRef.current;
     if (extracted === lookup) {
       if (isFetching) return;
       const id = extracted;
       void refetch().then((result) => {
+        if (!mountedRef.current || submitTokenRef.current !== token || lookupRef.current !== id)
+          return;
         if (result.isSuccess) open(id, result.data);
       });
       return;
@@ -355,6 +391,15 @@ function LookupSection({ enabled }: { enabled: boolean }) {
         </View>
       ) : null}
 
+      {/* Submitted while offline: the query is paused, not failed, and
+          will run on reconnect (TanStack resumes paused queries). Say so
+          instead of leaving a pressed button that appears to do nothing. */}
+      {lookup && query.isPending && (query.fetchStatus === 'paused' || !online) ? (
+        <Text variant="caption" tone="secondary" center style={{ marginTop: theme.spacing.lg }}>
+          Waiting for connection — the lookup runs when you are back online.
+        </Text>
+      ) : null}
+
       <View
         style={{
           flexDirection: 'row',
@@ -397,10 +442,24 @@ const ROLLUP_BAR_LIMIT = 8;
 
 /**
  * The noun `RankedBars` frames its generated summary with. The summary itself
- * — entry count, the top three with their values and shares — is built by the
+ * — entry count and every rendered row with values — is built by the
  * component from the rows actually rendered, so the two can never disagree;
  * all this needs to add is the window, which the chart cannot know.
  */
+
+/** Zero-spend re-valuation: primary column becomes tokens (fallback requests). */
+function revalueActivityBars(bars: readonly RankedItem[]): {
+  items: RankedItem[];
+  metric: 'tokens' | 'requests' | null;
+} {
+  if (bars.length === 0 || bars[0]?.hasShare !== false) return { items: [...bars], metric: null };
+  const tokenTotal = bars.reduce((sum, i) => sum + i.tokens, 0);
+  const metric = tokenTotal > 0 ? 'tokens' : 'requests';
+  return {
+    items: bars.map((i) => ({ ...i, value: metric === 'tokens' ? i.tokens : i.requestCount })),
+    metric,
+  };
+}
 const ROLLUP_WINDOW = 'over the last 30 completed days';
 
 interface DayBucket {
@@ -419,9 +478,15 @@ function RollupSection({
 }) {
   const theme = useTheme();
   const router = useRouter();
+  const online = useIsOnline();
 
   const rows = useMemo<ActivityItem[]>(() => query.data ?? [], [query.data]);
   const summary = useMemo(() => summarizeActivity(rows), [rows]);
+  const modelDisplay = useMemo(() => revalueActivityBars(summary.topModels), [summary.topModels]);
+  const providerDisplay = useMemo(
+    () => revalueActivityBars(summary.topProviders),
+    [summary.topProviders]
+  );
 
   /**
    * One row per UTC day, summed across every model and endpoint the rollup
@@ -467,6 +532,18 @@ function RollupSection({
     return <ManagementGate capability="activity.rollup" />;
   }
 
+  // Paused-pending has no error to show — the read simply never starts
+  // while there is no connection — so name that instead of holding the
+  // skeletons indefinitely, as Overview/Models/Keys already do.
+  if (query.isLoading && (query.fetchStatus === 'paused' || !online)) {
+    return (
+      <ErrorState
+        error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+        onRetry={() => void query.refetch()}
+      />
+    );
+  }
+
   if (query.isLoading) {
     return (
       <Section>
@@ -476,7 +553,7 @@ function RollupSection({
     );
   }
 
-  if (query.isError) {
+  if (query.isError && query.data === undefined) {
     return <ErrorState error={toApiError(query.error)} onRetry={() => void query.refetch()} />;
   }
 
@@ -500,12 +577,17 @@ function RollupSection({
 
   return (
     <Section>
+      {query.isError && query.data !== undefined ? (
+        <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
+      ) : null}
       <SectionHeader
         title="Last 30 completed days"
         action={
-          <Text variant="micro" tone="tertiary" tabular>
-            {formatLastUpdated(query.dataUpdatedAt)}
-          </Text>
+          <FreshnessNote
+            timestamp={query.dataUpdatedAt || null}
+            suffix=""
+            error={query.data !== undefined && query.isError ? toApiError(query.error) : null}
+          />
         }
       />
 
@@ -637,25 +719,61 @@ function RollupSection({
       </Section>
 
       <Section>
-        <SectionHeader title="Spend by model" scope="30D" />
+        <SectionHeader
+          title={
+            modelDisplay.metric
+              ? `Spend by model — all $0, ranked by ${modelDisplay.metric}`
+              : 'Spend by model'
+          }
+          scope="30D"
+        />
         <RankedBars
-          items={summary.topModels}
+          items={modelDisplay.items}
           maxRows={ROLLUP_BAR_LIMIT + 1}
-          accessibilityLabel={`Spend by model, ${ROLLUP_WINDOW}`}
-          formatValue={(v) => formatMoney(v)}
-          formatDetail={(item) => formatPercent(item.share, { decimals: 0 })}
+          accessibilityLabel={`Spend by model, ${ROLLUP_WINDOW}${modelDisplay.metric ? `, all $0, ranked by ${modelDisplay.metric}` : ''}`}
+          formatValue={
+            modelDisplay.metric === 'tokens'
+              ? (v) => formatTokens(v)
+              : modelDisplay.metric === 'requests'
+                ? (v) => formatInteger(v)
+                : (v) => formatMoney(v)
+          }
+          formatDetail={
+            modelDisplay.metric
+              ? (item) =>
+                  item.requestCount > 0 ? `${formatInteger(item.requestCount)} req` : undefined
+              : (item) => formatPercent(item.share, { decimals: 0 })
+          }
           onPressItem={openModel}
         />
       </Section>
 
       <Section>
-        <SectionHeader title="Spend by provider" scope="30D" />
+        <SectionHeader
+          title={
+            providerDisplay.metric
+              ? `Spend by provider — all $0, ranked by ${providerDisplay.metric}`
+              : 'Spend by provider'
+          }
+          scope="30D"
+        />
         <RankedBars
-          items={summary.topProviders}
+          items={providerDisplay.items}
           maxRows={ROLLUP_BAR_LIMIT + 1}
-          accessibilityLabel={`Spend by provider, ${ROLLUP_WINDOW}`}
-          formatValue={(v) => formatMoney(v)}
-          formatDetail={(item) => formatPercent(item.share, { decimals: 0 })}
+          accessibilityLabel={`Spend by provider, ${ROLLUP_WINDOW}${providerDisplay.metric ? `, all $0, ranked by ${providerDisplay.metric}` : ''}`}
+          formatValue={
+            providerDisplay.metric === 'tokens'
+              ? (v) => formatTokens(v)
+              : providerDisplay.metric === 'requests'
+                ? (v) => formatInteger(v)
+                : (v) => formatMoney(v)
+          }
+          formatDetail={
+            providerDisplay.metric
+              ? (item) =>
+                  item.requestCount > 0 ? `${formatInteger(item.requestCount)} req` : undefined
+              : (item) => formatPercent(item.share, { decimals: 0 })
+          }
         />
       </Section>
     </Section>

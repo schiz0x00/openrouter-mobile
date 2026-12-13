@@ -63,9 +63,15 @@ export interface ActivitySummary {
  * `reasoning_tokens` is a **subset of** `completion_tokens` (confirmed by
  * OpenRouter's activity-export docs), so it is never added on top.
  */
+interface GroupTotal {
+  cost: number;
+  requests: number;
+  tokens: number;
+}
+
 export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummary {
-  const modelTotals = new Map<string, number>();
-  const providerTotals = new Map<string, number>();
+  const modelTotals = new Map<string, GroupTotal>();
+  const providerTotals = new Map<string, GroupTotal>();
   const days = new Set<string>();
 
   let totalCost = 0;
@@ -90,48 +96,60 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
 
     if (row.date) days.add(row.date);
 
+    const rowTokens = (row.prompt_tokens ?? 0) + (row.completion_tokens ?? 0);
+    const rowRequests = row.requests ?? 0;
     const model = row.model ?? 'unknown';
-    modelTotals.set(model, (modelTotals.get(model) ?? 0) + cost);
+    const mg = modelTotals.get(model) ?? { cost: 0, requests: 0, tokens: 0 };
+    mg.cost += cost;
+    mg.requests += rowRequests;
+    mg.tokens += rowTokens;
+    modelTotals.set(model, mg);
 
     const provider = row.provider_name ?? 'unknown';
-    providerTotals.set(provider, (providerTotals.get(provider) ?? 0) + cost);
+    const pg = providerTotals.get(provider) ?? { cost: 0, requests: 0, tokens: 0 };
+    pg.cost += cost;
+    pg.requests += rowRequests;
+    pg.tokens += rowTokens;
+    providerTotals.set(provider, pg);
   }
 
-  const toRanked = (totals: Map<string, number>, limit: number): RankedItem[] => {
-    const grand = [...totals.values()].reduce((s, v) => s + v, 0);
+  const toRanked = (totals: Map<string, GroupTotal>, limit: number): RankedItem[] => {
+    const grand = [...totals.values()].reduce((s, v) => s + v.cost, 0);
     const hasShare = grand > 0;
-    // Value desc, then key asc: the activity rollup carries no per-row
-    // request/token totals to break an all-zero tie with here, so a key
-    // order is what keeps the ranking deterministic instead of insertion-
-    // ordered. (`buildRanked` does the richer tie-break for query rows.)
+    // Sort value desc -> tokens desc -> requests desc -> key asc (mirrors
+    // buildRanked), so a zero-spend ranking orders by real activity.
     const sorted = [...totals.entries()].sort((a, b) => {
-      if (b[1] !== a[1]) return b[1] - a[1];
+      if (b[1].cost !== a[1].cost) return b[1].cost - a[1].cost;
+      if (b[1].tokens !== a[1].tokens) return b[1].tokens - a[1].tokens;
+      if (b[1].requests !== a[1].requests) return b[1].requests - a[1].requests;
       return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
     });
     const head = sorted.slice(0, limit);
     const tail = sorted.slice(limit);
-    const items: RankedItem[] = head.map(([key, value]) => ({
+    const items: RankedItem[] = head.map(([key, g]) => ({
       key,
       label: key,
-      value,
-      share: grand > 0 ? value / grand : 0,
+      value: g.cost,
+      share: grand > 0 ? g.cost / grand : 0,
       hasShare,
-      requestCount: 0,
-      tokens: 0,
+      requestCount: g.requests,
+      tokens: g.tokens,
     }));
     // Shares are computed against the *grand* total, so dropping the tail
     // without accounting for it renders bars whose shares sum to less than
     // 100% with nothing saying why. One collapsed row makes the picture honest.
     if (tail.length > 0) {
-      const rest = tail.reduce((s, [, v]) => s + v, 0);
+      const rest = tail.reduce((s, [, g]) => s + g.cost, 0);
+      const restTokens = tail.reduce((s, [, g]) => s + g.tokens, 0);
+      const restRequests = tail.reduce((s, [, g]) => s + g.requests, 0);
       items.push({
         key: '__other__',
         label: `${tail.length} more`,
         value: rest,
         share: grand > 0 ? rest / grand : 0,
         hasShare,
-        requestCount: 0,
-        tokens: 0,
+        requestCount: restRequests,
+        tokens: restTokens,
       });
     }
     return items;
@@ -445,7 +463,7 @@ export function summarizeKeyUsage(
     freeModelLimit: freeQuota ? freeQuota.limit : null,
     freeModelRemaining: freeQuota ? freeQuota.remaining : null,
     isFreeTier: key?.is_free_tier ?? false,
-    isUncapped: limit === null,
+    isUncapped: limit === null || limit === 0,
   };
 }
 

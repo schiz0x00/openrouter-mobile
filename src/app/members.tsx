@@ -38,10 +38,11 @@
  */
 
 import { Stack, useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useMemo, useState } from 'react';
 import { FlatList, RefreshControl, StyleSheet, View, type ListRenderItem } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
+import { FreshnessNote } from '../components/FreshnessNote';
 import { ManagementGate } from '../components/ManagementGate';
 import {
   Avatar,
@@ -60,10 +61,15 @@ import {
 } from '../components/ui';
 import { toApiError } from '../lib/api/errors';
 import type { OrganizationMember } from '../lib/api/schemas';
-import { formatLastUpdated } from '../lib/format/dates';
 import { formatInteger } from '../lib/format/numbers';
 import { useOrganizationMembers } from '../hooks/queries';
-import { useCan, useCredentialTier, useIsConnected } from '../state/credential';
+import {
+  useCan,
+  useCredentialPending,
+  useCredentialStore,
+  useCredentialTier,
+  useIsConnected,
+} from '../state/credential';
 import { Spacing } from '../theme/tokens';
 import { useTheme } from '../theme/ThemeProvider';
 
@@ -142,18 +148,6 @@ function groupByRole(members: OrganizationMember[]): RoleGroup[] {
     }
   }
   return groups;
-}
-
-/**
- * Whether a member matches the roster search. The needle is checked against
- * the name the row actually shows (the full fallback chain) and the email, so
- * a nameless member is findable by the local part they are listed under.
- */
-function matchesSearch(member: OrganizationMember, needle: string): boolean {
-  if (!needle) return true;
-  const name = memberName(member).toLowerCase();
-  const email = member.email?.trim().toLowerCase() ?? '';
-  return name.includes(needle) || email.includes(needle);
 }
 
 /* --------------------------------------------------------- flattened rows -- */
@@ -251,10 +245,23 @@ export default function MembersScreen() {
   // reported", so no copy on this screen may assert a total from it.
   const totalCount: number | null = query.totalCount ?? null;
 
-  const needle = search.trim().toLowerCase();
+  const deferredSearch = useDeferredValue(search);
+  const needle = deferredSearch.trim().toLowerCase();
+  // Parallel haystack by position (ids are nullable, so never keyed by id).
+  const indexedMembers = useMemo(
+    () =>
+      members.map((member) => ({
+        member,
+        haystack: `${memberName(member).toLowerCase()}\n${member.email?.trim().toLowerCase() ?? ''}`,
+      })),
+    [members]
+  );
   const visibleMembers = useMemo(
-    () => (needle ? members.filter((member) => matchesSearch(member, needle)) : members),
-    [members, needle]
+    () =>
+      needle
+        ? indexedMembers.filter((entry) => entry.haystack.includes(needle)).map((e) => e.member)
+        : members,
+    [indexedMembers, members, needle]
   );
   const groups = useMemo(() => groupByRole(visibleMembers), [visibleMembers]);
   const grouped = groups.length > 1;
@@ -263,7 +270,10 @@ export default function MembersScreen() {
   // "Three members, one of whom has no role on the record" is a different
   // fact from "three members, all the same role", so the unreported ones are
   // counted rather than dropped.
-  const rolesReported = members.filter((member) => Boolean(member.role?.trim())).length;
+  const rolesReported = useMemo(
+    () => members.filter((member) => Boolean(member.role?.trim())).length,
+    [members]
+  );
   const rolesMissing = members.length - rolesReported;
 
   /**
@@ -304,13 +314,27 @@ export default function MembersScreen() {
     void query.refetch();
   }, [query]);
 
+  const credentialPending = useCredentialPending();
+  const credentialStatus = useCredentialStore((s) => s.status);
+  if (!connected && credentialPending) {
+    return (
+      <Screen testID="members-screen">
+        <Stack.Screen options={{ title: 'Members' }} />
+        <SkeletonList rows={6} />
+      </Screen>
+    );
+  }
   if (!connected) {
     return (
       <Screen testID="members-screen">
         <Stack.Screen options={{ title: 'Members' }} />
         <EmptyState
-          title="No account connected"
-          body="Connect an OpenRouter Management key to see the members of the organization it belongs to."
+          title={credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'}
+          body={
+            credentialStatus === 'invalid'
+              ? 'OpenRouter did not accept the stored key. Connect a different Management key to see members.'
+              : 'Connect an OpenRouter Management key to see the members of the organization it belongs to.'
+          }
           action={<Button label="Connect a key" block onPress={() => router.push('/connect')} />}
         />
       </Screen>
@@ -330,8 +354,8 @@ export default function MembersScreen() {
   // to introduce. Over the personal-account empty state it would merely
   // repeat that state in other words, and over an error it would sit above a
   // failure it cannot explain.
-  const showIntro = query.isPending || (query.isSuccess && members.length > 0);
-  const showHeaderStats = query.isSuccess && members.length > 0;
+  const showIntro = query.isPending || members.length > 0;
+  const showHeaderStats = members.length > 0;
 
   const listHeader = (
     <View style={styles.header}>
@@ -360,9 +384,13 @@ export default function MembersScreen() {
               />
             </View>
 
-            <Text variant="micro" tone="tertiary" style={{ marginTop: theme.spacing.lg }}>
-              {formatLastUpdated(query.dataUpdatedAt)}
-            </Text>
+            <View style={{ marginTop: theme.spacing.lg }}>
+              <FreshnessNote
+                timestamp={query.dataUpdatedAt || null}
+                suffix=""
+                error={apiError && members.length > 0 ? apiError : null}
+              />
+            </View>
           </Surface>
 
           {hasShortfall && totalCount !== null ? (
@@ -402,7 +430,7 @@ export default function MembersScreen() {
   ) : needle && visibleMembers.length === 0 ? (
     <EmptyState
       compact
-      title={`No members match “${search.trim()}”`}
+      title={`No members match “${deferredSearch.trim()}”`}
       body="Search checks the name each member is listed under and their email address."
       action={<Button label="Clear search" variant="secondary" onPress={() => setSearch('')} />}
     />

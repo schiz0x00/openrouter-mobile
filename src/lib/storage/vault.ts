@@ -242,6 +242,10 @@ function parseStoredProfile(raw: unknown): CredentialProfile | null {
  * against itself. `persistProfile` is the queued public form.
  */
 async function writeProfileToStorage(profile: CredentialProfile): Promise<void> {
+  // Web: AsyncStorage is localStorage. The profile (redacted label revealing
+  // first/last 4 chars, tier, userId) must not persist there indefinitely —
+  // the memory mirror serves the session instead (item 48).
+  if (isWeb) return;
   try {
     await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)));
   } catch {
@@ -388,6 +392,14 @@ export async function loadCredential(): Promise<string | null> {
  * validation (see `parseStoredProfile`) is dropped and cleared rather than
  * trusted, forcing the caller back to a full re-verify.
  */
+export async function removeStoredProfileBestEffort(): Promise<void> {
+  try {
+    await AsyncStorage.removeItem(PROFILE_KEY);
+  } catch {
+    /* best-effort legacy cleanup */
+  }
+}
+
 export async function loadProfile(): Promise<CredentialProfile | null> {
   for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
     if (appliedGeneration < requestedGeneration) {
@@ -396,6 +408,11 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
       continue;
     }
     if (memoryProfile) return memoryProfile;
+    if (isWeb) {
+      // Skip the cold read on web and sweep any legacy orphan.
+      await removeStoredProfileBestEffort();
+      return null;
+    }
     const generation = requestedGeneration;
     let raw: string | null;
     try {

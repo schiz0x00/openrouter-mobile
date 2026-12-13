@@ -99,15 +99,15 @@ const DEFAULT_TIMEOUT_MS = 20_000;
 const BASE_BACKOFF_MS = 400;
 
 /**
- * The largest response body this client will buffer, by its declared
- * `Content-Length`. The model catalog is legitimately ~1MB and generation
- * content can be larger, so the cap sits well above both at 16MB — it exists
- * to stop a pathological or error-page body (a CDN HTML page, a decompression
- * surprise) being buffered whole into memory on a low-end target before any
- * schema sees it. Asked only of the header, when present: no streaming cap is
- * assumed, because `ReadableStream` reader support is not verified on every
- * Hermes target. Overflow is a `parse` failure — the response is not a shape
- * this app can use.
+ * The largest response body this client will buffer. The model catalog is
+ * legitimately ~1MB and generation content can be larger, so the cap sits
+ * well above both at 16MB — it exists to stop a pathological or error-page
+ * body being buffered whole into memory on a low-end target before any
+ * schema sees it. Enforced two ways: a declared `Content-Length` pre-check,
+ * then a streaming byte count in `parseBody` when `getReader()` exists;
+ * where it does not, the fallback `text()` read is length-checked before
+ * `JSON.parse` (peak buffering is not bounded on that path — the deadline
+ * still bounds time). Overflow is a `parse` failure.
  */
 const MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
 /** Jitter so a burst of parallel queries does not retry in lockstep. */
@@ -215,8 +215,49 @@ function cancelled(): ApiError {
   return new ApiError({ kind: 'cancelled', message: 'The request was cancelled.' });
 }
 
+function bodyTooLarge(): ApiError {
+  return new ApiError({
+    kind: 'parse',
+    message: 'OpenRouter returned a response this app could not read.',
+    remedy: 'This usually means the API changed. Update the app.',
+  });
+}
+
 async function parseBody(response: Response): Promise<unknown> {
-  const text = await response.text();
+  let text: string;
+  const reader = (response.body as ReadableStream<unknown> | null)?.getReader?.();
+  if (reader) {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const bytes = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
+      total += bytes.byteLength;
+      if (total > MAX_RESPONSE_BODY_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* already gone */
+        }
+        throw bodyTooLarge();
+      }
+      chunks.push(bytes);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    text = new TextDecoder().decode(merged);
+  } else {
+    text = await response.text();
+    const byteLength =
+      typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(text).byteLength : text.length;
+    if (byteLength > MAX_RESPONSE_BODY_BYTES) throw bodyTooLarge();
+  }
   if (!text) return null;
   try {
     return JSON.parse(text) as unknown;
@@ -474,11 +515,9 @@ export async function attempt(
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
-    // Declared-size pre-check, inside the deadline and before any buffering:
-    // a body far above anything this API legitimately returns is refused as
-    // unreadable rather than read whole into memory. Only the header is
-    // trusted, and only when it is present and numeric — an absent or
-    // malformed length simply proceeds to the bounded body read below.
+    // Declared-size pre-check, inside the deadline and before any buffering.
+    // parseBody then enforces the same cap on the actual payload (streaming
+    // when a reader exists, post-read length check on the text() fallback).
     const contentLength = Number(response.headers.get('content-length'));
     if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BODY_BYTES) {
       throw new ApiError({

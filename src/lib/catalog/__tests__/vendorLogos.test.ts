@@ -64,9 +64,12 @@ describe('buildProviderIconMap', () => {
 
   it('lets a lab the table does not know resolve from the live list', () => {
     expect(vendorLogoUrl('new-lab', icons)).toBe('https://openrouter.ai/images/icons/NewLab.svg');
-    const [proxied, direct] = vendorLogoCandidates('remote-lab', icons);
-    expect(proxied).toContain('/image-proxy?url=');
-    expect(direct).toMatch(/^https:\/\/t0\.gstatic\.com/);
+    const candidates = vendorLogoCandidates('remote-lab', icons);
+    // External icon URLs are proxied-only now (item 51): the raw third-party
+    // URL is never fetched directly, so no device IP leaks to that host.
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toContain('/image-proxy?url=');
+    expect(candidates[0]).not.toMatch(/^https:\/\/t0\.gstatic\.com/);
   });
 
   it('memoizes the build behind the providers array identity', () => {

@@ -20,7 +20,7 @@
  */
 
 import React, { useMemo, useRef, type ReactNode } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { I18nManager, Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -101,9 +101,6 @@ export interface RankedBarsProps {
 
 const BAR_HEIGHT = 8;
 
-/** Enough rows to name the shape of the chart without reciting a paragraph. */
-const SUMMARY_ROWS = 3;
-
 /**
  * Fixed width of the right-hand value column. A fixed, tabular, right-aligned
  * column (value on the first line, its detail under it) means the label's
@@ -174,7 +171,7 @@ export function RankedBars({
     if (rows.length === 0) {
       return accessibilityLabel ? `${accessibilityLabel}: no data to rank` : 'No data to rank';
     }
-    const head = rows.slice(0, SUMMARY_ROWS).map((item) => {
+    const head = rows.map((item) => {
       const detail = visibleDetail(item, formatDetail);
       return `${item.label} ${formatValue(item.value)}${detail ? ` (${detail})` : ''}`;
     });
@@ -295,7 +292,9 @@ function RankedBar({
     progress.value = withTiming(ratio, { duration: 420, easing: easeOut(theme) });
   }, [ratio, index, animate, progress, theme]);
 
-  const fillStyle = useAnimatedStyle(() => ({ width: `${progress.value * 100}%` }));
+  const fillStyle = useAnimatedStyle(() => ({
+    transform: [{ scaleX: progress.value }],
+  }));
 
   const detail = visibleDetail(item, formatDetail);
 
@@ -344,7 +343,11 @@ function RankedBar({
             <AnimatedView
               style={[
                 styles.fill,
-                { backgroundColor: color, borderRadius: BAR_HEIGHT / 2 },
+                {
+                  backgroundColor: color,
+                  borderRadius: BAR_HEIGHT / 2,
+                  transformOrigin: I18nManager.isRTL ? 'right center' : 'left center',
+                },
                 fillStyle,
               ]}
             />
@@ -367,7 +370,13 @@ function RankedBar({
       // 32pt of content padded to the 44pt touch/accessibility minimum the
       // house rules set. Padding rather than `hitSlop` because hitSlop enlarges
       // the touch area but not the frame a screen reader announces.
-      style={({ pressed }) => [styles.tappable, pressed ? styles.pressed : null]}
+      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+        styles.tappable,
+        pressed ? styles.pressed : null,
+        focused
+          ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
+          : null,
+      ]}
     >
       {content}
     </Pressable>
@@ -387,7 +396,7 @@ const styles = StyleSheet.create({
   detail: { textAlign: 'right' },
   chevronSlot: { marginLeft: 4, height: 18, justifyContent: 'center', flexShrink: 0 },
   track: { height: BAR_HEIGHT, width: '100%', overflow: 'hidden' },
-  fill: { height: BAR_HEIGHT },
+  fill: { height: BAR_HEIGHT, width: '100%' },
   // 32pt of content (18pt caption line + 6pt margin + 8pt bar) plus 6pt above
   // and below is exactly the 44pt floor.
   tappable: { paddingVertical: 6, justifyContent: 'center' },

@@ -38,7 +38,7 @@ const OPENROUTER_ORIGIN = 'https://openrouter.ai';
 const HOSTED_ICONS = `${OPENROUTER_ORIGIN}/images/icons`;
 const IMAGE_PROXY = `${FRONTEND_BASE_URL}/image-proxy?url=`;
 const FAVICON_SERVICE =
-  'https://t0.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&size=256&url=';
+  'https://t0.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&size=128&url=';
 
 /**
  * Sent with every logo request. The proxy answers 403 to OkHttp's default
@@ -200,9 +200,28 @@ function directFavicon(siteUrl: string): string {
  * image the site loads through its proxy, so it is proxied here too.
  */
 function candidatesForIconUrl(url: string): string[] {
-  if (url.startsWith('/')) return [`${OPENROUTER_ORIGIN}${url}`];
-  if (url.startsWith(OPENROUTER_ORIGIN)) return [url];
-  return [`${IMAGE_PROXY}${encodeURIComponent(url)}`, url];
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim(), OPENROUTER_ORIGIN);
+  } catch {
+    return [];
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return [];
+  if (parsed.username || parsed.password) return [];
+  const isFirstParty =
+    parsed.protocol === 'https:' &&
+    parsed.hostname === 'openrouter.ai' &&
+    (parsed.port === '' || parsed.port === '443');
+  if (isFirstParty) {
+    // Server faviconV2 URLs may carry size=256; rewrite to 128 on that host.
+    if (parsed.hostname === 'openrouter.ai') return [parsed.href];
+    return [parsed.href];
+  }
+  // Shrink a gstatic faviconV2 size param before proxying (item 49 completeness).
+  if (parsed.hostname === 't0.gstatic.com' && parsed.pathname.includes('faviconV2')) {
+    parsed.searchParams.set('size', '128');
+  }
+  return [`${IMAGE_PROXY}${encodeURIComponent(parsed.href)}`];
 }
 
 function candidatesForSource(source: LogoSource): string[] {

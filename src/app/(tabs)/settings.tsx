@@ -25,11 +25,12 @@
  * essays around them instead of blending into one grey wall.
  */
 
+import { openExternal } from '../../lib/external';
 import { useQueryClient } from '@tanstack/react-query';
 import Constants from 'expo-constants';
 import { router } from 'expo-router';
 import React, { useCallback, useState } from 'react';
-import { Linking, Platform, View } from 'react-native';
+import { Platform, View } from 'react-native';
 
 import {
   Button,
@@ -175,6 +176,7 @@ export default function SettingsScreen() {
   const queryClient = useQueryClient();
 
   const status = useCredentialStore((s) => s.status);
+  const hydrated = useCredentialStore((s) => s.hydrated);
   const profile = useCredentialStore((s) => s.profile);
   const lastVerifiedAt = useCredentialStore((s) => s.lastVerifiedAt);
   const storeError = useCredentialStore((s) => s.error);
@@ -342,7 +344,7 @@ export default function SettingsScreen() {
       <Section gap={theme.spacing.md}>
         <SectionHeader title="ACCOUNT" />
 
-        {status === 'disconnected' ? (
+        {status === 'disconnected' && hydrated ? (
           <NoKeyState
             headline="No key connected"
             copy="Paste an OpenRouter API key to see usage, and — with a Management key — your balance, activity and analytics."
@@ -373,7 +375,7 @@ export default function SettingsScreen() {
           </View>
         ) : null}
 
-        {status === 'checking' && !profile ? (
+        {((status === 'checking' && !profile) || !hydrated) && !storeError ? (
           <Surface padding={theme.spacing.lg}>
             <SkeletonPulse>
               <Skeleton width={180} height={15} />
@@ -381,6 +383,10 @@ export default function SettingsScreen() {
               <Skeleton width="55%" height={11} style={{ marginTop: theme.spacing.sm }} />
             </SkeletonPulse>
           </Surface>
+        ) : null}
+
+        {status === 'checking' && !profile && storeError ? (
+          <ErrorState error={storeError} onRetry={() => void verify()} compact />
         ) : null}
 
         {profile ? (
@@ -771,7 +777,7 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                void Linking.openURL(PRIVACY_SETTINGS_URL);
+                openExternal(PRIVACY_SETTINGS_URL);
               }}
               accessibilityHint="Opens openrouter.ai in your browser, where logging and privacy are managed"
             />
@@ -781,7 +787,7 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                void Linking.openURL(NOTIFICATIONS_URL);
+                openExternal(NOTIFICATIONS_URL);
               }}
               accessibilityHint="Opens openrouter.ai in your browser, where credit and key alerts are configured"
             />
@@ -791,7 +797,7 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                void Linking.openURL(CREDITS_URL);
+                openExternal(CREDITS_URL);
               }}
               accessibilityHint="Opens openrouter.ai in your browser; this app has no purchase flow"
             />
@@ -826,20 +832,29 @@ export default function SettingsScreen() {
       <Section gap={theme.spacing.md}>
         <SectionHeader title="SECURITY" />
         <Surface padding={theme.spacing.lg}>
-          <StorageFacts />
+          {profile ? (
+            <>
+              <StorageFacts />
 
-          <View
-            style={{
-              height: theme.hairline,
-              backgroundColor: theme.colors.separator,
-              marginVertical: theme.spacing.md,
-            }}
-          />
+              <View
+                style={{
+                  height: theme.hairline,
+                  backgroundColor: theme.colors.separator,
+                  marginVertical: theme.spacing.md,
+                }}
+              />
 
-          <SecurityFact
-            title="The key is on this device"
-            body="Anyone with an unlocked device can read it. The keychain helps; it isn't a boundary."
-          />
+              <SecurityFact
+                title="The key is on this device"
+                body="Anyone with an unlocked device can read it. The keychain helps; it isn't a boundary."
+              />
+            </>
+          ) : (
+            <Text variant="caption" tone="secondary">
+              Once you connect a key, it is stored on this device — in the platform keychain where
+              available, never in app storage or logs.
+            </Text>
+          )}
           <SecurityFact title="Uninstalling is not a revoke" body={UNINSTALL_NOTE_SHORT} />
           <SecurityFact
             title="A Management key is account-admin access"
@@ -875,7 +890,7 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                void Linking.openURL(KEYS_URL);
+                openExternal(KEYS_URL);
               }}
               accessibilityHint="Opens openrouter.ai in your browser"
             />
@@ -885,7 +900,7 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                void Linking.openURL(MANAGEMENT_KEYS_URL);
+                openExternal(MANAGEMENT_KEYS_URL);
               }}
               accessibilityHint="Opens openrouter.ai in your browser"
             />
@@ -894,26 +909,28 @@ export default function SettingsScreen() {
       </Section>
 
       {/* ----------------------------------------------------- disconnect -- */}
-      <Section gap={theme.spacing.md}>
-        <SectionHeader title="DISCONNECT" />
-        <Surface padding={theme.spacing.lg}>
-          <Text variant="callout" tone="secondary">
-            Removes the key from this device only. It doesn&apos;t revoke the key at OpenRouter.
-          </Text>
-          <Button
-            label="Disconnect"
-            variant="destructive"
-            onPress={() => {
-              void haptics.warning();
-              setConfirmingDisconnect(true);
-            }}
-            disabled={!profile}
-            block
-            style={{ marginTop: theme.spacing.lg }}
-            accessibilityHint="Asks for confirmation before removing the stored key"
-          />
-        </Surface>
-      </Section>
+      {profile ? (
+        <Section gap={theme.spacing.md}>
+          <SectionHeader title="DISCONNECT" />
+          <Surface padding={theme.spacing.lg}>
+            <Text variant="callout" tone="secondary">
+              Removes the key from this device only. It doesn&apos;t revoke the key at OpenRouter.
+            </Text>
+            <Button
+              label="Disconnect"
+              variant="destructive"
+              onPress={() => {
+                void haptics.warning();
+                setConfirmingDisconnect(true);
+              }}
+              disabled={!profile}
+              block
+              style={{ marginTop: theme.spacing.lg }}
+              accessibilityHint="Asks for confirmation before removing the stored key"
+            />
+          </Surface>
+        </Section>
+      ) : null}
 
       {/* ------------------------------------------------------- privacy -- */}
       {/*
@@ -935,7 +952,9 @@ export default function SettingsScreen() {
         <Surface padding={theme.spacing.lg}>
           <Text variant="bodyStrong">Delete all local data</Text>
           <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
-            Removes the stored key, saved settings, and cached account data from this device.
+            {profile
+              ? 'Removes the stored key, saved settings, and cached account data from this device.'
+              : 'Removes saved settings and cached data from this device. Once you connect a key, it will be removed too.'}
           </Text>
 
           <View
@@ -950,7 +969,9 @@ export default function SettingsScreen() {
             What this cannot delete
           </Text>
           <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xxs }}>
-            Your account and the key itself stay at OpenRouter until you revoke the key there.
+            {profile
+              ? 'Your account and the key itself stay at OpenRouter until you revoke the key there.'
+              : 'Your account stays at OpenRouter; delete-all here only removes what this device stored.'}
           </Text>
           <Disclosure style={{ marginTop: theme.spacing.xs }}>
             <Text variant="caption" tone="tertiary">
@@ -965,7 +986,7 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                void Linking.openURL(KEYS_URL);
+                openExternal(KEYS_URL);
               }}
               accessibilityHint="Opens openrouter.ai in your browser so you can delete the key"
             />
@@ -1049,7 +1070,7 @@ export default function SettingsScreen() {
                 external
                 inset
                 onPress={() => {
-                  void Linking.openURL(PRIVACY_POLICY_URL);
+                  openExternal(PRIVACY_POLICY_URL);
                 }}
                 accessibilityHint="Opens the full privacy policy in your browser"
               />
@@ -1059,7 +1080,7 @@ export default function SettingsScreen() {
                 external
                 inset
                 onPress={() => {
-                  void Linking.openURL(TERMS_OF_SERVICE_URL);
+                  openExternal(TERMS_OF_SERVICE_URL);
                 }}
                 accessibilityHint="Opens the full terms of service in your browser"
               />
@@ -1131,11 +1152,16 @@ export default function SettingsScreen() {
           </Text>
           <Disclosure title="What your key can do" style={{ marginTop: theme.spacing.xs }}>
             <Text variant="caption" tone="tertiary">
-              This table describes the credential you connected, not the screens in this app. Two
-              rows are properties of the key alone: it can run completions, which this app has no
-              screen for, and OpenRouter may add capabilities this build does not know about.
-              Everything the app does show comes from OpenRouter&apos;s public API — no estimates,
-              no scraped dashboards, no invented screens.
+              This table describes the credential you connected, not the screens in this app.
+              Outside the list above sits a property of the key alone:{' '}
+              {tier === null
+                ? 'a regular inference key can run completions, which this app has no screen for'
+                : can(tier, 'completions.send')
+                  ? 'it can run completions, which this app has no screen for'
+                  : 'it cannot run completions — OpenRouter rejects a Management key on /chat/completions'}
+              ; OpenRouter may also add capabilities this build does not know about. Everything the
+              app does show comes from OpenRouter&apos;s public API — no estimates, no scraped
+              dashboards, no invented screens.
             </Text>
 
             <FactList
@@ -1160,7 +1186,7 @@ export default function SettingsScreen() {
             label="Open openrouter.ai"
             variant="secondary"
             onPress={() => {
-              void Linking.openURL('https://openrouter.ai');
+              openExternal('https://openrouter.ai');
             }}
             block
             style={{ marginTop: theme.spacing.lg }}

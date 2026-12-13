@@ -364,12 +364,20 @@ describe('effective touch targets', () => {
 });
 
 describe('ProgressMeter with no cap', () => {
-  it('renders no track at a null cap', async () => {
+  it('renders no track and a dash at an unmeasured null cap (never "No limit")', async () => {
     const result = await renderScreen(
       <ProgressMeter value={null} caption="$0 of a $50 cap" accessibilityLabel="Spend cap" />
     );
     expect(result.queryByTestId('progress-track')).toBeNull();
     expect(result.queryByRole('progressbar')).toBeNull();
+    expect(result.getByText('—')).toBeTruthy();
+    expect(result.queryByText('No limit')).toBeNull();
+    expect(result.getByLabelText('Spend cap: unavailable')).toBeTruthy();
+  });
+
+  it('renders "No limit" only when noLimit asserts there is no cap', async () => {
+    const result = await renderScreen(<ProgressMeter value={null} caption="Spend cap" noLimit />);
+    expect(result.queryByTestId('progress-track')).toBeNull();
     expect(result.getByText('No limit')).toBeTruthy();
     expect(result.getByLabelText('Spend cap: No limit')).toBeTruthy();
   });

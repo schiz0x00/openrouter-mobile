@@ -314,7 +314,7 @@ export function TimeSeriesChart({
         .activeOffsetX([-8, 8])
         .failOffsetY([-8, 8])
         .onBegin((e) => {
-          scrubActive.value = withTiming(1, { duration: 120 });
+          scrubActive.value = withTiming(1, { duration: reduceMotion ? 0 : 120 });
           scrubX.value = e.x;
           // Bridge the nearest bucket *now*, so a stationary press-and-hold
           // (or tap) inspects its bucket while touching, not only after
@@ -357,9 +357,13 @@ export function TimeSeriesChart({
           // to the "N days / peak X" summary while the crosshair was still
           // visible, and never clearing it left the readout pinned to one
           // bucket for the rest of the screen's life, crosshair invisible.
-          scrubActive.value = withTiming(0, { duration: SCRUB_FADE_MS }, (finished) => {
-            if (finished) scheduleOnRN(setScrubIndex, null);
-          });
+          scrubActive.value = withTiming(
+            0,
+            { duration: reduceMotion ? 0 : SCRUB_FADE_MS },
+            (finished) => {
+              if (finished) scheduleOnRN(setScrubIndex, null);
+            }
+          );
         }),
     // The shared values are deliberately absent from the dependency list. A
     // `useSharedValue` is a stable ref for the life of the component, and
@@ -429,7 +433,7 @@ export function TimeSeriesChart({
     // writes carry the suppression the pan's writes never needed.
     /* eslint-disable react-hooks/immutability */
     if (x !== undefined) scrubX.value = x;
-    scrubActive.value = withTiming(1, { duration: 120 });
+    scrubActive.value = withTiming(1, { duration: reduceMotion ? 0 : 120 });
     /* eslint-enable react-hooks/immutability */
     setScrubIndex(clamped);
     const ts = effTimestamps[clamped];
@@ -439,9 +443,11 @@ export function TimeSeriesChart({
     }
   };
 
+  const clampedScrubIndex =
+    scrubIndex == null ? null : Math.max(0, Math.min(Math.max(0, n - 1), scrubIndex));
   const stepBucket = (delta: number) => {
     if (n === 0) return;
-    const current = scrubIndex ?? peakIndex;
+    const current = clampedScrubIndex ?? peakIndex;
     selectBucket(current + delta);
   };
 
@@ -494,7 +500,7 @@ export function TimeSeriesChart({
           onKeyDown: onPlotKeyDown,
           'aria-valuemin': 0,
           'aria-valuemax': Math.max(0, n - 1),
-          'aria-valuenow': scrubIndex ?? peakIndex,
+          'aria-valuenow': clampedScrubIndex ?? peakIndex,
         } as unknown as ViewProps)
       : undefined;
 
@@ -531,7 +537,7 @@ export function TimeSeriesChart({
 
   /* ------------------------------------------------------------- render -- */
 
-  const activeIndex = scrubIndex;
+  const activeIndex = clampedScrubIndex;
   const activeTimestamp = activeIndex !== null ? effTimestamps[activeIndex] : undefined;
   const activeValue = activeIndex !== null ? effValues[activeIndex] : undefined;
   const nowIndex = Math.max(0, Math.min(Math.max(0, n - 1), activeIndex ?? peakIndex));

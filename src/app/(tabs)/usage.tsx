@@ -52,7 +52,7 @@ import {
   Text,
 } from '../../components/ui';
 
-import { toApiError } from '../../lib/api/errors';
+import { ApiError, toApiError } from '../../lib/api/errors';
 import { adaptRows, DIMENSIONS } from '../../lib/analytics/rows';
 import {
   buildRanked,
@@ -84,9 +84,15 @@ import {
   useNowBucket,
   useProviderIcons,
 } from '../../hooks/queries';
-import { useTabWarm } from '../../hooks/useTabWarm';
+import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import { useAnalyticsRangeStore } from '../../state/analyticsRange';
-import { useCan, useCredentialTier, useIsConnected } from '../../state/credential';
+import {
+  useCan,
+  useCredentialPending,
+  useCredentialStore,
+  useCredentialTier,
+  useIsConnected,
+} from '../../state/credential';
 import { useTheme } from '../../theme/ThemeProvider';
 
 /* ------------------------------------------------------------- vocabulary -- */
@@ -227,6 +233,24 @@ function vendorOfModel(id: string): string {
  * percent segment in the same case; omitting it here keeps the caller's
  * intent — and the accessibility summary built from it — honest too.
  */
+/**
+ * Zero-spend re-valuation for the bars only (never the donut/modelItems):
+ * when spend has no share, the primary column becomes tokens (models /
+ * providers) or requests (keys), falling back to requests when tokens are
+ * also all zero. Returns the metric name for titles/formatters.
+ */
+function revalueZeroSpend(
+  bars: readonly RankedItem[],
+  primary: 'tokens' | 'requestCount'
+): { items: RankedItem[]; metric: 'tokens' | 'requests' | null } {
+  if (bars.length === 0 || bars[0]?.hasShare !== false) return { items: [...bars], metric: null };
+  const primaryTotal = bars.reduce((s, i) => s + i[primary], 0);
+  const metric: 'tokens' | 'requests' =
+    primary === 'requestCount' || primaryTotal <= 0 ? 'requests' : 'tokens';
+  const items = bars.map((i) => ({ ...i, value: metric === 'tokens' ? i.tokens : i.requestCount }));
+  return { items, metric };
+}
+
 function rankedDetail(item: RankedItem, secondary: string | undefined): string | undefined {
   const parts = [item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined, secondary];
   const kept = parts.filter((part): part is string => part !== undefined && part.length > 0);
@@ -241,12 +265,15 @@ export default function UsageScreen() {
 
   const tier = useCredentialTier();
   const connected = useIsConnected();
+  const credentialPending = useCredentialPending();
+  const credentialStatus = useCredentialStore((s) => s.status);
   const canQuery = useCan('analytics.query');
   // Blurred at launch, so its five requests wait for the Overview's; see
   // `useTabWarm`. Only the *requests* wait: the gate below still renders
   // from the capability alone, so a tab opened early shows its skeletons and
   // never a wrong state.
   const warm = useTabWarm();
+  const online = useIsOnline();
   const queriesEnabled = canQuery && connected && warm;
 
   // The Usage window is the shared per-tab store's `usage` scope (seeded
@@ -539,16 +566,20 @@ export default function UsageScreen() {
     [keyRows, columns.spend]
   );
 
+  const modelDisplay = useMemo(() => revalueZeroSpend(modelBars, 'tokens'), [modelBars]);
+  const providerDisplay = useMemo(() => revalueZeroSpend(providerBars, 'tokens'), [providerBars]);
+  const keyDisplay = useMemo(() => revalueZeroSpend(keyBars, 'requestCount'), [keyBars]);
+
   // Section titles name the ordering metric whenever spend cannot: a header
   // that still says only "Spend by model" over eight $0.00 rows claims an
   // order the rows do not have.
   const modelSectionTitle =
     modelBars[0]?.hasShare === false
-      ? 'Spend by model — all $0, ranked by tokens'
+      ? `Spend by model — all $0, ranked by ${modelDisplay.metric ?? 'tokens'}`
       : 'Spend by model';
   const providerSectionTitle =
     providerBars[0]?.hasShare === false
-      ? 'Spend by provider — all $0, ranked by tokens'
+      ? `Spend by provider — all $0, ranked by ${providerDisplay.metric ?? 'tokens'}`
       : 'Spend by provider';
   const keySectionTitle =
     keyBars[0]?.hasShare === false
@@ -614,6 +645,17 @@ export default function UsageScreen() {
     !anySectionData && erroredSections.length >= 3 && erroredSections[0]?.error
       ? toApiError(erroredSections[0].error)
       : null;
+
+  /**
+   * Offline first load: every section is still pending with nothing cached,
+   * and the reads are paused (or the device reports no connection at all).
+   * Paused queries never error, so without this the screen would hold its
+   * section skeletons indefinitely — the `totalFailureError` branch only
+   * counts failures. Same treatment Overview, Models and Keys already have.
+   */
+  const offlinePending =
+    !anySectionData &&
+    sectionQueries.every((query) => query.isPending && (query.fetchStatus === 'paused' || !online));
 
   /* ------------------------------------------------------------ headline -- */
 
@@ -721,13 +763,27 @@ export default function UsageScreen() {
 
   /* ------------------------------------------------------------- render -- */
 
+  if (!connected && credentialPending) {
+    return (
+      <Screen testID="usage-screen">
+        <ScreenTitle title="Usage" />
+        <SkeletonList rows={4} />
+      </Screen>
+    );
+  }
   if (!connected) {
     return (
       <Screen testID="usage-screen">
         <ScreenTitle title="Usage" />
         <NoKeyState
-          headline="No account connected"
-          copy="Usage analytics are read against an OpenRouter credential. Connect a key to see spend, requests and tokens."
+          headline={
+            credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'
+          }
+          copy={
+            credentialStatus === 'invalid'
+              ? 'OpenRouter did not accept the stored key. Connect a different key to see usage.'
+              : 'Usage analytics are read against an OpenRouter credential. Connect a key to see spend, requests and tokens.'
+          }
           primaryAction={
             <Button label="Connect a key" block onPress={() => router.push('/connect')} />
           }
@@ -776,7 +832,12 @@ export default function UsageScreen() {
         />
       ) : null}
 
-      {totalFailureError ? (
+      {offlinePending ? (
+        <ErrorState
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={refresh}
+        />
+      ) : totalFailureError ? (
         <ErrorState error={totalFailureError} onRetry={refresh} />
       ) : (
         <>
@@ -872,6 +933,21 @@ export default function UsageScreen() {
                   metricColumn.length === 0
                     ? 'This account does not report this metric, so there is nothing to plot. The other metrics are unaffected.'
                     : `This account reported no ${def.label.toLowerCase()} in this range. That is a measurement, not a zero.`
+                }
+              />
+            ) : metric === 'spend' && seriesSummary.spendFree && columns.requests.length > 0 ? (
+              <EmptyState
+                compact
+                icon="usage"
+                title="All requests free in this window"
+                body="Spend is legitimately $0 — every request in this range was free. Switch to Requests to see the traffic."
+                action={
+                  <Button
+                    label="Show requests"
+                    variant="secondary"
+                    size="sm"
+                    onPress={() => setMetric('requests')}
+                  />
                 }
               />
             ) : !hasData ? (
@@ -1020,15 +1096,27 @@ export default function UsageScreen() {
                 />
               ) : (
                 <RankedBars
-                  items={modelBars}
+                  items={modelDisplay.items}
                   maxRows={BAR_LIMIT + 1}
                   accessibilityLabel={modelSectionTitle}
-                  formatValue={(v) => formatMoney(v)}
-                  formatDetail={(item) =>
-                    rankedDetail(
-                      item,
-                      item.tokens > 0 ? `${formatTokens(item.tokens)} tok` : undefined
-                    )
+                  formatValue={
+                    modelDisplay.metric === 'tokens'
+                      ? (v) => formatTokens(v)
+                      : modelDisplay.metric === 'requests'
+                        ? (v) => formatInteger(v)
+                        : (v) => formatMoney(v)
+                  }
+                  formatDetail={
+                    modelDisplay.metric
+                      ? (item) =>
+                          item.requestCount > 0
+                            ? `${formatInteger(item.requestCount)} req`
+                            : undefined
+                      : (item) =>
+                          rankedDetail(
+                            item,
+                            item.tokens > 0 ? `${formatTokens(item.tokens)} tok` : undefined
+                          )
                   }
                   leading={(item) =>
                     item.key === '__other__' ? (
@@ -1078,15 +1166,27 @@ export default function UsageScreen() {
                   />
                 ) : (
                   <RankedBars
-                    items={providerBars}
+                    items={providerDisplay.items}
                     maxRows={BAR_LIMIT + 1}
                     accessibilityLabel={providerSectionTitle}
-                    formatValue={(v) => formatMoney(v)}
-                    formatDetail={(item) =>
-                      rankedDetail(
-                        item,
-                        item.tokens > 0 ? `${formatTokens(item.tokens)} tok` : undefined
-                      )
+                    formatValue={
+                      providerDisplay.metric === 'tokens'
+                        ? (v) => formatTokens(v)
+                        : providerDisplay.metric === 'requests'
+                          ? (v) => formatInteger(v)
+                          : (v) => formatMoney(v)
+                    }
+                    formatDetail={
+                      providerDisplay.metric
+                        ? (item) =>
+                            item.requestCount > 0
+                              ? `${formatInteger(item.requestCount)} req`
+                              : undefined
+                        : (item) =>
+                            rankedDetail(
+                              item,
+                              item.tokens > 0 ? `${formatTokens(item.tokens)} tok` : undefined
+                            )
                     }
                   />
                 )
@@ -1129,17 +1229,22 @@ export default function UsageScreen() {
               ) : (
                 <>
                   <RankedBars
-                    items={keyBars}
+                    items={keyDisplay.items}
                     maxRows={BAR_LIMIT + 1}
                     accessibilityLabel={keySectionTitle}
-                    formatValue={(v) => formatMoney(v)}
-                    formatDetail={(item) =>
-                      rankedDetail(
-                        item,
-                        item.requestCount > 0
-                          ? `${formatInteger(item.requestCount)} req`
-                          : undefined
-                      )
+                    formatValue={
+                      keyDisplay.metric ? (v) => formatInteger(v) : (v) => formatMoney(v)
+                    }
+                    formatDetail={
+                      keyDisplay.metric
+                        ? () => undefined
+                        : (item) =>
+                            rankedDetail(
+                              item,
+                              item.requestCount > 0
+                                ? `${formatInteger(item.requestCount)} req`
+                                : undefined
+                            )
                     }
                   />
                   <Text variant="caption" tone="tertiary">

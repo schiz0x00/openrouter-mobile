@@ -66,6 +66,9 @@ describe('formatMoney', () => {
     expect(formatExact(0.0000042)).toBe('$0.0000042');
     expect(formatExact(0.0042)).toBe('$0.0042');
     expect(formatExact(0.5)).toBe('$0.5000');
+    // Above $1,000 the exact figure is genuinely non-compact, never $12.35K.
+    expect(formatExact(12345.67)).toBe('$12,345.67');
+    expect(formatExact(1284.3917)).toBe('$1,284.39');
     // Not `toFixed`-able: below 5e-13 it returns "0", which is the exact
     // failure mode the sub-cent branch exists to prevent. An exponent still
     // names the magnitude, which zero does not.

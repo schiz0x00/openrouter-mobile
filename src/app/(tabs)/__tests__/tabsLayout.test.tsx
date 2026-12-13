@@ -4,9 +4,12 @@
  * Native: all five labels present with Android's label visibility pinned to
  * `labeled` (the SDK 57 name for Material's all-labels mode — `auto` shows
  * only the selected label at five tabs, so mixed presence shipped by
- * default), the indicator on the dedicated `tabIndicatorActive` token, the
- * inactive tint on `tabIconInactive`, and the Models cube verified on both
- * platforms (`cube.fill` SF / `box` Material).
+ * default) — except above the charts' 1.3x font-scale cap, where Android
+ * falls back to `selected` so enlarged labels fit their widened active slot
+ * instead of ellipsizing (iOS stays `labeled` at every scale). The indicator
+ * sits on the dedicated `tabIndicatorActive` token, the inactive tint on
+ * `tabIconInactive`, and the Models cube is verified on both platforms
+ * (`cube.fill` SF / `box` Material).
  *
  * Web: all five pill labels render, every pill meets the 44pt touch minimum
  * in its rendered style, and the active pill rests on `accentSubtle`. The
@@ -24,7 +27,7 @@
 
 import { screen } from '@testing-library/react-native';
 import React from 'react';
-import { StyleSheet } from 'react-native';
+import { PixelRatio, Platform, StyleSheet } from 'react-native';
 
 /* eslint-disable import/no-duplicates -- native and web are platform variants of one route file */
 import TabsLayout from '../_layout';
@@ -141,19 +144,41 @@ function flatStyleOf(style: unknown): Record<string, unknown> {
 
 const TAB_LABELS = ['Overview', 'Usage', 'Models', 'Keys', 'Settings'] as const;
 
+const originalOS = Platform.OS;
+
+function setPlatformOS(os: string) {
+  Object.defineProperty(Platform, 'OS', { value: os, configurable: true });
+}
+
+/** Pins the system font scale the layout reads, as DonutChart.test.tsx does. */
+function mockFontScale(scale: number) {
+  return jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(scale);
+}
+
 describe('native tab layout', () => {
   beforeEach(() => {
     capture().nativeIcons.length = 0;
     capturedTheme = null;
   });
 
+  afterEach(() => {
+    setPlatformOS(originalOS);
+  });
+
   it('shows all five labels, pins Android visibility to labeled, and tints from the tab tokens', async () => {
-    await renderScreen(
-      <>
-        <ThemeProbe />
-        <TabsLayout />
-      </>
-    );
+    // At a normal font scale Android keeps every label on screen.
+    setPlatformOS('android');
+    const spy = mockFontScale(1);
+    try {
+      await renderScreen(
+        <>
+          <ThemeProbe />
+          <TabsLayout />
+        </>
+      );
+    } finally {
+      spy.mockRestore();
+    }
 
     for (const label of TAB_LABELS) {
       expect(screen.getByText(label)).toBeTruthy();
@@ -169,6 +194,49 @@ describe('native tab layout', () => {
       default: theme.colors.tabIconInactive,
       selected: theme.colors.accent,
     });
+  });
+
+  it('falls back to selected-only labels on Android above a 1.3x font scale', async () => {
+    setPlatformOS('android');
+    const spy = mockFontScale(2);
+    try {
+      await renderScreen(<TabsLayout />);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('selected');
+    // The labels stay in the tree for TalkBack; only Material's sighted
+    // rendering narrows to the selected tab.
+    for (const label of TAB_LABELS) {
+      expect(screen.getByText(label)).toBeTruthy();
+    }
+  });
+
+  it('keeps Android labels labeled at exactly the 1.3x cap', async () => {
+    setPlatformOS('android');
+    const spy = mockFontScale(1.3);
+    try {
+      await renderScreen(<TabsLayout />);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('labeled');
+  });
+
+  it('keeps labels labeled on iOS even above a 1.3x font scale', async () => {
+    // The visibility gate is Android-only: iOS labels are fixed-size, so a
+    // large font scale cannot ellipsize them and the mode stays pinned.
+    setPlatformOS('ios');
+    const spy = mockFontScale(2);
+    try {
+      await renderScreen(<TabsLayout />);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('labeled');
   });
 
   it('uses a verified cube glyph for Models on both platforms', async () => {

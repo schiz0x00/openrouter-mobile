@@ -33,13 +33,15 @@
 import * as Clipboard from 'expo-clipboard';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Linking, StyleSheet, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 
 import {
   Button,
   Chip,
   Disclosure,
   EmptyState,
+  FreshnessLine,
+  PartialNotice,
   ErrorState,
   IconButton,
   MoneyDisplay,
@@ -57,6 +59,7 @@ import { Icon } from '../../components/ui/Icon';
 import { useGeneration, useGenerationContent } from '../../hooks/queries';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import type { Generation, GenerationContent } from '../../lib/api/schemas';
+import { openExternal } from '../../lib/external';
 import { formatLastUpdated, formatRelative, formatTimestamp } from '../../lib/format/dates';
 import {
   formatDuration,
@@ -83,15 +86,6 @@ const NOT_RECORDED = 'Not recorded';
 /** Real public OpenRouter pages, opened when the API cannot answer something. */
 const LOGS_URL = 'https://openrouter.ai/logs';
 const DOCS_URL = 'https://openrouter.ai/docs/api-reference/generation/get-generation';
-
-/**
- * Opens a public page in the system browser. A device with no browser
- * configured rejects the promise; there is nothing meaningful to recover from,
- * so it is swallowed rather than surfaced as an app error.
- */
-function openExternal(url: string): void {
-  void Linking.openURL(url).catch(() => {});
-}
 
 function text(value: string | null | undefined, fallback = NOT_REPORTED): string {
   if (value === null || value === undefined) return fallback;
@@ -678,8 +672,17 @@ export default function GenerationDetailScreen() {
 
       {query.isPending ? <RequestSkeleton /> : null}
 
-      {query.isError ? (
+      {query.isError && generation === null ? (
         <GenerationErrorCard error={toApiError(query.error)} onRetry={() => void query.refetch()} />
+      ) : null}
+
+      {query.isError && generation !== null ? (
+        <FreshnessLine
+          state={{
+            kind: toApiError(query.error).kind === 'offline' ? 'offline' : 'refreshFailed',
+            updatedAt: query.dataUpdatedAt,
+          }}
+        />
       ) : null}
 
       {generation ? (
@@ -1439,7 +1442,8 @@ function ContentSection({ query }: { query: ReturnType<typeof useGenerationConte
   const theme = useTheme();
 
   const error = query.isError ? toApiError(query.error) : null;
-  const unavailable = error !== null && isContentUnavailable(error);
+  const hasRetained = query.data !== undefined;
+  const unavailable = error !== null && isContentUnavailable(error) && !hasRetained;
   const nothingStored =
     !query.isPending &&
     !query.isError &&
@@ -1471,8 +1475,16 @@ function ContentSection({ query }: { query: ReturnType<typeof useGenerationConte
         />
       ) : null}
 
-      {error && !unavailable ? (
+      {error && !unavailable && !hasRetained ? (
         <ErrorState error={error} onRetry={() => void query.refetch()} compact />
+      ) : null}
+
+      {error && hasRetained ? (
+        <PartialNotice
+          failedCount={1}
+          noun="content refresh"
+          onRetry={() => void query.refetch()}
+        />
       ) : null}
 
       {nothingStored ? (

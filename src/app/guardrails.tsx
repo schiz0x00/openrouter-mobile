@@ -34,12 +34,14 @@
  * configuration, and a regular inference key gets a 403.
  */
 
+import { openExternal } from '../lib/external';
 import { useQueryClient } from '@tanstack/react-query';
-import { Stack } from 'expo-router';
+import { Stack, useRouter } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
-import { Linking, Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
+import { FreshnessNote } from '../components/FreshnessNote';
 import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
@@ -47,6 +49,7 @@ import {
   EmptyState,
   ErrorState,
   ListRow,
+  NoKeyState,
   Notice,
   PartialNotice,
   PressableCard,
@@ -85,9 +88,14 @@ import type {
   GuardrailDataRegion,
   MemberAssignment,
 } from '../lib/api/schemas';
-import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
+import { formatTimestamp } from '../lib/format/dates';
 import { formatCap, parseAmountInput } from '../lib/format/numbers';
-import { useCan, useCredentialTier } from '../state/credential';
+import {
+  useCan,
+  useCredentialPending,
+  useCredentialStore,
+  useCredentialTier,
+} from '../state/credential';
 import type { CredentialTier } from '../lib/storage/vault';
 import { haptics, useTheme } from '../theme/ThemeProvider';
 import { memberName } from './members';
@@ -580,6 +588,7 @@ function GuardrailSheet({
     >
       <TextField
         label="Guardrail name"
+        autoCapitalize="words"
         value={name}
         onChangeText={changeName}
         placeholder="e.g. Production"
@@ -588,6 +597,7 @@ function GuardrailSheet({
 
       <TextField
         label="Guardrail description"
+        autoCapitalize="sentences"
         hint="What this policy is for. Shown on the list."
         value={description}
         onChangeText={setDescription}
@@ -769,7 +779,7 @@ function GuardrailSheet({
           label="Open web editor"
           variant="secondary"
           size="sm"
-          onPress={() => void Linking.openURL(KEYS_URL)}
+          onPress={() => openExternal(KEYS_URL)}
           leading={<Icon name="external" size={14} />}
           style={{ alignSelf: 'flex-start' }}
           accessibilityHint="Opens OpenRouter key settings in your browser, where these lists are managed"
@@ -1509,6 +1519,16 @@ function AssignmentSection({
                     accessibilityRole="checkbox"
                     accessibilityState={{ checked: on }}
                     accessibilityLabel={item.label}
+                    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+                      pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+                      focused
+                        ? {
+                            outlineColor: theme.colors.accent,
+                            outlineWidth: 2,
+                            outlineStyle: 'solid' as const,
+                          }
+                        : null,
+                    ]}
                   >
                     <ListRow
                       title={item.label}
@@ -1569,8 +1589,11 @@ function AssignmentSection({
 /* --------------------------------------------------------------- screen -- */
 
 export default function GuardrailsScreen() {
+  const router = useRouter();
   const theme = useTheme();
   const tier = useCredentialTier();
+  const credentialPending = useCredentialPending();
+  const credentialStatus = useCredentialStore((s) => s.status);
   const canManage = useCan('guardrails.manage');
   const queryClient = useQueryClient();
   const query = useGuardrails(tier, canManage);
@@ -1674,6 +1697,35 @@ export default function GuardrailsScreen() {
     .filter(Boolean)
     .join(' · ');
 
+  if (credentialPending) {
+    return (
+      <Screen testID="guardrails-screen">
+        <Stack.Screen options={{ title: 'Guardrails' }} />
+        <SkeletonList rows={3} />
+      </Screen>
+    );
+  }
+  if (credentialStatus === 'disconnected' || credentialStatus === 'invalid') {
+    return (
+      <Screen testID="guardrails-screen">
+        <Stack.Screen options={{ title: 'Guardrails' }} />
+        <NoKeyState
+          headline={
+            credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'
+          }
+          copy={
+            credentialStatus === 'invalid'
+              ? 'OpenRouter did not accept the stored key. Connect a different Management key to manage guardrails.'
+              : 'Connect an OpenRouter Management key to manage guardrails.'
+          }
+          primaryAction={
+            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+          }
+        />
+      </Screen>
+    );
+  }
+
   return (
     <Screen
       testID="guardrails-screen"
@@ -1687,9 +1739,11 @@ export default function GuardrailsScreen() {
           {canManage ? summary : 'Management key required'}
         </Text>
         {canManage ? (
-          <Text variant="caption" tone="tertiary">
-            {formatLastUpdated(query.dataUpdatedAt)}
-          </Text>
+          <FreshnessNote
+            timestamp={query.dataUpdatedAt || null}
+            suffix=""
+            error={query.data !== undefined && query.isError ? (query.error as ApiError) : null}
+          />
         ) : null}
       </View>
 
@@ -1719,11 +1773,15 @@ export default function GuardrailsScreen() {
 
       {canManage && query.isPending ? <SkeletonList rows={3} /> : null}
 
-      {canManage && query.isError ? (
+      {canManage && query.isError && query.data === undefined ? (
         <ErrorState error={query.error as ApiError} onRetry={() => void query.refetch()} />
       ) : null}
 
-      {canManage && !query.isPending && !query.isError && guardrails.length === 0 ? (
+      {canManage && query.isError && query.data !== undefined ? (
+        <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
+      ) : null}
+
+      {canManage && !query.isPending && guardrails.length === 0 ? (
         <EmptyState
           title="No guardrails"
           body="A guardrail restricts which models, providers and data regions a set of keys may use, and can cap their spend. Without one, every key on the account is limited only by its own spend cap."
@@ -1745,7 +1803,7 @@ export default function GuardrailsScreen() {
         />
       ) : null}
 
-      {canManage && !query.isPending && !query.isError && guardrails.length > 0 ? (
+      {canManage && !query.isPending && guardrails.length > 0 ? (
         <Section gap={theme.spacing.md}>
           <SectionHeader title="All guardrails" />
           {guardrails.map((guardrail) => (

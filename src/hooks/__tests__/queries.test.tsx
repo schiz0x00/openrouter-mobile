@@ -30,7 +30,7 @@ import {
   useTabFocused,
   useUpdateByokCredential,
 } from '../queries';
-import { useTabWarm, WARM_AFTER_MS } from '../useTabWarm';
+import { useTabWarm, WARM_AFTER_MS, WARM_MAX_DEFERRAL_MS } from '../useTabWarm';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
@@ -93,6 +93,10 @@ describe('useTabWarm', () => {
 
     await act(async () => {
       jest.advanceTimersByTime(1);
+      // Delivery is via InteractionManager.runAfterInteractions (setImmediate,
+      // blocked under fake timers); the bounded max-deferral timer is the
+      // guarantee that flushes it, so advance past that bound.
+      jest.advanceTimersByTime(WARM_MAX_DEFERRAL_MS);
     });
     expect(result.current).toBe(true);
   });

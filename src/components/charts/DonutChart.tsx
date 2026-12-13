@@ -329,7 +329,18 @@ export function DonutChart({
                 onPress={() => onPressItem(slice.key)}
                 accessibilityRole="button"
                 accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
-                style={({ pressed }) => [styles.legendRow, pressed ? styles.legendPressed : null]}
+                style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+                  styles.legendRow,
+                  styles.legendRowPressable,
+                  pressed ? styles.legendPressed : null,
+                  focused
+                    ? {
+                        outlineColor: theme.colors.accent,
+                        outlineWidth: 2,
+                        outlineStyle: 'solid' as const,
+                      }
+                    : null,
+                ]}
               >
                 {row}
               </Pressable>
@@ -487,6 +498,7 @@ const styles = StyleSheet.create({
   },
   legend: { gap: 6, marginTop: 12 },
   legendRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 24 },
+  legendRowPressable: { minHeight: 44 },
   legendPressed: { opacity: 0.6 },
   legendDot: { width: 10, height: 10, borderRadius: 5, flexShrink: 0 },
   legendLabel: { flex: 1 },

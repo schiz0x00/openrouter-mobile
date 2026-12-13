@@ -25,7 +25,6 @@ import React from 'react';
 import {
   AccessibilityInfo,
   I18nManager,
-  Linking,
   Pressable,
   StyleSheet,
   Text as RNText,
@@ -34,12 +33,15 @@ import {
   type ViewStyle,
 } from 'react-native';
 import Animated, {
+  cancelAnimation,
   useAnimatedStyle,
   useSharedValue,
   withRepeat,
   withSequence,
   withTiming,
 } from 'react-native-reanimated';
+
+import { useTabFocused } from '../../hooks/useTabWarm';
 
 import type { ApiError } from '../../lib/api/errors';
 import {
@@ -48,6 +50,7 @@ import {
   MANAGEMENT_REQUIRED_STATE,
   type GatedCapability,
 } from '../../lib/api/capabilities';
+import { openExternal } from '../../lib/external';
 import { formatLastUpdated, formatRelative } from '../../lib/format/dates';
 import { easeInOut } from '../../theme/motion';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
@@ -125,10 +128,12 @@ export function SkeletonPulse({
 }) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
+  const focused = useTabFocused();
   const opacity = useSharedValue(PULSE_TROUGH);
 
   React.useEffect(() => {
-    if (reduceMotion) {
+    if (reduceMotion || !focused) {
+      cancelAnimation(opacity);
       opacity.value = PULSE_REST;
       return;
     }
@@ -140,7 +145,7 @@ export function SkeletonPulse({
       -1,
       false
     );
-  }, [opacity, reduceMotion, theme]);
+  }, [opacity, reduceMotion, theme, focused]);
 
   const animatedStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
 
@@ -344,6 +349,7 @@ export function RefreshLine({
 }) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
+  const focused = useTabFocused();
 
   // Indeterminate sweep. Under Reduce Motion the sweep is dropped entirely and
   // the rule simply sits there at full width — §6.8 is explicit that reduced
@@ -351,6 +357,11 @@ export function RefreshLine({
   // the moving thing that setting is asking us not to do.
   const sweep = useSharedValue(0);
   React.useEffect(() => {
+    if (!focused) {
+      cancelAnimation(sweep);
+      sweep.value = 0;
+      return;
+    }
     if (reduceMotion) {
       sweep.value = 1;
       return;
@@ -367,7 +378,7 @@ export function RefreshLine({
       -1,
       false
     );
-  }, [sweep, reduceMotion, theme]);
+  }, [sweep, reduceMotion, theme, focused]);
 
   const animatedStyle = useAnimatedStyle(() => ({
     // A fixed third of the width travelling the full width: the rule is always
@@ -426,9 +437,11 @@ export interface FreshnessLineProps {
 }
 
 /**
- * The one-line freshness notice. Exactly one line, never a card and never a
- * modal — it goes under the screen title, or above the content when it is
- * reporting a failure.
+ * The one-line freshness notice at 1x, wrapping at large type scales, never a
+ * card and never a modal — it goes under the screen title, or above the
+ * content when it is reporting a failure. The one-line rule (§6.9) is a 1x
+ * layout goal; at 2.0x Dynamic Type the line wraps rather than ellipsizing
+ * its suffix, matching Stat/ListRow precedent.
  *
  * All four variants render the same `footnote`-weight text in a single row, so
  * a screen can swap between them without the content underneath moving by a
@@ -476,7 +489,6 @@ export function FreshnessLine({ state, now, suffix = '', style }: FreshnessLineP
       <Text
         variant="caption"
         tone={tone}
-        numberOfLines={1}
         accessibilityRole={tone === 'danger' || tone === 'warning' ? 'alert' : undefined}
       >
         {`${text}${suffix}`}
@@ -634,15 +646,12 @@ export function PartialNotice({
   const retryLabel = 'Retry';
 
   return (
-    <View
-      style={[styles.noticeRow, { gap: theme.spacing.sm }, style]}
-      accessible
-      accessibilityRole="alert"
-      accessibilityLabel={onRetry ? `${label}. ${retryLabel} available` : label}
-    >
-      <Text variant="caption" tone="warning" numberOfLines={1} style={styles.noticeText}>
-        {label}
-      </Text>
+    <View style={[styles.noticeRow, { gap: theme.spacing.sm }, style]}>
+      <View accessible accessibilityRole="alert" accessibilityLabel={label}>
+        <Text variant="caption" tone="warning" style={styles.noticeText}>
+          {label}
+        </Text>
+      </View>
       {onRetry ? <InlineLink label={retryLabel} onPress={onRetry} /> : null}
     </View>
   );
@@ -789,7 +798,7 @@ export function EmptyState({
         variant={compact ? 'title3' : 'headline'}
         tone="primary"
         center
-        numberOfLines={compact ? 1 : undefined}
+        numberOfLines={compact ? 2 : undefined}
         accessibilityRole="header"
       >
         {title}
@@ -799,7 +808,6 @@ export function EmptyState({
           variant={compact ? 'caption' : 'callout'}
           tone="secondary"
           center
-          numberOfLines={compact ? 1 : undefined}
           style={{ marginTop: theme.spacing.sm, maxWidth: 320 }}
         >
           {body}
@@ -949,9 +957,7 @@ export function GatedState({
         <InlineLink
           role="link"
           label="How Management keys work"
-          onPress={() => {
-            void Linking.openURL(MANAGEMENT_KEYS_DOCS_URL).catch(() => {});
-          }}
+          onPress={() => openExternal(MANAGEMENT_KEYS_DOCS_URL)}
         />
       </View>
       <View style={[styles.gateActions, { marginTop: theme.spacing.lg }]}>

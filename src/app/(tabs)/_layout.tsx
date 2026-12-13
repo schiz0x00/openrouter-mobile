@@ -25,7 +25,14 @@
  *     label by default (`auto` flips to `selected` at five tabs), which left
  *     the other four icon-only: mixed label presence reads as a bug. SDK 57's
  *     types name the all-labels mode `labeled` (there is no `all`); iOS UITabBar
- *     always shows every title, so `labeled` makes the platforms agree.
+ *     always shows every title, so `labeled` makes the platforms agree — with
+ *     one exception. Past a 1.3x system font scale (the same cap the charts
+ *     use) five always-on labels no longer fit a ~72dp slot on a 360dp phone
+ *     and ellipsize, for exactly the users who enlarged text. There Android
+ *     falls back to `selected`: Material widens the active item, so the
+ *     selected name is legible and the rest go icon-only rather than truncated.
+ *     iOS keeps `labeled` (the prop is Android-only there and its fixed 11pt
+ *     labels do not scale, so nothing truncates).
  *
  * Icons are SF Symbols on iOS and Material Symbols on Android, so each platform
  * reads as itself. Every glyph name below was verified against the shipped
@@ -41,7 +48,7 @@
  */
 
 import { NativeTabs } from 'expo-router/unstable-native-tabs';
-import { Platform } from 'react-native';
+import { PixelRatio, Platform } from 'react-native';
 
 import { ScreenChromeProvider, type ScreenChrome } from '../../components/ui';
 import { useTheme } from '../../theme/ThemeProvider';
@@ -64,8 +71,11 @@ export default function TabsLayout() {
         tintColor={theme.colors.accent}
         // All five labels on Android (see the header note); iOS shows every
         // title regardless, so this only pins the platform that defaults to
-        // selected-only.
-        labelVisibilityMode="labeled"
+        // selected-only. Above the charts' 1.3x font-scale cap, Android drops
+        // to selected-only so the enlarged labels fit instead of ellipsizing.
+        labelVisibilityMode={
+          Platform.OS === 'android' && PixelRatio.getFontScale() > 1.3 ? 'selected' : 'labeled'
+        }
         // Inactive icon and label share the `tabIconInactive` step (the
         // `textSecondary` value, named for the tab bar) so the pair reads as
         // one quieter neighbour to the accent-tinted selected tab, instead of

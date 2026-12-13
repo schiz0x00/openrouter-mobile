@@ -207,13 +207,17 @@ describe('the empty verdict is a claim about the data, not about the request', (
 
     await renderScreen(<UsageScreen />);
 
-    await waitFor(() => expect(screen.getByText('No spend recorded in this period.')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('All requests free in this window')).toBeTruthy());
+    expect(screen.queryByText('No spend recorded in this period.')).toBeNull();
     expect(screen.queryByText('No requests in this period.')).toBeNull();
-    // The money hero is demoted: one honest caption, and the requests that
-    // actually happened promoted into the display slot beside it — not a
-    // 40pt "$0.00" over small print.
+    // The money hero is demoted on the Spend metric: one honest caption, and
+    // the requests that actually happened promoted beside it.
     expect(screen.getByText('All usage free in this window')).toBeTruthy();
     expect(screen.getAllByText('5').length).toBeGreaterThan(0);
+    // The free-traffic chart empty offers the metric that has data.
+    const showRequests = screen.getByText('Show requests');
+    await fireEvent.press(showRequests);
+    await waitFor(() => expect(screen.queryByText('All requests free in this window')).toBeNull());
   });
 
   it('reports a failed read as a failure, not as a measurement of nothing', async () => {

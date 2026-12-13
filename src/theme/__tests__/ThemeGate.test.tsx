@@ -10,7 +10,13 @@ import { act, render } from '@testing-library/react-native';
 import React, { useState } from 'react';
 import { Text } from 'react-native';
 
-import { ThemeGate, ThemeProvider, useTheme, useThemePreference } from '../ThemeProvider';
+import {
+  resetStoredThemePreferenceForTests,
+  ThemeGate,
+  ThemeProvider,
+  useTheme,
+  useThemePreference,
+} from '../ThemeProvider';
 
 const counts = { renders: 0, mounts: 0 };
 
@@ -60,6 +66,7 @@ async function mount(initiallyFocused: boolean) {
 }
 
 beforeEach(() => {
+  resetStoredThemePreferenceForTests();
   counts.renders = 0;
   counts.mounts = 0;
 });

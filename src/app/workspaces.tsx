@@ -42,10 +42,12 @@
  */
 
 import { useQueryClient } from '@tanstack/react-query';
-import { FlatList, Pressable, RefreshControl, StyleSheet, TextInput, View } from 'react-native';
+import { useRouter } from 'expo-router';
+import { FlatList, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
 import React, { useCallback, useMemo, useState } from 'react';
 
 import { Icon } from '../components/ui/Icon';
+import { FreshnessNote } from '../components/FreshnessNote';
 import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
@@ -54,14 +56,17 @@ import {
   EmptyState,
   ErrorState,
   ListRow,
+  NoKeyState,
   Notice,
   PartialNotice,
   RowGroup,
   Screen,
   Sheet,
+  SkeletonList,
   Skeleton,
   SkeletonPulse,
   Text,
+  TextField,
 } from '../components/ui';
 import {
   useDeleteWorkspaceBudget,
@@ -71,7 +76,7 @@ import {
 } from '../hooks/queries';
 import type { ApiError } from '../lib/api/errors';
 import type { Workspace, WorkspaceBudget } from '../lib/api/schemas';
-import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
+import { formatTimestamp } from '../lib/format/dates';
 import {
   formatCap,
   formatInteger,
@@ -80,9 +85,13 @@ import {
   parseAmountInput,
 } from '../lib/format/numbers';
 import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
-import { useCredentialEpoch, useCredentialTier } from '../state/credential';
+import {
+  useCredentialEpoch,
+  useCredentialPending,
+  useCredentialStore,
+  useCredentialTier,
+} from '../state/credential';
 import { useTheme } from '../theme/ThemeProvider';
-import type { Theme } from '../theme/tokens';
 
 /* ----------------------------------------------------------------- types -- */
 
@@ -142,20 +151,6 @@ function isCapped(budget: WorkspaceBudget | undefined): boolean {
 }
 
 /** Input chrome, entirely from the theme so it is legible in both schemes. */
-function inputChrome(theme: Theme) {
-  return {
-    minHeight: 48,
-    borderRadius: theme.radius.sm,
-    borderWidth: theme.hairline,
-    borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surfaceSunken,
-    paddingHorizontal: theme.spacing.md,
-    paddingVertical: theme.spacing.sm,
-    color: theme.colors.text,
-    fontSize: theme.type.body.fontSize,
-  } as const;
-}
-
 /* ------------------------------------------------------------------ flag -- */
 
 /**
@@ -453,31 +448,21 @@ function BudgetEditorSheet({
         </View>
       ) : (
         <View style={{ gap: theme.spacing.md }}>
-          <View style={styles.moneyRow}>
-            <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
-              $
-            </Text>
-            <TextInput
-              value={amount}
-              onChangeText={setAmount}
-              placeholder={currentLimit && currentLimit > 0 ? String(currentLimit) : 'e.g. 25'}
-              placeholderTextColor={theme.colors.textTertiary}
-              keyboardType="decimal-pad"
-              inputMode="decimal"
-              autoCapitalize="none"
-              autoCorrect={false}
-              accessibilityLabel={`${INTERVAL_LABEL[state]} cap in US dollars`}
-              accessibilityHint={`What ${workspaceName} can spend per ${cadence.replace(/every /, '')} before requests are refused`}
-              testID={`budget-input-${state}`}
-              style={[inputChrome(theme), styles.moneyInput]}
-            />
-          </View>
-
-          {amountError ? (
-            <Text variant="caption" tone="danger">
-              {amountError}
-            </Text>
-          ) : null}
+          <TextField
+            accessibilityLabel={`${INTERVAL_LABEL[state]} cap in US dollars`}
+            hint={`What ${workspaceName} can spend per ${cadence.replace(/every /, '')} before requests are refused`}
+            error={amountError}
+            value={amount}
+            onChangeText={setAmount}
+            placeholder={currentLimit && currentLimit > 0 ? String(currentLimit) : 'e.g. 25'}
+            keyboardType="decimal-pad"
+            leading={
+              <Text variant="bodyStrong" tone="tertiary" accessibilityElementsHidden>
+                $
+              </Text>
+            }
+            testID={`budget-input-${state}`}
+          />
 
           {error ? <ErrorState error={error} compact /> : null}
 
@@ -1008,7 +993,15 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
               : 'Shows defaults, flags and spend caps'
           }
           accessibilityState={{ expanded }}
-          style={({ pressed, hovered }) => [
+          style={({
+            pressed,
+            hovered,
+            focused,
+          }: {
+            pressed: boolean;
+            hovered?: boolean;
+            focused?: boolean;
+          }) => [
             styles.cardHeader,
             {
               paddingHorizontal: theme.spacing.lg,
@@ -1016,6 +1009,13 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
               gap: theme.spacing.md,
             },
             pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
+            focused
+              ? {
+                  outlineColor: theme.colors.accent,
+                  outlineWidth: 2,
+                  outlineStyle: 'solid' as const,
+                }
+              : null,
           ]}
         >
           <View style={styles.cardHeaderMain}>
@@ -1103,8 +1103,11 @@ function WorkspaceSkeleton() {
 /* --------------------------------------------------------------- screen -- */
 
 export default function WorkspacesScreen() {
+  const router = useRouter();
   const theme = useTheme();
   const tier = useCredentialTier();
+  const credentialPending = useCredentialPending();
+  const credentialStatus = useCredentialStore((s) => s.status);
   const client = useQueryClient();
   // `/workspaces` and `/workspaces/{ref}/budgets` are Management-key-only, so the
   // gate is the tier itself. The queries are still passed `enabled` so nothing
@@ -1182,9 +1185,15 @@ export default function WorkspacesScreen() {
           <Text variant="caption" tone="tertiary" tabular>
             {summary}
           </Text>
-          <Text variant="caption" tone="tertiary">
-            {formatLastUpdated(query.dataUpdatedAt)}
-          </Text>
+          <FreshnessNote
+            timestamp={query.dataUpdatedAt || null}
+            suffix=""
+            error={
+              query.data !== undefined && query.isError
+                ? (query.error as import('../lib/api/errors').ApiError)
+                : null
+            }
+          />
         </View>
       ) : null}
 
@@ -1235,6 +1244,33 @@ export default function WorkspacesScreen() {
         written to your own OpenRouter account; this app is not published or endorsed by OpenRouter.
       </Text>
     ) : null;
+
+  if (credentialPending) {
+    return (
+      <Screen testID="workspaces-screen">
+        <SkeletonList rows={4} />
+      </Screen>
+    );
+  }
+  if (credentialStatus === 'disconnected' || credentialStatus === 'invalid') {
+    return (
+      <Screen testID="workspaces-screen">
+        <NoKeyState
+          headline={
+            credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'
+          }
+          copy={
+            credentialStatus === 'invalid'
+              ? 'OpenRouter did not accept the stored key. Connect a different Management key to manage workspaces.'
+              : 'Connect an OpenRouter Management key to manage workspaces and their budgets.'
+          }
+          primaryAction={
+            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+          }
+        />
+      </Screen>
+    );
+  }
 
   return (
     <Screen scroll={false} testID="workspaces-screen">
@@ -1302,8 +1338,6 @@ const styles = StyleSheet.create({
   flagLabel: { flex: 1 },
   actions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
   action: { flexGrow: 1, flexShrink: 1, flexBasis: 96 },
-  moneyRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  moneyInput: { flex: 1, fontVariant: ['tabular-nums'] },
   confirmRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   confirmTitle: { flexShrink: 1 },
 });

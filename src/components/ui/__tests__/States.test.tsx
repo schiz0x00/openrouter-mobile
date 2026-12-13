@@ -225,7 +225,8 @@ describe('GatedState', () => {
     await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
     // §6.9, quoted, and *not* an error: no `alert` role, no "Try again", and
     // the words the spec names for this exact case.
-    expect(screen.getByText('Usage analytics needs a management key.')).toBeTruthy();
+    expect(screen.getByText('Usage analytics needs a Management key')).toBeTruthy();
+    expect(screen.getByText(/Usage analytics needs a management key\./)).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByText('Try again')).toBeNull();
   });
@@ -279,8 +280,11 @@ describe('EmptyState (compact)', () => {
     // title3 is the compact headline step (20pt), in the primary tone.
     expect(flatStyleOf(title).fontSize).toBe(20);
     expect(flatStyleOf(title).color).toBe(capturedTheme?.colors.text);
-    // One line, by construction.
-    expect(title.props.numberOfLines).toBe(1);
+    // Two lines for long filtered titles; body is uncapped (item 5).
+    expect(title.props.numberOfLines).toBe(2);
+    expect(
+      screen.getByText('OpenRouter answered and nothing was billed.').props.numberOfLines
+    ).not.toBe(1);
     expect(screen.getByRole('header')).toBeTruthy();
     expect(screen.getByText('View wider range')).toBeTruthy();
   });

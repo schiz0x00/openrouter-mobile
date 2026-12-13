@@ -29,8 +29,8 @@
  *     forever in tabs nobody was looking at — waking the JS thread on the
  *     same boundary as the analytics poll burst. Focus resumes the tick and
  *     snaps `now` to the wall clock, so a refocused tab never shows a stale
- *     age from before it was blurred. This component is only used inside tab
- *     screens, which is what makes `useIsFocused` safe here.
+ *     age from before it was blurred. This component is used inside tab screens (and stack screens, where
+ *     `useIsFocused` is false while covered, pausing the tick) — heading navigation aside, that focus gate is what makes it safe here.
  *   - **Tapping the line toggles relative ↔ absolute time** ("Updated 4 min
  *     ago" ↔ "Updated Sep 28, 2:32 PM"), via the pure formatters in
  *     `lib/format/dates`. The suffix rides along in both forms.
@@ -43,6 +43,7 @@ import { Pressable } from 'react-native';
 import { announce, FreshnessLine, Text, type FreshnessLineState, type TextTone } from './ui';
 import type { ApiError } from '../lib/api/errors';
 import { formatLastUpdated, formatRelative, formatTimestamp } from '../lib/format/dates';
+import { useIsOnline } from '../hooks/useTabWarm';
 
 /**
  * How long a figure counts as freshly read.
@@ -72,6 +73,7 @@ export function FreshnessNote({
   intervalMs?: number;
 }) {
   const focused = useIsFocused();
+  const online = useIsOnline();
   const [now, setNow] = useState(() => Date.now());
   const [showAbsolute, setShowAbsolute] = useState(false);
 
@@ -102,15 +104,17 @@ export function FreshnessNote({
   const state: FreshnessLineState | null =
     timestamp === null
       ? null
-      : error
-        ? {
-            kind: error.kind === 'offline' ? 'offline' : 'refreshFailed',
-            updatedAt: timestamp,
-          }
-        : {
-            kind: now - timestamp < FRESH_WINDOW_MS ? 'current' : 'stale',
-            updatedAt: timestamp,
-          };
+      : !online
+        ? { kind: 'offline', updatedAt: timestamp }
+        : error
+          ? {
+              kind: error.kind === 'offline' ? 'offline' : 'refreshFailed',
+              updatedAt: timestamp,
+            }
+          : {
+              kind: now - timestamp < FRESH_WINDOW_MS ? 'current' : 'stale',
+              updatedAt: timestamp,
+            };
   const kind = state?.kind ?? null;
 
   // Announce a flip into `offline`/`refreshFailed` (a11y-platform#9): the
@@ -138,7 +142,7 @@ export function FreshnessNote({
   if (state === null) {
     return (
       <Text variant="caption" tone="tertiary">
-        {`Not loaded yet${suffix}`}
+        {online ? `Not loaded yet${suffix}` : `Offline · not loaded yet${suffix}`}
       </Text>
     );
   }
@@ -179,7 +183,7 @@ export function FreshnessNote({
       hitSlop={13}
     >
       {showAbsolute ? (
-        <Text variant="caption" tone={tone} numberOfLines={1}>
+        <Text variant="caption" tone={tone}>
           {absoluteText}
         </Text>
       ) : (

@@ -41,7 +41,7 @@
 
 import { useRouter } from 'expo-router';
 import React from 'react';
-import { Linking, View, type StyleProp, type ViewStyle } from 'react-native';
+import { View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { Button, InlineLink, NoKeyState, Text } from './ui';
 import { useTheme } from '../theme/ThemeProvider';
@@ -52,6 +52,7 @@ import {
   MANAGEMENT_REQUIRED_STATE,
   type GatedCapability,
 } from '../lib/api/capabilities';
+import { openExternal } from '../lib/external';
 
 export interface ManagementGateProps {
   /**
@@ -93,13 +94,7 @@ export function ManagementGate({ capability, style }: ManagementGateProps) {
       <Button
         label={MANAGEMENT_REQUIRED_STATE.actions.createManagementKey}
         size="sm"
-        onPress={() => {
-          // `.catch` because `openURL` rejects when no browser can handle
-          // the URL, and an unhandled rejection in the middle of a render
-          // pass is a red box on a screen whose entire job is to be calm
-          // about a missing capability.
-          void Linking.openURL(MANAGEMENT_KEYS_URL).catch(() => {});
-        }}
+        onPress={() => openExternal(MANAGEMENT_KEYS_URL)}
         accessibilityHint="Opens openrouter.ai in your browser"
       />
       <Button
@@ -117,9 +112,7 @@ export function ManagementGate({ capability, style }: ManagementGateProps) {
     <InlineLink
       role="link"
       label="How Management keys work"
-      onPress={() => {
-        void Linking.openURL(MANAGEMENT_KEYS_DOCS_URL).catch(() => {});
-      }}
+      onPress={() => openExternal(MANAGEMENT_KEYS_DOCS_URL)}
     />
   );
 

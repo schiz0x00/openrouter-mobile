@@ -30,6 +30,7 @@
  * same key.
  */
 
+import { openExternal } from '../../lib/external';
 import * as Clipboard from 'expo-clipboard';
 import { router } from 'expo-router';
 import * as ScreenCapture from 'expo-screen-capture';
@@ -42,7 +43,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { FlatList, Linking, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
+import { FlatList, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
 
 import { FreshnessNote } from '../../components/FreshnessNote';
 import {
@@ -63,6 +64,7 @@ import {
   EmptyState,
   ErrorState,
   ListRow,
+  NoKeyState,
   Notice,
   PressableCard,
   ProgressMeter,
@@ -76,15 +78,21 @@ import {
   TextField,
   useScreenInsets,
 } from '../../components/ui';
-import { useApiKeys, useCreateApiKey } from '../../hooks/queries';
-import { useTabWarm } from '../../hooks/useTabWarm';
+import { isAmbiguousCreateFailure, useApiKeys, useCreateApiKey } from '../../hooks/queries';
+import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
+import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import { summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
-import type { ApiError } from '../../lib/api/errors';
+import { ApiError } from '../../lib/api/errors';
 import type { ApiKey, CreatedApiKey } from '../../lib/api/schemas';
 import { formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
-import { useCan, useCredentialTier } from '../../state/credential';
+import {
+  useCan,
+  useCredentialPending,
+  useCredentialStore,
+  useCredentialTier,
+} from '../../state/credential';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
 import { Spacing } from '../../theme/tokens';
 
@@ -263,7 +271,7 @@ function FilterPills({
             accessibilityLabel={`${option.label}, ${counts[option.value]} ${
               counts[option.value] === 1 ? 'key' : 'keys'
             }`}
-            style={({ pressed }) => [
+            style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
               styles.filterPill,
               {
                 borderRadius: theme.radius.pill,
@@ -272,6 +280,14 @@ function FilterPills({
                 backgroundColor: selected ? theme.colors.accentSubtle : theme.colors.surfaceSunken,
               },
               pressed ? styles.pressedPill : null,
+              focused
+                ? {
+                    outlineColor: theme.colors.accent,
+                    outlineWidth: 2,
+                    outlineStyle: 'solid' as const,
+                    borderRadius: theme.radius.pill,
+                  }
+                : null,
             ]}
           >
             <Text
@@ -491,6 +507,8 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
         copiedKeyRef.current = created.key;
+        rememberCopiedSecret(created.key);
+        announce('Key copied. The clipboard clears automatically in about a minute.');
         setCopied(true);
         setCopyFailed(false);
         void haptics.light();
@@ -523,6 +541,9 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       .catch(() => {
         // The copy is the only exit for a key that is about to be shown for the
         // last time, so a swallowed failure is the worst possible outcome.
+        announce(
+          'Copy failed. Read the key above and copy it by hand before closing — it will not be shown again.'
+        );
         setCopied(false);
         setCopyFailed(true);
       });
@@ -602,8 +623,9 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
                 dismissing this screen — it will not be shown again.
               </Text>
             ) : copied ? (
-              <Text variant="caption" tone="tertiary" accessibilityLiveRegion="polite">
-                Copied. The clipboard is cleared automatically about a minute from now.
+              <Text variant="caption" tone="tertiary">
+                Copied. The clipboard is cleared automatically about a minute from now while the app
+                is running; it may not clear if you close the app sooner.
               </Text>
             ) : (
               <Text variant="caption" tone="tertiary">
@@ -622,6 +644,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
 
           <TextField
             label="Name"
+            autoCapitalize="words"
             value={name}
             onChangeText={setName}
             placeholder="What this key is for"
@@ -704,6 +727,13 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
             </Text>
           </View>
 
+          {createError && isAmbiguousCreateFailure(createError) ? (
+            <Notice
+              tone="danger"
+              title="This key may already have been created"
+              body="The request failed ambiguously, so a live key with this name may already exist even though its secret was never shown. Close this sheet and check the key list (and openrouter.ai/settings/keys) for a new key with this name before creating another — a landed-but-unseen key is live and its secret can never be shown again."
+            />
+          ) : null}
           {createError ? <ErrorState error={createError} compact /> : null}
 
           <View style={styles.sheetActions}>
@@ -742,8 +772,11 @@ export default function KeysScreen() {
   const pinnedTopPadding = Math.max(0, screenInsets.edgeTop - screenInsets.top);
   const tier = useCredentialTier();
   const canManage = useCan('keys.manage');
-  const warm = useTabWarm();
+  const credentialPending = useCredentialPending();
+  const credentialStatus = useCredentialStore((s) => s.status);
+  const warm = useTabWarm(7_000);
   const query = useApiKeys(tier, canManage && warm);
+  const online = useIsOnline();
   const [creating, setCreating] = useState(false);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<KeyFilter>('all');
@@ -863,6 +896,34 @@ export default function KeysScreen() {
     [openKey]
   );
 
+  if (credentialPending) {
+    return (
+      <Screen testID="keys-screen">
+        <ScreenTitle title="API keys" />
+        <SkeletonList rows={4} />
+      </Screen>
+    );
+  }
+  if (credentialStatus === 'disconnected' || credentialStatus === 'invalid') {
+    return (
+      <Screen testID="keys-screen">
+        <ScreenTitle title="API keys" />
+        <NoKeyState
+          headline={
+            credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'
+          }
+          copy={
+            credentialStatus === 'invalid'
+              ? 'OpenRouter did not accept the stored key. Connect a different Management key to manage keys.'
+              : 'Connect an OpenRouter Management key to create, edit and delete API keys.'
+          }
+          primaryAction={
+            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+          }
+        />
+      </Screen>
+    );
+  }
   if (!canManage) {
     return (
       <Screen testID="keys-screen">
@@ -982,7 +1043,11 @@ export default function KeysScreen() {
                 accessibilityLabel={`${uncappedCount} ${
                   uncappedCount === 1 ? 'key uncapped' : 'keys uncapped'
                 } — set a cap. Show uncapped keys`}
-                style={({ pressed }) => [styles.warningRow, pressed ? styles.pressedPill : null]}
+                style={({ pressed }) => [
+                  styles.warningRow,
+                  { minHeight: 44 },
+                  pressed ? styles.pressedPill : null,
+                ]}
               >
                 <Icon name="warning" size={16} color={theme.colors.warning} />
                 <Text variant="caption" tone="secondary" style={styles.warningText}>
@@ -1018,7 +1083,14 @@ export default function KeysScreen() {
           </View>
         }
         ListEmptyComponent={
-          query.isPending ? (
+          query.isPending &&
+          query.data === undefined &&
+          (query.fetchStatus === 'paused' || !online) ? (
+            <ErrorState
+              error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+              onRetry={() => void query.refetch()}
+            />
+          ) : query.isPending ? (
             <SkeletonList rows={4} />
           ) : query.isError && !query.data ? (
             <ErrorState error={query.error as ApiError} onRetry={() => void query.refetch()} />
@@ -1073,7 +1145,7 @@ export default function KeysScreen() {
                 label="Open key settings"
                 variant="secondary"
                 size="sm"
-                onPress={() => void Linking.openURL(KEYS_URL)}
+                onPress={() => openExternal(KEYS_URL)}
                 leading={<Icon name="external" size={14} />}
                 style={{ alignSelf: 'flex-start' }}
               />

@@ -367,4 +367,23 @@ describe('TextField variants', () => {
     );
     expect(screen.getByTestId('gen').props.accessibilityLabel).toBe('Generation ID');
   });
+
+  it('defaults autoCapitalize to none — pasted keys and ids are never re-cased (item 58)', async () => {
+    await renderInTheme(field());
+    expect(screen.getByTestId('field').props.autoCapitalize).toBe('none');
+  });
+
+  it('forwards an explicit autoCapitalize for free-text name fields (item 58)', async () => {
+    await renderInTheme(
+      <TextField
+        label="Name"
+        value=""
+        onChangeText={jest.fn()}
+        placeholder="Name"
+        autoCapitalize="words"
+        testID="name"
+      />
+    );
+    expect(screen.getByTestId('name').props.autoCapitalize).toBe('words');
+  });
 });

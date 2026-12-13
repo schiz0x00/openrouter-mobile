@@ -298,10 +298,15 @@ export async function fetchModelEndpoints(
 
 /** Model ids are `author/slug`; the author segment may carry a colon variant. */
 function encodeModelId(modelId: string): string {
-  return modelId
-    .split('/')
-    .map((part) => encodeURIComponent(part))
-    .join('/');
+  const parts = modelId.split('/');
+  for (const part of parts) {
+    // Reject empty/dot segments: `..` would traverse out of /model (WHATWG
+    // parsers treat %2E%2E as a dot segment too, so escaping does not help).
+    if (part === '' || part === '.' || part === '..') {
+      throw new Error(`Invalid model id segment in ${JSON.stringify(modelId)}`);
+    }
+  }
+  return parts.map((part) => encodeURIComponent(part)).join('/');
 }
 
 /* ------------------------------------------------------------ generation -- */

@@ -101,6 +101,11 @@ function isThemePreference(value: unknown): value is ThemePreference {
  * has to match that markup, so the preference is applied after hydration.
  */
 let storedPreference: ThemePreference | null = null;
+
+/** Test seam: clear the module-level cache between mounts. */
+export function resetStoredThemePreferenceForTests(): void {
+  storedPreference = null;
+}
 /** True once the import-time read has answered, with or without a value. */
 let preferenceSettled = Platform.OS === 'web';
 export const themePreferenceReady: Promise<void> =
@@ -180,7 +185,12 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const setPreference = useCallback((next: ThemePreference) => {
     setPreferenceState(next);
-    void AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch(() => {});
+    storedPreference = next === 'system' ? null : next;
+    if (next === 'system') {
+      void AsyncStorage.removeItem(THEME_STORAGE_KEY).catch(() => {});
+    } else {
+      void AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch(() => {});
+    }
   }, []);
 
   const resolvedName: ThemeName =

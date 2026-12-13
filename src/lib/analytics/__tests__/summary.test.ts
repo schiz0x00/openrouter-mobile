@@ -231,3 +231,44 @@ describe('summarizeKeyUsage over a missing response', () => {
     expect(summarizeKeyUsage(null).limitUsed).toBeNull();
   });
 });
+
+describe('summarizeActivity zero-spend ranking (item 6)', () => {
+  it('orders $0 groups by tokens then requests and carries both metrics', () => {
+    const summary = summarizeActivity([
+      {
+        date: '2026-01-01',
+        model: 'a/model',
+        provider_name: 'P1',
+        usage: 0,
+        requests: 10,
+        prompt_tokens: 100,
+        completion_tokens: 50,
+      } as never,
+      {
+        date: '2026-01-01',
+        model: 'b/model',
+        provider_name: 'P2',
+        usage: 0,
+        requests: 99,
+        prompt_tokens: 10,
+        completion_tokens: 10,
+      } as never,
+      {
+        date: '2026-01-01',
+        model: 'c/model',
+        provider_name: 'P1',
+        usage: 0,
+        requests: 5,
+        prompt_tokens: 1000,
+        completion_tokens: 0,
+      } as never,
+    ]);
+    // c/model (1000 tok) before a/model (150 tok) before b/model (20 tok),
+    // despite b/model having the most requests and alphabetical order.
+    expect(summary.topModels.map((m) => m.key)).toEqual(['c/model', 'a/model', 'b/model']);
+    expect(summary.topModels[0]?.tokens).toBe(1000);
+    expect(summary.topModels[0]?.requestCount).toBe(5);
+    expect(summary.topModels[0]?.hasShare).toBe(false);
+    expect(summary.spendFree).toBe(true);
+  });
+});

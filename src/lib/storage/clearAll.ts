@@ -24,7 +24,9 @@
  *
  * ## What "all local data" means, exhaustively
  *
- * Three surfaces, and only three, hold anything on this device:
+ * Four surfaces hold anything on this device (the fourth is the
+ * expo-image disk cache, cleared in step 3c — vendor logos are
+ * account-independent but they are files this app wrote):
  *
  *  1. **The keychain.** One entry, `or.credential.v1`, under the service
  *     `ai.openrouter.mobile.credential`. This is the only secret the app ever
@@ -64,6 +66,10 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { Image } from 'expo-image';
+import { Platform } from 'react-native';
+
+import { clearCopiedSecretNow } from './clipboardSecret';
 import { clearPublicQueryCache } from './queryCache';
 import { clearCredential } from './vault';
 
@@ -265,6 +271,30 @@ export async function clearAllLocalData(
     await clearPublicQueryCache();
   } catch (err) {
     errors.push(describe('Could not remove the cached model catalog', err));
+  }
+
+  // 3c. Clipboard secret + expo-image disk cache. The clipboard step is
+  // reported as a failure if the registered secret could not be cleared,
+  // so a wipe never reports ok while a copied key remains pasteable.
+  try {
+    const cleared = await clearCopiedSecretNow();
+    if (!cleared) {
+      errors.push('A copied key could not be cleared from the clipboard.');
+    }
+  } catch (err) {
+    errors.push(describe('Could not clear the clipboard', err));
+  }
+  try {
+    await Image.clearMemoryCache();
+    const diskCleared = await Image.clearDiskCache();
+    // expo-image resolves false on web always (and Android if the activity
+    // is gone); only native false counts as a failure we can act on... in
+    // practice ignore the boolean on web, report on native.
+    if (diskCleared === false && Platform.OS !== 'web') {
+      errors.push('The cached vendor logos could not be fully removed from disk.');
+    }
+  } catch (err) {
+    errors.push(describe('Could not remove cached images', err));
   }
 
   // 4. The cache itself, now that nothing can land in it.

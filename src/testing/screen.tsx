@@ -48,14 +48,24 @@ const mockedOpenrouter = openrouter as jest.Mocked<typeof openrouter>;
  *
  * Clearing matters beyond tidiness: a query whose observer unmounts leaves
  * a gc timer pending for the client's `gcTime` (5 minutes by default, up to
- * 7 days for the catalog). A worker that ran screen suites used to stay
- * alive on those timers until jest-worker force-killed it — the baseline
- * "worker process has failed to exit gracefully" warning — and
- * `--detectOpenHandles` never identified them (silent in band mode, a hang
- * on a single screen suite), so the suite had no working diagnostic for its
- * own loudest symptom. `client.clear()` destroys each query/mutation,
- * which clears its gc timer (`Removable.destroy`), while leaving the
- * deliberate default-`gcTime` semantics above untouched during the test.
+ * 7 days for the catalog), and so does a mutation. A worker that ran screen
+ * suites used to stay alive on those timers until jest-worker force-killed
+ * it — the baseline "worker process has failed to exit gracefully" warning —
+ * and `--detectOpenHandles` never identified them (silent in band mode, a
+ * hang on a single screen suite), so the suite had no working diagnostic for
+ * its own loudest symptom.
+ *
+ * `client.clear()` is only half the teardown: it destroys queries, which
+ * clears their gc timers, but `MutationCache.clear()` merely empties the
+ * cache map and leaves each mutation's gc timer armed (verified against the
+ * installed query-core; bisected to one suite idling for its full 60s
+ * mutation `gcTime` after its results printed). `clearHarnessQueryClients`
+ * therefore destroys every mutation explicitly before clearing, while
+ * leaving the deliberate default-`gcTime` semantics above untouched during
+ * the test. Belt and braces: `jest.setup.ts` also installs an unref'd
+ * `timeoutManager` provider, so a gc timer a suite's own teardown leaves
+ * armed (a non-harness client, or a `clear()` before unmount rescheduling
+ * one on the orphan) cannot hold the worker open either.
  */
 const harnessClientsStore = globalThis as unknown as {
   __openrouterHarnessQueryClients?: QueryClient[];
@@ -63,9 +73,20 @@ const harnessClientsStore = globalThis as unknown as {
 export const harnessQueryClients: QueryClient[] =
   (harnessClientsStore.__openrouterHarnessQueryClients ??= []);
 
-/** Destroys every harness client created so far, clearing their gc timers. */
+/**
+ * Destroys every harness client created so far, clearing their gc timers.
+ *
+ * Mutations are destroyed explicitly first: `MutationCache.clear()` does not
+ * call `destroy()` on them (see the registry note above), so `clear()` alone
+ * would leave each mutation's gc timer armed. Callers must unmount observers
+ * first (the setup's `afterEach` runs RNTL cleanup before this), or the
+ * unmount reschedules a gc timer on the orphaned entries.
+ */
 export function clearHarnessQueryClients(): void {
   for (const client of harnessQueryClients.splice(0)) {
+    for (const mutation of client.getMutationCache().getAll()) {
+      mutation.destroy();
+    }
     client.clear();
   }
 }

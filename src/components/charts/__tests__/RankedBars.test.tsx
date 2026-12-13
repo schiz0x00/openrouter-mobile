@@ -185,12 +185,12 @@ describe('RankedBars colour and columns', () => {
       />
     );
 
-    // The track also has height 8 (width '100%'); fills carry the animated
-    // percentage width. No caller colour may appear, and every fill shares
-    // the one single-series colour.
+    // Fills are full-width boxes scaled by transform (never width %), so
+    // select them by their track-colour background instead.
     const fills = barStyles(result).filter(
-      (s) => s.backgroundColor !== undefined && typeof s.width === 'string' && s.width !== '100%'
+      (s) => s.backgroundColor !== undefined && s.transform !== undefined
     );
+    expect(fills.every((s) => s.width === '100%')).toBe(true);
     expect(fills.length).toBeGreaterThan(0);
     const colors = new Set(fills.map((s) => s.backgroundColor));
     expect(colors.has('#FF0000')).toBe(false);
@@ -213,5 +213,29 @@ describe('RankedBars colour and columns', () => {
     // Detail sits under the value, one line.
     const detail = result.getByText('50% · 1.2M tok');
     expect(detail.props.numberOfLines).toBe(1);
+  });
+});
+
+describe('RankedBars generated summary', () => {
+  it('announces every rendered row, not just the first three (item 38)', async () => {
+    const result = await renderScreen(
+      <RankedBars
+        items={[
+          item('a/model', 'a/model', 50),
+          item('b/model', 'b/model', 40),
+          item('c/model', 'c/model', 30),
+          item('d/model', 'd/model', 20),
+          item('e/model', 'e/model', 10),
+        ]}
+        formatValue={(v) => formatMoney(v)}
+      />
+    );
+
+    const summary = result.getByRole('image').props.accessibilityLabel as string;
+    expect(summary).toContain('5 entries');
+    for (const label of ['a/model', 'b/model', 'c/model', 'd/model', 'e/model']) {
+      expect(summary).toContain(label);
+    }
+    expect(summary).toContain(formatMoney(10));
   });
 });

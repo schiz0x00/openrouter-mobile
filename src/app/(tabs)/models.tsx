@@ -49,7 +49,8 @@ import {
 } from '../../components/ui';
 import { FreshnessNote } from '../../components/FreshnessNote';
 import { useProviderIcons, useModels } from '../../hooks/queries';
-import { useTabWarm } from '../../hooks/useTabWarm';
+import { ApiError, toApiError } from '../../lib/api/errors';
+import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import type { ProviderIconMap } from '../../lib/catalog/vendorLogos';
 import type { Model } from '../../lib/api/schemas';
 import {
@@ -239,7 +240,8 @@ export default function ModelsScreen() {
   // The catalog is the largest read the app makes. Restored from disk at
   // launch when there is a stored copy; otherwise read once this tab is
   // warm, so it does not contend with the Overview's first requests.
-  const query = useModels(useTabWarm());
+  const query = useModels(useTabWarm(10_000));
+  const online = useIsOnline();
   const models = query.data;
 
   // One provider-icon map for the whole list (performance#6): hoisted to the
@@ -424,7 +426,11 @@ export default function ModelsScreen() {
       >
         <ScreenTitle title="Models" caption={titleCaption} />
         {query.dataUpdatedAt > 0 ? (
-          <FreshnessNote timestamp={query.dataUpdatedAt} suffix="" />
+          <FreshnessNote
+            timestamp={query.dataUpdatedAt || null}
+            suffix=""
+            error={query.data !== undefined && query.isError ? toApiError(query.error) : null}
+          />
         ) : null}
         <TextField
           variant="search"
@@ -498,7 +504,13 @@ export default function ModelsScreen() {
         }
         ListEmptyComponent={
           countLine === null ? (
-            query.isError && query.error ? (
+            query.data === undefined && (query.fetchStatus === 'paused' || !online) ? (
+              <ErrorState
+                compact
+                error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+                onRetry={() => void query.refetch()}
+              />
+            ) : query.isError && query.error ? (
               <ErrorState compact error={query.error} onRetry={() => void query.refetch()} />
             ) : (
               <View style={styles.stateBlock}>
@@ -673,7 +685,7 @@ function ModelSeparator() {
 /* ------------------------------------------------------- sort controls -- */
 
 /** The shared pill surface for the sort radios and the free-only toggle. */
-function pillStyle(theme: Theme, selected: boolean, pressed: boolean) {
+function pillStyle(theme: Theme, selected: boolean, pressed: boolean, focused?: boolean) {
   return [
     styles.sortPill,
     {
@@ -683,6 +695,14 @@ function pillStyle(theme: Theme, selected: boolean, pressed: boolean) {
       backgroundColor: selected ? theme.colors.accentSubtle : theme.colors.surfaceSunken,
     },
     pressed ? { opacity: 0.7 } : null,
+    focused
+      ? {
+          outlineColor: theme.colors.accent,
+          outlineWidth: 2,
+          outlineStyle: 'solid' as const,
+          borderRadius: theme.radius.pill,
+        }
+      : null,
   ];
 }
 
@@ -712,7 +732,9 @@ function SortControl({ value, onChange }: { value: SortKey; onChange: (key: Sort
             // so a screen-reader user could not tell which sort was selected.
             accessibilityLabel={option.label}
             accessibilityHint={option.hint}
-            style={({ pressed }) => pillStyle(theme, selected, pressed)}
+            style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) =>
+              pillStyle(theme, selected, pressed, focused)
+            }
           >
             <Text
               variant="caption"
@@ -754,7 +776,9 @@ function FreeOnlyPill({
       accessibilityState={{ checked: active }}
       accessibilityLabel="Free only"
       accessibilityHint="Show only free-variant models, priced at zero"
-      style={({ pressed }) => pillStyle(theme, active, pressed)}
+      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) =>
+        pillStyle(theme, active, pressed, focused)
+      }
     >
       <Text
         variant="caption"

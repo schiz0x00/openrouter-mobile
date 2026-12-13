@@ -78,6 +78,7 @@ interface TextFieldBaseProps {
   multiline?: boolean;
   keyboardType?: KeyboardTypeOptions;
   autoComplete?: TextInputProps['autoComplete'];
+  autoCapitalize?: TextInputProps['autoCapitalize'];
   /** Search variant only: clear button shown while `value` is non-empty. */
   onClear?: () => void;
   clearAccessibilityLabel?: string;
@@ -131,6 +132,7 @@ export function TextField(props: TextFieldProps) {
     multiline = false,
     keyboardType,
     autoComplete,
+    autoCapitalize = 'none',
     onClear,
     clearAccessibilityLabel = 'Clear text',
     disabled = false,
@@ -239,7 +241,7 @@ export function TextField(props: TextFieldProps) {
           onSubmitEditing={onSubmitEditing}
           autoFocus={autoFocus}
           maxLength={maxLength}
-          autoCapitalize="none"
+          autoCapitalize={autoCapitalize}
           autoCorrect={false}
           spellCheck={false}
           accessibilityLabel={accessibilityLabel}

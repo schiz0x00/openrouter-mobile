@@ -66,7 +66,10 @@ export function displayName(key: Pick<ApiKey, 'name' | 'label'>): string {
  * `summarizeKeyUsage` treats it (unavailable reads as uncapped there).
  */
 export function isKeyCapped(key: { limit?: number | null | undefined }): boolean {
-  return key.limit !== null && key.limit !== undefined;
+  // 0 reads as "No limit" (formatCap): a zero cap cannot be produced by any
+  // write route, and treating it as a real cap would suppress the uncapped
+  // warning and block the edit form.
+  return key.limit !== null && key.limit !== undefined && key.limit !== 0;
 }
 
 /**
@@ -100,6 +103,6 @@ export function capMeterCaption(keySummary: CapMeterInput): string {
           limit: keySummary.limit ?? null,
           limit_remaining: keySummary.limit_remaining ?? null,
         });
-  if (summary.limit === null) return 'No spend cap';
+  if (summary.isUncapped || summary.limit === null || summary.limit === 0) return 'No spend cap';
   return `${formatMoney(summary.usage)} of ${formatMoney(summary.limit)}`;
 }

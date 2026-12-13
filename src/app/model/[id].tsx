@@ -34,7 +34,9 @@ import { Pressable, StyleSheet, View } from 'react-native';
 
 import { blendedPerMillion, isFreeVariant, pricePerMillion, vendorOf } from '../(tabs)/models';
 import {
+  announce,
   Button,
+  PartialNotice,
   Chip,
   EmptyState,
   ErrorState,
@@ -50,10 +52,11 @@ import {
 } from '../../components/ui';
 import { VendorLogo } from '../../components/VendorLogo';
 import { useModel, useModelEndpoints, useProviderIcons } from '../../hooks/queries';
+import { FreshnessNote } from '../../components/FreshnessNote';
 import { toApiError } from '../../lib/api/errors';
 import type { ModelEndpoint, Model, ModelPricingOverride } from '../../lib/api/schemas';
 import type { ProviderIconMap } from '../../lib/catalog/vendorLogos';
-import { formatDayLabel, formatLastUpdated } from '../../lib/format/dates';
+import { formatDayLabel } from '../../lib/format/dates';
 import {
   compactNumber,
   formatDuration,
@@ -74,11 +77,10 @@ import { Spacing } from '../../theme/tokens';
  */
 function decodeModelId(value: string): string {
   if (!value) return '';
-  try {
-    return value.includes('%') ? decodeURIComponent(value) : value;
-  } catch {
-    return value;
-  }
+  // expo-router already decodes params once; a second decode would amplify
+  // double-encoded traversals (..%252F...). Defense in depth: dot/empty
+  // segments are rejected by encodeModelId at fetch time regardless.
+  return value;
 }
 
 /* ------------------------------------------------------------- pricing -- */
@@ -737,9 +739,15 @@ export default function ModelDetailScreen() {
               Added {formatDayLabel(new Date(model.created * 1000))}
             </Text>
           ) : null}
-          <Text variant="caption" tone="tertiary">
-            {formatLastUpdated(modelQuery.dataUpdatedAt)}
-          </Text>
+          <FreshnessNote
+            timestamp={modelQuery.dataUpdatedAt || null}
+            suffix=""
+            error={
+              modelQuery.data !== undefined && modelQuery.isError
+                ? toApiError(modelQuery.error)
+                : null
+            }
+          />
         </View>
       </View>
 
@@ -824,7 +832,7 @@ export default function ModelDetailScreen() {
         </Text>
         {endpointsQuery.isPending ? (
           <SkeletonList rows={3} />
-        ) : endpointsQuery.isError && endpointsQuery.error ? (
+        ) : endpointsQuery.isError && endpointsQuery.error && endpointsQuery.data === undefined ? (
           <ErrorState
             compact
             error={toApiError(endpointsQuery.error)}
@@ -841,6 +849,13 @@ export default function ModelDetailScreen() {
           </Surface>
         ) : (
           <>
+            {endpointsQuery.isError ? (
+              <PartialNotice
+                failedCount={1}
+                noun="refresh"
+                onRetry={() => void endpointsQuery.refetch()}
+              />
+            ) : null}
             <View style={styles.providerList}>
               {visibleProviders.map((provider, index) => (
                 <ProviderCard
@@ -929,12 +944,14 @@ function CopyableText({
     void Clipboard.setStringAsync(value)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
+        announce('Copied to clipboard');
         void haptics.selection();
         setCopied(true);
         if (timer.current) clearTimeout(timer.current);
         timer.current = setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
       })
       .catch(() => {
+        announce('Copy failed — the clipboard refused the copy');
         setCopied(false);
       });
   };
@@ -943,11 +960,15 @@ function CopyableText({
     <Pressable
       onPress={copy}
       accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
+      accessibilityLabel={copied ? 'Copied' : accessibilityLabel}
       accessibilityHint="Copies this identifier"
-      style={[
+      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
         styles.copyable,
         { minHeight: theme.spacing.xxl + theme.spacing.xl, justifyContent: 'center' },
+        pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+        focused
+          ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
+          : null,
       ]}
     >
       <Text variant="mono" tone={tone} numberOfLines={numberOfLines}>

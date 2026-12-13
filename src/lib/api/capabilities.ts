@@ -147,11 +147,10 @@ export type GatedCapability = Exclude<
  *     half of what they are looking at is missing too. A title reading only
  *     "Account balance needs a Management key" promises the balance and leaves
  *     the user waiting for history that will never arrive.
- *   - `analytics.query` is §6.9's onboarding state verbatim: *"Usage analytics
- *     needs a management key."* §6.9 is explicit that this is **not an error
- *     state**, so the wording is the whole design; a variant that reads like a
- *     failure ("Analytics needs a Management key") puts the screen back into
- *     the error voice the spec is overriding.
+ *   - `analytics.query`'s headline is normalized to match its siblings
+ *     (sentence case, no terminal punctuation); the §6.9 mandated sentence
+ *     *"Usage analytics needs a management key."* is carried verbatim as the
+ *     opening sentence of its body instead.
  *
  * The rest are written here. §7.2 gives no per-screen unavailable-data copy for
  * the keys, BYOK, workspaces, members or guardrails screens, so there is
@@ -167,8 +166,8 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
     body: 'The 30-day activity rollup is an analytics route, and analytics routes reject regular keys.',
   },
   'analytics.query': {
-    title: 'Usage analytics needs a management key.',
-    body: 'The analytics query engine — the source for spend-over-time, per-model and per-key breakdowns — is restricted to Management API keys.',
+    title: 'Usage analytics needs a Management key',
+    body: 'Usage analytics needs a management key. The analytics query engine — the source for spend-over-time, per-model and per-key breakdowns — is restricted to Management API keys.',
   },
   'keys.manage': {
     title: 'Key management needs a Management key',
@@ -202,9 +201,9 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
  * screen: a screen that offers only one of them leaves the other user with no
  * route out of a state they cannot leave on their own.
  *
- * The mandated *sentence* ("Usage analytics needs a management key.") is not
- * duplicated here: it is `MANAGEMENT_REQUIRED_COPY['analytics.query'].title`,
- * and a second copy of a fixed string is how the two come to differ.
+ * The mandated *sentence* ("Usage analytics needs a management key.") lives
+ * verbatim as the opening sentence of the analytics body in
+ * `MANAGEMENT_REQUIRED_COPY['analytics.query']`.
  *
  * Keyed by action rather than held in an array because the two are *not*
  * interchangeable: one opens OpenRouter's Management-key page and the other

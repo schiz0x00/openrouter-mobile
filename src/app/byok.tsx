@@ -32,11 +32,16 @@
  * than allowed to fail with a 403.
  */
 
+import { openExternal } from '../lib/external';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Linking, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useQuery } from '@tanstack/react-query';
 
 import { Icon } from '../components/ui/Icon';
+import * as ScreenCapture from 'expo-screen-capture';
+import { useRouter } from 'expo-router';
+
+import { FreshnessNote } from '../components/FreshnessNote';
 import { ManagementGate } from '../components/ManagementGate';
 import {
   Button,
@@ -46,7 +51,9 @@ import {
   ErrorState,
   InlineLink,
   ListRow,
+  NoKeyState,
   Notice,
+  PartialNotice,
   announce,
   Screen,
   Section,
@@ -72,8 +79,14 @@ import {
 import { fetchByokCredentials, fetchProviders } from '../lib/api/openrouter';
 import { toApiError, type ApiError } from '../lib/api/errors';
 import type { ByokCredential, Provider } from '../lib/api/schemas';
-import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
-import { useCan, useCredentialTier } from '../state/credential';
+import { formatTimestamp } from '../lib/format/dates';
+import {
+  useCan,
+  useCredentialEpoch,
+  useCredentialPending,
+  useCredentialStore,
+  useCredentialTier,
+} from '../state/credential';
 import { haptics, useTheme } from '../theme/ThemeProvider';
 
 /**
@@ -268,7 +281,7 @@ function FilterPill({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ selected }}
-      style={({ pressed }) => [
+      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
         styles.pill,
         {
           minHeight: 44,
@@ -280,6 +293,14 @@ function FilterPill({
           backgroundColor: selected ? theme.colors.accentSubtle : theme.colors.surfaceSunken,
         },
         pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+        focused
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+              borderRadius: theme.radius.pill,
+            }
+          : null,
       ]}
     >
       <Text variant="caption" tone={selected ? 'accent' : 'secondary'} numberOfLines={1}>
@@ -352,6 +373,15 @@ function CreateByokSheet({
   const [step, setStep] = useState<'provider' | 'form'>('provider');
   const [search, setSearch] = useState('');
   const [form, setForm] = useState<CreateState>(EMPTY_CREATE);
+
+  // Screen-capture protection while the provider key is revealed (item 46).
+  useEffect(() => {
+    if (!form.reveal || form.secret.length === 0) return;
+    void ScreenCapture.preventScreenCaptureAsync().catch(() => {});
+    return () => {
+      void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
+    };
+  }, [form.reveal, form.secret.length]);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   const providerNames = useProviderNames(visible);
@@ -695,6 +725,7 @@ function CreateByokSheet({
 
           <TextField
             label="Name"
+            autoCapitalize="words"
             hint="Optional. Helps you tell two keys for the same provider apart."
             value={form.name}
             onChangeText={(name) => setForm((current) => ({ ...current, name }))}
@@ -816,7 +847,7 @@ function CreateByokSheet({
             <InlineLink
               role="link"
               label="Set allowlists at openrouter.ai/settings/integrations"
-              onPress={() => void Linking.openURL(BYOK_SETTINGS_URL)}
+              onPress={() => openExternal(BYOK_SETTINGS_URL)}
             />
           </View>
 
@@ -894,7 +925,7 @@ function CredentialRow({
     .join(', ');
 
   return (
-    <Surface level="base" style={{ opacity: isDisabled ? 0.72 : 1 }}>
+    <Surface level="base">
       {/* The identity block is one accessibility node so it reads as a
           sentence; the action row below it stays outside, so VoiceOver still
           reaches both buttons as controls of their own. */}
@@ -973,8 +1004,20 @@ function CredentialRow({
 /* --------------------------------------------------------------- screen -- */
 
 export default function ByokScreen() {
+  const epoch = useCredentialEpoch();
+  const tier = useCredentialTier();
+  // Epoch-keyed remount: a credential swap drops all screen-local
+  // pagination/filter/mutation state instead of merging account A's rows
+  // into account B's list (items 21/55).
+  return <ByokScreenInner key={`${epoch}:${tier ?? 'none'}`} />;
+}
+
+function ByokScreenInner() {
+  const router = useRouter();
   const theme = useTheme();
   const tier = useCredentialTier();
+  const credentialPending = useCredentialPending();
+  const credentialStatus = useCredentialStore((s) => s.status);
   // `/api/v1/byok` is Management-key-only. `keys.manage` is the capability the
   // matrix currently exposes for the account-admin surface, and it is the same
   // credential class as this route; a dedicated `byok.manage` belongs in
@@ -1148,10 +1191,12 @@ export default function ByokScreen() {
    */
   const loadMoreCredentials = useCallback(async () => {
     if (loadingMore) return;
+    const epochAtCall = useCredentialStore.getState().epoch;
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
       const page = await fetchByokCredentials({ offset: all.length, limit: BYOK_PAGE_SIZE });
+      if (useCredentialStore.getState().epoch !== epochAtCall) return;
       const rows = page.data ?? [];
       if (page.totalCount != null) setFetchedTotal(page.totalCount);
       const known = new Set(all.map((credential) => credential.id));
@@ -1162,6 +1207,7 @@ export default function ByokScreen() {
         setExtraCredentials((current) => [...current, ...fresh]);
       }
     } catch (error) {
+      if (useCredentialStore.getState().epoch !== epochAtCall) return;
       setLoadMoreError(toApiError(error));
     } finally {
       setLoadingMore(false);
@@ -1198,6 +1244,42 @@ export default function ByokScreen() {
     [remove]
   );
 
+  if (credentialPending) {
+    return (
+      <Screen testID="byok-screen">
+        <View style={{ gap: theme.spacing.xs }}>
+          <Text variant="title1" accessibilityRole="header">
+            BYOK credentials
+          </Text>
+        </View>
+        <SkeletonList rows={4} />
+      </Screen>
+    );
+  }
+  if (credentialStatus === 'disconnected' || credentialStatus === 'invalid') {
+    return (
+      <Screen testID="byok-screen">
+        <View style={{ gap: theme.spacing.xs }}>
+          <Text variant="title1" accessibilityRole="header">
+            BYOK credentials
+          </Text>
+        </View>
+        <NoKeyState
+          headline={
+            credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'
+          }
+          copy={
+            credentialStatus === 'invalid'
+              ? 'OpenRouter did not accept the stored key. Connect a different Management key to manage BYOK credentials.'
+              : 'Connect an OpenRouter Management key to manage BYOK credentials.'
+          }
+          primaryAction={
+            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+          }
+        />
+      </Screen>
+    );
+  }
   if (!canManage) {
     return (
       <Screen testID="byok-screen">
@@ -1257,9 +1339,11 @@ export default function ByokScreen() {
         <Text variant="caption" tone="tertiary" tabular>
           {query.isPending ? 'Loading credentials…' : headerSummary}
         </Text>
-        <Text variant="caption" tone="tertiary">
-          {formatLastUpdated(query.dataUpdatedAt)}
-        </Text>
+        <FreshnessNote
+          timestamp={query.dataUpdatedAt || null}
+          suffix=""
+          error={query.data !== undefined && query.isError ? (query.error as ApiError) : null}
+        />
       </View>
 
       <Notice
@@ -1335,11 +1419,15 @@ export default function ByokScreen() {
 
       {query.isPending ? <SkeletonList rows={4} /> : null}
 
-      {query.isError ? (
+      {query.isError && query.data === undefined ? (
         <ErrorState error={query.error as ApiError} onRetry={() => void query.refetch()} />
       ) : null}
 
-      {!query.isPending && !query.isError && all.length === 0 ? (
+      {query.isError && query.data !== undefined ? (
+        <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
+      ) : null}
+
+      {!query.isPending && all.length === 0 ? (
         <EmptyState
           title="No provider credentials"
           body="Adding one lets OpenRouter call that provider using your own key, so requests to it are billed by the provider instead of drawing down OpenRouter credit. It is entirely optional — everything else in this app works without it."
@@ -1353,7 +1441,7 @@ export default function ByokScreen() {
         />
       ) : null}
 
-      {!query.isPending && !query.isError && all.length > 0 && visible.length === 0 ? (
+      {!query.isPending && all.length > 0 && visible.length === 0 ? (
         <EmptyState
           compact
           title="Nothing for this provider"
@@ -1388,7 +1476,7 @@ export default function ByokScreen() {
         </View>
       ) : null}
 
-      {!query.isPending && !query.isError && visible.length > 0 ? (
+      {!query.isPending && visible.length > 0 ? (
         <Section gap={theme.spacing.sm}>
           {visible.map((credential) => (
             <CredentialRow
@@ -1404,7 +1492,7 @@ export default function ByokScreen() {
         </Section>
       ) : null}
 
-      {hasShortfall && !query.isPending && !query.isError ? (
+      {hasShortfall && !query.isPending ? (
         <View style={{ gap: theme.spacing.sm }}>
           {loadMoreError ? (
             <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreCredentials()} />
@@ -1436,7 +1524,7 @@ export default function ByokScreen() {
           label="Open BYOK settings"
           variant="secondary"
           size="sm"
-          onPress={() => void Linking.openURL(BYOK_SETTINGS_URL)}
+          onPress={() => openExternal(BYOK_SETTINGS_URL)}
           leading={<Icon name="external" size={14} />}
           style={{ alignSelf: 'flex-start' }}
           accessibilityHint="Opens openrouter.ai in your browser, where allowlists and ordering are managed"

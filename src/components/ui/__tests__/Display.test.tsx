@@ -57,11 +57,18 @@ function flatStyleOf(node: { props: { style?: unknown } }): Record<string, unkno
 }
 
 describe('ProgressMeter', () => {
-  it('renders no track when the value is null (label + "No limit" only)', async () => {
+  it('renders no track and a dash when null is unmeasured (never "No limit")', async () => {
     await renderInTheme(<ProgressMeter value={null} caption="Spend cap" />);
     expect(screen.queryByRole('progressbar')).toBeNull();
     expect(screen.queryByTestId('progress-track')).toBeNull();
     expect(screen.getByText('Spend cap')).toBeTruthy();
+    expect(screen.queryByText('No limit')).toBeNull();
+    expect(screen.getByText('—')).toBeTruthy();
+  });
+
+  it('renders "No limit" only with noLimit', async () => {
+    await renderInTheme(<ProgressMeter value={null} caption="Spend cap" noLimit />);
+    expect(screen.queryByTestId('progress-track')).toBeNull();
     expect(screen.getByText('No limit')).toBeTruthy();
     expect(screen.queryByText('—')).toBeNull();
   });

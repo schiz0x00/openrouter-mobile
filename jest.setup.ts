@@ -8,6 +8,7 @@
 // inside a test, and every non-RTL suite failed with "Hooks cannot be defined
 // inside tests".
 import { cleanup } from '@testing-library/react-native';
+import { timeoutManager, type TimeoutProvider } from '@tanstack/react-query';
 
 // React Query resolves its promises on a macrotask, so a query that settles
 // after a `render` produces a state update outside `act`. Every screen test
@@ -19,6 +20,68 @@ console.error = (...args: unknown[]) => {
   if (typeof args[0] === 'string' && args[0].includes('not wrapped in act')) return;
   originalError(...args);
 };
+
+// --- React Query timers must not keep the worker alive ----------------------
+//
+// Every query/mutation schedules a gc timer through `timeoutManager` when its
+// last observer leaves (`Removable.scheduleGc`). Those timers are background
+// bookkeeping — garbage collection after 5min (queries), up to 7 days
+// (catalog), or 60s (a suite's custom client) — and a *ref'd* Node timer
+// keeps the jest worker's event loop alive until it fires or the worker is
+// force-killed ("A worker process has failed to exit gracefully").
+//
+// Clearing alone does not cover it, for two reasons verified against the
+// installed `@tanstack/query-core`:
+//   1. `MutationCache.clear()` does **not** destroy mutations — it empties
+//      the cache map and leaves each mutation's gc timer armed. (Queries are
+//      fine: `QueryCache.clear()` routes through `remove()` → `destroy()`.)
+//      The harness teardown below therefore destroys mutations explicitly —
+//      but that only reaches harness clients, and only if unmount happened
+//      first.
+//   2. A `clear()` while observers are still mounted is undone by the later
+//      unmount, whose `removeObserver` reschedules a gc timer on the orphaned
+//      entry no subsequent `clear()` can reach. Several suites clear their
+//      own clients exactly that way (direct `client.clear()` at test end).
+//
+// So the provider `unref`s every timer it creates: a gc/retry timer then
+// never keeps a process alive on its own, while still firing normally for as
+// long as anything else (the runner, another handle) keeps the worker
+// running. The delegation resolves `globalThis.setTimeout` *at call time* —
+// never a captured reference — so suites under jest fake timers still get
+// fake timers (`advanceTimersByTime` fires unref'd fake timers too; the
+// fake-timer clock ignores the ref flag). An earlier draft of this fix that
+// captured the real `setTimeout` here was rejected for precisely that reason;
+// lazy delegation is the difference.
+const unrefTimer = (id: unknown): void => {
+  const timer = id as { unref?: unknown } | null;
+  if (timer && typeof timer.unref === 'function') {
+    (timer.unref as () => void).call(timer);
+  }
+};
+
+const unrefTimeoutProvider: TimeoutProvider = {
+  setTimeout: (callback, delay) => {
+    const id = globalThis.setTimeout(callback, delay);
+    unrefTimer(id);
+    return id as unknown as number;
+  },
+  clearTimeout: (id) => {
+    if (id !== undefined) {
+      globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+    }
+  },
+  setInterval: (callback, delay) => {
+    const id = globalThis.setInterval(callback, delay);
+    unrefTimer(id);
+    return id as unknown as number;
+  },
+  clearInterval: (id) => {
+    if (id !== undefined) {
+      globalThis.clearInterval(id as unknown as ReturnType<typeof setInterval>);
+    }
+  },
+};
+timeoutManager.setTimeoutProvider(unrefTimeoutProvider);
 
 // --- React Native Testing Library cleanup ----------------------------------
 //
@@ -42,18 +105,33 @@ afterEach(async () => {
   // those timers until jest-worker force-killed it — the baseline "worker
   // process has failed to exit gracefully" warning that
   // `--detectOpenHandles` could not attribute (silent in band mode, a hang
-  // on a single screen suite). `clear()` destroys the queries, which
-  // clears their gc timers. The clients are reached through the registry
-  // `src/testing/screen.tsx` owns, so this file need not import the harness
-  // (and its `beforeEach`) into suites that never render a screen. An
-  // unref'd `timeoutManager` provider was rejected instead: capturing the
-  // real `setTimeout` at setup would bypass jest fake timers and break the
-  // fake-timer suites (focusPolling/queries).
+  // on a single screen suite).
+  //
+  // `clear()` alone is only half of that teardown: it destroys queries
+  // (→ their gc timers are cleared) but merely empties the mutation cache,
+  // leaving every mutation's gc timer armed — bisected to a single suite
+  // hanging for its full 60s mutation `gcTime` after printing its results,
+  // with the warning appearing only when a following suite shared the
+  // worker. So each mutation is destroyed explicitly first (`destroy()`
+  // clears its gc timer), then `clear()` takes the queries. The clients
+  // are reached through the registry `src/testing/screen.tsx` owns, so this
+  // file need not import the harness (and its `beforeEach`) into suites
+  // that never render a screen. Clients a suite created itself are covered
+  // by the unref'd provider above: their timers cannot hold the worker
+  // open even when a suite's own `clear()` leaves one armed.
   const clients = (
-    globalThis as unknown as { __openrouterHarnessQueryClients?: { clear(): void }[] }
+    globalThis as unknown as {
+      __openrouterHarnessQueryClients?: {
+        clear(): void;
+        getMutationCache(): { getAll(): { destroy(): void }[] };
+      }[];
+    }
   ).__openrouterHarnessQueryClients;
   if (clients) {
     for (const client of clients.splice(0)) {
+      for (const mutation of client.getMutationCache().getAll()) {
+        mutation.destroy();
+      }
       client.clear();
     }
   }

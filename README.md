@@ -272,9 +272,10 @@ app links to OpenRouter's privacy settings rather than making claims on their be
 **What is on disk.** The key is in the platform keychain; the redacted key label, tier and user id,
 the theme preference and the marketplace-visibility toggle are in app storage; and the public model
 catalog and provider-icon list are a file in the app's document directory so the Models tab can
-open without a network round trip. Balances, spend, analytics, the key list, BYOK credentials,
-workspaces and the organization roster are held in memory only and are never written to disk.
-"Delete all local data" removes all of the above.
+open without a network round trip, and the lab logos fetched for those screens sit in the image
+cache (`expo-image`), which "Delete all local data" clears along with everything above. Balances,
+spend, analytics, the key list, BYOK credentials, workspaces and the organization roster are held in
+memory only and are never written to disk.
 
 **Lab logos.** The catalog and model screens show each lab's mark, resolved the way the
 openrouter.ai site resolves it: a snapshot of the site's own author table (hosted files on

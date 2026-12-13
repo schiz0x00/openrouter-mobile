@@ -32,7 +32,7 @@
 
 import { useRouter } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
-import { I18nManager, Linking, Pressable, StyleSheet, View } from 'react-native';
+import { I18nManager, Pressable, StyleSheet, View } from 'react-native';
 
 import { RankedBars, TimeSeriesChart } from '../../components/charts';
 import { FreshnessNote } from '../../components/FreshnessNote';
@@ -71,7 +71,7 @@ import {
   useProviderIcons,
   type OverviewAnalyticsData,
 } from '../../hooks/queries';
-import { useTabWarm } from '../../hooks/useTabWarm';
+import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import { adaptRows, DIMENSIONS, METRICS } from '../../lib/analytics/rows';
 import {
   boundedDelta,
@@ -84,8 +84,9 @@ import {
 } from '../../lib/analytics/series';
 import { summarizeBalance, summarizeKeyUsage, summarizeRows } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
-import { toApiError } from '../../lib/api/errors';
+import { ApiError, toApiError } from '../../lib/api/errors';
 import type { KeyInfo } from '../../lib/api/schemas';
+import { openExternal } from '../../lib/external';
 import {
   RANGE_OPTIONS,
   formatDayLabel,
@@ -276,6 +277,7 @@ export default function OverviewScreen() {
   const router = useRouter();
 
   const status = useCredentialStore((s) => s.status);
+  const hydrated = useCredentialStore((s) => s.hydrated);
   const credentialError = useCredentialStore((s) => s.error);
   const keyLabel = useCredentialStore((s) => s.profile?.label ?? null);
   const verify = useCredentialStore((s) => s.verify);
@@ -291,6 +293,7 @@ export default function OverviewScreen() {
   const handleRangeChange = useCallback((next: RangeKey) => setRange('overview', next), [setRange]);
 
   const warm = useTabWarm();
+  const online = useIsOnline();
   const analyticsEnabled = connected && canAnalytics && warm;
 
   const keyQuery = useKeyInfo(tier, connected && warm);
@@ -601,6 +604,14 @@ export default function OverviewScreen() {
 
   /* ------------------------------------------------------ no credential -- */
 
+  if (!hydrated) {
+    return (
+      <Screen testID="overview-checking" contentStyle={FILL}>
+        <OverviewSkeleton />
+      </Screen>
+    );
+  }
+
   if (status === 'disconnected' || status === 'invalid') {
     return (
       <Screen testID="overview-connect-prompt" contentStyle={FILL}>
@@ -611,7 +622,7 @@ export default function OverviewScreen() {
             body={
               status === 'invalid'
                 ? 'OpenRouter did not accept the stored key, so there is nothing to report. Connect a different key to continue.'
-                : 'OpenRouter has no way to tell this app who you are until it has a key. Connect an OpenRouter API key and this screen becomes your balance, your burn rate and your top models.'
+                : 'OpenRouter has no way to tell this app who you are until it has a key. Connect an OpenRouter API key and this screen becomes your balance, your burn rate and your top models. You can browse the public model catalog without one.'
             }
           />
           {credentialError?.remedy ? (
@@ -635,6 +646,15 @@ export default function OverviewScreen() {
               router.push('/connect');
             }}
           />
+          <Button
+            label="Browse models first"
+            variant="ghost"
+            block
+            style={{ marginTop: theme.spacing.md }}
+            onPress={() => {
+              router.replace('/(tabs)/models');
+            }}
+          />
         </View>
       </Screen>
     );
@@ -643,6 +663,18 @@ export default function OverviewScreen() {
   // A stored key that has not been checked yet. Nothing on this screen may be
   // shown before the tier is known, because every section below is gated on it.
   if (!connected) {
+    if (credentialError) {
+      return (
+        <Screen
+          testID="overview-checking"
+          contentStyle={FILL}
+          onRefresh={() => void verify()}
+          refreshing={false}
+        >
+          <ErrorState error={credentialError} onRetry={() => void verify()} />
+        </Screen>
+      );
+    }
     return (
       <Screen testID="overview-checking" contentStyle={FILL}>
         <OverviewSkeleton />
@@ -713,10 +745,7 @@ export default function OverviewScreen() {
       ? `Spend over time. ${formatMoney(series.total)} total. Peak ${formatMoney(peak.v)} on ${formatDayLabel(new Date(peak.t))}. ${describeShape(series)}. Trending ${trendDirection(series)}.`
       : undefined;
 
-  const openSetLimit = () => {
-    // `.catch` because `openURL` rejects when no browser can handle the URL.
-    void Linking.openURL(KEYS_URL).catch(() => {});
-  };
+  const openSetLimit = () => openExternal(KEYS_URL);
 
   // The one-tap remedy for an empty window, offered where the empty panel is
   // — not at the Segmented the reader has already scrolled past.
@@ -756,6 +785,24 @@ export default function OverviewScreen() {
       />
     </View>
   );
+
+  if (
+    !online &&
+    creditsQuery.data === undefined &&
+    keyQuery.data === undefined &&
+    overviewQuery.data === undefined
+  ) {
+    return (
+      <Screen onRefresh={onRefresh} refreshing={false} testID="overview-screen">
+        {headerNode}
+        <ErrorState
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={onRefresh}
+          style={STATE}
+        />
+      </Screen>
+    );
+  }
 
   if (totalFailureError) {
     return (
@@ -809,7 +856,7 @@ export default function OverviewScreen() {
                 {formatMoney(balance.remaining)}
               </Text>
               <Text variant="captionStrong" tone="primary">
-                {`${formatMoney(balance.used)} of ${formatMoney(balance.purchased)} used`}
+                {`${formatMoney(balance.used, { compact: false })} of ${formatMoney(balance.purchased, { compact: false })} used`}
               </Text>
               <Text variant="micro" tone="tertiary">
                 Credits used
@@ -837,7 +884,7 @@ export default function OverviewScreen() {
                 amount={balance.remaining}
                 caption={
                   balance.used !== null && balance.purchased !== null
-                    ? `${formatMoney(balance.used)} of ${formatMoney(balance.purchased)} used`
+                    ? `${formatMoney(balance.used, { compact: false })} of ${formatMoney(balance.purchased, { compact: false })} used`
                     : undefined
                 }
               />
@@ -1106,7 +1153,7 @@ export default function OverviewScreen() {
                 {/* No track for "no limit": an empty meter reads as broken,
                     and the tone never showed at 0% width. Label + "No
                     limit" is the whole statement. */}
-                <ProgressMeter value={null} caption="Spend cap" />
+                <ProgressMeter value={null} caption="Spend cap" noLimit />
                 <Pressable
                   accessibilityRole="link"
                   accessibilityLabel="Set a limit at openrouter.ai/settings/keys"

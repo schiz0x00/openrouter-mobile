@@ -23,6 +23,8 @@ import NetInfo from '@react-native-community/netinfo';
 import {
   focusManager,
   onlineManager,
+  MutationCache,
+  QueryCache,
   QueryClient,
   QueryClientProvider,
 } from '@tanstack/react-query';
@@ -35,6 +37,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { isApiError } from '../lib/api/errors';
+import { clearIfExpired } from '../lib/storage/clipboardSecret';
 import { persistPublicQueryCache, restorePublicQueryCache } from '../lib/storage/queryCache';
 import { primeVault } from '../lib/storage/vault';
 import { useAppVisibilityStore } from '../state/appVisibility';
@@ -104,8 +107,53 @@ const RESTORE_SOFT_DEADLINE_MS = 250;
 // effect, which runs only after the first full render. See `primeVault`.
 primeVault();
 
+let authProbeEpoch: number | null = null;
+
+/**
+ * Re-probe the credential after an auth failure, at most once per epoch.
+ * The in-flight flag is cleared when the probe settles so a later failure
+ * under the same still-current credential can probe again.
+ */
+function probeAfterAuthFailure(): void {
+  const s = useCredentialStore.getState();
+  if (s.status !== 'connected') return;
+  if (authProbeEpoch === s.epoch) return;
+  authProbeEpoch = s.epoch;
+  void s.verify({ force: true }).finally(() => {
+    if (authProbeEpoch === s.epoch) authProbeEpoch = null;
+  });
+}
+
 function createQueryClient(): QueryClient {
+  const queryCache = new QueryCache({
+    onError: (error, query) => {
+      if (!isApiError(error) || !error.isAuthFailure) return;
+      const key = query.queryKey;
+      const first = key[0];
+      if (first === 'models' || first === 'providers' || first === 'model') return;
+      const s = useCredentialStore.getState();
+      if (s.status !== 'connected') return;
+      const trailing = key[key.length - 1];
+      if (typeof trailing !== 'number' || trailing !== s.epoch) return;
+      probeAfterAuthFailure();
+    },
+  });
+  const mutationCache = new MutationCache({
+    // Mirror of the query handler above: a mutation rejected as
+    // unauthenticated means the stored credential stopped working
+    // mid-session just as surely as a failed read does. Mutations carry
+    // no query key (and therefore no trailing epoch to compare), so the
+    // per-epoch dedupe inside `probeAfterAuthFailure` is the only guard —
+    // a mutation from a superseded credential failing late costs one
+    // bounded re-probe of the current one, never a wrong verdict.
+    onError: (error) => {
+      if (!isApiError(error) || !error.isAuthFailure) return;
+      probeAfterAuthFailure();
+    },
+  });
   return new QueryClient({
+    queryCache,
+    mutationCache,
     defaultOptions: {
       queries: {
         staleTime: 60_000,
@@ -123,6 +171,10 @@ function createQueryClient(): QueryClient {
       },
       mutations: {
         retry: false,
+        // Offline-paused mutations would spin forever and trap sheets
+        // undismissible; 'always' lets mutationFn run and fail honestly
+        // through the API client's bounded attempts (item 27).
+        networkMode: 'always',
       },
     },
   });
@@ -242,11 +294,21 @@ function useForegroundVerification(): null {
     if (Platform.OS === 'web') return;
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
+        void clearIfExpired();
         void verify({ source: 'foreground' });
         void hydrateAppVisibility();
       }
     });
-    return () => sub.remove();
+    const unsubOnline = onlineManager.subscribe((online) => {
+      if (online) {
+        const s = useCredentialStore.getState();
+        if (s.status === 'checking' && s.error?.retryable) void s.verify();
+      }
+    });
+    return () => {
+      sub.remove();
+      unsubOnline();
+    };
   }, [verify, hydrateAppVisibility]);
   return null;
 }

@@ -17,6 +17,7 @@ import { queryKeys } from '../hooks/queryKeys';
 import { capabilitiesFor, type Capability } from '../lib/api/capabilities';
 import { ApiError, errorFromResponse, toApiError } from '../lib/api/errors';
 import { keyInfoSchema, type KeyInfo } from '../lib/api/schemas';
+import { clearCopiedSecretNow } from '../lib/storage/clipboardSecret';
 import {
   clearCredential,
   isEphemeralStorage,
@@ -24,6 +25,7 @@ import {
   loadProfile,
   maskSecret,
   persistProfile,
+  removeStoredProfileBestEffort,
   saveCredential,
   type CredentialProfile,
   type CredentialTier,
@@ -220,6 +222,10 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // connect the user is still waiting on, throwing away the key they pasted.
     if (superseded(mine)) return;
     if (!secret) {
+      if (isEphemeralStorage()) {
+        await removeStoredProfileBestEffort();
+        if (superseded(mine)) return;
+      }
       set({ status: 'disconnected', profile: null, hydrated: true, isRevalidating: false });
       return;
     }
@@ -284,7 +290,11 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     } catch (err) {
       const error = toApiError(err);
       if (superseded(mine)) throw error;
-      if (hadConnection) {
+      if (!error.isAuthFailure && !hadConnection) {
+        // Transport failure on a first connect is inconclusive, not a
+        // rejection: restore the previous status and let the throw surface.
+        set({ status: previousStatus, error: null });
+      } else if (hadConnection) {
         // The stored credential was never probed and is untouched. Keep
         // describing the key that is actually in the vault. Writing this
         // rejection into the store would resurface it as a spurious
@@ -328,7 +338,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // the "busy" without the blank; only a first check with nothing on screen
     // to preserve still reports `'checking'`.
     const revalidating = get().status === 'connected';
-    set(revalidating ? { isRevalidating: true } : { status: 'checking' });
+    set(revalidating ? { isRevalidating: true, error: null } : { status: 'checking', error: null });
     try {
       const secret = await loadCredential();
       if (superseded(mine)) return;
@@ -398,12 +408,12 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
           lastVerifiedAt: null,
         });
       } else {
-        // 'invalid' rather than a 'checking' no screen renders: without a
-        // profile there is nothing to show, and leaving the status at
-        // 'checking' is a skeleton that never resolves. With a profile, the
-        // credential is still connected — the probe simply did not complete —
-        // so the status stays where it was and only the error surfaces.
-        set({ status: get().profile ? 'connected' : 'invalid', error });
+        // Transport failures are inconclusive, never 'invalid' (which means
+        // rejected): without a profile return to 'checking' with the error
+        // retained so screens render a retryable ErrorState instead of a
+        // perpetual skeleton or a false rejection. With a profile, stay
+        // connected and surface only the error.
+        set({ status: get().profile ? 'connected' : 'checking', error });
       }
     } finally {
       // Only when this call still owns the store. A superseded verify that
@@ -419,6 +429,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // it must be the winner. The token it claims is what invalidates every
     // verify/connect already in flight.
     claimEpoch();
+    await clearCopiedSecretNow().catch(() => {});
     await clearCredential();
     await dropAccountCache();
     set({
@@ -531,6 +542,21 @@ export function useCredentialTier(): CredentialTier | null {
 
 export function useIsConnected(): boolean {
   return useCredentialStore((s) => s.status === 'connected');
+}
+
+/**
+ * True while the credential verdict is not yet knowable: vault not yet
+ * hydrated, or a first probe still checking with no persisted profile.
+ * Screens render their skeleton in this window instead of a definitive
+ * disconnected/gated state. (Item 32.)
+ */
+export function useCredentialPending(): boolean {
+  return useCredentialStore((s) => !s.hydrated || (s.status === 'checking' && s.profile === null));
+}
+
+/** The credential error (probe failure), for checking-state retry UI. */
+export function useCredentialError() {
+  return useCredentialStore((s) => s.error);
 }
 
 /**

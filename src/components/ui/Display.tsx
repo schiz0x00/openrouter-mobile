@@ -20,6 +20,7 @@ import {
   type ViewStyle,
 } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import * as Clipboard from 'expo-clipboard';
 
 import { type Theme } from '../../theme/tokens';
 import { easeOut } from '../../theme/motion';
@@ -28,6 +29,7 @@ import { formatExact, formatMoney, formatPercent } from '../../lib/format/number
 import { Icon } from './Icon';
 import { Surface } from './Surface';
 import { Text, type TextTone } from './Text';
+import { announce } from './States';
 
 export interface StatProps {
   label: string;
@@ -183,6 +185,12 @@ export interface ProgressMeterProps {
   caption?: string;
   /** Announced name for the track. Defaults to the caption, else "Progress". */
   accessibilityLabel?: string;
+  /**
+   * Only meaningful when `value` is null/non-finite: asserts there genuinely
+   * is no cap ("No limit"). Without it, null renders as unavailable ("—"),
+   * never as a confident no-cap claim — null also means unmeasured/$0.
+   */
+  noLimit?: boolean;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -216,6 +224,7 @@ export function ProgressMeter({
   height = 6,
   caption,
   accessibilityLabel,
+  noLimit = false,
   style,
 }: ProgressMeterProps) {
   const theme = useTheme();
@@ -288,7 +297,7 @@ export function ProgressMeter({
     return (
       <View
         accessible
-        accessibilityLabel={`${name}: No limit`}
+        accessibilityLabel={noLimit ? `${name}: No limit` : `${name}: unavailable`}
         style={[caption ? styles.meterCaption : null, style]}
       >
         {caption ? (
@@ -297,7 +306,7 @@ export function ProgressMeter({
           </Text>
         ) : null}
         <Text variant="caption" tone="secondary" tabular numberOfLines={1}>
-          No limit
+          {noLimit ? 'No limit' : '—'}
         </Text>
       </View>
     );
@@ -574,21 +583,55 @@ export function MoneyDisplay({
   caption?: string;
   align?: 'left' | 'center';
 }) {
+  const [showExact, setShowExact] = React.useState(false);
+  const [copied, setCopied] = React.useState(false);
+  const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    []
+  );
+  const exact = formatExact(amount, { bare: false, withUnit: true });
+  const canInspect = amount !== null && Number.isFinite(amount);
   return (
     <View style={align === 'center' ? styles.centered : undefined}>
-      <Text
-        variant="display"
-        // The *exact* figure, not the displayed one. Above a thousand the hero
-        // is compact (`$1.28K`), which is §6.5's table and is the right width
-        // for a 34 pt number — and the one place a figure is allowed to be
-        // rounded is the place a screen reader would otherwise be told the
-        // rounded value as though it were the balance. `formatExact` is the
-        // always-precise mode the same table defines for exactly this.
-        accessibilityLabel={`${formatExact(amount, { bare: false, withUnit: true })}`}
+      <Pressable
+        disabled={!canInspect}
+        accessibilityRole={canInspect ? 'button' : undefined}
+        accessibilityLabel={
+          canInspect
+            ? `${exact}. ${showExact ? 'Showing exact amount' : 'Compact amount'}. Activate to ${showExact ? 'show compact amount' : 'show exact amount'}. Long press to copy exact amount.`
+            : undefined
+        }
+        accessibilityHint={
+          canInspect
+            ? 'Tap to toggle between compact and exact amount; long press copies the exact amount'
+            : undefined
+        }
+        onPress={() => setShowExact((v) => !v)}
+        onLongPress={() => {
+          if (amount === null) return;
+          void Clipboard.setStringAsync(formatExact(amount, { compact: false }))
+            .then((ok) => {
+              if (ok === false) throw new Error('refused');
+              setCopied(true);
+              announce('Copied exact amount');
+              if (timer.current) clearTimeout(timer.current);
+              timer.current = setTimeout(() => setCopied(false), 2200);
+            })
+            .catch(() => announce('Copy failed'));
+        }}
       >
-        {formatMoney(amount)}
-      </Text>
-      {caption ? (
+        <Text variant="display" accessibilityLabel={`${exact}`}>
+          {showExact ? formatExact(amount, { compact: false }) : formatMoney(amount)}
+        </Text>
+      </Pressable>
+      {copied ? (
+        <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
+          Copied exact amount
+        </Text>
+      ) : caption ? (
         <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
           {caption}
         </Text>

@@ -45,12 +45,14 @@
  * reading.
  */
 
+import { openExternal } from '../../lib/external';
 import { useQueryClient } from '@tanstack/react-query';
 import { router, Stack, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Linking, View } from 'react-native';
+import { View } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
+import { FreshnessNote } from '../../components/FreshnessNote';
 import { ManagementGate } from '../../components/ManagementGate';
 import {
   capMeterCaption,
@@ -89,9 +91,9 @@ import {
 } from '../../hooks/queries';
 import { summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
-import type { ApiError } from '../../lib/api/errors';
+import { toApiError, type ApiError } from '../../lib/api/errors';
 import type { ApiKey, LimitReset } from '../../lib/api/schemas';
-import { expiryState, formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
+import { expiryState, formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
 import { openRouterKeyUrl } from '../../lib/legal';
 import type { CredentialProfile } from '../../lib/storage/vault';
@@ -189,6 +191,10 @@ export default function KeyDetailScreen() {
   const profile = useCredentialStore((s) => s.profile);
   const disconnect = useCredentialStore((s) => s.disconnect);
   const isFocused = useIsFocused();
+  const isFocusedRef = React.useRef(isFocused);
+  React.useEffect(() => {
+    isFocusedRef.current = isFocused;
+  }, [isFocused]);
   const navigation = useNavigation() as unknown as NavigationLike | null | undefined;
 
   const params = useLocalSearchParams<{ hash?: string | string[] }>();
@@ -254,8 +260,9 @@ export default function KeyDetailScreen() {
     // A fresh sync (mount, a different key, a landed save) is server state,
     // not an edit — the untouched error suppression starts over with it.
     setNameTouched(false);
-    setCapMode(key.limit === null ? 'uncapped' : 'capped');
-    setCapText(key.limit === null ? '' : String(key.limit));
+    const seededUncapped = key.limit == null || key.limit === 0;
+    setCapMode(seededUncapped ? 'uncapped' : 'capped');
+    setCapText(seededUncapped ? '' : String(key.limit));
     setReset(asResetChoice(key.limit_reset));
     setKeyDisabled(key.disabled === true);
   }, []);
@@ -270,12 +277,19 @@ export default function KeyDetailScreen() {
   const nextLimit = capMode === 'uncapped' ? null : parsedCap;
   const nextReset = capMode === 'uncapped' ? 'never' : reset;
 
+  const baselineUncapped = apiKey !== null && (apiKey.limit == null || apiKey.limit === 0);
+  const baselineLimit = apiKey !== null && apiKey.limit === 0 ? null : (apiKey?.limit ?? null);
+  const baselineReset = baselineUncapped
+    ? 'never'
+    : apiKey !== null
+      ? asResetChoice(apiKey.limit_reset)
+      : 'never';
   const dirty =
     apiKey !== null &&
     (name !== (apiKey.name ?? '') ||
-      capMode !== (apiKey.limit === null ? 'uncapped' : 'capped') ||
-      nextLimit !== apiKey.limit ||
-      nextReset !== asResetChoice(apiKey.limit_reset) ||
+      capMode !== (baselineUncapped ? 'uncapped' : 'capped') ||
+      nextLimit !== baselineLimit ||
+      nextReset !== baselineReset ||
       keyDisabled !== (apiKey.disabled ?? false));
 
   // Reset the form when the key under us changes, and after a save lands — but
@@ -391,36 +405,60 @@ export default function KeyDetailScreen() {
    * both cases the key does not exist any more, and an app still authenticating
    * with it has to stop.
    */
-  const afterDelete = useCallback(async () => {
-    setConfirmingDelete(false);
-    void haptics.success();
-    // Deleting the credential this app is holding removes the app's own
-    // access. Say so by actually doing it, rather than leaving a stored key
-    // that now 401s on the next request.
-    //
-    // The cache goes with it. `disconnect()` already drops every cached
-    // response, but this is the belt to that suspenders: the previous
-    // account's key list (names, hashes, spend caps) must not survive a
-    // sign-out and be served intact to whoever connects next.
-    if (connected) {
-      await disconnect();
-      queryClient.clear();
-    }
-    // The delete has landed; any unsaved edits die with the key, so the dirty
-    // guard must not intercept this one removal.
-    discardAllowedRef.current = true;
-    // Pop only if this screen is still on top. The mutation can outlive the
-    // sheet if the user backed out of it (the sheet now prevents that while
-    // pending, but focus is still the authority — never pop whatever screen
-    // the user has since navigated to).
-    if (isFocused) router.back();
-  }, [connected, disconnect, isFocused, queryClient]);
+  const afterDelete = useCallback(
+    async (captured?: {
+      epoch: number;
+      label: string | null;
+      tier: string | null;
+      userId: string | null;
+      hash: string;
+    }) => {
+      setConfirmingDelete(false);
+      void haptics.success();
+      // Deleting the credential this app is holding removes the app's own
+      // access. Say so by actually doing it, rather than leaving a stored key
+      // that now 401s on the next request.
+      //
+      // The cache goes with it. `disconnect()` already drops every cached
+      // response, but this is the belt to that suspenders: the previous
+      // account's key list (names, hashes, spend caps) must not survive a
+      // sign-out and be served intact to whoever connects next.
+      const now = useCredentialStore.getState();
+      const stillSameCredential =
+        captured === undefined ||
+        (now.epoch === captured.epoch &&
+          (now.profile?.label ?? null) === captured.label &&
+          (now.profile?.tier ?? null) === captured.tier &&
+          (now.profile?.userId ?? null) === captured.userId);
+      if (connected && stillSameCredential) {
+        await disconnect();
+        queryClient.clear();
+      }
+      // The delete has landed; any unsaved edits die with the key, so the dirty
+      // guard must not intercept this one removal.
+      discardAllowedRef.current = true;
+      // Pop only if this screen is still on top. The mutation can outlive the
+      // sheet if the user backed out of it (the sheet now prevents that while
+      // pending, but focus is still the authority — never pop whatever screen
+      // the user has since navigated to).
+      if (isFocusedRef.current) router.back();
+    },
+    [connected, disconnect, queryClient]
+  );
 
   const handleConfirmDelete = useCallback(() => {
     if (!apiKey?.hash || deleteKey.isPending) return;
+    const storeNow = useCredentialStore.getState();
+    const captured = {
+      epoch: storeNow.epoch,
+      label: storeNow.profile?.label ?? null,
+      tier: storeNow.profile?.tier ?? null,
+      userId: storeNow.profile?.userId ?? null,
+      hash: apiKey.hash,
+    };
     deleteKey.mutate(apiKey.hash, {
       onSuccess: () => {
-        void afterDelete();
+        void afterDelete(captured);
       },
       // `DELETE` of a key that is already gone answers 404 because the route
       // asserts `deleted === true`. That is the outcome the user asked for —
@@ -428,7 +466,7 @@ export default function KeyDetailScreen() {
       // committed — so it takes the same path as success instead of leaving an
       // error on a sheet and a row on a list for a key that no longer exists.
       onError: (error) => {
-        if (deleteIsConverged(error)) void afterDelete();
+        if (deleteIsConverged(error)) void afterDelete(captured);
       },
     });
   }, [apiKey, afterDelete, deleteKey]);
@@ -588,6 +626,7 @@ export default function KeyDetailScreen() {
             tone={consumptionTone(used)}
             caption={capMeterCaption(keySummary)}
             height={8}
+            noLimit={uncapped}
           />
           <Text variant="caption" tone="tertiary" tabular>
             {uncapped
@@ -596,9 +635,19 @@ export default function KeyDetailScreen() {
           </Text>
         </View>
 
-        <Text variant="caption" tone="tertiary">
-          {formatLastUpdated(query.dataUpdatedAt)}
-        </Text>
+        <FreshnessNote
+          timestamp={(listed !== null ? query.dataUpdatedAt : detail.dataUpdatedAt) || null}
+          suffix=""
+          error={
+            listed !== null
+              ? query.data !== undefined && query.isError
+                ? toApiError(query.error)
+                : null
+              : detail.data !== undefined && detail.isError
+                ? toApiError(detail.error)
+                : null
+          }
+        />
       </View>
 
       {/* At most one notice (keys-models#4): connected outranks uncapped
@@ -639,6 +688,7 @@ export default function KeyDetailScreen() {
 
         <TextField
           label="Name"
+          autoCapitalize="words"
           value={name}
           onChangeText={(text) => {
             setName(text);
@@ -797,7 +847,7 @@ export default function KeyDetailScreen() {
               title="Open this key on openrouter.ai"
               subtitle="Revoke it, or see it in the account's key list"
               navigates
-              onPress={() => void Linking.openURL(openRouterKeyUrl(keyHash))}
+              onPress={() => openExternal(openRouterKeyUrl(keyHash))}
               accessibilityHint="Opens this key's page on openrouter.ai in your browser"
             />
           ) : null}
@@ -832,7 +882,7 @@ export default function KeyDetailScreen() {
           label="Manage keys on openrouter.ai"
           variant="secondary"
           size="sm"
-          onPress={() => void Linking.openURL(KEYS_URL)}
+          onPress={() => openExternal(KEYS_URL)}
           leading={<Icon name="external" size={14} />}
           style={{ alignSelf: 'flex-start' }}
         />
