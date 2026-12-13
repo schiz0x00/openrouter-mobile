@@ -724,3 +724,51 @@ describe('web refresh on the scroll={false} branch (item 18)', () => {
     await waitFor(() => expect(mockedOpenrouter.fetchWorkspaces).toHaveBeenCalled());
   });
 });
+
+describe('the hoisted budget editor', () => {
+  const STAGING = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+
+  it('keeps the workspace name it was opened with if the workspace leaves the list', async () => {
+    // The sheet derives its subtitle and body copy from the editing target.
+    // Deriving the name live from the refetchable list blanked it ("The most
+    //  can spend…") when a background refetch removed the workspace while
+    // the sheet was open, even though Save still targeted that workspace id.
+    givenApi({ fetchWorkspaces: [WORKSPACE, STAGING] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result, 'w1');
+    await fireEvent.press(await waitFor(() => result.getByTestId('budget-daily')));
+    await waitFor(() => expect(result.getByTestId('budget-input-daily')).toBeTruthy());
+    expect(result.getByText(/The most Production can spend/)).toBeTruthy();
+
+    // A refetch (reconnect/focus/pull) now returns a list without w1 — e.g.
+    // deleted at openrouter.ai by another client while the sheet was open.
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockResolvedValue([STAGING]);
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      list.props.refreshControl.props.onRefresh();
+    });
+    await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+
+    // The sheet is still open, still naming Production, never blank.
+    expect(result.getByTestId('budget-input-daily')).toBeTruthy();
+    expect(result.getByText(/The most Production can spend/)).toBeTruthy();
+    expect(result.queryByText(/The most  can spend/)).toBeNull();
+  });
+
+  it('does not re-render other cards when the editor opens or its budgets settle', async () => {
+    // Opening the editor flips screen state (editingTarget) and subscribes
+    // the screen to the edited workspace's budgets; neither may re-render
+    // the other visible cards. The pin is w2's expand-toggle host press
+    // closure: recreated iff that card's Pressable re-renders.
+    givenApi({ fetchWorkspaces: [WORKSPACE, STAGING] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByTestId('workspace-expand-w2')).toBeTruthy());
+    const expandBefore = result.getByTestId('workspace-expand-w2').props.onPress;
+
+    await expandCard(result, 'w1');
+    await fireEvent.press(await waitFor(() => result.getByTestId('budget-daily')));
+    await waitFor(() => expect(result.getByTestId('budget-input-daily')).toBeTruthy());
+
+    expect(result.getByTestId('workspace-expand-w2').props.onPress).toBe(expandBefore);
+  });
+});

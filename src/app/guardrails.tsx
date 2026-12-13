@@ -909,9 +909,15 @@ function Field({
  * mutations live in `GuardrailExpandedAssignments`, mounted only while this
  * card is expanded, so each expanded card owns its mutations outright and
  * one card's pending/error can never render on another. Delete is the one
- * exception that stays visible collapsed, so it is a screen-level mutation
- * whose pending/error are narrowed to this card by its variables — the same
- * isolation `byok.tsx` uses for its rows.
+ * exception that stays visible collapsed, so it is a screen-level mutation:
+ * while any delete is in flight every card's Delete trigger is disabled
+ * (starting a second delete on the shared observer would supersede the
+ * first and swallow its callbacks), each card reads only its own pending
+ * slice, and failures are retained per guardrail id in screen state. The
+ * delete confirmation and the assignment-picker state are likewise screen
+ * state, keyed by guardrail id, because the virtualized list unmounts rows
+ * scrolled beyond its window — card-local state would reset on remount,
+ * dropping an open confirmation or a half-made picker selection.
  */
 const GuardrailCard = memo(function GuardrailCard({
   guardrail,
@@ -927,13 +933,20 @@ const GuardrailCard = memo(function GuardrailCard({
   membersRosterOfflinePending,
   keysRosterFailed,
   membersRosterFailed,
+  confirmingDelete,
+  deleteBusy,
   deletePending,
   deleteError,
+  keysPickerState,
+  membersPickerState,
   onEdit,
   onToggleExpanded,
   onRetryKeysRoster,
   onRetryMembersRoster,
   onDelete,
+  onRequestDeleteConfirm,
+  onCancelDeleteConfirm,
+  onPickerStateChange,
 }: {
   guardrail: Guardrail;
   tier: CredentialTier | null;
@@ -958,21 +971,36 @@ const GuardrailCard = memo(function GuardrailCard({
   membersRosterOfflinePending: boolean;
   keysRosterFailed: boolean;
   membersRosterFailed: boolean;
+  /** Whether this card's delete confirmation is open. Screen-owned (see above). */
+  confirmingDelete: boolean;
   /**
-   * Delete state narrowed to this guardrail by the screen (mutation
-   * variables === this id), so another card's delete never disables this
-   * card's confirm or borrows its error.
+   * Whether *any* card's delete is in flight. While true, every card except
+   * the pending one's own confirm controls is disabled — a second
+   * `mutate()` on the shared observer would detach it from the first delete
+   * and swallow that delete's callbacks and error.
    */
+  deleteBusy: boolean;
+  /** This card's own delete in flight (mutation variables === this id). */
   deletePending: boolean;
+  /** This card's retained delete failure, keyed by id in screen state. */
   deleteError: ApiError | null;
+  /** Assignment-picker state for the Keys section, screen-owned by key. */
+  keysPickerState: AssignmentPickerState;
+  /** Assignment-picker state for the Members section, screen-owned by key. */
+  membersPickerState: AssignmentPickerState;
   onEdit: (guardrail: Guardrail) => void;
   onToggleExpanded: (guardrailId: string) => void;
   onRetryKeysRoster: () => void;
   onRetryMembersRoster: () => void;
   onDelete: (guardrailId: string, onDone: () => void) => void;
+  onRequestDeleteConfirm: (guardrailId: string) => void;
+  onCancelDeleteConfirm: (guardrailId: string) => void;
+  onPickerStateChange: (
+    pickerKey: string,
+    updater: (previous: AssignmentPickerState) => AssignmentPickerState
+  ) => void;
 }) {
   const theme = useTheme();
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   const zdrOn = zdrProviders(guardrail);
   const models = listState(guardrail.allowed_models);
@@ -982,8 +1010,12 @@ const GuardrailCard = memo(function GuardrailCard({
   const byokState = triState(guardrail.include_byok_in_budgets);
 
   const handleRemove = useCallback(() => {
-    onDelete(guardrail.id, () => setConfirmingDelete(false));
-  }, [guardrail.id, onDelete]);
+    onDelete(guardrail.id, () => onCancelDeleteConfirm(guardrail.id));
+  }, [guardrail.id, onDelete, onCancelDeleteConfirm]);
+
+  const handleRequestDeleteConfirm = useCallback(() => {
+    onRequestDeleteConfirm(guardrail.id);
+  }, [guardrail.id, onRequestDeleteConfirm]);
 
   const handleToggleExpanded = useCallback(() => {
     onToggleExpanded(guardrail.id);
@@ -1096,7 +1128,12 @@ const GuardrailCard = memo(function GuardrailCard({
           variant="secondary"
           size="sm"
           onPress={handleToggleExpanded}
-          accessibilityHint="Lists the keys and members this guardrail applies to"
+          expanded={expanded}
+          accessibilityHint={
+            expanded
+              ? 'Hides the keys and members this guardrail applies to'
+              : 'Lists the keys and members this guardrail applies to'
+          }
         />
       </View>
 
@@ -1114,6 +1151,9 @@ const GuardrailCard = memo(function GuardrailCard({
           membersRosterFailed={membersRosterFailed}
           onRetryKeysRoster={onRetryKeysRoster}
           onRetryMembersRoster={onRetryMembersRoster}
+          keysPickerState={keysPickerState}
+          membersPickerState={membersPickerState}
+          onPickerStateChange={onPickerStateChange}
         />
       ) : null}
 
@@ -1139,7 +1179,7 @@ const GuardrailCard = memo(function GuardrailCard({
                 block
                 onPress={() => {
                   if (deletePending) return;
-                  setConfirmingDelete(false);
+                  onCancelDeleteConfirm(guardrail.id);
                 }}
                 disabled={deletePending}
               />
@@ -1150,6 +1190,7 @@ const GuardrailCard = memo(function GuardrailCard({
                 block
                 onPress={handleRemove}
                 loading={deletePending}
+                disabled={deleteBusy && !deletePending}
                 accessibilityHint="Deletes this guardrail and stops it restricting any key"
               />
             </View>
@@ -1159,7 +1200,8 @@ const GuardrailCard = memo(function GuardrailCard({
             label="Delete guardrail"
             variant="destructive"
             size="sm"
-            onPress={() => setConfirmingDelete(true)}
+            onPress={handleRequestDeleteConfirm}
+            disabled={deleteBusy}
             loading={deletePending}
             style={{ alignSelf: 'flex-start' }}
             accessibilityHint="Asks for confirmation before deleting this guardrail"
@@ -1193,6 +1235,9 @@ function GuardrailExpandedAssignments({
   membersRosterFailed,
   onRetryKeysRoster,
   onRetryMembersRoster,
+  keysPickerState,
+  membersPickerState,
+  onPickerStateChange,
 }: {
   guardrailId: string;
   guardrailName: string;
@@ -1206,6 +1251,12 @@ function GuardrailExpandedAssignments({
   membersRosterFailed: boolean;
   onRetryKeysRoster: () => void;
   onRetryMembersRoster: () => void;
+  keysPickerState: AssignmentPickerState;
+  membersPickerState: AssignmentPickerState;
+  onPickerStateChange: (
+    pickerKey: string,
+    updater: (previous: AssignmentPickerState) => AssignmentPickerState
+  ) => void;
 }) {
   const theme = useTheme();
   const queryClient = useQueryClient();
@@ -1270,6 +1321,9 @@ function GuardrailExpandedAssignments({
     <View style={{ gap: theme.spacing.md }}>
       <AssignmentSection
         title="Keys"
+        pickerKey={`${guardrailId}:keys`}
+        pickerState={keysPickerState}
+        onPickerStateChange={onPickerStateChange}
         guardrailName={guardrailName}
         totalCount={keysTotalCount}
         pending={assignKeys.isPending || unassignKeys.isPending}
@@ -1324,6 +1378,9 @@ function GuardrailExpandedAssignments({
 
       <AssignmentSection
         title="Members"
+        pickerKey={`${guardrailId}:members`}
+        pickerState={membersPickerState}
+        onPickerStateChange={onPickerStateChange}
         guardrailName={guardrailName}
         totalCount={membersTotalCount}
         pending={assignMembers.isPending || unassignMembers.isPending}
@@ -1428,6 +1485,36 @@ function PolicyFactRow({
 const PICKER_PAGE_SIZE = 20;
 
 /**
+ * One assignment picker's ephemeral UI state. Screen-owned, keyed
+ * `${guardrailId}:keys` / `${guardrailId}:members`: the virtualized list
+ * unmounts a card scrolled beyond its window (and collapsing a card
+ * unmounts this section outright), so state held here — in
+ * `GuardrailExpandedAssignments` or its sections — reset on remount and a
+ * half-made pick (selections, typed search) vanished. The screen holds it
+ * beside `expandedIds`, where it survives both.
+ */
+interface AssignmentPickerState {
+  picking: boolean;
+  selected: string[];
+  confirmingId: string | null;
+  search: string;
+  visibleCount: number;
+}
+
+/**
+ * The untouched picker. One shared frozen-shape instance: a card whose
+ * picker was never opened receives this exact object on every render, so
+ * its identity never breaks the memoized card's shallow compare.
+ */
+const DEFAULT_PICKER_STATE: AssignmentPickerState = {
+  picking: false,
+  selected: [],
+  confirmingId: null,
+  search: '',
+  visibleCount: PICKER_PAGE_SIZE,
+};
+
+/**
  * Assign / unassign for one subject type.
  *
  * A guardrail with nothing assigned is inert, so this is offered inline rather
@@ -1436,6 +1523,9 @@ const PICKER_PAGE_SIZE = 20;
  */
 function AssignmentSection({
   title,
+  pickerKey,
+  pickerState,
+  onPickerStateChange,
   guardrailName,
   totalCount,
   assigned,
@@ -1451,6 +1541,14 @@ function AssignmentSection({
   onRemove,
 }: {
   title: string;
+  /** Screen-state key for this picker's state (`${guardrailId}:keys|members`). */
+  pickerKey: string;
+  /** This picker's screen-owned state (see `AssignmentPickerState`). */
+  pickerState: AssignmentPickerState;
+  onPickerStateChange: (
+    pickerKey: string,
+    updater: (previous: AssignmentPickerState) => AssignmentPickerState
+  ) => void;
   guardrailName: string;
   /**
    * The server's total for this side, from the detail read — not the number
@@ -1492,11 +1590,13 @@ function AssignmentSection({
   onRemove: (ids: string[]) => void;
 }) {
   const theme = useTheme();
-  const [picking, setPicking] = useState(false);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
-  const [search, setSearch] = useState('');
-  const [visibleCount, setVisibleCount] = useState(PICKER_PAGE_SIZE);
+  const { picking, selected, confirmingId, search, visibleCount } = pickerState;
+  const setPickerState = useCallback(
+    (updater: (previous: AssignmentPickerState) => AssignmentPickerState) => {
+      onPickerStateChange(pickerKey, updater);
+    },
+    [onPickerStateChange, pickerKey]
+  );
 
   const assignSelected = useCallback(() => {
     if (selected.length === 0) return;
@@ -1506,25 +1606,33 @@ function AssignmentSection({
     // the accounts (slow, flaky) where re-picking hurts most.
     onAdd(selected, {
       onSuccess: () => {
-        setSelected([]);
-        setSearch('');
-        setVisibleCount(PICKER_PAGE_SIZE);
-        setPicking(false);
+        setPickerState((previous) => ({
+          ...previous,
+          selected: [],
+          search: '',
+          visibleCount: PICKER_PAGE_SIZE,
+          picking: false,
+        }));
       },
     });
-  }, [onAdd, selected]);
+  }, [onAdd, selected, setPickerState]);
 
   const closePicker = useCallback(() => {
-    setPicking(false);
-    setSelected([]);
-    setSearch('');
-    setVisibleCount(PICKER_PAGE_SIZE);
-  }, []);
+    setPickerState((previous) => ({
+      ...previous,
+      picking: false,
+      selected: [],
+      search: '',
+      visibleCount: PICKER_PAGE_SIZE,
+    }));
+  }, [setPickerState]);
 
-  const changeSearch = useCallback((text: string) => {
-    setSearch(text);
-    setVisibleCount(PICKER_PAGE_SIZE);
-  }, []);
+  const changeSearch = useCallback(
+    (text: string) => {
+      setPickerState((previous) => ({ ...previous, search: text, visibleCount: PICKER_PAGE_SIZE }));
+    },
+    [setPickerState]
+  );
 
   const query = search.trim().toLowerCase();
   const filteredCandidates =
@@ -1606,7 +1714,9 @@ function AssignmentSection({
                   accessibilityLabel={`Remove ${item.label}`}
                   variant="ghost"
                   size="sm"
-                  onPress={() => setConfirmingId(item.id)}
+                  onPress={() =>
+                    setPickerState((previous) => ({ ...previous, confirmingId: item.id }))
+                  }
                   disabled={pending}
                   testID={`unassign-${item.id}`}
                   accessibilityHint={`Stops ${item.label} being governed by this guardrail`}
@@ -1624,7 +1734,9 @@ function AssignmentSection({
                 <Button
                   label="Keep"
                   variant="secondary"
-                  onPress={() => setConfirmingId(null)}
+                  onPress={() =>
+                    setPickerState((previous) => ({ ...previous, confirmingId: null }))
+                  }
                   style={styles.action}
                   testID={`keep-${item.id}`}
                 />
@@ -1633,7 +1745,7 @@ function AssignmentSection({
                   accessibilityLabel={`Remove ${item.label}`}
                   variant="destructive"
                   onPress={() => {
-                    setConfirmingId(null);
+                    setPickerState((previous) => ({ ...previous, confirmingId: null }));
                     onRemove([item.id]);
                   }}
                   disabled={pending}
@@ -1670,9 +1782,12 @@ function AssignmentSection({
                   <Pressable
                     key={item.id}
                     onPress={() =>
-                      setSelected((current) =>
-                        on ? current.filter((x) => x !== item.id) : [...current, item.id]
-                      )
+                      setPickerState((previous) => ({
+                        ...previous,
+                        selected: on
+                          ? previous.selected.filter((x) => x !== item.id)
+                          : [...previous.selected, item.id],
+                      }))
                     }
                     accessibilityRole="checkbox"
                     accessibilityState={{ checked: on }}
@@ -1700,7 +1815,12 @@ function AssignmentSection({
                   label={`Show more candidates (${filteredCandidates.length - visibleCount} more)`}
                   variant="ghost"
                   size="sm"
-                  onPress={() => setVisibleCount((current) => current + PICKER_PAGE_SIZE)}
+                  onPress={() =>
+                    setPickerState((previous) => ({
+                      ...previous,
+                      visibleCount: previous.visibleCount + PICKER_PAGE_SIZE,
+                    }))
+                  }
                   style={{ alignSelf: 'flex-start' }}
                   accessibilityHint="Shows more candidates in this picker"
                 />
@@ -1727,7 +1847,7 @@ function AssignmentSection({
               label={`Assign ${title.toLowerCase()}`}
               variant="secondary"
               size="sm"
-              onPress={() => setPicking(true)}
+              onPress={() => setPickerState((previous) => ({ ...previous, picking: true }))}
               style={{ alignSelf: 'flex-start' }}
               accessibilityHint={`Chooses which ${title.toLowerCase()} this guardrail governs`}
             />
@@ -1799,12 +1919,17 @@ function GuardrailsScreenInner() {
     rosterMembersQuery.fetchStatus,
     online
   );
+  // Depend on the stable `refetch` alone: the whole query result is a fresh
+  // proxy-paced object every render, so depending on it rebuilt these
+  // callbacks every render and defeated every card's memo compare.
+  const refetchKeysRoster = rosterKeysQuery.refetch;
+  const refetchMembersRoster = rosterMembersQuery.refetch;
   const retryKeysRoster = useCallback(() => {
-    void rosterKeysQuery.refetch();
-  }, [rosterKeysQuery]);
+    void refetchKeysRoster();
+  }, [refetchKeysRoster]);
   const retryMembersRoster = useCallback(() => {
-    void rosterMembersQuery.refetch();
-  }, [rosterMembersQuery]);
+    void refetchMembersRoster();
+  }, [refetchMembersRoster]);
 
   const toggleExpanded = useCallback((guardrailId: string) => {
     setExpandedIds((current) => {
@@ -1819,21 +1944,93 @@ function GuardrailsScreenInner() {
     setEditing(guardrail);
   }, []);
 
-  // Delete is one screen-level mutation; each card reads only its own slice
-  // (variables === its id), so a pending or failed delete on one guardrail
-  // never disables or stains another card's confirm.
+  // Delete confirmations are screen state, keyed by guardrail id, for the
+  // same reason expandedIds is: the windowed list unmounts a card scrolled
+  // beyond its window, and a card-local confirmation would reset to closed
+  // on remount — a guard on a destructive action must not evaporate mid-pick.
+  const [confirmingDeleteIds, setConfirmingDeleteIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  const requestDeleteConfirm = useCallback((guardrailId: string) => {
+    setConfirmingDeleteIds((current) => {
+      if (current.has(guardrailId)) return current;
+      const next = new Set(current);
+      next.add(guardrailId);
+      return next;
+    });
+  }, []);
+  const cancelDeleteConfirm = useCallback((guardrailId: string) => {
+    setConfirmingDeleteIds((current) => {
+      if (!current.has(guardrailId)) return current;
+      const next = new Set(current);
+      next.delete(guardrailId);
+      return next;
+    });
+  }, []);
+
+  // Picker state is screen state too (see `AssignmentPickerState`): a card
+  // scrolled out of the window, or collapsed, unmounts its section, and
+  // selections/search made before that must still be there on return.
+  const [pickerStates, setPickerStates] = useState<Readonly<Record<string, AssignmentPickerState>>>(
+    {}
+  );
+  const updatePickerState = useCallback(
+    (pickerKey: string, updater: (previous: AssignmentPickerState) => AssignmentPickerState) => {
+      setPickerStates((current) => {
+        const previous = current[pickerKey] ?? DEFAULT_PICKER_STATE;
+        const next = updater(previous);
+        if (next === previous) return current;
+        return { ...current, [pickerKey]: next };
+      });
+    },
+    []
+  );
+
+  // Delete is one screen-level mutation, but it is *shared*: a second
+  // `mutate()` while one is in flight detaches the observer from the first
+  // mutation and overwrites its per-call options, so the first delete's
+  // onSuccess/onError would never fire. While a delete is pending every
+  // card's Delete controls are therefore disabled (`deleteBusy` below) and
+  // `handleDelete` refuses a second start outright. Failures are retained
+  // per guardrail id here rather than sliced from the mutation's variables,
+  // which a later delete would overwrite — card A's error must survive
+  // card B's subsequent delete attempt.
   const remove = useDeleteGuardrail(tier);
   const removeMutate = remove.mutate;
+  const removeIsPending = remove.isPending;
+  const [deleteErrors, setDeleteErrors] = useState<Readonly<Record<string, ApiError>>>({});
   const handleDelete = useCallback(
     (guardrailId: string, onDone: () => void) => {
+      if (removeIsPending) return;
+      setDeleteErrors((current) => {
+        if (!(guardrailId in current)) return current;
+        const next = { ...current };
+        delete next[guardrailId];
+        return next;
+      });
       removeMutate(guardrailId, {
         onSuccess: () => {
           onDone();
+          setPickerStates((current) => {
+            const keysKey = `${guardrailId}:keys`;
+            const membersKey = `${guardrailId}:members`;
+            if (!(keysKey in current) && !(membersKey in current)) return current;
+            const next = { ...current };
+            delete next[keysKey];
+            delete next[membersKey];
+            return next;
+          });
           void haptics.success();
+        },
+        onError: (error) => {
+          setDeleteErrors((current) => ({
+            ...current,
+            [guardrailId]: toApiError(error),
+          }));
         },
       });
     },
-    [removeMutate]
+    [removeMutate, removeIsPending]
   );
 
   // Every open is a fresh sheet: the counter is part of the key, so the
@@ -1962,33 +2159,56 @@ function GuardrailsScreenInner() {
    * card only re-renders when its own facts change — not on every screen
    * render (a collapsed card holds no subscriptions of its own to wake it).
    */
+  // Stable primitives lifted out of the query/mutation result objects for
+  // the dependency list below: depending on the objects themselves (fresh
+  // identities every render) recreated this callback — and with it every
+  // card's props — on every screen render, defeating the memo. The roster
+  // arrays and roster failure flags are likewise passed only to the
+  // expanded card: a collapsed card never reads them, and broadcasting a
+  // roster landing to every visible card re-rendered the window for
+  // nothing (the members roster is structuralSharing:false, so every
+  // refetch would broadcast again).
+  const rosterKeysData = rosterKeysQuery.data;
+  const rosterKeysIsError = rosterKeysQuery.isError;
+  const rosterMembersIsError = rosterMembersQuery.isError;
+  const removeVariables = remove.variables;
   const renderGuardrailItem = useCallback<ListRenderItem<Guardrail>>(
-    ({ item }) => (
-      <GuardrailCard
-        guardrail={item}
-        tier={tier}
-        assignedCount={assignedCountFor(item.id)}
-        workspaceName={
-          item.workspace_id ? (workspaceNameById.get(item.workspace_id) ?? null) : null
-        }
-        isDefault={defaultGuardrailIds.has(item.id)}
-        expanded={expandedIds.has(item.id)}
-        online={online}
-        rosterKeys={rosterKeysQuery.data}
-        rosterMembers={rosterMembers}
-        keysRosterOfflinePending={keysRosterOfflinePending}
-        membersRosterOfflinePending={membersRosterOfflinePending}
-        keysRosterFailed={rosterKeysQuery.isError}
-        membersRosterFailed={rosterMembersQuery.isError}
-        deletePending={remove.isPending && remove.variables === item.id}
-        deleteError={remove.variables === item.id ? (remove.error as ApiError | null) : null}
-        onEdit={handleEdit}
-        onToggleExpanded={toggleExpanded}
-        onRetryKeysRoster={retryKeysRoster}
-        onRetryMembersRoster={retryMembersRoster}
-        onDelete={handleDelete}
-      />
-    ),
+    ({ item }) => {
+      const expanded = expandedIds.has(item.id);
+      return (
+        <GuardrailCard
+          guardrail={item}
+          tier={tier}
+          assignedCount={assignedCountFor(item.id)}
+          workspaceName={
+            item.workspace_id ? (workspaceNameById.get(item.workspace_id) ?? null) : null
+          }
+          isDefault={defaultGuardrailIds.has(item.id)}
+          expanded={expanded}
+          online={online}
+          rosterKeys={expanded ? rosterKeysData : undefined}
+          rosterMembers={expanded ? rosterMembers : undefined}
+          keysRosterOfflinePending={expanded ? keysRosterOfflinePending : false}
+          membersRosterOfflinePending={expanded ? membersRosterOfflinePending : false}
+          keysRosterFailed={expanded ? rosterKeysIsError : false}
+          membersRosterFailed={expanded ? rosterMembersIsError : false}
+          confirmingDelete={confirmingDeleteIds.has(item.id)}
+          deleteBusy={removeIsPending}
+          deletePending={removeIsPending && removeVariables === item.id}
+          deleteError={deleteErrors[item.id] ?? null}
+          keysPickerState={pickerStates[`${item.id}:keys`] ?? DEFAULT_PICKER_STATE}
+          membersPickerState={pickerStates[`${item.id}:members`] ?? DEFAULT_PICKER_STATE}
+          onEdit={handleEdit}
+          onToggleExpanded={toggleExpanded}
+          onRetryKeysRoster={retryKeysRoster}
+          onRetryMembersRoster={retryMembersRoster}
+          onDelete={handleDelete}
+          onRequestDeleteConfirm={requestDeleteConfirm}
+          onCancelDeleteConfirm={cancelDeleteConfirm}
+          onPickerStateChange={updatePickerState}
+        />
+      );
+    },
     [
       tier,
       assignedCountFor,
@@ -1996,18 +2216,25 @@ function GuardrailsScreenInner() {
       defaultGuardrailIds,
       expandedIds,
       online,
-      rosterKeysQuery.data,
+      rosterKeysData,
       rosterMembers,
       keysRosterOfflinePending,
       membersRosterOfflinePending,
-      rosterKeysQuery.isError,
-      rosterMembersQuery.isError,
-      remove,
+      rosterKeysIsError,
+      rosterMembersIsError,
+      confirmingDeleteIds,
+      pickerStates,
+      deleteErrors,
+      removeIsPending,
+      removeVariables,
       handleEdit,
       toggleExpanded,
       retryKeysRoster,
       retryMembersRoster,
       handleDelete,
+      requestDeleteConfirm,
+      cancelDeleteConfirm,
+      updatePickerState,
     ]
   );
 
@@ -2036,6 +2263,200 @@ function GuardrailsScreenInner() {
   ]
     .filter(Boolean)
     .join(' · ');
+
+  // Stable primitives + refetches for the memoized list header/footer
+  // below. Depending on the whole query objects would rebuild the header
+  // element on every render (their identities are fresh proxies); the
+  // header/footer are FlatList slots, so a recreated element re-renders
+  // the list chrome even when every card bails out.
+  const refetchGuardrails = query.refetch;
+  const refetchCounts = countsQuery.refetch;
+  const queryIsPending = query.isPending;
+  const queryIsError = query.isError;
+  const queryHasData = query.data !== undefined;
+  const queryDataUpdatedAt = query.dataUpdatedAt;
+  const queryError = query.error as ApiError | null;
+  const queryIsFetching = query.isFetching;
+  const countsIsError = countsQuery.isError;
+  const guardrailsCount = guardrails.length;
+  const listRefreshing = refreshing || (query.isRefetching && !query.isPending);
+
+  // Everything above the cards, in the order the old scroll screen rendered
+  // it: summary, notices, create affordance, loading/error/empty states, the
+  // paging notice and the section title. The cards themselves are the
+  // FlatList's rows (see below).
+  const listHeader = useMemo(
+    () => (
+      <View style={{ gap: theme.spacing.xl }}>
+        <View style={{ gap: theme.spacing.xs }}>
+          <Text variant="caption" tone="tertiary" tabular>
+            {canManage ? summary : 'Management key required'}
+          </Text>
+          {canManage ? (
+            <FreshnessNote
+              timestamp={queryDataUpdatedAt || null}
+              suffix=""
+              error={queryHasData && queryIsError ? (queryError as ApiError) : null}
+            />
+          ) : null}
+        </View>
+
+        {canManage && countsIsError ? (
+          <PartialNotice
+            failedCount={1}
+            noun="assignment count"
+            onRetry={() => void refetchCounts()}
+          />
+        ) : null}
+
+        <Text variant="callout" tone="secondary">
+          The one surface that can refuse a request instead of merely charging for it.
+        </Text>
+
+        {!canManage ? <ManagementGate capability="guardrails.manage" /> : null}
+
+        {canManage &&
+        !(!queryIsPending && guardrailsCount === 0 && !(queryIsError && queryHasData === false)) ? (
+          <Button
+            label="Create guardrail"
+            block
+            onPress={openCreate}
+            leading={<Icon name="add" size={18} />}
+            accessibilityHint="Opens a form that creates a policy on OpenRouter"
+          />
+        ) : null}
+
+        {canManage && queryIsPending ? (
+          offlinePending ? (
+            <ErrorState
+              error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+              onRetry={() => void refetchGuardrails()}
+              busy={queryIsFetching}
+            />
+          ) : (
+            <SkeletonList rows={3} />
+          )
+        ) : null}
+
+        {canManage && queryIsError && queryHasData === false ? (
+          <ErrorState
+            error={queryError as ApiError}
+            onRetry={() => void refetchGuardrails()}
+            busy={queryIsFetching}
+          />
+        ) : null}
+
+        {canManage && queryIsError && queryHasData ? (
+          <PartialNotice failedCount={1} noun="refresh" onRetry={() => void refetchGuardrails()} />
+        ) : null}
+
+        {canManage &&
+        !queryIsPending &&
+        guardrailsCount === 0 &&
+        !(queryIsError && queryHasData === false) ? (
+          <EmptyState
+            title="No guardrails"
+            body="A guardrail restricts which models, providers and data regions a set of keys may use, and can cap their spend. Without one, every key on the account is limited only by its own spend cap."
+            action={
+              <Button
+                label="Create guardrail"
+                onPress={openCreate}
+                leading={<Icon name="add" size={16} />}
+              />
+            }
+          />
+        ) : null}
+
+        {canManage && pageShortfall > 0 ? (
+          <Notice
+            tone="info"
+            title={`Showing ${guardrailsCount} of ${total} guardrails`}
+            body={`OpenRouter pages this list and this screen reads one page per refresh, so ${pageShortfall} ${pageShortfall === 1 ? 'policy is' : 'policies are'} not listed here. They are enforced exactly as the ones shown — the list is a window on the account, not the whole of it. The counts above are of those shown. openrouter.ai pages through the rest.`}
+          />
+        ) : null}
+        {canManage && !queryIsPending && guardrailsCount > 0 ? (
+          <SectionHeader title="All guardrails" />
+        ) : null}
+      </View>
+    ),
+    [
+      canManage,
+      summary,
+      queryDataUpdatedAt,
+      queryHasData,
+      queryIsError,
+      queryError,
+      queryIsFetching,
+      countsIsError,
+      refetchCounts,
+      refetchGuardrails,
+      offlinePending,
+      queryIsPending,
+      guardrailsCount,
+      pageShortfall,
+      total,
+      openCreate,
+      theme,
+    ]
+  );
+  const listFooter = useMemo(
+    () =>
+      canManage && pageShortfall > 0 ? (
+        <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.xl }}>
+          {loadMoreError ? (
+            <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreGuardrails()} />
+          ) : null}
+          {!loadMoreExhausted ? (
+            <Button
+              label="Load more guardrails"
+              variant="secondary"
+              block
+              loading={loadingMore}
+              disabled={loadingMore}
+              onPress={() => void loadMoreGuardrails()}
+              accessibilityHint="Fetches the next page of guardrails from OpenRouter"
+            />
+          ) : (
+            <Text variant="caption" tone="tertiary">
+              OpenRouter returned no further guardrails.
+            </Text>
+          )}
+        </View>
+      ) : null,
+    [
+      canManage,
+      pageShortfall,
+      loadMoreError,
+      loadMoreExhausted,
+      loadingMore,
+      loadMoreGuardrails,
+      theme,
+    ]
+  );
+  const guardrailsListContentStyle = useMemo(
+    () => [
+      styles.listContent,
+      {
+        paddingTop: theme.spacing.sm,
+        paddingHorizontal: theme.spacing.lg,
+        paddingBottom: theme.spacing.huge,
+      },
+    ],
+    [theme.spacing.sm, theme.spacing.lg, theme.spacing.huge]
+  );
+  const guardrailsRefreshControl = useMemo(
+    () =>
+      canManage ? (
+        <RefreshControl
+          refreshing={listRefreshing}
+          onRefresh={() => void refresh()}
+          tintColor={theme.colors.textTertiary}
+          colors={[theme.colors.accent]}
+          progressBackgroundColor={theme.colors.surfaceElevated}
+        />
+      ) : undefined,
+    [canManage, listRefreshing, refresh, theme]
+  );
 
   if (credentialPending) {
     return (
@@ -2072,132 +2493,6 @@ function GuardrailsScreenInner() {
     );
   }
 
-  // Everything above the cards, in the order the old scroll screen rendered
-  // it: summary, notices, create affordance, loading/error/empty states, the
-  // paging notice and the section title. The cards themselves are the
-  // FlatList's rows (see below).
-  const listHeader = (
-    <View style={{ gap: theme.spacing.xl }}>
-      <View style={{ gap: theme.spacing.xs }}>
-        <Text variant="caption" tone="tertiary" tabular>
-          {canManage ? summary : 'Management key required'}
-        </Text>
-        {canManage ? (
-          <FreshnessNote
-            timestamp={query.dataUpdatedAt || null}
-            suffix=""
-            error={query.data !== undefined && query.isError ? (query.error as ApiError) : null}
-          />
-        ) : null}
-      </View>
-
-      {canManage && countsQuery.isError ? (
-        <PartialNotice
-          failedCount={1}
-          noun="assignment count"
-          onRetry={() => void countsQuery.refetch()}
-        />
-      ) : null}
-
-      <Text variant="callout" tone="secondary">
-        The one surface that can refuse a request instead of merely charging for it.
-      </Text>
-
-      {!canManage ? <ManagementGate capability="guardrails.manage" /> : null}
-
-      {canManage &&
-      !(
-        !query.isPending &&
-        guardrails.length === 0 &&
-        !(query.isError && query.data === undefined)
-      ) ? (
-        <Button
-          label="Create guardrail"
-          block
-          onPress={openCreate}
-          leading={<Icon name="add" size={18} />}
-          accessibilityHint="Opens a form that creates a policy on OpenRouter"
-        />
-      ) : null}
-
-      {canManage && query.isPending ? (
-        offlinePending ? (
-          <ErrorState
-            error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-            onRetry={() => void query.refetch()}
-            busy={query.isFetching}
-          />
-        ) : (
-          <SkeletonList rows={3} />
-        )
-      ) : null}
-
-      {canManage && query.isError && query.data === undefined ? (
-        <ErrorState
-          error={query.error as ApiError}
-          onRetry={() => void query.refetch()}
-          busy={query.isFetching}
-        />
-      ) : null}
-
-      {canManage && query.isError && query.data !== undefined ? (
-        <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
-      ) : null}
-
-      {canManage &&
-      !query.isPending &&
-      guardrails.length === 0 &&
-      !(query.isError && query.data === undefined) ? (
-        <EmptyState
-          title="No guardrails"
-          body="A guardrail restricts which models, providers and data regions a set of keys may use, and can cap their spend. Without one, every key on the account is limited only by its own spend cap."
-          action={
-            <Button
-              label="Create guardrail"
-              onPress={openCreate}
-              leading={<Icon name="add" size={16} />}
-            />
-          }
-        />
-      ) : null}
-
-      {canManage && pageShortfall > 0 ? (
-        <Notice
-          tone="info"
-          title={`Showing ${guardrails.length} of ${total} guardrails`}
-          body={`OpenRouter pages this list and this screen reads one page per refresh, so ${pageShortfall} ${pageShortfall === 1 ? 'policy is' : 'policies are'} not listed here. They are enforced exactly as the ones shown — the list is a window on the account, not the whole of it. The counts above are of those shown. openrouter.ai pages through the rest.`}
-        />
-      ) : null}
-      {canManage && !query.isPending && guardrails.length > 0 ? (
-        <SectionHeader title="All guardrails" />
-      ) : null}
-    </View>
-  );
-
-  const listFooter =
-    canManage && pageShortfall > 0 ? (
-      <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.xl }}>
-        {loadMoreError ? (
-          <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreGuardrails()} />
-        ) : null}
-        {!loadMoreExhausted ? (
-          <Button
-            label="Load more guardrails"
-            variant="secondary"
-            block
-            loading={loadingMore}
-            disabled={loadingMore}
-            onPress={() => void loadMoreGuardrails()}
-            accessibilityHint="Fetches the next page of guardrails from OpenRouter"
-          />
-        ) : (
-          <Text variant="caption" tone="tertiary">
-            OpenRouter returned no further guardrails.
-          </Text>
-        )}
-      </View>
-    ) : null;
-
   return (
     <Screen
       scroll={false}
@@ -2218,26 +2513,11 @@ function GuardrailsScreenInner() {
         windowSize={5}
         removeClippedSubviews
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        automaticallyAdjustKeyboardInsets
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={[
-          styles.listContent,
-          {
-            paddingTop: theme.spacing.sm,
-            paddingHorizontal: theme.spacing.lg,
-            paddingBottom: theme.spacing.huge,
-          },
-        ]}
-        refreshControl={
-          canManage ? (
-            <RefreshControl
-              refreshing={refreshing || (query.isRefetching && !query.isPending)}
-              onRefresh={() => void refresh()}
-              tintColor={theme.colors.textTertiary}
-              colors={[theme.colors.accent]}
-              progressBackgroundColor={theme.colors.surfaceElevated}
-            />
-          ) : undefined
-        }
+        contentContainerStyle={guardrailsListContentStyle}
+        refreshControl={guardrailsRefreshControl}
         ListHeaderComponent={listHeader}
         ListHeaderComponentStyle={{ paddingBottom: theme.spacing.md }}
         ListFooterComponent={listFooter}

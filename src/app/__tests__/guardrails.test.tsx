@@ -26,6 +26,7 @@ import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
 
 import GuardrailsScreen from '../guardrails';
+import { ApiError } from '../../lib/api/errors';
 import { useCredentialStore } from '../../state/credential';
 import {
   givenApi,
@@ -979,5 +980,185 @@ describe('no-key connect intent', () => {
       pathname: '/connect',
       params: { intent: 'management' },
     });
+  });
+});
+
+describe('the shared delete mutation', () => {
+  it('disables every other card while a delete is in flight, and keeps the failure per guardrail', async () => {
+    // One screen-level delete mutation serves every card. A second mutate()
+    // while one is in flight would detach the observer from the first
+    // mutation and overwrite its per-call options — the first delete's
+    // success/failure callbacks would silently never fire. So while A is
+    // pending, B's trigger must be disabled, and A's failure is retained
+    // against A's id (not sliced from mutation variables B overwrites).
+    const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+    givenApi({ fetchGuardrails: { data: [GUARDRAIL, second], totalCount: 2 } });
+    const pending: {
+      resolve: (value: unknown) => void;
+      reject: (error: unknown) => void;
+    }[] = [];
+    (mockedOpenrouter.deleteGuardrail as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          pending.push({ resolve, reject });
+        })
+    );
+
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+
+    await fireEvent.press(nth(result.getAllByText('Delete guardrail'), 0));
+    await waitFor(() => expect(result.getByText(/Delete Production\?/)).toBeTruthy());
+    await fireEvent.press(result.getByText('Delete permanently'));
+    await waitFor(() =>
+      expect(result.getByLabelText('Keep it').props.accessibilityState).toMatchObject({
+        disabled: true,
+      })
+    );
+
+    // B's Delete trigger is disabled while A's delete is in flight, and
+    // pressing it starts nothing.
+    expect(
+      nth(result.getAllByLabelText('Delete guardrail'), 0).props.accessibilityState
+    ).toMatchObject({ disabled: true });
+    await fireEvent.press(nth(result.getAllByLabelText('Delete guardrail'), 0));
+    expect(mockedOpenrouter.deleteGuardrail).toHaveBeenCalledTimes(1);
+    expect(mockedOpenrouter.deleteGuardrail).toHaveBeenCalledWith('g1');
+
+    // A's failure lands on A's still-open confirmation.
+    await act(async () => {
+      nth(pending, 0).reject(new ApiError({ kind: 'unknown', message: 'delete exploded' }));
+    });
+    await waitFor(() => expect(result.getByText('delete exploded')).toBeTruthy());
+    expect(result.getByText(/Delete Production\?/)).toBeTruthy();
+
+    // B may delete now; its success must not overwrite A's retained error.
+    await fireEvent.press(nth(result.getAllByText('Delete guardrail'), 0));
+    await waitFor(() => expect(result.getByText(/Delete Staging policy\?/)).toBeTruthy());
+    // A's confirmation is still open above B's, so B's button is the second.
+    await fireEvent.press(nth(result.getAllByText('Delete permanently'), 1));
+    await waitFor(() => expect(mockedOpenrouter.deleteGuardrail).toHaveBeenCalledTimes(2));
+    expect(mockedOpenrouter.deleteGuardrail).toHaveBeenLastCalledWith('g2');
+    await act(async () => {
+      nth(pending, 1).resolve({});
+    });
+    await waitFor(() => expect(result.queryByText(/Delete Staging policy\?/)).toBeNull());
+    expect(result.getByText(/Delete Production\?/)).toBeTruthy();
+    expect(result.getByText('delete exploded')).toBeTruthy();
+  });
+});
+
+describe('hoisted picker and confirmation state', () => {
+  it('keeps picker selection and search when the expanded section unmounts and remounts', async () => {
+    // Collapsing unmounts GuardrailExpandedAssignments outright; the windowed
+    // list does the same to a card scrolled off-screen. Picker state held in
+    // the section reset on remount — selections and typed search vanished.
+    // Screen-owned state survives both.
+    givenApi({
+      fetchApiKeys: [
+        { hash: 'k1', name: 'Alpha', label: null },
+        { hash: 'k2', name: 'Beta', label: null },
+      ],
+    });
+    const result = await showAssignments();
+    await waitFor(() => expect(result.getByText('Assign keys')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Assign keys'));
+    await fireEvent.press(result.getByText('Alpha'));
+    const search = result.getByLabelText('Search keys');
+    await fireEvent.changeText(search, 'Alp');
+    await waitFor(() =>
+      expect(result.getByLabelText('Alpha').props.accessibilityState).toMatchObject({
+        checked: true,
+      })
+    );
+
+    await fireEvent.press(result.getByText('Hide what this governs'));
+    await waitFor(() => expect(result.queryByText('Assign keys')).toBeNull());
+    await fireEvent.press(result.getByText('Show what this governs'));
+
+    // Picker still open, search retained, selection retained.
+    await waitFor(() => expect(result.getByLabelText('Search keys')).toBeTruthy());
+    expect(result.getByLabelText('Search keys').props.value).toBe('Alp');
+    expect(result.getByLabelText('Alpha').props.accessibilityState).toMatchObject({
+      checked: true,
+    });
+    expect(result.getByText('Assign 1')).toBeTruthy();
+  });
+
+  it('keeps an open delete confirmation across a roster landing', async () => {
+    // The confirmation is screen state keyed by guardrail id, not card-local
+    // state a windowed-list remount would reset to closed.
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Delete guardrail'));
+    await waitFor(() => expect(result.getByText(/Delete Production\?/)).toBeTruthy());
+
+    // Expanding the card brings the rosters in — a re-render of the whole
+    // screen — and the confirmation must still be open afterwards.
+    await fireEvent.press(result.getByText('Show what this governs'));
+    await waitFor(() => expect(result.getByText(/Delete Production\?/)).toBeTruthy());
+    await fireEvent.press(result.getByText('Hide what this governs'));
+    await waitFor(() => expect(result.getByText(/Delete Production\?/)).toBeTruthy());
+  });
+});
+
+describe('guardrail card memoization', () => {
+  it('does not re-render a collapsed card when another card expands and the rosters land', async () => {
+    // The card is memoized on the promise that its props only change when its
+    // own facts change. Roster arrays broadcast to collapsed cards (and
+    // retry callbacks rebuilt from whole query objects every render) broke
+    // that: expanding one card re-rendered the whole visible window.
+    const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+    givenApi({
+      fetchGuardrails: { data: [GUARDRAIL, second], totalCount: 2 },
+      fetchApiKeys: [{ hash: 'k1', name: 'Alpha', label: null }],
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getAllByLabelText(/0 subjects/)).toHaveLength(2), {
+      timeout: 5_000,
+    });
+
+    // The Edit button's host press closure is recreated iff its Button
+    // re-renders, so identity here pins "the second card did not render".
+    const editBefore = nth(result.getAllByLabelText('Edit'), 1).props.onPress;
+
+    await fireEvent.press(nth(result.getAllByLabelText('Show what this governs'), 0));
+    await waitFor(() => expect(result.getByText('Assign keys')).toBeTruthy(), { timeout: 5_000 });
+
+    expect(nth(result.getAllByLabelText('Edit'), 1).props.onPress).toBe(editBefore);
+  });
+});
+
+describe('expand toggle accessibility', () => {
+  it('exposes expanded state and a hint that follows the action', async () => {
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+
+    const collapsed = result.getByLabelText('Show what this governs');
+    expect(collapsed.props.accessibilityState).toMatchObject({ expanded: false });
+    expect(collapsed.props.accessibilityHint).toBe(
+      'Lists the keys and members this guardrail applies to'
+    );
+
+    await fireEvent.press(collapsed);
+    const expandedButton = await waitFor(() => result.getByLabelText('Hide what this governs'));
+    expect(expandedButton.props.accessibilityState).toMatchObject({ expanded: true });
+    expect(expandedButton.props.accessibilityHint).toBe(
+      'Hides the keys and members this guardrail applies to'
+    );
+  });
+});
+
+describe('keyboard behaviour', () => {
+  it('dismisses the keyboard on drag and adjusts insets for the picker search field', async () => {
+    // Screen's ScrollView grew the bottom inset for the keyboard; the
+    // windowed list must do the same for its inline search field, and every
+    // sibling virtualized list dismisses on drag.
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    const list = result.getByTestId('guardrails-list');
+    expect(list.props.keyboardDismissMode).toBe('on-drag');
+    expect(list.props.automaticallyAdjustKeyboardInsets).toBe(true);
   });
 });

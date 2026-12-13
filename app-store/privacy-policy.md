@@ -33,16 +33,18 @@ without your credential, and has no account of its own.
 **The developer of this app collects no personal data of any kind.** There is no backend,
 no server, and no channel through which anything could reach the developer.
 
-What the app *does* transmit is covered in section 3: your OpenRouter API key and your
-OpenRouter account identifier, both sent to `openrouter.ai` — your own service — and to
-nowhere else.
+What the app *does* transmit is covered in section 3: your OpenRouter API key, sent to
+`openrouter.ai` — your own service — and to nowhere else. Your OpenRouter account
+identifier is different: OpenRouter returns it when it reports on your key, the app
+stores it on the device only, and it is never sent anywhere (see section 3).
 
-Because a credential and an account identifier do leave the device, the app's store
-listing and its Apple privacy manifest declare **two** types: **Credentials** (the API key
-itself) and **Identifiers → User ID** (the OpenRouter account id). Both are declared
-**for app functionality, linked to you, not used to track you**. The account id is
-declared even though the app re-reads it from OpenRouter rather than sending it, because
-holding an account identifier against a real account is the case the type covers.
+Because the credential leaves the device, the app's store listing and its Apple privacy
+manifest declare **two** types: **Credentials** (the API key itself) and
+**Identifiers → User ID** (the OpenRouter account id). Both are declared
+**for app functionality, linked to you, not used to track you**. The User ID declaration
+rests on what actually leaves the device — the API key, which OpenRouter resolves to
+your account server-side — and on the account identifier the app holds on-device
+against that real account, even though the identifier itself is never transmitted.
 
 That is deliberately the conservative answer. The stricter reading — that the developer
 collects nothing at all, so nothing is declared — is arguable, and was the original
@@ -83,21 +85,29 @@ retrieves it from Google's faviconV2 service on `t0.gstatic.com` using only the 
 public homepage URL. Logo requests carry no `Authorization` header — only a `User-Agent`
 naming the app — so no account data or API key is sent to a logo host.
 
-Every request sends your OpenRouter API key in the `Authorization` header, because
-that is how OpenRouter authenticates you. Alongside it the app sends three fixed
-attribution headers, which contain no information about you:
+Every authenticated account request sends your OpenRouter API key in the
+`Authorization` header, because that is how OpenRouter authenticates you. Two kinds of
+request carry no key: logo requests (above), and the public catalog reads (models,
+model endpoints, providers), which are made unauthenticated. Alongside the key on
+account requests the app sends two fixed attribution headers, which contain no
+information about you:
 
 | Header | Value | Why |
 | --- | --- | --- |
 | `HTTP-Referer` | `https://openrouter.ai/settings/keys` | OpenRouter attributes public app rankings. It points at an OpenRouter page, not at the developer. |
 | `X-OpenRouter-Title` | `OpenRouter Mobile` | The app's display name. |
-| `X-OpenRouter-Categories` | `cli-agent` | The app category OpenRouter records for rankings. |
 
-Nothing else is transmitted. The app does not send your device model, your IP-derived
-location, your contacts, or any identifier of its own. Your OpenRouter account
-identifier, which OpenRouter returns when it reports on your key, is stored on the
-device and goes back to OpenRouter as part of that same credential; it is never sent
-anywhere else.
+One further header is conditional, never constant: if — and only if — you turn on the
+marketplace-visibility toggle in Settings, account requests also send
+`X-OpenRouter-App-Visibility: hidden`, which keeps a newly created app unlisted in
+OpenRouter's marketplace. The connect/verify probe is the one account request that
+sends neither attribution header: it carries only `Accept` and `Authorization`.
+
+Nothing else about you is transmitted. The app does not send your device model, your
+IP-derived location, your contacts, or any identifier of its own. Your OpenRouter
+account identifier, which OpenRouter returns when it reports on your key, is stored
+on the device only and is never sent anywhere — no header, body or query carries it;
+OpenRouter derives your account from the API key itself.
 
 Your balance, spend, activity rows, analytics and generation records are **read** from
 OpenRouter at your request and rendered. They are never transmitted onward by this app.

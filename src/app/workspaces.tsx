@@ -44,7 +44,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'expo-router';
 import { FlatList, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { memo, useCallback, useMemo, useState } from 'react';
 
 import { Icon } from '../components/ui/Icon';
 import { FreshnessNote } from '../components/FreshnessNote';
@@ -523,7 +523,16 @@ function BudgetEditorSheet({
 
 /* ------------------------------------------------------------------ card -- */
 
-function WorkspaceCard({
+/**
+ * Memoized: the props are bail-friendly (stable workspace identity from query
+ * data, primitive tier/epoch/online, the screen's stable `openEditor`), and
+ * the hoisted budget editor means opening/closing it — or the edited
+ * workspace's budgets refetching — re-renders the screen without any
+ * card-local reason to re-render every visible card on a low-end phone.
+ * The card's own budgets subscription still re-renders it when *its* caps
+ * change; memo only stops parent-driven renders.
+ */
+const WorkspaceCard = memo(function WorkspaceCard({
   workspace,
   tier,
   epoch,
@@ -538,9 +547,11 @@ function WorkspaceCard({
    * Ask the screen to open its single budget editor for this workspace and
    * interval. The editor, its mutations and the optimistic patch all live at
    * screen level now — mounting one sheet per card kept a `Modal` (and its
-   * internal form state) alive for every workspace in the list.
+   * internal form state) alive for every workspace in the list. The name
+   * travels with the open request so the sheet can freeze it (see
+   * `editingTarget`).
    */
-  onEditBudget: (workspaceId: string, state: IntervalState) => void;
+  onEditBudget: (workspaceId: string, state: IntervalState, workspaceName: string) => void;
 }) {
   const theme = useTheme();
 
@@ -833,7 +844,7 @@ function WorkspaceCard({
                 key={row.state}
                 state={row.state}
                 budget={row.budget}
-                onEdit={() => onEditBudget(workspace.id, row.state)}
+                onEdit={() => onEditBudget(workspace.id, row.state, workspace.name)}
               />
             ))
           : []),
@@ -953,7 +964,10 @@ function WorkspaceCard({
       {expandedRows}
     </RowGroup>
   );
-}
+});
+
+/** Stable identity for the list: the workspace id is the row identity. */
+const workspaceKeyExtractor = (workspace: Workspace): string => workspace.id;
 
 /* --------------------------------------------------------------- skeleton -- */
 
@@ -1050,6 +1064,14 @@ function WorkspacesScreenInner() {
   const [editingTarget, setEditingTarget] = useState<{
     workspaceId: string;
     interval: IntervalState;
+    /**
+     * The workspace's name *frozen at open time*. The sheet derives its
+     * subtitle and body copy from this, never live from the refetchable
+     * list: a background refetch that removes this workspace (deleted
+     * elsewhere) while the sheet is open would otherwise blank the name
+     * ("The most  can spend…") while Save still targeted the vanished id.
+     */
+    workspaceName: string;
   } | null>(null);
 
   const closeEditor = useCallback(() => setEditingTarget(null), []);
@@ -1063,9 +1085,9 @@ function WorkspacesScreenInner() {
    * opened next.
    */
   const openEditor = useCallback(
-    (workspaceId: string, interval: IntervalState) => {
+    (workspaceId: string, interval: IntervalState, workspaceName: string) => {
       resetBudgetMutations();
-      setEditingTarget({ workspaceId, interval });
+      setEditingTarget({ workspaceId, interval, workspaceName });
     },
     [resetBudgetMutations]
   );
@@ -1338,122 +1360,215 @@ function WorkspacesScreenInner() {
     [theme.spacing.md]
   );
 
-  const listHeader = (
-    <View style={{ gap: theme.spacing.lg }}>
-      {!canManage ? <ManagementGate capability="workspaces" /> : null}
+  // Stable primitives for the memoized list slots below (see the
+  // guardrails screen): the whole query object is a fresh identity every
+  // render, and depending on it would rebuild the header/footer elements
+  // — and re-render the list — on every screen render.
+  const queryIsPending = query.isPending;
+  const queryIsError = query.isError;
+  const queryHasData = query.data !== undefined;
+  const queryIsFetching = query.isFetching;
+  const queryDataUpdatedAt = query.dataUpdatedAt;
+  const queryError = query.error as ApiError | null;
+  const refetchWorkspaces = query.refetch;
+  const workspacesListRefreshing = refreshing || (query.isRefetching && !query.isPending);
 
-      {canManage ? (
-        <View style={{ gap: theme.spacing.xs }}>
-          <Text variant="caption" tone="tertiary" tabular>
-            {summary}
-          </Text>
-          <FreshnessNote
-            timestamp={query.dataUpdatedAt || null}
-            suffix=""
-            error={
-              query.data !== undefined && query.isError
-                ? (query.error as import('../lib/api/errors').ApiError)
-                : null
-            }
-          />
-        </View>
-      ) : null}
+  const listHeader = useMemo(
+    () => (
+      <View style={{ gap: theme.spacing.lg }}>
+        {!canManage ? <ManagementGate capability="workspaces" /> : null}
 
-      {canManage ? (
-        <View style={{ gap: theme.spacing.xs }}>
-          <Text variant="callout" tone="secondary">
-            Every workspace is spendable until a cap stops it. This app does not switch workspaces —
-            it shows all of them.
-          </Text>
-          <Disclosure title="Why this matters">
-            <Text variant="caption" tone="secondary">
-              A key resolves to a workspace, and the spend behind that key is the workspace’s. Caps
-              are shown without spend: OpenRouter returns the cap itself, and this screen does not
-              query per-workspace activity, so no percentage against the cap is invented.
+        {canManage ? (
+          <View style={{ gap: theme.spacing.xs }}>
+            <Text variant="caption" tone="tertiary" tabular>
+              {summary}
             </Text>
-          </Disclosure>
-        </View>
-      ) : null}
-
-      {canManage && hasShortfall && totalCount !== null ? (
-        <Notice
-          tone="info"
-          title={`Showing ${formatInteger(shownCount)} of ${formatInteger(totalCount)} workspaces`}
-          body={`OpenRouter pages this list and this screen reads one page per refresh, so ${formatInteger(shortfall)} ${shortfall === 1 ? 'workspace is' : 'workspaces are'} not listed here. The counts above are of those shown.`}
-        />
-      ) : null}
-    </View>
-  );
-
-  const listEmpty = !canManage ? null : offlinePending ? (
-    <ErrorState
-      error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-      onRetry={() => void query.refetch()}
-      busy={query.isFetching}
-    />
-  ) : query.isPending ? (
-    <View style={{ gap: theme.spacing.md }}>
-      <WorkspaceSkeleton />
-      <WorkspaceSkeleton />
-    </View>
-  ) : query.isError && query.data === undefined ? (
-    <ErrorState
-      error={query.error as ApiError}
-      onRetry={() => void query.refetch()}
-      busy={query.isFetching}
-    />
-  ) : shownCount === 0 ? (
-    <EmptyState
-      title="No workspaces"
-      body="OpenRouter returned an empty list for this account. Workspaces are created and configured at openrouter.ai; this app can read them and set their caps, but it cannot create one."
-      action={
-        <Button
-          label="Workspaces at openrouter.ai/workspaces"
-          variant="secondary"
-          size="sm"
-          onPress={() => openExternal(WORKSPACES_URL)}
-          leading={<Icon name="external" size={14} />}
-        />
-      }
-    />
-  ) : null;
-
-  const listFooter =
-    canManage && !query.isPending ? (
-      <View style={{ gap: theme.spacing.sm }}>
-        {hasShortfall ? (
-          <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.xl }}>
-            {loadMoreError ? (
-              <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreWorkspaces()} />
-            ) : null}
-            {!loadMoreExhausted ? (
-              <Button
-                label="Load more workspaces"
-                variant="secondary"
-                block
-                loading={loadingMore}
-                disabled={loadingMore}
-                onPress={() => void loadMoreWorkspaces()}
-                accessibilityHint="Fetches the next page of workspaces from OpenRouter"
-              />
-            ) : (
-              <Text variant="caption" tone="tertiary">
-                OpenRouter returned no further workspaces.
-              </Text>
-            )}
+            <FreshnessNote
+              timestamp={queryDataUpdatedAt || null}
+              suffix=""
+              error={queryHasData && queryIsError ? (queryError as ApiError) : null}
+            />
           </View>
         ) : null}
-        <Text
-          variant="micro"
-          tone="tertiary"
-          style={{ lineHeight: 16, marginTop: theme.spacing.xl }}
-        >
-          An independent, unofficial OpenRouter client. Workspaces and budget caps are read from and
-          written to your own OpenRouter account; this app is not published or endorsed by
-          OpenRouter.
-        </Text>
+
+        {canManage ? (
+          <View style={{ gap: theme.spacing.xs }}>
+            <Text variant="callout" tone="secondary">
+              Every workspace is spendable until a cap stops it. This app does not switch workspaces
+              — it shows all of them.
+            </Text>
+            <Disclosure title="Why this matters">
+              <Text variant="caption" tone="secondary">
+                A key resolves to a workspace, and the spend behind that key is the workspace’s.
+                Caps are shown without spend: OpenRouter returns the cap itself, and this screen
+                does not query per-workspace activity, so no percentage against the cap is invented.
+              </Text>
+            </Disclosure>
+          </View>
+        ) : null}
+
+        {canManage && hasShortfall && totalCount !== null ? (
+          <Notice
+            tone="info"
+            title={`Showing ${formatInteger(shownCount)} of ${formatInteger(totalCount)} workspaces`}
+            body={`OpenRouter pages this list and this screen reads one page per refresh, so ${formatInteger(shortfall)} ${shortfall === 1 ? 'workspace is' : 'workspaces are'} not listed here. The counts above are of those shown.`}
+          />
+        ) : null}
       </View>
-    ) : null;
+    ),
+    [
+      canManage,
+      summary,
+      queryDataUpdatedAt,
+      queryHasData,
+      queryIsError,
+      queryError,
+      hasShortfall,
+      totalCount,
+      shownCount,
+      shortfall,
+      theme,
+    ]
+  );
+  const listEmpty = useMemo(
+    () =>
+      !canManage ? null : offlinePending ? (
+        <ErrorState
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={() => void refetchWorkspaces()}
+          busy={queryIsFetching}
+        />
+      ) : queryIsPending ? (
+        <View style={{ gap: theme.spacing.md }}>
+          <WorkspaceSkeleton />
+          <WorkspaceSkeleton />
+        </View>
+      ) : queryIsError && !queryHasData ? (
+        <ErrorState
+          error={queryError as ApiError}
+          onRetry={() => void refetchWorkspaces()}
+          busy={queryIsFetching}
+        />
+      ) : shownCount === 0 ? (
+        <EmptyState
+          title="No workspaces"
+          body="OpenRouter returned an empty list for this account. Workspaces are created and configured at openrouter.ai; this app can read them and set their caps, but it cannot create one."
+          action={
+            <Button
+              label="Workspaces at openrouter.ai/workspaces"
+              variant="secondary"
+              size="sm"
+              onPress={() => openExternal(WORKSPACES_URL)}
+              leading={<Icon name="external" size={14} />}
+            />
+          }
+        />
+      ) : null,
+    [
+      canManage,
+      offlinePending,
+      queryIsPending,
+      queryIsError,
+      queryHasData,
+      queryIsFetching,
+      queryError,
+      refetchWorkspaces,
+      shownCount,
+      theme,
+    ]
+  );
+  const listFooter = useMemo(
+    () =>
+      canManage && !queryIsPending ? (
+        <View style={{ gap: theme.spacing.sm }}>
+          {hasShortfall ? (
+            <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.xl }}>
+              {loadMoreError ? (
+                <ErrorState
+                  error={loadMoreError}
+                  compact
+                  onRetry={() => void loadMoreWorkspaces()}
+                />
+              ) : null}
+              {!loadMoreExhausted ? (
+                <Button
+                  label="Load more workspaces"
+                  variant="secondary"
+                  block
+                  loading={loadingMore}
+                  disabled={loadingMore}
+                  onPress={() => void loadMoreWorkspaces()}
+                  accessibilityHint="Fetches the next page of workspaces from OpenRouter"
+                />
+              ) : (
+                <Text variant="caption" tone="tertiary">
+                  OpenRouter returned no further workspaces.
+                </Text>
+              )}
+            </View>
+          ) : null}
+          <Text
+            variant="micro"
+            tone="tertiary"
+            style={{ lineHeight: 16, marginTop: theme.spacing.xl }}
+          >
+            An independent, unofficial OpenRouter client. Workspaces and budget caps are read from
+            and written to your own OpenRouter account; this app is not published or endorsed by
+            OpenRouter.
+          </Text>
+        </View>
+      ) : null,
+    [
+      canManage,
+      queryIsPending,
+      hasShortfall,
+      loadMoreError,
+      loadMoreExhausted,
+      loadingMore,
+      loadMoreWorkspaces,
+      theme,
+    ]
+  );
+  const workspacesListContentStyle = useMemo(
+    () => [
+      styles.listContent,
+      {
+        maxWidth: 640,
+        width: '100%' as const,
+        alignSelf: 'center' as const,
+        paddingTop: theme.spacing.sm,
+        paddingHorizontal: theme.spacing.lg,
+        paddingBottom: theme.spacing.huge,
+      },
+    ],
+    [theme.spacing.sm, theme.spacing.lg, theme.spacing.huge]
+  );
+  const workspacesListHeaderStyle = useMemo(
+    () => ({ paddingBottom: theme.spacing.xl }),
+    [theme.spacing.xl]
+  );
+  const workspacesRefreshControl = useMemo(
+    () =>
+      canManage ? (
+        <RefreshControl
+          refreshing={workspacesListRefreshing}
+          onRefresh={() => void refreshWorkspaces()}
+          tintColor={theme.colors.textTertiary}
+          colors={[theme.colors.accent]}
+          progressBackgroundColor={theme.colors.surfaceElevated}
+        />
+      ) : undefined,
+    [canManage, workspacesListRefreshing, refreshWorkspaces, theme]
+  );
+  const listEmptyComponent = useMemo(
+    () =>
+      listEmpty ? (
+        <View style={shownCount > 0 || !canManage ? undefined : { marginTop: theme.spacing.xl }}>
+          {listEmpty}
+        </View>
+      ) : null,
+    [listEmpty, shownCount, canManage, theme.spacing.xl]
+  );
 
   if (credentialPending) {
     return (
@@ -1499,7 +1614,7 @@ function WorkspacesScreenInner() {
         testID="workspaces-list"
         style={styles.flex}
         data={canManage ? workspaces : []}
-        keyExtractor={(workspace) => workspace.id}
+        keyExtractor={workspaceKeyExtractor}
         renderItem={renderItem}
         ItemSeparatorComponent={ItemSeparator}
         initialNumToRender={10}
@@ -1509,39 +1624,11 @@ function WorkspacesScreenInner() {
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={[
-          styles.listContent,
-          {
-            maxWidth: 640,
-            width: '100%',
-            alignSelf: 'center',
-            paddingTop: theme.spacing.sm,
-            paddingHorizontal: theme.spacing.lg,
-            paddingBottom: theme.spacing.huge,
-          },
-        ]}
-        refreshControl={
-          canManage ? (
-            <RefreshControl
-              refreshing={refreshing || (query.isRefetching && !query.isPending)}
-              onRefresh={() => void refreshWorkspaces()}
-              tintColor={theme.colors.textTertiary}
-              colors={[theme.colors.accent]}
-              progressBackgroundColor={theme.colors.surfaceElevated}
-            />
-          ) : undefined
-        }
+        contentContainerStyle={workspacesListContentStyle}
+        refreshControl={workspacesRefreshControl}
         ListHeaderComponent={listHeader}
-        ListHeaderComponentStyle={{ paddingBottom: theme.spacing.xl }}
-        ListEmptyComponent={
-          listEmpty ? (
-            <View
-              style={shownCount > 0 || !canManage ? undefined : { marginTop: theme.spacing.xl }}
-            >
-              {listEmpty}
-            </View>
-          ) : null
-        }
+        ListHeaderComponentStyle={workspacesListHeaderStyle}
+        ListEmptyComponent={listEmptyComponent}
         ListFooterComponent={listFooter}
       />
 
@@ -1554,7 +1641,7 @@ function WorkspacesScreenInner() {
       <BudgetEditorSheet
         key={editingTarget ? `${editingTarget.workspaceId}:${editingTarget.interval}` : 'none'}
         visible={editingTarget !== null}
-        workspaceName={editingWorkspace?.name ?? ''}
+        workspaceName={editingTarget?.workspaceName ?? editingWorkspace?.name ?? ''}
         state={editingTarget?.interval ?? 'daily'}
         currentLimit={editingBudget?.limit_usd ?? null}
         onSave={(limitUsd) =>

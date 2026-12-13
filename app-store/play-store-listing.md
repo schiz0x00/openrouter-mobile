@@ -177,7 +177,8 @@ you do that.
 PRIVACY
   - Your API key is stored only on your device, in the Android Keystore.
   - It is sent only to openrouter.ai, over HTTPS, to run the request you asked
-    for, plus three fixed attribution headers that contain nothing about you.
+    for, plus two fixed attribution headers that contain nothing about you (and,
+    only if you enable it in Settings, a marketplace-visibility header).
   - The developer collects nothing. No analytics SDK, no crash reporting;
     lab logos load via openrouter.ai's image proxy (Google favicons), with
     no key or account data sent.
@@ -229,8 +230,8 @@ with them:
 
 | Claim | Where it is true in the code |
 |---|---|
-| "talks directly to OpenRouter's public API — no server" | `src/lib/api/client.ts:32`, a hard-coded `https://openrouter.ai/api/v1` |
-| "three fixed attribution headers that contain nothing about you" | `src/lib/api/client.ts:39-43`, `ATTRIBUTION_HEADERS` — build-time constants, no device value |
+| "talks directly to OpenRouter's public API — no server" | `src/lib/api/client.ts:39`, a hard-coded `https://openrouter.ai/api/v1` |
+| "two fixed attribution headers that contain nothing about you" | `src/lib/api/client.ts:61-64`, `ATTRIBUTION_HEADERS` — build-time constants, no device value. The conditional `X-OpenRouter-App-Visibility: hidden` header is sent only when the user enables it in Settings (`src/lib/api/client.ts:421`); the connect/verify probe sends no attribution headers |
 | "The developer collects nothing" | Zero `console.*` in `src/`; no analytics or crash SDK in `package.json`; only 23 Expo first-party modules autolink |
 | "asks for no runtime permissions at all" | `app.json` blocks `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES` and `WRITE_EXTERNAL_STORAGE`. The release merged manifest (`android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml`, re-verified 2026-12-13) declares `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT` and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`. **Confirm on the real artifact** with `aapt2 dump permissions app-release.apk` against that list. |
 | "no runtime permissions" | Every permission in the release merged manifest is a normal, install-time permission, granted at install and never prompted for; the app never invokes a biometric prompt despite the library-declared `USE_BIOMETRIC`/`USE_FINGERPRINT` |

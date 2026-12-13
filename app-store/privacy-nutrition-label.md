@@ -76,10 +76,13 @@ answering "No" is:
    `creator_user_id`, and the app stores it (see below).
 
 The argument against is narrower and, on balance, decisive: **the app persists an account
-identifier on the device and discloses it to a service the developer did not choose.**
-`src/lib/storage/vault.ts` writes `creator_user_id` into AsyncStorage alongside the key
-label and tier. Whatever the correct reading of the real-time-serviceing clause, an app
-that stores an account identifier and sends it to a third-party host should say so.
+identifier on the device, and transmits the API key that resolves to that account to a
+service the developer did not choose.** `src/lib/storage/vault.ts` writes
+`creator_user_id` into AsyncStorage alongside the key label and tier — stored only
+on-device, never sent anywhere; what leaves the device is the key, which OpenRouter
+resolves to the account server-side. Whatever the correct reading of the
+real-time-servicing clause, an app that stores an account identifier and sends the
+credential for that account to a third-party host should say so.
 
 The answers above are the conservative ones. **Over-declaring is not a policy violation;
 under-declaring is.** The cost of being wrong in this direction is a rejection. The cost
@@ -88,7 +91,9 @@ collects nothing for anyone but the user.
 
 ### What the declaration does and does not say
 
-- It says the app transmits an account identifier to OpenRouter for app functionality.
+- It says the app transmits the account's API key to OpenRouter for app functionality
+  (the User ID declaration rests on that transmission; the account identifier itself
+  is received from OpenRouter, stored only on-device, and never sent anywhere).
 - It does **not** say the developer receives, stores, sells or shares anything. It does not.
 - It does **not** say the app tracks. Tracking remains **No**, and because of that the app
   still must not present an App Tracking Transparency prompt — presenting one without
@@ -121,14 +126,15 @@ collects nothing for anyone but the user.
 
 | Value | Storage | Source |
 | --- | --- | --- |
-| OpenRouter API key | iOS Keychain / Android Keystore, `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` | `src/lib/storage/vault.ts:140-147` |
-| Redacted key label + tier + user id | `AsyncStorage`, key `or.credentialProfile.v1` | `src/lib/storage/vault.ts:154` |
-| Theme preference | `AsyncStorage`, key `or.theme.v1` | `src/theme/ThemeProvider.tsx:63` |
+| OpenRouter API key | iOS Keychain / Android Keystore, `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` | `src/lib/storage/vault.ts:345-351` |
+| Redacted key label + tier + user id | `AsyncStorage`, key `or.credentialProfile.v1` | `src/lib/storage/vault.ts:34` |
+| Theme preference | `AsyncStorage`, key `or.theme.v1` | `src/theme/ThemeProvider.tsx:18` |
 
 The credential profile is the row that makes the "Identifiers → User ID" answer the
-honest one: `creator_user_id` comes back on `GET /api/v1/key`, is written to
-`or.credentialProfile.v1`, and is sent back to OpenRouter on every authenticated request
-as part of the credential that identifies it. The app never transmits it by itself.
+honest one: `creator_user_id` comes back on `GET /api/v1/key` and is written to
+`or.credentialProfile.v1`, where it stays — it is never sent anywhere. What is sent
+on every authenticated request is the API key itself (`Authorization: Bearer …`,
+`src/lib/api/client.ts:519`), from which OpenRouter derives the account server-side.
 
 The theme preference is not account data and is not declared. Account figures (balance,
 activity, analytics, generation detail) are held in the in-memory TanStack Query cache
@@ -138,17 +144,21 @@ only. The one persisted slice is credential-free public data — the `models` ca
 
 ### What is transmitted
 
-Exactly three fixed headers, none of which contains information about the user, plus the
-user's own API key. `src/lib/api/client.ts:39-43`:
+Two fixed attribution headers, none of which contains information about the user, plus
+the user's own API key on authenticated account requests. `src/lib/api/client.ts:61-64`:
 
 ```
-HTTP-Referer:            https://openrouter.ai/settings/keys
-X-OpenRouter-Title:      OpenRouter Mobile
-X-OpenRouter-Categories: cli-agent
+HTTP-Referer:       https://openrouter.ai/settings/keys
+X-OpenRouter-Title: OpenRouter Mobile
 ```
 
 These are OpenRouter's public app-ranking attribution fields. They are set to constants at
-build time; there is no per-user value, and they are not read from device state.
+build time; there is no per-user value, and they are not read from device state. One
+further header is conditional, not constant: `X-OpenRouter-App-Visibility: hidden` is
+sent only when the user turns on the marketplace-visibility toggle in Settings
+(`src/lib/api/client.ts:421`). The connect/verify probe (`probeKey` in
+`src/state/credential.ts`) is the one exception to the pair above: it sends no
+attribution headers at all, only `Accept` and `Authorization`.
 
 Logo requests are separate and carry none of the above: no `Authorization` header and no
 attribution headers, only `User-Agent: OpenRouterMobile/1.0`. A favicon lookup sends the

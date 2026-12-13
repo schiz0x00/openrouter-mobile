@@ -828,3 +828,51 @@ describe('web refresh on the scroll={false} branch (item 18)', () => {
     await waitFor(() => expect(mockedOpenrouter.fetchByokCredentials).toHaveBeenCalled());
   });
 });
+
+describe('row memoization', () => {
+  // `CredentialRow` is memoized on the promise that opening the create sheet
+  // or another row's toggle settling does not re-render every card. The
+  // callbacks it receives used to depend on the whole mutation result
+  // objects — fresh identities every render — so the memo never bailed and
+  // the whole visible window re-rendered behind the sheet animation.
+  //
+  // The pin is the other row's Disable button host press closure: it is
+  // recreated iff that row's Button re-renders, so identity across the
+  // action is "the row did not render".
+
+  async function renderTwoRows() {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      updateByokCredential: { ...OPENAI, disabled: true },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    // Wait for the provider catalogue to land (titles resolve from slugs) so
+    // the captured row is past its last legitimate re-render.
+    await waitFor(() => expect(result.getByLabelText(/Disable CI runner, Anthropic/)).toBeTruthy());
+    return result;
+  }
+
+  it('does not re-render the other row when the create sheet opens', async () => {
+    const result = await renderTwoRows();
+    const disableBefore = result.getByLabelText(/Disable CI runner, Anthropic/).props.onPress;
+
+    await fireEvent.press(result.getByText('Add a credential'));
+    await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+
+    expect(result.getByLabelText(/Disable CI runner, Anthropic/).props.onPress).toBe(disableBefore);
+  });
+
+  it('does not re-render the other row when one row toggles', async () => {
+    const result = await renderTwoRows();
+    const disableBefore = result.getByLabelText(/Disable CI runner, Anthropic/).props.onPress;
+
+    await fireEvent.press(result.getByLabelText(/Disable Work laptop/));
+    // The toggle runs its whole optimistic-flip/settle cycle behind the
+    // two pending flips; the refetched fixture reads "Disable" again.
+    await waitFor(() => expect(mockedOpenrouter.updateByokCredential).toHaveBeenCalled());
+    await waitFor(() => expect(result.getAllByLabelText(/^Disable /)).toHaveLength(2));
+
+    expect(result.getByLabelText(/Disable CI runner, Anthropic/).props.onPress).toBe(disableBefore);
+  });
+});

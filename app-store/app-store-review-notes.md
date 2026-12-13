@@ -201,9 +201,13 @@ reinstall under the same bundle id, so "delete the app" is not a revoke.
 - The only host contacted from the device is `openrouter.ai`: `https://openrouter.ai/api/v1`
   with the user's own key for account requests, and logo images (hosted icons, plus
   favicons via its `image-proxy` from `t0.gstatic.com`) with no key or account data.
-- Three fixed attribution headers are sent (`HTTP-Referer`, `X-OpenRouter-Title`,
-  `X-OpenRouter-Categories`). They are build-time constants containing no user
-  information; they exist because OpenRouter attributes public app rankings.
+- Two fixed attribution headers are sent on client requests (`HTTP-Referer`,
+  `X-OpenRouter-Title`, `src/lib/api/client.ts:61-64`). They are build-time constants
+  containing no user information; they exist because OpenRouter attributes public app
+  rankings. One further header is conditional: `X-OpenRouter-App-Visibility: hidden`
+  is sent only when the user turns on the marketplace-visibility toggle in Settings.
+  The connect/verify probe sends no attribution headers at all (only `Accept` and
+  `Authorization`).
 - The app logs nothing: there is no log statement anywhere in it, and ESLint's `no-console`
   rule is an error-grade guard on the whole of `src/`.
 - `ITSAppUsesNonExemptEncryption` is set to `false` in the app config: the app uses only
@@ -214,9 +218,11 @@ reinstall under the same bundle id, so "delete the app" is not a revoke.
 linked to the user, not used to track.** Full reasoning and the evidence table are in
 `privacy-nutrition-label.md`. If App Review wants the reasoning rather than the
 conclusion, the one fact worth stating up front is: the app stores the OpenRouter account
-identifier that `GET /api/v1/key` returns and discloses it to OpenRouter as part of the
-same credential, so it is declared; and the developer has no visibility into that traffic
-and receives nothing.
+identifier that `GET /api/v1/key` returns **on the device only — it is never sent
+anywhere**; what leaves the device is the API key, which OpenRouter resolves to the
+account server-side, so the User ID type is declared on that transmission and on the
+stored identifier; and the developer has no visibility into that traffic and receives
+nothing.
 
 **This answer is deliberately the conservative one, and it matches the Google Play Data
 safety form.** An earlier draft of this document answered "No data collected" while
@@ -460,10 +466,13 @@ a connected key that was already deleted from the device.
 > nothing. It does not track and does not present an App Tracking Transparency prompt. App
 > Privacy is submitted as one data type — Identifiers > User ID, for App Functionality,
 > linked to the user, not used to track — because the app stores the OpenRouter account
-> identifier returned by GET /api/v1/key and discloses it to OpenRouter as part of the same
-> credential. This matches the Google Play Data safety form. The only account data leaving
-> the device is that key and identifier plus three fixed attribution headers sent to
-> openrouter.ai; logo requests send only a lab's public homepage URL to its image-proxy.
+> identifier returned by GET /api/v1/key on the device only (it is never sent anywhere;
+> OpenRouter resolves the account from the API key server-side), and the key itself is
+> transmitted to OpenRouter. This matches the Google Play Data safety form. The only
+> account data leaving the device is that key, plus two fixed attribution headers
+> (HTTP-Referer, X-OpenRouter-Title) sent to openrouter.ai, and — only when the user
+> enables it in Settings — X-OpenRouter-App-Visibility: hidden; logo requests send
+> only a lab's public homepage URL to its image-proxy.
 > Account figures are held in memory only and are never written to disk (only the public
 > model catalog and provider icons are persisted). The
 > app ships a valid PrivacyInfo.xcprivacy. Full policy: <PRIVACY_POLICY_URL>

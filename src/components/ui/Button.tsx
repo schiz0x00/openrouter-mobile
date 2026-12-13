@@ -32,6 +32,13 @@ export interface ButtonProps {
    */
   selected?: boolean;
   /**
+   * Disclosure state (e.g. a "Show what this governs" toggle): forwarded as
+   * `accessibilityState.expanded` when set, so a screen reader announces the
+   * expanded/collapsed fact instead of only the flipped label. Omitted
+   * entirely when unset, so ordinary buttons expose no expanded state.
+   */
+  expanded?: boolean;
+  /**
    * Solid danger fill for destructive sheet confirms — stronger than the
    * neutral Cancel beside it, unlike the outline-only `destructive` variant.
    */
@@ -65,6 +72,7 @@ export function Button({
   disabled = false,
   loading = false,
   selected = false,
+  expanded,
   filledDanger = false,
   block = false,
   leading,
@@ -179,7 +187,12 @@ export function Button({
         accessibilityRole="button"
         accessibilityLabel={accessibilityLabel ?? label}
         accessibilityHint={accessibilityHint}
-        accessibilityState={{ disabled: isDisabled, busy: loading, selected }}
+        accessibilityState={{
+          disabled: isDisabled,
+          busy: loading,
+          selected,
+          ...(expanded !== undefined ? { expanded } : {}),
+        }}
         style={({ pressed, hovered, focused }: ButtonPressState) => [
           styles.base,
           {
