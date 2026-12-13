@@ -30,6 +30,7 @@ import {
 import { Text } from '@/components/ui/Text';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 import type { Theme } from '@/theme/tokens';
+import { expectDeclaredMinTouchTargetWidth } from '@/testing/screen';
 
 let capturedTheme: Theme | null = null;
 
@@ -218,6 +219,15 @@ describe('Chip', () => {
     expect(hitSlop.right).toBe(0);
     await fireEvent.press(chip);
     expect(onPress).toHaveBeenCalledTimes(1);
+  });
+
+  it('declares a 44pt width floor for the shortest unselected label (US)', async () => {
+    await renderInTheme(<Chip label="US" tone="accent" selected={false} onPress={() => {}} />);
+    const chip = screen.getByLabelText('US');
+    expectDeclaredMinTouchTargetWidth(chip, 44);
+    const hitSlop = chip.props.hitSlop as Record<string, number>;
+    expect(hitSlop.left).toBe(0);
+    expect(hitSlop.right).toBe(0);
   });
 
   it('announces the selected state of a pressable chip to assistive technology', async () => {

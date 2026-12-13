@@ -1156,7 +1156,23 @@ export function useCreateByokCredential(tier: CredentialTier | null) {
         !isEpochCurrent(context.epoch)
       )
         return;
-      void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
+      void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none', context.epoch] });
+    },
+    onError: (error, _variables, context) => {
+      // Ambiguous failure: the credential may already exist live. Invalidate
+      // so the committed record surfaces behind the sheet before any retry
+      // could mint a duplicate (mirrors `useCreateApiKey`).
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      if (isAmbiguousCreateFailure(error)) {
+        void client.invalidateQueries({
+          queryKey: ['byok', tier ?? 'none', context.epoch],
+        });
+      }
     },
   });
 }
@@ -1353,14 +1369,23 @@ export function useUpsertWorkspaceBudget(tier: CredentialTier | null) {
  */
 export function useDeleteWorkspaceBudget(tier: CredentialTier | null) {
   const client = useQueryClient();
+  const invalidate = (workspaceId: string) => {
+    void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', workspaceId] });
+    void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none'] });
+  };
   return useMutation({
     mutationFn: (input: { workspaceId: string; interval: BudgetInterval }) =>
       deleteWorkspaceBudget(input.workspaceId, input.interval),
     onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
     onSuccess: (_data, input, context) => {
       if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
-      void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', input.workspaceId] });
-      void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none'] });
+      invalidate(input.workspaceId);
+    },
+    onError: (error, input, context) => {
+      // A converged 404: the budget is already gone server-side, so this is
+      // the success outcome, not a failure to roll back to.
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
+      if (deleteIsConverged(error)) invalidate(input.workspaceId);
     },
   });
 }
@@ -1498,6 +1523,26 @@ export function useCreateGuardrail(tier: CredentialTier | null) {
       )
         return;
       void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, context.epoch) });
+      void client.invalidateQueries({
+        queryKey: queryKeys.guardrailAssignmentCounts(tier, context.epoch),
+      });
+    },
+    onError: (error, _variables, context) => {
+      // Ambiguous failure: the policy may already exist live. Invalidate so
+      // the committed record surfaces behind the sheet before any retry
+      // could mint a duplicate (mirrors `useCreateApiKey`).
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      if (isAmbiguousCreateFailure(error)) {
+        void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, context.epoch) });
+        void client.invalidateQueries({
+          queryKey: queryKeys.guardrailAssignmentCounts(tier, context.epoch),
+        });
+      }
     },
   });
 }

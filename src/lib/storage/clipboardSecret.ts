@@ -33,6 +33,31 @@ async function clearIfStillExpected(): Promise<boolean> {
   }
 }
 
+function stripWhitespace(value: string): string {
+  return value.replace(/\s+/g, '');
+}
+
+/**
+ * Clear the clipboard only if it still holds the given secret, comparing with
+ * all whitespace stripped from both sides: a pasted key may arrive wrapped or
+ * padded (email/terminal copies), and Connect submits the whitespace-stripped
+ * form, so a byte-for-byte compare would miss the very copies it must clear.
+ * Returns true when the clipboard no longer holds the secret (or the read
+ * failed — nothing more can be done); unrelated clipboard content is kept.
+ */
+export async function clearClipboardIfMatchesSecret(secret: string): Promise<boolean> {
+  const want = stripWhitespace(secret);
+  if (!want) return true;
+  try {
+    const current = await Clipboard.getStringAsync();
+    if (stripWhitespace(current) !== want) return true;
+    await Clipboard.setStringAsync('');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function rememberCopiedSecret(secret: string): void {
   expected = secret;
   deadline = Date.now() + CLIPBOARD_SECRET_CLEAR_MS;

@@ -295,6 +295,18 @@ describe('the exhausted-balance hero', () => {
     expect(screen.getByText('Left')).toBeTruthy();
   });
 
+  it('says no credits were purchased for a reported 0/0 balance, with no meter', async () => {
+    givenApi({ fetchCredits: { total_credits: 0, total_usage: 0 } });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('No credits purchased')).toBeTruthy());
+    expect(screen.queryByText('$0.00 of $0.00 used')).toBeNull();
+    expect(screen.queryByText(/Credits used —/)).toBeNull();
+    expect(screen.getByText(/Free models draw on a daily allowance/)).toBeTruthy();
+  });
+
   it('distinguishes exactly-exhausted from over-limit: no overage line, no overflow', async () => {
     givenApi({ fetchCredits: { total_credits: 20, total_usage: 20 } });
     routeAnalytics({});

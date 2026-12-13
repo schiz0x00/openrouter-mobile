@@ -21,13 +21,41 @@ describe('vendorLogoUrl with the static table alone', () => {
     expect(vendorLogoUrl('meta-llama')).toBe('https://openrouter.ai/images/icons/Meta.png');
   });
 
-  it('routes a homepage favicon through the openrouter.ai proxy, then the service', () => {
-    const [proxied, direct, ...rest] = vendorLogoCandidates('aion-labs');
-    expect(proxied).toMatch(/^https:\/\/openrouter\.ai\/api\/frontend\/v1\/image-proxy\?url=/);
-    expect(decodeURIComponent(proxied!.split('url=')[1]!)).toContain('faviconV2');
-    expect(direct).toMatch(/^https:\/\/t0\.gstatic\.com\/faviconV2/);
-    expect(direct).toContain(encodeURIComponent('https://www.aionlabs.ai/'));
-    expect(rest).toHaveLength(0);
+  it('routes a homepage favicon through the openrouter.ai proxy only', () => {
+    const candidates = vendorLogoCandidates('aion-labs');
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatch(
+      /^https:\/\/openrouter\.ai\/api\/frontend\/v1\/image-proxy\?url=/
+    );
+    expect(decodeURIComponent(candidates[0]!.split('url=')[1]!)).toContain('faviconV2');
+    // No direct fallback to Google's favicon service: the privacy summary
+    // promises requests go only to openrouter.ai.
+    expect(candidates[0]).not.toContain('t0.gstatic.com/faviconV2?client=SOCIAL');
+  });
+
+  it('falls back to the static table when the live provider icon URL is rejected', () => {
+    for (const bad of [
+      'data:image/png;base64,AAAA',
+      'javascript:alert(1)',
+      'https://user:pass@example.com/icon.png',
+      'https://exa mple.com/icon.png',
+    ]) {
+      const badIcons = { anthropic: bad, openai: bad };
+      expect(vendorLogoCandidates('anthropic', badIcons, 'provider')).toEqual([
+        'https://openrouter.ai/images/icons/Anthropic.svg',
+      ]);
+      expect(vendorLogoCandidates('openai', badIcons, 'provider')).toEqual([
+        'https://openrouter.ai/images/icons/OpenAI.svg',
+      ]);
+    }
+    // No table entry behind it: still nothing, so initials render.
+    expect(
+      vendorLogoCandidates(
+        'brand-new-lab',
+        { brandnewlab: 'data:image/png;base64,AAAA' },
+        'provider'
+      )
+    ).toEqual([]);
   });
 
   it('answers nothing for a lab it has no source for, so initials render', () => {

@@ -67,11 +67,13 @@ const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string 
     remedy:
       'This screen needs a Management API key, which is created on openrouter.ai/settings/management-keys.',
   },
-  forbidden: {
-    retryable: false,
-    remedy:
-      'This key cannot see this record. OpenRouter returns a request to the key that made it.',
-  },
+  // No remedy: a generic 403 carries no actionable next step, and the previous
+  // generation-specific copy ("returns a request to the key that made it")
+  // leaked onto every screen that renders `ErrorState` — keys, budgets,
+  // BYOK — where there is no request at all. The generation screen supplies
+  // its own forbidden explanation (`GenerationErrorCard`), so nothing is lost
+  // there; everywhere else the message alone says what happened.
+  forbidden: { retryable: false },
   insufficient_credits: {
     retryable: false,
     // The settings path, not `openrouter.ai/credits`: the bare /credits URL
@@ -234,10 +236,11 @@ export function errorFromResponse(status: number, body: unknown): ApiError {
       });
     }
     return new ApiError({
-      // Not `forbidden_management_key`: this 403 is about *this record*, not
-      // about the credential class. `GET /generation` is available to a regular
-      // key, so telling the reader to create a Management key is both false
-      // advice and, here, a class change that would not fix it.
+      // Not `forbidden_management_key`: this 403 is about permission for this
+      // operation, not about the credential class. `GET /generation` is
+      // available to a regular key, so telling the reader to create a
+      // Management key is both false advice and, here, a class change that
+      // would not fix it.
       kind: 'forbidden',
       status,
       code: envelope?.code,

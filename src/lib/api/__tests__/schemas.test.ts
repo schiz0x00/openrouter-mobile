@@ -12,6 +12,7 @@ import {
   apiKeyListSchema,
   createdApiKeySchema,
   frontendProviderListSchema,
+  generationContentSchema,
   generationSchema,
   guardrailListSchema,
   keyInfoSchema,
@@ -19,6 +20,8 @@ import {
   modelEndpointSchema,
   modelListSchema,
   providerListSchema,
+  modelEndpointsEnvelopeSchema,
+  zdrEndpointListSchema,
   workspaceBudgetListSchema,
   workspaceListSchema,
 } from '../schemas';
@@ -183,6 +186,82 @@ describe('providerListSchema', () => {
     if (!parsed.success) return;
     expect(parsed.data.data).toHaveLength(1);
     expect(parsed.data.data[0]?.slug).toBe('openai');
+  });
+});
+
+/* ------------------------------------------- endpoint list isolation -- */
+
+describe('modelEndpointsEnvelopeSchema / zdrEndpointListSchema isolation', () => {
+  const goodEndpoint = {
+    name: 'OpenAI',
+    provider_name: 'OpenAI',
+    pricing: { prompt: '0.000001', completion: '0.000002' },
+    supports_tool_choice: true,
+  };
+  const badEndpoint = {
+    name: 'Broken',
+    provider_name: 'Broken',
+    supports_tool_choice: 'sometimes',
+  };
+
+  it('drops one malformed endpoint row and keeps the rest', () => {
+    const parsed = modelEndpointsEnvelopeSchema.safeParse({
+      data: { id: 'openai/gpt-x', endpoints: [goodEndpoint, badEndpoint] },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.endpoints).toHaveLength(1);
+    expect(parsed.data.data.endpoints?.[0]?.provider_name).toBe('OpenAI');
+  });
+
+  it('still accepts a null or missing endpoints field, but fails a non-array', () => {
+    expect(
+      modelEndpointsEnvelopeSchema.safeParse({ data: { id: 'x/y', endpoints: null } }).success
+    ).toBe(true);
+    expect(
+      modelEndpointsEnvelopeSchema.safeParse({ data: { id: 'x/y', endpoints: 'nope' } }).success
+    ).toBe(false);
+  });
+
+  it('drops one malformed ZDR row and keeps the rest', () => {
+    const parsed = zdrEndpointListSchema.safeParse({
+      data: [
+        { id: 'e1', provider_name: 'OpenAI', pricing: { prompt: '0.1' } },
+        { id: 'e2', provider_name: 'Broken', pricing: 'not-an-object' },
+        { id: 'e3', provider_name: 'Anthropic' },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.map((e) => e.id)).toEqual(['e1', 'e3']);
+  });
+
+  it('still fails a non-array ZDR envelope', () => {
+    expect(zdrEndpointListSchema.safeParse({ data: 'nope' }).success).toBe(false);
+  });
+});
+
+/* ----------------------------------------- generation content attempts -- */
+
+describe('generationContentSchema previous_errors', () => {
+  it('parses an attempt with a null code alongside valid input/output', () => {
+    const parsed = generationContentSchema.safeParse({
+      data: {
+        input: { prompt: 'hello' },
+        output: { completion: 'world' },
+        error: {
+          status: 502,
+          previous_errors: [
+            { code: null, message: 'boom', provider_name: 'OpenAI', raw: null },
+            { code: 'unavailable', message: 'later', provider_name: null, raw: null },
+          ],
+        },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.error?.previous_errors).toHaveLength(2);
+    expect(parsed.data.data.error?.previous_errors?.[0]?.code).toBeNull();
   });
 });
 
@@ -715,6 +794,84 @@ describe('fetchAllKeyAssignments paging', () => {
     expect(res.totalCount).toBe(50);
     expect(calls).toHaveLength(1);
   });
+
+  it('rejects rather than inflating counts when the route ignores offset (total reported)', async () => {
+    // 100 unique rows, total_count 250, but every page is the first page:
+    // without a no-progress guard the walk accumulates duplicates until it
+    // "satisfies" 250 with only 100 unique rows.
+    const page = {
+      data: Array.from({ length: 100 }, (_, i) => ({
+        id: `a${i}`,
+        guardrail_id: 'g1',
+        key_hash: `h${i}`,
+      })),
+      total_count: 250,
+    };
+    let callCount = 0;
+    (globalThis as { fetch: unknown }).fetch = async () => {
+      callCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify(page),
+      } as unknown as Response;
+    };
+    await expect(fetchAllKeyAssignments({ limit: 100 })).rejects.toMatchObject({
+      kind: 'server',
+    });
+    // One real page plus one repeated page that adds nothing new.
+    expect(callCount).toBe(2);
+  });
+
+  it('rejects rather than inflating counts when the route ignores offset (null total)', async () => {
+    const page = {
+      data: Array.from({ length: 100 }, (_, i) => ({
+        id: `a${i}`,
+        guardrail_id: 'g1',
+        key_hash: `h${i}`,
+      })),
+      total_count: null,
+    };
+    let callCount = 0;
+    (globalThis as { fetch: unknown }).fetch = async () => {
+      callCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify(page),
+      } as unknown as Response;
+    };
+    await expect(fetchAllKeyAssignments({ limit: 100 })).rejects.toMatchObject({
+      kind: 'server',
+    });
+    expect(callCount).toBe(2);
+  });
+
+  it('dedupes rows without an assignment id by guardrail + key', async () => {
+    const page = {
+      data: Array.from({ length: 100 }, (_, i) => ({
+        guardrail_id: 'g1',
+        key_hash: `h${i}`,
+      })),
+      total_count: 250,
+    };
+    let callCount = 0;
+    (globalThis as { fetch: unknown }).fetch = async () => {
+      callCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify(page),
+      } as unknown as Response;
+    };
+    await expect(fetchAllKeyAssignments({ limit: 100 })).rejects.toMatchObject({
+      kind: 'server',
+    });
+    expect(callCount).toBe(2);
+  });
 });
 
 describe('fetchAllMemberAssignments paging', () => {
@@ -769,5 +926,38 @@ describe('fetchAllMemberAssignments paging', () => {
     expect(calls).toHaveLength(1);
     expect(String(calls[0]?.url)).toContain('/guardrails/assignments/members');
     expect(String(calls[0]?.url)).toContain('offset=3');
+  });
+  it('rejects rather than inflating counts when the route ignores offset', async () => {
+    const page = {
+      data: Array.from({ length: 100 }, (_, i) => ({
+        id: `a${i}`,
+        guardrail_id: 'g1',
+        user_id: `u${i}`,
+        organization_id: 'org1',
+      })),
+      total_count: 250,
+    };
+    let callCount = 0;
+    (globalThis as { fetch: unknown }).fetch = async () => {
+      callCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify(page),
+      } as unknown as Response;
+    };
+    await expect(fetchAllMemberAssignments({ limit: 100 })).rejects.toMatchObject({
+      kind: 'server',
+    });
+    expect(callCount).toBe(2);
+  });
+
+  it('returns an empty list for an empty first page', async () => {
+    interceptFetch({ data: [], total_count: 0 });
+    await expect(fetchAllMemberAssignments({ limit: 100 })).resolves.toEqual({
+      data: [],
+      totalCount: 0,
+    });
   });
 });

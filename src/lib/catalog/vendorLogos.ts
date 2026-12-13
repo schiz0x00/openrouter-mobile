@@ -20,11 +20,13 @@
  *   3. **Initials**, where neither knows the lab. (The site shows the Hugging
  *      Face logo there; initials are more honest.)
  *
- * **Network.** Hosted files are on openrouter.ai. Favicons are fetched through
- * openrouter.ai's own `image-proxy` route first — which is how the site loads
- * them, and keeps the app talking to a single host — and only if that fails
- * does the component fall back to the favicon service directly. The proxy
- * refuses OkHttp's default user agent, so the image request names the app
+ * **Network.** Hosted files are on openrouter.ai. Favicons are fetched only
+ * through openrouter.ai's own `image-proxy` route — which is how the site
+ * loads them, and keeps the app talking to a single host. There is no direct
+ * fallback to Google's favicon service: that would send the device IP and
+ * user agent to a third party and contradict the in-app privacy summary, so
+ * a proxy failure falls through to initials instead. The proxy refuses
+ * OkHttp's default user agent, so the image request names the app
  * (see `LOGO_REQUEST_HEADERS`).
  *
  * **Refreshing the table.** The site's map lives in the chunk that defines the
@@ -189,11 +191,6 @@ function proxiedFavicon(siteUrl: string): string {
   return `${IMAGE_PROXY}${encodeURIComponent(`${FAVICON_SERVICE}${encodeURIComponent(siteUrl)}`)}`;
 }
 
-/** The same favicon, straight from the service — the fallback if the proxy refuses. */
-function directFavicon(siteUrl: string): string {
-  return `${FAVICON_SERVICE}${encodeURIComponent(siteUrl)}`;
-}
-
 /**
  * An `icon.url` from the provider list as absolute URLs to try, in order.
  * Relative paths are files on openrouter.ai; anything else is an external
@@ -227,7 +224,7 @@ function candidatesForIconUrl(url: string): string[] {
 function candidatesForSource(source: LogoSource): string[] {
   return source.kind === 'hosted'
     ? [`${HOSTED_ICONS}/${source.file}`]
-    : [proxiedFavicon(source.url), directFavicon(source.url)];
+    : [proxiedFavicon(source.url)];
 }
 
 /**
@@ -295,7 +292,9 @@ export function vendorLogoCandidates(
           fromList ? candidatesForIconUrl(fromList) : null,
           fromTable ? candidatesForSource(fromTable) : null,
         ];
-  const first = ordered.find((c) => c !== null);
+  // First *non-empty* list: a rejected live icon URL yields [], which must
+  // not short-circuit past the static-table candidate behind it.
+  const first = ordered.find((c) => c !== null && c.length > 0);
   return first ?? [];
 }
 

@@ -43,8 +43,10 @@ export interface ActivitySummary {
   tokensPerRequest: number | null;
   topModels: RankedItem[];
   topProviders: RankedItem[];
-  /** True when no row carried usage at all. */
+  /** True when no row carried requests, spend, or tokens at all. */
   isEmpty: boolean;
+  /** Any row reported `reasoning_tokens` (measured 0 counts as reported). */
+  hasReasoning: boolean;
   /**
    * Requests happened and every one of them was free: `requests > 0` and
    * `totalCost === 0`. This is the state a `$0.00` hero must not be allowed to
@@ -155,6 +157,9 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     return items;
   };
 
+  const hasActivityFlag =
+    requests > 0 || totalCost !== 0 || promptTokens + completionTokens + reasoningTokens > 0;
+
   return {
     totalCost,
     byokCost,
@@ -171,10 +176,10 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     tokensPerRequest: requests > 0 ? (promptTokens + completionTokens) / requests : null,
     topModels: toRanked(modelTotals, 8),
     topProviders: toRanked(providerTotals, 8),
-    isEmpty: rows.length === 0 || (requests === 0 && totalCost === 0),
+    isEmpty: !hasActivityFlag,
     spendFree: requests > 0 && totalCost === 0,
-    hasActivity:
-      requests > 0 || totalCost !== 0 || promptTokens + completionTokens + reasoningTokens > 0,
+    hasActivity: hasActivityFlag,
+    hasReasoning,
     spendIsZero: totalCost === 0,
   };
 }
@@ -189,6 +194,8 @@ export interface RowSummary {
   costPerRequest: number | null;
   tokensPerRequest: number | null;
   isEmpty: boolean;
+  /** Any row reported `reasoning_tokens` (measured 0 counts as reported). */
+  hasReasoning: boolean;
   /**
    * Requests happened and every one of them was free: `requests > 0` and
    * `totalCost === 0`. The state behind the honest "$0.00 — all requests
@@ -228,7 +235,7 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     // `null` for absent, `0` for a reported zero — and the chain was throwing
     // the distinction away.
     totalCost += firstReported(row, 'total_usage', 'usage', 'cost');
-    requests += readNumberOrZero(row, 'request_count');
+    requests += firstReported(row, 'request_count', 'requests');
     // `tokens_prompt` / `tokens_completion` are the names the API uses;
     // `prompt_tokens` / `completion_tokens` are what `adaptRows` normalises
     // them to. Both are read so a screen that forgets to adapt still totals
@@ -238,6 +245,9 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     if (readNumber(row, 'reasoning_tokens') !== null) hasReasoning = true;
     reasoningTokens += readNumberOrZero(row, 'reasoning_tokens');
   }
+
+  const hasActivityFlag =
+    requests > 0 || totalCost !== 0 || promptTokens + completionTokens + reasoningTokens > 0;
 
   return {
     totalCost,
@@ -249,10 +259,10 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
       hasReasoning && completionTokens > 0 ? reasoningTokens / completionTokens : null,
     costPerRequest: requests > 0 ? totalCost / requests : null,
     tokensPerRequest: requests > 0 ? (promptTokens + completionTokens) / requests : null,
-    isEmpty: rows.length === 0 || (requests === 0 && totalCost === 0),
+    isEmpty: !hasActivityFlag,
     spendFree: requests > 0 && totalCost === 0,
-    hasActivity:
-      requests > 0 || totalCost !== 0 || promptTokens + completionTokens + reasoningTokens > 0,
+    hasActivity: hasActivityFlag,
+    hasReasoning,
     spendIsZero: totalCost === 0,
   };
 }

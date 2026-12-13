@@ -31,7 +31,7 @@
  */
 
 import { useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { I18nManager, Pressable, StyleSheet, View } from 'react-native';
 
 import { RankedBars, TimeSeriesChart } from '../../components/charts';
@@ -40,6 +40,7 @@ import { ManagementGate } from '../../components/ManagementGate';
 import { ResetCountdown } from '../../components/ResetCountdown';
 import { VendorLogo } from '../../components/VendorLogo';
 import {
+  announce,
   Button,
   Chip,
   consumptionTone,
@@ -520,6 +521,21 @@ export default function OverviewScreen() {
   const showKeyUsageFigure = !(keyUsage.monthly !== null && keyUsage.usage === keyUsage.monthly);
   const keyTrioAllZero = keyUsage.daily === 0 && keyUsage.weekly === 0 && keyUsage.monthly === 0;
 
+  // Range switches keep the previous window on screen. A container `busy`
+  // state is dropped by AT (Android maps only selected/disabled/checked; a
+  // non-accessible iOS View surfaces nothing), so announce the transition
+  // outright, once per flip (models-search pattern).
+  const wasSwitchingRef = useRef(overviewQuery.isPlaceholderData);
+  useEffect(() => {
+    const wasSwitching = wasSwitchingRef.current;
+    wasSwitchingRef.current = overviewQuery.isPlaceholderData;
+    if (!wasSwitching && overviewQuery.isPlaceholderData) {
+      announce('Showing previous window while the new range loads');
+    } else if (wasSwitching && !overviewQuery.isPlaceholderData) {
+      announce(`Now showing ${timeRange.label}`);
+    }
+  }, [overviewQuery.isPlaceholderData, timeRange.label]);
+
   const freshness = useMemo(() => {
     const stamps = [
       keyQuery.dataUpdatedAt,
@@ -713,14 +729,14 @@ export default function OverviewScreen() {
   // `keepSameAccountData`) and the new ones replace them in one commit. While
   // that is pending the analytics sections are NOT dimmed — an opacity crush
   // over the whole section takes every figure in it under readable contrast
-  // (a11y-platform#8). Instead, mirroring Usage: each stale section carries
-  // `accessibilityState={{ busy }}` and says "Showing previous window" in
-  // words, and only the chart's own Svg fill is muted (its `color` below).
+  // (a11y-platform#8). Instead, mirroring Usage: each stale section says
+  // "Showing previous window" in words, the range switch is announced via
+  // `announce()` (a container `busy` state is never exposed by AT), and only
+  // the chart's own Svg fill is muted (its `color` below).
   // Per-query, matching each section's note: a section is busy only while
   // *its own* query is serving the previous window, not while a sibling
   // query happens to be stale.
   const overviewSwitching = overviewQuery.isPlaceholderData;
-  const modelsSwitching = modelsQuery.isPlaceholderData;
 
   // The capabilities this credential is missing, for the one combined gate
   // after Key limits: a regular key lacks both, a Management key neither.
@@ -878,6 +894,21 @@ export default function OverviewScreen() {
                 accessibilityLabel="Credits used"
               />
             </View>
+          ) : balance.purchased === 0 && balance.used === 0 ? (
+            // Reported zeros (not nulls): nothing was ever purchased, so
+            // "$0.00 of $0.00 used" over an empty meter would read as an
+            // exhausted balance. Say the actual state instead, and point at
+            // the free-model allowance in Key limits below.
+            <View style={{ gap: theme.spacing.sm }}>
+              <Text variant="captionStrong" tone="primary">
+                No credits purchased
+              </Text>
+              <Text variant="caption" tone="tertiary">
+                {keyUsage.freeModelLimit !== null
+                  ? `Free models draw on a daily allowance of ${formatInteger(keyUsage.freeModelLimit)} requests — see Key limits below.`
+                  : 'Free models draw on a daily allowance — see Key limits below.'}
+              </Text>
+            </View>
           ) : (
             <View style={{ gap: theme.spacing.sm }}>
               <MoneyDisplay
@@ -936,10 +967,7 @@ export default function OverviewScreen() {
           </Section>
         ) : (
           <Section>
-            <View
-              style={{ gap: theme.spacing.md }}
-              accessibilityState={{ busy: overviewSwitching }}
-            >
+            <View style={{ gap: theme.spacing.md }}>
               <SectionHeader title="Spend over time" />
               {overviewQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
               {!overviewSettled ? (
@@ -1041,7 +1069,7 @@ export default function OverviewScreen() {
       {/* -------------------------------------------------------- stat row */}
       {canAnalytics && !analyticsAllEmpty ? (
         <Section>
-          <View style={{ gap: theme.spacing.md }} accessibilityState={{ busy: overviewSwitching }}>
+          <View style={{ gap: theme.spacing.md }}>
             <SectionHeader title="This period" />
             {overviewQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
             {!overviewSettled ? (
@@ -1159,8 +1187,15 @@ export default function OverviewScreen() {
                   accessibilityLabel="Set a limit at openrouter.ai/settings/keys"
                   accessibilityHint="Opens openrouter.ai in your browser"
                   onPress={openSetLimit}
-                  style={({ pressed }) => [
+                  style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
                     styles.remedyRow,
+                    focused
+                      ? {
+                          outlineColor: theme.colors.accent,
+                          outlineWidth: 2,
+                          outlineStyle: 'solid' as const,
+                        }
+                      : null,
                     {
                       minHeight: MIN_TOUCH_TARGET,
                       borderRadius: theme.radius.md,
@@ -1309,7 +1344,7 @@ export default function OverviewScreen() {
       {/* ------------------------------------------------------ top models */}
       {canAnalytics && !analyticsAllEmpty ? (
         <Section>
-          <View style={{ gap: theme.spacing.md }} accessibilityState={{ busy: modelsSwitching }}>
+          <View style={{ gap: theme.spacing.md }}>
             <SectionHeader title="Top models" />
             {modelsQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
             {!modelsSettled ? (

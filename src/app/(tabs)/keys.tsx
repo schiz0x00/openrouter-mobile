@@ -43,7 +43,16 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { FlatList, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  FlatList,
+  Platform,
+  Pressable,
+  RefreshControl,
+  StyleSheet,
+  View,
+} from 'react-native';
 
 import { FreshnessNote } from '../../components/FreshnessNote';
 import {
@@ -377,6 +386,23 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   const [reset, setReset] = useState<ResetChoice>('monthly');
   const [expiry, setExpiry] = useState<ExpiryPreset>('none');
   const [created, setCreated] = useState<CreatedApiKey | null>(null);
+  // The reveal swaps in for the form in place, unmounting the Create button
+  // the user just pressed. Land focus on the reveal's warning (iOS) so a
+  // screen-reader user starts at the warning and swipes on to the field and
+  // Copy; Android was already announced in onSuccess, and focusing there is
+  // a stub that would double-speak if paired with another announcement.
+  const revealRef = useRef<View>(null);
+  const wasCreatedRef = useRef(false);
+  useEffect(() => {
+    if (created && !wasCreatedRef.current) {
+      if (Platform.OS === 'ios') {
+        const node = revealRef.current ? findNodeHandle(revealRef.current) : null;
+        const target = node ?? revealRef.current;
+        if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+      }
+    }
+    wasCreatedRef.current = created !== null;
+  }, [created]);
   const [revealed, setRevealed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -401,12 +427,15 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
 
   // §7.2: screen capture is blocked on the one surface that shows the raw key
   // — screenshots, screen recordings and the iOS app switcher's snapshot. The
-  // guard is released the moment the key leaves the screen, and failures are
-  // ignored: web has no such API, and a platform that cannot block capture must
-  // not also break key creation.
+  // block is engaged in `handleCreate`'s onSuccess *before* the plaintext is
+  // put on screen (an after-paint effect would leave the first frames
+  // capturable), and released the moment the key leaves the screen. The
+  // caption claims the block only when it actually engaged: web has no such
+  // API, and a platform that cannot block capture must not also break key
+  // creation — it just must not claim otherwise.
+  const [captureBlocked, setCaptureBlocked] = useState(false);
   useEffect(() => {
     if (!created) return;
-    void ScreenCapture.preventScreenCaptureAsync().catch(() => {});
     return () => {
       void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
     };
@@ -430,6 +459,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     setReset('monthly');
     setExpiry('none');
     setCreated(null);
+    setCaptureBlocked(false);
     setRevealed(false);
     setCopied(false);
     setCopyFailed(false);
@@ -481,10 +511,24 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       },
       {
         onSuccess: (result) => {
-          setCreated(result);
-          setRevealed(false);
-          setCopied(false);
-          void haptics.success();
+          // Announce before the reveal renders: the form swaps for the
+          // shown-once reveal in place, and a screen-reader user who pressed
+          // Create would otherwise hear nothing about the key now on screen.
+          announce('Key created. It is shown once — it cannot be retrieved again.');
+          void (async () => {
+            let blocked = false;
+            try {
+              await ScreenCapture.preventScreenCaptureAsync();
+              blocked = true;
+            } catch {
+              blocked = false;
+            }
+            setCaptureBlocked(blocked);
+            setCreated(result);
+            setRevealed(false);
+            setCopied(false);
+            void haptics.success();
+          })();
         },
       }
     );
@@ -565,7 +609,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       }
     >
       {created ? (
-        <View style={{ gap: theme.spacing.lg }}>
+        <View ref={revealRef} style={{ gap: theme.spacing.lg }}>
           <Notice
             tone="warning"
             title="This is the only time the key will ever be displayed"
@@ -629,7 +673,11 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
               </Text>
             ) : (
               <Text variant="caption" tone="tertiary">
-                Screen capture is blocked while this key is on screen.
+                {captureBlocked
+                  ? 'Screen capture is blocked while this key is on screen.'
+                  : Platform.OS === 'web'
+                    ? 'On web, screenshots are not blocked — save this key somewhere private.'
+                    : 'Screen capture could not be blocked on this device — save this key somewhere private.'}
               </Text>
             )}
           </Surface>
@@ -782,6 +830,36 @@ export default function KeysScreen() {
   const [filter, setFilter] = useState<KeyFilter>('all');
   const deferredSearch = useDeferredValue(search);
   const needle = deferredSearch.trim().toLowerCase();
+
+  // The search and filter pills are pinned above the list (like Models), so
+  // refiltering from mid-scroll must also return the list to its top —
+  // otherwise the reader is stranded deep in a refiltered list whose first
+  // rows they never saw.
+  const listRef = useRef<FlatList<ApiKey>>(null);
+  const scrollToTop = useCallback(() => {
+    listRef.current?.scrollToOffset({ offset: 0, animated: false });
+  }, []);
+
+  const handleFilterChange = useCallback(
+    (next: KeyFilter) => {
+      setFilter(next);
+      scrollToTop();
+    },
+    [scrollToTop]
+  );
+
+  const clearSearch = useCallback(() => {
+    setSearch('');
+    scrollToTop();
+  }, [scrollToTop]);
+
+  // Settled (deferred) search changes also land at the top; mount does not.
+  const previousNeedleRef = useRef(needle);
+  useEffect(() => {
+    if (needle === previousNeedleRef.current) return;
+    previousNeedleRef.current = needle;
+    scrollToTop();
+  }, [needle, scrollToTop]);
 
   const keys = useMemo(() => (query.data ? sortBySpend(query.data) : []), [query.data]);
   // At the assumed page size, "N keys" would be a count of a page presented as
@@ -979,9 +1057,30 @@ export default function KeysScreen() {
           accessibilityHint="Opens a form that warns you the key is shown only once"
           testID="create-key-button"
         />
+        {/* Search and filters are pinned with the title/Create block, as on
+            Models: inside the list header they scroll away over dozens of
+            rows and can only be reached by scrolling all the way back. */}
+        {keys.length > 0 ? (
+          <View style={{ gap: theme.spacing.md }}>
+            <TextField
+              variant="search"
+              accessibilityLabel="Search keys by name or label"
+              value={search}
+              onChangeText={setSearch}
+              placeholder="Search name or label"
+              returnKeyType="search"
+              onSubmitEditing={scrollToTop}
+              onClear={clearSearch}
+              clearAccessibilityLabel="Clear search"
+              testID="keys-search"
+            />
+            <FilterPills value={filter} onChange={handleFilterChange} counts={filterCounts} />
+          </View>
+        ) : null}
       </View>
 
       <FlatList
+        ref={listRef}
         testID="keys-list"
         style={styles.flex}
         // As on Models: the pinned block above the list (not this scroll
@@ -1037,16 +1136,24 @@ export default function KeysScreen() {
               <Pressable
                 onPress={() => {
                   void haptics.selection();
-                  setFilter('uncapped');
+                  handleFilterChange('uncapped');
                 }}
                 accessibilityRole="button"
                 accessibilityLabel={`${uncappedCount} ${
                   uncappedCount === 1 ? 'key uncapped' : 'keys uncapped'
                 } — set a cap. Show uncapped keys`}
-                style={({ pressed }) => [
+                style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
                   styles.warningRow,
                   { minHeight: 44 },
                   pressed ? styles.pressedPill : null,
+                  focused
+                    ? {
+                        outlineColor: theme.colors.accent,
+                        outlineWidth: 2,
+                        outlineStyle: 'solid' as const,
+                        borderRadius: theme.radius.sm,
+                      }
+                    : null,
                 ]}
               >
                 <Icon name="warning" size={16} color={theme.colors.warning} />
@@ -1062,23 +1169,6 @@ export default function KeysScreen() {
                 title="This may not be every key on the account"
                 body="OpenRouter's key list is a single offset page with no documented size. This app asks for one page and assumes 100 rows, so an account with more keys than that shows only the first 100 here. openrouter.ai/settings/keys lists all of them."
               />
-            ) : null}
-
-            {keys.length > 0 ? (
-              <>
-                <TextField
-                  variant="search"
-                  accessibilityLabel="Search keys by name or label"
-                  value={search}
-                  onChangeText={setSearch}
-                  placeholder="Search name or label"
-                  returnKeyType="search"
-                  onClear={() => setSearch('')}
-                  clearAccessibilityLabel="Clear search"
-                  testID="keys-search"
-                />
-                <FilterPills value={filter} onChange={setFilter} counts={filterCounts} />
-              </>
             ) : null}
           </View>
         }
@@ -1116,6 +1206,7 @@ export default function KeysScreen() {
                   onPress={() => {
                     setSearch('');
                     setFilter('all');
+                    scrollToTop();
                   }}
                 />
               }

@@ -72,7 +72,7 @@ export function Stat({
         style,
       ]}
     >
-      <Text variant="overline" tone="tertiary" numberOfLines={1}>
+      <Text variant="overline" tone="tertiary" numberOfLines={2}>
         {label}
       </Text>
       {/* Two lines, never shrunk to fit: `adjustsFontSizeToFit` made
@@ -446,6 +446,10 @@ export function Chip({
           borderRadius: theme.radius.pill,
           backgroundColor: c.bg,
           ...(showCheck ? { borderWidth: theme.hairline, borderColor: c.fg } : null),
+          // Pressable chips sit centered in their 44pt-minimum target box
+          // (below); a bare minWidth would leave the pill left-aligned with
+          // the invisible extension on one side only.
+          ...(onPress ? { alignSelf: 'center' as const } : null),
         },
       ]}
     >
@@ -481,6 +485,9 @@ export function Chip({
       }}
       hitSlop={{ top: verticalSlop, bottom: verticalSlop, left: 0, right: 0 }}
       style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+        // 44pt width floor for the shortest labels ('US' at ~31pt unselected):
+        // the height reaches 44 via hitSlop, the width must be declared.
+        { minWidth: 44, alignItems: 'center' },
         pressed && !disabled ? { opacity: theme.press.opacity } : null,
         focused && !disabled
           ? {
@@ -583,6 +590,7 @@ export function MoneyDisplay({
   caption?: string;
   align?: 'left' | 'center';
 }) {
+  const theme = useTheme();
   const [showExact, setShowExact] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
   const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -598,6 +606,15 @@ export function MoneyDisplay({
     <View style={align === 'center' ? styles.centered : undefined}>
       <Pressable
         disabled={!canInspect}
+        style={({ focused }: { pressed: boolean; focused?: boolean }) =>
+          focused && canInspect
+            ? {
+                outlineColor: theme.colors.accent,
+                outlineWidth: 2,
+                outlineStyle: 'solid' as const,
+              }
+            : null
+        }
         accessibilityRole={canInspect ? 'button' : undefined}
         accessibilityLabel={
           canInspect

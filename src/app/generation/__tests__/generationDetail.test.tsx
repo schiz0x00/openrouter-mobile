@@ -352,3 +352,78 @@ describe('cost prose', () => {
     expect(result.getAllByText('Not reported').length).toBeGreaterThan(0);
   });
 });
+
+describe('copy failures are honest', () => {
+  it('does not announce success when the clipboard resolves false', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      mockedClipboard.setStringAsync.mockResolvedValueOnce(false);
+      const result = await renderGeneration(STORED);
+      await fireEvent.press(result.getByLabelText('Copy debug summary'));
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith('Copy failed — the clipboard refused the copy')
+      );
+      expect(result.queryByLabelText('Debug summary copied')).toBeNull();
+      expect(spy).not.toHaveBeenCalledWith('Debug summary copied');
+    } finally {
+      spy.mockRestore();
+      mockedClipboard.setStringAsync.mockResolvedValue(true);
+    }
+  });
+
+  it('does not announce success when the clipboard write rejects', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      mockedClipboard.setStringAsync.mockRejectedValueOnce(new Error('denied'));
+      const result = await renderGeneration(STORED);
+      await fireEvent.press(result.getByTestId('copy-generation-id'));
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith('Copy failed — the clipboard refused the copy')
+      );
+      expect(spy).not.toHaveBeenCalledWith('Generation ID copied');
+    } finally {
+      spy.mockRestore();
+      mockedClipboard.setStringAsync.mockResolvedValue(true);
+    }
+  });
+
+  it('renders an attempt with a null code and never prints "null"', async () => {
+    const content = {
+      ...FAILED,
+      error: {
+        ...FAILED.error,
+        previous_errors: [
+          { code: null, message: 'No code here', provider_name: 'Anthropic', raw: null },
+        ],
+      },
+    };
+    const result = await renderGeneration(content);
+    await waitFor(() => expect(result.getByText('No code here')).toBeTruthy());
+    expect(result.queryByText('null')).toBeNull();
+  });
+
+  it('bounds a message carrying a huge base64 part instead of serializing it whole', async () => {
+    const huge = 'A'.repeat(200_000);
+    const content = {
+      input: {
+        messages: [
+          {
+            role: 'user',
+            content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${huge}` } }],
+          },
+        ],
+      },
+      output: { completion: 'ok', reasoning: null },
+      error: null,
+    };
+    const result = await renderGeneration(content);
+    // The placeholder names the original length; the source string is not
+    // rendered whole.
+    await waitFor(() => expect(result.getByText(/chars\]/)).toBeTruthy());
+    expect(result.queryByText(new RegExp(huge.slice(0, 500)))).toBeNull();
+  });
+});

@@ -32,7 +32,7 @@
 
 import * as Clipboard from 'expo-clipboard';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import {
@@ -240,13 +240,19 @@ function ContentBlock({
   label,
   body,
   limit = 1600,
+  total: totalOverride,
 }: {
   label: string;
   body: string;
   limit?: number;
+  /** Honest length of the unabridged value when `body` is a bounded rendering. */
+  total?: number;
 }) {
   const theme = useTheme();
-  const { text: shown, clipped, total } = truncate(body, limit);
+  const truncated = truncate(body, limit);
+  const shown = truncated.text;
+  const total = totalOverride ?? truncated.total;
+  const clipped = truncated.clipped || total > body.length;
   return (
     <View style={styles.block}>
       <Text variant="overline" tone="tertiary">
@@ -365,7 +371,7 @@ function AttemptRow({ attempt, index, total }: { attempt: Attempt; index: number
 type ResolvedInput =
   | { kind: 'prompt'; body: string }
   | { kind: 'messages'; items: unknown[] }
-  | { kind: 'other'; body: string };
+  | { kind: 'other'; body: string; total: number };
 
 /**
  * `input` is a union of `{ prompt }` and `{ messages }` and both are
@@ -375,7 +381,10 @@ type ResolvedInput =
  */
 function resolveInput(input: GenerationContent['input']): ResolvedInput | null {
   if (input === null || input === undefined) return null;
-  if (typeof input !== 'object') return { kind: 'other', body: safeJson(input) };
+  if (typeof input !== 'object') {
+    const bounded = boundedJson(input);
+    return { kind: 'other', body: bounded.text, total: bounded.total };
+  }
 
   const record = input as Record<string, unknown>;
 
@@ -385,26 +394,115 @@ function resolveInput(input: GenerationContent['input']): ResolvedInput | null {
   if (Array.isArray(record.messages)) {
     return { kind: 'messages', items: record.messages };
   }
-  return { kind: 'other', body: safeJson(record) };
+  const bounded = boundedJson(record);
+  return { kind: 'other', body: bounded.text, total: bounded.total };
 }
 
-function safeJson(value: unknown): string {
-  try {
-    return JSON.stringify(value, null, 2) ?? String(value);
-  } catch {
-    return String(value);
+/**
+ * Bounded JSON rendering for stored content. A message part can carry base64
+ * image/audio data (hundreds of KB to MBs); `JSON.stringify` of the whole
+ * value before truncating to 900 chars would serialize all of it on the JS
+ * thread for every mounted message. This walker truncates individual long
+ * strings to a length-naming placeholder, caps depth, and stops appending
+ * past a few KB of output — while still walking the whole structure so the
+ * returned `total` is the honest unabridged length (escape-aware counting:
+ * quotes, backslashes and control characters count two, as JSON emits them).
+ */
+const BOUNDED_JSON_MAX_OUTPUT = 4096;
+const BOUNDED_JSON_STRING_KEEP = 200;
+const BOUNDED_JSON_MAX_DEPTH = 8;
+
+function escapedLength(s: string): number {
+  let n = 2; // surrounding quotes
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    n += ch === '"' || ch === '\\' || ch < ' ' ? 2 : 1;
   }
+  return n;
+}
+
+function boundedJson(value: unknown): { text: string; total: number } {
+  let out = '';
+  let total = 0;
+  const append = (s: string) => {
+    total += s.length;
+    if (out.length >= BOUNDED_JSON_MAX_OUTPUT) return;
+    out += s.slice(0, BOUNDED_JSON_MAX_OUTPUT - out.length);
+  };
+  const ancestors = new Set<unknown>();
+  const walk = (v: unknown, depth: number, indent: string): void => {
+    if (v === null) return append('null');
+    if (typeof v === 'string') {
+      if (v.length > BOUNDED_JSON_STRING_KEEP) {
+        const placeholder = JSON.stringify(
+          `${v.slice(0, BOUNDED_JSON_STRING_KEEP)}…[${v.length} chars]`
+        );
+        append(placeholder);
+        total += escapedLength(v) - placeholder.length;
+        return;
+      }
+      append(JSON.stringify(v));
+      return;
+    }
+    if (typeof v === 'number' || typeof v === 'boolean') return append(String(v));
+    if (typeof v !== 'object') return append(JSON.stringify(String(v)) ?? 'null');
+    if (depth >= BOUNDED_JSON_MAX_DEPTH || ancestors.has(v)) {
+      return append(ancestors.has(v) ? '"[Circular]"' : '"…"');
+    }
+    ancestors.add(v);
+    try {
+      const childIndent = indent + '  ';
+      if (Array.isArray(v)) {
+        if (v.length === 0) return append('[]');
+        append('[\n');
+        v.forEach((item, i) => {
+          append(childIndent);
+          walk(item, depth + 1, childIndent);
+          append(i < v.length - 1 ? ',\n' : '\n');
+        });
+        append(indent + ']');
+        return;
+      }
+      const entries = Object.entries(v as Record<string, unknown>);
+      if (entries.length === 0) return append('{}');
+      append('{\n');
+      entries.forEach(([key, val], i) => {
+        append(childIndent);
+        append(`${JSON.stringify(key)}: `);
+        walk(val, depth + 1, childIndent);
+        append(i < entries.length - 1 ? ',\n' : '\n');
+      });
+      append(indent + '}');
+    } finally {
+      ancestors.delete(v);
+    }
+  };
+  walk(value, 0, '');
+  return { text: out, total };
 }
 
 /** One message from a `messages[]` array. Shape is detected, never assumed. */
-function MessageItem({ index, message }: { index: number; message: unknown }) {
+const MessageItem = memo(function MessageItem({
+  index,
+  message,
+}: {
+  index: number;
+  message: unknown;
+}) {
   const theme = useTheme();
   const record =
     message !== null && typeof message === 'object' ? (message as Record<string, unknown>) : null;
   const role = record && typeof record.role === 'string' ? record.role : null;
   const content = record ? record.content : message;
-  const body = typeof content === 'string' ? content : safeJson(content);
-  const { text: shown, clipped, total } = truncate(body, 900);
+  const bounded = useMemo(
+    () =>
+      typeof content === 'string' ? { text: content, total: content.length } : boundedJson(content),
+    [content]
+  );
+  const truncated = truncate(bounded.text, 900);
+  const shown = truncated.text;
+  const total = bounded.total;
+  const clipped = truncated.clipped || total > bounded.text.length;
 
   return (
     <View style={[styles.message, { borderColor: theme.colors.border }]}>
@@ -426,7 +524,7 @@ function MessageItem({ index, message }: { index: number; message: unknown }) {
       ) : null}
     </View>
   );
-}
+});
 
 /**
  * How many messages are mounted at once.
@@ -596,25 +694,42 @@ export default function GenerationDetailScreen() {
     []
   );
 
+  // Success state, haptics and announcement only after the clipboard write
+  // actually resolves: a refused write must not announce a copy that never
+  // happened (the CopyableText pattern on the model screen).
   const onCopy = useCallback(() => {
     if (!generation) return;
-    void Clipboard.setStringAsync(buildDebugSummary(generation));
-    setCopied(true);
-    void haptics.success();
-    // The label swap alone is silent under VoiceOver — announce the copy so
-    // the screen's exit action confirms itself out loud too.
-    announce('Debug summary copied');
-    if (copiedTimer.current) clearTimeout(copiedTimer.current);
-    copiedTimer.current = setTimeout(() => setCopied(false), 2200);
+    void Clipboard.setStringAsync(buildDebugSummary(generation))
+      .then((written) => {
+        if (written === false) throw new Error('the clipboard refused the write');
+        setCopied(true);
+        void haptics.success();
+        announce('Debug summary copied');
+        if (copiedTimer.current) clearTimeout(copiedTimer.current);
+        copiedTimer.current = setTimeout(() => setCopied(false), 2200);
+      })
+      .catch(() => {
+        if (copiedTimer.current) clearTimeout(copiedTimer.current);
+        setCopied(false);
+        announce('Copy failed — the clipboard refused the copy');
+      });
   }, [generation]);
 
   const onCopyId = useCallback(() => {
     if (!generation) return;
-    void Clipboard.setStringAsync(generation.id);
-    setIdCopied(true);
-    announce('Generation ID copied');
-    if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
-    idCopiedTimer.current = setTimeout(() => setIdCopied(false), 2200);
+    void Clipboard.setStringAsync(generation.id)
+      .then((written) => {
+        if (written === false) throw new Error('the clipboard refused the write');
+        setIdCopied(true);
+        announce('Generation ID copied');
+        if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
+        idCopiedTimer.current = setTimeout(() => setIdCopied(false), 2200);
+      })
+      .catch(() => {
+        if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
+        setIdCopied(false);
+        announce('Copy failed — the clipboard refused the copy');
+      });
   }, [generation]);
 
   const title = generation?.model ?? 'Request';
@@ -1502,7 +1617,11 @@ function ContentSection({ query }: { query: ReturnType<typeof useGenerationConte
           {resolved?.kind === 'messages' ? <MessageList items={resolved.items} /> : null}
 
           {resolved?.kind === 'other' ? (
-            <ContentBlock label="Input (unrecognised shape)" body={resolved.body} />
+            <ContentBlock
+              label="Input (unrecognised shape)"
+              body={resolved.body}
+              total={resolved.total}
+            />
           ) : null}
 
           {query.data.output?.completion ? (
@@ -1591,7 +1710,9 @@ function GenerationErrorSection({ content }: { content: GenerationContent }) {
                   accessibilityLabel={[
                     `Earlier attempt ${i + 1}`,
                     attempt.provider_name ?? 'unnamed provider',
-                    `code ${attempt.code}`,
+                    ...(attempt.code !== null && attempt.code !== undefined
+                      ? [`code ${attempt.code}`]
+                      : []),
                     attempt.message ?? 'no message',
                   ].join(', ')}
                 >
@@ -1604,7 +1725,9 @@ function GenerationErrorSection({ content }: { content: GenerationContent }) {
                     <Text variant="bodyStrong" style={styles.attemptProvider} numberOfLines={2}>
                       {text(attempt.provider_name, 'Unnamed provider')}
                     </Text>
-                    <Chip label={String(attempt.code)} tone="warning" />
+                    {attempt.code !== null && attempt.code !== undefined ? (
+                      <Chip label={String(attempt.code)} tone="warning" />
+                    ) : null}
                   </View>
                   {attempt.message ? (
                     <Text variant="caption" tone="secondary" style={{ marginTop: 4 }} selectable>

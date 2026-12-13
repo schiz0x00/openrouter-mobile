@@ -29,6 +29,7 @@
  * nothing.
  */
 
+import { onlineManager } from '@tanstack/react-query';
 import { fireEvent, userEvent } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import React from 'react';
@@ -344,5 +345,109 @@ describe('the 30-day rollup', () => {
 
     refreshControl?.props.onRefresh?.();
     await waitFor(() => expect(fetchActivity.mock.calls.length).toBe(calls + 1));
+  });
+});
+
+describe('extraction regressions', () => {
+  it('does not glue following prose words onto an id at the start of the input', async () => {
+    givenApi({ fetchGeneration: { id: 'gen-abc123' } });
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(field, 'gen-abc123 was copied from logs');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(
+        (mockedOpenrouter.fetchGeneration as unknown as jest.Mock).mock.calls.map((c) => c[0])
+      ).toContain('gen-abc123')
+    );
+    expect(
+      (mockedOpenrouter.fetchGeneration as unknown as jest.Mock).mock.calls.map((c) => c[0])
+    ).not.toContain('gen-abc123wascopiedfromlogs');
+  });
+
+  it('does not glue prose after a delimiter-anchored (URL) id', async () => {
+    givenApi({ fetchGeneration: { id: 'gen-abc123' } });
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(
+      field,
+      'https://openrouter.ai/activity/gen-abc123 was copied from logs'
+    );
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(
+        (mockedOpenrouter.fetchGeneration as unknown as jest.Mock).mock.calls.map((c) => c[0])
+      ).toContain('gen-abc123')
+    );
+  });
+
+  it('joins a wrapped id inside a URL', async () => {
+    givenApi({ fetchGeneration: { id: 'gen-abcd123xyz' } });
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(field, 'https://openrouter.ai/activity/gen-ab\ncd123xyz');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(
+        (mockedOpenrouter.fetchGeneration as unknown as jest.Mock).mock.calls.map((c) => c[0])
+      ).toContain('gen-abcd123xyz')
+    );
+  });
+});
+
+describe('rollup honesty regressions', () => {
+  it('promotes tokens over a $0.00 spend hero for a free-only window', async () => {
+    givenApi({ fetchActivity: [{ ...DATED, usage: 0 }] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('All requests free in this window')).toBeTruthy());
+    expect(result.getByText('3 requests · $0.00 spend')).toBeTruthy();
+    expect(result.queryByText('OpenRouter credit spend only')).toBeNull();
+  });
+
+  it('does not print a confident "0 reasoning" when reasoning was never reported', async () => {
+    const { reasoning_tokens: _omit, ...withoutReasoning } = DATED;
+    givenApi({ fetchActivity: [withoutReasoning] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Reasoning not reported')).toBeTruthy());
+    expect(result.queryByText(/reasoning$/i)).toBeNull();
+  });
+
+  it('offline first load shows the offline error, not a fabricated empty window', async () => {
+    givenApi({ fetchActivity: [DATED] });
+    const fetchActivity = mockedOpenrouter.fetchActivity as unknown as jest.Mock;
+    fetchActivity.mockClear();
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(<ActivityScreen />);
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      expect(result.queryByText('No activity in the last 30 days')).toBeNull();
+      // A genuinely paused query never calls its fetcher.
+      expect(fetchActivity).not.toHaveBeenCalled();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it('leads with the lookup for a regular key, gate below it', async () => {
+    const result = await renderScreen(<ActivityScreen />, { tier: 'regular' });
+    await waitFor(() => result.getByLabelText('Generation ID'));
+    const headings = result.getAllByRole('header').map((h) => h.props.children);
+    expect(headings.indexOf('Look up a request')).toBeGreaterThanOrEqual(0);
+    expect(headings.indexOf('Look up a request')).toBeLessThan(
+      headings.indexOf('Activity needs a Management key')
+    );
+    // The gate is still rendered (it explains the missing rollup), below.
+    expect(result.getByText('Activity needs a Management key')).toBeTruthy();
+    // And the lookup still works for this credential.
+    givenApi({ fetchGeneration: { id: 'gen-1' } });
+    const field = result.getByLabelText('Generation ID');
+    await fireEvent.changeText(field, 'gen-1');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(routerMock.push).toHaveBeenCalledWith({
+        pathname: '/generation/[id]',
+        params: { id: 'gen-1' },
+      })
+    );
   });
 });

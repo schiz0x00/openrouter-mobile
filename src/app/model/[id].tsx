@@ -161,7 +161,7 @@ function describeOverride(override: ModelPricingOverride): string | null {
 
 /** An HHMM clock number (`1030`) as `10:30`. `null` for absent or invalid. */
 function formatClock(value: number | null | undefined): string | null {
-  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return null;
+  if (value === null || value === undefined || !Number.isFinite(value) || value < 0) return null;
   const hhmm = Math.round(value);
   const hours = Math.floor(hhmm / 100);
   const minutes = hhmm % 100;
@@ -472,13 +472,20 @@ export default function ModelDetailScreen() {
   // One icons-map build hoisted here and handed to every logo on the screen,
   // rather than each ProviderCard subscribing to the query itself.
   const providerIcons = useProviderIcons();
-  const [showAllProviders, setShowAllProviders] = useState(false);
+  // Incremental reveal: each press mounts at most one more page of cards, so
+  // a 60-endpoint model never commits 800+ views in a single tap.
+  const [revealedCount, setRevealedCount] = useState(PROVIDER_CARD_LIMIT);
+  const [prevModelId, setPrevModelId] = useState(modelId);
+  if (prevModelId !== modelId) {
+    setPrevModelId(modelId);
+    setRevealedCount(PROVIDER_CARD_LIMIT);
+  }
 
   const providers = useMemo(() => {
     const list = endpointsQuery.data ?? [];
     return list.map(toProviderRow).sort(byPrice);
   }, [endpointsQuery.data]);
-  const visibleProviders = showAllProviders ? providers : providers.slice(0, PROVIDER_CARD_LIMIT);
+  const visibleProviders = providers.slice(0, revealedCount);
   const hiddenProviderCount = providers.length - visibleProviders.length;
 
   const benchmarkData = useMemo(() => benchmarkRows(model?.benchmarks), [model?.benchmarks]);
@@ -582,8 +589,25 @@ export default function ModelDetailScreen() {
   // Only a token-threshold override makes "the base rate applies below this"
   // a true sentence. A clock- or day-window override has no threshold, and
   // claiming one would describe a limit the model does not have.
-  const lowestThreshold =
-    overrides.find((o) => (o.min_prompt_tokens ?? 0) > 0)?.min_prompt_tokens ?? null;
+  const thresholdOverrides = overrides.filter(
+    (o) => o.min_prompt_tokens !== null && o.min_prompt_tokens > 0
+  );
+  const lowestThreshold = thresholdOverrides.length
+    ? Math.min(...thresholdOverrides.map((o) => o.min_prompt_tokens as number))
+    : null;
+  // The strong claim ("a higher rate applies at or above it") is only true
+  // when the minimum-threshold entry carries no other condition: an entry
+  // applies only when ALL its conditions match, so a threshold+clock entry
+  // does not raise the rate above the threshold outside its window.
+  const lowestThresholdIsUnconditional =
+    lowestThreshold !== null &&
+    thresholdOverrides.some(
+      (o) =>
+        o.min_prompt_tokens === lowestThreshold &&
+        (o.utc_start === null || o.utc_start === undefined) &&
+        (o.utc_end === null || o.utc_end === undefined) &&
+        (!o.utc_days || o.utc_days.length === 0)
+    );
   const prompt = pricePerMillion(model.pricing?.prompt);
   const completion = pricePerMillion(model.pricing?.completion);
   const blended = blendedPerMillion(model);
@@ -594,7 +618,9 @@ export default function ModelDetailScreen() {
   // that actually carry a web_search price (most do not).
   const pricingCaption = `${
     lowestThreshold !== null
-      ? `Base rate, for requests under ${formatTokens(lowestThreshold)} prompt tokens; a higher rate applies at or above it. `
+      ? lowestThresholdIsUnconditional
+        ? `Base rate, for requests under ${formatTokens(lowestThreshold)} prompt tokens; a higher rate applies at or above it. `
+        : `Base rate, for requests under ${formatTokens(lowestThreshold)} prompt tokens when no other condition applies. `
       : 'List rates, before provider routing. '
   }${
     hasWebSearchPrice ? 'Web search is a flat fee per call. ' : ''
@@ -764,30 +790,36 @@ export default function ModelDetailScreen() {
       <Section gap={theme.spacing.sm}>
         <SectionHeader title={`Pricing — per 1M tokens${free ? ' (free variant)' : ''}`} />
         <Surface level="base" padding={theme.spacing.lg}>
-          <View style={[styles.statRow, { gap: theme.spacing.md }]}>
-            <Stat
-              label="Input"
-              value={prompt === null ? 'Not priced' : formatPricePer1M(prompt)}
-              tone={prompt === null ? 'tertiary' : 'primary'}
-              tabular
-              style={styles.statCell}
-            />
-            <Stat
-              label="Output"
-              value={completion === null ? 'Not priced' : formatPricePer1M(completion)}
-              tone={completion === null ? 'tertiary' : 'primary'}
-              tabular
-              style={styles.statCell}
-            />
-            <Stat
-              label="Blended"
-              value={blended === null ? 'Not priced' : formatPricePer1M(blended)}
-              tone={blended === null ? 'tertiary' : 'primary'}
-              detail="1M in + 1M out"
-              tabular
-              style={styles.statCell}
-            />
-          </View>
+          {blended === 0 ? (
+            // Genuinely zero-priced (every side exactly 0): one "Free" stat
+            // instead of three identical $0 figures that say nothing.
+            <Stat label="Price" value="Free" detail="No charge per token on this variant" tabular />
+          ) : (
+            <View style={[styles.statRow, { gap: theme.spacing.md }]}>
+              <Stat
+                label="Input"
+                value={prompt === null ? 'Not priced' : formatPricePer1M(prompt)}
+                tone={prompt === null ? 'tertiary' : 'primary'}
+                tabular
+                style={styles.statCell}
+              />
+              <Stat
+                label="Output"
+                value={completion === null ? 'Not priced' : formatPricePer1M(completion)}
+                tone={completion === null ? 'tertiary' : 'primary'}
+                tabular
+                style={styles.statCell}
+              />
+              <Stat
+                label="Blended"
+                value={blended === null ? 'Not priced' : formatPricePer1M(blended)}
+                tone={blended === null ? 'tertiary' : 'primary'}
+                detail="1M in + 1M out"
+                tabular
+                style={styles.statCell}
+              />
+            </View>
+          )}
         </Surface>
         {secondaryPriceItems.length > 0 ? <FactCard items={secondaryPriceItems} /> : null}
         <Text variant="caption" tone="tertiary">
@@ -871,15 +903,15 @@ export default function ModelDetailScreen() {
             {hiddenProviderCount > 0 ? (
               <Button
                 variant="ghost"
-                label={`Show ${hiddenProviderCount} more providers`}
-                onPress={() => setShowAllProviders(true)}
-                accessibilityHint="Shows every remaining provider, cheapest first"
+                label={`Show ${Math.min(PROVIDER_CARD_LIMIT, hiddenProviderCount)} more providers`}
+                onPress={() => setRevealedCount((c) => c + PROVIDER_CARD_LIMIT)}
+                accessibilityHint="Shows the next providers by price"
               />
-            ) : showAllProviders && providers.length > PROVIDER_CARD_LIMIT ? (
+            ) : providers.length > PROVIDER_CARD_LIMIT ? (
               <Button
                 variant="ghost"
                 label="Show fewer providers"
-                onPress={() => setShowAllProviders(false)}
+                onPress={() => setRevealedCount(PROVIDER_CARD_LIMIT)}
                 accessibilityHint="Collapses back to the first providers by price"
               />
             ) : null}

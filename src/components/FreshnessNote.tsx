@@ -41,6 +41,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Pressable } from 'react-native';
 
 import { announce, FreshnessLine, Text, type FreshnessLineState, type TextTone } from './ui';
+import { useTheme } from '../theme/ThemeProvider';
 import type { ApiError } from '../lib/api/errors';
 import { formatLastUpdated, formatRelative, formatTimestamp } from '../lib/format/dates';
 import { useIsOnline } from '../hooks/useTabWarm';
@@ -73,6 +74,7 @@ export function FreshnessNote({
   intervalMs?: number;
 }) {
   const focused = useIsFocused();
+  const theme = useTheme();
   const online = useIsOnline();
   const [now, setNow] = useState(() => Date.now());
   const [showAbsolute, setShowAbsolute] = useState(false);
@@ -173,6 +175,11 @@ export function FreshnessNote({
 
   return (
     <Pressable
+      style={({ focused: isFocused }: { pressed: boolean; focused?: boolean }) =>
+        isFocused
+          ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
+          : null
+      }
       onPress={() => setShowAbsolute((value) => !value)}
       accessibilityRole="button"
       accessibilityLabel={`${showAbsolute ? relativeText : absoluteText}. ${

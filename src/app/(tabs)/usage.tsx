@@ -23,7 +23,7 @@
  */
 
 import { useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { DonutChart, RankedBars, TimeSeriesChart } from '../../components/charts';
@@ -31,6 +31,7 @@ import { FreshnessNote } from '../../components/FreshnessNote';
 import { ManagementGate } from '../../components/ManagementGate';
 import { VendorLogo } from '../../components/VendorLogo';
 import {
+  announce,
   Button,
   Chip,
   EmptyState,
@@ -697,6 +698,16 @@ export default function UsageScreen() {
     seriesQuery.data !== undefined && metricColumn.length > 0 && series.hasValue && hasData;
   // The previous range's rows, kept on screen while the new ones load.
   const switching = seriesQuery.isPlaceholderData;
+  const wasSwitchingRef = useRef(switching);
+  useEffect(() => {
+    const wasSwitching = wasSwitchingRef.current;
+    wasSwitchingRef.current = switching;
+    if (!wasSwitching && switching) {
+      announce('Showing previous window while the new range loads');
+    } else if (wasSwitching && !switching) {
+      announce(`Now showing ${displayedRange.label}`);
+    }
+  }, [switching, displayedRange.label]);
   const unit = bucketWord(displayedRange.granularity);
   const peak = peakPoint(series);
 
@@ -896,10 +907,11 @@ export default function UsageScreen() {
           {/* While a range switch is in flight the previous window's rows stay
           on screen. Only the chart's own fills are muted (via its `color`
           below) — never the text around it, whose contrast an opacity
-          crush would take under 3:1 — and the container announces `busy`
-          instead. The hero and each breakdown say "Showing previous
-          window" in words, which is the honest signal. */}
-          <Surface level="base" padding={theme.spacing.lg} accessibilityState={{ busy: switching }}>
+          crush would take under 3:1 — and the range switch is announced via
+          `announce()` (a container `busy` state is never exposed by AT).
+          The hero and each breakdown say "Showing previous window" in
+          words, which is the honest signal. */}
+          <Surface level="base" padding={theme.spacing.lg}>
             {/* Order matters, and it used to be wrong in a way that could not be
             seen on a working connection: `series.hasValue` is `false` while the
             query is still in flight, so the "this account reported nothing"
@@ -1016,16 +1028,19 @@ export default function UsageScreen() {
           ) : null}
 
           <Section>
-            <View
-              style={{ gap: theme.spacing.md }}
-              accessibilityState={{ busy: modelQuery.isPlaceholderData }}
-            >
+            <View style={{ gap: theme.spacing.md }}>
               <SectionHeader
                 title="Cost share by model"
                 scope={modelQuery.isPlaceholderData ? undefined : timeRange.shortLabel}
               />
               {modelQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
-              {modelQuery.isLoading ? (
+              {columns.spend.length === 0 ? (
+                <EmptyState
+                  compact
+                  title="No spend to split"
+                  body="This account does not report spend, so there is nothing to break down. The other metrics are unaffected."
+                />
+              ) : modelQuery.isPending ? (
                 <View style={styles.donutSkeleton}>
                   <SkeletonPulse>
                     <Skeleton width={168} height={168} radius={theme.radius.lg} />
@@ -1069,16 +1084,19 @@ export default function UsageScreen() {
           </Section>
 
           <Section>
-            <View
-              style={{ gap: theme.spacing.md }}
-              accessibilityState={{ busy: modelQuery.isPlaceholderData }}
-            >
+            <View style={{ gap: theme.spacing.md }}>
               <SectionHeader
                 title={modelSectionTitle}
                 scope={modelQuery.isPlaceholderData ? undefined : timeRange.shortLabel}
               />
               {modelQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
-              {modelQuery.isLoading ? (
+              {columns.spend.length === 0 ? (
+                <EmptyState
+                  compact
+                  title="No spend to split"
+                  body="This account does not report spend, so there is nothing to break down. The other metrics are unaffected."
+                />
+              ) : modelQuery.isPending ? (
                 <SkeletonList rows={4} />
               ) : modelQuery.data === undefined ? (
                 modelQuery.error ? (
@@ -1138,17 +1156,20 @@ export default function UsageScreen() {
           </Section>
 
           <Section>
-            <View
-              style={{ gap: theme.spacing.md }}
-              accessibilityState={{ busy: providerQuery.isPlaceholderData }}
-            >
+            <View style={{ gap: theme.spacing.md }}>
               <SectionHeader
                 title={providerSectionTitle}
                 scope={providerQuery.isPlaceholderData ? undefined : timeRange.shortLabel}
               />
               {providerQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
               {within31Days ? (
-                providerQuery.isLoading ? (
+                columns.spend.length === 0 ? (
+                  <EmptyState
+                    compact
+                    title="No spend to split"
+                    body="This account does not report spend, so there is nothing to break down. The other metrics are unaffected."
+                  />
+                ) : providerQuery.isPending ? (
                   <SkeletonList rows={4} />
                 ) : providerQuery.data === undefined ? (
                   providerQuery.error ? (
@@ -1201,16 +1222,19 @@ export default function UsageScreen() {
           </Section>
 
           <Section>
-            <View
-              style={{ gap: theme.spacing.md }}
-              accessibilityState={{ busy: keyQuery.isPlaceholderData }}
-            >
+            <View style={{ gap: theme.spacing.md }}>
               <SectionHeader
                 title={keySectionTitle}
                 scope={keyQuery.isPlaceholderData ? undefined : timeRange.shortLabel}
               />
               {keyQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
-              {keyQuery.isLoading ? (
+              {columns.spend.length === 0 ? (
+                <EmptyState
+                  compact
+                  title="No spend to split"
+                  body="This account does not report spend, so there is nothing to break down. The other metrics are unaffected."
+                />
+              ) : keyQuery.isPending ? (
                 <SkeletonList rows={4} />
               ) : keyQuery.data === undefined ? (
                 keyQuery.error ? (
@@ -1328,7 +1352,7 @@ function InsightCard({
   ];
 
   return (
-    <Surface level="base" padding={theme.spacing.lg} accessibilityState={{ busy }}>
+    <Surface level="base" padding={theme.spacing.lg}>
       <SectionHeader title="Per-request shape" />
       {busy ? <PreviousWindowNote /> : null}
       {insights.map((insight) => (

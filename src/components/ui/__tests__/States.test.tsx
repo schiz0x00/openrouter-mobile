@@ -324,6 +324,23 @@ describe('ErrorState', () => {
     expect(title.props.accessibilityRole).toBe('header');
     expect(screen.getByText('Try again')).toBeTruthy();
   });
+
+  it('renders no secondary line for a generic forbidden error', async () => {
+    // A generic 403 carries no remedy (see errors.test.ts): the generation
+    // screen's "returns a request to the key that made it" copy must not
+    // appear here, where there is no request. Only the message renders.
+    const error = new ApiError({
+      kind: 'forbidden',
+      message: 'Your key is not allowed to perform this operation.',
+    });
+    await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
+    expect(screen.getByText('Your key is not allowed to perform this operation.')).toBeTruthy();
+    expect(screen.queryByText(/returns a request to the key that made it/i)).toBeNull();
+    expect(screen.queryByText(/cannot see this record/i)).toBeNull();
+    // Not retryable, so no retry button either — retrying the same key
+    // against the same permission cannot succeed.
+    expect(screen.queryByText('Try again')).toBeNull();
+  });
 });
 
 describe('NoKeyState', () => {

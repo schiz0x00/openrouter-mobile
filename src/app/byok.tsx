@@ -684,8 +684,15 @@ function CreateByokSheet({
               accessibilityState={{ disabled: create.isPending }}
               accessibilityLabel={`Provider ${selectedProvider?.name ?? form.provider}. Tap to change`}
               accessibilityHint="Returns to the provider list"
-              style={({ pressed }) => [
+              style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
                 styles.providerButton,
+                focused
+                  ? {
+                      outlineColor: theme.colors.accent,
+                      outlineWidth: 2,
+                      outlineStyle: 'solid' as const,
+                    }
+                  : null,
                 {
                   minHeight: 48,
                   borderRadius: theme.radius.sm,
@@ -924,6 +931,11 @@ function CredentialRow({
     .filter(Boolean)
     .join(', ');
 
+  // Per-credential announced names: N cards each offering a bare "Disable"
+  // is indistinguishable in the elements rotor / voice control, and Disable
+  // is an immediate mutation. Name the credential (provider + masked snippet
+  // included, so two unnamed same-provider credentials still differ).
+  const subject = `${name}, ${providerTitle(credential, names)}${mask ? `, key ${mask}` : ''}`;
   return (
     <Surface level="base">
       {/* The identity block is one accessibility node so it reads as a
@@ -977,6 +989,7 @@ function CredentialRow({
       >
         <Button
           label={isDisabled ? 'Enable' : 'Disable'}
+          accessibilityLabel={`${isDisabled ? 'Enable' : 'Disable'} ${subject}`}
           variant="secondary"
           size="sm"
           onPress={onToggleDisabled}
@@ -989,6 +1002,7 @@ function CredentialRow({
         />
         <Button
           label="Delete"
+          accessibilityLabel={`Delete ${subject}`}
           variant="destructive"
           size="sm"
           onPress={onDelete}

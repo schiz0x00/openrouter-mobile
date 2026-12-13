@@ -287,22 +287,23 @@ describe('a toggle the server refuses', () => {
 
     await fireEvent.press(result.getAllByText('Disable')[0] as never);
 
-    const stateOf = (label: string) =>
+    const stateOf = (label: RegExp) =>
       (result.getByLabelText(label).props as { accessibilityState?: { disabled?: boolean } })
         .accessibilityState?.disabled;
     // While the first toggle is in flight its row has flipped optimistically
-    // to "Enable" and is the busy one; the second row stays enabled.
-    await waitFor(() => expect(stateOf('Enable')).toBe(true));
-    expect(stateOf('Disable')).toBe(false);
+    // to "Enable" and is the busy one; the second row stays enabled. Labels
+    // are per-credential now, so match by prefix.
+    await waitFor(() => expect(stateOf(/^Enable /)).toBe(true));
+    expect(stateOf(/^Disable /)).toBe(false);
 
     await act(async () => {
       resolveUpdate({ ...OPENAI, disabled: true });
     });
     // Settled: the refetched fixture has both rows enabled again (both read
     // "Disable" and neither is busy).
-    await waitFor(() => expect(result.getAllByLabelText('Disable')).toHaveLength(2));
-    expect(result.queryByLabelText('Enable')).toBeNull();
-    for (const node of result.getAllByLabelText('Disable')) {
+    await waitFor(() => expect(result.getAllByLabelText(/^Disable /)).toHaveLength(2));
+    expect(result.queryByLabelText(/^Enable /)).toBeNull();
+    for (const node of result.getAllByLabelText(/^Disable /)) {
       expect(
         (node.props as { accessibilityState?: { disabled?: boolean } }).accessibilityState?.disabled
       ).toBe(false);

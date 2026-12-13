@@ -6,17 +6,16 @@
  *
  *   - The path, its gradient fill and the gridlines are static per data
  *     change, so they are plain `Path`/`Line` elements, never animated ones.
- *   - The draw-on reveal clips a *sibling* view rather than animating
- *     `strokeDashoffset` along a 90-point path, which is not reliably
- *     UI-thread drivable on Fabric and visibly stutters. The clip has to be a
- *     plain `View` around a second `Svg`: React Native does not clip a
- *     `View` nested inside an `<Svg>` (react-native-svg has no such
- *     structure), and it does not clip an animated node unless `overflow:
- *     'hidden'` is set on something above it. The `tsFill` gradient is defined
- *     inside the overlay's own `Svg` because a `fill="url(#id)"` reference
- *     resolves within one SVG document. The overlay is the *bottom* layer:
- *     the base `Svg` (gridlines, crosshair, handle) renders after it, so the
- *     scrub affordances are never painted under the reveal's gradient.
+ *   - The draw-on reveal clips a *sibling* `Svg` through a native
+ *     `ClipPath` whose rect width is driven by `useAnimatedProps` — a
+ *     stationary left-to-right wipe on the UI thread. (Animating the overlay
+ *     container's width would force Yoga layout of the chart subtree per
+ *     frame; a translateX would slide the tail in first.) The `tsFill`
+ *     gradient is defined inside the overlay's own `Svg` because a
+ *     `fill="url(#id)"` reference resolves within one SVG document. The
+ *     overlay is the *bottom* layer: the base `Svg` (gridlines, crosshair,
+ *     handle) renders after it, so the scrub affordances are never painted
+ *     under the reveal's gradient.
  *   - The scrubber runs entirely on the UI thread. The pan gesture writes a
  *     shared value; the crosshair and handle read it through
  *     `useAnimatedProps` (SVG attributes, not `style`, which react-native-svg
@@ -44,15 +43,12 @@ import {
   type ViewProps,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import Animated, {
-  useAnimatedProps,
-  useAnimatedStyle,
-  useSharedValue,
-  withTiming,
-} from 'react-native-reanimated';
+import Animated, { useAnimatedProps, useSharedValue, withTiming } from 'react-native-reanimated';
 import Svg, {
   Circle,
+  ClipPath,
   Defs,
+  G,
   Line,
   LinearGradient,
   Path,
@@ -84,7 +80,6 @@ import {
 
 const AnimatedRect = Animated.createAnimatedComponent(Rect);
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
-const AnimatedView = Animated.createAnimatedComponent(View);
 
 const PADDING_TOP = 12;
 const PADDING_BOTTOM = 22;
@@ -492,11 +487,14 @@ export function TimeSeriesChart({
   // react-native-web forwards it (and the aria value props) to the DOM node.
   // Cast through `ViewProps` so the extra handler rides along on web only;
   // native gets the standard adjustable actions above.
+  const [plotFocused, setPlotFocused] = useState(false);
   const webPlotProps: ViewProps | undefined =
     Platform.OS === 'web'
       ? ({
           tabIndex: 0,
           focusable: true,
+          onFocus: () => setPlotFocused(true),
+          onBlur: () => setPlotFocused(false),
           onKeyDown: onPlotKeyDown,
           'aria-valuemin': 0,
           'aria-valuemax': Math.max(0, n - 1),
@@ -533,7 +531,13 @@ export function TimeSeriesChart({
     drawProgress.value = withTiming(1, { duration: 520, easing: easeOut(theme) });
   }, [geometry.line, reduceMotion, drawProgress, theme]);
 
-  const revealStyle = useAnimatedStyle(() => ({ width: `${drawProgress.value * 100}%` }));
+  // The reveal clip is a native SVG clip whose rect width is driven on the
+  // UI thread — a stationary left-to-right wipe with no Yoga layout pass per
+  // frame (animating the overlay container's width would relayout the chart
+  // subtree every frame; a translateX would slide the tail in first).
+  const revealClipProps = useAnimatedProps(() => ({
+    width: drawProgress.value * width,
+  }));
 
   /* ------------------------------------------------------------- render -- */
 
@@ -625,7 +629,17 @@ export function TimeSeriesChart({
 
       <GestureDetector gesture={pan}>
         <View
-          style={{ height }}
+          style={[
+            { height },
+            plotFocused
+              ? {
+                  outlineColor: theme.colors.accent,
+                  outlineWidth: 2,
+                  outlineStyle: 'solid' as const,
+                  borderRadius: theme.radius.sm,
+                }
+              : null,
+          ]}
           {...webPlotProps}
           accessible={adjustable}
           accessibilityRole={adjustable ? 'adjustable' : undefined}
@@ -679,14 +693,17 @@ export function TimeSeriesChart({
               accessibilityElementsHidden
               importantForAccessibility="no-hide-descendants"
             >
-              <AnimatedView style={[StyleSheet.absoluteFill, revealStyle]}>
-                <Svg width={width} height={height}>
-                  <Defs>
-                    <LinearGradient id="tsFill" x1="0" y1="0" x2="0" y2="1">
-                      <Stop offset="0" stopColor={accent} stopOpacity={0.28} />
-                      <Stop offset="1" stopColor={accent} stopOpacity={0.02} />
-                    </LinearGradient>
-                  </Defs>
+              <Svg width={width} height={height}>
+                <Defs>
+                  <LinearGradient id="tsFill" x1="0" y1="0" x2="0" y2="1">
+                    <Stop offset="0" stopColor={accent} stopOpacity={0.28} />
+                    <Stop offset="1" stopColor={accent} stopOpacity={0.02} />
+                  </LinearGradient>
+                  <ClipPath id="tsReveal">
+                    <AnimatedRect x={0} y={0} height={height} {...revealClipProps} />
+                  </ClipPath>
+                </Defs>
+                <G clipPath="url(#tsReveal)">
                   {geometry.area ? <Path d={geometry.area} fill="url(#tsFill)" /> : null}
                   <Path
                     d={geometry.line}
@@ -696,8 +713,8 @@ export function TimeSeriesChart({
                     strokeLinejoin="round"
                     strokeLinecap="round"
                   />
-                </Svg>
-              </AnimatedView>
+                </G>
+              </Svg>
             </View>
           ) : null}
 

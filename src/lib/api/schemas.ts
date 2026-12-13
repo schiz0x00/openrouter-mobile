@@ -79,7 +79,8 @@ function openReadEnum<const T extends readonly [string, ...string[]]>(values: T)
 const resetIntervalSchema = openReadEnum(['daily', 'weekly', 'monthly']);
 
 /**
- * Per-row isolation for the two **public catalog** lists.
+ * Per-row isolation for the **public catalog** lists (models, providers,
+ * frontend providers, model endpoints, ZDR endpoints).
  *
  * One malformed model (or provider) row must drop that row, not the whole
  * catalog: the failure mode is proven — one row carrying an unexpected
@@ -572,7 +573,7 @@ export const modelEndpointsEnvelopeSchema = envelope(
     name: strOrNull,
     description: strOrNull,
     architecture: z.record(z.string(), z.unknown()).nullish(),
-    endpoints: z.array(modelEndpointSchema).nullish(),
+    endpoints: isolateRows(modelEndpointSchema).nullish(),
   })
 );
 
@@ -637,7 +638,7 @@ export const zdrEndpointSchema = z.looseObject({
  * `/endpoints/zdr` is enveloped like every other OpenRouter route — a bare
  * array schema could only ever throw a parse error against the real body.
  */
-export const zdrEndpointListSchema = envelope(z.array(zdrEndpointSchema));
+export const zdrEndpointListSchema = envelope(isolateRows(zdrEndpointSchema));
 
 /** `GET /api/v1/organization/members` — the only source of member email. */
 export const organizationMemberSchema = z.looseObject({
@@ -1042,7 +1043,9 @@ export const generationSchema = envelope(
 );
 
 export const generationContentErrorAttemptSchema = z.looseObject({
-  code: numericRequired,
+  // Nullable like every sibling field: a non-HTTP provider failure may carry
+  // no numeric code, and that must not fail the whole content envelope.
+  code: numeric,
   message: strOrNull,
   provider_name: strOrNull,
   raw: strOrNull,

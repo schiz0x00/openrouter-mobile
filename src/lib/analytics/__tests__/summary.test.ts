@@ -169,6 +169,7 @@ describe('spendFree / hasActivity / spendIsZero', () => {
   it('counts token-only rows as activity without calling them free spend', () => {
     const summary = summarizeRows([{ tokens_prompt: 900 }]);
     expect(summary.hasActivity).toBe(true);
+    expect(summary.isEmpty).toBe(false);
     expect(summary.spendFree).toBe(false);
     expect(summary.spendIsZero).toBe(true);
   });
@@ -183,6 +184,19 @@ describe('spendFree / hasActivity / spendIsZero', () => {
     // The rollup's ranked rows carry the share shim too.
     expect(summary.topModels[0]?.hasShare).toBe(false);
     expect(summary.topModels[0]?.share).toBe(0);
+  });
+
+  it('counts a token-only activity rollup as activity, not empty', () => {
+    const summary = summarizeActivity([{ prompt_tokens: 900 } as never]);
+    expect(summary.hasActivity).toBe(true);
+    expect(summary.isEmpty).toBe(false);
+    expect(summary.spendFree).toBe(false);
+  });
+
+  it('reads the requests alias on analytics rows', () => {
+    const summary = summarizeRows([{ requests: 7, total_usage: 0 }]);
+    expect(summary.requests).toBe(7);
+    expect(summary.spendFree).toBe(true);
   });
 });
 

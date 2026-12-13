@@ -1197,16 +1197,53 @@ const ASSIGNMENT_MAX_PAGES = 100;
  */
 async function collectAssignmentPages<T>(
   pageSize: number,
+  identityOf: (row: T) => string,
   fetchPage: (offset: number) => Promise<{ data: T[]; totalCount: number | null }>
 ): Promise<{ data: T[]; totalCount: number | null }> {
   const data: T[] = [];
+  const seen = new Set<string>();
   let totalCount: number | null = null;
+  let complete = false;
   for (let page = 0; page < ASSIGNMENT_MAX_PAGES; page++) {
     const res = await fetchPage(data.length);
-    data.push(...res.data);
     totalCount = res.totalCount;
-    if (totalCount !== null ? data.length >= totalCount : res.data.length < pageSize) break;
-    if (res.data.length === 0) break;
+    // Dedupe across pages: a route that ignores `offset` returns the first
+    // page repeatedly, and pushing it again inflates every downstream count
+    // (and, with a null total, walks the whole page cap before stopping).
+    let added = 0;
+    for (const row of res.data) {
+      const identity = identityOf(row);
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      data.push(row);
+      added += 1;
+    }
+    if (res.data.length > 0 && added === 0) {
+      // No progress: the route is repeating itself. Returning what we have
+      // would present a first-page-only cut as exact counts, so fail the
+      // read and let the counts surface as unknown instead.
+      throw new ApiError({
+        kind: 'server',
+        message: 'The assignment list did not page consistently, so its counts are unavailable.',
+        remedy: 'Try again. If it persists, check assignments at openrouter.ai.',
+      });
+    }
+    if (totalCount !== null ? data.length >= totalCount : res.data.length < pageSize) {
+      complete = true;
+      break;
+    }
+    if (res.data.length === 0) {
+      complete = true;
+      break;
+    }
+  }
+  if (!complete) {
+    throw new ApiError({
+      kind: 'server',
+      message:
+        'The assignment list has more entries than one read can page through, so its counts are unavailable.',
+      remedy: 'Try again. If it persists, check assignments at openrouter.ai.',
+    });
   }
   return { data, totalCount };
 }
@@ -1231,8 +1268,13 @@ export async function fetchAllKeyAssignments(
       keyAssignmentListSchema
     ).then((res) => ({ data: res.data ?? [], totalCount: res.total_count }));
   if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
-  return collectAssignmentPages(params.limit ?? ASSIGNMENT_PAGE_SIZE, (offset) =>
-    fetchPage(offset, params.limit ?? ASSIGNMENT_PAGE_SIZE)
+  return collectAssignmentPages(
+    params.limit ?? ASSIGNMENT_PAGE_SIZE,
+    // Identity: the assignment id, else guardrail+key (the same key can
+    // legitimately be assigned to several guardrails, so bare key_hash
+    // would collapse distinct assignments).
+    (row) => row.id ?? `${row.guardrail_id ?? ''}:${row.key_hash}`,
+    (offset) => fetchPage(offset, params.limit ?? ASSIGNMENT_PAGE_SIZE)
   );
 }
 
@@ -1251,8 +1293,10 @@ export async function fetchAllMemberAssignments(
       memberAssignmentListSchema
     ).then((res) => ({ data: res.data ?? [], totalCount: res.total_count }));
   if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
-  return collectAssignmentPages(params.limit ?? ASSIGNMENT_PAGE_SIZE, (offset) =>
-    fetchPage(offset, params.limit ?? ASSIGNMENT_PAGE_SIZE)
+  return collectAssignmentPages(
+    params.limit ?? ASSIGNMENT_PAGE_SIZE,
+    (row) => row.id ?? `${row.guardrail_id ?? ''}:${row.user_id}:${row.organization_id ?? ''}`,
+    (offset) => fetchPage(offset, params.limit ?? ASSIGNMENT_PAGE_SIZE)
   );
 }
 

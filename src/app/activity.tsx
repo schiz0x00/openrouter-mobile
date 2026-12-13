@@ -13,8 +13,10 @@
  *   1. **The 30-day rollup** — `GET /activity`, one row per (day x model x
  *      endpoint), over the last 30 *completed* UTC days. Today is never in it.
  *      This is an aggregate, and every number on this screen is labelled as one.
- *      It leads the screen: it is the part that answers without the user
- *      supplying anything.
+ *      It leads the screen when the credential can read it (Management key):
+ *      it is the part that answers without the user supplying anything. For a
+ *      regular key the rollup is behind the Management gate, so the lookup —
+ *      the one thing that credential can do here — leads instead.
  *   2. **A generation lookup** — the only per-request view the API supports. You
  *      supply a `gen-…` id and the app fetches the authoritative record before
  *      navigating, so a bad id produces a real error here rather than an
@@ -120,7 +122,20 @@ export default function ActivityScreen() {
       {!connected && credentialPending ? (
         <SkeletonList rows={4} />
       ) : connected ? (
-        <RollupSection query={activityQuery} enabled={canReadActivity} />
+        // Management keys lead with the rollup; a regular key cannot read it,
+        // so the lookup (the one thing it *can* do here) leads and the gate
+        // explaining the missing rollup follows below it.
+        canReadActivity ? (
+          <>
+            <RollupSection query={activityQuery} enabled={canReadActivity} />
+            <LookupSection enabled={canReadGeneration} />
+          </>
+        ) : (
+          <>
+            <LookupSection enabled={canReadGeneration} />
+            <RollupSection query={activityQuery} enabled={canReadActivity} />
+          </>
+        )
       ) : (
         <EmptyState
           title={credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'}
@@ -132,8 +147,6 @@ export default function ActivityScreen() {
           action={<Button label="Connect a key" block onPress={() => router.push('/connect')} />}
         />
       )}
-
-      {connected ? <LookupSection enabled={canReadGeneration} /> : null}
 
       <Text variant="micro" tone="tertiary">
         Sources: GET /api/v1/activity (30 completed UTC days, one row per day × model × endpoint)
@@ -172,13 +185,33 @@ const GENERATION_ID_PATTERN = /(?:^|[\s/?#'"=(<:])(gen-[A-Za-z0-9_-]+)/;
  * one. The field is only ever rewritten to a confidently extracted id.
  */
 function extractGenerationId(input: string): string | null {
-  const raw = input.match(GENERATION_ID_PATTERN)?.[1] ?? null;
-  const joined = input.replace(/\s+/g, '');
-  const joinedMatch = joined.match(GENERATION_ID_PATTERN)?.[1] ?? null;
-  if (joinedMatch && (!raw || (joinedMatch.length > raw.length && joinedMatch.startsWith(raw)))) {
-    return joinedMatch;
+  const match = input.match(GENERATION_ID_PATTERN);
+  const raw = match?.[1] ?? null;
+  if (!raw) {
+    return input.replace(/\s+/g, '').match(GENERATION_ID_PATTERN)?.[1] ?? null;
   }
-  return raw ?? joinedMatch;
+  // Extend the raw match only across whitespace runs that contain a line
+  // break (the wrapped-paste case), joining id-shaped segments. A space
+  // after a complete id in prose never joins — and if words follow the
+  // joined continuation, the paste is prose with a complete id in it, so
+  // the raw anchored match wins over a glued guess.
+  let candidate = raw;
+  let end = (match?.index ?? 0) + (match?.[0].length ?? raw.length);
+  for (;;) {
+    const ws = input.slice(end).match(/^\s+/);
+    if (!ws || !ws[0].includes('\n')) break;
+    const segStart = end + ws[0].length;
+    const seg = input.slice(segStart).match(/^[A-Za-z0-9_-]+/)?.[0];
+    if (!seg) break;
+    candidate += seg;
+    end = segStart + seg.length;
+  }
+  if (candidate === raw) return raw;
+  const after = input.slice(end);
+  if (after === '' || /^\s*$/.test(after) || /^[/?#'"\])}>.,;:]/.test(after)) {
+    return candidate;
+  }
+  return raw;
 }
 
 /**
@@ -535,7 +568,7 @@ function RollupSection({
   // Paused-pending has no error to show — the read simply never starts
   // while there is no connection — so name that instead of holding the
   // skeletons indefinitely, as Overview/Models/Keys already do.
-  if (query.isLoading && (query.fetchStatus === 'paused' || !online)) {
+  if (query.isPending && (query.fetchStatus === 'paused' || !online)) {
     return (
       <ErrorState
         error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
@@ -544,7 +577,7 @@ function RollupSection({
     );
   }
 
-  if (query.isLoading) {
+  if (query.isPending) {
     return (
       <Section>
         <SkeletonStats count={3} />
@@ -557,7 +590,9 @@ function RollupSection({
     return <ErrorState error={toApiError(query.error)} onRetry={() => void query.refetch()} />;
   }
 
-  if (summary.isEmpty) {
+  // Only a settled read may claim an empty window: a pending/paused read
+  // that somehow reaches here has measured nothing.
+  if (summary.isEmpty && query.data !== undefined) {
     return (
       <EmptyState
         title="No activity in the last 30 days"
@@ -600,12 +635,52 @@ function RollupSection({
          * existed it appended a second half-width cell outside the grid,
          * breaking the rhythm the eye had just learned.
          */}
-        <View testID="activity-spend-stat" style={{ width: '100%' }}>
-          <Text variant="overline" tone="tertiary">
-            Spend
-          </Text>
-          <MoneyDisplay amount={summary.totalCost} caption="OpenRouter credit spend only" />
-        </View>
+        {summary.spendFree ? (
+          // Free-only window: a $0.00 Spend hero would bury the traffic that
+          // actually happened, so tokens (fallback requests) take the hero
+          // slot and the zero spend is stated in words, mirroring
+          // Overview/Usage.
+          <View testID="activity-spend-stat" style={{ width: '100%' }}>
+            {summary.promptTokens + summary.completionTokens > 0 ? (
+              <>
+                <Text variant="overline" tone="tertiary">
+                  Tokens
+                </Text>
+                <Text
+                  variant="display"
+                  accessibilityLabel={`${formatInteger(summary.promptTokens + summary.completionTokens)} tokens`}
+                >
+                  {formatTokens(summary.promptTokens + summary.completionTokens)}
+                </Text>
+              </>
+            ) : (
+              <>
+                <Text variant="overline" tone="tertiary">
+                  Requests
+                </Text>
+                <Text
+                  variant="display"
+                  accessibilityLabel={`${formatInteger(summary.requests)} requests`}
+                >
+                  {formatInteger(summary.requests)}
+                </Text>
+              </>
+            )}
+            <Text variant="captionStrong" tone="secondary">
+              All requests free in this window
+            </Text>
+            <Text variant="caption" tone="tertiary">
+              {`${formatInteger(summary.requests)} requests · ${formatMoney(0)} spend`}
+            </Text>
+          </View>
+        ) : (
+          <View testID="activity-spend-stat" style={{ width: '100%' }}>
+            <Text variant="overline" tone="tertiary">
+              Spend
+            </Text>
+            <MoneyDisplay amount={summary.totalCost} caption="OpenRouter credit spend only" />
+          </View>
+        )}
 
         <View
           testID="activity-stat-grid"
@@ -625,7 +700,11 @@ function RollupSection({
             style={cellStyle}
             label="Tokens"
             value={formatTokens(summary.promptTokens + summary.completionTokens)}
-            detail={`${formatTokens(summary.reasoningTokens)} reasoning`}
+            detail={
+              summary.hasReasoning
+                ? `${formatTokens(summary.reasoningTokens)} reasoning`
+                : 'Reasoning not reported'
+            }
           />
           <StatGridItem
             style={cellStyle}

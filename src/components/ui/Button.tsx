@@ -41,6 +41,8 @@ export interface ButtonProps {
   /** Leading glyph. Use an icon component, not an emoji. */
   leading?: React.ReactNode;
   style?: StyleProp<ViewStyle>;
+  /** Announced name when it must differ from the visible label (repeated rows). */
+  accessibilityLabel?: string;
   accessibilityHint?: string;
   testID?: string;
 }
@@ -67,6 +69,7 @@ export function Button({
   block = false,
   leading,
   style,
+  accessibilityLabel,
   accessibilityHint,
   testID,
 }: ButtonProps) {
@@ -174,7 +177,7 @@ export function Button({
         }}
         disabled={isDisabled}
         accessibilityRole="button"
-        accessibilityLabel={label}
+        accessibilityLabel={accessibilityLabel ?? label}
         accessibilityHint={accessibilityHint}
         accessibilityState={{ disabled: isDisabled, busy: loading, selected }}
         style={({ pressed, hovered, focused }: ButtonPressState) => [

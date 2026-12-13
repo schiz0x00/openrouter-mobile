@@ -383,3 +383,53 @@ describe('model detail description', () => {
     expect(node.props.numberOfLines).toBeUndefined();
   });
 });
+
+describe('pricing overrides and free pricing', () => {
+  const withOverrides = (overrides: object[]) => ({
+    ...MODEL,
+    pricing: {
+      prompt: 0.00000006,
+      completion: 0.00000024,
+      overrides,
+    },
+  });
+
+  it('renders a midnight-start UTC window instead of the vague fallback', async () => {
+    const result = await renderModel(
+      withOverrides([{ prompt: 0.00000003, completion: 0.00000012, utc_start: 0, utc_end: 1600 }])
+    );
+    await waitFor(() => expect(result.getByText(/From 00:00 to 16:00 UTC/)).toBeTruthy());
+    expect(result.queryByText(/During part of the UTC day/)).toBeNull();
+  });
+
+  it('renders a window ending at midnight with the next-day wrap', async () => {
+    const result = await renderModel(
+      withOverrides([{ prompt: 0.00000003, completion: 0.00000012, utc_start: 1600, utc_end: 0 }])
+    );
+    await waitFor(() =>
+      expect(result.getByText(/From 16:00 to 00:00 UTC the next day/)).toBeTruthy()
+    );
+  });
+
+  it('names the lowest token threshold, not the first in array order', async () => {
+    const result = await renderModel(
+      withOverrides([
+        { prompt: 0.0000001, completion: 0.0000002, min_prompt_tokens: 272000 },
+        { prompt: 0.00000008, completion: 0.00000016, min_prompt_tokens: 128000 },
+      ])
+    );
+    await waitFor(() => expect(result.getByText(/under 128K prompt tokens/)).toBeTruthy());
+    expect(result.queryByText(/under 272K/)).toBeNull();
+  });
+
+  it('shows a single Free stat for a zero-priced variant, not three $0 stats', async () => {
+    const result = await renderModel({
+      ...MODEL,
+      id: 'vendor/model:free',
+      pricing: { prompt: 0, completion: 0 },
+    });
+    await waitFor(() => expect(result.getAllByText('Free').length).toBeGreaterThan(0));
+    expect(result.getByText('No charge per token on this variant')).toBeTruthy();
+    expect(result.queryByText('Blended')).toBeNull();
+  });
+});

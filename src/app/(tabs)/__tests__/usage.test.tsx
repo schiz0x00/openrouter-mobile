@@ -17,6 +17,7 @@
 
 import { act, fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
+import { AccessibilityInfo } from 'react-native';
 
 import UsageScreen from '@/app/(tabs)/usage';
 import { ApiError } from '@/lib/api/errors';
@@ -439,6 +440,9 @@ describe('total first-load failure', () => {
 
 describe('switching ranges', () => {
   it('keeps the previous window labelled while the new one loads', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
     givenRowsByDimension({}, [
       { total_usage: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 50 },
     ]);
@@ -481,19 +485,9 @@ describe('switching ranges', () => {
     expect(captionTexts.some((text) => text.includes(previousStartLabel))).toBe(true);
     expect(captionTexts.every((text) => !text.includes(newStartLabel))).toBe(true);
 
-    // The per-request card is marked busy while its window is the previous
-    // one, like every other section on the screen.
-    let node: unknown = screen.getByText('Per-request shape');
-    let busy = false;
-    while (node && typeof node === 'object' && 'props' in node) {
-      const props = (node as { props?: { accessibilityState?: { busy?: boolean } } }).props;
-      if (props?.accessibilityState?.busy) {
-        busy = true;
-        break;
-      }
-      node = (node as { parent?: unknown }).parent;
-    }
-    expect(busy).toBe(true);
+    // The switch is announced outright: a container `busy` state is never
+    // exposed by assistive technology, so the screen speaks the transition.
+    expect(announceSpy).toHaveBeenCalledWith('Showing previous window while the new range loads');
   });
 });
 
