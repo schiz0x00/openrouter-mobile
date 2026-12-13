@@ -10,6 +10,7 @@
 import { QueryClient, QueryClientProvider, focusManager } from '@tanstack/react-query';
 import { act, renderHook } from '@testing-library/react-native';
 import React from 'react';
+import { AppState, Platform } from 'react-native';
 
 jest.mock('expo-router', () => ({
   useIsFocused: jest.fn(),
@@ -30,7 +31,7 @@ import {
   useTabFocused,
   useUpdateByokCredential,
 } from '../queries';
-import { useTabWarm, WARM_AFTER_MS, WARM_MAX_DEFERRAL_MS } from '../useTabWarm';
+import { useIsAppActive, useTabWarm, WARM_AFTER_MS, WARM_MAX_DEFERRAL_MS } from '../useTabWarm';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
@@ -162,6 +163,121 @@ describe('useTabWarm', () => {
     } finally {
       setTimeoutSpy.mockRestore();
       clearTimeoutSpy.mockRestore();
+    }
+  });
+});
+
+describe('useIsAppActive', () => {
+  // The app-active gate is the second half of every clock's pause contract:
+  // navigation focus does not change when the app is backgrounded, so without
+  // it a focused tab keeps ticking (and skeletons keep pulsing) unseen. These
+  // pin the native AppState transitions, the unknown-state default, and the
+  // web visibilitychange arm.
+  const originalOS = Platform.OS;
+  const originalState = AppState.currentState;
+
+  function setNativeState(state: string | null) {
+    (AppState as { currentState: string | null }).currentState = state;
+  }
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    setNativeState(originalState as string | null);
+    jest.restoreAllMocks();
+  });
+
+  it('tracks AppState background/active transitions on native', async () => {
+    const listeners: ((state: string) => void)[] = [];
+    const remove = jest.fn();
+    jest.spyOn(AppState, 'addEventListener').mockImplementation(((
+      _type: string,
+      cb: (s: string) => void
+    ) => {
+      listeners.push(cb);
+      return { remove };
+    }) as never);
+    setNativeState('active');
+
+    const { result, unmount } = await renderHook(() => useIsAppActive());
+    expect(result.current).toBe(true);
+    expect(listeners).toHaveLength(1);
+
+    setNativeState('background');
+    await act(async () => {
+      listeners[0]?.('background');
+    });
+    expect(result.current).toBe(false);
+
+    setNativeState('inactive');
+    await act(async () => {
+      listeners[0]?.('inactive');
+    });
+    expect(result.current).toBe(false);
+
+    setNativeState('active');
+    await act(async () => {
+      listeners[0]?.('active');
+    });
+    expect(result.current).toBe(true);
+
+    await act(async () => {
+      unmount();
+    });
+    // The inline subscribe identity re-subscribes across snapshot flips, so
+    // `remove` fires per subscription — what matters is that unmount (and
+    // every resubscribe) detaches rather than leaking listeners.
+    expect(remove).toHaveBeenCalled();
+  });
+
+  it('treats an unknown native state as active, so a transient null never freezes a clock', async () => {
+    setNativeState(null);
+    const { result } = await renderHook(() => useIsAppActive());
+    expect(result.current).toBe(true);
+  });
+
+  it('tracks document visibility on web', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    const listeners: (() => void)[] = [];
+    const fakeDocument = {
+      hidden: false,
+      addEventListener: jest.fn((_event: string, cb: () => void) => listeners.push(cb)),
+      removeEventListener: jest.fn(),
+    };
+    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    Object.defineProperty(globalThis, 'document', {
+      value: fakeDocument,
+      configurable: true,
+    });
+    try {
+      const { result, unmount } = await renderHook(() => useIsAppActive());
+      expect(result.current).toBe(true);
+      expect(listeners).toHaveLength(1);
+
+      fakeDocument.hidden = true;
+      await act(async () => {
+        listeners[0]?.();
+      });
+      expect(result.current).toBe(false);
+
+      fakeDocument.hidden = false;
+      await act(async () => {
+        listeners[0]?.();
+      });
+      expect(result.current).toBe(true);
+
+      await act(async () => {
+        unmount();
+      });
+      expect(fakeDocument.removeEventListener).toHaveBeenCalledWith(
+        'visibilitychange',
+        listeners[0]
+      );
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(globalThis, 'document', originalDescriptor);
+      } else {
+        delete (globalThis as { document?: unknown }).document;
+      }
     }
   });
 });

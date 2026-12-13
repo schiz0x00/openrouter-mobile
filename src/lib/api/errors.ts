@@ -348,7 +348,7 @@ export function toApiError(err: unknown): ApiError {
     }
     return new ApiError({
       kind: 'unknown',
-      message: err.message || 'Something went wrong.',
+      message: 'Something went wrong.',
       cause: err,
     });
   }

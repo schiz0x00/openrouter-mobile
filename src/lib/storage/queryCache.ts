@@ -221,6 +221,20 @@ const persistedFingerprints: Record<PersistBucket, Map<string, BucketFingerprint
   providers: new Map(),
 };
 
+/**
+ * Per-bucket generation, bumped whenever a persisted query leaves the cache
+ * (a `removed` event — `QueryClient.clear()`, `removeQueries`, gc expiry) or
+ * the wipe runs. `flushBucket` captures it before its async write and checks
+ * it before recording the fingerprint: a write already in flight when the
+ * clear landed must not resurrect the evicted fingerprint (and with it a
+ * strong reference to the full catalog) when its promise resolves. Without
+ * the `removed`-event eviction these maps would retain the ~1 MB catalog
+ * for the whole session after the credential store drops the entire
+ * QueryClient on every connect/disconnect — indefinitely, if the user
+ * disconnects and never reopens Models.
+ */
+const fingerprintGenerations: Record<PersistBucket, number> = { models: 0, providers: 0 };
+
 /** Cancels every scheduled flush path (debounce, bounded deferral, interactions). */
 function cancelScheduledWrite(): void {
   if (debounceTimer) {
@@ -276,6 +290,7 @@ function flushBucket(client: QueryClient, bucket: PersistBucket): void {
   if (!uri) return;
   const queries = collectBucketQueries(client, bucket);
   if (fingerprintMatches(bucket, queries)) return;
+  const generation = fingerprintGenerations[bucket];
   const fingerprint = new Map<string, BucketFingerprint>(
     queries.map((query) => [
       query.queryHash,
@@ -300,7 +315,14 @@ function flushBucket(client: QueryClient, bucket: PersistBucket): void {
       // delete that follows still removes the previous file.
       if (persistSuppressed) return;
       await writeAsStringAsync(uri, payload);
-      if (!persistSuppressed) persistedFingerprints[bucket] = fingerprint;
+      // A `removed` event (cache clear, gc) or the wipe landed while this
+      // write was in flight: the fingerprint it captured is orphaned, and
+      // recording it would resurrect the strong reference the eviction just
+      // dropped. The generation check is what stops the late resolve from
+      // undoing the eviction.
+      if (!persistSuppressed && fingerprintGenerations[bucket] === generation) {
+        persistedFingerprints[bucket] = fingerprint;
+      }
     })
     .catch(() => {
       // Out of space, or a sandbox that refuses writes. The in-memory cache
@@ -387,6 +409,20 @@ export function persistPublicQueryCache(client: QueryClient): () => void {
   persistClient = client;
 
   const unsubscribeCache = client.getQueryCache().subscribe((event) => {
+    // Eviction first, and even while suppressed: `QueryClient.clear()`
+    // (every credential connect/disconnect), `removeQueries` and gc expiry
+    // all surface as `removed` per query, and the fingerprint for a gone
+    // query is the only thing keeping its full data alive. Delete it (and
+    // invalidate any in-flight flush of that bucket) deterministically,
+    // rather than hoping the next successful flush replaces the entry.
+    if (event.type === 'removed') {
+      const removedBucket = bucketForQuery(event.query);
+      if (removedBucket) {
+        fingerprintGenerations[removedBucket] += 1;
+        persistedFingerprints[removedBucket].delete(event.query.queryHash);
+      }
+      return;
+    }
     if (persistSuppressed) return;
     if (event.type !== 'updated' || event.action.type !== 'success') return;
     if (!isPersistedPublicQuery(event.query)) return;
@@ -424,6 +460,8 @@ export function persistPublicQueryCache(client: QueryClient): () => void {
 export async function clearPublicQueryCache(): Promise<void> {
   persistSuppressed = true;
   clearPendingWrite();
+  fingerprintGenerations.models += 1;
+  fingerprintGenerations.providers += 1;
   persistedFingerprints.models.clear();
   persistedFingerprints.providers.clear();
   await persistWriting;

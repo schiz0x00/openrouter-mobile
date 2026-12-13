@@ -72,6 +72,8 @@ export interface ListRowProps {
   style?: StyleProp<ViewStyle>;
   testID?: string;
   accessibilityHint?: string;
+  /** Overrides the composed title/subtitle/value/detail label (e.g. to announce a trailing chip fact). */
+  accessibilityLabel?: string;
 }
 
 export function ListRow({
@@ -95,6 +97,7 @@ export function ListRow({
   style,
   testID,
   accessibilityHint,
+  accessibilityLabel,
 }: ListRowProps) {
   const theme = useTheme();
   const groupDensity = useContext(GroupedDensityContext);
@@ -112,7 +115,8 @@ export function ListRow({
 
   // One label for the whole row so a screen reader reads "Model, Claude Opus,
   // $12.40, 40% of spend" as a sentence rather than five fragments.
-  const a11yLabel = [title, subtitle, value, detail].filter(Boolean).join(', ');
+  const a11yLabel =
+    accessibilityLabel ?? [title, subtitle, value, detail].filter(Boolean).join(', ');
 
   const body = (
     <View
@@ -175,7 +179,14 @@ export function ListRow({
     </View>
   );
 
-  if (!onPress) return body;
+  if (!onPress) {
+    if (!accessibilityLabel) return body;
+    return (
+      <View accessible accessibilityLabel={a11yLabel} accessibilityHint={accessibilityHint}>
+        {body}
+      </View>
+    );
+  }
 
   return (
     <Pressable

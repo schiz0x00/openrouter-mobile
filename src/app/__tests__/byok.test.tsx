@@ -20,6 +20,7 @@
  */
 
 import { act, fireEvent } from '@testing-library/react-native';
+import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
 import { AccessibilityInfo, Modal } from 'react-native';
 import * as ScreenCapture from 'expo-screen-capture';
@@ -727,5 +728,37 @@ describe('capture protection unavailable', () => {
       expect(result.getByText(/Screen-capture protection is unavailable/)).toBeTruthy()
     );
     expect(result.getByLabelText('Hide the provider key')).toBeTruthy();
+  });
+});
+
+describe('offline pull-to-refresh (item 16)', () => {
+  function refreshControlOf(result: ScreenResult) {
+    return (
+      result.getByTestId('byok-screen').props as {
+        refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+      }
+    ).refreshControl;
+  }
+
+  it('clears the refresh spinner while offline and the paused read resumes on reconnect', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    // Offline, `handleRefresh`'s refetches pause and never settle; the
+    // spinner must clear via `settleOrPaused` instead of spinning until
+    // reconnect — and the paused read must then resume on its own.
+    onlineManager.setOnline(false);
+    try {
+      await act(async () => {
+        refreshControlOf(result)?.props.onRefresh?.();
+      });
+      await waitFor(() => expect(refreshControlOf(result)?.props.refreshing).toBe(false));
+      (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockClear();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+
+    await waitFor(() => expect(mockedOpenrouter.fetchByokCredentials).toHaveBeenCalled());
   });
 });

@@ -10,7 +10,7 @@
  * only ever appeared where it was wrong.
  */
 
-import { ApiError, errorFromResponse } from '../errors';
+import { ApiError, errorFromResponse, toApiError } from '../errors';
 
 describe('generic 403 (kind `forbidden`)', () => {
   it('carries no remedy, so no generation copy leaks onto other screens', () => {
@@ -39,6 +39,14 @@ describe('generic 403 (kind `forbidden`)', () => {
       remedy: 'This key cannot see this request.',
     });
     expect(error.remedy).toBe('This key cannot see this request.');
+  });
+
+  it('never echoes an unknown plain Error message into the headline', () => {
+    const attacker = 'x'.repeat(500) + ' injected headline';
+    const converted = toApiError(new Error(attacker));
+    expect(converted.message).toBe('Something went wrong.');
+    expect(converted.cause).toBeInstanceOf(Error);
+    expect(converted.message).not.toContain('injected');
   });
 
   it('keeps the Management-key remedy on the management-hint 403', () => {

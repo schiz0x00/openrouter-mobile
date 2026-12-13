@@ -718,7 +718,10 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
             <Segmented
               options={CAP_MODE_OPTIONS}
               value={capMode}
-              onChange={setCapMode}
+              onChange={(next) => {
+                setCapMode(next);
+                if (next === 'uncapped') announce('Warning: This key can spend the entire balance');
+              }}
               accessibilityLabel="Spend cap"
             />
             {capMode === 'uncapped' ? (
@@ -1052,7 +1055,12 @@ export default function KeysScreen() {
   );
 
   return (
-    <Screen scroll={false} testID="keys-screen">
+    <Screen
+      scroll={false}
+      testID="keys-screen"
+      onRefresh={() => void query.refetch()}
+      refreshing={query.isRefetching && !query.isPending}
+    >
       {/* Pinned above the list, outside it: over up to 100 rows a create
           button inside the list header scrolls away with the title. The
           title leads the pinned block so the heading is the first stop in
@@ -1230,7 +1238,7 @@ export default function KeysScreen() {
               }
               action={
                 <Button
-                  label="Show all keys"
+                  label="Clear search and filters"
                   variant="secondary"
                   onPress={() => {
                     setSearch('');

@@ -35,12 +35,12 @@ import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
+import { FreshnessNote } from '../../components/FreshnessNote';
 import {
   Button,
   Chip,
   Disclosure,
   EmptyState,
-  FreshnessLine,
   PartialNotice,
   ErrorState,
   isOfflinePending,
@@ -65,7 +65,7 @@ import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import type { Generation, GenerationContent } from '../../lib/api/schemas';
 import { openExternal } from '../../lib/external';
-import { formatLastUpdated, formatRelative, formatTimestamp } from '../../lib/format/dates';
+import { formatRelative, formatTimestamp } from '../../lib/format/dates';
 import {
   formatDuration,
   formatInteger,
@@ -262,7 +262,7 @@ function ContentBlock({
       <Text variant="overline" tone="tertiary">
         {label}
         <Text variant="overline" tone="tertiary">
-          {`  ${total.toLocaleString('en-US')} characters`}
+          {`  ${formatInteger(total)} characters`}
         </Text>
       </Text>
       <Surface level="sunken" padding={theme.spacing.md} style={{ marginTop: theme.spacing.xs }}>
@@ -272,7 +272,7 @@ function ContentBlock({
         {clipped ? (
           <View style={{ marginTop: theme.spacing.sm, gap: theme.spacing.xs }}>
             <Text variant="caption" tone="warning">
-              {`Showing the first ${limit.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} characters. Select and copy the rest from the OpenRouter logs page.`}
+              {`Showing the first ${formatInteger(limit)} of ${formatInteger(total)} characters. Select and copy the rest from the OpenRouter logs page.`}
             </Text>
             <InlineLink
               role="link"
@@ -522,7 +522,7 @@ const MessageItem = memo(function MessageItem({
           {role ? `Message ${index + 1} · ${role}` : `Message ${index + 1}`}
         </Text>
         <Text variant="caption" tone="tertiary" tabular>
-          {`${total.toLocaleString('en-US')} chars`}
+          {`${formatInteger(total)} chars`}
         </Text>
       </View>
       <Text variant="mono" selectable style={{ marginTop: 4 }}>
@@ -530,7 +530,7 @@ const MessageItem = memo(function MessageItem({
       </Text>
       {clipped ? (
         <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.xs }}>
-          {`Clipped for display (${total.toLocaleString('en-US')} characters total).`}
+          {`Clipped for display (${formatInteger(total)} characters total).`}
         </Text>
       ) : null}
     </View>
@@ -562,7 +562,7 @@ function MessageList({ items }: { items: readonly unknown[] }) {
   return (
     <View style={{ gap: theme.spacing.sm }}>
       <Text variant="overline" tone="tertiary">
-        {`Messages · ${items.length.toLocaleString('en-US')}`}
+        {`Messages · ${formatInteger(items.length)}`}
       </Text>
       {shown.map((message, i) => (
         <MessageItem key={i} index={i} message={message} />
@@ -570,7 +570,7 @@ function MessageList({ items }: { items: readonly unknown[] }) {
       {hidden > 0 ? (
         <View style={{ gap: theme.spacing.xs }}>
           <Text variant="caption" tone="warning">
-            {`Showing the first ${MESSAGE_LIMIT.toLocaleString('en-US')} of ${items.length.toLocaleString('en-US')} messages. The rest are on the OpenRouter logs page for this request.`}
+            {`Showing the first ${formatInteger(MESSAGE_LIMIT)} of ${formatInteger(items.length)} messages. The rest are on the OpenRouter logs page for this request.`}
           </Text>
           <InlineLink
             role="link"
@@ -652,7 +652,7 @@ function GenerationErrorCard({
         body="OpenRouter rejected the credential for this generation. Reconnect the account and try again."
         action={
           <Button
-            label="Reconnect account"
+            label="Connect a different key"
             variant="primary"
             onPress={() => router.push('/connect')}
           />
@@ -771,7 +771,7 @@ export default function GenerationDetailScreen() {
         <EmptyState
           title="Connect an account to read a request"
           body="Generation details are per-request data and OpenRouter only returns them to the key that made the request. Connect a key to continue."
-          action={<Button label="Connect account" onPress={() => router.push('/connect')} />}
+          action={<Button label="Connect a key" onPress={() => router.push('/connect')} />}
         />
       </Screen>
     );
@@ -833,12 +833,11 @@ export default function GenerationDetailScreen() {
         />
       ) : null}
 
-      {query.isError && generation !== null ? (
-        <FreshnessLine
-          state={{
-            kind: toApiError(query.error).kind === 'offline' ? 'offline' : 'refreshFailed',
-            updatedAt: query.dataUpdatedAt,
-          }}
+      {generation !== null ? (
+        <FreshnessNote
+          timestamp={query.dataUpdatedAt || null}
+          suffix=""
+          error={query.isError ? toApiError(query.error) : null}
         />
       ) : null}
 
@@ -850,7 +849,6 @@ export default function GenerationDetailScreen() {
           copied={copied}
           onCopyId={onCopyId}
           idCopied={idCopied}
-          fetchedAt={query.dataUpdatedAt || null}
         />
       ) : null}
     </Screen>
@@ -917,7 +915,6 @@ function GenerationBody({
   copied,
   onCopyId,
   idCopied,
-  fetchedAt,
 }: {
   generation: Generation;
   content: ReturnType<typeof useGenerationContent>;
@@ -925,7 +922,6 @@ function GenerationBody({
   copied: boolean;
   onCopyId: () => void;
   idCopied: boolean;
-  fetchedAt: number | null;
 }) {
   const theme = useTheme();
   const online = useIsOnline();
@@ -972,11 +968,7 @@ function GenerationBody({
         </View>
 
         <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
-          {[
-            formatTimestamp(g.created_at),
-            validCreated ? formatRelative(validCreated) : null,
-            formatLastUpdated(fetchedAt),
-          ]
+          {[formatTimestamp(g.created_at), validCreated ? formatRelative(validCreated) : null]
             .filter(Boolean)
             .join(' · ')}
         </Text>
@@ -1021,7 +1013,10 @@ function GenerationBody({
 
         <View style={{ marginTop: theme.spacing.md }}>
           <Button
-            label={copied ? 'Debug summary copied' : 'Copy debug summary'}
+            label="Copy debug summary"
+            accessibilityLabel={
+              copied ? 'Copy debug summary. Debug summary copied' : 'Copy debug summary'
+            }
             variant={copied ? 'secondary' : 'primary'}
             onPress={onCopy}
             testID="copy-debug-summary"
@@ -1111,8 +1106,8 @@ function CostSection({ g }: { g: Generation }) {
         <Disclosure title="Why these two figures can differ">
           <Text variant="caption" tone="secondary" style={styles.explain}>
             {costAndUsageAgree
-              ? 'The two figures above are the same number: OpenRouter documents usage and total_cost as equal, and on this request they are.'
-              : 'OpenRouter documents usage and total_cost as equal, but they differ here. The cost charged is the one above them — usage is shown as reported, not corrected.'}
+              ? 'OpenRouter documents usage and total_cost as equal.'
+              : 'OpenRouter documents usage and total_cost as equal; usage is shown as reported, not corrected.'}
           </Text>
         </Disclosure>
 
@@ -1300,9 +1295,8 @@ function TokenSection({ g }: { g: Generation }) {
         </Text>
         <Disclosure title="Why the two counts can disagree">
           <Text variant="caption" tone="secondary">
-            OpenRouter normalises the counts for billing; the provider counts natively. The two
-            disagree whenever a provider merges, truncates, or adds tokens of its own — the
-            accounted figure above is the one you are charged on.
+            A provider may merge, truncate, or add tokens of its own; you are charged on the
+            accounted figure above.
           </Text>
         </Disclosure>
       </Surface>

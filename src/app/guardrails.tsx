@@ -53,7 +53,6 @@ import {
   NoKeyState,
   Notice,
   PartialNotice,
-  PressableCard,
   RowGroup,
   Screen,
   Section,
@@ -83,7 +82,8 @@ import {
 } from '../hooks/queries';
 import { KEYS_URL } from '../lib/api/capabilities';
 import { useIsOnline } from '../hooks/useTabWarm';
-import type { ApiError } from '../lib/api/errors';
+import { ApiError, toApiError } from '../lib/api/errors';
+import { fetchGuardrails } from '../lib/api/openrouter';
 import type {
   ContentFilterBuiltinSlug,
   Guardrail,
@@ -989,30 +989,24 @@ function GuardrailCard({
 
   return (
     <Surface level="base" style={{ gap: theme.spacing.sm }}>
-      <PressableCard
-        onPress={onEdit}
-        accessibilityLabel={`${guardrail.name}, ${guardrailSummary(guardrail, assignedCount)}`}
-        accessibilityHint="Opens the editor for this guardrail's policy"
-      >
-        <ListRow
-          title={guardrail.name}
-          subtitle={guardrail.description ?? guardrailSummary(guardrail, assignedCount)}
-          value={cap === 'No limit' ? 'Uncapped' : cap}
-          valueTone={cap === 'No limit' ? 'tertiary' : 'primary'}
-          navigates
-          trailing={
-            isDefault ? (
-              <View style={{ flexDirection: 'row', gap: theme.spacing.xs }}>
-                <Chip label="Default" tone="neutral" />
-              </View>
-            ) : undefined
-          }
-        />
-      </PressableCard>
+      <ListRow
+        title={guardrail.name}
+        subtitle={guardrail.description ?? guardrailSummary(guardrail, assignedCount)}
+        value={cap === 'No limit' ? 'Uncapped' : cap}
+        valueTone={cap === 'No limit' ? 'tertiary' : 'primary'}
+        accessibilityLabel={`${guardrail.name}, ${guardrailSummary(guardrail, assignedCount)}${isDefault ? ', default guardrail for a workspace' : ''}`}
+        trailing={
+          isDefault ? (
+            <View style={{ flexDirection: 'row', gap: theme.spacing.xs }}>
+              <Chip label="Default" tone="neutral" />
+            </View>
+          ) : undefined
+        }
+      />
 
       <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.xxs }}>
         <Text variant="caption" tone="secondary">
-          {workspaceName ?? (guardrail.workspace_id ? 'Workspace' : 'Account-wide')}
+          {workspaceName ?? (guardrail.workspace_id ? 'Unknown workspace' : 'Account-wide')}
         </Text>
         {guardrail.workspace_id ? (
           <Text variant="mono" tone="tertiary" selectable>
@@ -1496,6 +1490,7 @@ function AssignmentSection({
               confirmingId === item.id ? undefined : (
                 <Button
                   label="Remove"
+                  accessibilityLabel={`Remove ${item.label}`}
                   variant="ghost"
                   size="sm"
                   onPress={() => setConfirmingId(item.id)}
@@ -1522,6 +1517,7 @@ function AssignmentSection({
                 />
                 <Button
                   label="Remove"
+                  accessibilityLabel={`Remove ${item.label}`}
                   variant="destructive"
                   onPress={() => {
                     setConfirmingId(null);
@@ -1646,6 +1642,8 @@ export default function GuardrailsScreen() {
   const canManage = useCan('guardrails.manage');
   const queryClient = useQueryClient();
   const query = useGuardrails(tier, canManage);
+  const online = useIsOnline();
+  const offlinePending = isOfflinePending(query.isPending, query.fetchStatus, online);
   // One bulk read for every card's count, instead of two assignment
   // requests per card on mount. The per-guardrail detail lists live in the
   // cards, gated on expand.
@@ -1665,8 +1663,40 @@ export default function GuardrailsScreen() {
     setCreating(true);
   }, []);
 
-  const guardrails = useMemo(() => query.data?.data ?? [], [query.data]);
-  const total = query.data?.totalCount ?? null;
+  const [extraGuardrails, setExtraGuardrails] = useState<Guardrail[]>([]);
+  const [fetchedTotal, setFetchedTotal] = useState<number | null>(null);
+  const [loadMoreExhausted, setLoadMoreExhausted] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<ApiError | null>(null);
+  const guardrails = useMemo(() => {
+    const page = query.data?.data ?? [];
+    const seen = new Set(page.map((g) => g.id));
+    return [...page, ...extraGuardrails.filter((g) => !seen.has(g.id))];
+  }, [query.data, extraGuardrails]);
+  const total =
+    fetchedTotal !== null
+      ? Math.max(fetchedTotal, query.data?.totalCount ?? 0)
+      : (query.data?.totalCount ?? null);
+  const loadMoreGuardrails = useCallback(async () => {
+    if (loadingMore) return;
+    const epochAtCall = useCredentialStore.getState().epoch;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const page = await fetchGuardrails({ offset: guardrails.length, limit: 100 });
+      if (useCredentialStore.getState().epoch !== epochAtCall) return;
+      if (page.totalCount != null) setFetchedTotal(page.totalCount);
+      const known = new Set(guardrails.map((g) => g.id));
+      const fresh = page.data.filter((g) => !known.has(g.id));
+      if (fresh.length === 0) setLoadMoreExhausted(true);
+      else setExtraGuardrails((current) => [...current, ...fresh]);
+    } catch (error) {
+      if (useCredentialStore.getState().epoch !== epochAtCall) return;
+      setLoadMoreError(toApiError(error));
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [guardrails, loadingMore]);
   /**
    * Whether the list below is the whole account or one page of it.
    *
@@ -1725,6 +1755,10 @@ export default function GuardrailsScreen() {
    */
   const [refreshing, setRefreshing] = useState(false);
   const refresh = useCallback(async () => {
+    setExtraGuardrails([]);
+    setFetchedTotal(null);
+    setLoadMoreExhausted(false);
+    setLoadMoreError(null);
     setRefreshing(true);
     try {
       await Promise.all([
@@ -1743,11 +1777,13 @@ export default function GuardrailsScreen() {
 
   // Refreshes the policies listed below, which the header summarises.
   const summary = [
-    query.isPending
-      ? 'Loading guardrails…'
-      : total !== null
-        ? `${total} ${total === 1 ? 'guardrail' : 'guardrails'}`
-        : `${guardrails.length} ${guardrails.length === 1 ? 'guardrail' : 'guardrails'}`,
+    offlinePending
+      ? 'Offline — guardrails not loaded yet'
+      : query.isPending
+        ? 'Loading guardrails…'
+        : total !== null
+          ? `${total} ${total === 1 ? 'guardrail' : 'guardrails'}`
+          : `${guardrails.length} ${guardrails.length === 1 ? 'guardrail' : 'guardrails'}`,
     zdrCount > 0 ? `${zdrCount} enforcing ZDR${pageShortfall > 0 ? ' of those shown' : ''}` : null,
     cappedCount > 0 ? `${cappedCount} capped${pageShortfall > 0 ? ' of those shown' : ''}` : null,
   ]
@@ -1833,7 +1869,17 @@ export default function GuardrailsScreen() {
         />
       ) : null}
 
-      {canManage && query.isPending ? <SkeletonList rows={3} /> : null}
+      {canManage && query.isPending ? (
+        offlinePending ? (
+          <ErrorState
+            error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+            onRetry={() => void query.refetch()}
+            busy={query.isFetching}
+          />
+        ) : (
+          <SkeletonList rows={3} />
+        )
+      ) : null}
 
       {canManage && query.isError && query.data === undefined ? (
         <ErrorState
@@ -1847,7 +1893,10 @@ export default function GuardrailsScreen() {
         <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
       ) : null}
 
-      {canManage && !query.isPending && guardrails.length === 0 ? (
+      {canManage &&
+      !query.isPending &&
+      guardrails.length === 0 &&
+      !(query.isError && query.data === undefined) ? (
         <EmptyState
           title="No guardrails"
           body="A guardrail restricts which models, providers and data regions a set of keys may use, and can cap their spend. Without one, every key on the account is limited only by its own spend cap."
@@ -1888,6 +1937,29 @@ export default function GuardrailsScreen() {
             />
           ))}
         </Section>
+      ) : null}
+
+      {canManage && pageShortfall > 0 ? (
+        <View style={{ gap: theme.spacing.sm }}>
+          {loadMoreError ? (
+            <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreGuardrails()} />
+          ) : null}
+          {!loadMoreExhausted ? (
+            <Button
+              label="Load more guardrails"
+              variant="secondary"
+              block
+              loading={loadingMore}
+              disabled={loadingMore}
+              onPress={() => void loadMoreGuardrails()}
+              accessibilityHint="Fetches the next page of guardrails from OpenRouter"
+            />
+          ) : (
+            <Text variant="caption" tone="tertiary">
+              OpenRouter returned no further guardrails.
+            </Text>
+          )}
+        </View>
       ) : null}
 
       <GuardrailSheet

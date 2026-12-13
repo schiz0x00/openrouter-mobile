@@ -242,6 +242,18 @@ describe('key detail hierarchy', () => {
     expect(result.queryByText('BYOK this week')).toBeNull();
   });
 
+  it('states Expired / Expiring soon in words, not colour alone', async () => {
+    const expiredResult = await renderKey({ expires_at: '2020-01-01T00:00:00.000Z' });
+    expect(expiredResult.getByText('Expired')).toBeTruthy();
+    const soon = new Date(Date.now() + 7 * 86_400_000).toISOString();
+    const soonResult = await renderKey({ expires_at: soon });
+    expect(soonResult.getByText('Expiring soon')).toBeTruthy();
+    const far = new Date(Date.now() + 90 * 86_400_000).toISOString();
+    const farResult = await renderKey({ expires_at: far });
+    expect(farResult.queryByText('Expired')).toBeNull();
+    expect(farResult.queryByText('Expiring soon')).toBeNull();
+  });
+
   it('tones an expired key’s Expiry value as a warning', async () => {
     const expired = '2020-01-01T00:00:00.000Z';
     const result = await renderKey({ expires_at: expired });

@@ -59,6 +59,8 @@ function stubKeyRoute() {
               ok: true,
               status: 200,
               headers: { get: () => null },
+              body: null,
+              text: async () => JSON.stringify(body),
               json: async () => body,
             }),
           rejectWith401: () =>
@@ -66,6 +68,8 @@ function stubKeyRoute() {
               ok: false,
               status: 401,
               headers: { get: () => null },
+              body: null,
+              text: async () => JSON.stringify({ error: { message: 'No auth' } }),
               json: async () => ({ error: { message: 'No auth' } }),
             }),
         });
@@ -101,6 +105,10 @@ beforeEach(async () => {
   useCredentialStore.setState({
     status: 'disconnected',
     profile: null,
+    // Explicitly un-hydrated: omitting it let a previous test's `true` leak
+    // in and mask exactly the stuck-pending defect the hydrate-race test
+    // below pins.
+    hydrated: false,
     error: null,
     lastVerifiedAt: null,
     isRevalidating: false,
@@ -211,6 +219,8 @@ describe('connect: a rejected candidate does not disown a working credential', (
       ok: false,
       status: 401,
       headers: { get: () => null },
+      body: null,
+      text: async () => JSON.stringify({ error: { message: 'No auth' } }),
       json: async () => ({ error: { message: 'No auth' } }),
     }));
 
@@ -231,6 +241,8 @@ describe('connect: a rejected candidate does not disown a working credential', (
       ok: false,
       status: 401,
       headers: { get: () => null },
+      body: null,
+      text: async () => JSON.stringify({ error: { message: 'No auth' } }),
       json: async () => ({ error: { message: 'No auth' } }),
     }));
 
@@ -240,6 +252,7 @@ describe('connect: a rejected candidate does not disown a working credential', (
     expect(state.status).toBe('invalid');
     expect(state.profile).toBeNull();
     expect(state.error).not.toBeNull();
+    expect(state.hydrated).toBe(true);
   });
 });
 
@@ -310,6 +323,12 @@ describe('epoch: the app checking on its own never swallows a connect', () => {
     );
     await connecting;
     expect(useCredentialStore.getState().profile?.userId).toBe('user-b');
+    // The connect itself is a settled verdict — even though the launch
+    // hydrate is still in flight (and will return superseded without ever
+    // setting the flag), `hydrated` must already be true, or
+    // `useCredentialPending` keeps every gated screen on its skeleton for
+    // the whole session.
+    expect(useCredentialStore.getState().hydrated).toBe(true);
 
     // The launch read — which saw an empty keychain, because that is what was
     // there when it started — finally answers. Acting on it would move the
@@ -320,6 +339,7 @@ describe('epoch: the app checking on its own never swallows a connect', () => {
     await route.settle();
     expect(useCredentialStore.getState().status).toBe('connected');
     expect(useCredentialStore.getState().profile?.userId).toBe('user-b');
+    expect(useCredentialStore.getState().hydrated).toBe(true);
 
     // Leave no probe unaccounted for.
     route.drain().forEach((probe) => probe.succeed({ data: { label: PROFILE_B.label } }));
@@ -452,6 +472,8 @@ describe('the key probe has a deadline', () => {
       ok: true,
       status: 200,
       headers: { get: () => null },
+      body: null,
+      text: () => new Promise(() => {}),
       json: () => new Promise(() => {}),
     }));
 
@@ -469,6 +491,69 @@ describe('the key probe has a deadline', () => {
       jest.useRealTimers();
       (globalThis as { fetch: unknown }).fetch = originalFetch;
     }
+  });
+
+  it('rejects a declared-oversize body as parse, without consuming it or persisting the key', async () => {
+    const text = jest.fn(async () => '{"data":{}}');
+    const getReader = jest.fn(() => ({
+      read: jest.fn(async () => ({ done: true, value: undefined })),
+      cancel: jest.fn(async () => undefined),
+    }));
+    (globalThis as { fetch: unknown }).fetch = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: {
+        get: (name: string) => (name === 'content-length' ? String(16 * 1024 * 1024 + 1) : null),
+      },
+      body: { getReader },
+      text,
+      json: async () => ({ data: { label: 'hostile' } }),
+    }));
+
+    const error = (await useCredentialStore
+      .getState()
+      .connect(KEY_A)
+      .catch((e: unknown) => e)) as ApiError;
+
+    expect(error.kind).toBe('parse');
+    // The pre-check fires before any buffering: neither reader was touched.
+    expect(text).not.toHaveBeenCalled();
+    expect(getReader).not.toHaveBeenCalled();
+    expect(await loadCredential()).toBeNull();
+  });
+
+  it('cancels and rejects a streamed body that exceeds the cap, without persisting the key', async () => {
+    // Full-size byteLength metadata over 1-byte buffers: the cap is enforced
+    // on the running byte count, and the overflow throws before any merge,
+    // so the test need not allocate 17 MB.
+    const chunk = (bytes: number) => {
+      const value = new Uint8Array(1);
+      Object.defineProperty(value, 'byteLength', { value: bytes });
+      return value;
+    };
+    const mib = 1024 * 1024;
+    const cancel = jest.fn(async () => undefined);
+    const read = jest
+      .fn()
+      .mockResolvedValueOnce({ done: false, value: chunk(9 * mib) })
+      .mockResolvedValueOnce({ done: false, value: chunk(9 * mib) });
+    (globalThis as { fetch: unknown }).fetch = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      body: { getReader: () => ({ read, cancel }) },
+      text: async () => '{"data":{"label":"hostile"}}',
+      json: async () => ({ data: { label: 'hostile' } }),
+    }));
+
+    const error = (await useCredentialStore
+      .getState()
+      .connect(KEY_A)
+      .catch((e: unknown) => e)) as ApiError;
+
+    expect(error.kind).toBe('parse');
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(await loadCredential()).toBeNull();
   });
 
   it('passes an abort signal to the probe, so a deadline is possible at all', async () => {
@@ -638,5 +723,35 @@ describe('vault read unavailable: hydrate/verify stay retryable, never disconnec
     state = useCredentialStore.getState();
     expect(state.status).toBe('connected');
     expect(state.profile?.tier).toBe('regular');
+    expect(state.hydrated).toBe(true);
+  });
+
+  it('verify settles hydrated when the vault holds no secret', async () => {
+    // `beforeEach` cleared the vault and left `hydrated: false`; status is
+    // forced connected so verify actually runs its read.
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A });
+
+    await useCredentialStore.getState().verify();
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('disconnected');
+    expect(state.profile).toBeNull();
+    expect(state.hydrated).toBe(true);
+  });
+
+  it('verify settles hydrated on an auth-failure rejection', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A });
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((probe) => probe.rejectWith401());
+    await verifying;
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('invalid');
+    expect(state.profile).toBeNull();
+    expect(state.hydrated).toBe(true);
   });
 });

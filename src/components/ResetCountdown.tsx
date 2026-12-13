@@ -24,6 +24,7 @@ import { type StyleProp, type TextStyle } from 'react-native';
 
 import { formatCountdown, nextLimitReset } from '../lib/format/dates';
 import { Text } from './ui';
+import { useIsAppActive } from '../hooks/useTabWarm';
 
 /** The countdown never renders finer than a minute, so it is re-read on that. */
 const TICK_MS = 60_000;
@@ -44,25 +45,27 @@ export function ResetCountdown({
   style?: StyleProp<TextStyle>;
 }) {
   const focused = useIsFocused();
+  const appActive = useIsAppActive();
+  const active = focused && appActive;
   const [now, setNow] = useState(() => Date.now());
 
   // Snap `now` forward on the blur→focus transition, during render (the
   // React-docs adjustment pattern), so a countdown never resumes from the
   // moment its tab was left.
-  const [wasFocused, setWasFocused] = useState(focused);
-  if (focused !== wasFocused) {
-    setWasFocused(focused);
+  const [wasFocused, setWasFocused] = useState(active);
+  if (active !== wasFocused) {
+    setWasFocused(active);
     // eslint-disable-next-line react-hooks/purity -- a focus edge is an external event, fired once per transition, so the read is stable for the frame it adjusts
-    if (focused) setNow(Date.now());
+    if (active) setNow(Date.now());
   }
 
   useEffect(() => {
     // Blurred: no interval (see the header note). Focused: tick (the snap
     // above has already brought `now` current).
-    if (!focused) return;
+    if (!active) return;
     const id = setInterval(() => setNow(Date.now()), TICK_MS);
     return () => clearInterval(id);
-  }, [focused]);
+  }, [active]);
 
   const value = typeof reset === 'string' ? reset.trim() : '';
   const at = nextLimitReset(value === '' ? null : value, new Date(now));

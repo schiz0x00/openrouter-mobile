@@ -35,7 +35,7 @@
 import { openExternal } from '../lib/external';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { Icon } from '../components/ui/Icon';
 import * as ScreenCapture from 'expo-screen-capture';
@@ -71,6 +71,7 @@ import {
 } from '../components/ui';
 import {
   deleteIsConverged,
+  settleOrPaused,
   useByokCredentials,
   useCreateByokCredential,
   useDeleteByokCredential,
@@ -181,7 +182,7 @@ function scopeLabel(
 ): { value: string; detail: string } {
   const id = credential.workspace_id;
   if (id == null) return { value: 'Global', detail: 'All workspaces' };
-  return { value: workspaces.get(id) ?? 'Workspace', detail: id.slice(0, 8) };
+  return { value: workspaces.get(id) ?? 'Unknown workspace', detail: id.slice(0, 8) };
 }
 
 /**
@@ -974,7 +975,11 @@ function CredentialRow({
     name,
     providerTitle(credential, names),
     mask ? `key ${mask}` : null,
-    scope.value === 'Global' ? 'global, every workspace' : `scoped to ${scope.value}`,
+    scope.value === 'Global'
+      ? 'global, every workspace'
+      : scope.value === 'Unknown workspace'
+        ? `scoped to unknown workspace ${scope.detail}`
+        : `scoped to ${scope.value}`,
     credential.sort_order == null
       ? 'try order not reported'
       : `try position ${credential.sort_order}`,
@@ -1008,7 +1013,13 @@ function CredentialRow({
               : `${providerTitle(credential, names)} · no masked snippet reported`
           }
           value={scope.value}
-          detail={credential.sort_order == null ? DASH : `Order ${credential.sort_order}`}
+          detail={
+            scope.value === 'Unknown workspace'
+              ? `${scope.detail} · ${credential.sort_order == null ? DASH : `Order ${credential.sort_order}`}`
+              : credential.sort_order == null
+                ? DASH
+                : `Order ${credential.sort_order}`
+          }
           valueTone={isDisabled ? 'disabled' : 'primary'}
         />
         <View
@@ -1085,6 +1096,7 @@ export default function ByokScreen() {
 }
 
 function ByokScreenInner() {
+  const queryClient = useQueryClient();
   const router = useRouter();
   const theme = useTheme();
   const tier = useCredentialTier();
@@ -1097,6 +1109,8 @@ function ByokScreenInner() {
   const canManage = useCan('byok.manage');
 
   const query = useByokCredentials(tier, canManage);
+  const online = useIsOnline();
+  const offlinePending = isOfflinePending(query.isPending, query.fetchStatus, online);
   const workspacesQuery = useWorkspaces(tier, canManage);
   const update = useUpdateByokCredential(tier);
   const remove = useDeleteByokCredential(tier);
@@ -1319,11 +1333,15 @@ function ByokScreenInner() {
       setFetchedTotal(null);
       setLoadMoreExhausted(false);
       setLoadMoreError(null);
-      await Promise.all([query.refetch(), workspacesQuery.refetch(), providersQuery.refetch()]);
+      await settleOrPaused(queryClient, [
+        query.refetch(),
+        workspacesQuery.refetch(),
+        providersQuery.refetch(),
+      ]);
     } finally {
       setRefreshing(false);
     }
-  }, [providersQuery, query, workspacesQuery]);
+  }, [queryClient, providersQuery, query, workspacesQuery]);
 
   /**
    * Opening the confirmation clears the previous attempt first.
@@ -1433,7 +1451,11 @@ function ByokScreenInner() {
           BYOK credentials
         </Text>
         <Text variant="caption" tone="tertiary" tabular>
-          {query.isPending ? 'Loading credentials…' : headerSummary}
+          {offlinePending
+            ? 'Offline — credentials not loaded yet'
+            : query.isPending
+              ? 'Loading credentials…'
+              : headerSummary}
         </Text>
         <FreshnessNote
           timestamp={query.dataUpdatedAt || null}
@@ -1449,11 +1471,8 @@ function ByokScreenInner() {
       />
       <Disclosure>
         <Text variant="caption" tone="secondary">
-          A BYOK credential is an upstream provider’s own key — OpenAI, Anthropic, Google — that
-          OpenRouter calls on your behalf. OpenRouter encrypts it at rest and never returns it
-          through any route, so this app can only ever show a masked snippet of it. Requests served
-          this way are billed to the provider, not to OpenRouter credit, and Usage shows that spend
-          separately from your credit balance.
+          Providers include OpenAI, Anthropic and Google. This app can only ever show a masked
+          snippet of a credential, and Usage shows this spend separately from your credit balance.
         </Text>
       </Disclosure>
 
@@ -1516,7 +1535,17 @@ function ByokScreenInner() {
 
       <SectionHeader title="In the order OpenRouter tries them" />
 
-      {query.isPending ? <SkeletonList rows={4} /> : null}
+      {query.isPending ? (
+        offlinePending ? (
+          <ErrorState
+            error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+            onRetry={() => void query.refetch()}
+            busy={query.isFetching}
+          />
+        ) : (
+          <SkeletonList rows={4} />
+        )
+      ) : null}
 
       {query.isError && query.data === undefined ? (
         <ErrorState
@@ -1530,7 +1559,7 @@ function ByokScreenInner() {
         <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
       ) : null}
 
-      {!query.isPending && all.length === 0 ? (
+      {!query.isPending && all.length === 0 && !(query.isError && query.data === undefined) ? (
         <EmptyState
           title="No provider credentials"
           body="Adding one lets OpenRouter call that provider using your own key, so requests to it are billed by the provider instead of drawing down OpenRouter credit. It is entirely optional — everything else in this app works without it."

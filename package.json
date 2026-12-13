@@ -11,11 +11,13 @@
     "web": "expo start --web",
     "lint": "expo lint",
     "typecheck": "tsc --noEmit",
-    "test": "jest",
-    "test:watch": "jest --watch",
+    "test": "TZ=Pacific/Midway jest",
+    "test:watch": "TZ=Pacific/Midway jest --watch",
+    "test:coverage": "TZ=Pacific/Midway jest --coverage",
+    "test:dates-tz": "TZ=Pacific/Midway jest src/lib/format/__tests__/dates.test.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "validate": "pnpm typecheck && pnpm lint && pnpm test && pnpm format:check",
+    "validate": "pnpm typecheck && pnpm lint && pnpm test:coverage && pnpm test:dates-tz && pnpm format:check",
     "build:web": "expo export --platform web"
   },
   "dependencies": {

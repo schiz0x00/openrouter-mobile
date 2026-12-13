@@ -63,8 +63,10 @@ import {
   Text,
 } from '../../components/ui';
 import { Icon } from '../../components/ui/Icon';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   OVERVIEW_STAT_METRICS,
+  settleOrPaused,
   useAnalytics,
   useCredits,
   useKeyInfo,
@@ -371,6 +373,7 @@ export default function OverviewScreen() {
   // instead of one provider-icons subscription per row.
   const providerIcons = useProviderIcons();
 
+  const queryClient = useQueryClient();
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const refreshInFlightRef = useRef(false);
   const onRefresh = useCallback(async () => {
@@ -389,12 +392,13 @@ export default function OverviewScreen() {
       if (analyticsEnabled) {
         tasks.push(overviewQuery.refetch(), previousQuery.refetch(), modelsQuery.refetch());
       }
-      await Promise.allSettled(tasks);
+      await settleOrPaused(queryClient, tasks);
     } finally {
       refreshInFlightRef.current = false;
       setManualRefreshing(false);
     }
   }, [
+    queryClient,
     verify,
     connected,
     warm,
@@ -472,10 +476,10 @@ export default function OverviewScreen() {
             // At a zero grand total every cost ties, so the tie-break is what
             // decides the order: rank by tokens and say so, rather than by
             // insertion order while claiming to be ranked by spend.
-            tieBreak: spendFreeStats ? 'tokens' : undefined,
+            tieBreak: 'tokens',
           })
         : [],
-    [modelsQuery.data, spendFreeStats]
+    [modelsQuery.data]
   );
 
   /**
@@ -682,7 +686,7 @@ export default function OverviewScreen() {
             `router.push`, not `<Link asChild>`.
           */}
           <Button
-            label="Connect an API key"
+            label="Connect a key"
             block
             style={{ marginTop: theme.spacing.xl }}
             onPress={() => {
@@ -784,7 +788,7 @@ export default function OverviewScreen() {
   const peak = series ? peakPoint(series) : null;
   const chartAccessibilityLabel =
     series && peak
-      ? `Spend over time. ${formatMoney(series.total)} total. Peak ${formatMoney(peak.v)} on ${formatDayLabel(new Date(peak.t))}. ${describeShape(series)}. Trending ${trendDirection(series)}.`
+      ? `Spend over time. ${formatMoney(series.windowTotal)} total${series.trimmedPartialBucket && series.trimmedBucketValue !== 0 ? ` including the current ${series.granularity === 'week' ? 'week' : series.granularity === 'hour' ? 'hour' : 'partial period'} to date` : ''}. Peak ${formatMoney(peak.v)} on ${formatDayLabel(new Date(peak.t))}. ${describeShape(series)}. Trending ${trendDirection(series)}.`
       : undefined;
 
   const openSetLimit = () => openExternal(KEYS_URL);
@@ -1095,7 +1099,7 @@ export default function OverviewScreen() {
                   />
                   <Text variant="caption" tone="tertiary">
                     {[
-                      `${formatMoney(series.total)} total`,
+                      `${formatMoney(series.windowTotal)} total`,
                       describeShape(series),
                       `~${formatMoney(dailyMean(series))}/day`,
                     ].join(' · ')}
@@ -1103,6 +1107,15 @@ export default function OverviewScreen() {
                   {chartRangeLabel ? (
                     <Text variant="micro" tone="tertiary">
                       {chartRangeLabel}
+                    </Text>
+                  ) : null}
+                  {series.trimmedPartialBucket && series.trimmedBucketValue !== 0 ? (
+                    <Text variant="micro" tone="tertiary">
+                      {series.granularity === 'week'
+                        ? 'Incl. current week to date — chart shows completed weeks.'
+                        : series.granularity === 'hour'
+                          ? 'Incl. current hour — chart shows completed hours.'
+                          : 'Incl. current partial period — chart shows completed periods.'}
                     </Text>
                   ) : null}
                 </Surface>
@@ -1447,11 +1460,12 @@ function RemedyRow({
           minHeight: MIN_TOUCH_TARGET,
           borderRadius: theme.radius.md,
           paddingHorizontal: theme.spacing.md,
+          paddingVertical: theme.spacing.xs,
           backgroundColor: pressed ? theme.colors.surfacePressed : theme.colors.surfaceSunken,
         },
       ]}
     >
-      <Text variant="captionStrong" tone="accent" numberOfLines={1} style={styles.remedyText}>
+      <Text variant="captionStrong" tone="accent" numberOfLines={2} style={styles.remedyText}>
         {label}
       </Text>
       <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>

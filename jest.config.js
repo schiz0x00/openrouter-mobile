@@ -32,11 +32,26 @@ module.exports = {
     '!src/testing/**',
   ],
   // Coverage ratchet (gauntlet round 3): measured baseline at introduction was
-  // 86.6 statements / 76.9 branches / 83.5 functions / 89.3 lines. Thresholds
-  // sit ~4 points below so a small uncovered addition does not break the run,
-  // but silent erosion — deleting tests or landing untested branches — trips
-  // it. Only enforced when coverage is collected (`jest --coverage`); plain
-  // `pnpm test` does not collect.
+  // 86.6 statements / 76.9 branches / 83.5 functions / 89.3 lines, and a
+  // re-measurement before wiring enforcement into `validate`
+  // (`jest --coverage`, full suite) still read 86.57 / 76.95 / 83.51 / 89.27,
+  // so the thresholds below are unchanged — they still sit ~4 points below
+  // baseline, enough that a small uncovered addition does not break the run,
+  // but silent erosion (deleting tests, landing untested branches) trips
+  // them.
+  //
+  // These thresholds are only checked when Jest runs with `--coverage`, so
+  // enforcement lives in the `test:coverage` script, which `validate` runs
+  // *instead of* plain `pnpm test` (once, instrumented — the suite is not
+  // run twice). `collectCoverage` is deliberately not set here: that would
+  // instrument every watch/dev run. If CI is added later, it must run the
+  // same `test:coverage` command or the ratchet stays decorative there too.
+  //
+  // The test scripts also pin `TZ=Pacific/Midway` (see `package.json`): the
+  // UTC-vs-local date tests require a negative-offset zone to be meaningful,
+  // their preconditions fail loudly in UTC/positive-offset zones, and the
+  // full suite was verified green under that zone before the pin was widened
+  // from the dates suite to the whole coverage run.
   coverageThreshold: {
     global: {
       statements: 82,

@@ -422,6 +422,8 @@ describe('formatTokens', () => {
     expect(formatTokens(150000)).toBe('150K');
     expect(formatTokens(12500)).toBe('12.5K');
     expect(formatTokens(5_110_000_000)).toBe('5.11B');
+    expect(formatTokens(3_000_000_000)).toBe('3B');
+    // 9999 -> '10K' collides with 10000 -> '10K' by accepted 3-significant-figure rounding (documented in numbers.ts).
   });
 
   it('can be forced exact', () => {

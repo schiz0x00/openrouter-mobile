@@ -30,6 +30,7 @@ import { Icon } from './Icon';
 import { Surface } from './Surface';
 import { Text, type TextTone } from './Text';
 import { announce } from './States';
+import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
 
 export interface StatProps {
   label: string;
@@ -629,11 +630,15 @@ export function MoneyDisplay({
         onPress={() => setShowExact((v) => !v)}
         onLongPress={() => {
           if (amount === null) return;
-          void Clipboard.setStringAsync(formatExact(amount, { compact: false }))
+          const formatted = formatExact(amount, { compact: false });
+          void Clipboard.setStringAsync(formatted)
             .then((ok) => {
               if (ok === false) throw new Error('refused');
+              rememberCopiedSecret(formatted);
               setCopied(true);
-              announce('Copied exact amount');
+              announce(
+                'Copied exact amount — the clipboard clears automatically in about a minute'
+              );
               if (timer.current) clearTimeout(timer.current);
               timer.current = setTimeout(() => setCopied(false), 2200);
             })
@@ -646,7 +651,7 @@ export function MoneyDisplay({
       </Pressable>
       {copied ? (
         <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-          Copied exact amount
+          Copied exact amount — the clipboard clears automatically in about a minute
         </Text>
       ) : caption ? (
         <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
@@ -717,7 +722,7 @@ export { Surface };
 
 const styles = StyleSheet.create({
   meterCaption: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
-  meterCaptionText: { flexShrink: 1, marginRight: 8 },
+  meterCaptionText: { flexShrink: 1, marginEnd: 8 },
   track: { overflow: 'hidden', width: '100%' },
   chip: {
     flexDirection: 'row',

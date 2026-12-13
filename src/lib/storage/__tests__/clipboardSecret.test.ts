@@ -27,6 +27,7 @@ import {
 /* eslint-enable import/first */
 
 const SECRET = 'sk-or-v1-secretsecretsecret';
+const SECRET_B = 'sk-or-v1-othersecretothersecret';
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -64,5 +65,61 @@ describe('clearCopiedSecretNow', () => {
     mockState.getImpl = null;
     await expect(clearCopiedSecretNow()).resolves.toBe(true);
     expect(await Clipboard.getStringAsync()).toBe('');
+  });
+
+  it('a failed clear does not restore the old secret over a newer registration', async () => {
+    // Regression: the catch restored the captured secret unconditionally, so
+    // a copy made while the read was in flight was silently overwritten —
+    // and the wipe's follow-up compare then reported "cleared" (mismatch
+    // against the stale value) while the newer secret stayed pasteable.
+    rememberCopiedSecret(SECRET);
+    mockState.current = SECRET;
+    let rejectGet!: (err: Error) => void;
+    mockState.getImpl = () =>
+      new Promise<string>((_resolve, reject) => {
+        rejectGet = reject;
+      });
+
+    const clearing = clearCopiedSecretNow();
+
+    // A newer copy lands while the first clear is still awaiting its read.
+    mockState.current = SECRET_B;
+    rememberCopiedSecret(SECRET_B);
+    mockState.getImpl = null;
+
+    rejectGet(new Error('clipboard busy'));
+    await expect(clearing).resolves.toBe(false);
+
+    // The registry still tracks B: the wipe's clear actually removes B from
+    // the clipboard instead of returning true on a stale-value mismatch.
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe('');
+  });
+
+  it('a failed clear does not resurrect a secret superseded and reset mid-await', async () => {
+    // The generation check (not an `expected === null` check) is what covers
+    // this: the newer registration was itself reset during the await, so the
+    // slot is empty again — a null-check restore would resurrect A over it.
+    rememberCopiedSecret(SECRET);
+    mockState.current = SECRET;
+    let rejectGet!: (err: Error) => void;
+    mockState.getImpl = () =>
+      new Promise<string>((_resolve, reject) => {
+        rejectGet = reject;
+      });
+
+    const clearing = clearCopiedSecretNow();
+
+    rememberCopiedSecret(SECRET_B);
+    resetClipboardSecretRegistry();
+    mockState.getImpl = null;
+
+    rejectGet(new Error('clipboard busy'));
+    await expect(clearing).resolves.toBe(false);
+
+    // Nothing is registered: a clear reports true but touches nothing, so
+    // the (already superseded) clipboard content is left exactly as found.
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe(SECRET);
   });
 });

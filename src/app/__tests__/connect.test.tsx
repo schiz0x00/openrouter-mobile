@@ -135,14 +135,16 @@ describe('key-type rows', () => {
   it('are guidance buttons, never radios, and only change the guidance copy', async () => {
     const result = await renderScreen(<ConnectScreen />, { tier: null });
 
-    const regular = result.getByLabelText('I have a Regular inference key — show what it unlocks');
+    const regular = result.getByLabelText(
+      'I have a Regular inference key — show what it unlocks, recommended, currently showing this guidance'
+    );
     const management = result.getByLabelText('I have a Management key — show what it unlocks');
-    // Plain buttons: no radio role, no selected state promising a submitted
-    // choice the screen never makes.
+    // Plain buttons (not radios): selection changes only guidance, but the
+    // selected/recommended state is spoken in the accessible name.
     expect(regular.props.accessibilityRole).toBe('button');
     expect(management.props.accessibilityRole).toBe('button');
-    expect(regular.props.accessibilityState?.selected).toBeUndefined();
-    expect(management.props.accessibilityState?.selected).toBeUndefined();
+    expect(regular.props.accessibilityState?.selected).toBe(true);
+    expect(management.props.accessibilityState?.selected).toBe(false);
     expect(result.queryByRole('radio')).toBeNull();
     expect(
       result.getByText('Recommended: an inference key for completions and this key’s usage.')
@@ -154,13 +156,18 @@ describe('key-type rows', () => {
     ).toBeTruthy();
     // Still buttons after the press — guidance changed, semantics did not.
     expect(
-      result.getByLabelText('I have a Management key — show what it unlocks').props
-        .accessibilityRole
+      result.getByLabelText(
+        'I have a Management key — show what it unlocks, currently showing this guidance'
+      ).props.accessibilityRole
     ).toBe('button');
     expect(
-      result.getByLabelText('I have a Management key — show what it unlocks').props
-        .accessibilityState?.selected
-    ).toBeUndefined();
+      result.getByLabelText(
+        'I have a Management key — show what it unlocks, currently showing this guidance'
+      ).props.accessibilityState?.selected
+    ).toBe(true);
+    // `recommended` stays only on the regular card regardless of which is active.
+    expect(result.getByLabelText(/Regular inference key.*recommended/)).toBeTruthy();
+    expect(result.queryByLabelText(/Management key.*recommended/)).toBeNull();
 
     // The disclosure depth follows the guidance too.
     await fireEvent.press(result.getByLabelText('Why this matters'));

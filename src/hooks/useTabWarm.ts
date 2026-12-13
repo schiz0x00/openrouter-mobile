@@ -20,7 +20,7 @@
 
 import { onlineManager } from '@tanstack/react-query';
 import { useIsFocused } from 'expo-router';
-import { AppState, InteractionManager } from 'react-native';
+import { AppState, InteractionManager, Platform } from 'react-native';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 
 /** Long enough for the focused tab's first burst of requests to be answered. */
@@ -47,6 +47,37 @@ export function useTabFocused(): boolean {
 
 /** Maximum deferral of a settled warm-up while interactions are running. */
 export const WARM_MAX_DEFERRAL_MS = 3_000;
+
+/**
+ * Whether the app itself is in the foreground.
+ *
+ * Navigation focus (`useTabFocused`) is unchanged by backgrounding the app,
+ * so a focused-but-backgrounded screen would keep ticking its clocks and
+ * pulsing its skeletons for nobody. Callers AND the two gates together.
+ * An unknown native state (`null`) is treated as active: pausing on a
+ * transient unknown would freeze a clock that was never actually hidden.
+ * Lives here, beside `useIsOnline`, because it is the same class of signal —
+ * an external store read through `useSyncExternalStore` — not a freshness
+ * concern of any one component.
+ */
+export function useIsAppActive(): boolean {
+  return useSyncExternalStore(
+    (onChange) => {
+      if (Platform.OS === 'web') {
+        if (typeof document === 'undefined') return () => {};
+        document.addEventListener('visibilitychange', onChange);
+        return () => document.removeEventListener('visibilitychange', onChange);
+      }
+      const sub = AppState.addEventListener('change', onChange);
+      return () => sub.remove();
+    },
+    () =>
+      Platform.OS === 'web'
+        ? typeof document === 'undefined' || !document.hidden
+        : AppState.currentState !== 'background' && AppState.currentState !== 'inactive',
+    () => true
+  );
+}
 
 /** Online signal from React Query's onlineManager (NetInfo-wired in _layout). */
 export function useIsOnline(): boolean {

@@ -39,6 +39,7 @@
 
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
+import { Platform } from 'react-native';
 
 import WorkspacesScreen from '../workspaces';
 import { ApiError } from '../../lib/api/errors';
@@ -82,6 +83,7 @@ beforeEach(() => {
 
 /** Expands the (only) workspace card, which rests collapsed. */
 async function expandCard(result: Awaited<ReturnType<typeof renderScreen>>, workspaceId = 'w1') {
+  await waitFor(() => result.getByTestId(`workspace-expand-${workspaceId}`));
   await fireEvent.press(result.getByTestId(`workspace-expand-${workspaceId}`));
 }
 
@@ -604,5 +606,42 @@ describe('retained empty list on failed refetch (item 24)', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(result.getByText('No workspaces')).toBeTruthy();
     expect(result.queryByText('OpenRouter returned a server error.')).toBeNull();
+  });
+});
+
+describe('load more paging', () => {
+  it('appends the next page and drops the shortfall when the total is reached', async () => {
+    const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params && typeof params === 'object' && 'offset' in params && params.offset === 1
+          ? { data: [second], totalCount: 2 }
+          : { data: [WORKSPACE], totalCount: 2 }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+    expect(result.queryByText('Load more workspaces')).toBeNull();
+  });
+});
+
+describe('web refresh on the scroll={false} branch (item 18)', () => {
+  const originalOS = Platform.OS;
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('renders the Screen web Refresh button on web and pressing it refetches', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchWorkspaces: [WORKSPACE] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy());
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockClear();
+
+    await fireEvent.press(result.getByTestId('screen-web-refresh'));
+
+    await waitFor(() => expect(mockedOpenrouter.fetchWorkspaces).toHaveBeenCalled());
   });
 });

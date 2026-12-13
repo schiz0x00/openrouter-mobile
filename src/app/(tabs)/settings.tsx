@@ -100,25 +100,19 @@ interface TierCopy {
   unlocks: string;
   /** Visible cannot line — two lines at most, secondary tone (see below). */
   cannot: string;
-  /** Full copy behind the disclosure, for anyone who wants the whole list. */
-  detail: string;
 }
 
 const TIER_COPY: Record<CredentialTier, TierCopy> = {
   regular: {
     title: 'Regular inference key',
     unlocks: 'Reads your key usage and limits, the model catalog, and one generation by id.',
-    cannot: 'Cannot read balance, activity, analytics, or the list of keys.',
-    detail:
-      'A regular key reads your own key usage and limits, the model catalog, and the detail of a single generation you look up by id. It cannot read the account balance, the 30-day activity rollup, analytics, or the list of keys on the account.',
+    cannot: 'Cannot read balance, the 30-day activity rollup, analytics, or the list of keys.',
   },
   management: {
     title: 'Management key',
     unlocks:
       'Reads balance, activity and analytics, and can create, edit and delete every API key.',
-    cannot: 'Cannot run inference — a Management key is rejected on completions.',
-    detail:
-      'A Management key reads the account balance, the 30-day activity rollup and the analytics query engine, and can create, edit and delete every API key on the account. It cannot run inference — OpenRouter rejects a Management key on /chat/completions.',
+    cannot: 'Cannot run inference — OpenRouter rejects a Management key on /chat/completions.',
   },
 };
 
@@ -450,12 +444,6 @@ export default function SettingsScreen() {
             <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
               {TIER_COPY[profile.tier].cannot}
             </Text>
-            <Disclosure style={{ marginTop: theme.spacing.xs }}>
-              <Text variant="caption" tone="tertiary">
-                {TIER_COPY[profile.tier].detail}
-              </Text>
-            </Disclosure>
-
             {/* Demoted from the full-width chartreuse primary: an already
                 connected key that reads "Updated just now" is not broken, and
                 a primary here competed with create/connect actions elsewhere. */}
@@ -491,7 +479,7 @@ export default function SettingsScreen() {
                   body="Requires a Management key — account-admin access that can delete every key."
                 />
                 <Button
-                  label="Connect a Management key"
+                  label="Paste a Management key"
                   variant="secondary"
                   onPress={() => {
                     router.push('/connect');

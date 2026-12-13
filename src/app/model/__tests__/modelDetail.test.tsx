@@ -84,7 +84,7 @@ function endpoint(
     supports_tool_choice: true,
     supports_implicit_caching: false,
     status: 'live',
-    uptime_last_30m: 0.917,
+    uptime_last_30m: 91.7,
     uptime_last_1d: null,
     latency_last_30m: null,
     throughput_last_30m: null,
@@ -155,6 +155,17 @@ describe('model detail pricing and uptime', () => {
     // The provider headline and the stat tile both name the unit.
     expect(result.getAllByText('/ 1M blended (1M in + 1M out)').length).toBeGreaterThan(0);
     expect(result.getByText('1M in + 1M out')).toBeTruthy();
+  });
+
+  it('reads a sub-1 percent-scale uptime as that percent, not a fraction', async () => {
+    const result = await renderModel(MODEL, [
+      endpoint('Down', 'down', 0.00000006, 0.00000024, {
+        uptime_last_30m: 0.99,
+        uptime_last_1d: 87,
+      }),
+    ]);
+    await waitFor(() => expect(result.getByText(/1.0% up · 30m/)).toBeTruthy());
+    expect(result.queryByText('99% up · 30m')).toBeNull();
   });
 
   it('never renders a double percent, and states uptime with its window', async () => {

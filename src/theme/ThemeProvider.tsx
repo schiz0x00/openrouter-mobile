@@ -19,8 +19,6 @@ const THEME_STORAGE_KEY = 'or.theme.v1';
 
 interface ThemeContextValue {
   theme: Theme;
-  /** True when the OS has asked for reduced motion. Animations should collapse. */
-  reduceMotion: boolean;
 }
 
 interface ThemePreferenceContextValue {
@@ -43,6 +41,19 @@ interface ThemePreferenceContextValue {
  * never does until it is focused.
  */
 const ThemeContext = createContext<ThemeContextValue | null>(null);
+const ReduceMotionContext = createContext<boolean | null>(null);
+
+/** Module-scope cache for the OS reduce-motion answer, started at import (mirroring themePreferenceReady) so the startup flip lands before first paint where possible. */
+let storedReduceMotion: boolean | null = null;
+let reduceMotionSettled = false;
+export const reduceMotionReady: Promise<void> = AccessibilityInfo.isReduceMotionEnabled()
+  .then((enabled) => {
+    storedReduceMotion = enabled;
+    reduceMotionSettled = true;
+  })
+  .catch(() => {
+    reduceMotionSettled = true;
+  });
 const ThemePreferenceContext = createContext<ThemePreferenceContextValue | null>(null);
 
 function subscribeToColorScheme(onChange: () => void): () => void {
@@ -148,7 +159,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   // user without the setting one settle tick — their entrance animations
   // begin once `isReduceMotionEnabled` resolves false below, and chart
   // effects keyed on `reduceMotion` abort to their final state either way.
-  const [reduceMotion, setReduceMotion] = useState(true);
+  const [reduceMotion, setReduceMotion] = useState<boolean>(
+    () => storedReduceMotion ?? (reduceMotionSettled ? false : true)
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -215,10 +228,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const resolvedName: ThemeName =
     preference === 'system' ? (systemScheme === 'dark' ? 'dark' : 'light') : preference;
 
-  const value = useMemo<ThemeContextValue>(
-    () => ({ theme: themes[resolvedName], reduceMotion }),
-    [resolvedName, reduceMotion]
-  );
+  const value = useMemo<ThemeContextValue>(() => ({ theme: themes[resolvedName] }), [resolvedName]);
   const preferenceValue = useMemo<ThemePreferenceContextValue>(
     () => ({ preference, setPreference }),
     [preference, setPreference]
@@ -227,7 +237,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   return (
     <ThemePreferenceContext.Provider value={preferenceValue}>
       <ThemeContext.Provider value={value}>
-        {hydrated || Platform.OS === 'web' ? children : null}
+        <ReduceMotionContext.Provider value={reduceMotion}>
+          {hydrated || Platform.OS === 'web' ? children : null}
+        </ReduceMotionContext.Provider>
       </ThemeContext.Provider>
     </ThemePreferenceContext.Provider>
   );
@@ -260,8 +272,11 @@ export function ThemeGate({
   children: React.ReactNode;
 }) {
   const live = useContext(ThemeContext);
+  const liveReduceMotion = useContext(ReduceMotionContext);
   if (!live) throw new Error('ThemeGate must be used inside <ThemeProvider>');
+  if (liveReduceMotion === null) throw new Error('ThemeGate must be used inside <ThemeProvider>');
   const [gated, setGated] = useState(live);
+  const [gatedReduceMotion, setGatedReduceMotion] = useState(liveReduceMotion);
   // The children are held too, not only the context value. The screen
   // component that renders this gate reads the theme itself, above the gate,
   // so it re-renders on a theme change and hands down a *new* children
@@ -271,11 +286,14 @@ export function ThemeGate({
   const [held, setHeld] = useState(children);
   if (focused) {
     if (gated !== live) setGated(live);
+    if (gatedReduceMotion !== liveReduceMotion) setGatedReduceMotion(liveReduceMotion);
     if (held !== children) setHeld(children);
   }
   return (
     <ThemeContext.Provider value={focused ? live : gated}>
-      {focused ? children : held}
+      <ReduceMotionContext.Provider value={focused ? liveReduceMotion : gatedReduceMotion}>
+        {focused ? children : held}
+      </ReduceMotionContext.Provider>
     </ThemeContext.Provider>
   );
 }
@@ -293,9 +311,9 @@ export function useThemePreference(): [ThemePreference, (p: ThemePreference) => 
 }
 
 export function useReduceMotion(): boolean {
-  const ctx = useContext(ThemeContext);
-  if (!ctx) throw new Error('useReduceMotion must be used inside <ThemeProvider>');
-  return ctx.reduceMotion;
+  const ctx = useContext(ReduceMotionContext);
+  if (ctx === null) throw new Error('useReduceMotion must be used inside <ThemeProvider>');
+  return ctx;
 }
 
 /**

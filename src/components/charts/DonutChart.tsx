@@ -219,14 +219,16 @@ export function DonutChart({
             flattened differently, degrading the chart to a plain track ring
             (charts#1). */}
         <Svg width={size} height={size}>
-          {/* Track, so a partially-spending month still reads as a ring. It is
-              the chart's gridline role — a rule drawn on the plot ground — not
-              the UI meter's track, which exists for a different surface. */}
+          {/* Track, so a partially-spending month still reads as a ring. It
+              reuses the chart baseline ink — the one chart rule pinned at the
+              3:1 non-text floor — not the gridline, which stays deliberately
+              quiet because each of its lines is labelled. The UI meter's
+              track is a different surface's job, so it is not reused either. */}
           <Circle
             cx={cx}
             cy={cy}
             r={(outer + inner) / 2}
-            stroke={theme.chart.gridline}
+            stroke={theme.chart.baseline}
             strokeWidth={thickness}
             fill="none"
           />

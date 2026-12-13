@@ -390,6 +390,71 @@ describe('persistPublicQueryCache + clearPublicQueryCache', () => {
     stop();
   });
 
+  it('evicts the fingerprint when the query leaves the cache, instead of retaining the catalog', async () => {
+    const { qc, fs } = freshQueryCache();
+    const client = persistClient();
+    const stop = qc.persistPublicQueryCache(client);
+    const data = [{ id: 'openai/gpt' }];
+
+    client.setQueryData(queryKeys.models(), data);
+    const firstUpdatedAt = client.getQueryState(queryKeys.models())?.dataUpdatedAt;
+    if (typeof firstUpdatedAt !== 'number') throw new Error('expected a success timestamp');
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
+
+    // A credential swap drops the whole QueryClient; `clear()` emits a
+    // `removed` event per query, which must evict the fingerprint (the only
+    // other strong reference to the full catalog) rather than leaving it
+    // resident until some later flush replaces it.
+    client.clear();
+
+    // Re-seed the identical reference at the identical timestamp: had the
+    // fingerprint survived, this flush would fingerprint-match and skip the
+    // write. Evicted, it writes again.
+    jest.setSystemTime(firstUpdatedAt);
+    client.setQueryData(queryKeys.models(), data);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it('a write in flight when the cache clears does not resurrect the evicted fingerprint', async () => {
+    const { qc, fs } = freshQueryCache();
+    const client = persistClient();
+    let releaseWrite!: () => void;
+    let writeEntered = false;
+    fs.writeAsStringAsync.mockImplementationOnce(async (uri: string, data: string) => {
+      writeEntered = true;
+      await new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      fs.__store.set(uri, data);
+    });
+    const stop = qc.persistPublicQueryCache(client);
+    const data = [{ id: 'openai/gpt' }];
+
+    client.setQueryData(queryKeys.models(), data);
+    const firstUpdatedAt = client.getQueryState(queryKeys.models())?.dataUpdatedAt;
+    if (typeof firstUpdatedAt !== 'number') throw new Error('expected a success timestamp');
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(writeEntered).toBe(true);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(1);
+
+    // The clear lands while the write is still on disk; its promise then
+    // resolves. The generation captured at flush time no longer matches, so
+    // the late assignment must not bring the fingerprint (and the catalog
+    // reference) back.
+    client.clear();
+    releaseWrite();
+    await jest.advanceTimersByTimeAsync(1);
+
+    jest.setSystemTime(firstUpdatedAt);
+    client.setQueryData(queryKeys.models(), data);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
   it('clear cancels the armed write and suppresses every later write this process', async () => {
     const { qc, fs } = freshQueryCache();
     const client = persistClient();

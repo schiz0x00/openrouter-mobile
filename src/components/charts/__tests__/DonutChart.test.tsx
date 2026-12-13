@@ -19,6 +19,7 @@ import { formatMoney } from '../../../lib/format/numbers';
 import { TypeScale } from '../../../theme/tokens';
 import { renderScreen } from '../../../testing/screen';
 import { DonutChart, MAX_CENTRE_FONT_SCALE, cappedCentreFontScale } from '../DonutChart';
+import { TimeSeriesChart } from '../TimeSeriesChart';
 
 function item(
   key: string,
@@ -100,6 +101,47 @@ describe('DonutChart structure', () => {
     const ring = circles.find((c) => c.props.strokeLinecap === 0);
     expect(ring).toBeTruthy();
     expect(circles.some((c) => c.props.strokeLinecap === 1)).toBe(false);
+  });
+
+  it('draws the track in the chart baseline ink, not the gridline ink', async () => {
+    // The sibling time-series chart is the processed-colour oracle: rendered
+    // under the same theme, its last rule is the baseline ink and every
+    // earlier rule is the gridline ink, so the comparison holds whatever
+    // form react-native-svg stores a processed stroke in. The baseline is
+    // the ink pinned at the 3:1 non-text floor (`tokens.test.ts`); the
+    // gridline deliberately stays below it.
+    const day = 24 * 60 * 60 * 1000;
+    const start = Date.UTC(2026, 0, 5);
+    const result = await renderScreen(
+      <>
+        <DonutChart
+          items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+          formatValue={money}
+        />
+        <TimeSeriesChart
+          timestamps={[0, 1, 2, 3].map((i) => start + i * day)}
+          values={[0.4, 0, 1.2, 0.6]}
+          granularity="day"
+        />
+      </>
+    );
+    await act(async () => {
+      await fireEvent(result.getByTestId('time-series-chart'), 'layout', {
+        nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 180 } },
+      });
+    });
+
+    const lines = svgHosts(result, 'RNSVGLine');
+    expect(lines.length).toBeGreaterThan(1);
+    const gridlineStroke = lines[0]?.props.stroke;
+    const baselineStroke = lines[lines.length - 1]?.props.stroke;
+
+    // The track is the donut's ring: the only circle stroked at the default
+    // 22pt thickness (the sibling chart's scrub handle is a filled 5pt dot).
+    const track = svgHosts(result, 'RNSVGCircle').find((c) => c.props.strokeWidth === 22);
+    expect(track).toBeTruthy();
+    expect(track?.props.stroke).toEqual(baselineStroke);
+    expect(track?.props.stroke).not.toEqual(gridlineStroke);
   });
 });
 

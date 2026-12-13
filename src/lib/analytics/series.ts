@@ -31,7 +31,18 @@ export interface SeriesPoint {
 
 export interface Series {
   points: SeriesPoint[];
+  /** Sum over the plotted (trimmed) points. Excludes a trailing partial bucket. */
   total: number;
+  /**
+   * Sum over all filled buckets in the queried [start, now] window, including
+   * a trailing partial bucket that was trimmed from the chart. Headlines that
+   * must agree with donut/tile totals over the same window read this.
+   */
+  windowTotal: number;
+  /** Value of the trimmed trailing partial bucket (0 if none was trimmed). */
+  trimmedBucketValue: number;
+  /** True when a trailing partial bucket was trimmed from the plotted points. */
+  trimmedPartialBucket: boolean;
   peak: number;
   /** Smallest bucket value (true minimum, seeded from points; 0 when empty). */
   trough: number;
@@ -104,7 +115,7 @@ export function buildTimeSeries(
   const { valueColumn, range } = options;
   const step = granularityToMs(range.granularity);
 
-  const collected: { bucketStart: Date; value: number; weight: number }[] = [];
+  const collected: { bucketStart: Date; value: number; weight: number; reported: boolean }[] = [];
   let bucketColumn: string | null = null;
   let hasValue = false;
 
@@ -122,6 +133,7 @@ export function buildTimeSeries(
       bucketStart: date,
       value: value ?? 0,
       weight: options.weightColumn ? readNumberOrZero(row, options.weightColumn) : 0,
+      reported: value !== null,
     });
   }
 
@@ -134,11 +146,16 @@ export function buildTimeSeries(
   // basis of *time*, not of its value: the old value-based test kept exactly
   // the bucket it existed to suppress whenever that bucket happened to carry
   // spend, which is the interesting case.
+  const windowTotal = points.reduce((sum, p) => sum + p.v, 0);
   let usable = points;
+  let trimmedBucketValue = 0;
+  let trimmedPartialBucket = false;
   if (points.length > 1) {
     const last = points[points.length - 1];
     if (last && last.t + step > range.end.getTime()) {
       usable = points.slice(0, -1);
+      trimmedBucketValue = last.v;
+      trimmedPartialBucket = true;
     }
   }
 
@@ -166,6 +183,9 @@ export function buildTimeSeries(
   if (options.weightColumn) {
     const byBucket = new Map<number, { v: number; w: number }>();
     for (const row of collected) {
+      // Skip unreported rows: their weight must not dilute the weighted mean
+      // toward zero. A reported 0 still counts (reported=true).
+      if (!row.reported) continue;
       const t = bucketKey(range.start, range.granularity, row.bucketStart);
       const existing = byBucket.get(t);
       if (existing) {
@@ -188,6 +208,9 @@ export function buildTimeSeries(
   return {
     points: usable,
     total,
+    windowTotal,
+    trimmedBucketValue,
+    trimmedPartialBucket,
     peak,
     trough,
     hasNonZero,

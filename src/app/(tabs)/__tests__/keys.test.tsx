@@ -485,3 +485,23 @@ describe('empty state carries the sole create CTA (item 3)', () => {
     expect(result.getAllByText('Create key')).toHaveLength(1);
   });
 });
+
+describe('web refresh on the scroll={false} branch (item 18)', () => {
+  const originalOS = Platform.OS;
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('renders the Screen web Refresh button on web and pressing it refetches', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+
+    await fireEvent.press(result.getByTestId('screen-web-refresh'));
+
+    await waitFor(() => expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalled());
+  });
+});

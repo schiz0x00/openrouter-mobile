@@ -295,6 +295,8 @@ describe('the 30-day rollup', () => {
     });
     expect(result.getByText('Spend')).toBeTruthy();
     expect(result.getAllByText('$1.50').length).toBeGreaterThan(0);
+    // A paid window keeps the spend-first By day row untouched.
+    expect(result.getByText('3 req · 150 tok')).toBeTruthy();
 
     // Exactly four supporting stats tile the grid — no orphan fifth cell.
     const grid = result.getByTestId('activity-stat-grid');
@@ -402,6 +404,81 @@ describe('rollup honesty regressions', () => {
     await waitFor(() => expect(result.getByText('All requests free in this window')).toBeTruthy());
     expect(result.getByText('3 requests · $0.00 spend')).toBeTruthy();
     expect(result.queryByText('OpenRouter credit spend only')).toBeNull();
+  });
+
+  it('re-values By day rows onto tokens for a multi-day free-only window', async () => {
+    givenApi({
+      fetchActivity: [
+        { ...DATED, usage: 0 },
+        {
+          ...DATED,
+          date: '2026-10-02',
+          usage: 0,
+          requests: 5,
+          prompt_tokens: 200,
+          completion_tokens: 100,
+        },
+        { ...UNDATED, usage: 0 },
+      ],
+    });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('2 days · 1 undated')).toBeTruthy());
+    expect(result.getByText('All requests free in this window')).toBeTruthy();
+    // The undated row keeps its own subtitle even in a free-only window.
+    expect(result.getByText('Row without a date')).toBeTruthy();
+
+    // The promoted value column is each day's tokens (150 and 300), with the
+    // request count demoted to the subtitle — not the old req · tok pair.
+    expect(result.getAllByText('150').length).toBeGreaterThan(0);
+    expect(result.getAllByText('300').length).toBeGreaterThan(0);
+    expect(result.getByText('3 req')).toBeTruthy();
+    expect(result.getByText('5 req')).toBeTruthy();
+    expect(result.queryByText('3 req · 150 tok')).toBeNull();
+    expect(result.queryByText('5 req · 300 tok')).toBeNull();
+
+    // No By-day $0.00 value column: the sole remaining exact "$0.00" is the
+    // Cost per request tile in the hero grid, not a per-day value.
+    expect(result.queryAllByText('$0.00')).toHaveLength(1);
+  });
+
+  it('re-values By day rows onto requests when a free-only window reports no tokens', async () => {
+    givenApi({
+      fetchActivity: [
+        { ...DATED, usage: 0, prompt_tokens: 0, completion_tokens: 0 },
+        {
+          ...DATED,
+          date: '2026-10-02',
+          usage: 0,
+          requests: 5,
+          prompt_tokens: 0,
+          completion_tokens: 0,
+        },
+      ],
+    });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('All requests free in this window')).toBeTruthy());
+
+    // Requests take the promoted slot, and there is no demoted "0 tok" wall.
+    expect(result.getAllByText('3').length).toBeGreaterThan(0);
+    expect(result.getAllByText('5').length).toBeGreaterThan(0);
+    expect(result.queryByText('0 tok')).toBeNull();
+    expect(result.queryAllByText('$0.00')).toHaveLength(1);
+  });
+
+  it('offers "Check again", not "Try again", for a successful empty rollup', async () => {
+    givenApi({ fetchActivity: [] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('No activity in the last 30 days')).toBeTruthy());
+    // The remedy for an empty window is time, not a retry — a successful
+    // measurement must not be framed as a failure. The press still re-reads,
+    // for the day boundary / server lag case.
+    expect(result.getByText('Check again')).toBeTruthy();
+    expect(result.queryByText('Try again')).toBeNull();
+
+    const fetchActivity = mockedOpenrouter.fetchActivity as unknown as jest.Mock;
+    const callsBefore = fetchActivity.mock.calls.length;
+    await fireEvent.press(result.getByText('Check again'));
+    await waitFor(() => expect(fetchActivity.mock.calls.length).toBeGreaterThan(callsBefore));
   });
 
   it('does not print a confident "0 reasoning" when reasoning was never reported', async () => {

@@ -14,8 +14,20 @@ let expected: string | null = null;
 let deadline = 0;
 let timer: ReturnType<typeof setTimeout> | null = null;
 
+/**
+ * Monotonic registration generation. Bumped by every `rememberCopiedSecret`
+ * and every `resetClipboardSecretRegistry`, so a failed clear can tell
+ * whether the registration it captured is still the live one. An
+ * `expected === null` check alone is not enough: a newer registration could
+ * land during the await *and itself be cleared/reset* before the failure
+ * surfaces, leaving `expected` null again — restoring the stale secret then
+ * would resurrect a superseded registration over an empty slot.
+ */
+let generation = 0;
+
 async function clearIfStillExpected(): Promise<boolean> {
   if (expected === null) return true;
+  const myGeneration = generation;
   const want = expected;
   const savedDeadline = deadline;
   const savedTimer = timer;
@@ -31,6 +43,13 @@ async function clearIfStillExpected(): Promise<boolean> {
     await Clipboard.setStringAsync('');
     return true;
   } catch {
+    // A newer registration (or a reset) landed while the read/write was in
+    // flight: that registration now owns the slot, its deadline and its
+    // timer. Restoring the captured secret here would silently overwrite it
+    // — the newer secret would never auto-clear, and a wipe comparing
+    // against the stale value would report "cleared" while the newer secret
+    // is still pasteable. Leave the live registration completely untouched.
+    if (generation !== myGeneration) return false;
     // Transient read/write failure: restore the registration so a later
     // wipe/foreground sweep can retry, instead of permanently disarming.
     // Re-arm the timer only while the deadline is still in the future, so a
@@ -55,6 +74,7 @@ function stripWhitespace(value: string): string {
 }
 
 export function rememberCopiedSecret(secret: string): void {
+  generation += 1;
   expected = secret;
   deadline = Date.now() + CLIPBOARD_SECRET_CLEAR_MS;
   if (timer) clearTimeout(timer);
@@ -77,6 +97,7 @@ export async function clearIfExpired(): Promise<boolean> {
 
 /** Test seam: drop registration without touching the clipboard. */
 export function resetClipboardSecretRegistry(): void {
+  generation += 1;
   expected = null;
   deadline = 0;
   if (timer) {

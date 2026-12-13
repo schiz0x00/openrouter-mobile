@@ -265,7 +265,9 @@ describe('copy actions in the header', () => {
       expect(spy).toHaveBeenCalledWith(
         'Debug summary copied — the clipboard clears automatically in about a minute'
       );
-      await waitFor(() => expect(result.getByLabelText('Debug summary copied')).toBeTruthy());
+      await waitFor(() =>
+        expect(result.getByLabelText('Copy debug summary. Debug summary copied')).toBeTruthy()
+      );
     } finally {
       spy.mockRestore();
     }
@@ -374,7 +376,7 @@ describe('copy failures are honest', () => {
       await waitFor(() =>
         expect(spy).toHaveBeenCalledWith('Copy failed — the clipboard refused the copy')
       );
-      expect(result.queryByLabelText('Debug summary copied')).toBeNull();
+      expect(result.queryByLabelText('Copy debug summary. Debug summary copied')).toBeNull();
       expect(spy).not.toHaveBeenCalledWith(
         'Debug summary copied — the clipboard clears automatically in about a minute'
       );

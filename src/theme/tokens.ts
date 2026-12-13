@@ -129,7 +129,14 @@ export interface ChartColors {
   plane: string;
   /** Horizontal gridlines. */
   gridline: string;
-  /** The zero line / the plot's bottom edge. One step stronger than a gridline. */
+  /**
+   * The zero line / the plot's bottom edge. One step stronger than a gridline —
+   * and, unlike a gridline, held to the 3:1 non-text floor against every ground
+   * a chart can sit on (`plane`, `colors.surface`, `chart.surface`), because it
+   * is the rule every other value is judged against. Still below `axisLabel`
+   * ink, so the hierarchy gridline < baseline < axis < data survives. The
+   * donut's unfilled track reuses this ink for the same reason.
+   */
   baseline: string;
   /** Axis tick label ink. */
   axisLabel: string;
@@ -533,12 +540,23 @@ const lightColors: ThemeColors = {
  * across into the UI palette for it. `surface` is the one value with no current
  * reader: it is the inset well a screen paints *around* a chart, and shipping a
  * chart without a well painted is a layout decision, not a token decision.
+ *
+ * The baseline is the one deliberate exception to the quiet chart furniture:
+ * it alone is pinned at >= 3:1 against `plane`, `colors.surface` and
+ * `chart.surface` (see `tokens.test.ts`), because on the low-end target in
+ * sunlight a 1.4–1.6:1 zero line is effectively invisible — and it is the
+ * floor every bar is judged against. The gridline deliberately stays quiet:
+ * each one is labelled, and four 3:1 ruled lines would compete with the data
+ * line. Both baseline values stay below `axisLabel` contrast on the same
+ * grounds, so gridline < baseline < axis < data survives.
  */
 const darkChart: ChartColors = {
   surface: '#0B1114',
   plane: '#03080A',
   gridline: '#162126',
-  baseline: '#2A363C',
+  // 3.78:1 on `plane`, 3.67:1 on `colors.surface`, 3.57:1 on `chart.surface`
+  // (was #2A363C: 1.62:1 on `plane`).
+  baseline: '#5C6E75',
   axisLabel: '#788186',
   crosshair: '#DFE1E2',
   crosshairOpacity: 0.4,
@@ -548,7 +566,9 @@ const lightChart: ChartColors = {
   surface: '#FFFFFF',
   plane: '#FCFCFE',
   gridline: '#ECECEF',
-  baseline: '#D4D4D8',
+  // 3.17:1 on `plane`, 3.25:1 on `chart.surface`/`colors.surface` (white)
+  // (was #D4D4D8: 1.44:1 on `plane`).
+  baseline: '#8E8E96',
   axisLabel: '#6B7280',
   crosshair: '#09090B',
   crosshairOpacity: 0.24,

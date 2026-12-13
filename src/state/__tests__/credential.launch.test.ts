@@ -33,6 +33,8 @@ function stubKeyRoute() {
               ok: true,
               status: 200,
               headers: { get: () => null },
+              body: null,
+              text: async () => JSON.stringify(body),
               json: async () => body,
             }),
           rejectWith401: () =>
@@ -40,6 +42,8 @@ function stubKeyRoute() {
               ok: false,
               status: 401,
               headers: { get: () => null },
+              body: null,
+              text: async () => JSON.stringify({ error: { message: 'No auth' } }),
               json: async () => ({ error: { message: 'No auth' } }),
             }),
         });

@@ -22,8 +22,13 @@ const numeric = z
   .union([z.number(), z.string()])
   .nullish()
   .transform((v) => {
-    if (v === null || v === undefined || v === '') return null;
-    const n = typeof v === 'number' ? v : Number(v);
+    // Trim first, mirroring `readNumber` in `lib/analytics/rows.ts`:
+    // `Number(' ')` is a finite 0, so a whitespace-only cell would otherwise
+    // coerce to a confident zero instead of unavailable (null). Genuine
+    // padded values stay valid (' 1.25 ' → 1.25, ' 0 ' → 0).
+    const s = typeof v === 'string' ? v.trim() : v;
+    if (s === null || s === undefined || s === '') return null;
+    const n = typeof s === 'number' ? s : Number(s);
     return Number.isFinite(n) ? n : null;
   });
 
@@ -37,8 +42,12 @@ const numeric = z
  * one failure the "unavailable is not zero" rule exists to prevent.
  */
 const numericRequired = z.union([z.number(), z.string()]).transform((v, ctx) => {
-  const n = typeof v === 'number' ? v : Number(v);
-  if (!Number.isFinite(n)) {
+  // Trim first (see `numeric`): a blank/whitespace-only string is a parse
+  // failure here, not a 0, and `Number(s)` below reads the trimmed value so
+  // padded numbers like ' 1.25 ' still parse.
+  const s = typeof v === 'string' ? v.trim() : v;
+  const n = typeof s === 'number' ? s : Number(s);
+  if (s === '' || !Number.isFinite(n)) {
     ctx.addIssue({ code: 'custom', message: 'Expected a number' });
     return z.NEVER;
   }
@@ -333,8 +342,11 @@ const priceString = z
   .union([z.string(), z.number()])
   .nullish()
   .transform((v) => {
-    if (v === null || v === undefined || v === '') return null;
-    const n = typeof v === 'number' ? v : Number(v);
+    // Trim first (see `numeric`): a whitespace-only price is *unpriced*
+    // (null), not a $0 price; padded prices like ' 1.25 ' still parse.
+    const s = typeof v === 'string' ? v.trim() : v;
+    if (s === null || s === undefined || s === '') return null;
+    const n = typeof s === 'number' ? s : Number(s);
     if (!Number.isFinite(n) || n < 0) return null;
     return n;
   });

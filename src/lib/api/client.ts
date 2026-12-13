@@ -109,7 +109,7 @@ const BASE_BACKOFF_MS = 400;
  * `JSON.parse` (peak buffering is not bounded on that path — the deadline
  * still bounds time). Overflow is a `parse` failure.
  */
-const MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
+export const MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
 /** Jitter so a burst of parallel queries does not retry in lockstep. */
 const jitter = (ms: number) => ms * (0.7 + Math.random() * 0.6);
 
@@ -215,7 +215,7 @@ function cancelled(): ApiError {
   return new ApiError({ kind: 'cancelled', message: 'The request was cancelled.' });
 }
 
-function bodyTooLarge(): ApiError {
+export function bodyTooLarge(): ApiError {
   return new ApiError({
     kind: 'parse',
     message: 'OpenRouter returned a response this app could not read.',
@@ -223,7 +223,16 @@ function bodyTooLarge(): ApiError {
   });
 }
 
-async function parseBody(response: Response): Promise<unknown> {
+/**
+ * Reads a response body under the {@link MAX_RESPONSE_BODY_BYTES} cap and
+ * best-effort parses it as JSON. Exported so `probeKey` (`state/credential.ts`)
+ * — which deliberately bypasses this client so a candidate key is verified
+ * before it reaches the vault — shares the same bounded reader instead of a
+ * bare `response.json()` that buffers an unbounded body on the pre-auth path.
+ * Overflow throws {@link bodyTooLarge} (a `parse` failure); a non-JSON body
+ * returns `{ __raw }` truncated, exactly as `attempt` sees it.
+ */
+export async function parseBody(response: Response): Promise<unknown> {
   let text: string;
   const reader = (response.body as ReadableStream<unknown> | null)?.getReader?.();
   if (reader) {
@@ -531,11 +540,7 @@ export async function attempt(
     // when a reader exists, post-read length check on the text() fallback).
     const contentLength = Number(response.headers.get('content-length'));
     if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BODY_BYTES) {
-      throw new ApiError({
-        kind: 'parse',
-        message: 'OpenRouter returned a response this app could not read.',
-        remedy: 'This usually means the API changed. Update the app.',
-      });
+      throw bodyTooLarge();
     }
     // **Inside the deadline, deliberately.** Clearing the timer before this read
     // meant the per-attempt deadline only ever covered the response *headers*:

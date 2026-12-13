@@ -374,16 +374,15 @@ function nonNegative(value: number | null | undefined): number | null {
 }
 
 /**
- * Uptime is returned inconsistently across the endpoint payload — sometimes a
- * 0..1 fraction, sometimes a 0..100 percentage. Values at or below 1 are read
- * as a fraction, which is the only reading under which a lone `1` means "100%
- * up" rather than "1% up". `null` — not `0` — is OpenRouter's "not measured"
- * sentinel: verified live, unmeasured providers send `uptime_last_30m: null`.
+ * Uptime is always a percent on the wire (`successful/(successful+error)*100`):
+ * every window reads `n/100`, clamped to 0..1. Reading values <=1 as fractions
+ * per-window made a near-total outage (30m=0.99%) render as 99% up. `null` —
+ * not `0` — is OpenRouter's "not measured" sentinel.
  */
 function normalizeUptime(value: number | null | undefined): number | null {
   const n = nonNegative(value);
   if (n === null) return null;
-  return n <= 1 ? n : n / 100;
+  return Math.min(1, n / 100);
 }
 
 function toProviderRow(endpoint: ModelEndpoint, index: number): ProviderRow {
@@ -1031,7 +1030,7 @@ function CopyableText({
     <Pressable
       onPress={copy}
       accessibilityRole="button"
-      accessibilityLabel={copied ? 'Copied' : accessibilityLabel}
+      accessibilityLabel={copied ? `${accessibilityLabel}. Copied` : accessibilityLabel}
       accessibilityHint="Copies this identifier"
       style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
         styles.copyable,
@@ -1284,7 +1283,7 @@ function ProviderCard({
           // always be readable — and copyable, since it is what goes in a
           // request. Not folded into `meta`, which is mostly
           // latency/quantization.
-          <View style={{ marginLeft: 32 + theme.spacing.md }}>
+          <View style={{ marginStart: 32 + theme.spacing.md }}>
             <CopyableText
               value={provider.tag}
               tone="tertiary"

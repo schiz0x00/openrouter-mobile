@@ -34,6 +34,7 @@ import { useProviderIcons } from '../../../hooks/queries';
 import {
   givenApi,
   givenApiFailure,
+  mockedOpenrouter,
   renderScreen,
   resetApi,
   waitFor,
@@ -126,7 +127,7 @@ describe('a catalog that answered with nothing', () => {
     // Zero *is* a real answer, so the count line is allowed to state it.
     expect(result.getByText(/0 models in the catalog/)).toBeTruthy();
     expect(result.queryByText(/No models match/)).toBeNull();
-    expect(result.queryByText('Clear search')).toBeNull();
+    expect(result.queryByText('Clear search and filters')).toBeNull();
   });
 });
 
@@ -143,7 +144,7 @@ describe('a search that matched nothing', () => {
 
     // Clearing the search brings the catalog back rather than leaving the
     // empty state up: the fix the empty state offers has to work.
-    await fireEvent.press(result.getByText('Clear search'));
+    await fireEvent.press(result.getByText('Clear search and filters'));
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
   });
 });
@@ -411,5 +412,25 @@ describe('wide-screen width cap', () => {
     expect(pinned.maxWidth).toBe(640);
     expect(pinned.width).toBe('100%');
     expect(pinned.alignSelf).toBe('center');
+  });
+});
+
+describe('web refresh on the scroll={false} branch (item 18)', () => {
+  const originalOS = Platform.OS;
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('renders the Screen web Refresh button on web and pressing it refetches', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    (mockedOpenrouter.fetchModels as jest.Mock).mockClear();
+
+    await fireEvent.press(result.getByTestId('screen-web-refresh'));
+
+    await waitFor(() => expect(mockedOpenrouter.fetchModels).toHaveBeenCalled());
   });
 });

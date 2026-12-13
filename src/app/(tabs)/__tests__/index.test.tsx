@@ -26,15 +26,15 @@
 
 import { act, fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Linking, StyleSheet } from 'react-native';
 
 import OverviewScreen from '@/app/(tabs)/index';
 import { ApiError } from '@/lib/api/errors';
 import { buildTimeRange, formatPointRangeLabel, toApiTimestamp } from '@/lib/format/dates';
-import { formatTokens } from '@/lib/format/numbers';
 import { queryKeys } from '@/hooks/queryKeys';
 import { useAnalyticsRangeStore } from '@/state/analyticsRange';
+import { saveCredential } from '@/lib/storage/vault';
 import {
   givenApi,
   mockedOpenrouter,
@@ -412,11 +412,11 @@ describe('zero-spend demotion', () => {
 
     await waitFor(() => expect(screen.getByText('All requests free in this window')).toBeTruthy());
     // Tokens take the display slot the $0.00 chart total used to occupy.
-    expect(screen.getAllByText(formatTokens(5_110_000_000)).length).toBeGreaterThan(0);
+    expect(screen.getAllByText('5.11B').length).toBeGreaterThan(0);
     expect(screen.queryByText('$0.00 total')).toBeNull();
     // The ranking re-values onto tokens instead of a $0.00 / 0% wall.
     expect(screen.getByText('Ranked by tokens — no spend in this window')).toBeTruthy();
-    expect(screen.getAllByText(formatTokens(3_000_000_000)).length).toBeGreaterThan(0);
+    expect(screen.getAllByText('3B').length).toBeGreaterThan(0);
     expect(screen.getByText(/claude-sonnet/)).toBeTruthy();
   });
 });
@@ -435,7 +435,7 @@ describe('a regular key sees its own limits and exactly one gate', () => {
     expect(screen.getByText('25%')).toBeTruthy();
     // ...and the missing capabilities are named by exactly one gate.
     expect(screen.getAllByText('Create a management key')).toHaveLength(1);
-    expect(screen.getAllByText('Paste a different key')).toHaveLength(1);
+    expect(screen.getAllByText('Paste a Management key')).toHaveLength(1);
     // The combined gate lists BOTH missing capabilities — balance and
     // analytics — not just the first one the ternary happened to pick.
     expect(screen.getByText('Account balance and history need a Management key')).toBeTruthy();
@@ -614,7 +614,7 @@ describe('the connect prompt offers a way to connect', () => {
   it('opens the connect screen from the disconnected state', async () => {
     await renderScreen(<OverviewScreen />, { tier: null });
 
-    const action = await waitFor(() => screen.getByText('Connect an API key'));
+    const action = await waitFor(() => screen.getByText('Connect a key'));
     await fireEvent.press(action);
 
     expect(routerMock.push).toHaveBeenCalledWith('/connect');
@@ -682,5 +682,49 @@ describe('overview pull-to-refresh gating and remedies', () => {
 
     refreshControlOf()?.props.onRefresh?.();
     await waitFor(() => expect(mockedOpenrouter.fetchCredits).toHaveBeenCalled());
+  });
+
+  it('releases the pull latch while offline, then refetches again after reconnect', async () => {
+    routeAnalytics({});
+    // Seed the vault and stub the probe fetch to fail as a transport error:
+    // without a secret `verify()` settles the store to disconnected and the
+    // screen leaves the branch under test, and a bare fetch rejection is
+    // what a real offline probe looks like (non-auth, so the credential —
+    // and its data — stay on screen).
+    await saveCredential('sk-or-v1-test-secret', {
+      label: 'sk-or-v1-test…test',
+      tier: 'management',
+      userId: 'user_1',
+    });
+    const originalFetch = globalThis.fetch;
+    (globalThis as { fetch: unknown }).fetch = jest.fn(async () => {
+      throw new TypeError('Network request failed');
+    });
+    try {
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() => expect(screen.getByText('Left')).toBeTruthy());
+
+      // Offline, the observer refetches pause and their promises never settle;
+      // the latch must still release (`settleOrPaused`) instead of wedging the
+      // spinner — and the re-entry guard — for the rest of the session.
+      onlineManager.setOnline(false);
+      try {
+        refreshControlOf()?.props.onRefresh?.();
+        await waitFor(() => expect(refreshControlOf()?.props.refreshing).toBe(false));
+      } finally {
+        onlineManager.setOnline(true);
+      }
+
+      // Paused queries resume on reconnect; let that settle, then prove a
+      // fresh pull acts (the latch really was released, not just the spinner).
+      await waitFor(() => expect(mockedOpenrouter.fetchCredits).toHaveBeenCalled());
+      await act(async () => {});
+      (mockedOpenrouter.fetchCredits as jest.Mock).mockClear();
+
+      refreshControlOf()?.props.onRefresh?.();
+      await waitFor(() => expect(mockedOpenrouter.fetchCredits).toHaveBeenCalled());
+    } finally {
+      (globalThis as { fetch: unknown }).fetch = originalFetch;
+    }
   });
 });

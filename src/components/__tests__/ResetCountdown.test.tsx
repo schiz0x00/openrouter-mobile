@@ -7,6 +7,7 @@
 
 import { act, render, screen } from '@testing-library/react-native';
 import React from 'react';
+import { AppState } from 'react-native';
 
 import { ResetCountdown } from '../ResetCountdown';
 import { ThemeProvider } from '../../theme/ThemeProvider';
@@ -67,5 +68,40 @@ describe('ResetCountdown focus pausing', () => {
       jest.advanceTimersByTime(TWO_HOURS_MS);
     });
     expect(screen.getByText('Resets in 10h')).toBeTruthy();
+  });
+
+  it('does not tick while the app is backgrounded, even when focused, and snaps on foreground', async () => {
+    // Navigation focus is unchanged by backgrounding, so the app-active gate
+    // is the half of the pause contract this pins: a focused countdown must
+    // still go quiet when the app itself is not on screen. Kept last in the
+    // suite because it replaces `AppState.addEventListener` wholesale.
+    const listeners: ((state: string) => void)[] = [];
+    const spy = jest.spyOn(AppState, 'addEventListener').mockImplementation(((
+      _type: string,
+      cb: (s: string) => void
+    ) => {
+      listeners.push(cb);
+      return { remove: jest.fn() };
+    }) as never);
+    const originalState = AppState.currentState;
+    (AppState as { currentState: string | null }).currentState = 'background';
+    try {
+      await render(tree());
+      expect(screen.getByText('Resets in 12h')).toBeTruthy();
+
+      await act(async () => {
+        jest.advanceTimersByTime(TWO_HOURS_MS);
+      });
+      expect(screen.getByText('Resets in 12h')).toBeTruthy();
+
+      (AppState as { currentState: string | null }).currentState = 'active';
+      await act(async () => {
+        for (const listener of listeners) listener('active');
+      });
+      expect(screen.getByText('Resets in 10h')).toBeTruthy();
+    } finally {
+      (AppState as { currentState: string | null }).currentState = originalState as string | null;
+      spy.mockRestore();
+    }
   });
 });

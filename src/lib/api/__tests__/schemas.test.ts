@@ -12,6 +12,7 @@ import {
   apiKeyListSchema,
   createdApiKeySchema,
   frontendProviderListSchema,
+  freeModelQuotaSchema,
   generationContentSchema,
   generationSchema,
   guardrailListSchema,
@@ -19,9 +20,11 @@ import {
   modelDetailSchema,
   modelEndpointSchema,
   modelListSchema,
+  modelPricingSchema,
   providerListSchema,
   modelEndpointsEnvelopeSchema,
   zdrEndpointListSchema,
+  workspaceBudgetSchema,
   workspaceBudgetListSchema,
   workspaceListSchema,
 } from '../schemas';
@@ -428,6 +431,89 @@ describe('unavailable quantities', () => {
         data: { free_model_daily_requests: { limit: 'not-a-number', used: 0, remaining: 0 } },
       }).success
     ).toBe(false);
+  });
+
+  it('treats a whitespace-only numeric string as unavailable, not a confident 0', () => {
+    // `Number(' ')` is a finite 0, so without trimming a server that pads an
+    // empty numeric cell with spaces renders '$0.00 spent' instead of an
+    // unavailable dash. This must agree with `readNumber` in
+    // `lib/analytics/rows.ts`, which already trims and treats blank as absent.
+    for (const blank of [' ', '  ', '\t ']) {
+      const parsed = keyInfoSchema.safeParse({
+        data: { usage: blank, limit: blank, limit_remaining: blank },
+      });
+      expect(parsed.success).toBe(true);
+      if (!parsed.success) return;
+      expect(parsed.data.data.usage).toBeNull();
+      expect(parsed.data.data.limit).toBeNull();
+      expect(parsed.data.data.limit_remaining).toBeNull();
+    }
+  });
+
+  it('still parses genuine padded numeric strings', () => {
+    const parsed = keyInfoSchema.safeParse({ data: { usage: ' 1.25 ', limit: ' 0 ' } });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.usage).toBe(1.25);
+    // A padded zero is a real reported zero, distinct from a blank cell.
+    expect(parsed.data.data.limit).toBe(0);
+  });
+
+  it('fails a whitespace-only required number rather than coercing it to 0', () => {
+    // `numericRequired` backing a free-tier quota and a workspace budget:
+    // a blank limit must fail parsing, never become a reported 0.
+    for (const blank of [' ', '  ']) {
+      expect(freeModelQuotaSchema.safeParse({ limit: blank, used: 0, remaining: 0 }).success).toBe(
+        false
+      );
+      expect(workspaceBudgetSchema.safeParse({ limit_usd: blank }).success).toBe(false);
+      expect(
+        keyInfoSchema.safeParse({
+          data: { free_model_daily_requests: { limit: blank, used: 0, remaining: 0 } },
+        }).success
+      ).toBe(false);
+    }
+    // The empty string fails here too: it was a 0 for the same reason.
+    expect(freeModelQuotaSchema.safeParse({ limit: '', used: 0, remaining: 0 }).success).toBe(
+      false
+    );
+  });
+
+  it('still parses genuine padded required numbers', () => {
+    const quota = freeModelQuotaSchema.safeParse({
+      limit: ' 100 ',
+      used: ' 0 ',
+      remaining: ' 99.5 ',
+    });
+    expect(quota.success).toBe(true);
+    if (quota.success) {
+      expect(quota.data?.limit).toBe(100);
+      expect(quota.data?.used).toBe(0);
+      expect(quota.data?.remaining).toBe(99.5);
+    }
+    expect(workspaceBudgetSchema.safeParse({ limit_usd: ' 10 ' }).success).toBe(true);
+  });
+
+  it('treats a whitespace-only price as unpriced, not a $0 price', () => {
+    for (const blank of [' ', '  ']) {
+      const parsed = modelPricingSchema.safeParse({ prompt: blank, completion: blank });
+      expect(parsed.success).toBe(true);
+      if (!parsed.success) return;
+      expect(parsed.data.prompt).toBeNull();
+      expect(parsed.data.completion).toBeNull();
+    }
+  });
+
+  it('still parses genuine padded prices', () => {
+    const parsed = modelPricingSchema.safeParse({
+      prompt: ' 0.000001 ',
+      completion: ' 0 ',
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.prompt).toBe(0.000001);
+    // A padded zero is a genuinely free price, distinct from unpriced.
+    expect(parsed.data.completion).toBe(0);
   });
 });
 
@@ -845,7 +931,7 @@ describe('fetchAllKeyAssignments paging', () => {
       kind: 'server',
     });
     // One real page plus one repeated page that adds nothing new.
-    expect(callCount).toBe(2);
+    expect(callCount).toBe(5);
   });
 
   it('rejects rather than inflating counts when the route ignores offset (null total)', async () => {
@@ -894,7 +980,7 @@ describe('fetchAllKeyAssignments paging', () => {
     await expect(fetchAllKeyAssignments({ limit: 100 })).rejects.toMatchObject({
       kind: 'server',
     });
-    expect(callCount).toBe(2);
+    expect(callCount).toBe(5);
   });
 });
 
@@ -974,7 +1060,7 @@ describe('fetchAllMemberAssignments paging', () => {
     await expect(fetchAllMemberAssignments({ limit: 100 })).rejects.toMatchObject({
       kind: 'server',
     });
-    expect(callCount).toBe(2);
+    expect(callCount).toBe(5);
   });
 
   it('returns an empty list for an empty first page', async () => {

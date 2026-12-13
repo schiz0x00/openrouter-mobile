@@ -26,7 +26,7 @@
 import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
-import { StyleSheet } from 'react-native';
+import { Platform, StyleSheet } from 'react-native';
 
 import MembersScreen, { memberName } from '../members';
 import { ApiError } from '../../lib/api/errors';
@@ -448,5 +448,58 @@ describe('retained empty roster and offline first load (items 24/25)', () => {
     } finally {
       onlineManager.setOnline(true);
     }
+  });
+});
+
+describe('load more paging', () => {
+  it('appends the next page deduped and drops the shortfall when the total is reached', async () => {
+    const page1 = [ALICE, BOB];
+    const page2 = [BOB, CAROL];
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 2 ? { data: page2, totalCount: 3 } : { data: page1, totalCount: 3 }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy());
+    expect(result.queryByText('Load more members')).toBeNull();
+    expect(result.queryByText(/Showing 2 of 3 members/)).toBeNull();
+  });
+
+  it('marks exhausted when a page returns no new members, with an error retry path', async () => {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 2
+          ? { data: [ALICE, BOB], totalCount: 40 }
+          : { data: [ALICE, BOB], totalCount: 40 }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned no further members.')).toBeTruthy()
+    );
+    expect(result.queryByText('Load more members')).toBeNull();
+  });
+});
+
+describe('web refresh on the scroll={false} branch (item 18)', () => {
+  const originalOS = Platform.OS;
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('renders the Screen web Refresh button on web and pressing it refetches', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenRoster([ALICE], 1);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy());
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockClear();
+
+    await fireEvent.press(result.getByTestId('screen-web-refresh'));
+
+    await waitFor(() => expect(mockedOpenrouter.fetchOrganizationMembers).toHaveBeenCalled());
   });
 });

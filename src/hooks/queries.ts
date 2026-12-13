@@ -243,6 +243,43 @@ function useRefetchOnTabReturn(
  * Exported and shared so the four delete mutations cannot each decide this
  * differently, and so the rule is testable on its own.
  */
+/**
+ * Resolve when `tasks` settle OR any cached query reports `fetchStatus: 'paused'`.
+ *
+ * While offline TanStack pauses observer refetches and their promises never
+ * settle until reconnect, so a spinner/latch awaiting them hangs forever.
+ * Checking synchronously covers starting offline (the pause dispatch is
+ * synchronous); the cache subscription covers going offline mid-flight.
+ * Genuinely-fetching queries still surface via derived `isFetching` terms.
+ */
+export async function settleOrPaused(
+  queryClient: ReturnType<typeof useQueryClient>,
+  tasks: Promise<unknown>[]
+): Promise<void> {
+  let unsubscribe: (() => void) | null = null;
+  let resolvePaused: (() => void) | null = null;
+  const pausedPromise = new Promise<void>((resolve) => {
+    resolvePaused = resolve;
+  });
+  const checkPaused = () => {
+    if (
+      queryClient
+        .getQueryCache()
+        .getAll()
+        .some((q) => q.state.fetchStatus === 'paused')
+    ) {
+      resolvePaused?.();
+    }
+  };
+  unsubscribe = queryClient.getQueryCache().subscribe(() => checkPaused());
+  checkPaused();
+  try {
+    await Promise.race([Promise.allSettled(tasks).then(() => undefined), pausedPromise]);
+  } finally {
+    unsubscribe?.();
+  }
+}
+
 export function deleteIsConverged(error: unknown): boolean {
   const apiError = error instanceof ApiError ? error : toApiError(error);
   return apiError.kind === 'not_found';
@@ -1342,6 +1379,15 @@ export function useWorkspaces(tier: CredentialTier | null, enabled = true) {
 
 export function useWorkspaceBudgets(tier: CredentialTier | null, workspaceId: string | null) {
   const epoch = useCredentialEpoch();
+  return useWorkspaceBudgetsWithEpoch(tier, workspaceId, epoch);
+}
+
+/** Budgets read with a screen-hoisted epoch, so each card does not subscribe to the credential store itself. */
+export function useWorkspaceBudgetsWithEpoch(
+  tier: CredentialTier | null,
+  workspaceId: string | null,
+  epoch: number
+) {
   return useQuery<WorkspaceBudget[], ApiError>({
     queryKey: ['workspaces', 'budgets', workspaceId ?? '', epoch],
     enabled: Boolean(workspaceId) && tier === 'management',

@@ -118,6 +118,23 @@ describe('the y-axis', () => {
     expect(result.getByText('peak $1.20')).toBeTruthy();
   });
 
+  it('draws the zero line in the baseline ink, never the gridline ink', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6, 0, 0, 0.9]);
+
+    const lines = hosts(result, 'RNSVGLine');
+    expect(lines.length).toBeGreaterThan(1);
+    // Last line is the baseline rule; every earlier line is a labelled
+    // gridline. The two inks must differ — the baseline is pinned at the 3:1
+    // non-text floor in `tokens.test.ts`, the gridline deliberately is not.
+    const gridlineStroke = lines[0]?.props.stroke;
+    const baselineStroke = lines[lines.length - 1]?.props.stroke;
+    expect(baselineStroke).toBeTruthy();
+    expect(baselineStroke).not.toEqual(gridlineStroke);
+    for (const line of lines.slice(0, -1)) {
+      expect(line.props.stroke).toEqual(gridlineStroke);
+    }
+  });
+
   it('labels a sub-cent domain with distinct ticks, never repeated `<$0.01` (charts#2)', async () => {
     const result = await renderChart([0.001, 0.004, 0.002, 0.003]);
 

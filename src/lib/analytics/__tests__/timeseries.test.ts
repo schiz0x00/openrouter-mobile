@@ -221,6 +221,43 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
     expect(series.weightedMean).toBeCloseTo(190, 5);
   });
 
+  it('does not dilute the weighted mean with buckets whose latency was never reported', () => {
+    const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
+    const series = buildTimeSeries(
+      [
+        { date__day: '2026-09-01T00:00:00.000Z', request_count: 1000 },
+        { date__day: '2026-09-02T00:00:00.000Z', avg_latency: 100, request_count: 1000 },
+      ],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(series.weightedMean).toBeCloseTo(100, 5);
+  });
+
+  it('skips unreported rows inside a mixed bucket but counts a reported zero', () => {
+    const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
+    const mixed = buildTimeSeries(
+      [
+        { date__day: '2026-09-01T00:00:00.000Z', request_count: 500 },
+        { date__day: '2026-09-01T00:00:00.000Z', avg_latency: 200, request_count: 500 },
+      ],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(mixed.weightedMean).toBeCloseTo(200, 5);
+    const zero = buildTimeSeries(
+      [{ date__day: '2026-09-01T00:00:00.000Z', avg_latency: 0, request_count: 10 }],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(zero.weightedMean).toBe(0);
+  });
+
+  it('exposes a window total including the trimmed partial bucket', () => {
+    const range = buildTimeRange('24h', NOW);
+    const series = buildTimeSeries(hourlyRows(range), { valueColumn: 'total_usage', range });
+    expect(series.trimmedPartialBucket).toBe(true);
+    expect(series.windowTotal).toBe(series.total + series.trimmedBucketValue);
+    expect(series.windowTotal).toBeGreaterThan(series.total);
+  });
+
   it('is null, not zero, when no weight was reported', () => {
     const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
     const series = buildTimeSeries([{ date__day: '2026-09-01T00:00:00.000Z', avg_latency: 250 }], {
@@ -364,6 +401,61 @@ describe('buildRanked: zero totals and deterministic order', () => {
     expect(ranked[1]?.share).toBeCloseTo(0.25, 10);
   });
 
+  it('aggregates duplicate dimension rows before ranking', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a', total_usage: 1, request_count: 10, tokens_prompt: 100 },
+        { model: 'a', total_usage: 2, request_count: 5, tokens_prompt: 50 },
+        { model: 'b', total_usage: 2, request_count: 99, tokens_prompt: 999 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked.map((i) => i.key)).toEqual(['a', 'b']);
+    expect(ranked[0]).toMatchObject({ value: 3, requestCount: 15, tokens: 150 });
+    expect(ranked[0]?.share).toBeCloseTo(0.6, 10);
+  });
+
+  it('applies the tie-break on aggregated values', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a', total_usage: 0, request_count: 1, tokens_prompt: 10 },
+        { model: 'a', total_usage: 0, request_count: 1, tokens_prompt: 10 },
+        { model: 'b', total_usage: 0, request_count: 50, tokens_prompt: 15 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage', tieBreak: 'tokens' }
+    );
+    expect(ranked.map((i) => i.key)).toEqual(['a', 'b']);
+    expect(ranked[0]?.tokens).toBe(20);
+  });
+
+  it('folds an aggregated tail into the collapse bucket and collapses missing dimensions to unknown', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a', total_usage: 10, request_count: 1, tokens_prompt: 1 },
+        { model: 'b', total_usage: 1, request_count: 1, tokens_prompt: 1 },
+        { model: 'b', total_usage: 1, request_count: 1, tokens_prompt: 1 },
+        { total_usage: 1, request_count: 1, tokens_prompt: 1 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage', limit: 1 }
+    );
+    const other = ranked.find((i) => i.key === '__other__');
+    expect(other?.value).toBe(3);
+  });
+
+  it('keeps the first row label for an aggregated key, even when it is Unknown', () => {
+    const ranked = buildRanked(
+      [
+        { total_usage: 1, request_count: 1, tokens_prompt: 1 },
+        { name: 'Labelled', total_usage: 2, request_count: 1, tokens_prompt: 1 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0]?.key).toBe('unknown');
+    expect(ranked[0]?.label).toBe('Unknown');
+    expect(ranked[0]?.value).toBe(3);
+  });
+
   it('takes a reported zero token column over its alias, not the alias value', () => {
     // The `||` fallthrough: tokens_prompt 0 fell through to a stale
     // prompt_tokens of 500. A reported zero is a measurement.
@@ -379,6 +471,9 @@ describe('trendDirection with a negative first half', () => {
   const seriesOf = (values: number[]): Series => ({
     points: values.map((v, i) => ({ t: i * DAY_MS, v })),
     total: values.reduce((s, v) => s + v, 0),
+    windowTotal: values.reduce((s, v) => s + v, 0),
+    trimmedBucketValue: 0,
+    trimmedPartialBucket: false,
     peak: Math.max(0, ...values),
     trough: values.length ? Math.min(...values) : 0,
     hasNonZero: values.some((v) => v !== 0),

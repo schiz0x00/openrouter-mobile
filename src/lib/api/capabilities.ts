@@ -228,6 +228,6 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
 export const MANAGEMENT_REQUIRED_STATE = {
   actions: {
     createManagementKey: 'Create a management key',
-    pasteDifferentKey: 'Paste a different key',
+    pasteDifferentKey: 'Paste a Management key',
   },
 } as const;

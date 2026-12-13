@@ -734,7 +734,10 @@ export default function KeyDetailScreen() {
           <Segmented
             options={CAP_MODE_OPTIONS}
             value={capMode}
-            onChange={setCapMode}
+            onChange={(next) => {
+              setCapMode(next);
+              if (next === 'uncapped') announce('Warning: This key can spend the entire balance');
+            }}
             accessibilityLabel="Spend cap"
           />
           {capMode === 'uncapped' ? (
@@ -864,6 +867,9 @@ export default function KeyDetailScreen() {
             title="Expiry"
             value={apiKey.expires_at ? formatTimestamp(apiKey.expires_at) : 'No expiry'}
             valueTone={expiry === 'expired' || expiry === 'soon' ? 'warning' : 'secondary'}
+            detail={
+              expiry === 'expired' ? 'Expired' : expiry === 'soon' ? 'Expiring soon' : undefined
+            }
           />
           <ListRow
             title="Include BYOK spend in this cap"

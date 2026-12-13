@@ -292,7 +292,7 @@ function encodeModelId(modelId: string): string {
     // Reject empty/dot segments: `..` would traverse out of /model (WHATWG
     // parsers treat %2E%2E as a dot segment too, so escaping does not help).
     if (part === '' || part === '.' || part === '..') {
-      throw new Error(`Invalid model id segment in ${JSON.stringify(modelId)}`);
+      throw new ApiError({ kind: 'bad_request', message: 'That model id is not valid.' });
     }
   }
   return parts.map((part) => encodeURIComponent(part)).join('/');
@@ -647,6 +647,94 @@ export async function fetchOrganizationMembers(
   return { data: res.data, totalCount: res.total_count };
 }
 
+/** Bounded-parallel page collector: speculates offsets from a full first page's totalCount (batches of 4), falling back to the sequential walk on any anomaly. */
+async function collectAllPages<T>(opts: {
+  pageSize: number;
+  maxPages: number;
+  identityOf: (row: T, fallbackIndex: number) => string;
+  fetchPage: (offset: number) => Promise<{ data: T[]; totalCount: number | null }>;
+  noProgressMessage: string;
+  overflowMessage: string;
+}): Promise<{ data: T[]; totalCount: number | null }> {
+  const { pageSize, maxPages, identityOf, fetchPage } = opts;
+  const noProgress = () =>
+    new ApiError({ kind: 'server', message: opts.noProgressMessage, remedy: 'Try again.' });
+  const overflow = () =>
+    new ApiError({ kind: 'server', message: opts.overflowMessage, remedy: 'Try again.' });
+
+  const sequentialFrom = async (first?: {
+    data: T[];
+    totalCount: number | null;
+  }): Promise<{ data: T[]; totalCount: number | null }> => {
+    const data: T[] = [];
+    const seen = new Set<string>();
+    let totalCount: number | null = null;
+    let complete = false;
+    let pendingFirst = first;
+    for (let page = 0; page < maxPages; page++) {
+      const res = pendingFirst ?? (await fetchPage(data.length));
+      pendingFirst = undefined;
+      totalCount = res.totalCount;
+      let added = 0;
+      for (const row of res.data) {
+        const identity = identityOf(row, data.length);
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+        data.push(row);
+        added += 1;
+      }
+      if (res.data.length > 0 && added === 0) throw noProgress();
+      if (res.data.length === 0) {
+        complete = true;
+        break;
+      }
+      if (totalCount !== null ? data.length >= totalCount : res.data.length < pageSize) {
+        complete = true;
+        break;
+      }
+    }
+    if (!complete) throw overflow();
+    return { data, totalCount };
+  };
+
+  const first = await fetchPage(0);
+  // Only speculate when the server proved it honours `limit` (full page) and reported a total.
+  if (first.totalCount === null || first.data.length < pageSize) {
+    return sequentialFrom(first);
+  }
+  const total = first.totalCount;
+  const pageCount = Math.ceil(total / pageSize);
+  if (pageCount > maxPages) throw overflow();
+  if (pageCount <= 1) return sequentialFrom(first);
+  const pages: { data: T[]; totalCount: number | null }[] = [first];
+  const offsets: number[] = [];
+  for (let i = 1; i < pageCount; i++) offsets.push(i * pageSize);
+  for (let start = 0; start < offsets.length; start += 4) {
+    const batch = offsets.slice(start, start + 4);
+    const results = await Promise.all(batch.map((offset) => fetchPage(offset)));
+    for (const res of results) pages.push(res);
+  }
+  let anomaly = false;
+  for (let i = 0; i < pages.length; i++) {
+    const pg = pages[i]!;
+    if (pg.totalCount !== total) anomaly = true;
+    if (i < pages.length - 1 && pg.data.length !== pageSize) anomaly = true;
+  }
+  if (anomaly) return sequentialFrom();
+  const data: T[] = [];
+  const seen = new Set<string>();
+  for (const pg of pages) {
+    for (const row of pg.data) {
+      const identity = identityOf(row, data.length);
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      data.push(row);
+    }
+  }
+  if (data.length < total) return sequentialFrom();
+  return { data, totalCount: total };
+}
+
 /**
  * Every organization member, paging to completion (deduped by member id).
  * Used picker-scoped by the guardrail assignment picker, where a first-page
@@ -657,44 +745,15 @@ export async function fetchOrganizationMembers(
 export async function fetchAllOrganizationMembers(
   signal?: AbortSignal
 ): Promise<{ data: OrganizationMember[]; totalCount: number | null }> {
-  const PAGE_SIZE = 100;
-  const MAX_PAGES = 100;
-  const data: OrganizationMember[] = [];
-  const seen = new Set<string>();
-  let totalCount: number | null = null;
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const res = await fetchOrganizationMembers({ offset: data.length, limit: PAGE_SIZE }, signal);
-    totalCount = res.totalCount;
-    let added = 0;
-    for (const row of res.data) {
-      const identity = row.id ?? `__noid_${data.length}`;
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-      data.push(row);
-      added += 1;
-    }
-    if (res.data.length > 0 && added === 0) {
-      throw new ApiError({
-        kind: 'server',
-        message: 'The member list did not page consistently, so the full roster is unavailable.',
-        remedy: 'Try again.',
-      });
-    }
-    if (res.data.length === 0) break;
-    if (totalCount !== null) {
-      if (data.length >= totalCount) break;
-    } else if (res.data.length < PAGE_SIZE) {
-      break;
-    }
-    if (page === MAX_PAGES - 1) {
-      throw new ApiError({
-        kind: 'server',
-        message: 'The member list has more entries than one read can page through.',
-        remedy: 'Try again.',
-      });
-    }
-  }
-  return { data, totalCount };
+  return collectAllPages<OrganizationMember>({
+    pageSize: 100,
+    maxPages: 100,
+    identityOf: (row, i) => row.id ?? `__noid_${i}`,
+    fetchPage: (offset) => fetchOrganizationMembers({ offset, limit: 100 }, signal),
+    noProgressMessage:
+      'The member list did not page consistently, so the full roster is unavailable.',
+    overflowMessage: 'The member list has more entries than one read can page through.',
+  });
 }
 
 /* ------------------------------------------------------------------ byok -- */
@@ -809,9 +868,17 @@ export async function deleteByokCredential(id: string, signal?: AbortSignal): Pr
  * whether the workspace list was complete.
  */
 export async function fetchWorkspaces(
+  params: { offset?: number; limit?: number } | AbortSignal = {},
   signal?: AbortSignal
 ): Promise<{ data: Workspace[]; totalCount: number | null }> {
-  const res = await requestTyped({ path: '/workspaces', signal }, workspaceListSchema);
+  const isSignal = (v: unknown): v is AbortSignal =>
+    typeof v === 'object' && v !== null && 'aborted' in v && 'addEventListener' in v;
+  const query = isSignal(params) ? {} : params;
+  const sig = isSignal(params) ? params : signal;
+  const res = await requestTyped(
+    { path: '/workspaces', query: { offset: query.offset, limit: query.limit }, signal: sig },
+    workspaceListSchema
+  );
   return { data: res.data ?? [], totalCount: res.total_count };
 }
 
@@ -1104,52 +1171,16 @@ async function collectAssignmentPages<T>(
   identityOf: (row: T) => string,
   fetchPage: (offset: number) => Promise<{ data: T[]; totalCount: number | null }>
 ): Promise<{ data: T[]; totalCount: number | null }> {
-  const data: T[] = [];
-  const seen = new Set<string>();
-  let totalCount: number | null = null;
-  let complete = false;
-  for (let page = 0; page < ASSIGNMENT_MAX_PAGES; page++) {
-    const res = await fetchPage(data.length);
-    totalCount = res.totalCount;
-    // Dedupe across pages: a route that ignores `offset` returns the first
-    // page repeatedly, and pushing it again inflates every downstream count
-    // (and, with a null total, walks the whole page cap before stopping).
-    let added = 0;
-    for (const row of res.data) {
-      const identity = identityOf(row);
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-      data.push(row);
-      added += 1;
-    }
-    if (res.data.length > 0 && added === 0) {
-      // No progress: the route is repeating itself. Returning what we have
-      // would present a first-page-only cut as exact counts, so fail the
-      // read and let the counts surface as unknown instead.
-      throw new ApiError({
-        kind: 'server',
-        message: 'The assignment list did not page consistently, so its counts are unavailable.',
-        remedy: 'Try again. If it persists, check assignments at openrouter.ai.',
-      });
-    }
-    if (totalCount !== null ? data.length >= totalCount : res.data.length < pageSize) {
-      complete = true;
-      break;
-    }
-    if (res.data.length === 0) {
-      complete = true;
-      break;
-    }
-  }
-  if (!complete) {
-    throw new ApiError({
-      kind: 'server',
-      message:
-        'The assignment list has more entries than one read can page through, so its counts are unavailable.',
-      remedy: 'Try again. If it persists, check assignments at openrouter.ai.',
-    });
-  }
-  return { data, totalCount };
+  return collectAllPages<T>({
+    pageSize,
+    maxPages: ASSIGNMENT_MAX_PAGES,
+    identityOf: (row) => identityOf(row),
+    fetchPage,
+    noProgressMessage:
+      'The assignment list did not page consistently, so its counts are unavailable.',
+    overflowMessage:
+      'The assignment list has more entries than one read can page through, so its counts are unavailable.',
+  });
 }
 
 /**

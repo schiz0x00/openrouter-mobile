@@ -15,6 +15,11 @@
  *   - series colours: graphical fills, >= 3:1 against the chart plane — and
  *     in light, where the slots were darkened for it, >= 4.5:1 there too.
  *     Labels are never set in a series colour, so 4.5 is not their floor.
+ *   - the chart baseline (the zero line, and the donut's track ink):
+ *     >= 3:1 against every ground a chart can sit on, strictly between the
+ *     gridline and the axis-label ink. The gridline itself stays below 3:1 on
+ *     purpose — each gridline is labelled, and four floor-clearing ruled lines
+ *     would compete with the data line.
  */
 
 import { Platform, StyleSheet } from 'react-native';
@@ -237,6 +242,42 @@ describe('series palette', () => {
   it('darkens the formerly failing light slots to clear 4.5:1 on the light plane', () => {
     for (const colour of lightTheme.series) {
       expect(contrast(colour, lightTheme.chart.plane)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+});
+
+describe('chart baseline and gridline', () => {
+  it('keeps the baseline at the 3:1 non-text floor on every chart ground', () => {
+    // The zero line is the floor every value is judged against, and the
+    // donut's unfilled track reuses this ink — so it is pinned against the
+    // plane, the UI surface and the chart's own surface, not the plane alone
+    // (in dark the chart surface is the lightest ground and under-pins it).
+    for (const theme of [darkTheme, lightTheme]) {
+      const grounds = [theme.chart.plane, theme.colors.surface, theme.chart.surface];
+      for (const ground of grounds) {
+        expect(contrast(theme.chart.baseline, ground)).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  it('keeps the hierarchy gridline < baseline < axis label on the same ground', () => {
+    for (const theme of [darkTheme, lightTheme]) {
+      const ground = theme.chart.plane;
+      const gridline = contrast(theme.chart.gridline, ground);
+      const baseline = contrast(theme.chart.baseline, ground);
+      const axisLabel = contrast(theme.chart.axisLabel, ground);
+      expect(baseline).toBeGreaterThan(gridline);
+      expect(baseline).toBeLessThan(axisLabel);
+    }
+  });
+
+  it('keeps the gridline below the floor on purpose', () => {
+    // Each gridline is drawn *and* labelled, so it never carries a value on
+    // its own; raising it to 3:1 would put four floor-clearing ruled lines in
+    // competition with the 2px data line. If this pin is ever revisited, the
+    // competing-lines argument is the thing to answer, not the number.
+    for (const theme of [darkTheme, lightTheme]) {
+      expect(contrast(theme.chart.gridline, theme.chart.plane)).toBeLessThan(3);
     }
   });
 });

@@ -231,6 +231,23 @@ export default function ConnectScreen() {
   // (the pattern is a local heuristic, not a proof), it just *looks* different
   // while the user decides — see the warning hint below.
   const canSubmit = trimmed.length > 0 && !busy;
+  const formatState: 'empty' | 'warning' | 'looks-valid' =
+    trimmed.length === 0 ? 'empty' : showWarning ? 'warning' : 'looks-valid';
+  const previousFormatStateRef = useRef(formatState);
+  useEffect(() => {
+    const previous = previousFormatStateRef.current;
+    if (formatState === previous) return;
+    previousFormatStateRef.current = formatState;
+    if (formatState === 'empty') return;
+    const timer = setTimeout(() => {
+      announce(
+        formatState === 'warning'
+          ? 'This does not look like an OpenRouter key. You can still try — OpenRouter has the final say.'
+          : 'Looks like an OpenRouter key. It will be verified before it is stored.'
+      );
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [formatState]);
 
   // Back/swipe guard for a half-entered secret or an in-flight connect
   // (item 40). Armed while there is something to lose; on success the secret
@@ -522,7 +539,7 @@ export default function ConnectScreen() {
             {!error.retryable ? (
               <View style={styles.retryRow}>
                 <Button
-                  label="Paste a different key"
+                  label="Clear the key and try another"
                   variant="secondary"
                   onPress={() => {
                     setError(null);
@@ -614,7 +631,9 @@ export default function ConnectScreen() {
  * `accentSubtle` pill whose label is `captionStrong` — the old micro-label
  * in chartreuse on a tinted wash was the deciding cue at 11pt and read as
  * decoration. The accent border marks whose guidance is on screen; it is
- * never the only cue, because the label itself announces the action.
+ * never the only cue: the accessible name carries `selected`, `recommended`
+ * and `currently showing this guidance`, so the persistent state is spoken
+ * even after the activation-time verdict announcement has passed.
  */
 function KeyTypeRow({
   tier,
@@ -642,8 +661,8 @@ function KeyTypeRow({
       }}
       disabled={disabled}
       accessibilityRole="button"
-      accessibilityState={{ disabled }}
-      accessibilityLabel={`I have a ${copy.title} — show what it unlocks`}
+      accessibilityState={{ disabled, selected: active }}
+      accessibilityLabel={`I have a ${copy.title} — show what it unlocks${recommended ? ', recommended' : ''}${active ? ', currently showing this guidance' : ''}`}
       accessibilityHint="Changes only the guidance above. OpenRouter decides the key type from the key you paste."
       style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
         {
@@ -665,7 +684,7 @@ function KeyTypeRow({
             size={20}
             tone={recommended ? 'accent' : 'secondary'}
           />
-          <Text variant="bodyStrong" style={{ marginLeft: theme.spacing.sm, flex: 1 }}>
+          <Text variant="bodyStrong" style={{ marginStart: theme.spacing.sm, flex: 1 }}>
             {copy.title}
           </Text>
           {recommended ? (

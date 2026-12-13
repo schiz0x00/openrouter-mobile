@@ -30,7 +30,10 @@ import * as openrouter from '../../lib/api/openrouter';
 import { useCredentialStore } from '../../state/credential';
 import {
   queryKeys,
+  settleOrPaused,
   useAssignKeys,
+  useAssignMembers,
+  useUnassignMembers,
   useDeleteGuardrail,
   useUpdateApiKey,
   useUpdateByokCredential,
@@ -351,5 +354,150 @@ describe('assignment counts invalidation', () => {
     expect(
       invalidateCallsWith(client, queryKeys.guardrailAssignments('management', 'gr_1', EPOCH_AFTER))
     ).toHaveLength(0);
+  });
+});
+
+describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', () => {
+  const membersKey = (epoch: number) =>
+    [...queryKeys.guardrailAssignments('management', 'gr_1', epoch), 'members'] as const;
+  const seedRow = {
+    id: 'as_1',
+    guardrail_id: 'gr_1',
+    user_id: 'user_1',
+    organization_id: 'org_1',
+    assigned_by: null,
+    created_at: null,
+  };
+
+  it('calls the member API and applies a deduped optimistic row with a shifted total', async () => {
+    const client = makeClient();
+    const pending = deferred<never>();
+    mockedOpenrouter.assignMembersToGuardrail.mockImplementation(() => pending.promise);
+    client.setQueryData(membersKey(EPOCH_BEFORE), { data: [seedRow], totalCount: 1 });
+
+    const { result } = await renderHook(() => useAssignMembers('management'), {
+      wrapper: wrapper(client),
+    });
+    let mutating!: Promise<unknown>;
+    await act(async () => {
+      mutating = result.current
+        .mutateAsync({ guardrailId: 'gr_1', ids: ['user_1', 'user_2'] })
+        .catch(() => undefined);
+    });
+    await flush();
+
+    expect(mockedOpenrouter.assignMembersToGuardrail).toHaveBeenCalledWith('gr_1', [
+      'user_1',
+      'user_2',
+    ]);
+    expect(mockedOpenrouter.assignKeysToGuardrail).not.toHaveBeenCalled();
+    expect(client.getQueryData(membersKey(EPOCH_BEFORE))).toEqual({
+      data: [
+        seedRow,
+        {
+          id: null,
+          guardrail_id: null,
+          user_id: 'user_2',
+          organization_id: null,
+          assigned_by: null,
+          created_at: null,
+        },
+      ],
+      totalCount: 2,
+    });
+
+    pending.resolve({} as never);
+    await act(async () => {
+      await mutating;
+    });
+  });
+
+  it('keeps a null total null', async () => {
+    const client = makeClient();
+    mockedOpenrouter.assignMembersToGuardrail.mockResolvedValue({} as never);
+    client.setQueryData(membersKey(EPOCH_BEFORE), { data: [], totalCount: null });
+    const { result } = await renderHook(() => useAssignMembers('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['user_9'] });
+    });
+    expect(client.getQueryData(membersKey(EPOCH_BEFORE))).toMatchObject({ totalCount: null });
+  });
+
+  it('restores the exact snapshot on rejection', async () => {
+    const client = makeClient();
+    const snapshot = { data: [seedRow], totalCount: 1 };
+    mockedOpenrouter.assignMembersToGuardrail.mockRejectedValue(new Error('boom'));
+    client.setQueryData(membersKey(EPOCH_BEFORE), snapshot);
+    const { result } = await renderHook(() => useAssignMembers('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await result.current
+        .mutateAsync({ guardrailId: 'gr_1', ids: ['user_2'] })
+        .catch(() => undefined);
+    });
+    await flush();
+    expect(client.getQueryData(membersKey(EPOCH_BEFORE))).toEqual(snapshot);
+  });
+
+  it('unassign removes by user_id and shifts the total down, invalidating on settle', async () => {
+    const client = makeClient();
+    const invalidateSpy = jest.spyOn(client, 'invalidateQueries');
+    mockedOpenrouter.unassignMembersFromGuardrail.mockResolvedValue({} as never);
+    client.setQueryData(membersKey(EPOCH_BEFORE), { data: [seedRow], totalCount: 3 });
+    const { result } = await renderHook(() => useUnassignMembers('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['user_1'] });
+    });
+    expect(mockedOpenrouter.unassignMembersFromGuardrail).toHaveBeenCalledWith('gr_1', ['user_1']);
+    expect(client.getQueryData(membersKey(EPOCH_BEFORE))).toEqual({ data: [], totalCount: 2 });
+    const calls = (key: readonly unknown[]) =>
+      invalidateSpy.mock.calls.filter(
+        (c) => JSON.stringify(c[0]?.queryKey) === JSON.stringify(key)
+      );
+    expect(calls(queryKeys.guardrails('management', EPOCH_BEFORE))).toHaveLength(1);
+    expect(calls(queryKeys.guardrailAssignments('management', 'gr_1', EPOCH_BEFORE))).toHaveLength(
+      1
+    );
+    expect(calls(queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE))).toHaveLength(1);
+    expect(
+      invalidateSpy.mock.calls.some((c) =>
+        JSON.stringify(c[0]?.queryKey).includes(String(EPOCH_AFTER))
+      )
+    ).toBe(false);
+  });
+});
+
+describe('settleOrPaused', () => {
+  it('resolves promptly when a query is paused, even though the task never settles', async () => {
+    const fakeClient = {
+      getQueryCache: () => ({
+        subscribe: () => () => undefined,
+        getAll: () => [{ state: { fetchStatus: 'paused' } }],
+      }),
+    };
+    const never = new Promise(() => undefined);
+    await expect(
+      Promise.race([
+        settleOrPaused(fakeClient as never, [never]).then(() => 'resolved'),
+        new Promise((resolve) => setTimeout(() => resolve('timed-out'), 500)),
+      ])
+    ).resolves.toBe('resolved');
+  });
+
+  it('resolves when tasks settle with nothing paused', async () => {
+    const fakeClient = {
+      getQueryCache: () => ({
+        subscribe: () => () => undefined,
+        getAll: () => [{ state: { fetchStatus: 'idle' } }],
+      }),
+    };
+    await expect(
+      settleOrPaused(fakeClient as never, [Promise.resolve(1)])
+    ).resolves.toBeUndefined();
   });
 });

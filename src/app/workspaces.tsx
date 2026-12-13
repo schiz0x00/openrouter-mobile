@@ -72,10 +72,11 @@ import {
 import {
   useDeleteWorkspaceBudget,
   useUpsertWorkspaceBudget,
-  useWorkspaceBudgets,
+  useWorkspaceBudgetsWithEpoch,
   useWorkspaces,
 } from '../hooks/queries';
-import { ApiError } from '../lib/api/errors';
+import { ApiError, toApiError } from '../lib/api/errors';
+import { fetchWorkspaces } from '../lib/api/openrouter';
 import { WORKSPACES_URL } from '../lib/api/capabilities';
 import { openExternal } from '../lib/external';
 import { useIsOnline } from '../hooks/useTabWarm';
@@ -522,10 +523,29 @@ function BudgetEditorSheet({
 
 /* ------------------------------------------------------------------ card -- */
 
-function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'management' | null }) {
+function WorkspaceCard({
+  workspace,
+  tier,
+  epoch,
+  online,
+  upsertMutate,
+  removeMutate,
+  resetBudgetMutations,
+  budgetPending,
+  budgetError,
+}: {
+  workspace: Workspace;
+  tier: 'management' | null;
+  epoch: number;
+  online: boolean;
+  upsertMutate: ReturnType<typeof useUpsertWorkspaceBudget>['mutate'];
+  removeMutate: ReturnType<typeof useDeleteWorkspaceBudget>['mutate'];
+  resetBudgetMutations: () => void;
+  budgetPending: boolean;
+  budgetError: ApiError | null;
+}) {
   const theme = useTheme();
   const client = useQueryClient();
-  const epoch = useCredentialEpoch();
 
   /**
    * Budgets are read lazily: the first expand turns the query on (the hook
@@ -536,11 +556,8 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
    */
   const [hasOpened, setHasOpened] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const budgets = useWorkspaceBudgets(tier, hasOpened ? workspace.id : null);
-  const online = useIsOnline();
+  const budgets = useWorkspaceBudgetsWithEpoch(tier, hasOpened ? workspace.id : null, epoch);
   const offlinePending = isOfflinePending(budgets.isPending, budgets.fetchStatus, online);
-  const upsert = useUpsertWorkspaceBudget(tier);
-  const remove = useDeleteWorkspaceBudget(tier);
   const [editing, setEditing] = useState<IntervalState | null>(null);
 
   const budgetsKey = useMemo(
@@ -646,11 +663,10 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
    */
   const openEditor = useCallback(
     (state: IntervalState) => {
-      upsert.reset();
-      remove.reset();
+      resetBudgetMutations();
       setEditing(state);
     },
-    [remove, upsert]
+    [resetBudgetMutations]
   );
 
   const toggleExpanded = useCallback(() => {
@@ -723,7 +739,7 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
           : [...rows, optimistic];
       }).then(({ previous, wipeGeneration, superseded }) => {
         if (superseded || !isWipeGenerationCurrent(wipeGeneration)) return;
-        upsert.mutate(
+        upsertMutate(
           { workspaceId: workspace.id, interval: state, limitUsd },
           {
             onError: rollbackBudgets(previous, wipeGeneration),
@@ -738,7 +754,7 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
         );
       });
     },
-    [client, close, patchBudgets, rollbackBudgets, upsert, workspace.id]
+    [client, close, patchBudgets, rollbackBudgets, upsertMutate, workspace.id]
   );
 
   /**
@@ -756,7 +772,7 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
       void patchBudgets((rows) => rows.filter((budget) => budget.reset_interval !== state)).then(
         ({ previous, wipeGeneration, superseded }) => {
           if (superseded || !isWipeGenerationCurrent(wipeGeneration)) return;
-          remove.mutate(
+          removeMutate(
             { workspaceId: workspace.id, interval: state },
             {
               onError: rollbackBudgets(previous, wipeGeneration),
@@ -772,7 +788,7 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
         }
       );
     },
-    [client, close, patchBudgets, remove, rollbackBudgets, workspace.id]
+    [client, close, patchBudgets, removeMutate, rollbackBudgets, workspace.id]
   );
 
   const byokState = triState(workspace.include_byok_in_budgets);
@@ -1100,8 +1116,8 @@ function WorkspaceCard({ workspace, tier }: { workspace: Workspace; tier: 'manag
         onSave={(limitUsd) => editing && save(editing, limitUsd)}
         onClear={() => editing && clear(editing)}
         onClose={close}
-        pending={upsert.isPending || remove.isPending}
-        error={(upsert.error ?? remove.error) as ApiError | null}
+        pending={budgetPending}
+        error={budgetError}
       />
     </>
   );
@@ -1146,8 +1162,38 @@ export default function WorkspacesScreen() {
   // fires before the gate has been decided.
   const canManage = tier === 'management';
   const query = useWorkspaces(tier, canManage);
+  const online = useIsOnline();
+  const offlinePending = isOfflinePending(query.isPending, query.fetchStatus, online);
+  const epoch = useCredentialEpoch();
+  const {
+    mutate: upsertMutate,
+    reset: resetUpsert,
+    isPending: upsertPending,
+    error: upsertError,
+  } = useUpsertWorkspaceBudget(tier === 'management' ? tier : null);
+  const {
+    mutate: removeMutate,
+    reset: resetRemove,
+    isPending: removePending,
+    error: removeError,
+  } = useDeleteWorkspaceBudget(tier === 'management' ? tier : null);
+  const resetBudgetMutations = useCallback(() => {
+    resetUpsert();
+    resetRemove();
+  }, [resetRemove, resetUpsert]);
+  const budgetPending = upsertPending || removePending;
+  const budgetError = (upsertError ?? removeError) as ApiError | null;
 
-  const workspaces = useMemo(() => query.data ?? [], [query.data]);
+  const [extraWorkspaces, setExtraWorkspaces] = useState<Workspace[]>([]);
+  const [fetchedTotal, setFetchedTotal] = useState<number | null>(null);
+  const [loadMoreExhausted, setLoadMoreExhausted] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<ApiError | null>(null);
+  const workspaces = useMemo(() => {
+    const page = query.data ?? [];
+    const seen = new Set(page.map((w) => w.id));
+    return [...page, ...extraWorkspaces.filter((w) => !seen.has(w.id))];
+  }, [query.data, extraWorkspaces]);
   // Worth surfacing at the top because it is the flag people get wrong: a
   // workspace that excludes BYOK is not bounded by its own cap for traffic
   // served with the user's own provider keys.
@@ -1159,15 +1205,20 @@ export default function WorkspacesScreen() {
   // The route pages; when the page held is short of the server-reported
   // total, every count below is a count of those shown — and when the route
   // reports no total at all, no total is asserted.
-  const totalCount: number | null = query.totalCount ?? null;
+  const totalCount: number | null =
+    fetchedTotal !== null
+      ? Math.max(fetchedTotal, query.totalCount ?? 0)
+      : (query.totalCount ?? null);
   const shownCount = workspaces.length;
   const shortfall = totalCount !== null && totalCount > shownCount ? totalCount - shownCount : 0;
   const hasShortfall = shortfall > 0;
 
   const summary = [
-    query.isPending
-      ? 'Loading workspaces…'
-      : `${formatInteger(shownCount)} ${shownCount === 1 ? 'workspace' : 'workspaces'}`,
+    offlinePending
+      ? 'Offline — workspaces not loaded yet'
+      : query.isPending
+        ? 'Loading workspaces…'
+        : `${formatInteger(shownCount)} ${shownCount === 1 ? 'workspace' : 'workspaces'}`,
     byokExcluded > 0 ? `${formatInteger(byokExcluded)} not counting BYOK in budgets` : null,
     hasShortfall ? 'of those shown' : null,
   ]
@@ -1181,7 +1232,32 @@ export default function WorkspacesScreen() {
    * every expanded card's budgets — so the "Updated" stamp beside the summary
    * never claims freshness for caps the refresh did not touch.
    */
+  const loadMoreWorkspaces = useCallback(async () => {
+    if (loadingMore) return;
+    const epochAtCall = useCredentialStore.getState().epoch;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const page = await fetchWorkspaces({ offset: workspaces.length, limit: 100 });
+      if (useCredentialStore.getState().epoch !== epochAtCall) return;
+      if (page.totalCount != null) setFetchedTotal(page.totalCount);
+      const known = new Set(workspaces.map((w) => w.id));
+      const fresh = page.data.filter((w) => !known.has(w.id));
+      if (fresh.length === 0) setLoadMoreExhausted(true);
+      else setExtraWorkspaces((current) => [...current, ...fresh]);
+    } catch (error) {
+      if (useCredentialStore.getState().epoch !== epochAtCall) return;
+      setLoadMoreError(toApiError(error));
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [loadingMore, workspaces]);
+
   const refreshWorkspaces = useCallback(async () => {
+    setExtraWorkspaces([]);
+    setFetchedTotal(null);
+    setLoadMoreExhausted(false);
+    setLoadMoreError(null);
     setRefreshing(true);
     try {
       await client.invalidateQueries({ queryKey: ['workspaces'] });
@@ -1192,9 +1268,28 @@ export default function WorkspacesScreen() {
 
   const renderItem = useCallback(
     ({ item }: { item: Workspace }) => (
-      <WorkspaceCard workspace={item} tier={tier === 'management' ? tier : null} />
+      <WorkspaceCard
+        workspace={item}
+        tier={tier === 'management' ? tier : null}
+        epoch={epoch}
+        online={online}
+        upsertMutate={upsertMutate}
+        removeMutate={removeMutate}
+        resetBudgetMutations={resetBudgetMutations}
+        budgetPending={budgetPending}
+        budgetError={budgetError}
+      />
     ),
-    [tier]
+    [
+      tier,
+      epoch,
+      online,
+      upsertMutate,
+      removeMutate,
+      resetBudgetMutations,
+      budgetPending,
+      budgetError,
+    ]
   );
 
   const ItemSeparator = useCallback(
@@ -1255,7 +1350,13 @@ export default function WorkspacesScreen() {
     </View>
   );
 
-  const listEmpty = !canManage ? null : query.isPending ? (
+  const listEmpty = !canManage ? null : offlinePending ? (
+    <ErrorState
+      error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+      onRetry={() => void query.refetch()}
+      busy={query.isFetching}
+    />
+  ) : query.isPending ? (
     <View style={{ gap: theme.spacing.md }}>
       <WorkspaceSkeleton />
       <WorkspaceSkeleton />
@@ -1284,10 +1385,39 @@ export default function WorkspacesScreen() {
 
   const listFooter =
     canManage && !query.isPending ? (
-      <Text variant="micro" tone="tertiary" style={{ lineHeight: 16, marginTop: theme.spacing.xl }}>
-        An independent, unofficial OpenRouter client. Workspaces and budget caps are read from and
-        written to your own OpenRouter account; this app is not published or endorsed by OpenRouter.
-      </Text>
+      <View style={{ gap: theme.spacing.sm }}>
+        {hasShortfall ? (
+          <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.xl }}>
+            {loadMoreError ? (
+              <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreWorkspaces()} />
+            ) : null}
+            {!loadMoreExhausted ? (
+              <Button
+                label="Load more workspaces"
+                variant="secondary"
+                block
+                loading={loadingMore}
+                disabled={loadingMore}
+                onPress={() => void loadMoreWorkspaces()}
+                accessibilityHint="Fetches the next page of workspaces from OpenRouter"
+              />
+            ) : (
+              <Text variant="caption" tone="tertiary">
+                OpenRouter returned no further workspaces.
+              </Text>
+            )}
+          </View>
+        ) : null}
+        <Text
+          variant="micro"
+          tone="tertiary"
+          style={{ lineHeight: 16, marginTop: theme.spacing.xl }}
+        >
+          An independent, unofficial OpenRouter client. Workspaces and budget caps are read from and
+          written to your own OpenRouter account; this app is not published or endorsed by
+          OpenRouter.
+        </Text>
+      </View>
     ) : null;
 
   if (credentialPending) {
@@ -1318,7 +1448,12 @@ export default function WorkspacesScreen() {
   }
 
   return (
-    <Screen scroll={false} testID="workspaces-screen">
+    <Screen
+      scroll={false}
+      testID="workspaces-screen"
+      onRefresh={() => void refreshWorkspaces()}
+      refreshing={refreshing || (query.isRefetching && !query.isPending)}
+    >
       <FlatList
         testID="workspaces-list"
         style={styles.flex}

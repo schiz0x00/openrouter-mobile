@@ -41,7 +41,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
-import { useTabFocused } from '../../hooks/useTabWarm';
+import { useIsAppActive, useTabFocused } from '../../hooks/useTabWarm';
 
 import type { ApiError } from '../../lib/api/errors';
 import {
@@ -129,10 +129,12 @@ export function SkeletonPulse({
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const focused = useTabFocused();
+  const appActive = useIsAppActive();
+  const active = focused && appActive;
   const opacity = useSharedValue(PULSE_TROUGH);
 
   React.useEffect(() => {
-    if (reduceMotion || !focused) {
+    if (reduceMotion || !active) {
       cancelAnimation(opacity);
       opacity.value = PULSE_REST;
       return;
@@ -145,7 +147,7 @@ export function SkeletonPulse({
       -1,
       false
     );
-  }, [opacity, reduceMotion, theme, focused]);
+  }, [opacity, reduceMotion, theme, focused, appActive, active]);
 
   const animatedStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
 
@@ -350,6 +352,8 @@ export function RefreshLine({
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const focused = useTabFocused();
+  const appActive = useIsAppActive();
+  const active = focused && appActive;
 
   // Indeterminate sweep. Under Reduce Motion the sweep is dropped entirely and
   // the rule simply sits there at full width — §6.8 is explicit that reduced
@@ -357,7 +361,7 @@ export function RefreshLine({
   // the moving thing that setting is asking us not to do.
   const sweep = useSharedValue(0);
   React.useEffect(() => {
-    if (!focused) {
+    if (!active) {
       cancelAnimation(sweep);
       sweep.value = 0;
       return;
@@ -378,7 +382,7 @@ export function RefreshLine({
       -1,
       false
     );
-  }, [sweep, reduceMotion, theme, focused]);
+  }, [sweep, reduceMotion, theme, focused, appActive, active]);
 
   const animatedStyle = useAnimatedStyle(() => ({
     // A fixed third of the width travelling the full width: the rule is always

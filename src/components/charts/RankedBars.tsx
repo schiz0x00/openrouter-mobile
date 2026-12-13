@@ -283,6 +283,12 @@ function RankedBar({
       hasAnimatedRef.current = true;
       return;
     }
+    if (progress.value === ratio) {
+      // Animate flip (e.g. reduceMotion resolved) after the bar already sits
+      // at its ratio: do not schedule a redundant withTiming.
+      hasAnimatedRef.current = true;
+      return;
+    }
     if (!hasAnimatedRef.current) {
       hasAnimatedRef.current = true;
       progress.value = withDelay(
@@ -392,8 +398,8 @@ function RankedBar({
 const styles = StyleSheet.create({
   list: { gap: 8 },
   header: { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 6 },
-  leading: { marginRight: 8, justifyContent: 'center' },
-  label: { flex: 1, marginRight: 12 },
+  leading: { marginEnd: 8, justifyContent: 'center' },
+  label: { flex: 1, marginEnd: 12 },
   // The fixed right column: value right-aligned on the first line, detail
   // under it. Width scales with the system font scale at render (see
   // RankedBar) so the label truncates against a width that never moves
@@ -401,7 +407,7 @@ const styles = StyleSheet.create({
   values: { width: VALUE_COLUMN_WIDTH, flexShrink: 0, alignItems: 'flex-end' },
   valueText: { textAlign: 'right' },
   detail: { textAlign: 'right' },
-  chevronSlot: { marginLeft: 4, height: 18, justifyContent: 'center', flexShrink: 0 },
+  chevronSlot: { marginStart: 4, height: 18, justifyContent: 'center', flexShrink: 0 },
   track: { height: BAR_HEIGHT, width: '100%', overflow: 'hidden' },
   fill: { height: BAR_HEIGHT, width: '100%' },
   // 32pt of content (18pt caption line + 6pt margin + 8pt bar) plus 6pt above

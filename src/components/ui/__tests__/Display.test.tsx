@@ -13,10 +13,12 @@
  *   - `SectionHeader` is a heading-navigation stop with one scope token.
  */
 
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { SymbolView } from 'expo-symbols';
 import React from 'react';
 import { I18nManager, StyleSheet } from 'react-native';
+
+import * as Clipboard from 'expo-clipboard';
 
 import {
   Chip,
@@ -26,9 +28,11 @@ import {
   SectionHeader,
   Stat,
   consumptionTone,
+  MoneyDisplay,
 } from '@/components/ui';
 import { Text } from '@/components/ui/Text';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
+import { clearCopiedSecretNow, resetClipboardSecretRegistry } from '@/lib/storage/clipboardSecret';
 import type { Theme } from '@/theme/tokens';
 import { expectDeclaredMinTouchTargetWidth } from '@/testing/screen';
 
@@ -333,5 +337,26 @@ describe('PressableCard', () => {
     expect(onPress).toHaveBeenCalledTimes(1);
     await fireEvent.press(screen.getByLabelText('Closed'));
     expect(onPress).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('MoneyDisplay exact copy', () => {
+  it('registers the exact figure for the clipboard auto-clear on long press', async () => {
+    resetClipboardSecretRegistry();
+    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    const getString = jest.spyOn(Clipboard, 'getStringAsync').mockResolvedValue('$1,234.50');
+    try {
+      await renderInTheme(<MoneyDisplay amount={1234.5} />);
+      const target = screen.getByLabelText(/Long press to copy exact amount/);
+      fireEvent(target, 'longPress');
+      await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
+      // Registered: a wipe-style clear removes it while the clipboard still holds it.
+      await clearCopiedSecretNow();
+      expect(setString).toHaveBeenCalledWith('');
+    } finally {
+      setString.mockRestore();
+      getString.mockRestore();
+      resetClipboardSecretRegistry();
+    }
   });
 });

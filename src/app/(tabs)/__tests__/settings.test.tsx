@@ -171,7 +171,7 @@ describe('a connected regular key', () => {
   it('is offered the Management-key upgrade, with what it costs', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
 
-    const button = await waitFor(() => result.getByLabelText('Connect a Management key'));
+    const button = await waitFor(() => result.getByLabelText('Paste a Management key'));
     // Account-admin access is the sentence that changes the decision, so it
     // travels with the button rather than being implied by the label.
     expect(result.getByText('Account-wide analytics and key management')).toBeTruthy();

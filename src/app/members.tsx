@@ -65,6 +65,7 @@ import { ApiError, toApiError } from '../lib/api/errors';
 import type { OrganizationMember } from '../lib/api/schemas';
 import { formatInteger } from '../lib/format/numbers';
 import { useOrganizationMembers } from '../hooks/queries';
+import { fetchOrganizationMembers } from '../lib/api/openrouter';
 import { useIsOnline } from '../hooks/useTabWarm';
 import {
   useCan,
@@ -243,11 +244,25 @@ export default function MembersScreen() {
   const online = useIsOnline();
   const [search, setSearch] = useState('');
 
-  const members = useMemo<OrganizationMember[]>(() => query.data ?? [], [query.data]);
+  const [extraMembers, setExtraMembers] = useState<OrganizationMember[]>([]);
+  const [fetchedTotal, setFetchedTotal] = useState<number | null>(null);
+  const [loadMoreExhausted, setLoadMoreExhausted] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<ApiError | null>(null);
+  const members = useMemo<OrganizationMember[]>(() => {
+    const page = query.data ?? [];
+    const keyOf = (m: OrganizationMember, i: number) =>
+      m.id ?? `${m.email ?? ''}:${m.name ?? ''}:${i}`;
+    const seen = new Set(page.map((m, i) => keyOf(m, i)));
+    return [...page, ...extraMembers.filter((m, i) => !seen.has(keyOf(m, page.length + i)))];
+  }, [query.data, extraMembers]);
   // The server-reported roster total, or `null` when the route did not report
   // one. `null` is not zero and not the page length: it means "no total was
   // reported", so no copy on this screen may assert a total from it.
-  const totalCount: number | null = query.totalCount ?? null;
+  const totalCount: number | null =
+    fetchedTotal !== null
+      ? Math.max(fetchedTotal, query.totalCount ?? 0)
+      : (query.totalCount ?? null);
 
   const deferredSearch = useDeferredValue(search);
   const needle = deferredSearch.trim().toLowerCase();
@@ -315,8 +330,33 @@ export default function MembersScreen() {
       : `${formatInteger(rolesMissing)} with no role on the record`;
 
   const refreshMembers = useCallback(() => {
+    setExtraMembers([]);
+    setFetchedTotal(null);
+    setLoadMoreExhausted(false);
+    setLoadMoreError(null);
     void query.refetch();
   }, [query]);
+
+  const loadMoreMembers = useCallback(async () => {
+    if (loadingMore) return;
+    const epochAtCall = useCredentialStore.getState().epoch;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const page = await fetchOrganizationMembers({ offset: members.length, limit: 100 });
+      if (useCredentialStore.getState().epoch !== epochAtCall) return;
+      if (page.totalCount != null) setFetchedTotal(page.totalCount);
+      const known = new Set(members.map((m) => m.id ?? `${m.email ?? ''}:${m.name ?? ''}`));
+      const fresh = page.data.filter((m) => !known.has(m.id ?? `${m.email ?? ''}:${m.name ?? ''}`));
+      if (fresh.length === 0) setLoadMoreExhausted(true);
+      else setExtraMembers((current) => [...current, ...fresh]);
+    } catch (error) {
+      if (useCredentialStore.getState().epoch !== epochAtCall) return;
+      setLoadMoreError(toApiError(error));
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [loadingMore, members]);
 
   const credentialPending = useCredentialPending();
   const credentialStatus = useCredentialStore((s) => s.status);
@@ -452,7 +492,12 @@ export default function MembersScreen() {
   ) : null;
 
   return (
-    <Screen scroll={false} testID="members-screen">
+    <Screen
+      scroll={false}
+      testID="members-screen"
+      onRefresh={refreshMembers}
+      refreshing={query.isRefetching}
+    >
       <Stack.Screen options={{ title: 'Members' }} />
       <FlatList
         testID="members-list"
@@ -484,7 +529,33 @@ export default function MembersScreen() {
         ListEmptyComponent={listEmpty}
         ListFooterComponent={
           members.length > 0 ? (
-            <View style={styles.footer}>
+            <View style={[styles.footer, { gap: theme.spacing.sm }]}>
+              {hasShortfall ? (
+                <View style={{ gap: theme.spacing.sm }}>
+                  {loadMoreError ? (
+                    <ErrorState
+                      error={loadMoreError}
+                      compact
+                      onRetry={() => void loadMoreMembers()}
+                    />
+                  ) : null}
+                  {!loadMoreExhausted ? (
+                    <Button
+                      label="Load more members"
+                      variant="secondary"
+                      block
+                      loading={loadingMore}
+                      disabled={loadingMore}
+                      onPress={() => void loadMoreMembers()}
+                      accessibilityHint="Fetches the next page of members from OpenRouter"
+                    />
+                  ) : (
+                    <Text variant="caption" tone="tertiary">
+                      OpenRouter returned no further members.
+                    </Text>
+                  )}
+                </View>
+              ) : null}
               <PrivacyNote />
             </View>
           ) : null

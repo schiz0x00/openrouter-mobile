@@ -59,8 +59,8 @@ async function openEditor() {
   const result = await renderScreen(<GuardrailsScreen />);
   // A generous timeout: this screen fans out to several queries before the
   // first card renders, and react-query resolves them in separate ticks.
-  const card = await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
-  await fireEvent.press(card);
+  await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
+  await fireEvent.press(result.getByText('Edit'));
   await waitFor(() => expect(result.getByLabelText('Guardrail name')).toBeTruthy(), {
     timeout: 5_000,
   });
@@ -545,7 +545,7 @@ describe('dirty guard', () => {
     // Discard closes; reopening the editor reseeds from the server record.
     await fireEvent.press(result.getByText('Cancel'));
     await fireEvent.press(result.getByTestId('discard-changes'));
-    await fireEvent.press(result.getByText('Production'));
+    await fireEvent.press(result.getByText('Edit'));
     const reopened = await waitFor(() => result.getByLabelText('Guardrail name'), {
       timeout: 5_000,
     });
@@ -827,5 +827,73 @@ describe('empty state carries the sole create CTA (item 3)', () => {
     const result = await renderScreen(<GuardrailsScreen />);
     await waitFor(() => expect(result.getByText('No guardrails')).toBeTruthy());
     expect(result.getAllByText('Create guardrail')).toHaveLength(1);
+  });
+});
+
+describe('the member assignment picker (screen level)', () => {
+  it('assigns a member through the member mutation, not the key one', async () => {
+    givenApi({
+      fetchAllOrganizationMembers: {
+        data: [{ id: 'u1', first_name: 'Mia', last_name: 'Member', email: 'mia@example.com' }],
+        totalCount: 1,
+      },
+      fetchGuardrailMemberAssignments: { data: [], totalCount: 0 },
+    });
+    const result = await showAssignments();
+    await waitFor(() => result.getByText('Assign members'), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Assign members'));
+    await fireEvent.press(result.getByText('Mia Member'));
+    await fireEvent.press(result.getByText('Assign 1'));
+    await waitFor(() =>
+      expect(mockedOpenrouter.assignMembersToGuardrail).toHaveBeenCalledWith('g1', ['u1'])
+    );
+    expect(mockedOpenrouter.assignKeysToGuardrail).not.toHaveBeenCalled();
+  });
+
+  it('unassigns a member only after the inline confirm naming them', async () => {
+    givenApi({
+      fetchAllOrganizationMembers: {
+        data: [{ id: 'u1', first_name: 'Mia', last_name: 'Member', email: 'mia@example.com' }],
+        totalCount: 1,
+      },
+      fetchGuardrailMemberAssignments: {
+        data: [
+          {
+            id: 'a1',
+            guardrail_id: 'g1',
+            user_id: 'u1',
+            organization_id: null,
+            assigned_by: null,
+            created_at: null,
+          },
+        ],
+        totalCount: 1,
+      },
+    });
+    const result = await showAssignments();
+    await waitFor(() => result.getByText('Mia Member'), { timeout: 5_000 });
+    await fireEvent.press(result.getByTestId('unassign-u1'));
+    expect(mockedOpenrouter.unassignMembersFromGuardrail).not.toHaveBeenCalled();
+    await fireEvent.press(result.getByTestId('confirm-unassign-u1'));
+    await waitFor(() =>
+      expect(mockedOpenrouter.unassignMembersFromGuardrail).toHaveBeenCalledWith('g1', ['u1'])
+    );
+  });
+});
+
+describe('load more paging', () => {
+  it('appends the next page of guardrails and drops the shortfall', async () => {
+    const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 1
+          ? { data: [second], totalCount: 2 }
+          : { data: [GUARDRAIL], totalCount: 2 }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Load more guardrails')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+    expect(result.queryByText('Load more guardrails')).toBeNull();
   });
 });

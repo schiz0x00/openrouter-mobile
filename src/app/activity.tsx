@@ -556,6 +556,20 @@ function RollupSection({
   // see is wrong, and there is no reading of it that explains the extra row.
   const undatedRows = days.length - datedDays.length;
 
+  // Free-only windows re-value "By day" onto traffic, mirroring the hero and
+  // `revalueActivityBars` above: tokens take the promoted value slot (fallback:
+  // requests when no tokens were reported at all). The gate is the global
+  // `summary.spendFree`, never a per-day cost, and the metric is chosen once
+  // for the whole list — mixing $0.00, token and request figures down one
+  // right-aligned column would make the rows incomparable at a glance. When
+  // requests are promoted the subtitle is dropped rather than demoted to a
+  // wall of "0 tok" — the token figure is zero (or unreported) for every day.
+  const freeDayMetric: 'tokens' | 'requests' | null = summary.spendFree
+    ? summary.promptTokens + summary.completionTokens > 0
+      ? 'tokens'
+      : 'requests'
+    : null;
+
   const openModel = useCallback(
     (item: RankedItem) => {
       if (item.key === '__other__' || !item.key.includes('/')) return;
@@ -608,7 +622,7 @@ function RollupSection({
         title="No activity in the last 30 days"
         body="Covers the last 30 completed UTC days — today's requests show up tomorrow."
         action={
-          <Button label="Try again" variant="secondary" onPress={() => void query.refetch()} />
+          <Button label="Check again" variant="secondary" onPress={() => void query.refetch()} />
         }
       />
     );
@@ -798,9 +812,19 @@ function RollupSection({
               subtitle={
                 day.date === 'unknown'
                   ? 'Row without a date'
-                  : `${formatInteger(day.requests)} req · ${formatTokens(day.tokens)} tok`
+                  : freeDayMetric === 'tokens'
+                    ? `${formatInteger(day.requests)} req`
+                    : freeDayMetric === 'requests'
+                      ? undefined
+                      : `${formatInteger(day.requests)} req · ${formatTokens(day.tokens)} tok`
               }
-              value={formatMoney(day.cost)}
+              value={
+                freeDayMetric === 'tokens'
+                  ? formatTokens(day.tokens)
+                  : freeDayMetric === 'requests'
+                    ? formatInteger(day.requests)
+                    : formatMoney(day.cost)
+              }
               style={{ paddingVertical: theme.spacing.sm, minHeight: 44 }}
             />
           ))}

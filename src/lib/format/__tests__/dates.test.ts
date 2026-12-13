@@ -1,11 +1,23 @@
 /**
  * Date labels.
  *
- * The device timezone cannot be changed from inside a running process, so
- * these tests are hermetic in the only way that is actually possible: they
- * assert against the *resolved* formatter options and against explicit
- * instants chosen so a UTC-vs-local disagreement is visible in the output
- * rather than depending on the machine running them.
+ * The device timezone cannot be changed reliably from inside a running
+ * process (formatters are built at module load, before any test body runs),
+ * so hermeticity comes from pinning the zone at process level instead:
+ * every script in `package.json` that runs the suite (`test`, `test:watch`,
+ * `test:coverage`, and the dedicated `test:dates-tz` chained into
+ * `validate`) launches Jest under `TZ=Pacific/Midway` — a fixed UTC-11,
+ * DST-free zone where a UTC-midnight instant reads as the previous local
+ * day. Linux-only `TZ=` prefix; there is no Windows CI to break.
+ *
+ * The full suite was verified green under that zone before the pin was
+ * widened from this file to the whole `test:coverage` run. Running this
+ * file via a bare `jest` invocation in UTC or a positive-offset zone is
+ * *supposed* to fail: the precondition assertions below
+ * (`expect(local).not.toBe(utc)`) exist so a wrong-zone run fails loudly
+ * instead of passing vacuously, when the local and UTC formatters agree
+ * and a swap back to the wrong formatter would be invisible. That loud
+ * failure is the point — run the suite through the `pnpm` scripts.
  *
  * The bug these pin: a UTC-midnight bucket instant formatted in a negative
  * offset zone reads as the previous day, so the 30D chart's rightmost bar —
@@ -33,6 +45,16 @@ const DAY_MS = 86_400_000;
 describe('formatBucketLabel', () => {
   it('renders a UTC calendar day in UTC, not in the device zone', () => {
     const midnight = new Date('2026-09-28T00:00:00.000Z');
+    // Precondition: in the pinned zone (Pacific/Midway, UTC-11) the local
+    // formatter reads this instant as Sep 27, so a regression to the local
+    // formatter cannot pass. In UTC or a positive-offset zone the two agree
+    // and this fails loudly rather than letting the assertions below pass
+    // vacuously — run via `pnpm test:dates-tz` / `pnpm validate`.
+    const localDay = new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+    }).format(midnight);
+    expect(localDay).not.toBe('Sep 28');
     // Whichever zone this runs in, the day bucket is Sep 28: it summarises
     // that UTC day's traffic and nothing else.
     expect(formatBucketLabel(midnight, 'day')).toBe('Sep 28');
@@ -54,19 +76,36 @@ describe('formatBucketLabel', () => {
       day: 'numeric',
       timeZone: 'UTC',
     }).format(midnight);
+    // Precondition (not decoration): the local and UTC formatters must
+    // actually disagree on this instant, or the assertion below cannot
+    // distinguish the UTC formatter from the local one it replaced. Under
+    // the pinned TZ=Pacific/Midway this instant is Sep 27 locally; in UTC
+    // or any positive-offset zone the two agree and this fails loudly
+    // instead of passing vacuously.
+    expect(localDay).not.toBe(expectedLocal);
+    expect(localDay).toBe('Sep 27');
     expect(formatBucketLabel(midnight, 'day')).toBe(expectedLocal);
-    // Documents the hazard rather than depending on the host's zone: if this
-    // ever runs in UTC the two agree and the assertion is trivially true.
     expect(expectedLocal).toBe('Sep 28');
-    expect(typeof localDay).toBe('string');
   });
 
   it('still renders an hour bucket in the device zone', () => {
     // Hourly buckets are instants, not calendar days, so they stay local.
     const instant = new Date('2026-09-28T14:37:00.000Z');
-    expect(formatBucketLabel(instant, 'hour')).toBe(
-      new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(instant)
-    );
+    const localTime = new Intl.DateTimeFormat(undefined, {
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(instant);
+    const utcTime = new Intl.DateTimeFormat(undefined, {
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZone: 'UTC',
+    }).format(instant);
+    // Same precondition, mirrored: in UTC the local and UTC hour labels are
+    // identical, so the hour branch could silently switch to the UTC
+    // formatter and still pass. Under TZ=Pacific/Midway 14:37Z is 03:37
+    // locally, and the two labels differ.
+    expect(localTime).not.toBe(utcTime);
+    expect(formatBucketLabel(instant, 'hour')).toBe(localTime);
   });
 });
 
@@ -103,11 +142,22 @@ describe('formatDayLabel', () => {
   it('renders a Date overload in the device zone', () => {
     // A real instant is an instant, so it belongs in the local zone and
     // keeping the two overloads distinct is the point. Chosen far enough back
-    // that the Today/Yesterday branches are not what is under test.
-    const instant = new Date('2026-09-20T12:00:00.000Z');
-    expect(formatDayLabel(instant, now)).toBe(
-      new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(instant)
-    );
+    // that the Today/Yesterday branches are not what is under test, and near
+    // UTC midnight so the local and UTC day labels actually differ under the
+    // pinned zone (02:00Z is Sep 19 in Pacific/Midway, Sep 20 in UTC) —
+    // otherwise a swap to the UTC formatter would pass invisibly.
+    const instant = new Date('2026-09-20T02:00:00.000Z');
+    const localDay = new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+    }).format(instant);
+    const utcDay = new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC',
+    }).format(instant);
+    expect(localDay).not.toBe(utcDay);
+    expect(formatDayLabel(instant, now)).toBe(localDay);
   });
 });
 
@@ -176,8 +226,20 @@ describe('formatPointRangeLabel', () => {
     // expectation is computed with a default-zone formatter, which is the
     // zone the implementation renders in.
     const localFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+    const utcFmt = new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC',
+    });
     const first = new Date(2026, 8, 28, 2, 0);
     const last = new Date(2026, 8, 28, 22, 0);
+    // Precondition: the window must straddle a UTC midnight while staying
+    // inside one local day, or the collapse assertion below cannot tell a
+    // local-zone implementation from a UTC one. Under TZ=Pacific/Midway,
+    // 22:00 local on Sep 28 is already Sep 29 in UTC; in a UTC host the two
+    // formatters agree and this fails loudly instead of passing vacuously.
+    expect(utcFmt.format(last)).not.toBe(localFmt.format(last));
+    expect(utcFmt.format(last)).toBe('Sep 29');
     expect(formatPointRangeLabel(first.getTime(), last.getTime(), 'hour')).toBe(
       localFmt.format(first)
     );
@@ -187,11 +249,6 @@ describe('formatPointRangeLabel', () => {
       `${localFmt.format(first)} – ${localFmt.format(nextDay)}`
     );
     // Day granularity keeps the UTC formatters for the same instants.
-    const utcFmt = new Intl.DateTimeFormat(undefined, {
-      month: 'short',
-      day: 'numeric',
-      timeZone: 'UTC',
-    });
     expect(formatPointRangeLabel(first.getTime(), last.getTime(), 'day')).toBe(
       `${utcFmt.format(first)} – ${utcFmt.format(last)}`
     );

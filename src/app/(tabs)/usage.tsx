@@ -675,7 +675,7 @@ export default function UsageScreen() {
    * renders as a dash rather than a fabricated average.
    */
   const latencyMean = series.weightedMean;
-  const headlineValue = def.aggregate === 'mean' ? latencyMean : series.total;
+  const headlineValue = def.aggregate === 'mean' ? latencyMean : series.windowTotal;
   const latencyUnavailable = metric === 'latency' && !within31Days;
   /**
    * No figure can be stated, for one of four reasons: the account's metadata
@@ -894,7 +894,21 @@ export default function UsageScreen() {
                     ? 'OpenRouter only reports latency for windows of 31 days or less, so it is not fetched over 90 days.'
                     : def.explain}
                 </Text>
-                {metric === 'latency' && latencyMean === null && !latencyUnavailable ? (
+                {def.aggregate !== 'mean' &&
+                series.trimmedPartialBucket &&
+                series.trimmedBucketValue !== 0 ? (
+                  <Text variant="caption" tone="tertiary">
+                    {displayedRange.granularity === 'week'
+                      ? 'Incl. current week to date — chart shows completed weeks.'
+                      : displayedRange.granularity === 'hour'
+                        ? 'Incl. current hour — chart shows completed hours.'
+                        : 'Incl. current partial period — chart shows completed periods.'}
+                  </Text>
+                ) : null}
+                {metric === 'latency' &&
+                latencyMean === null &&
+                !latencyUnavailable &&
+                series.hasValue ? (
                   <Text variant="caption" tone="tertiary">
                     No request counts reported, so a weighted average cannot be computed.
                   </Text>

@@ -32,6 +32,18 @@
 
 const USD = 'USD';
 
+/** Lazy cache of grouped formatters keyed by `min:max` fraction digits. Constructing an Intl.NumberFormat per call is the expensive part on hot list-row paths; the key set is bounded (fixed 0..10, percent 0..4, axis 0..12, plus (0,10)). */
+const formatterCache = new Map<string, Intl.NumberFormat>();
+function grouped(value: number, min: number, max: number): string {
+  const k = `${min}:${max}`;
+  let f = formatterCache.get(k);
+  if (!f) {
+    f = new Intl.NumberFormat('en-US', { minimumFractionDigits: min, maximumFractionDigits: max });
+    formatterCache.set(k, f);
+  }
+  return f.format(value);
+}
+
 /**
  * A caller-supplied `decimals` that is safe to hand to `toFixed` /
  * `toLocaleString`. Both throw a `RangeError` on a non-finite or out-of-range
@@ -118,10 +130,7 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
   // for (`formatMoney(0.0042, {decimals: 6})`) and below anything that throws.
   const places = sanitiseDecimals(decimals, undefined, 10);
   if (places !== undefined) {
-    return `${sign}${symbol}${abs.toLocaleString('en-US', {
-      minimumFractionDigits: places,
-      maximumFractionDigits: places,
-    })}${unit}`;
+    return `${sign}${symbol}${grouped(abs, places, places)}${unit}`;
   }
 
   // A bound, not an amount: `$0.00` for a spend that happened reads as "free",
@@ -141,10 +150,7 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
   // Zero is not a sub-cent value; it is zero. Four places up to a dollar
   // because that is where LLM pricing lives; two above it.
   const fractionDigits = abs === 0 || abs >= 1 ? 2 : 4;
-  return `${sign}${symbol}${abs.toLocaleString('en-US', {
-    minimumFractionDigits: fractionDigits,
-    maximumFractionDigits: fractionDigits,
-  })}${unit}`;
+  return `${sign}${symbol}${grouped(abs, fractionDigits, fractionDigits)}${unit}`;
 }
 
 /**
@@ -216,10 +222,7 @@ export function formatPricePer1M(value: number | null | undefined): string {
   const sign = value < 0 ? '-' : '';
   const abs = Math.abs(value);
   if (abs === 0) return '$0';
-  const text = abs.toLocaleString('en-US', {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 10,
-  });
+  const text = grouped(abs, 0, 10);
   // A positive rate below 1e-10 would round to a false "$0" at 10 dp; name
   // its magnitude exponentially instead, as `formatExact` does.
   if (text.replace(/,/g, '') === '0') return `${sign}$${trimmedExponential(abs, false)}`;
@@ -277,7 +280,7 @@ export function compactNumber(value: number): string {
 /** `1,234,567` with grouping. */
 export function formatInteger(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  return Math.round(value).toLocaleString('en-US');
+  return grouped(Math.round(value), 0, 0);
 }
 
 /**
@@ -290,6 +293,9 @@ export function formatInteger(value: number | null | undefined): string {
  * integer is the point (a generation's per-field token counts).
  */
 export function formatTokens(value: number | null | undefined, compact = true): string {
+  // Note: at 3 significant figures, 9999 and 10000 both render `10K`. This
+  // collision is accepted 3-significant-figure rounding (see numbers.test.ts);
+  // pass `compact:false` where an exact figure <10k is the point.
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   if (compact && Math.abs(value) >= 1000) return compactNumber(value);
   return formatInteger(value);
@@ -341,10 +347,7 @@ export function formatPercent(
     // precision arithmetic in this call — with the direction kept in front.
     if (abs > 0 && abs < resolution) return `${pct < 0 ? '-' : sign}<${resolution}%`;
     const prefix = pct < 0 ? '-' : sign;
-    return `${prefix}${abs.toLocaleString('en-US', {
-      minimumFractionDigits: places,
-      maximumFractionDigits: places,
-    })}%`;
+    return `${prefix}${grouped(abs, places, places)}%`;
   }
   // Adaptive path only: the bound is for values that would otherwise round to
   // a flat "0.0%". A real 0.01% must survive as 0.01%, not be flattened into
@@ -362,10 +365,7 @@ export function formatPercent(
   if (roundedAbs > 999) {
     return `${pct < 0 ? '-' : sign}${compactNumber(roundedAbs)}%`;
   }
-  return `${sign}${abs.toLocaleString('en-US', {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
-  })}%`;
+  return `${sign}${grouped(abs, 0, 0)}%`;
 }
 
 /**
@@ -494,10 +494,7 @@ export function formatMoneyAxis(value: number | null | undefined, domainMax?: nu
   })();
   if (uncappedPlaces > 12) return `${sign}$${trimmedExponential(abs, false)}`;
   const places = tickDecimalsForMax(domain, 'money');
-  const text = abs.toLocaleString('en-US', {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: places,
-  });
+  const text = grouped(abs, 0, places);
   // A tick too small for its domain's places would round to a false "$0";
   // with the guard digit in `tickDecimalsForMax` this needs a domain vastly
   // wider than the tick, but name the magnitude rather than asserting zero.

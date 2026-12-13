@@ -411,7 +411,12 @@ export default function ModelsScreen() {
   }, [needle, scrollToTop]);
 
   return (
-    <Screen scroll={false} testID="models-screen">
+    <Screen
+      scroll={false}
+      testID="models-screen"
+      onRefresh={() => void query.refetch()}
+      refreshing={query.isRefetching}
+    >
       {/* Pinned title + search + sort: the heading leads so it is the first
           stop in visual and VoiceOver order on every state, and the two
           controls that refine the catalog stay reachable no matter how far
@@ -548,7 +553,7 @@ export default function ModelsScreen() {
               }
               action={
                 <Button
-                  label={freeOnly ? 'Clear filters' : 'Clear search'}
+                  label="Clear search and filters"
                   variant="secondary"
                   onPress={() => {
                     clearFilters();

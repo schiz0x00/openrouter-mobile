@@ -44,7 +44,7 @@ import { announce, FreshnessLine, Text, type FreshnessLineState, type TextTone }
 import { useTheme } from '../theme/ThemeProvider';
 import type { ApiError } from '../lib/api/errors';
 import { formatLastUpdated, formatRelative, formatTimestamp } from '../lib/format/dates';
-import { useIsOnline } from '../hooks/useTabWarm';
+import { useIsAppActive, useIsOnline } from '../hooks/useTabWarm';
 
 /**
  * How long a figure counts as freshly read.
@@ -74,6 +74,8 @@ export function FreshnessNote({
   intervalMs?: number;
 }) {
   const focused = useIsFocused();
+  const appActive = useIsAppActive();
+  const active = focused && appActive;
   const theme = useTheme();
   const online = useIsOnline();
   const [now, setNow] = useState(() => Date.now());
@@ -83,21 +85,21 @@ export function FreshnessNote({
   // React-docs adjustment pattern): the age on screen may be minutes behind
   // the wall clock after time spent blurred, and the first focused frame
   // must already show the true age.
-  const [wasFocused, setWasFocused] = useState(focused);
-  if (focused !== wasFocused) {
-    setWasFocused(focused);
+  const [wasFocused, setWasFocused] = useState(active);
+  if (active !== wasFocused) {
+    setWasFocused(active);
     // eslint-disable-next-line react-hooks/purity -- a focus edge is an external event, fired once per transition, so the read is stable for the frame it adjusts
-    if (focused) setNow(Date.now());
+    if (active) setNow(Date.now());
   }
 
   useEffect(() => {
     // Blurred: no interval at all — the tab is mounted but unseen, and a
     // tick there is pure wake-up cost. Focused: tick (the snap above has
     // already brought `now` current).
-    if (!focused) return;
+    if (!active) return;
     const id = setInterval(() => setNow(Date.now()), intervalMs);
     return () => clearInterval(id);
-  }, [focused, intervalMs]);
+  }, [active, intervalMs]);
 
   // The state the line shows (`null` before anything has loaded), derived
   // once here: the announce effect below reads its `kind`, and the render

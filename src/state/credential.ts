@@ -15,6 +15,7 @@ import type { QueryCacheLike } from '../lib/storage/clearAll';
 import { queryKeys } from '../hooks/queryKeys';
 
 import { capabilitiesFor, type Capability } from '../lib/api/capabilities';
+import { bodyTooLarge, MAX_RESPONSE_BODY_BYTES, parseBody } from '../lib/api/client';
 import { ApiError, errorFromResponse, toApiError } from '../lib/api/errors';
 import { keyInfoSchema, type KeyInfo } from '../lib/api/schemas';
 import { clearCopiedSecretNow } from '../lib/storage/clipboardSecret';
@@ -315,6 +316,12 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       set({
         status: 'connected',
         profile,
+        // A completed probe plus save is a settled verdict, exactly as
+        // disconnect reasons. Without this, a connect that wins the race
+        // against a hung launch hydrate (which returns superseded without
+        // setting the flag) leaves `hydrated` false — and every gated
+        // screen on its skeleton — for the whole session.
+        hydrated: true,
         error: null,
         epoch: nextEpoch,
         lastVerifiedAt: profile.verifiedAt ?? null,
@@ -334,7 +341,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         // a working key is live — connect.tsx surfaces the throw itself.
         set({ status: previousStatus === 'checking' ? 'connected' : previousStatus, error: null });
       } else {
-        set({ status: 'invalid', profile: null, error, lastVerifiedAt: null });
+        set({ status: 'invalid', profile: null, hydrated: true, error, lastVerifiedAt: null });
       }
       throw error;
     } finally {
@@ -375,7 +382,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       const secret = await loadCredential();
       if (superseded(mine)) return;
       if (!secret) {
-        set({ status: 'disconnected', profile: null });
+        set({ status: 'disconnected', profile: null, hydrated: true });
         return;
       }
       const info = await probeKey(secret);
@@ -407,6 +414,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       set({
         status: 'connected',
         profile: unchanged ? previous : refreshed,
+        hydrated: true,
         error: null,
         lastVerifiedAt: verifiedAt,
       });
@@ -435,6 +443,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         set({
           status: 'invalid',
           profile: null,
+          hydrated: true,
           error,
           epoch: get().epoch + 1,
           lastVerifiedAt: null,
@@ -506,10 +515,20 @@ async function probeKey(secret: string): Promise<KeyInfo> {
   // answers is exactly the case the user cannot tell from a hang.
   //
   // The deadline covers the *body read* as well as the headers: the timer
-  // stays armed until `response.json()` settles, and both awaits race an
+  // stays armed until the body read settles, and both awaits race an
   // abort promise exactly as the client's `attempt()` does. Clearing the
   // timer in a `finally` around `fetch` alone left a server that sends
   // headers and then stalls the body hanging connect/verify forever.
+  //
+  // The body itself is read through the client's capped `parseBody`, not a
+  // bare `response.json()`: the deadline bounds *time*, but a hostile or
+  // captive-portal body would otherwise be buffered whole into memory on
+  // the low-end target before JSON parsing — on the pre-auth connect path,
+  // where a hotel captive portal is most likely. (On RN's XHR-backed fetch
+  // the response is buffered natively before `fetch` resolves, so the cap
+  // bounds the JS-side read and prevents oversize parsing/retention; it
+  // cannot bound that native peak — the same limitation `client.ts`
+  // already acknowledges for its `text()` fallback.)
   const controller = new AbortController();
   let timedOut = false;
   const deadline = setTimeout(() => {
@@ -540,7 +559,15 @@ async function probeKey(secret: string): Promise<KeyInfo> {
       }),
       aborted,
     ]);
-    const body: unknown = await Promise.race([response.json().catch(() => null), aborted]);
+    // Declared-size pre-check, inside the deadline and before any body read
+    // or any schema/`errorFromResponse` sees the payload — mirroring
+    // `attempt()` in `client.ts`. Overflow is the client's `parse` failure
+    // (`bodyTooLarge`), never a reason to persist the candidate key.
+    const declaredLength = Number(response.headers?.get?.('content-length'));
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BODY_BYTES) {
+      throw bodyTooLarge();
+    }
+    const body: unknown = await Promise.race([parseBody(response), aborted]);
 
     if (!response.ok) throw errorFromResponse(response.status, body);
 

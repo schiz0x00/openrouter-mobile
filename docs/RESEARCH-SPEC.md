@@ -622,7 +622,7 @@ thresholds. `info` is reserved for "this needs a Management key" and other neutr
 | Chart surface | `#0B1114` | `#FFFFFF` |
 | Page plane behind the chart | `#03080A` | `#FCFCFE` |
 | Gridline | `#162126` | `#ECECEF` |
-| Baseline / zero line | `#2A363C` | `#D4D4D8` |
+| Baseline / zero line | `#5C6E75` | `#8E8E96` |
 | Axis label ink | `#788186` | `#6B7280` |
 | Crosshair | `#DFE1E2` @ 40 % | `#09090B` @ 24 % |
 
