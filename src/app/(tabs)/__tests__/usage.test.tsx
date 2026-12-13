@@ -23,7 +23,14 @@ import UsageScreen from '@/app/(tabs)/usage';
 import { ApiError } from '@/lib/api/errors';
 import { buildTimeRange, formatBucketLabel } from '@/lib/format/dates';
 import { useAnalyticsRangeStore } from '@/state/analyticsRange';
-import { givenApi, mockedOpenrouter, renderScreen, resetApi, waitFor } from '@/testing/screen';
+import {
+  givenApi,
+  mockedOpenrouter,
+  renderScreen,
+  resetApi,
+  routerMock,
+  waitFor,
+} from '@/testing/screen';
 
 /** Every `/analytics/query` body the screen has sent, in order. */
 function sentBodies(): Record<string, unknown>[] {
@@ -579,6 +586,87 @@ describe('the empty chart', () => {
   });
 });
 
+describe('the warm-tick burst is staggered behind the primary series', () => {
+  const dimensionIndex = (bodies: Record<string, unknown>[], dimension: string): number =>
+    bodies.findIndex((b) => (b.dimensions as string[] | undefined)?.includes(dimension));
+
+  it('fires the series first and holds every breakdown until it settles', async () => {
+    // The primary (above-the-fold) read stays in flight while the test
+    // flushes ticks: if the breakdowns were still on the same warm tick,
+    // their bodies would already be in the call log by now.
+    let resolveSeries: (value: unknown) => void = () => undefined;
+    const seriesPending = new Promise<unknown>((resolve) => {
+      resolveSeries = resolve;
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: { dimensions?: string[] }) => {
+        if (!body.dimensions) return seriesPending;
+        return emptyResponse();
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const beforeSettle = sentBodies();
+    // Above the fold is not delayed: the series request went out on the
+    // warm tick…
+    expect(beforeSettle.some((b) => !b.dimensions)).toBe(true);
+    // …but none of the three breakdowns did.
+    expect(dimensionIndex(beforeSettle, 'model')).toBe(-1);
+    expect(dimensionIndex(beforeSettle, 'provider')).toBe(-1);
+    expect(dimensionIndex(beforeSettle, 'api_key_id')).toBe(-1);
+
+    resolveSeries(emptyResponse());
+
+    await waitFor(() => {
+      const bodies = sentBodies();
+      expect(dimensionIndex(bodies, 'model')).toBeGreaterThan(-1);
+      expect(dimensionIndex(bodies, 'provider')).toBeGreaterThan(-1);
+      expect(dimensionIndex(bodies, 'api_key_id')).toBeGreaterThan(-1);
+    });
+
+    // Order, from the call log itself: the series body precedes every
+    // breakdown body, so the stagger is a fact about the wire, not about
+    // which skeleton happened to paint first.
+    const bodies = sentBodies();
+    const seriesIndex = bodies.findIndex((b) => !b.dimensions);
+    expect(seriesIndex).toBeLessThan(dimensionIndex(bodies, 'model'));
+    expect(seriesIndex).toBeLessThan(dimensionIndex(bodies, 'provider'));
+    expect(seriesIndex).toBeLessThan(dimensionIndex(bodies, 'api_key_id'));
+  });
+
+  it('releases the breakdowns when the series fails rather than stranding them behind it', async () => {
+    // "Settles" includes failure: the breakdowns answer independently and
+    // render their own states, so a dead chart read must not suppress them.
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: { dimensions?: string[] }) => {
+        if (!body.dimensions) throw failure;
+        return emptyResponse();
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => {
+      const bodies = sentBodies();
+      expect(dimensionIndex(bodies, 'model')).toBeGreaterThan(-1);
+      expect(dimensionIndex(bodies, 'provider')).toBeGreaterThan(-1);
+      expect(dimensionIndex(bodies, 'api_key_id')).toBeGreaterThan(-1);
+    });
+    // The series failure still surfaces in its own section.
+    await waitFor(() =>
+      expect(screen.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+  });
+});
+
 describe('no key connected', () => {
   it('renders the shared NoKeyState with its single primary action', async () => {
     await renderScreen(<UsageScreen />, { tier: null });
@@ -588,6 +676,15 @@ describe('no key connected', () => {
     ).toBeTruthy();
     expect(screen.getByText('Connect a key')).toBeTruthy();
     expect(screen.getByText('Usage').props.accessibilityRole).toBe('header');
+  });
+
+  it('connects with management intent, because this tab is management-gated whole', async () => {
+    await renderScreen(<UsageScreen />, { tier: null });
+    await fireEvent.press(screen.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
   });
 });
 

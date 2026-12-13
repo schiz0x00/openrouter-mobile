@@ -21,7 +21,10 @@
  * The two credential classes are not a subset relationship. A regular
  * inference key and a Management key can each do things the other cannot, so
  * the choice is explained — up front in one line, and in full below the
- * action — rather than discovered as a 403 three screens later.
+ * action — rather than discovered as a 403 three screens later. Screens that
+ * gate on a Management key arrive with `intent: 'management'`; the screen
+ * opens on that tier's guidance and recommendation (validated, frozen at
+ * mount), while plain no-key arrivals keep the regular default.
  *
  * Paste-a-key is the only path, and the only one this build offers. The OAuth
  * PKCE module (`lib/auth/pkce.ts`) is real and tested but unwired: sending the
@@ -35,7 +38,7 @@
 import { openExternal } from '../lib/external';
 import * as Clipboard from 'expo-clipboard';
 import * as ScreenCapture from 'expo-screen-capture';
-import { router, useNavigation } from 'expo-router';
+import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
@@ -128,6 +131,7 @@ export default function ConnectScreen() {
   // hydration must still surface the replacement notice below.
   const profile = useCredentialStore((s) => s.profile);
 
+  const params = useLocalSearchParams<{ intent?: string | string[] }>();
   const navigation = useNavigation?.() as unknown as NavigationLike | null | undefined;
   const [secret, setSecret] = useState('');
   const [revealed, setRevealed] = useState(false);
@@ -141,12 +145,25 @@ export default function ConnectScreen() {
   const pendingRemoveActionRef = useRef<unknown>(null);
   const discardAllowedRef = useRef(false);
   const [busy, setBusy] = useState(false);
-  // The tier whose guidance the rows are showing. Regular is the default:
-  // it is the recommended key for almost everyone, and the verdict line above
-  // the field matches it before the user touches anything. This state only
-  // ever changes explanatory copy — `onConnect` submits the pasted key and
-  // the server decides the tier from it.
-  const [guidanceTier, setGuidanceTier] = useState<CredentialTier>('regular');
+  // Arrival intent: management-gated screens navigate here with
+  // `intent: 'management'` (plain no-key prompts may pass 'regular' or
+  // nothing), so the screen opens on the guidance — and the RECOMMENDED
+  // badge — for the key the user was actually asked for, instead of always
+  // steering someone who needs balance/analytics toward an inference key.
+  // Validated and frozen at mount: only the two tier names are honoured
+  // (a repeated param resolves to its first value, as on the detail
+  // screens), anything else falls back to regular, and later param changes
+  // or row presses move only `guidanceTier`, never the recommendation.
+  const [arrivalTier] = useState<CredentialTier>(() => {
+    const raw = Array.isArray(params.intent) ? params.intent[0] : params.intent;
+    return raw === 'management' || raw === 'regular' ? raw : 'regular';
+  });
+  // The tier whose guidance the rows are showing. It opens on the arrival
+  // tier (regular unless a management gate sent the user here), so the
+  // verdict line above the field matches the key being asked for before the
+  // user touches anything. This state only ever changes explanatory copy —
+  // `onConnect` submits the pasted key and the server decides the tier.
+  const [guidanceTier, setGuidanceTier] = useState<CredentialTier>(arrivalTier);
   // Seeded from the store only when it is *invalid*. `connect()` deliberately
   // does not write a rejected candidate's error into the store when a working
   // credential is still live, so this cannot resurface a stale rejection — but
@@ -561,7 +578,7 @@ export default function ConnectScreen() {
               key={tier}
               tier={tier}
               copy={TIER_COPY[tier]}
-              recommended={tier === 'regular'}
+              recommended={tier === arrivalTier}
               active={guidanceTier === tier}
               disabled={busy}
               onSelect={setGuidanceTier}
@@ -627,7 +644,8 @@ export default function ConnectScreen() {
  * submits whatever key was pasted and the server decides the tier from it.
  * Radio semantics (radiogroup + selected state) promise a submitted choice
  * this screen never makes, so the label says what the press actually does:
- * "show what it unlocks". The recommended inference key carries a solid
+ * "show what it unlocks". The recommended key — the arrival intent, regular
+ * unless a management gate sent the user here — carries a solid
  * `accentSubtle` pill whose label is `captionStrong` — the old micro-label
  * in chartreuse on a tinted wash was the deciding cue at 11pt and read as
  * decoration. The accent border marks whose guidance is on screen; it is

@@ -3,7 +3,9 @@
  *
  *   - a null `ProgressMeter` renders **no track at all** — an empty grey
  *     track beside a dash reads as a broken meter, and its `progressbar`
- *     role announced a confident nothing;
+ *     role announced a confident nothing — and it does so without touching
+ *     Reanimated at all: the static branch is a separate hook-free
+ *     component, so uncapped rows in a list pay no animation cost;
  *   - an over-cap ratio renders the ticked overflow segment past the cap,
  *     with the true percentage in the caption;
  *   - `Stat` never shrinks a value to fit (two lines at one size), and asks
@@ -13,10 +15,10 @@
  *   - `SectionHeader` is a heading-navigation stop with one scope token.
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { SymbolView } from 'expo-symbols';
 import React from 'react';
-import { I18nManager, StyleSheet } from 'react-native';
+import { AccessibilityInfo, I18nManager, StyleSheet } from 'react-native';
 
 import * as Clipboard from 'expo-clipboard';
 
@@ -59,6 +61,47 @@ function renderInTheme(element: React.ReactElement) {
 
 function flatStyleOf(node: { props: { style?: unknown } }): Record<string, unknown> {
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
+}
+
+/**
+ * Counts Reanimated hook calls made while a tree renders.
+ *
+ * Mutating the mock module's exports is how this codebase's chart tests
+ * observe `withTiming` — the imported bindings resolve through the module
+ * object at call time under Jest's CommonJS interop. Each spy delegates to
+ * the original mock implementation, so hook behaviour (the shared value's
+ * `useRef`) is unchanged; only the calls are counted. Restored by the
+ * caller in a `finally`, so a failed assertion cannot leak spies into the
+ * next test.
+ */
+function countReanimatedHooks() {
+  const reanimated = jest.requireMock('react-native-reanimated') as Record<string, unknown>;
+  const mock = reanimated as {
+    useSharedValue: (initial: number) => { value: number };
+    useAnimatedStyle: (factory: () => Record<string, unknown>) => Record<string, unknown>;
+    withTiming: (...args: unknown[]) => unknown;
+  };
+  const originalShared = mock.useSharedValue;
+  const originalAnimatedStyle = mock.useAnimatedStyle;
+  const originalTiming = mock.withTiming;
+  const sharedSpy = jest.fn((initial: number) => originalShared(initial));
+  const animatedStyleSpy = jest.fn((factory: () => Record<string, unknown>) =>
+    originalAnimatedStyle(factory)
+  );
+  const timingSpy = jest.fn((...args: unknown[]) => originalTiming(...args));
+  mock.useSharedValue = sharedSpy;
+  mock.useAnimatedStyle = animatedStyleSpy;
+  mock.withTiming = timingSpy;
+  return {
+    sharedSpy,
+    animatedStyleSpy,
+    timingSpy,
+    restore() {
+      mock.useSharedValue = originalShared;
+      mock.useAnimatedStyle = originalAnimatedStyle;
+      mock.withTiming = originalTiming;
+    },
+  };
 }
 
 describe('ProgressMeter', () => {
@@ -159,6 +202,140 @@ describe('ProgressMeter', () => {
     const overflow = flatStyleOf(screen.getByTestId('progress-overflow'));
     expect(overflow.right).toBe(0);
     expect(overflow.left).toBeUndefined();
+  });
+
+  it('never touches Reanimated hooks for the unmeasured/no-limit statement', async () => {
+    const hooks = countReanimatedHooks();
+    try {
+      const { rerender } = await renderInTheme(<ProgressMeter value={null} caption="Spend cap" />);
+      expect(screen.queryByTestId('progress-track')).toBeNull();
+      expect(screen.queryByTestId('progress-fill')).toBeNull();
+      expect(screen.getByLabelText('Spend cap: unavailable')).toBeTruthy();
+
+      // Every unmeasured spelling stays on the static branch, including
+      // across rerenders — switching between them must not mount the
+      // animated component even for one commit.
+      for (const unmeasured of [
+        <ProgressMeter key="nan" value={Number.NaN} caption="Spend cap" />,
+        <ProgressMeter key="inf" value={Number.POSITIVE_INFINITY} caption="Spend cap" />,
+        <ProgressMeter key="nolimit" value={null} caption="Spend cap" noLimit />,
+      ]) {
+        await rerender(<ThemeProvider>{unmeasured}</ThemeProvider>);
+        expect(screen.queryByTestId('progress-track')).toBeNull();
+        expect(screen.queryByTestId('progress-fill')).toBeNull();
+      }
+      expect(screen.getByText('No limit')).toBeTruthy();
+      expect(screen.getByLabelText('Spend cap: No limit')).toBeTruthy();
+      expect(hooks.sharedSpy).not.toHaveBeenCalled();
+      expect(hooks.animatedStyleSpy).not.toHaveBeenCalled();
+      expect(hooks.timingSpy).not.toHaveBeenCalled();
+    } finally {
+      hooks.restore();
+    }
+  });
+
+  it('only pays the animation hooks once a real fraction exists, seeded at it', async () => {
+    const hooks = countReanimatedHooks();
+    try {
+      await renderInTheme(<ProgressMeter value={0.38} caption="Credits used" />);
+      expect(hooks.sharedSpy).toHaveBeenCalled();
+      expect(hooks.animatedStyleSpy).toHaveBeenCalled();
+      expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([
+        { scaleX: 0.38 },
+      ]);
+      expect(screen.getByRole('progressbar').props.accessibilityValue).toEqual({
+        min: 0,
+        max: 100,
+        now: 38,
+      });
+    } finally {
+      hooks.restore();
+    }
+  });
+
+  it('treats 0 as a real fraction: a track with an empty fill', async () => {
+    await renderInTheme(<ProgressMeter value={0} caption="Credits used" />);
+    expect(screen.getByTestId('progress-track')).toBeTruthy();
+    expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([{ scaleX: 0 }]);
+    expect(screen.getByRole('progressbar').props.accessibilityValue).toEqual({
+      min: 0,
+      max: 100,
+      now: 0,
+    });
+    expect(screen.getByText('0%')).toBeTruthy();
+  });
+
+  it('crosses between the static statement and a measured meter, seeding each mount', async () => {
+    const { rerender } = await renderInTheme(<ProgressMeter value={null} caption="Spend cap" />);
+    expect(screen.queryByTestId('progress-track')).toBeNull();
+
+    const measured = (fraction: number) => (
+      <ThemeProvider>
+        <ProgressMeter value={fraction} caption="Spend cap" />
+      </ThemeProvider>
+    );
+
+    await rerender(measured(0.5));
+    // A remounted animated component seeds at its true fraction — no sweep
+    // from empty, and no stale shared value carried over from a prior life.
+    expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([{ scaleX: 0.5 }]);
+    expect(screen.getByRole('progressbar').props.accessibilityValue).toEqual({
+      min: 0,
+      max: 100,
+      now: 50,
+    });
+
+    await rerender(
+      <ThemeProvider>
+        <ProgressMeter value={null} caption="Spend cap" />
+      </ThemeProvider>
+    );
+    expect(screen.queryByTestId('progress-track')).toBeNull();
+    expect(screen.queryByTestId('progress-fill')).toBeNull();
+    expect(screen.getByText('—')).toBeTruthy();
+    expect(screen.getByLabelText('Spend cap: unavailable')).toBeTruthy();
+
+    await rerender(measured(0.75));
+    expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([{ scaleX: 0.75 }]);
+    expect(screen.getByText('75%')).toBeTruthy();
+  });
+
+  it('settles instantly to a new fraction under Reduce Motion instead of timing', async () => {
+    // Capture the preset mock before spying: `mockRestore()` on a spy over
+    // an existing jest mock clears its implementation (every later
+    // ThemeProvider mount then reads `undefined.then`), so restore by
+    // assignment instead, as the router-mock tests in this repo do.
+    const originalIsReduceMotionEnabled = AccessibilityInfo.isReduceMotionEnabled;
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(true);
+    const hooks = countReanimatedHooks();
+    try {
+      const { rerender } = await renderInTheme(
+        <ProgressMeter value={0.38} caption="Credits used" />
+      );
+      // Let ThemeProvider's async AccessibilityInfo read flip Reduce
+      // Motion on (its child-flip effect re-runs the fill effect, which
+      // must settle instantly) before counting timing calls.
+      for (let i = 0; i < 5; i++) {
+        await act(async () => {});
+      }
+      hooks.timingSpy.mockClear();
+
+      const next = (
+        <ThemeProvider>
+          <ProgressMeter value={0.75} caption="Credits used" />
+        </ThemeProvider>
+      );
+      await rerender(next);
+      await rerender(next);
+      expect(hooks.timingSpy).not.toHaveBeenCalled();
+      expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([
+        { scaleX: 0.75 },
+      ]);
+      expect(screen.getByText('75%')).toBeTruthy();
+    } finally {
+      hooks.restore();
+      AccessibilityInfo.isReduceMotionEnabled = originalIsReduceMotionEnabled;
+    }
   });
 });
 

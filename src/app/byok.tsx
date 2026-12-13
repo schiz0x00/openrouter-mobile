@@ -33,8 +33,16 @@
  */
 
 import { openExternal } from '../lib/external';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  FlatList,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  View,
+  type ListRenderItem,
+} from 'react-native';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { Icon } from '../components/ui/Icon';
@@ -57,7 +65,6 @@ import {
   PartialNotice,
   announce,
   Screen,
-  Section,
   SectionHeader,
   Segmented,
   Sheet,
@@ -90,6 +97,7 @@ import {
   useCredentialStore,
   useCredentialTier,
 } from '../state/credential';
+import { Spacing } from '../theme/tokens';
 import { haptics, useTheme } from '../theme/ThemeProvider';
 
 /**
@@ -944,7 +952,14 @@ function CreateByokSheet({
 
 /* ------------------------------------------------------------ row ---- */
 
-function CredentialRow({
+/**
+ * Memoized so a `FlatList` re-render that does not touch this credential (a
+ * Load-more page landing, the create sheet opening, another row's toggle
+ * settling) does not re-render every card on a low-end phone. The callbacks
+ * are the screen's stable `useCallback`s taking the credential itself, so no
+ * per-row closure is allocated by the list's `renderItem`.
+ */
+const CredentialRow = memo(function CredentialRow({
   credential,
   names,
   workspaces,
@@ -955,8 +970,8 @@ function CredentialRow({
   credential: ByokCredential;
   names: Map<string, string>;
   workspaces: Map<string, string>;
-  onToggleDisabled: () => void;
-  onDelete: () => void;
+  onToggleDisabled: (credential: ByokCredential) => void;
+  onDelete: (credential: ByokCredential) => void;
   busy: boolean;
 }) {
   const theme = useTheme();
@@ -1061,7 +1076,7 @@ function CredentialRow({
           accessibilityLabel={`${isDisabled ? 'Enable' : 'Disable'} ${subject}`}
           variant="secondary"
           size="sm"
-          onPress={onToggleDisabled}
+          onPress={() => onToggleDisabled(credential)}
           disabled={busy}
           accessibilityHint={
             isDisabled
@@ -1074,7 +1089,7 @@ function CredentialRow({
           accessibilityLabel={`Delete ${subject}`}
           variant="destructive"
           size="sm"
-          onPress={onDelete}
+          onPress={() => onDelete(credential)}
           disabled={busy}
           leading={<Icon name="delete" size={14} />}
           accessibilityHint="Opens a confirmation. Deletion wipes the key material and cannot be undone."
@@ -1082,6 +1097,17 @@ function CredentialRow({
       </View>
     </Surface>
   );
+});
+
+/**
+ * Stable `FlatList` plumbing, module-scope so neither identity changes across
+ * renders: the credential id is the row identity, and the separator is the
+ * `sm` gap the old mapped `Section` put between cards.
+ */
+const keyExtractor = (credential: ByokCredential): string => credential.id;
+
+function ItemSeparator() {
+  return <View style={styles.separator} />;
 }
 
 /* --------------------------------------------------------------- screen -- */
@@ -1358,6 +1384,25 @@ function ByokScreenInner() {
     [remove]
   );
 
+  // The one credential id whose toggle is in flight, resolved once here so
+  // `renderItem` (and the memoized rows) only re-render for the row whose
+  // busy state actually flipped, not for every row on every toggle.
+  const pendingToggleId = update.isPending ? (update.variables?.id ?? null) : null;
+
+  const renderItem: ListRenderItem<ByokCredential> = useCallback(
+    ({ item }) => (
+      <CredentialRow
+        credential={item}
+        names={providerNames}
+        workspaces={workspaceNames}
+        busy={pendingToggleId === item.id}
+        onToggleDisabled={handleToggleDisabled}
+        onDelete={confirmDelete}
+      />
+    ),
+    [providerNames, workspaceNames, pendingToggleId, handleToggleDisabled, confirmDelete]
+  );
+
   if (credentialPending) {
     return (
       <Screen testID="byok-screen">
@@ -1388,7 +1433,13 @@ function ByokScreenInner() {
               : 'Connect an OpenRouter Management key to manage BYOK credentials.'
           }
           primaryAction={
-            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+            <Button
+              label="Connect a key"
+              block
+              onPress={() =>
+                router.push({ pathname: '/connect', params: { intent: 'management' } })
+              }
+            />
           }
         />
       </Screen>
@@ -1440,228 +1491,258 @@ function ByokScreenInner() {
     .join(' · ');
   const toggleError = update.error ? toApiError(update.error) : null;
 
+  // The credential list is a virtualized `FlatList` under `Screen
+  // scroll={false}`, not every row mapped into Screen's ScrollView (the
+  // Members/Keys precedent): an account can carry far more credentials than
+  // one page renders at once (Load more appends pages into `visible`), and
+  // mounting them all up front is mount-time jank on a low-end phone. The
+  // header, empty states and Load-more footer ride the list's own slots, so
+  // pull-to-refresh stays on the list itself.
   return (
     <Screen
+      scroll={false}
       testID="byok-screen"
       onRefresh={() => void handleRefresh()}
       refreshing={refreshing || (query.isRefetching && !query.isPending)}
     >
-      <View style={{ gap: theme.spacing.xs }}>
-        <Text variant="title1" accessibilityRole="header">
-          BYOK credentials
-        </Text>
-        <Text variant="caption" tone="tertiary" tabular>
-          {offlinePending
-            ? 'Offline — credentials not loaded yet'
-            : query.isPending
-              ? 'Loading credentials…'
-              : headerSummary}
-        </Text>
-        <FreshnessNote
-          timestamp={query.dataUpdatedAt || null}
-          suffix=""
-          error={query.data !== undefined && query.isError ? (query.error as ApiError) : null}
-        />
-      </View>
-
-      <Notice
-        tone="info"
-        title="Your provider keys, held by OpenRouter"
-        body="An upstream provider's own key that OpenRouter calls with — encrypted at rest, never returned by any route, and billed to the provider, not your credit."
-      />
-      <Disclosure>
-        <Text variant="caption" tone="secondary">
-          Providers include OpenAI, Anthropic and Google. This app can only ever show a masked
-          snippet of a credential, and Usage shows this spend separately from your credit balance.
-        </Text>
-      </Disclosure>
-
-      {!(!query.isPending && all.length === 0 && !(query.isError && query.data === undefined)) ? (
-        <Button
-          label="Add a credential"
-          block
-          onPress={() => setCreating(true)}
-          leading={<Icon name="add" size={18} />}
-          accessibilityHint="Opens a provider picker, then a form that warns the key cannot be read back"
-        />
-      ) : null}
-
-      {unrestrictedCount > 0 && !query.isPending ? (
-        <Notice
-          tone="warning"
-          title={`${unrestrictedCount} ${unrestrictTitle(unrestrictedCount, hasShortfall)}`}
-          body="With no allowlist, any OpenRouter key on the account can spend this provider key on any model it can reach. The allowlists are set at openrouter.ai/settings/integrations; this app shows them but does not edit them."
-        />
-      ) : null}
-
-      {hasShortfall && totalCredentials !== null ? (
-        <Notice
-          tone="info"
-          title={`Showing ${all.length} of ${totalCredentials} credentials`}
-          body={`OpenRouter pages this list, so ${totalCredentials - all.length} ${
-            totalCredentials - all.length === 1 ? 'credential is' : 'credentials are'
-          } not listed here yet. The counts above are of those shown — load more to see the rest.`}
-        />
-      ) : null}
-
-      {presentProviders.length > 1 ? (
-        <View style={{ gap: theme.spacing.xs }}>
-          <SectionHeader title="Filter by provider" />
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.filterRow}
-            accessibilityRole="radiogroup"
-            accessibilityLabel="Filter credentials by provider"
-          >
-            <FilterPill
-              label={`All · ${all.length}`}
-              selected={filter === null}
-              onPress={() => setFilter(null)}
-              accessibilityLabel={`All providers, ${all.length} credentials${hasShortfall ? ' of those shown' : ''}`}
-            />
-            {presentProviders.map((slug) => (
-              <FilterPill
-                key={slug}
-                label={`${providerNames.get(slug) ?? slug} · ${providerCounts.get(slug) ?? 0}`}
-                selected={filter === slug}
-                onPress={() => setFilter(slug)}
-                accessibilityLabel={`${providerNames.get(slug) ?? slug}, ${providerCounts.get(slug) ?? 0} credentials${hasShortfall ? ' of those shown' : ''}`}
+      <FlatList
+        testID="byok-list"
+        style={styles.flex}
+        data={visible}
+        keyExtractor={keyExtractor}
+        renderItem={renderItem}
+        ItemSeparatorComponent={ItemSeparator}
+        // No `getItemLayout`: rows vary in height by design (flag chips wrap,
+        // the allowed-models line wraps, the added date is conditional).
+        initialNumToRender={10}
+        maxToRenderPerBatch={10}
+        windowSize={5}
+        removeClippedSubviews
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.listContent}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing || (query.isRefetching && !query.isPending)}
+            onRefresh={() => void handleRefresh()}
+            tintColor={theme.colors.textTertiary}
+            colors={[theme.colors.accent]}
+            progressBackgroundColor={theme.colors.surfaceElevated}
+          />
+        }
+        ListHeaderComponent={
+          <View style={styles.header}>
+            <View style={{ gap: theme.spacing.xs }}>
+              <Text variant="title1" accessibilityRole="header">
+                BYOK credentials
+              </Text>
+              <Text variant="caption" tone="tertiary" tabular>
+                {offlinePending
+                  ? 'Offline — credentials not loaded yet'
+                  : query.isPending
+                    ? 'Loading credentials…'
+                    : headerSummary}
+              </Text>
+              <FreshnessNote
+                timestamp={query.dataUpdatedAt || null}
+                suffix=""
+                error={query.data !== undefined && query.isError ? (query.error as ApiError) : null}
               />
-            ))}
-          </ScrollView>
-        </View>
-      ) : null}
+            </View>
 
-      <SectionHeader title="In the order OpenRouter tries them" />
-
-      {query.isPending ? (
-        offlinePending ? (
-          <ErrorState
-            error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-            onRetry={() => void query.refetch()}
-            busy={query.isFetching}
-          />
-        ) : (
-          <SkeletonList rows={4} />
-        )
-      ) : null}
-
-      {query.isError && query.data === undefined ? (
-        <ErrorState
-          error={query.error as ApiError}
-          onRetry={() => void query.refetch()}
-          busy={query.isFetching}
-        />
-      ) : null}
-
-      {query.isError && query.data !== undefined ? (
-        <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
-      ) : null}
-
-      {!query.isPending && all.length === 0 && !(query.isError && query.data === undefined) ? (
-        <EmptyState
-          title="No provider credentials"
-          body="Adding one lets OpenRouter call that provider using your own key, so requests to it are billed by the provider instead of drawing down OpenRouter credit. It is entirely optional — everything else in this app works without it."
-          action={
-            <Button
-              label="Add a credential"
-              onPress={() => setCreating(true)}
-              leading={<Icon name="add" size={16} />}
+            <Notice
+              tone="info"
+              title="Your provider keys, held by OpenRouter"
+              body="An upstream provider's own key that OpenRouter calls with — encrypted at rest, never returned by any route, and billed to the provider, not your credit."
             />
-          }
-        />
-      ) : null}
+            <Disclosure>
+              <Text variant="caption" tone="secondary">
+                Providers include OpenAI, Anthropic and Google. This app can only ever show a masked
+                snippet of a credential, and Usage shows this spend separately from your credit
+                balance.
+              </Text>
+            </Disclosure>
 
-      {!query.isPending && all.length > 0 && visible.length === 0 ? (
-        <EmptyState
-          compact
-          title="Nothing for this provider"
-          body="Clear the filter to see every credential on the account."
-          action={
-            <Button
-              label="Clear filter"
-              variant="secondary"
-              size="sm"
-              onPress={() => setFilter(null)}
+            {!(
+              !query.isPending &&
+              all.length === 0 &&
+              !(query.isError && query.data === undefined)
+            ) ? (
+              <Button
+                label="Add a credential"
+                block
+                onPress={() => setCreating(true)}
+                leading={<Icon name="add" size={18} />}
+                accessibilityHint="Opens a provider picker, then a form that warns the key cannot be read back"
+              />
+            ) : null}
+
+            {unrestrictedCount > 0 && !query.isPending ? (
+              <Notice
+                tone="warning"
+                title={`${unrestrictedCount} ${unrestrictTitle(unrestrictedCount, hasShortfall)}`}
+                body="With no allowlist, any OpenRouter key on the account can spend this provider key on any model it can reach. The allowlists are set at openrouter.ai/settings/integrations; this app shows them but does not edit them."
+              />
+            ) : null}
+
+            {hasShortfall && totalCredentials !== null ? (
+              <Notice
+                tone="info"
+                title={`Showing ${all.length} of ${totalCredentials} credentials`}
+                body={`OpenRouter pages this list, so ${totalCredentials - all.length} ${
+                  totalCredentials - all.length === 1 ? 'credential is' : 'credentials are'
+                } not listed here yet. The counts above are of those shown — load more to see the rest.`}
+              />
+            ) : null}
+
+            {presentProviders.length > 1 ? (
+              <View style={{ gap: theme.spacing.xs }}>
+                <SectionHeader title="Filter by provider" />
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.filterRow}
+                  accessibilityRole="radiogroup"
+                  accessibilityLabel="Filter credentials by provider"
+                >
+                  <FilterPill
+                    label={`All · ${all.length}`}
+                    selected={filter === null}
+                    onPress={() => setFilter(null)}
+                    accessibilityLabel={`All providers, ${all.length} credentials${hasShortfall ? ' of those shown' : ''}`}
+                  />
+                  {presentProviders.map((slug) => (
+                    <FilterPill
+                      key={slug}
+                      label={`${providerNames.get(slug) ?? slug} · ${providerCounts.get(slug) ?? 0}`}
+                      selected={filter === slug}
+                      onPress={() => setFilter(slug)}
+                      accessibilityLabel={`${providerNames.get(slug) ?? slug}, ${providerCounts.get(slug) ?? 0} credentials${hasShortfall ? ' of those shown' : ''}`}
+                    />
+                  ))}
+                </ScrollView>
+              </View>
+            ) : null}
+
+            <SectionHeader title="In the order OpenRouter tries them" />
+
+            {query.isError && query.data !== undefined ? (
+              <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
+            ) : null}
+
+            {toggleError ? (
+              <View style={{ gap: theme.spacing.sm }}>
+                <Notice
+                  tone="danger"
+                  alert
+                  title="Couldn't change this credential"
+                  body={`${toggleError.message} The credential was restored to its previous state — it was not changed.`}
+                />
+                <Button
+                  label="Retry"
+                  variant="secondary"
+                  size="sm"
+                  onPress={retryToggle}
+                  style={{ alignSelf: 'flex-start' }}
+                  accessibilityHint="Tries the same enable or disable again"
+                />
+              </View>
+            ) : null}
+          </View>
+        }
+        ListEmptyComponent={
+          query.isPending ? (
+            offlinePending ? (
+              <ErrorState
+                error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+                onRetry={() => void query.refetch()}
+                busy={query.isFetching}
+              />
+            ) : (
+              <SkeletonList rows={4} />
+            )
+          ) : query.isError && query.data === undefined ? (
+            <ErrorState
+              error={query.error as ApiError}
+              onRetry={() => void query.refetch()}
+              busy={query.isFetching}
             />
-          }
-        />
-      ) : null}
-
-      {toggleError ? (
-        <View style={{ gap: theme.spacing.sm }}>
-          <Notice
-            tone="danger"
-            alert
-            title="Couldn't change this credential"
-            body={`${toggleError.message} The credential was restored to its previous state — it was not changed.`}
-          />
-          <Button
-            label="Retry"
-            variant="secondary"
-            size="sm"
-            onPress={retryToggle}
-            style={{ alignSelf: 'flex-start' }}
-            accessibilityHint="Tries the same enable or disable again"
-          />
-        </View>
-      ) : null}
-
-      {!query.isPending && visible.length > 0 ? (
-        <Section gap={theme.spacing.sm}>
-          {visible.map((credential) => (
-            <CredentialRow
-              key={credential.id}
-              credential={credential}
-              names={providerNames}
-              workspaces={workspaceNames}
-              busy={update.isPending && update.variables?.id === credential.id}
-              onToggleDisabled={() => handleToggleDisabled(credential)}
-              onDelete={() => confirmDelete(credential)}
+          ) : all.length === 0 ? (
+            <EmptyState
+              title="No provider credentials"
+              body="Adding one lets OpenRouter call that provider using your own key, so requests to it are billed by the provider instead of drawing down OpenRouter credit. It is entirely optional — everything else in this app works without it."
+              action={
+                <Button
+                  label="Add a credential"
+                  onPress={() => setCreating(true)}
+                  leading={<Icon name="add" size={16} />}
+                />
+              }
             />
-          ))}
-        </Section>
-      ) : null}
-
-      {hasShortfall && !query.isPending ? (
-        <View style={{ gap: theme.spacing.sm }}>
-          {loadMoreError ? (
-            <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreCredentials()} />
-          ) : null}
-          {!loadMoreExhausted ? (
-            <Button
-              label="Load more credentials"
-              variant="secondary"
-              block
-              loading={loadingMore}
-              disabled={loadingMore}
-              onPress={() => void loadMoreCredentials()}
-              accessibilityHint="Fetches the next page of credentials from OpenRouter"
+          ) : visible.length === 0 ? (
+            <EmptyState
+              compact
+              title="Nothing for this provider"
+              body="Clear the filter to see every credential on the account."
+              action={
+                <Button
+                  label="Clear filter"
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => setFilter(null)}
+                />
+              }
             />
-          ) : (
-            <Text variant="caption" tone="tertiary">
-              OpenRouter returned no further credentials.
-            </Text>
-          )}
-        </View>
-      ) : null}
+          ) : null
+        }
+        ListFooterComponent={
+          <View style={styles.footer}>
+            {hasShortfall && !query.isPending ? (
+              <View style={{ gap: theme.spacing.sm }}>
+                {loadMoreError ? (
+                  <ErrorState
+                    error={loadMoreError}
+                    compact
+                    onRetry={() => void loadMoreCredentials()}
+                  />
+                ) : null}
+                {!loadMoreExhausted ? (
+                  <Button
+                    label="Load more credentials"
+                    variant="secondary"
+                    block
+                    loading={loadingMore}
+                    disabled={loadingMore}
+                    onPress={() => void loadMoreCredentials()}
+                    accessibilityHint="Fetches the next page of credentials from OpenRouter"
+                  />
+                ) : (
+                  <Text variant="caption" tone="tertiary">
+                    OpenRouter returned no further credentials.
+                  </Text>
+                )}
+              </View>
+            ) : null}
 
-      <View style={{ gap: theme.spacing.sm }}>
-        <Text variant="caption" tone="tertiary">
-          Sorted by sort order, lowest first — the order OpenRouter tries credentials in, with
-          fallback credentials held back. Reordering is changed in the web app.
-        </Text>
-        <Button
-          label="Open BYOK settings"
-          variant="secondary"
-          size="sm"
-          onPress={() => openExternal(BYOK_SETTINGS_URL)}
-          leading={<Icon name="external" size={14} />}
-          style={{ alignSelf: 'flex-start' }}
-          accessibilityHint="Opens openrouter.ai in your browser, where allowlists and ordering are managed"
-        />
-      </View>
+            <View style={{ gap: theme.spacing.sm }}>
+              <Text variant="caption" tone="tertiary">
+                Sorted by sort order, lowest first — the order OpenRouter tries credentials in, with
+                fallback credentials held back. Reordering is changed in the web app.
+              </Text>
+              <Button
+                label="Open BYOK settings"
+                variant="secondary"
+                size="sm"
+                onPress={() => openExternal(BYOK_SETTINGS_URL)}
+                leading={<Icon name="external" size={14} />}
+                style={{ alignSelf: 'flex-start' }}
+                accessibilityHint="Opens openrouter.ai in your browser, where allowlists and ordering are managed"
+              />
+            </View>
+          </View>
+        }
+      />
 
       <CreateByokSheet
         visible={creating}
@@ -1728,6 +1809,24 @@ function unrestrictTitle(count: number, qualified = false): string {
 }
 
 const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  // The 640 cap mirrors `Screen`'s scroll-content cap (and the Members/Keys
+  // lists): pixel-identical at phone widths, centred and readable on
+  // tablet/web, where `scroll={false}` would otherwise stretch the
+  // credential cards edge to edge.
+  listContent: {
+    maxWidth: 640,
+    width: '100%',
+    alignSelf: 'center',
+    paddingHorizontal: Spacing.lg,
+    paddingBottom: Spacing.huge,
+  },
+  // The header carries the blocks that used to be direct children of Screen's
+  // ScrollView, at its `xl` gap; the trailing `xl` pad is the gap that stood
+  // between the "In the order…" header and the first card.
+  header: { paddingTop: Spacing.sm, paddingBottom: Spacing.xl, gap: Spacing.xl },
+  footer: { paddingTop: Spacing.xl, gap: Spacing.xl },
+  separator: { height: Spacing.sm },
   pill: { justifyContent: 'center' },
   filterRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 8 },
   sheetActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },

@@ -22,7 +22,7 @@
 import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
-import { AccessibilityInfo, Modal } from 'react-native';
+import { AccessibilityInfo, Modal, Platform } from 'react-native';
 import * as ScreenCapture from 'expo-screen-capture';
 
 import ByokScreen from '../byok';
@@ -33,6 +33,7 @@ import {
   mockedOpenrouter,
   renderScreen,
   resetApi,
+  routerMock,
   waitFor,
 } from '../../testing/screen';
 
@@ -733,8 +734,10 @@ describe('capture protection unavailable', () => {
 
 describe('offline pull-to-refresh (item 16)', () => {
   function refreshControlOf(result: ScreenResult) {
+    // The RefreshControl rides the FlatList now (`Screen scroll={false}`
+    // renders no ScrollView of its own), not the screen root.
     return (
-      result.getByTestId('byok-screen').props as {
+      result.getByTestId('byok-list').props as {
         refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
       }
     ).refreshControl;
@@ -758,6 +761,69 @@ describe('offline pull-to-refresh (item 16)', () => {
     } finally {
       onlineManager.setOnline(true);
     }
+
+    await waitFor(() => expect(mockedOpenrouter.fetchByokCredentials).toHaveBeenCalled());
+  });
+});
+
+describe('the credential list is virtualized', () => {
+  it('renders rows in a FlatList under a non-scrolling Screen, and pull-to-refresh refetches', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
+    const result = await renderScreen(<ByokScreen />);
+
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    const list = result.getByTestId('byok-list');
+    // The screen root is a plain View (`scroll={false}`, so Screen renders no
+    // ScrollView of its own) and the rows render through the `byok-list`
+    // FlatList inside it — not every credential mounted through a map.
+    expect(result.getByTestId('byok-screen').type).toBe('View');
+    expect(list.type).toBe('RCTScrollView');
+    expect(result.getByText('CI runner')).toBeTruthy();
+
+    const refreshControl = list.props.refreshControl as {
+      props: { onRefresh: () => void };
+    };
+    const callsBefore = (mockedOpenrouter.fetchByokCredentials as jest.Mock).mock.calls.length;
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+    await waitFor(() =>
+      expect(
+        (mockedOpenrouter.fetchByokCredentials as jest.Mock).mock.calls.length
+      ).toBeGreaterThan(callsBefore)
+    );
+  });
+
+  it('sends the no-key Connect button to Connect with the management intent', async () => {
+    // `/byok` is Management-key-only, so the gate's Connect button must say
+    // so: Connect reads `intent` to lead with the Management-key entry
+    // instead of the regular-key flow this screen cannot use.
+    const result = await renderScreen(<ByokScreen />, { tier: null });
+    await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
+  });
+});
+
+describe('web refresh on the scroll={false} branch (item 18)', () => {
+  const originalOS = Platform.OS;
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('renders the Screen web Refresh button on web and pressing it refetches', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockClear();
+
+    await fireEvent.press(result.getByTestId('screen-web-refresh'));
 
     await waitFor(() => expect(mockedOpenrouter.fetchByokCredentials).toHaveBeenCalled());
   });

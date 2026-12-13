@@ -76,6 +76,7 @@ import {
   TERMS_OF_SERVICE_URL,
 } from '../../lib/legal';
 import { clearAllLocalData, type ClearAllResult } from '../../lib/storage/clearAll';
+import { useTabWarm } from '../../hooks/useTabWarm';
 import { isEphemeralStorage, type CredentialTier } from '../../lib/storage/vault';
 import { useAppVisibility } from '../../state/appVisibility';
 import { useCan, useCredentialStore, useIsRevalidating } from '../../state/credential';
@@ -228,6 +229,17 @@ export default function SettingsScreen() {
   const [bulkRefreshing, setBulkRefreshing] = useState(false);
   const refreshing = bulkRefreshing || (verifying && Boolean(profile));
 
+  // Blurred-tab gate, following the `useTabWarm` pattern the other tabs use
+  // to hold their first fetches: `NativeTabs` mounts every tab at launch, so
+  // without it this screen's heavy tree — ten sections, disclosures and both
+  // destructive sheets — rendered on cold start even if Settings was never
+  // opened. Settings has no queries of its own to enable-gate (it reads the
+  // credential store and theme), so deferring the tree until warm — first
+  // focus, or `useTabWarm`'s settled latch — is the whole gate; the light
+  // placeholder below is all that renders before then. Warmth latches and
+  // never un-renders the tree.
+  const warm = useTabWarm();
+
   /**
    * The one refresh behaviour, shared by pull-to-refresh and the DATA & PRIVACY
    * button: invalidate every cached response, then re-verify the credential.
@@ -337,6 +349,21 @@ export default function SettingsScreen() {
         .map((row) => CAPABILITY_SHORT[row.capability] ?? row.label.toLowerCase())
         .filter(Boolean)
     : [];
+
+  if (!warm) {
+    return (
+      <Screen testID="settings">
+        <ScreenTitle title="Settings" />
+        <Surface padding={theme.spacing.lg}>
+          <SkeletonPulse>
+            <Skeleton width={180} height={15} />
+            <Skeleton width="70%" height={11} style={{ marginTop: theme.spacing.md }} />
+            <Skeleton width="55%" height={11} style={{ marginTop: theme.spacing.sm }} />
+          </SkeletonPulse>
+        </Surface>
+      </Screen>
+    );
+  }
 
   return (
     <Screen
@@ -482,7 +509,7 @@ export default function SettingsScreen() {
                   label="Paste a Management key"
                   variant="secondary"
                   onPress={() => {
-                    router.push('/connect');
+                    router.push({ pathname: '/connect', params: { intent: 'management' } });
                   }}
                   accessibilityHint="Opens the connect screen to paste an existing Management key"
                   style={{ alignSelf: 'flex-start' }}
@@ -1128,8 +1155,11 @@ export default function SettingsScreen() {
                   ))}
                   <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
                     OpenRouter&apos;s own terms and privacy policy govern your account, your usage
-                    and your billing. This app is a read-only client over OpenRouter&apos;s public
-                    API and does not mediate any of that.
+                    and your billing. This app reads your balance, usage and activity, and — with a
+                    Management key — can also create, edit and delete API keys, add, disable and
+                    delete bring-your-own-key provider credentials, create, edit and delete
+                    guardrails, and set or clear a workspace spending cap. It never writes to your
+                    usage, your balance or your activity.
                   </Text>
                 </View>
               ) : null}

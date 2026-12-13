@@ -49,7 +49,10 @@ describe('ManagementGate', () => {
 
     await fireEvent.press(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey));
 
-    expect(routerMock.push).toHaveBeenCalledWith('/connect');
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
     expect(openURL).not.toHaveBeenCalled();
     openURL.mockRestore();
   });

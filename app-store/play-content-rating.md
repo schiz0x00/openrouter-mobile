@@ -31,7 +31,9 @@ match the IARC questionnaire's structure.
 
 An audit of `src/` establishes:
 
-- The app is a read-only analytics and key-management client for an OpenRouter account.
+- The app is an analytics and key-management client for an OpenRouter account: it reads
+  balance, usage and activity, and with a Management key it also writes — creating, editing
+  and deleting API keys, BYOK provider credentials and guardrails, and workspace spend caps.
 - **No** violence, horror, blood, or combat of any kind. There is no art beyond abstract charts.
 - **No** sexuality, nudity, or suggestive content.
 - **No** user-generated content. The app renders data returned by OpenRouter's API; users cannot
@@ -182,7 +184,7 @@ users. A credential-holding spend dashboard has not been. Keep it at 18+.
 | Government apps | **No** | |
 | Financial features | See the note below | |
 | Health apps | **No** | |
-| Permissions declaration form | **Should not be required** | See `android-permissions.md`. It appears only for high-risk/sensitive permissions. The build as currently configured still declares `SYSTEM_ALERT_WINDOW` (a *special* permission) and `READ_EXTERNAL_STORAGE` — **block those before submitting** or you will be pushed into a Permissions Declaration with video-review turnaround of up to several weeks. |
+| Permissions declaration form | **Should not be required** | It appears only for high-risk/sensitive permissions. The release merged manifest (re-verified 2026-12-13) declares only normal/install-time permissions — `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT`, plus the app's own signature-level receiver permission — and `SYSTEM_ALERT_WINDOW`/`READ_EXTERNAL_STORAGE` are blocked in `app.json` and absent from it. Full list in `play-data-safety.md` §1. |
 | Health and financial declarations | **No** | Read the next section. |
 
 ### The financial-features declaration — read this one
@@ -207,8 +209,8 @@ financial information about the user", answer Yes and point to the privacy polic
 - [ ] Ads: No.
 - [ ] App access: "All functionality is available without special access".
 - [ ] Expected outcome: ESRB EVERYONE / PEGI 3 / USK Altersfrei. Investigate anything higher.
-- [ ] `blockedPermissions` applied to the build **before** uploading, or the Permissions
-      Declaration Form may be triggered (see `android-permissions.md`).
+- [ ] Release merged manifest re-checked against `play-data-safety.md` §1 before uploading
+      (`blockedPermissions` applied; no sensitive/runtime permission has crept back in).
 - [ ] Re-check on every release that adds a user-facing surface. A model-name renderer, a
       screenshot feature, or an in-app browser would change these answers.
 

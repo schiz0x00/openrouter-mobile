@@ -1,7 +1,9 @@
 # Google Play — Data Safety form answers
 
 Status: ready to transcribe into Play Console → **App content → Data safety**.
-Every claim below was verified against the code on 2026-09-28. Sources are listed at the bottom.
+Every claim below was verified against the code on 2026-09-28; the network destinations
+and the Android permission list were re-verified against the release merged manifest on
+2026-12-13. Sources are listed at the bottom.
 
 ---
 
@@ -44,7 +46,10 @@ installation IDs), which this app never touches.
 
 | Fact | Evidence |
 |---|---|
-| The only network destination is `https://openrouter.ai/api/v1` | `src/lib/api/client.ts:32` — `API_BASE_URL` is a hard-coded constant; no base-URL setting exists anywhere in `src/` |
+| Account requests go to `https://openrouter.ai/api/v1` | `src/lib/api/client.ts` — `API_BASE_URL` is a hard-coded constant; no base-URL setting exists anywhere in `src/` |
+| Lab logos load from `openrouter.ai` only (device-side): hosted icons at `/images/icons/…`, favicons through `https://openrouter.ai/api/frontend/v1/image-proxy`, which retrieves them upstream from Google's `t0.gstatic.com/faviconV2` using only the lab's public homepage URL | `src/lib/catalog/vendorLogos.ts` + `src/components/VendorLogo.tsx` (`expo-image`, `User-Agent: OpenRouterMobile/1.0`, no `Authorization` header). No API key or account data is sent on a logo request, and the homepage URL is public catalog data, not user data — so logos add **no** data type to this form |
+| Release merged-manifest permissions are `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT` and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` | `android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml` (re-verified 2026-12-13). All normal/install-time; none prompts at runtime. `USE_BIOMETRIC`/`USE_FINGERPRINT` are declared by merged libraries — the app never invokes a biometric prompt. `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES`, `WRITE_EXTERNAL_STORAGE` are blocked in `app.json` and absent from the release merged manifest |
+| Only credential-free public data is persisted to disk: the `models` catalog and `providers` (incl. provider icons) queries, plus the logo image cache | `src/lib/storage/queryCache.ts` — an allow-list predicate on query keys; balances, spend and the key list are never written |
 | The user's OpenRouter API key is sent there as a bearer token | `src/lib/api/client.ts:193`, `headers.Authorization = \`Bearer ${secret}\`` |
 | The key is stored in the Android Keystore | `src/lib/storage/vault.ts:140-147` — `expo-secure-store` `setItemAsync`, with `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` |
 | The Keystore entry is excluded from backup | `app.json` sets `configureAndroidBackup: true`; the plugin writes `secure_store_backup_rules.xml` / `secure_store_data_extraction_rules.xml`, both of which contain `<exclude domain="sharedpref" path="SecureStore"/>` |
@@ -67,6 +72,10 @@ installation IDs), which this app never touches.
   declare them.
 - **Data fetched *from* OpenRouter is not collection.** The analytics payload is read, not
   transmitted. Nothing you render is sent anywhere.
+- **Logo requests send no user data.** The only value a favicon lookup carries off the
+  device is a lab's public homepage URL (to OpenRouter's image-proxy, which fetches the
+  favicon from `t0.gstatic.com`); there is no key, account id or identifier in it, so it
+  declares no additional data type below.
 
 ---
 
@@ -124,7 +133,7 @@ honest answer.
 
 | Question | Answer | Why |
 |---|---|---|
-| **Is the data encrypted in transit?** | **Yes** | Every request goes to `https://openrouter.ai` over TLS. There is no `http://` endpoint and no cleartext fallback anywhere in `src/`. |
+| **Is the data encrypted in transit?** | **Yes** | Every request the app makes goes to `https://openrouter.ai` over TLS, and the image-proxy retrieves favicons from `https://t0.gstatic.com` over TLS. There is no `http://` endpoint and no cleartext fallback anywhere in `src/`. |
 | **Do you provide a way for users to request that their data be deleted?** | **No** | Read this one carefully — see below. |
 | Have you committed to follow the Play Families Policy? | **No** | The app is not directed at children (target audience: 18 and over). See `play-content-rating.md`. |
 | Has your app been independently validated against a global security standard (MASA)? | **No** | Optional and paid. Nothing to claim. |
@@ -177,10 +186,15 @@ sensitive user data must still submit a privacy policy"*). It must be publicly r
 active HTTPS URL, must be specific to this app, and must name the parties data is shared with —
 i.e. OpenRouter.
 
-The app currently has **no in-app privacy-policy link and no `app.json` link** pointing to one. That
-is a gap, tracked separately from this form. It is not strictly blocking if the target audience is
-18+ and the build requests no sensitive permissions (see `android-permissions.md`), but it is the
-first thing a reviewer looks for.
+An in-app privacy disclosure **does** exist: Settings → **LEGAL** carries either the
+hosted Privacy policy / Terms of service rows (once `LEGAL_DOMAIN` in
+`src/lib/legal.ts` is configured) or, while it is unset, a "Privacy & terms — shown in
+app" row that expands the policy's substance (`DATA_SUMMARY`) without leaving the app.
+What is still missing is only the **hosted public URL** itself — there is no `app.json`
+link and `LEGAL_DOMAIN` is still empty, so there is no live `https://…/privacy` to paste
+into Play Console until the developer publishes `privacy-policy.md` on a domain they own
+(see `docs/RELEASE-CHECKLIST.md` §2). The release build requests no sensitive/runtime
+permissions (see the manifest row in §1), but Play still requires the URL regardless.
 
 ---
 
@@ -192,6 +206,10 @@ first thing a reviewer looks for.
 - [ ] Theme preference and credential profile are **not** declared (on-device only).
 - [ ] No `Device or other IDs` — no advertising ID, no installation ID, no IMEI is read anywhere.
 - [ ] No `App activity` — the app reads analytics *from* OpenRouter; it does not send usage anywhere.
+- [ ] Logo requests declare nothing: a favicon lookup sends only a lab's public homepage URL
+      to OpenRouter's image-proxy (`t0.gstatic.com` upstream), with no key or account data.
+- [ ] Permission answers still match the release merged manifest in §1 (no runtime/sensitive
+      permissions; `USE_BIOMETRIC`/`USE_FINGERPRINT` are library-declared and never prompted).
 - [ ] **Encryption in transit: Yes.**
 - [ ] **Deletion request mechanism: No**, and the privacy policy explains why.
 - [ ] Families Policy badge: No. MASA badge: No. UPI badge: No.

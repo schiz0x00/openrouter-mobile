@@ -23,9 +23,12 @@ It is an **unofficial** third-party client. It is not affiliated with, endorsed 
 operated by OpenRouter.
 
 **The app has no server backend of its own.** There is no developer-operated API, no
-proxy, no database, and no telemetry. The only network host the app contacts is
-`https://openrouter.ai/api/v1` — the user's own OpenRouter account, authenticated with
-the user's own API key. The developer never receives any user data.
+proxy, no database, and no telemetry. From the device the app contacts one host,
+`openrouter.ai`: account requests to `https://openrouter.ai/api/v1` — the user's own
+OpenRouter account, authenticated with the user's own API key — plus lab-logo images
+(hosted icons directly, and favicons through OpenRouter's `image-proxy`, which retrieves
+them from Google's `t0.gstatic.com` faviconV2 using only the lab's public homepage URL).
+Logo requests carry no API key or account data. The developer never receives any user data.
 
 ---
 
@@ -195,7 +198,9 @@ reinstall under the same bundle id, so "delete the app" is not a revoke.
 - **No data is collected by the developer.** No backend, no analytics SDK, no crash
   reporter, no advertising SDK, no attribution SDK, and the IDFA is never read. The app
   does not track and does not present an App Tracking Transparency prompt.
-- The only host contacted is `https://openrouter.ai/api/v1` with the user's own key.
+- The only host contacted from the device is `openrouter.ai`: `https://openrouter.ai/api/v1`
+  with the user's own key for account requests, and logo images (hosted icons, plus
+  favicons via its `image-proxy` from `t0.gstatic.com`) with no key or account data.
 - Three fixed attribution headers are sent (`HTTP-Referer`, `X-OpenRouter-Title`,
   `X-OpenRouter-Categories`). They are build-time constants containing no user
   information; they exist because OpenRouter attributes public app rankings.
@@ -263,11 +268,12 @@ web host. The developer must:
 3. Enter them in **App Store Connect → App Privacy → Privacy Policy URL** and
    **App Information → App Review Information → Terms of Service URL** (or the equivalent
    fields under the app's age rating / legal section).
-4. Add in-app links to both. Suggested placement: a new **LEGAL** section at the bottom of
-   `src/app/(tabs)/settings.tsx`, below the existing ABOUT section, with two
-   `ListRow` entries opening the URLs via `Linking.openURL` — the same pattern the screen
-   already uses for `openrouter.ai`. **This code change is not yet made**, and it cannot be
-   written without the URLs.
+4. Point the in-app links at them. The **LEGAL** section already exists in
+   `src/app/(tabs)/settings.tsx`: once `LEGAL_DOMAIN` in `src/lib/legal.ts` is set, its
+   Privacy policy and Terms of service rows open the hosted URLs via `Linking.openURL`.
+   While no domain is configured it instead shows a "Privacy & terms — shown in app" row
+   expanding the policy's substance (`DATA_SUMMARY`), so the in-app disclosure is never a
+   dead link. What remains is publishing the documents and setting `LEGAL_DOMAIN`.
 
 A GitHub Pages or Netlify deploy of the two markdown files is sufficient. The URL does not
 need to be pretty, but it must not change between submissions, and it must not require a
@@ -418,7 +424,10 @@ a connected key that was already deleted from the device.
 > affiliated with or endorsed by OpenRouter.
 >
 > NO DEMO ACCOUNT IS REQUIRED. The app has no login, no sign-up, and no account of its
-> own, and it has no server backend. It contacts one host only: https://openrouter.ai/api/v1.
+> own, and it has no server backend. From the device it contacts one host, openrouter.ai:
+> account requests to https://openrouter.ai/api/v1, plus lab-logo images (hosted icons,
+> and favicons through its image-proxy from Google's t0.gstatic.com faviconV2) with no
+> key or account data sent.
 >
 > The app is fully usable with no credential at all — the public model catalog, and each
 > model's per-provider endpoints, pricing and uptime, all work unauthenticated. To
@@ -452,9 +461,11 @@ a connected key that was already deleted from the device.
 > Privacy is submitted as one data type — Identifiers > User ID, for App Functionality,
 > linked to the user, not used to track — because the app stores the OpenRouter account
 > identifier returned by GET /api/v1/key and discloses it to OpenRouter as part of the same
-> credential. This matches the Google Play Data safety form. The only data leaving the
-> device is that key and identifier plus three fixed attribution headers sent to
-> openrouter.ai. Account figures are held in memory only and are never written to disk. The
+> credential. This matches the Google Play Data safety form. The only account data leaving
+> the device is that key and identifier plus three fixed attribution headers sent to
+> openrouter.ai; logo requests send only a lab's public homepage URL to its image-proxy.
+> Account figures are held in memory only and are never written to disk (only the public
+> model catalog and provider icons are persisted). The
 > app ships a valid PrivacyInfo.xcprivacy. Full policy: <PRIVACY_POLICY_URL>
 >
 > ACCOUNT DELETION / DATA REMOVAL: Settings > Privacy > Delete all local data is the

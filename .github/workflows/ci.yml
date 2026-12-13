@@ -1,0 +1,70 @@
+# CI — the same gates a developer runs locally, plus the web export.
+#
+# `pnpm validate` is `typecheck && lint && test:coverage && test:dates-tz &&
+# format:check` (see package.json). Running it here — rather than a bespoke
+# step list — keeps the coverage ratchet in jest.config.js honest in CI too:
+# the thresholds are only checked under `--coverage`, which `test:coverage`
+# supplies and `validate` runs instead of plain `pnpm test`.
+#
+# `pnpm build:web` (`expo export --platform web`) is the one extra step: the
+# web bundle is a real build target (`_layout.web.tsx`, react-native-web), and
+# a Metro/web break — an import that only resolves natively, a web-incompatible
+# dependency — passes every Jest suite while shipping a broken web build.
+# Exporting here catches that at review time. It needs no secrets: the web
+# build talks to the public catalog and connection happens in the browser.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# Least privilege: this workflow only reads the repo and reports status.
+permissions:
+  contents: read
+
+# A newer push supersedes an in-flight run for the same ref — except on main,
+# where a cancelled run would leave the branch tip without a verdict.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  validate:
+    name: Validate and build web
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The Jest suites pin TZ=Pacific/Midway in their own scripts
+      # (package.json `test*`): the UTC-vs-local date tests need a
+      # negative-offset zone to mean anything, and their preconditions fail
+      # loudly in UTC. Pinning it at the job level too means any future
+      # direct `jest` step inherits the same zone instead of the runner's
+      # UTC default silently un-testing the date logic.
+      TZ: Pacific/Midway
+      CI: 'true'
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # No explicit `version:` — pnpm/action-setup reads the pin from
+      # `packageManager` in package.json (pnpm@11.21.0), so the workflow and
+      # the repo can never drift onto different pnpm majors.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      # Node 22 is an LTS line (supported by Expo SDK 57). Set up after pnpm
+      # so setup-node's pnpm-store cache can key off the installed pnpm.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate (typecheck, lint, coverage-tested suite, format)
+        run: pnpm validate
+
+      - name: Build web bundle (catch web-only breaks)
+        run: pnpm build:web

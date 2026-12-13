@@ -26,12 +26,14 @@ import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
 
 import GuardrailsScreen from '../guardrails';
+import { useCredentialStore } from '../../state/credential';
 import {
   givenApi,
   givenApiFailure,
   mockedOpenrouter,
   renderScreen,
   resetApi,
+  routerMock,
   waitFor,
 } from '../../testing/screen';
 
@@ -895,5 +897,87 @@ describe('load more paging', () => {
     await fireEvent.press(result.getByText('Load more guardrails'));
     await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
     expect(result.queryByText('Load more guardrails')).toBeNull();
+  });
+
+  it('drops loaded-extra pages when the credential epoch changes', async () => {
+    // The cross-account leak: pages appended by Load more live in screen
+    // state (`extraGuardrails`), which the in-flight epoch guard cannot
+    // reach — it only stops a page *landing* after the swap. Without the
+    // epoch-keyed remount, account A's second page rendered under account
+    // B's header after a credential swap.
+    const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 1
+          ? { data: [second], totalCount: 2 }
+          : { data: [GUARDRAIL], totalCount: 2 }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Load more guardrails')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+
+    // Credential swap: the new account's first page is a different guardrail.
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockResolvedValue({
+      data: [{ ...GUARDRAIL, id: 'g9', name: 'Other account policy' }],
+      totalCount: 1,
+    });
+    await act(async () => {
+      useCredentialStore.setState({ epoch: 2 });
+    });
+
+    await waitFor(() => expect(result.getByText('Other account policy')).toBeTruthy());
+    expect(result.queryByText('Staging policy')).toBeNull();
+    expect(result.queryByText('Production')).toBeNull();
+  });
+});
+
+describe('screen-level rosters and expanded-only detail reads', () => {
+  it('reads each roster once for the screen and detail only for the expanded card', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [GUARDRAIL, { ...GUARDRAIL, id: 'g2', name: 'Staging policy' }],
+        totalCount: 2,
+      },
+      // One assignable key, so the expanded section shows its add control.
+      fetchApiKeys: [{ hash: 'k1', name: 'Alpha', label: null }],
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    // The second card mounts a batch tick after the first (FlatList
+    // windowing); waiting on the first card brings both in.
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    expect(result.getByText('Staging policy')).toBeTruthy();
+
+    await fireEvent.press(nth(result.getAllByText('Show what this governs'), 0));
+    await waitFor(() => expect(result.getByText('Assign keys')).toBeTruthy(), { timeout: 5_000 });
+
+    // One roster read serves every expanded card; it is not refetched per card.
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
+    expect(mockedOpenrouter.fetchOrganizationMembers).toHaveBeenCalledTimes(1);
+    // Detail reads fired only for the expanded guardrail — never for g2,
+    // whose card is still collapsed.
+    const keyDetailIds = (
+      mockedOpenrouter.fetchGuardrailKeyAssignments as jest.Mock
+    ).mock.calls.map((call: unknown[]) => call[0]);
+    const memberDetailIds = (
+      mockedOpenrouter.fetchGuardrailMemberAssignments as jest.Mock
+    ).mock.calls.map((call: unknown[]) => call[0]);
+    expect(keyDetailIds).toEqual(['g1']);
+    expect(memberDetailIds).toEqual(['g1']);
+    expect(result.getAllByText('Show what this governs')).toHaveLength(1);
+  });
+});
+
+describe('no-key connect intent', () => {
+  it('navigates to Connect with intent=management', async () => {
+    const result = await renderScreen(<GuardrailsScreen />, { tier: null });
+    await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
   });
 });

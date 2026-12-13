@@ -87,13 +87,14 @@ Nothing below can be produced without a domain and a static host.
       even for apps that access no personal data.
 - [ ] **Enter the terms URL** in App Store Connect → App Information → App Review
       Information → Terms of Service.
-- [ ] **Add in-app links to both, in the app itself.** Guideline 5.1.1(i) wants the policy
-      reachable *inside* the app, and a reviewer who cannot find it will ask. **This code
-      change is not made and cannot be made without the URLs** — suggested placement is a
-      new `LEGAL` section at the bottom of `src/app/(tabs)/settings.tsx`, below `ABOUT`,
-      with two `ListRow`s opening the URLs through `Linking.openURL`, the same pattern the
-      screen already uses for `openrouter.ai`. The Play store listing, in contrast, needs
-      the URL in the listing only; no in-app link is required there.
+- [ ] **Point the in-app links at both, in the app itself.** Guideline 5.1.1(i) wants the
+      policy reachable *inside* the app, and a reviewer who cannot find it will ask. The
+      code is already in place: Settings → **LEGAL** (`src/app/(tabs)/settings.tsx`) shows
+      Privacy policy / Terms of service rows opening the hosted URLs once `LEGAL_DOMAIN`
+      in `src/lib/legal.ts` is set, and until then a "Privacy & terms — shown in app" row
+      expanding `DATA_SUMMARY` in-app — never a dead link. What remains is publishing the
+      documents above and setting `LEGAL_DOMAIN`. The Play store listing, in contrast,
+      needs the URL in the listing only; no in-app link is required there.
 - [ ] **The URLs must not change between submissions.** Re-pointing a policy URL after
       review has seen it is how listings get pulled.
 
@@ -132,24 +133,30 @@ eas submit --platform android --profile production
 
 ### Confirm the Android manifest requests nothing
 
-`app.json` now sets `android.blockedPermissions` for `SYSTEM_ALERT_WINDOW`,
-`READ_EXTERNAL_STORAGE` and `WRITE_EXTERNAL_STORAGE` — three permissions Expo's own
-template and `expo-image` inject and the app never uses. `SYSTEM_ALERT_WINDOW` is a Play
-*restricted* permission, and one of them is enough to trigger a Permissions Declaration
-review measured in weeks. `android-permissions.md` has the full audit.
+`app.json` sets `android.blockedPermissions` for `SYSTEM_ALERT_WINDOW`,
+`READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES` and `WRITE_EXTERNAL_STORAGE` — permissions
+Expo's own template and `expo-image` inject and the app never uses. `SYSTEM_ALERT_WINDOW`
+is a Play *restricted* permission, and one of them is enough to trigger a Permissions
+Declaration review measured in weeks.
 
-The **config** was verified during the release pass. The **merged manifest** was not — it
-needs a prebuild and a real build, neither of which ran here.
+The **release merged manifest** was re-verified on 2026-12-13
+(`android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml`).
+It declares exactly: `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`,
+`DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT`, and the app's own
+signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`. All are normal/install-time
+permissions; none prompts at runtime, and the blocked four above are absent. The full
+list, with the biometric caveat (library-declared, never prompted by the app), is in
+`app-store/play-data-safety.md` §1.
 
 ```bash
 npx expo prebuild -p android --clean
-# expect the merged AndroidManifest.xml to declare only INTERNET and VIBRATE
+# expect the merged AndroidManifest.xml to declare the eight permissions listed above
 aapt2 dump permissions app/build/outputs/apk/release/app-release.apk
 # or, on the AAB:
 unzip -p app/build/outputs/bundle/release/app-release.aab base/manifest/AndroidManifest.xml
 ```
 
-Expect exactly `INTERNET` and `VIBRATE`. If anything else appears, fix it before uploading —
+Expect exactly that list. If anything else appears, fix it before uploading —
 **do not submit a Permissions Declaration Form**; the answer to a permission the app does
 not need is to remove the request, not to justify it.
 
@@ -236,7 +243,8 @@ unzip -l <archive>/Products/Applications/OpenRouter.app | grep PrivacyInfo
 - [ ] **Short description**: `Unofficial client for your OpenRouter balance, spend, models
       and API keys.` (74/80).
 - [ ] **Full description**: the block in `app-store/play-store-listing.md`, currently
-      **3,913 characters** against Google's 4,000 limit. **Re-count after any edit** — the
+      **3,963 characters** against Google's 4,000 limit (re-counted 2026-12-13 after the
+      logo-host privacy disclosure was added). **Re-count after any edit** — the
       limit counts full- and half-width characters alike.
 - [ ] **App content → Data safety**: `play-data-safety.md` — *Collects: Yes · Shared:
       Yes · Personal info → User IDs · App functionality · Required · Encrypted in

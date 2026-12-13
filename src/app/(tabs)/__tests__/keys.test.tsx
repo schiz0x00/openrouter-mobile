@@ -33,7 +33,13 @@ import {
   isKeyCapped,
 } from '../../../components/keys/keyForm';
 import { summarizeKeyUsage } from '../../../lib/analytics/summary';
-import { givenApi, mockedOpenrouter, renderScreen, waitFor } from '../../../testing/screen';
+import {
+  givenApi,
+  mockedOpenrouter,
+  renderScreen,
+  routerMock,
+  waitFor,
+} from '../../../testing/screen';
 
 jest.mock('expo-clipboard', () => ({
   setStringAsync: jest.fn(async () => true),
@@ -92,6 +98,22 @@ beforeEach(() => {
   clipboard.setStringAsync.mockResolvedValue(true);
   clipboard.getStringAsync.mockClear();
   clipboard.getStringAsync.mockResolvedValue('');
+});
+
+describe('no key connected', () => {
+  it('connects with management intent, because this tab is management-gated whole', async () => {
+    const result = await renderScreen(<KeysScreen />, { tier: null });
+    expect(
+      await result.findByText(
+        'Connect an OpenRouter Management key to create, edit and delete API keys.'
+      )
+    ).toBeTruthy();
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
+  });
 });
 
 describe('the list', () => {

@@ -1014,7 +1014,13 @@ export default function KeysScreen() {
               : 'Connect an OpenRouter Management key to create, edit and delete API keys.'
           }
           primaryAction={
-            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+            <Button
+              label="Connect a key"
+              block
+              onPress={() =>
+                router.push({ pathname: '/connect', params: { intent: 'management' } })
+              }
+            />
           }
         />
       </Screen>

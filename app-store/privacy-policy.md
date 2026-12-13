@@ -1,6 +1,6 @@
 # Privacy Policy — OpenRouter Mobile
 
-**Last updated:** 28 September 2026
+**Last updated:** 13 December 2026
 **Applies to:** OpenRouter Mobile for iOS and Android (bundle id / package `ai.openrouter.mobile`)
 **Contact:** makan.midyaty@gmail.com
 
@@ -10,8 +10,11 @@
 
 This app has no server, and the person who made it never receives any of your data.
 It talks to one service — `openrouter.ai` — using a credential you supply yourself, and
-it keeps that credential in your device's own keychain. There is no analytics, no crash
-reporting, no advertising, and no tracking of any kind.
+it keeps that credential in your device's own keychain. Lab logos also load from
+`openrouter.ai` (hosted icons directly, and favicons through its `image-proxy`, which
+retrieves them from Google's `t0.gstatic.com` faviconV2 service); no account data or API
+key is sent on a logo request. There is no analytics, no crash reporting, no advertising,
+and no tracking of any kind.
 
 ---
 
@@ -68,9 +71,17 @@ Category by category:
 
 ## 3. What the app sends, and to whom
 
-The app contacts exactly one host: **`https://openrouter.ai/api/v1`**, using the API
-key you provide. That is your own OpenRouter account, reached with your own credential.
-It is not the developer's service, and the developer has no access to it.
+The app contacts one host from the device: **`openrouter.ai`**, over HTTPS. Its account
+requests go to **`https://openrouter.ai/api/v1`** using the API key you provide. That is
+your own OpenRouter account, reached with your own credential. It is not the developer's
+service, and the developer has no access to it.
+
+Lab logos are the one other request. Hosted icons are fetched from
+`https://openrouter.ai/images/icons/…` directly; a lab's favicon is fetched through
+OpenRouter's image-proxy (`https://openrouter.ai/api/frontend/v1/image-proxy`), which
+retrieves it from Google's faviconV2 service on `t0.gstatic.com` using only the lab's
+public homepage URL. Logo requests carry no `Authorization` header — only a `User-Agent`
+naming the app — so no account data or API key is sent to a logo host.
 
 Every request sends your OpenRouter API key in the `Authorization` header, because
 that is how OpenRouter authenticates you. Alongside it the app sends three fixed
@@ -98,17 +109,19 @@ device, and the developer is not a party to that exchange.
 
 ## 4. What the app stores on your device
 
-Only three things, all local:
+All local, and all account-derived items stay in the first three rows:
 
 | What | Where | Notes |
 | --- | --- | --- |
 | Your OpenRouter API key | iOS Keychain / Android Keystore, via the system secure store | The only secret. Marked *this device only*, so it is readable only while your device is unlocked and is not carried over by a backup to another device. |
 | A redacted key label, key type, and your OpenRouter account id | On-device app storage (`AsyncStorage`) | For example `sk-or-v1-au7…890`, whether it is a regular or a Management key, and the account id OpenRouter reports. No secret material. This is the account identifier the app's store listing declares. |
 | Your light / dark / system theme choice | On-device app storage (`AsyncStorage`) | Not account data, and not declared. |
+| The public model catalog and provider-icon list | On-device app files, plus the image cache for lab logos | Credential-free public data (`GET /api/v1/models` needs no key), kept so the catalog opens instantly on the next launch. Nothing account-derived is written there, and the in-app wipe removes it. |
 
 Account figures you see — balance, spend, activity — are **not** stored to disk. They
 are held in memory for the life of the app process and are gone when the app closes or
-is terminated.
+is terminated. Only the credential-free public catalog and provider icons above are
+persisted to disk.
 
 **No biometric gate.** The app does not use Face ID, Touch ID or any other biometric
 prompt, and asks for no protected-resource permission. The key is protected by the
@@ -124,9 +137,12 @@ holds it in memory for that browsing session only. It does not fall back to
 No third-party analytics, advertising, attribution or crash-reporting company receives
 anything from this app. There are none in it.
 
-OpenRouter is the one service your data reaches. It is a service **you** chose and
+OpenRouter is the one service your account data reaches. It is a service **you** chose and
 already have an account with, not a third party the developer added to the app. The
-developer has no relationship with, and no visibility into, that traffic.
+developer has no relationship with, and no visibility into, that traffic. The one other
+recipient of anything from this app is Google's favicon service (`t0.gstatic.com`),
+reached only through OpenRouter's image-proxy and only with a lab's public homepage URL —
+no user data is sent to it.
 
 ## 6. How to delete your data
 
@@ -182,8 +198,9 @@ To have the app forget everything it has on your device, use
 
 The API key is stored in the platform's secure store (iOS Keychain / Android
 Keystore) and never written to app storage, a log line, or a URL. It is held in memory
-only for the life of the app process. The app makes no request to any host other than
-`openrouter.ai`, over HTTPS.
+only for the life of the app process. Every request the app makes goes to `openrouter.ai`
+over HTTPS; favicon images are retrieved by its image-proxy from Google's `t0.gstatic.com`
+faviconV2 service, and no API key or account data is sent on a logo request.
 
 Two further facts, because a security section that only reassures is not a security
 section. There is no biometric prompt: the key is protected by the keychain and the

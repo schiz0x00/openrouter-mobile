@@ -70,7 +70,8 @@ export const AFFILIATION_NOTICE =
  * document the user has to find.
  */
 export const DATA_SUMMARY = [
-  'Your API key is stored in this device’s secure keystore (iOS Keychain / Android Keystore). It is never sent anywhere except to OpenRouter’s API, and never written to a log.',
-  'The app makes requests only to openrouter.ai. It embeds no analytics, no crash reporting, no advertising, and no third-party tracking.',
+  'Your API key is stored in this device’s secure keystore (iOS Keychain / Android Keystore). It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.',
+  'Lab logos are fetched from openrouter.ai: hosted icons directly, and favicons through its image-proxy, which retrieves them from Google’s t0.gstatic.com faviconV2 service using only a lab’s public homepage URL. No account data or API key is sent to a logo host.',
+  'The app embeds no analytics, no crash reporting, no advertising, and no third-party tracking.',
   'Your OpenRouter account, usage and billing are governed by OpenRouter’s own terms and privacy policy, not this app’s.',
 ].join('\n');

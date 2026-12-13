@@ -228,9 +228,131 @@ export function ProgressMeter({
   noLimit = false,
   style,
 }: ProgressMeterProps) {
+  // Measured-ness and the clamped geometry are pure arithmetic, computed
+  // here with no hooks at all. The branch is then taken *between component
+  // types* rather than below hooks: the no-cap/unmeasured statement is a
+  // separate static component that never allocates a shared value, an
+  // animated style or an animation effect, and only a real fraction mounts
+  // the animated inner component. That matters where this runs per row —
+  // every Keys row carries a meter, and the uncapped/unmeasured rows are
+  // the common case, so paying Reanimated's per-instance cost (and keeping
+  // its subscriptions live) for a row that renders no track at all is pure
+  // waste on the low-end Android this targets. Hooks order is safe because
+  // each branch component calls its own hooks unconditionally; crossing
+  // between branches remounts the inner component, which seeds its shared
+  // value at the then-current fraction — exactly the no-entrance-sweep
+  // mount the animated component documents below.
+  const effective = unclampedRatio ?? value;
+  const measuredValue =
+    typeof effective === 'number' && Number.isFinite(effective) ? effective : null;
+
+  const name = accessibilityLabel ?? caption ?? 'Progress';
+
+  // No cap, or a consumption nobody measured: **no track at all**. An empty
+  // grey track beside a "—" reads as a broken or still-loading meter (the
+  // uncapped-key card did exactly this), and the warning tone never showed
+  // because the fill was 0% wide. The label and "No limit" carry the whole
+  // statement. A NaN ratio is unmeasured too, never rendered as a width.
+  if (measuredValue === null) {
+    return <StaticProgressMeter caption={caption} name={name} noLimit={noLimit} style={style} />;
+  }
+
+  const clamped = Math.max(0, Math.min(1, measuredValue));
+  // The overflow segment is a marker past the cap, not a scaled measure: its
+  // share is floored so a 2% overage is visible at all and capped so a 3×
+  // overage still reads as a meter. The exact figure is in the caption
+  // percentage and the accessibility label, both from `effective`.
+  const overflowShare = measuredValue > 1 ? Math.min(0.35, Math.max(0.08, measuredValue - 1)) : 0;
+  // The fill's share of the track: everything except the overflow segment
+  // reserved at the logical end edge. This is the value the animation
+  // drives, so crossing the cap animates the fill back as the overflow
+  // segment appears.
+  const fillFraction = clamped * (1 - overflowShare);
+
+  return (
+    <AnimatedProgressMeter
+      fillFraction={fillFraction}
+      clamped={clamped}
+      overflowShare={overflowShare}
+      percent={formatPercent(measuredValue, { decimals: 0 })}
+      name={name}
+      tone={tone}
+      height={height}
+      caption={caption}
+      style={style}
+    />
+  );
+}
+
+/**
+ * The no-cap/unmeasured statement: no track, no animation hooks.
+ *
+ * Deliberately hook-free beyond what `Text` itself does — this is the
+ * branch every uncapped Keys row renders, so it must cost a `View` and two
+ * lines of text and nothing else. The accessible name and the "No limit" /
+ * "—" line carry the whole statement (see `ProgressMeter`).
+ */
+function StaticProgressMeter({
+  caption,
+  name,
+  noLimit,
+  style,
+}: {
+  caption?: string;
+  name: string;
+  noLimit: boolean;
+  style?: StyleProp<ViewStyle>;
+}) {
+  return (
+    <View
+      accessible
+      accessibilityLabel={noLimit ? `${name}: No limit` : `${name}: unavailable`}
+      style={[caption ? styles.meterCaption : null, style]}
+    >
+      {caption ? (
+        <Text variant="caption" tone="tertiary" numberOfLines={1} style={styles.meterCaptionText}>
+          {caption}
+        </Text>
+      ) : null}
+      <Text variant="caption" tone="secondary" tabular numberOfLines={1}>
+        {noLimit ? 'No limit' : '—'}
+      </Text>
+    </View>
+  );
+}
+
+/**
+ * The measured meter: caption row, track, animated fill and (past the cap)
+ * the ticked overflow segment. Mounted only when a real, finite fraction
+ * exists, so its Reanimated hooks are paid solely by meters that animate.
+ */
+function AnimatedProgressMeter({
+  fillFraction,
+  clamped,
+  overflowShare,
+  percent,
+  name,
+  tone,
+  height,
+  caption,
+  style,
+}: {
+  /** The fill's animated share of the track, 0..1 (see `ProgressMeter`). */
+  fillFraction: number;
+  /** The capped fraction, for the `progressbar` value. */
+  clamped: number;
+  /** Reserved overflow share past the cap; 0 at or below it. */
+  overflowShare: number;
+  /** True percentage from the unclamped ratio, caption and label alike. */
+  percent: string;
+  name: string;
+  tone: NonNullable<ProgressMeterProps['tone']>;
+  height: number;
+  caption?: string;
+  style?: StyleProp<ViewStyle>;
+}) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
-  const effective = unclampedRatio ?? value;
   const fill =
     tone === 'accent'
       ? theme.colors.accent
@@ -239,27 +361,7 @@ export function ProgressMeter({
         : tone === 'warning'
           ? theme.colors.warning
           : theme.colors.danger;
-
-  // Measured-ness and the clamped geometry are computed before the hooks so
-  // the animation hooks below run unconditionally on every render, including
-  // the no-track branch (hooks may not sit below an early return).
-  const measuredValue =
-    typeof effective === 'number' && Number.isFinite(effective) ? effective : null;
-  const clamped = measuredValue === null ? 0 : Math.max(0, Math.min(1, measuredValue));
-  // The overflow segment is a marker past the cap, not a scaled measure: its
-  // share is floored so a 2% overage is visible at all and capped so a 3×
-  // overage still reads as a meter. The exact figure is in the caption
-  // percentage and the accessibility label, both from `effective`.
-  const overflowShare =
-    measuredValue !== null && measuredValue > 1
-      ? Math.min(0.35, Math.max(0.08, measuredValue - 1))
-      : 0;
   const over = overflowShare > 0;
-  // The fill's share of the track: everything except the overflow segment
-  // reserved at the logical end edge. This is the value the animation
-  // drives, so crossing the cap animates the fill back as the overflow
-  // segment appears.
-  const fillFraction = clamped * (1 - overflowShare);
 
   // The fill animates between refreshes instead of jumping: a meter that
   // snaps from 38% to 61% on every poll reads as a glitch next to the chart
@@ -287,34 +389,6 @@ export function ProgressMeter({
     transform: [{ scaleX: fillProgress.value }],
   }));
   const isRTL = I18nManager.isRTL;
-
-  // No cap, or a consumption nobody measured: **no track at all**. An empty
-  // grey track beside a "—" reads as a broken or still-loading meter (the
-  // uncapped-key card did exactly this), and the warning tone never showed
-  // because the fill was 0% wide. The label and "No limit" carry the whole
-  // statement. A NaN ratio is unmeasured too, never rendered as a width.
-  if (measuredValue === null) {
-    const name = accessibilityLabel ?? caption ?? 'Progress';
-    return (
-      <View
-        accessible
-        accessibilityLabel={noLimit ? `${name}: No limit` : `${name}: unavailable`}
-        style={[caption ? styles.meterCaption : null, style]}
-      >
-        {caption ? (
-          <Text variant="caption" tone="tertiary" numberOfLines={1} style={styles.meterCaptionText}>
-            {caption}
-          </Text>
-        ) : null}
-        <Text variant="caption" tone="secondary" tabular numberOfLines={1}>
-          {noLimit ? 'No limit' : '—'}
-        </Text>
-      </View>
-    );
-  }
-
-  const percent = formatPercent(effective, { decimals: 0 });
-  const name = accessibilityLabel ?? caption ?? 'Progress';
 
   return (
     <View style={style}>

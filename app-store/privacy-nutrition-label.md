@@ -1,6 +1,6 @@
 # App Privacy (Privacy Nutrition Label) — exact App Store Connect answers
 
-**App:** OpenRouter Mobile · **Bundle id:** `ai.openrouter.mobile` · **Date prepared:** 28 September 2026
+**App:** OpenRouter Mobile · **Bundle id:** `ai.openrouter.mobile` · **Date prepared:** 28 September 2026 (network and Android-manifest evidence re-verified 13 December 2026)
 
 This file is the literal set of answers to enter in **App Store Connect → App Privacy**.
 It is a legal declaration. Every answer below is traceable to a specific fact in the
@@ -64,9 +64,13 @@ answering "No" is:
    cannot create an account. The user holds an account with OpenRouter and uses a
    credential OpenRouter issued to them. The App is the client in that exchange; the
    Developer is not a party to it and has no visibility into it.
-2. **The Developer cannot access the transmitted data.** There is no backend, no proxy,
-   no relay, and no log of request bodies or headers. `src/lib/api/client.ts` is the only
-   network path in the app; it constructs a `fetch` to `API_BASE_URL` and nothing else.
+2. **The Developer cannot access the transmitted data.** There is no backend of the
+   Developer's own, no relay, and no log of request bodies or headers.
+   `src/lib/api/client.ts` is the only *authenticated account* network path in the app.
+   Lab-logo images load through `expo-image` from `openrouter.ai` only — hosted icons
+   directly, favicons through OpenRouter's `image-proxy` (which retrieves them from
+   Google's `t0.gstatic.com` faviconV2 using only the lab's public homepage URL) — with
+   no `Authorization` header, so no key or account data rides a logo request.
 3. **Apple's own data-type list has no "credential" or "API key" category.** The closest
    is "User ID", and the OpenRouter user id is exactly that — `GET /api/v1/key` returns
    `creator_user_id`, and the app stores it (see below).
@@ -104,13 +108,13 @@ collects nothing for anyone but the user.
 
 | Claim | Evidence in the repository |
 | --- | --- |
-| No backend of any kind | The only outbound host is `https://openrouter.ai/api/v1`, hard-coded in `src/lib/api/client.ts:32`. Grep for any other absolute URL in `src/` returns only test fixtures (`https://app.example.com/auth`, `http://localhost`) in `src/lib/auth/pkce.test.ts`. |
+| No backend of any kind | The device contacts one host: `openrouter.ai` — account requests to `https://openrouter.ai/api/v1` (`src/lib/api/client.ts`), the provider-icon list and logo image-proxy under `https://openrouter.ai/api/frontend/v1`, and hosted logos under `https://openrouter.ai/images/icons/` (`src/lib/catalog/vendorLogos.ts`). The image-proxy is OpenRouter's own route; it retrieves favicons upstream from Google's `t0.gstatic.com/faviconV2` using only the lab's public homepage URL. Logo requests carry no API key or account data. |
 | No analytics SDK | `package.json` dependencies contain no analytics or crash package. No `@react-native-firebase`, no `sentry`, no `segment`, no `posthog`, no `mixpanel`, no `amplitude`, no `expo-analytics`. |
 | No crash reporter | No crash SDK in dependencies; no unhandled-error reporting call in `src/`. Errors are surfaced in the UI as typed `ApiError` values (`src/lib/api/errors.ts`). |
 | No advertising | No ad SDK in dependencies; no ad surfaces in the UI. |
 | No tracking / no IDFA | No `expo-ads`, no `AdSupport`, no `ASIdentifierManager`, no `idfa` in `src/` or in any dependency's native source. `NSPrivacyTracking` is `false` in `assets/PrivacyInfo.xcprivacy` and `NSPrivacyTrackingDomains` is empty. |
 | No ATT prompt | `AppTrackingTransparency` is never requested; there is no `requestTrackingAuthorization` call site. Correct, because presenting the prompt without tracking is a guideline violation. |
-| No permissions requested | The app *requests* nothing, and actively removes three it never uses. On iOS: `ITSAppUsesNonExemptEncryption: false` is not a permission, and it is the **only** privacy-adjacent Info.plist key the build produces — `expo-secure-store`'s `NSFaceIDUsageDescription` is explicitly disabled (`"faceIDPermission": false`), because the app never requests a Face ID prompt. On Android: `app.json` sets `android.blockedPermissions` for `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE` and `WRITE_EXTERNAL_STORAGE`, which Expo's own template and `expo-image` inject; the merge result is `INTERNET` and `VIBRATE` only. See `android-permissions.md`. |
+| No runtime permissions requested | The app prompts for no runtime permission, on either platform. On iOS: `ITSAppUsesNonExemptEncryption: false` is not a permission, and it is the **only** privacy-adjacent Info.plist key the build produces — `expo-secure-store`'s `NSFaceIDUsageDescription` is explicitly disabled (`"faceIDPermission": false`), because the app never requests a Face ID prompt. On Android, the **release merged manifest** (`android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml`, re-verified 2026-12-13) declares `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT`, and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` — all normal, install-time permissions that never prompt. `USE_BIOMETRIC`/`USE_FINGERPRINT` are declared by merged libraries; the app itself never invokes a biometric prompt. `app.json` blocks `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES` and `WRITE_EXTERNAL_STORAGE`, and none of them is in the release merged manifest. No location, contacts, photos, files, camera or microphone permission is declared. |
 | Nothing is logged | `grep -rn "console\." src/` returns zero matches outside tests; the ESLint config sets `no-console` to warn in app code. |
 
 ### What is stored, and where
@@ -128,7 +132,9 @@ as part of the credential that identifies it. The app never transmits it by itse
 
 The theme preference is not account data and is not declared. Account figures (balance,
 activity, analytics, generation detail) are held in the in-memory TanStack Query cache
-only — there is no query persister in the project.
+only. The one persisted slice is credential-free public data — the `models` catalog and
+`providers` (incl. provider icons) queries, allow-listed in
+`src/lib/storage/queryCache.ts`; nothing account-derived is ever written to disk.
 
 ### What is transmitted
 
@@ -143,6 +149,13 @@ X-OpenRouter-Categories: cli-agent
 
 These are OpenRouter's public app-ranking attribution fields. They are set to constants at
 build time; there is no per-user value, and they are not read from device state.
+
+Logo requests are separate and carry none of the above: no `Authorization` header and no
+attribution headers, only `User-Agent: OpenRouterMobile/1.0`. A favicon lookup sends the
+lab's public homepage URL — nothing about the user — as the `url` parameter to
+`openrouter.ai`'s image-proxy, which fetches the image from Google's `t0.gstatic.com`
+faviconV2 service. That is a favicon cache lookup, not a tracking domain: no identifier
+is sent to it, and it is not used to profile the user across apps or sites.
 
 ### Where OpenRouter's own data goes
 

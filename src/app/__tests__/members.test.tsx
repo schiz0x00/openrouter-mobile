@@ -31,12 +31,14 @@ import { Platform, StyleSheet } from 'react-native';
 import MembersScreen, { memberName } from '../members';
 import { ApiError } from '../../lib/api/errors';
 import type { OrganizationMember } from '../../lib/api/schemas';
+import { useCredentialStore } from '../../state/credential';
 import {
   givenApi,
   givenApiFailure,
   mockedOpenrouter,
   renderScreen,
   resetApi,
+  routerMock,
   waitFor,
 } from '../../testing/screen';
 
@@ -400,6 +402,13 @@ describe('credential gates', () => {
 
     await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
     expect(result.queryByText('Personal account')).toBeNull();
+    // This screen gates on a Management key, so its Connect prompt must say
+    // so via the shared `intent` param rather than opening a plain Connect.
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
   });
 });
 
@@ -481,6 +490,131 @@ describe('load more paging', () => {
       expect(result.getByText('OpenRouter returned no further members.')).toBeTruthy()
     );
     expect(result.queryByText('Load more members')).toBeNull();
+  });
+
+  it('drops page-2 rows when the credential epoch changes (account swap)', async () => {
+    const frankB = makeMember({
+      id: 'm-frank-b',
+      first_name: 'Frank',
+      last_name: 'Bee',
+      email: 'frank@b.example.com',
+      role: 'admin',
+    });
+    let swapped = false;
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (swapped) return { data: [frankB], totalCount: 1 };
+        return params?.offset === 2
+          ? { data: [CAROL], totalCount: 3 }
+          : { data: [ALICE, BOB], totalCount: 3 };
+      }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more members'));
+    // Account A's page-2 row (`extraMembers`) is now part of the roster.
+    await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy());
+    expect(result.queryByText('Load more members')).toBeNull();
+
+    // Credential swap: epoch bump + a different account's profile. Without
+    // an epoch reset, `extraMembers=[CAROL]` and `fetchedTotal=3` would
+    // merge into account B's roster below.
+    swapped = true;
+    await act(async () => {
+      useCredentialStore.setState({
+        epoch: 2,
+        profile: { label: 'sk-or-v1-test…test', tier: 'management', userId: 'user_2' },
+      });
+    });
+
+    await waitFor(() => expect(result.getByText('Frank Bee')).toBeTruthy());
+    expect(result.queryByText('Carol Example')).toBeNull();
+    expect(result.queryByText('Alice Example')).toBeNull();
+    expect(result.queryByText('Bob Example')).toBeNull();
+    // Account A's `fetchedTotal` (3) must not invent a shortfall against
+    // account B's complete roster of 1.
+    expect(result.queryByText(/Showing .* members/)).toBeNull();
+    expect(result.queryByText('Load more members')).toBeNull();
+  });
+
+  it('clears load-more error state when the credential epoch changes', async () => {
+    const frankB = makeMember({
+      id: 'm-frank-b',
+      first_name: 'Frank',
+      last_name: 'Bee',
+      email: 'frank@b.example.com',
+      role: 'admin',
+    });
+    let swapped = false;
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (swapped) return { data: [frankB], totalCount: 40 };
+        if (params?.offset === 2) {
+          throw new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' });
+        }
+        return { data: [ALICE, BOB], totalCount: 40 };
+      }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+
+    swapped = true;
+    await act(async () => {
+      useCredentialStore.setState({
+        epoch: 2,
+        profile: { label: 'sk-or-v1-test…test', tier: 'management', userId: 'user_2' },
+      });
+    });
+
+    await waitFor(() => expect(result.getByText('Frank Bee')).toBeTruthy());
+    // The previous account's load-more error is gone, and account B's
+    // shortfall (1 of 40) offers Load more again rather than staying in
+    // whatever terminal load-more state account A left behind.
+    expect(result.queryByText('OpenRouter returned a server error.')).toBeNull();
+    expect(result.queryByText('OpenRouter returned no further members.')).toBeNull();
+    expect(result.getByText('Load more members')).toBeTruthy();
+    expect(result.queryByText('Alice Example')).toBeNull();
+  });
+
+  it('clears load-more exhausted state when the credential epoch changes', async () => {
+    const frankB = makeMember({
+      id: 'm-frank-b',
+      first_name: 'Frank',
+      last_name: 'Bee',
+      email: 'frank@b.example.com',
+      role: 'admin',
+    });
+    let swapped = false;
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (swapped) return { data: [frankB], totalCount: 40 };
+        return params?.offset === 2
+          ? { data: [ALICE, BOB], totalCount: 40 }
+          : { data: [ALICE, BOB], totalCount: 40 };
+      }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned no further members.')).toBeTruthy()
+    );
+
+    swapped = true;
+    await act(async () => {
+      useCredentialStore.setState({
+        epoch: 2,
+        profile: { label: 'sk-or-v1-test…test', tier: 'management', userId: 'user_2' },
+      });
+    });
+
+    await waitFor(() => expect(result.getByText('Frank Bee')).toBeTruthy());
+    expect(result.queryByText('OpenRouter returned no further members.')).toBeNull();
+    expect(result.getByText('Load more members')).toBeTruthy();
   });
 });
 

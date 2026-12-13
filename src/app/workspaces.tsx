@@ -528,24 +528,21 @@ function WorkspaceCard({
   tier,
   epoch,
   online,
-  upsertMutate,
-  removeMutate,
-  resetBudgetMutations,
-  budgetPending,
-  budgetError,
+  onEditBudget,
 }: {
   workspace: Workspace;
   tier: 'management' | null;
   epoch: number;
   online: boolean;
-  upsertMutate: ReturnType<typeof useUpsertWorkspaceBudget>['mutate'];
-  removeMutate: ReturnType<typeof useDeleteWorkspaceBudget>['mutate'];
-  resetBudgetMutations: () => void;
-  budgetPending: boolean;
-  budgetError: ApiError | null;
+  /**
+   * Ask the screen to open its single budget editor for this workspace and
+   * interval. The editor, its mutations and the optimistic patch all live at
+   * screen level now — mounting one sheet per card kept a `Modal` (and its
+   * internal form state) alive for every workspace in the list.
+   */
+  onEditBudget: (workspaceId: string, state: IntervalState) => void;
 }) {
   const theme = useTheme();
-  const client = useQueryClient();
 
   /**
    * Budgets are read lazily: the first expand turns the query on (the hook
@@ -558,12 +555,6 @@ function WorkspaceCard({
   const [expanded, setExpanded] = useState(false);
   const budgets = useWorkspaceBudgetsWithEpoch(tier, hasOpened ? workspace.id : null, epoch);
   const offlinePending = isOfflinePending(budgets.isPending, budgets.fetchStatus, online);
-  const [editing, setEditing] = useState<IntervalState | null>(null);
-
-  const budgetsKey = useMemo(
-    () => ['workspaces', 'budgets', workspace.id, epoch] as const,
-    [epoch, workspace.id]
-  );
 
   /**
    * One request per workspace, on first expand. The budgets route is a
@@ -651,145 +642,10 @@ function WorkspaceCard({
           ? 'Caps unread'
           : 'Checking caps…';
 
-  const close = useCallback(() => setEditing(null), []);
-
-  /**
-   * Opening an editor clears the previous attempt's error first. The mutation
-   * objects outlive the editor, so without this a failure from a cap the user
-   * already gave up on reappears above the next, untouched form — and that
-   * includes a failed *removal*: the editor shows `upsert.error ?? remove.error`,
-   * so a stale `DELETE` error would be attributed to whatever interval the user
-   * opened next.
-   */
-  const openEditor = useCallback(
-    (state: IntervalState) => {
-      resetBudgetMutations();
-      setEditing(state);
-    },
-    [resetBudgetMutations]
-  );
-
   const toggleExpanded = useCallback(() => {
     setHasOpened(true);
     setExpanded((value) => !value);
   }, []);
-
-  /**
-   * Writes patch the cached budget list first and roll back on error, so the
-   * row the editor was opened from already shows the new cap (or its absence)
-   * when the sheet closes — no flip-flop back to the old value while the
-   * invalidated refetch lands. The hooks still invalidate on settle; the
-   * patch is what the reader sees in between.
-   */
-  /**
-   * Applies an optimistic patch to the cached budget list and returns what
-   * was there before, so a failed write can put it back. The patch lands
-   * before `mutate` is called (per-call `onMutate` options do not exist in
-   * this React Query version), which is the same moment from the reader's
-   * side: the row already shows the new state while the request flies.
-   */
-  const patchBudgets = useCallback(
-    async (update: (rows: WorkspaceBudget[]) => WorkspaceBudget[]) => {
-      // Captured before the first await: this screen-level patch lives
-      // outside the mutation hooks' wipe guard, so it carries its own. A
-      // wipe landing while the cancel below is in flight bumps the
-      // generation; the re-check then refuses the optimistic write, and the
-      // caller aborts the mutate entirely — a superseded write must not
-      // resurrect pre-wipe rows into the just-cleared cache.
-      const wipeGeneration = currentWipeGeneration();
-      await client.cancelQueries({ queryKey: budgetsKey });
-      if (!isWipeGenerationCurrent(wipeGeneration)) {
-        return { previous: undefined, wipeGeneration, superseded: true as const };
-      }
-      const previous = client.getQueryData<WorkspaceBudget[]>(budgetsKey);
-      if (previous) client.setQueryData<WorkspaceBudget[]>(budgetsKey, update(previous));
-      return { previous, wipeGeneration, superseded: false as const };
-    },
-    [budgetsKey, client]
-  );
-
-  const rollbackBudgets = useCallback(
-    (previous: WorkspaceBudget[] | undefined, wipeGeneration: number) => () => {
-      if (!isWipeGenerationCurrent(wipeGeneration)) return;
-      if (previous) client.setQueryData(budgetsKey, previous);
-    },
-    [budgetsKey, client]
-  );
-
-  const save = useCallback(
-    (state: IntervalState, limitUsd: number) => {
-      // `lifetime` is unreachable from the UI: its row is disabled. The guard
-      // is here so a future caller cannot PUT an interval the route rejects.
-      if (state === 'lifetime') return;
-      void patchBudgets((rows) => {
-        const index = rows.findIndex((budget) => budget.reset_interval === state);
-        const optimistic: WorkspaceBudget =
-          index >= 0
-            ? { ...rows[index], limit_usd: limitUsd }
-            : {
-                id: null,
-                workspace_id: workspace.id,
-                limit_usd: limitUsd,
-                reset_interval: state,
-                created_at: null,
-                updated_at: null,
-              };
-        return index >= 0
-          ? rows.map((budget, i) => (i === index ? optimistic : budget))
-          : [...rows, optimistic];
-      }).then(({ previous, wipeGeneration, superseded }) => {
-        if (superseded || !isWipeGenerationCurrent(wipeGeneration)) return;
-        upsertMutate(
-          { workspaceId: workspace.id, interval: state, limitUsd },
-          {
-            onError: rollbackBudgets(previous, wipeGeneration),
-            onSettled: () => {
-              if (!isWipeGenerationCurrent(wipeGeneration)) return;
-              void client.invalidateQueries({
-                queryKey: ['workspaces', 'budgets', workspace.id],
-              });
-            },
-            onSuccess: close,
-          }
-        );
-      });
-    },
-    [client, close, patchBudgets, rollbackBudgets, upsertMutate, workspace.id]
-  );
-
-  /**
-   * Clearing a cap is a `DELETE`, not a `PUT` of 0.
-   *
-   * `PUT /budgets/{interval}` documents `limit_usd` as "must be greater than 0",
-   * so the old `onSave(0)` asked the server for a zero-dollar cap and left the
-   * existing one exactly where it was — a button labelled "Remove cap" that
-   * most likely removed nothing. The route that actually removes a cap is
-   * `DELETE /budgets/{interval}`, so that is what this calls.
-   */
-  const clear = useCallback(
-    (state: IntervalState) => {
-      if (state === 'lifetime') return;
-      void patchBudgets((rows) => rows.filter((budget) => budget.reset_interval !== state)).then(
-        ({ previous, wipeGeneration, superseded }) => {
-          if (superseded || !isWipeGenerationCurrent(wipeGeneration)) return;
-          removeMutate(
-            { workspaceId: workspace.id, interval: state },
-            {
-              onError: rollbackBudgets(previous, wipeGeneration),
-              onSettled: () => {
-                if (!isWipeGenerationCurrent(wipeGeneration)) return;
-                void client.invalidateQueries({
-                  queryKey: ['workspaces', 'budgets', workspace.id],
-                });
-              },
-              onSuccess: close,
-            }
-          );
-        }
-      );
-    },
-    [client, close, patchBudgets, removeMutate, rollbackBudgets, workspace.id]
-  );
 
   const byokState = triState(workspace.include_byok_in_budgets);
   const loggingState = triState(workspace.is_observability_io_logging_enabled);
@@ -805,8 +661,6 @@ function WorkspaceCard({
     workspace.slug?.trim() && workspace.slug.trim() !== workspace.id
       ? `${workspace.slug.trim()} · ${workspace.id}`
       : workspace.id;
-
-  const editingBudget = editing ? byInterval.get(editing) : undefined;
 
   // The expanded body as one flat, keyed row array: `RowGroup` puts its
   // hairline between children, so the rows have to arrive as siblings —
@@ -979,7 +833,7 @@ function WorkspaceCard({
                 key={row.state}
                 state={row.state}
                 budget={row.budget}
-                onEdit={() => openEditor(row.state)}
+                onEdit={() => onEditBudget(workspace.id, row.state)}
               />
             ))
           : []),
@@ -1025,101 +879,79 @@ function WorkspaceCard({
     : [];
 
   return (
-    <>
-      <RowGroup testID={`workspace-${workspace.id}`}>
-        {/* Header: name first, the workspace id as secondary mono text under
+    <RowGroup testID={`workspace-${workspace.id}`}>
+      {/* Header: name first, the workspace id as secondary mono text under
             it, and the cap summary on the right. The whole row is the expand
             toggle — collapsed is the resting shape of every card. */}
-        <Pressable
-          testID={`workspace-expand-${workspace.id}`}
-          onPress={toggleExpanded}
-          accessibilityRole="button"
-          accessibilityLabel={[workspace.name, slugLine, capValue].join(', ')}
-          accessibilityHint={
-            expanded
-              ? 'Hides defaults, flags and spend caps'
-              : 'Shows defaults, flags and spend caps'
-          }
-          accessibilityState={{ expanded }}
-          style={({
-            pressed,
-            hovered,
-            focused,
-          }: {
-            pressed: boolean;
-            hovered?: boolean;
-            focused?: boolean;
-          }) => [
-            styles.cardHeader,
-            {
-              paddingHorizontal: theme.spacing.lg,
-              paddingVertical: theme.spacing.md,
-              gap: theme.spacing.md,
-            },
-            pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
-            focused
-              ? {
-                  outlineColor: theme.colors.accent,
-                  outlineWidth: 2,
-                  outlineStyle: 'solid' as const,
-                }
-              : null,
-          ]}
-        >
-          <View style={styles.cardHeaderMain}>
-            <Text variant="bodyStrong" numberOfLines={2}>
-              {workspace.name}
-            </Text>
-            <Text variant="mono" tone="tertiary" numberOfLines={1} style={{ marginTop: 2 }}>
-              {slugLine}
-            </Text>
+      <Pressable
+        testID={`workspace-expand-${workspace.id}`}
+        onPress={toggleExpanded}
+        accessibilityRole="button"
+        accessibilityLabel={[workspace.name, slugLine, capValue].join(', ')}
+        accessibilityHint={
+          expanded ? 'Hides defaults, flags and spend caps' : 'Shows defaults, flags and spend caps'
+        }
+        accessibilityState={{ expanded }}
+        style={({
+          pressed,
+          hovered,
+          focused,
+        }: {
+          pressed: boolean;
+          hovered?: boolean;
+          focused?: boolean;
+        }) => [
+          styles.cardHeader,
+          {
+            paddingHorizontal: theme.spacing.lg,
+            paddingVertical: theme.spacing.md,
+            gap: theme.spacing.md,
+          },
+          pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
+          focused
+            ? {
+                outlineColor: theme.colors.accent,
+                outlineWidth: 2,
+                outlineStyle: 'solid' as const,
+              }
+            : null,
+        ]}
+      >
+        <View style={styles.cardHeaderMain}>
+          <Text variant="bodyStrong" numberOfLines={2}>
+            {workspace.name}
+          </Text>
+          <Text variant="mono" tone="tertiary" numberOfLines={1} style={{ marginTop: 2 }}>
+            {slugLine}
+          </Text>
+        </View>
+        <View style={styles.cardHeaderSide}>
+          <Text
+            variant="callout"
+            tabular
+            numberOfLines={1}
+            tone={capsKnown && anyCapped ? 'primary' : 'tertiary'}
+          >
+            {capValue}
+          </Text>
+          <View style={[styles.cardHeaderTrail, { marginTop: theme.spacing.xxs }]}>
+            {capsKnown && anyCapped ? (
+              <Chip label="Capped" tone="accent" />
+            ) : !capsKnown && hasOpened && budgets.isError ? (
+              <Chip label="Unread" tone="warning" />
+            ) : null}
+            <Icon
+              name="chevron"
+              size={16}
+              tone="tertiary"
+              style={{ transform: [{ rotate: expanded ? '90deg' : '0deg' }] }}
+            />
           </View>
-          <View style={styles.cardHeaderSide}>
-            <Text
-              variant="callout"
-              tabular
-              numberOfLines={1}
-              tone={capsKnown && anyCapped ? 'primary' : 'tertiary'}
-            >
-              {capValue}
-            </Text>
-            <View style={[styles.cardHeaderTrail, { marginTop: theme.spacing.xxs }]}>
-              {capsKnown && anyCapped ? (
-                <Chip label="Capped" tone="accent" />
-              ) : !capsKnown && hasOpened && budgets.isError ? (
-                <Chip label="Unread" tone="warning" />
-              ) : null}
-              <Icon
-                name="chevron"
-                size={16}
-                tone="tertiary"
-                style={{ transform: [{ rotate: expanded ? '90deg' : '0deg' }] }}
-              />
-            </View>
-          </View>
-        </Pressable>
+        </View>
+      </Pressable>
 
-        {expandedRows}
-      </RowGroup>
-
-      {/*
-        One editor per card, keyed by the interval being edited so each open
-        starts from that cap's seeded amount and clean confirmations. The
-        mutation error is rendered inside the sheet the user is looking at.
-      */}
-      <BudgetEditorSheet
-        key={editing ?? 'none'}
-        visible={editing !== null}
-        workspaceName={workspace.name}
-        state={editing ?? 'daily'}
-        currentLimit={editingBudget?.limit_usd ?? null}
-        onSave={(limitUsd) => editing && save(editing, limitUsd)}
-        onClear={() => editing && clear(editing)}
-        onClose={close}
-        pending={budgetPending}
-        error={budgetError}
-      />
-    </>
+      {expandedRows}
+    </RowGroup>
   );
 }
 
@@ -1151,6 +983,18 @@ function WorkspaceSkeleton() {
 /* --------------------------------------------------------------- screen -- */
 
 export default function WorkspacesScreen() {
+  const epoch = useCredentialEpoch();
+  const tier = useCredentialTier();
+  // Epoch-keyed remount: a credential swap drops all screen-local state
+  // (`extraWorkspaces`, `fetchedTotal`, `loadMoreExhausted`, `loadMoreError`,
+  // `loadingMore`, the open budget editor and its mutation observers) instead
+  // of merging account A's page-2 rows — or its in-flight editor — into
+  // account B's list. Manual refresh alone was the only reset, so a swapped
+  // credential leaked the previous account's rows (the members/BYOK precedent).
+  return <WorkspacesScreenInner key={`${epoch}:${tier ?? 'none'}`} />;
+}
+
+function WorkspacesScreenInner() {
   const router = useRouter();
   const theme = useTheme();
   const tier = useCredentialTier();
@@ -1194,6 +1038,210 @@ export default function WorkspacesScreen() {
     const seen = new Set(page.map((w) => w.id));
     return [...page, ...extraWorkspaces.filter((w) => !seen.has(w.id))];
   }, [query.data, extraWorkspaces]);
+
+  /*
+   * The one budget editor for the whole screen, driven by the workspace and
+   * interval the user tapped. It used to be mounted inside every
+   * `WorkspaceCard` — a `Modal` and its form state per workspace, hidden —
+   * and hoisting it here means only the selected workspace's sheet exists.
+   * The mutations were already screen-level; only the patch/rollback and the
+   * open/close state move with it.
+   */
+  const [editingTarget, setEditingTarget] = useState<{
+    workspaceId: string;
+    interval: IntervalState;
+  } | null>(null);
+
+  const closeEditor = useCallback(() => setEditingTarget(null), []);
+
+  /**
+   * Opening an editor clears the previous attempt's error first. The mutation
+   * objects outlive the editor, so without this a failure from a cap the user
+   * already gave up on reappears above the next, untouched form — and that
+   * includes a failed *removal*: the editor shows `upsert.error ?? remove.error`,
+   * so a stale `DELETE` error would be attributed to whatever interval the user
+   * opened next.
+   */
+  const openEditor = useCallback(
+    (workspaceId: string, interval: IntervalState) => {
+      resetBudgetMutations();
+      setEditingTarget({ workspaceId, interval });
+    },
+    [resetBudgetMutations]
+  );
+
+  const editingWorkspace = editingTarget
+    ? workspaces.find((workspace) => workspace.id === editingTarget.workspaceId)
+    : undefined;
+
+  // The selected workspace's budgets, read through the same epoch-scoped
+  // query its card already populated on expand, so this is a cache hit in
+  // practice — and reactive, so the sheet's seed tracks the optimistic patch
+  // exactly as the per-card sheet's did.
+  const editingBudgets = useWorkspaceBudgetsWithEpoch(
+    tier === 'management' ? tier : null,
+    editingTarget?.workspaceId ?? null,
+    epoch
+  );
+  const editingBudget = editingTarget
+    ? (editingBudgets.data ?? []).find(
+        (budget) =>
+          budget.reset_interval ===
+          (editingTarget.interval === 'lifetime' ? null : editingTarget.interval)
+      )
+    : undefined;
+
+  /**
+   * Writes patch the cached budget list first and roll back on error, so the
+   * row the editor was opened from already shows the new cap (or its absence)
+   * when the sheet closes — no flip-flop back to the old value while the
+   * invalidated refetch lands. The hooks still invalidate on settle; the
+   * patch is what the reader sees in between.
+   *
+   * Applies an optimistic patch to the cached budget list and returns what
+   * was there before, so a failed write can put it back. The patch lands
+   * before `mutate` is called (per-call `onMutate` options do not exist in
+   * this React Query version), which is the same moment from the reader's
+   * side: the row already shows the new state while the request flies.
+   */
+  const patchBudgets = useCallback(
+    async (workspaceId: string, update: (rows: WorkspaceBudget[]) => WorkspaceBudget[]) => {
+      // Captured before the first await: this screen-level patch lives
+      // outside the mutation hooks' wipe guard, so it carries its own. A
+      // wipe landing while the cancel below is in flight bumps the
+      // generation; the re-check then refuses the optimistic write, and the
+      // caller aborts the mutate entirely — a superseded write must not
+      // resurrect pre-wipe rows into the just-cleared cache. The epoch is
+      // captured for the same reason: a credential swap mid-patch must not
+      // write account A's optimistic rows into account B's epoch-scoped key.
+      const wipeGeneration = currentWipeGeneration();
+      const epochAtCall = useCredentialStore.getState().epoch;
+      const budgetsKey = ['workspaces', 'budgets', workspaceId, epochAtCall] as const;
+      await client.cancelQueries({ queryKey: budgetsKey });
+      if (
+        !isWipeGenerationCurrent(wipeGeneration) ||
+        useCredentialStore.getState().epoch !== epochAtCall
+      ) {
+        return { previous: undefined, wipeGeneration, epochAtCall, superseded: true as const };
+      }
+      const previous = client.getQueryData<WorkspaceBudget[]>(budgetsKey);
+      if (previous) client.setQueryData<WorkspaceBudget[]>(budgetsKey, update(previous));
+      return { previous, wipeGeneration, epochAtCall, superseded: false as const };
+    },
+    [client]
+  );
+
+  const rollbackBudgets = useCallback(
+    (
+      workspaceId: string,
+      previous: WorkspaceBudget[] | undefined,
+      wipeGeneration: number,
+      epochAtCall: number
+    ) =>
+      () => {
+        if (!isWipeGenerationCurrent(wipeGeneration)) return;
+        if (useCredentialStore.getState().epoch !== epochAtCall) return;
+        if (previous) {
+          client.setQueryData(['workspaces', 'budgets', workspaceId, epochAtCall], previous);
+        }
+      },
+    [client]
+  );
+
+  const saveBudget = useCallback(
+    (workspaceId: string, state: IntervalState, limitUsd: number) => {
+      // `lifetime` is unreachable from the UI: its row is disabled. The guard
+      // is here so a future caller cannot PUT an interval the route rejects.
+      if (state === 'lifetime') return;
+      void patchBudgets(workspaceId, (rows) => {
+        const index = rows.findIndex((budget) => budget.reset_interval === state);
+        const optimistic: WorkspaceBudget =
+          index >= 0
+            ? { ...rows[index], limit_usd: limitUsd }
+            : {
+                id: null,
+                workspace_id: workspaceId,
+                limit_usd: limitUsd,
+                reset_interval: state,
+                created_at: null,
+                updated_at: null,
+              };
+        return index >= 0
+          ? rows.map((budget, i) => (i === index ? optimistic : budget))
+          : [...rows, optimistic];
+      }).then(({ previous, wipeGeneration, epochAtCall, superseded }) => {
+        if (
+          superseded ||
+          !isWipeGenerationCurrent(wipeGeneration) ||
+          useCredentialStore.getState().epoch !== epochAtCall
+        ) {
+          return;
+        }
+        upsertMutate(
+          { workspaceId, interval: state, limitUsd },
+          {
+            onError: rollbackBudgets(workspaceId, previous, wipeGeneration, epochAtCall),
+            onSettled: () => {
+              if (!isWipeGenerationCurrent(wipeGeneration)) return;
+              if (useCredentialStore.getState().epoch !== epochAtCall) return;
+              void client.invalidateQueries({
+                queryKey: ['workspaces', 'budgets', workspaceId],
+              });
+            },
+            onSuccess: () => {
+              if (useCredentialStore.getState().epoch !== epochAtCall) return;
+              closeEditor();
+            },
+          }
+        );
+      });
+    },
+    [client, closeEditor, patchBudgets, rollbackBudgets, upsertMutate]
+  );
+
+  /**
+   * Clearing a cap is a `DELETE`, not a `PUT` of 0.
+   *
+   * `PUT /budgets/{interval}` documents `limit_usd` as "must be greater than 0",
+   * so the old `onSave(0)` asked the server for a zero-dollar cap and left the
+   * existing one exactly where it was — a button labelled "Remove cap" that
+   * most likely removed nothing. The route that actually removes a cap is
+   * `DELETE /budgets/{interval}`, so that is what this calls.
+   */
+  const clearBudget = useCallback(
+    (workspaceId: string, state: IntervalState) => {
+      if (state === 'lifetime') return;
+      void patchBudgets(workspaceId, (rows) =>
+        rows.filter((budget) => budget.reset_interval !== state)
+      ).then(({ previous, wipeGeneration, epochAtCall, superseded }) => {
+        if (
+          superseded ||
+          !isWipeGenerationCurrent(wipeGeneration) ||
+          useCredentialStore.getState().epoch !== epochAtCall
+        ) {
+          return;
+        }
+        removeMutate(
+          { workspaceId, interval: state },
+          {
+            onError: rollbackBudgets(workspaceId, previous, wipeGeneration, epochAtCall),
+            onSettled: () => {
+              if (!isWipeGenerationCurrent(wipeGeneration)) return;
+              if (useCredentialStore.getState().epoch !== epochAtCall) return;
+              void client.invalidateQueries({
+                queryKey: ['workspaces', 'budgets', workspaceId],
+              });
+            },
+            onSuccess: () => {
+              if (useCredentialStore.getState().epoch !== epochAtCall) return;
+              closeEditor();
+            },
+          }
+        );
+      });
+    },
+    [client, closeEditor, patchBudgets, removeMutate, rollbackBudgets]
+  );
   // Worth surfacing at the top because it is the flag people get wrong: a
   // workspace that excludes BYOK is not bounded by its own cap for traffic
   // served with the user's own provider keys.
@@ -1273,23 +1321,10 @@ export default function WorkspacesScreen() {
         tier={tier === 'management' ? tier : null}
         epoch={epoch}
         online={online}
-        upsertMutate={upsertMutate}
-        removeMutate={removeMutate}
-        resetBudgetMutations={resetBudgetMutations}
-        budgetPending={budgetPending}
-        budgetError={budgetError}
+        onEditBudget={openEditor}
       />
     ),
-    [
-      tier,
-      epoch,
-      online,
-      upsertMutate,
-      removeMutate,
-      resetBudgetMutations,
-      budgetPending,
-      budgetError,
-    ]
+    [tier, epoch, online, openEditor]
   );
 
   const ItemSeparator = useCallback(
@@ -1440,7 +1475,13 @@ export default function WorkspacesScreen() {
               : 'Connect an OpenRouter Management key to manage workspaces and their budgets.'
           }
           primaryAction={
-            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+            <Button
+              label="Connect a key"
+              block
+              onPress={() =>
+                router.push({ pathname: '/connect', params: { intent: 'management' } })
+              }
+            />
           }
         />
       </Screen>
@@ -1502,6 +1543,29 @@ export default function WorkspacesScreen() {
           ) : null
         }
         ListFooterComponent={listFooter}
+      />
+
+      {/*
+        The screen's one budget editor, keyed by the workspace + interval
+        being edited so each open starts from that cap's seeded amount and
+        clean confirmations. The mutation error is rendered inside the sheet
+        the user is looking at.
+      */}
+      <BudgetEditorSheet
+        key={editingTarget ? `${editingTarget.workspaceId}:${editingTarget.interval}` : 'none'}
+        visible={editingTarget !== null}
+        workspaceName={editingWorkspace?.name ?? ''}
+        state={editingTarget?.interval ?? 'daily'}
+        currentLimit={editingBudget?.limit_usd ?? null}
+        onSave={(limitUsd) =>
+          editingTarget && saveBudget(editingTarget.workspaceId, editingTarget.interval, limitUsd)
+        }
+        onClear={() =>
+          editingTarget && clearBudget(editingTarget.workspaceId, editingTarget.interval)
+        }
+        onClose={closeEditor}
+        pending={budgetPending}
+        error={budgetError}
       />
     </Screen>
   );

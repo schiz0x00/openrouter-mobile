@@ -178,7 +178,10 @@ describe('a connected regular key', () => {
     expect(result.getByText(/can delete every key/)).toBeTruthy();
 
     await fireEvent.press(button);
-    expect(routerMock.push).toHaveBeenCalledWith('/connect');
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
     // Creation is the separate external destination, labelled as such.
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
     await fireEvent.press(await waitFor(() => result.getByLabelText('Create a Management key')));
@@ -370,6 +373,44 @@ describe('legal rows', () => {
     expect(result.getByLabelText(rowLabel).props.accessibilityState).toMatchObject({
       expanded: true,
     });
+
+    // The fallback summary must name the logo hosts: favicons are retrieved
+    // from Google's t0.gstatic.com faviconV2 through openrouter.ai's
+    // image-proxy, with no account data or key sent to a logo host.
+    expect(result.getByText(/t0\.gstatic\.com faviconV2/)).toBeTruthy();
+    expect(result.getByText(/image-proxy/)).toBeTruthy();
+    expect(result.getByText(/No account data or API key is sent to a logo host/)).toBeTruthy();
+    expect(result.queryByText(/requests only to openrouter\.ai/)).toBeNull();
+
+    // Not a read-only client: with a Management key the app writes keys,
+    // BYOK credentials, guardrails and workspace caps.
+    expect(result.queryByText(/read-only client/)).toBeNull();
+    expect(result.getByText(/can also create, edit and delete API keys/)).toBeTruthy();
+    expect(result.getByText(/never writes to/)).toBeTruthy();
+  });
+});
+
+describe('the blurred-tab gate', () => {
+  it('renders only the light placeholder while never focused', async () => {
+    // `useTabWarm` reads `useIsFocused` from expo-router; the shared stub
+    // reports every screen focused, so flip it for this render (the
+    // DonutChart blurred-gate pattern) and restore it after.
+    const router = jest.requireMock('expo-router') as { useIsFocused: () => boolean };
+    const originalUseIsFocused = router.useIsFocused;
+    router.useIsFocused = () => false;
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+      // The placeholder is the whole tree: title plus skeleton, none of the
+      // heavy sections a never-opened tab should not pay to build.
+      expect(result.getByText('Settings')).toBeTruthy();
+      expect(result.queryByText('ACCOUNT')).toBeNull();
+      expect(result.queryByText('APPEARANCE')).toBeNull();
+      expect(result.queryByLabelText('Theme preference')).toBeNull();
+      expect(result.queryByLabelText('Re-verify key')).toBeNull();
+    } finally {
+      router.useIsFocused = originalUseIsFocused;
+    }
   });
 });
 

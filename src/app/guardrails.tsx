@@ -37,8 +37,15 @@
 import { openExternal } from '../lib/external';
 import { useQueryClient } from '@tanstack/react-query';
 import { Stack, useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import React, { memo, useCallback, useMemo, useState } from 'react';
+import {
+  FlatList,
+  Pressable,
+  RefreshControl,
+  StyleSheet,
+  View,
+  type ListRenderItem,
+} from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
 import { FreshnessNote } from '../components/FreshnessNote';
@@ -55,7 +62,6 @@ import {
   PartialNotice,
   RowGroup,
   Screen,
-  Section,
   SectionHeader,
   Segmented,
   Sheet,
@@ -85,15 +91,18 @@ import { useIsOnline } from '../hooks/useTabWarm';
 import { ApiError, toApiError } from '../lib/api/errors';
 import { fetchGuardrails } from '../lib/api/openrouter';
 import type {
+  ApiKey,
   ContentFilterBuiltinSlug,
   Guardrail,
   GuardrailDataRegion,
   MemberAssignment,
+  OrganizationMember,
 } from '../lib/api/schemas';
 import { formatTimestamp } from '../lib/format/dates';
 import { formatCap, parseAmountInput } from '../lib/format/numbers';
 import {
   useCan,
+  useCredentialEpoch,
   useCredentialPending,
   useCredentialStore,
   useCredentialTier,
@@ -296,6 +305,13 @@ function guardrailSummary(guardrail: Guardrail, assigned: number | null): string
   );
   return parts.join(' · ');
 }
+
+/**
+ * The `FlatList` key extractor, hoisted to module scope so the list never
+ * receives a new extractor identity on re-render — a recreated extractor
+ * makes `VirtualizedList` re-key its cells for nothing.
+ */
+const guardrailKeyExtractor = (guardrail: Guardrail): string => guardrail.id;
 
 /* ---------------------------------------------------------------- sheet -- */
 
@@ -881,13 +897,43 @@ function Field({
 
 /* --------------------------------------------------------- guardrail card -- */
 
-function GuardrailCard({
+/**
+ * One guardrail card. Memoized, and deliberately hook-free beyond local UI
+ * state: it used to create ~9 query/mutation observers per card (detail
+ * reads, both rosters, four assignment mutations, delete), so a list of N
+ * guardrails mounted ~9N observers before the user touched anything.
+ *
+ * Now the collapsed card costs zero observers — its count comes from the
+ * screen's one bulk grouping and the rosters are the screen's single reads,
+ * enabled only while some card is expanded. The detail reads and assignment
+ * mutations live in `GuardrailExpandedAssignments`, mounted only while this
+ * card is expanded, so each expanded card owns its mutations outright and
+ * one card's pending/error can never render on another. Delete is the one
+ * exception that stays visible collapsed, so it is a screen-level mutation
+ * whose pending/error are narrowed to this card by its variables — the same
+ * isolation `byok.tsx` uses for its rows.
+ */
+const GuardrailCard = memo(function GuardrailCard({
   guardrail,
   tier,
   assignedCount,
   workspaceName,
   isDefault,
+  expanded,
+  online,
+  rosterKeys,
+  rosterMembers,
+  keysRosterOfflinePending,
+  membersRosterOfflinePending,
+  keysRosterFailed,
+  membersRosterFailed,
+  deletePending,
+  deleteError,
   onEdit,
+  onToggleExpanded,
+  onRetryKeysRoster,
+  onRetryMembersRoster,
+  onDelete,
 }: {
   guardrail: Guardrail;
   tier: CredentialTier | null;
@@ -901,91 +947,51 @@ function GuardrailCard({
   workspaceName: string | null;
   /** True only when some workspace names this guardrail its default. */
   isDefault: boolean;
-  onEdit: () => void;
+  /** Whether this card's assignments are shown. Owned by the screen. */
+  expanded: boolean;
+  online: boolean;
+  /** The account key roster (the screen's one read); undefined until it lands. */
+  rosterKeys: ApiKey[] | undefined;
+  /** The organization member roster; undefined until it lands. */
+  rosterMembers: OrganizationMember[] | undefined;
+  keysRosterOfflinePending: boolean;
+  membersRosterOfflinePending: boolean;
+  keysRosterFailed: boolean;
+  membersRosterFailed: boolean;
+  /**
+   * Delete state narrowed to this guardrail by the screen (mutation
+   * variables === this id), so another card's delete never disables this
+   * card's confirm or borrows its error.
+   */
+  deletePending: boolean;
+  deleteError: ApiError | null;
+  onEdit: (guardrail: Guardrail) => void;
+  onToggleExpanded: (guardrailId: string) => void;
+  onRetryKeysRoster: () => void;
+  onRetryMembersRoster: () => void;
+  onDelete: (guardrailId: string, onDone: () => void) => void;
 }) {
   const theme = useTheme();
-  const queryClient = useQueryClient();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-
-  // Detail reads fire only for the expanded card. Collapsed, every card
-  // costs zero assignment and roster requests — its count comes from the
-  // bulk grouping the screen already fetched once.
-  const assignments = useGuardrailAssignments(tier, guardrail.id, expanded);
-  const assignKeys = useAssignKeys(tier);
-  const unassignKeys = useUnassignKeys(tier);
-  const assignMembers = useAssignMembers(tier);
-  const unassignMembers = useUnassignMembers(tier);
-  const remove = useDeleteGuardrail(tier);
-  const keys = useAllApiKeys(tier, expanded);
-  const members = useAllOrganizationMembers(tier, expanded);
-  const online = useIsOnline();
-  const membersList = useMemo(() => members.data?.data ?? [], [members.data]);
-  const keysOfflinePending =
-    isOfflinePending(keys.isPending, keys.fetchStatus, online) ||
-    isOfflinePending(assignments.keys.isPending, assignments.keys.fetchStatus, online);
-  const membersOfflinePending =
-    isOfflinePending(members.isPending, members.fetchStatus, online) ||
-    isOfflinePending(assignments.members.isPending, assignments.members.fetchStatus, online);
-
-  const assignedKeys = assignments.keys.data?.data ?? [];
-  const assignedMembers = assignments.members.data?.data ?? [];
-  // Server totals for the section chips. `null` (unreported, or the side has
-  // not answered) never becomes a stated count; the chip falls back to the
-  // read's own state instead.
-  const keysTotalCount = assignments.keys.data?.totalCount ?? null;
-  const membersTotalCount = assignments.members.data?.totalCount ?? null;
 
   const zdrOn = zdrProviders(guardrail);
   const models = listState(guardrail.allowed_models);
   const providers = listState(guardrail.allowed_providers);
   const regions = listState(guardrail.allowed_data_regions);
   const cap = formatCap(guardrail.limit_usd);
-  const removeError = remove.error as ApiError | null;
   const byokState = triState(guardrail.include_byok_in_budgets);
 
-  /**
-   * Assignment rows carry a `user_id` and nothing else, so the list used to
-   * render an opaque id — directly above a picker that lists the same people by
-   * name, from a roster this card already holds. The roster is the only thing
-   * that can join the two, and an id the reader cannot match to a person makes
-   * "who does this policy govern?" unanswerable on the screen that asks it. The
-   * id stays as the fallback for a member the roster did not return.
-   */
-  const memberNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const member of membersList) {
-      if (member.id) map.set(member.id, memberName(member));
-    }
-    return map;
-  }, [membersList]);
-
-  /**
-   * The same join for keys, by hash. It is also what keeps an optimistic
-   * assignment row readable: the optimistic row seeds `key_name: null`, so
-   * without the roster it flashed the raw hash that the picker had just
-   * shown by name. The server row's own fields still win when present.
-   */
-  const keyNameByHash = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const key of keys.data ?? []) {
-      if (key.hash) map.set(key.hash, key.name?.trim() || key.label || key.hash);
-    }
-    return map;
-  }, [keys.data]);
-
-  const invalidateCounts = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey: ['guardrailAssignmentCounts'] });
-  }, [queryClient]);
-
   const handleRemove = useCallback(() => {
-    remove.mutate(guardrail.id, {
-      onSuccess: () => {
-        setConfirmingDelete(false);
-        void haptics.success();
-      },
-    });
-  }, [guardrail.id, remove]);
+    onDelete(guardrail.id, () => setConfirmingDelete(false));
+  }, [guardrail.id, onDelete]);
+
+  const handleToggleExpanded = useCallback(() => {
+    onToggleExpanded(guardrail.id);
+  }, [guardrail.id, onToggleExpanded]);
+
+  const handleEdit = useCallback(() => {
+    onEdit(guardrail);
+  }, [guardrail, onEdit]);
 
   return (
     <Surface level="base" style={{ gap: theme.spacing.sm }}>
@@ -1082,139 +1088,33 @@ function GuardrailCard({
           label="Edit"
           variant="secondary"
           size="sm"
-          onPress={onEdit}
+          onPress={handleEdit}
           accessibilityHint="Opens the editor for this guardrail's policy"
         />
         <Button
           label={expanded ? 'Hide what this governs' : 'Show what this governs'}
           variant="secondary"
           size="sm"
-          onPress={() => setExpanded((v) => !v)}
+          onPress={handleToggleExpanded}
           accessibilityHint="Lists the keys and members this guardrail applies to"
         />
       </View>
 
       {expanded ? (
-        <View style={{ gap: theme.spacing.md }}>
-          <AssignmentSection
-            title="Keys"
-            guardrailName={guardrail.name}
-            totalCount={keysTotalCount}
-            pending={assignKeys.isPending || unassignKeys.isPending}
-            error={(assignKeys.error ?? unassignKeys.error) as ApiError | null}
-            isLoading={assignments.keys.isPending && !keysOfflinePending}
-            offlinePending={keysOfflinePending}
-            onOfflineRetry={() => {
-              void assignments.keys.refetch();
-              void keys.refetch();
-            }}
-            loadFailed={
-              assignments.keys.isError || keys.isError
-                ? {
-                    noun: 'key list',
-                    onRetry: () => {
-                      // Only what actually failed: refetching a list that
-                      // answered would spend a request to learn nothing.
-                      if (assignments.keys.isError) void assignments.keys.refetch();
-                      if (keys.isError) void keys.refetch();
-                    },
-                  }
-                : null
-            }
-            onAdd={(ids, callbacks) =>
-              assignKeys.mutate(
-                { guardrailId: guardrail.id, ids },
-                {
-                  onSuccess: () => {
-                    invalidateCounts();
-                    callbacks?.onSuccess?.();
-                  },
-                  onError: () => callbacks?.onError?.(),
-                }
-              )
-            }
-            onRemove={(ids) =>
-              unassignKeys.mutate(
-                { guardrailId: guardrail.id, ids },
-                { onSuccess: invalidateCounts }
-              )
-            }
-            candidates={(keys.data ?? [])
-              .map((key) => ({
-                id: key.hash,
-                label: key.name?.trim() || key.label || key.hash || 'Unnamed key',
-              }))
-              .filter((key): key is { id: string; label: string } => Boolean(key.id))
-              .filter((key) => !assignedKeys.some((a) => a.key_hash === key.id))}
-            assigned={assignedKeys.map((a) => ({
-              id: a.key_hash,
-              label:
-                a.key_name?.trim() || a.key_label || keyNameByHash.get(a.key_hash) || a.key_hash,
-              detail: a.key_label ?? undefined,
-            }))}
-          />
-
-          <AssignmentSection
-            title="Members"
-            guardrailName={guardrail.name}
-            totalCount={membersTotalCount}
-            pending={assignMembers.isPending || unassignMembers.isPending}
-            error={(assignMembers.error ?? unassignMembers.error) as ApiError | null}
-            isLoading={assignments.members.isPending && !membersOfflinePending}
-            offlinePending={membersOfflinePending}
-            onOfflineRetry={() => {
-              void assignments.members.refetch();
-              void members.refetch();
-            }}
-            loadFailed={
-              assignments.members.isError || members.isError
-                ? {
-                    noun: 'member list',
-                    onRetry: () => {
-                      if (assignments.members.isError) void assignments.members.refetch();
-                      if (members.isError) void members.refetch();
-                    },
-                  }
-                : null
-            }
-            addControl={
-              members.data === undefined ? undefined : membersList.length === 0 ? 'none' : undefined
-            }
-            onAdd={(ids, callbacks) =>
-              assignMembers.mutate(
-                { guardrailId: guardrail.id, ids },
-                {
-                  onSuccess: () => {
-                    invalidateCounts();
-                    callbacks?.onSuccess?.();
-                  },
-                  onError: () => callbacks?.onError?.(),
-                }
-              )
-            }
-            onRemove={(ids) =>
-              unassignMembers.mutate(
-                { guardrailId: guardrail.id, ids },
-                { onSuccess: invalidateCounts }
-              )
-            }
-            // The assignment routes key on `user_id`, and
-            // `OrganizationMember.id` *is* that user id — the spec calls it
-            // "User ID of the organization member" — so this roster is a
-            // complete source of assignable ids. That is the join
-            // `POST /workspaces/{id}/members/add` cannot make, because it
-            // needs a `user_id` the roster does not expose under that name.
-            candidates={membersList
-              .map((member) => ({ id: member.id, label: memberName(member) }))
-              .filter((member): member is { id: string; label: string } => Boolean(member.id))
-              .filter((member) => !assignedMembers.some((a) => a.user_id === member.id))}
-            assigned={assignedMembers.map((m: MemberAssignment) => ({
-              id: m.user_id,
-              label: memberNameById.get(m.user_id) ?? m.user_id,
-              detail: m.assigned_by ? `assigned by ${m.assigned_by}` : undefined,
-            }))}
-          />
-        </View>
+        <GuardrailExpandedAssignments
+          guardrailId={guardrail.id}
+          guardrailName={guardrail.name}
+          tier={tier}
+          online={online}
+          rosterKeys={rosterKeys}
+          rosterMembers={rosterMembers}
+          keysRosterOfflinePending={keysRosterOfflinePending}
+          membersRosterOfflinePending={membersRosterOfflinePending}
+          keysRosterFailed={keysRosterFailed}
+          membersRosterFailed={membersRosterFailed}
+          onRetryKeysRoster={onRetryKeysRoster}
+          onRetryMembersRoster={onRetryMembersRoster}
+        />
       ) : null}
 
       {/* ---------------------------------------------------- danger -- */}
@@ -1231,17 +1131,17 @@ function GuardrailCard({
               Every key and member governed by this policy stops being restricted by it immediately.
               There is no restore, and the restriction does not come back on its own.
             </Text>
-            {removeError ? <ErrorState error={removeError} compact /> : null}
+            {deleteError ? <ErrorState error={deleteError} compact /> : null}
             <View style={{ gap: theme.spacing.sm }}>
               <Button
                 label="Keep it"
                 variant="secondary"
                 block
                 onPress={() => {
-                  if (remove.isPending) return;
+                  if (deletePending) return;
                   setConfirmingDelete(false);
                 }}
-                disabled={remove.isPending}
+                disabled={deletePending}
               />
               <Button
                 label="Delete permanently"
@@ -1249,7 +1149,7 @@ function GuardrailCard({
                 filledDanger
                 block
                 onPress={handleRemove}
-                loading={remove.isPending}
+                loading={deletePending}
                 accessibilityHint="Deletes this guardrail and stops it restricting any key"
               />
             </View>
@@ -1260,13 +1160,226 @@ function GuardrailCard({
             variant="destructive"
             size="sm"
             onPress={() => setConfirmingDelete(true)}
-            loading={remove.isPending}
+            loading={deletePending}
             style={{ alignSelf: 'flex-start' }}
             accessibilityHint="Asks for confirmation before deleting this guardrail"
           />
         )}
       </View>
     </Surface>
+  );
+});
+
+/**
+ * The expanded card's assignments: per-guardrail detail reads plus the
+ * assign/unassign mutations.
+ *
+ * Mounted only while its card is expanded — conditional mounting is what
+ * isolates it: collapsed cards create none of these observers, and each
+ * expanded card owns its mutation instances outright, so one guardrail's
+ * pending/error state can never render on another. The rosters are the
+ * screen's single reads passed down; only the detail lists are per-card.
+ */
+function GuardrailExpandedAssignments({
+  guardrailId,
+  guardrailName,
+  tier,
+  online,
+  rosterKeys,
+  rosterMembers,
+  keysRosterOfflinePending,
+  membersRosterOfflinePending,
+  keysRosterFailed,
+  membersRosterFailed,
+  onRetryKeysRoster,
+  onRetryMembersRoster,
+}: {
+  guardrailId: string;
+  guardrailName: string;
+  tier: CredentialTier | null;
+  online: boolean;
+  rosterKeys: ApiKey[] | undefined;
+  rosterMembers: OrganizationMember[] | undefined;
+  keysRosterOfflinePending: boolean;
+  membersRosterOfflinePending: boolean;
+  keysRosterFailed: boolean;
+  membersRosterFailed: boolean;
+  onRetryKeysRoster: () => void;
+  onRetryMembersRoster: () => void;
+}) {
+  const theme = useTheme();
+  const queryClient = useQueryClient();
+  const assignments = useGuardrailAssignments(tier, guardrailId, true);
+  const assignKeys = useAssignKeys(tier);
+  const unassignKeys = useUnassignKeys(tier);
+  const assignMembers = useAssignMembers(tier);
+  const unassignMembers = useUnassignMembers(tier);
+
+  const membersList = useMemo(() => rosterMembers ?? [], [rosterMembers]);
+  const keysList = useMemo(() => rosterKeys ?? [], [rosterKeys]);
+  const keysOfflinePending =
+    keysRosterOfflinePending ||
+    isOfflinePending(assignments.keys.isPending, assignments.keys.fetchStatus, online);
+  const membersOfflinePending =
+    membersRosterOfflinePending ||
+    isOfflinePending(assignments.members.isPending, assignments.members.fetchStatus, online);
+
+  const assignedKeys = assignments.keys.data?.data ?? [];
+  const assignedMembers = assignments.members.data?.data ?? [];
+  // Server totals for the section chips. `null` (unreported, or the side has
+  // not answered) never becomes a stated count; the chip falls back to the
+  // read's own state instead.
+  const keysTotalCount = assignments.keys.data?.totalCount ?? null;
+  const membersTotalCount = assignments.members.data?.totalCount ?? null;
+
+  /**
+   * Assignment rows carry a `user_id` and nothing else, so the list used to
+   * render an opaque id — directly above a picker that lists the same people by
+   * name, from a roster this card already holds. The roster is the only thing
+   * that can join the two, and an id the reader cannot match to a person makes
+   * "who does this policy govern?" unanswerable on the screen that asks it. The
+   * id stays as the fallback for a member the roster did not return.
+   */
+  const memberNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const member of membersList) {
+      if (member.id) map.set(member.id, memberName(member));
+    }
+    return map;
+  }, [membersList]);
+
+  /**
+   * The same join for keys, by hash. It is also what keeps an optimistic
+   * assignment row readable: the optimistic row seeds `key_name: null`, so
+   * without the roster it flashed the raw hash that the picker had just
+   * shown by name. The server row's own fields still win when present.
+   */
+  const keyNameByHash = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const key of keysList) {
+      if (key.hash) map.set(key.hash, key.name?.trim() || key.label || key.hash);
+    }
+    return map;
+  }, [keysList]);
+
+  const invalidateCounts = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['guardrailAssignmentCounts'] });
+  }, [queryClient]);
+
+  return (
+    <View style={{ gap: theme.spacing.md }}>
+      <AssignmentSection
+        title="Keys"
+        guardrailName={guardrailName}
+        totalCount={keysTotalCount}
+        pending={assignKeys.isPending || unassignKeys.isPending}
+        error={(assignKeys.error ?? unassignKeys.error) as ApiError | null}
+        isLoading={assignments.keys.isPending && !keysOfflinePending}
+        offlinePending={keysOfflinePending}
+        onOfflineRetry={() => {
+          void assignments.keys.refetch();
+          onRetryKeysRoster();
+        }}
+        loadFailed={
+          assignments.keys.isError || keysRosterFailed
+            ? {
+                noun: 'key list',
+                onRetry: () => {
+                  // Only what actually failed: refetching a list that
+                  // answered would spend a request to learn nothing.
+                  if (assignments.keys.isError) void assignments.keys.refetch();
+                  if (keysRosterFailed) onRetryKeysRoster();
+                },
+              }
+            : null
+        }
+        onAdd={(ids, callbacks) =>
+          assignKeys.mutate(
+            { guardrailId, ids },
+            {
+              onSuccess: () => {
+                invalidateCounts();
+                callbacks?.onSuccess?.();
+              },
+              onError: () => callbacks?.onError?.(),
+            }
+          )
+        }
+        onRemove={(ids) =>
+          unassignKeys.mutate({ guardrailId, ids }, { onSuccess: invalidateCounts })
+        }
+        candidates={keysList
+          .map((key) => ({
+            id: key.hash,
+            label: key.name?.trim() || key.label || key.hash || 'Unnamed key',
+          }))
+          .filter((key): key is { id: string; label: string } => Boolean(key.id))
+          .filter((key) => !assignedKeys.some((a) => a.key_hash === key.id))}
+        assigned={assignedKeys.map((a) => ({
+          id: a.key_hash,
+          label: a.key_name?.trim() || a.key_label || keyNameByHash.get(a.key_hash) || a.key_hash,
+          detail: a.key_label ?? undefined,
+        }))}
+      />
+
+      <AssignmentSection
+        title="Members"
+        guardrailName={guardrailName}
+        totalCount={membersTotalCount}
+        pending={assignMembers.isPending || unassignMembers.isPending}
+        error={(assignMembers.error ?? unassignMembers.error) as ApiError | null}
+        isLoading={assignments.members.isPending && !membersOfflinePending}
+        offlinePending={membersOfflinePending}
+        onOfflineRetry={() => {
+          void assignments.members.refetch();
+          onRetryMembersRoster();
+        }}
+        loadFailed={
+          assignments.members.isError || membersRosterFailed
+            ? {
+                noun: 'member list',
+                onRetry: () => {
+                  if (assignments.members.isError) void assignments.members.refetch();
+                  if (membersRosterFailed) onRetryMembersRoster();
+                },
+              }
+            : null
+        }
+        addControl={
+          rosterMembers === undefined ? undefined : membersList.length === 0 ? 'none' : undefined
+        }
+        onAdd={(ids, callbacks) =>
+          assignMembers.mutate(
+            { guardrailId, ids },
+            {
+              onSuccess: () => {
+                invalidateCounts();
+                callbacks?.onSuccess?.();
+              },
+              onError: () => callbacks?.onError?.(),
+            }
+          )
+        }
+        onRemove={(ids) =>
+          unassignMembers.mutate({ guardrailId, ids }, { onSuccess: invalidateCounts })
+        }
+        // The assignment routes key on `user_id`, and
+        // `OrganizationMember.id` *is* that user id — the spec calls it
+        // "User ID of the organization member" — so this roster is a
+        // complete source of assignable ids. That is the join
+        // `POST /workspaces/{id}/members/add` cannot make, because it
+        // needs a `user_id` the roster does not expose under that name.
+        candidates={membersList
+          .map((member) => ({ id: member.id, label: memberName(member) }))
+          .filter((member): member is { id: string; label: string } => Boolean(member.id))
+          .filter((member) => !assignedMembers.some((a) => a.user_id === member.id))}
+        assigned={assignedMembers.map((m: MemberAssignment) => ({
+          id: m.user_id,
+          label: memberNameById.get(m.user_id) ?? m.user_id,
+          detail: m.assigned_by ? `assigned by ${m.assigned_by}` : undefined,
+        }))}
+      />
+    </View>
   );
 }
 
@@ -1634,6 +1747,18 @@ function AssignmentSection({
 /* --------------------------------------------------------------- screen -- */
 
 export default function GuardrailsScreen() {
+  const epoch = useCredentialEpoch();
+  const tier = useCredentialTier();
+  // Epoch-keyed remount: a credential swap drops every piece of screen-local
+  // state — loaded-extra pages, expanded cards, the editor — instead of
+  // merging account A's rows into account B's list (<ByokScreen> does the
+  // same). The in-flight load-more epoch guard alone was not enough: pages
+  // already appended to `extraGuardrails` survived the swap and rendered
+  // under the new account's header.
+  return <GuardrailsScreenInner key={`${epoch}:${tier ?? 'none'}`} />;
+}
+
+function GuardrailsScreenInner() {
   const router = useRouter();
   const theme = useTheme();
   const tier = useCredentialTier();
@@ -1654,6 +1779,62 @@ export default function GuardrailsScreen() {
   const [creating, setCreating] = useState(false);
   const [createOpenCount, setCreateOpenCount] = useState(0);
   const [editing, setEditing] = useState<Guardrail | null>(null);
+
+  // Expanded cards are screen state (a Set of guardrail ids) so the rosters
+  // below can be single screen-level reads, enabled only while at least one
+  // card is expanded — collapsed, the screen still fires zero roster or
+  // detail requests, exactly as the per-card reads did.
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const anyExpanded = expandedIds.size > 0;
+  const rosterKeysQuery = useAllApiKeys(tier, canManage && anyExpanded);
+  const rosterMembersQuery = useAllOrganizationMembers(tier, canManage && anyExpanded);
+  const rosterMembers = useMemo(() => rosterMembersQuery.data?.data, [rosterMembersQuery.data]);
+  const keysRosterOfflinePending = isOfflinePending(
+    rosterKeysQuery.isPending,
+    rosterKeysQuery.fetchStatus,
+    online
+  );
+  const membersRosterOfflinePending = isOfflinePending(
+    rosterMembersQuery.isPending,
+    rosterMembersQuery.fetchStatus,
+    online
+  );
+  const retryKeysRoster = useCallback(() => {
+    void rosterKeysQuery.refetch();
+  }, [rosterKeysQuery]);
+  const retryMembersRoster = useCallback(() => {
+    void rosterMembersQuery.refetch();
+  }, [rosterMembersQuery]);
+
+  const toggleExpanded = useCallback((guardrailId: string) => {
+    setExpandedIds((current) => {
+      const next = new Set(current);
+      if (next.has(guardrailId)) next.delete(guardrailId);
+      else next.add(guardrailId);
+      return next;
+    });
+  }, []);
+
+  const handleEdit = useCallback((guardrail: Guardrail) => {
+    setEditing(guardrail);
+  }, []);
+
+  // Delete is one screen-level mutation; each card reads only its own slice
+  // (variables === its id), so a pending or failed delete on one guardrail
+  // never disables or stains another card's confirm.
+  const remove = useDeleteGuardrail(tier);
+  const removeMutate = remove.mutate;
+  const handleDelete = useCallback(
+    (guardrailId: string, onDone: () => void) => {
+      removeMutate(guardrailId, {
+        onSuccess: () => {
+          onDone();
+          void haptics.success();
+        },
+      });
+    },
+    [removeMutate]
+  );
 
   // Every open is a fresh sheet: the counter is part of the key, so the
   // second creation starts blank instead of pre-filled with the first —
@@ -1775,6 +1956,72 @@ export default function GuardrailsScreen() {
     }
   }, [queryClient]);
 
+  /**
+   * One list row. Every input is a primitive, a screen-owned stable callback,
+   * or data identity the queries themselves keep stable, so the memoized
+   * card only re-renders when its own facts change — not on every screen
+   * render (a collapsed card holds no subscriptions of its own to wake it).
+   */
+  const renderGuardrailItem = useCallback<ListRenderItem<Guardrail>>(
+    ({ item }) => (
+      <GuardrailCard
+        guardrail={item}
+        tier={tier}
+        assignedCount={assignedCountFor(item.id)}
+        workspaceName={
+          item.workspace_id ? (workspaceNameById.get(item.workspace_id) ?? null) : null
+        }
+        isDefault={defaultGuardrailIds.has(item.id)}
+        expanded={expandedIds.has(item.id)}
+        online={online}
+        rosterKeys={rosterKeysQuery.data}
+        rosterMembers={rosterMembers}
+        keysRosterOfflinePending={keysRosterOfflinePending}
+        membersRosterOfflinePending={membersRosterOfflinePending}
+        keysRosterFailed={rosterKeysQuery.isError}
+        membersRosterFailed={rosterMembersQuery.isError}
+        deletePending={remove.isPending && remove.variables === item.id}
+        deleteError={remove.variables === item.id ? (remove.error as ApiError | null) : null}
+        onEdit={handleEdit}
+        onToggleExpanded={toggleExpanded}
+        onRetryKeysRoster={retryKeysRoster}
+        onRetryMembersRoster={retryMembersRoster}
+        onDelete={handleDelete}
+      />
+    ),
+    [
+      tier,
+      assignedCountFor,
+      workspaceNameById,
+      defaultGuardrailIds,
+      expandedIds,
+      online,
+      rosterKeysQuery.data,
+      rosterMembers,
+      keysRosterOfflinePending,
+      membersRosterOfflinePending,
+      rosterKeysQuery.isError,
+      rosterMembersQuery.isError,
+      remove,
+      handleEdit,
+      toggleExpanded,
+      retryKeysRoster,
+      retryMembersRoster,
+      handleDelete,
+    ]
+  );
+
+  const listItemSeparator = useCallback(
+    () => (
+      <View
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+        style={{ height: theme.spacing.md }}
+      />
+    ),
+    [theme.spacing.md]
+  );
+
   // Refreshes the policies listed below, which the header summarises.
   const summary = [
     offlinePending
@@ -1812,21 +2059,25 @@ export default function GuardrailsScreen() {
               : 'Connect an OpenRouter Management key to manage guardrails.'
           }
           primaryAction={
-            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+            <Button
+              label="Connect a key"
+              block
+              onPress={() =>
+                router.push({ pathname: '/connect', params: { intent: 'management' } })
+              }
+            />
           }
         />
       </Screen>
     );
   }
 
-  return (
-    <Screen
-      testID="guardrails-screen"
-      onRefresh={canManage ? refresh : undefined}
-      refreshing={refreshing || (query.isRefetching && !query.isPending)}
-    >
-      <Stack.Screen options={{ title: 'Guardrails' }} />
-
+  // Everything above the cards, in the order the old scroll screen rendered
+  // it: summary, notices, create affordance, loading/error/empty states, the
+  // paging notice and the section title. The cards themselves are the
+  // FlatList's rows (see below).
+  const listHeader = (
+    <View style={{ gap: theme.spacing.xl }}>
       <View style={{ gap: theme.spacing.xs }}>
         <Text variant="caption" tone="tertiary" tabular>
           {canManage ? summary : 'Management key required'}
@@ -1917,50 +2168,80 @@ export default function GuardrailsScreen() {
           body={`OpenRouter pages this list and this screen reads one page per refresh, so ${pageShortfall} ${pageShortfall === 1 ? 'policy is' : 'policies are'} not listed here. They are enforced exactly as the ones shown — the list is a window on the account, not the whole of it. The counts above are of those shown. openrouter.ai pages through the rest.`}
         />
       ) : null}
-
       {canManage && !query.isPending && guardrails.length > 0 ? (
-        <Section gap={theme.spacing.md}>
-          <SectionHeader title="All guardrails" />
-          {guardrails.map((guardrail) => (
-            <GuardrailCard
-              key={guardrail.id}
-              guardrail={guardrail}
-              tier={tier}
-              assignedCount={assignedCountFor(guardrail.id)}
-              workspaceName={
-                guardrail.workspace_id
-                  ? (workspaceNameById.get(guardrail.workspace_id) ?? null)
-                  : null
-              }
-              isDefault={defaultGuardrailIds.has(guardrail.id)}
-              onEdit={() => setEditing(guardrail)}
-            />
-          ))}
-        </Section>
+        <SectionHeader title="All guardrails" />
       ) : null}
+    </View>
+  );
 
-      {canManage && pageShortfall > 0 ? (
-        <View style={{ gap: theme.spacing.sm }}>
-          {loadMoreError ? (
-            <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreGuardrails()} />
-          ) : null}
-          {!loadMoreExhausted ? (
-            <Button
-              label="Load more guardrails"
-              variant="secondary"
-              block
-              loading={loadingMore}
-              disabled={loadingMore}
-              onPress={() => void loadMoreGuardrails()}
-              accessibilityHint="Fetches the next page of guardrails from OpenRouter"
+  const listFooter =
+    canManage && pageShortfall > 0 ? (
+      <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.xl }}>
+        {loadMoreError ? (
+          <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreGuardrails()} />
+        ) : null}
+        {!loadMoreExhausted ? (
+          <Button
+            label="Load more guardrails"
+            variant="secondary"
+            block
+            loading={loadingMore}
+            disabled={loadingMore}
+            onPress={() => void loadMoreGuardrails()}
+            accessibilityHint="Fetches the next page of guardrails from OpenRouter"
+          />
+        ) : (
+          <Text variant="caption" tone="tertiary">
+            OpenRouter returned no further guardrails.
+          </Text>
+        )}
+      </View>
+    ) : null;
+
+  return (
+    <Screen
+      scroll={false}
+      testID="guardrails-screen"
+      onRefresh={canManage ? refresh : undefined}
+      refreshing={refreshing || (query.isRefetching && !query.isPending)}
+    >
+      <Stack.Screen options={{ title: 'Guardrails' }} />
+      <FlatList
+        testID="guardrails-list"
+        style={styles.flex}
+        data={canManage ? guardrails : []}
+        keyExtractor={guardrailKeyExtractor}
+        renderItem={renderGuardrailItem}
+        ItemSeparatorComponent={listItemSeparator}
+        initialNumToRender={4}
+        maxToRenderPerBatch={4}
+        windowSize={5}
+        removeClippedSubviews
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[
+          styles.listContent,
+          {
+            paddingTop: theme.spacing.sm,
+            paddingHorizontal: theme.spacing.lg,
+            paddingBottom: theme.spacing.huge,
+          },
+        ]}
+        refreshControl={
+          canManage ? (
+            <RefreshControl
+              refreshing={refreshing || (query.isRefetching && !query.isPending)}
+              onRefresh={() => void refresh()}
+              tintColor={theme.colors.textTertiary}
+              colors={[theme.colors.accent]}
+              progressBackgroundColor={theme.colors.surfaceElevated}
             />
-          ) : (
-            <Text variant="caption" tone="tertiary">
-              OpenRouter returned no further guardrails.
-            </Text>
-          )}
-        </View>
-      ) : null}
+          ) : undefined
+        }
+        ListHeaderComponent={listHeader}
+        ListHeaderComponentStyle={{ paddingBottom: theme.spacing.md }}
+        ListFooterComponent={listFooter}
+      />
 
       <GuardrailSheet
         key={`create-${createOpenCount}`}
@@ -1981,6 +2262,11 @@ export default function GuardrailsScreen() {
 /* -------------------------------------------------------------- styles -- */
 
 const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  // The 640 cap mirrors `Screen`'s scroll-content cap (see members/workspaces):
+  // pixel-identical at phone widths, readable on tablet/web where the
+  // `scroll={false}` column would otherwise stretch the cards edge to edge.
+  listContent: { maxWidth: 640, width: '100%', alignSelf: 'center' },
   actionRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
   action: { flexGrow: 1, flexShrink: 1, flexBasis: 120 },
   segments: { flexDirection: 'row' },

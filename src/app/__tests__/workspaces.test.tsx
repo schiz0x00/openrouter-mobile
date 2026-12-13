@@ -47,9 +47,11 @@ import { clearAllLocalData } from '../../lib/storage/clearAll';
 import {
   givenApi,
   givenApiFailure,
+  givenCredential,
   mockedOpenrouter,
   renderScreen,
   resetApi,
+  routerMock,
   waitFor,
 } from '../../testing/screen';
 
@@ -609,6 +611,49 @@ describe('retained empty list on failed refetch (item 24)', () => {
   });
 });
 
+describe('the no-account state', () => {
+  it('passes management intent to Connect, because this screen gates on a Management key', async () => {
+    const result = await renderScreen(<WorkspacesScreen />, { tier: null });
+    await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
+  });
+});
+
+describe('the screen-level budget editor', () => {
+  it('opens the one editor for the workspace whose row was tapped, and writes to that workspace', async () => {
+    // The editor used to be mounted inside every card. Hoisted to the screen
+    // it is driven by the selected workspace id, so opening Staging's editor
+    // must seed from — and PUT to — Staging, never the first card.
+    const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+    givenApi({
+      fetchWorkspaces: { data: [WORKSPACE, second], totalCount: 2 },
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result, 'w2');
+    const row = await waitFor(() => result.getByTestId('budget-monthly'));
+    await fireEvent.press(row);
+    await waitFor(() => expect(result.getByTestId('budget-input-monthly')).toBeTruthy());
+    expect(result.getAllByTestId('budget-input-monthly')).toHaveLength(1);
+
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.type(field, '250');
+    await fireEvent.press(result.getByTestId('budget-save-monthly'));
+    await waitFor(() => {
+      expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalledWith('w2', 'monthly', 250);
+    });
+    expect(mockedOpenrouter.upsertWorkspaceBudget).not.toHaveBeenCalledWith(
+      'w1',
+      expect.anything(),
+      expect.anything()
+    );
+  });
+});
+
 describe('load more paging', () => {
   it('appends the next page and drops the shortfall when the total is reached', async () => {
     const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
@@ -622,6 +667,40 @@ describe('load more paging', () => {
     await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
     await fireEvent.press(result.getByText('Load more workspaces'));
     await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+    expect(result.queryByText('Load more workspaces')).toBeNull();
+  });
+
+  it('drops the extra page on a credential epoch change instead of leaking account A rows into account B', async () => {
+    // The extra-page state (`extraWorkspaces` and friends) is screen-local and
+    // was only reset by a manual refresh, so a credential swap merged the
+    // previous account's page-2 rows into the new account's list. The epoch-
+    // keyed remount drops it all; this pins that the leaked "Staging" row
+    // cannot survive the swap.
+    const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+    const otherAccount = { ...WORKSPACE, id: 'w9', name: 'Other Account Workspace', slug: 'other' };
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params && typeof params === 'object' && 'offset' in params && params.offset === 1
+          ? { data: [second], totalCount: 2 }
+          : { data: [WORKSPACE], totalCount: 2 }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+
+    // The swapped-in account answers its first page with a different workspace.
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(async () => ({
+      data: [otherAccount],
+      totalCount: 1,
+    }));
+    await act(async () => {
+      givenCredential('management', 2);
+    });
+
+    await waitFor(() => expect(result.getByText('Other Account Workspace')).toBeTruthy());
+    expect(result.queryByText('Staging')).toBeNull();
+    expect(result.queryByText('Production')).toBeNull();
     expect(result.queryByText('Load more workspaces')).toBeNull();
   });
 });

@@ -13,6 +13,9 @@
  *   - the tier rows are plain guidance buttons (never radios): pressing one
  *     changes only the guidance copy, because the server decides the tier
  *     from the pasted key;
+ *   - arrival intent: `intent=management` opens on management guidance with
+ *     the recommendation on that row; no/unknown intent keeps the regular
+ *     default;
  *   - a stored key surfaces the replacement notice reactively;
  *   - success routing: tier-aware `replace` only when there is no back
  *     stack, Done/back otherwise;
@@ -29,7 +32,14 @@ import { AccessibilityInfo, Keyboard, StyleSheet } from 'react-native';
 
 import ConnectScreen from '../connect';
 import { useCredentialStore } from '../../state/credential';
-import { givenCredential, renderScreen, resetApi, routerMock, waitFor } from '../../testing/screen';
+import {
+  givenCredential,
+  renderScreen,
+  resetApi,
+  routerMock,
+  setSearchParams,
+  waitFor,
+} from '../../testing/screen';
 
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
@@ -184,6 +194,76 @@ describe('key-type rows', () => {
         'OpenRouter decides the key type from the key you paste — selecting a row below only changes this guidance.'
       )
     ).toBeTruthy();
+  });
+});
+
+describe('arrival intent', () => {
+  it('shows management guidance and recommendation when arriving with intent=management', async () => {
+    setSearchParams({ intent: 'management' });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+
+    expect(
+      result.getByText('Management: balance, analytics and key control — no completions.')
+    ).toBeTruthy();
+    expect(
+      result.queryByText('Recommended: an inference key for completions and this key’s usage.')
+    ).toBeNull();
+    const management = result.getByLabelText(
+      'I have a Management key — show what it unlocks, recommended, currently showing this guidance'
+    );
+    expect(management.props.accessibilityState?.selected).toBe(true);
+    expect(
+      result.getByLabelText('I have a Regular inference key — show what it unlocks')
+    ).toBeTruthy();
+    expect(result.queryByLabelText(/Regular inference key.*recommended/)).toBeNull();
+
+    // The recommendation is the arrival intent, not the active row: switching
+    // guidance to regular must not move the badge.
+    await fireEvent.press(result.getByTestId('key-tier-regular'));
+    expect(result.getByLabelText(/Management key.*recommended/)).toBeTruthy();
+    expect(result.queryByLabelText(/Regular inference key.*recommended/)).toBeNull();
+  });
+
+  it('keeps regular guidance and recommendation with no intent param', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    expect(
+      result.getByText('Recommended: an inference key for completions and this key’s usage.')
+    ).toBeTruthy();
+    expect(
+      result.getByLabelText(
+        'I have a Regular inference key — show what it unlocks, recommended, currently showing this guidance'
+      ).props.accessibilityState?.selected
+    ).toBe(true);
+    expect(result.queryByLabelText(/Management key.*recommended/)).toBeNull();
+  });
+
+  it('treats intent=regular like the default', async () => {
+    setSearchParams({ intent: 'regular' });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    expect(
+      result.getByText('Recommended: an inference key for completions and this key’s usage.')
+    ).toBeTruthy();
+    expect(result.getByLabelText(/Regular inference key.*recommended/)).toBeTruthy();
+    expect(result.queryByLabelText(/Management key.*recommended/)).toBeNull();
+  });
+
+  it('ignores an unknown intent value and falls back to regular', async () => {
+    setSearchParams({ intent: 'bogus' });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    expect(
+      result.getByText('Recommended: an inference key for completions and this key’s usage.')
+    ).toBeTruthy();
+    expect(result.getByLabelText(/Regular inference key.*recommended/)).toBeTruthy();
+    expect(result.queryByLabelText(/Management key.*recommended/)).toBeNull();
+  });
+
+  it('honours the first value of a repeated intent param', async () => {
+    setSearchParams({ intent: ['management', 'regular'] });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    expect(
+      result.getByText('Management: balance, analytics and key control — no completions.')
+    ).toBeTruthy();
+    expect(result.getByLabelText(/Management key.*recommended/)).toBeTruthy();
   });
 });
 

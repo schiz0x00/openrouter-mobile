@@ -69,6 +69,7 @@ import { fetchOrganizationMembers } from '../lib/api/openrouter';
 import { useIsOnline } from '../hooks/useTabWarm';
 import {
   useCan,
+  useCredentialEpoch,
   useCredentialPending,
   useCredentialStore,
   useCredentialTier,
@@ -234,6 +235,18 @@ const renderRosterItem: ListRenderItem<RosterItem> = ({ item }) => {
 /* --------------------------------------------------------------- screen -- */
 
 export default function MembersScreen() {
+  const epoch = useCredentialEpoch();
+  const tier = useCredentialTier();
+  // Epoch-keyed remount: a credential swap drops all screen-local
+  // pagination state (`extraMembers`, `fetchedTotal`, `loadMoreExhausted`,
+  // `loadMoreError`, `loadingMore`) instead of merging account A's page-2
+  // rows into account B's roster. Manual refresh alone was the only reset,
+  // so a swapped credential leaked the previous account's rows (the BYOK
+  // precedent, items 21/55).
+  return <MembersScreenInner key={`${epoch}:${tier ?? 'none'}`} />;
+}
+
+function MembersScreenInner() {
   const theme = useTheme();
   const router = useRouter();
 
@@ -379,7 +392,15 @@ export default function MembersScreen() {
               ? 'OpenRouter did not accept the stored key. Connect a different Management key to see members.'
               : 'Connect an OpenRouter Management key to see the members of the organization it belongs to.'
           }
-          action={<Button label="Connect a key" block onPress={() => router.push('/connect')} />}
+          action={
+            <Button
+              label="Connect a key"
+              block
+              onPress={() =>
+                router.push({ pathname: '/connect', params: { intent: 'management' } })
+              }
+            />
+          }
         />
       </Screen>
     );

@@ -89,6 +89,7 @@ import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import { useAnalyticsRangeStore } from '../../state/analyticsRange';
 import {
   useCan,
+  useCredentialEpoch,
   useCredentialPending,
   useCredentialStore,
   useCredentialTier,
@@ -269,10 +270,12 @@ export default function UsageScreen() {
   const credentialPending = useCredentialPending();
   const credentialStatus = useCredentialStore((s) => s.status);
   const canQuery = useCan('analytics.query');
-  // Blurred at launch, so its five requests wait for the Overview's; see
+  // Blurred at launch, so its requests wait for the Overview's; see
   // `useTabWarm`. Only the *requests* wait: the gate below still renders
   // from the capability alone, so a tab opened early shows its skeletons and
-  // never a wrong state.
+  // never a wrong state. Within that warm tick, meta + the primary series go
+  // first and the breakdowns stagger behind the series settling — see
+  // `breakdownsEnabled` below.
   const warm = useTabWarm();
   const online = useIsOnline();
   const queriesEnabled = canQuery && connected && warm;
@@ -388,6 +391,49 @@ export default function UsageScreen() {
     limit: 2000,
   });
 
+  /**
+   * Stagger the secondary breakdowns behind the primary series read.
+   *
+   * Meta + series are the above-the-fold pair (meta is day-cached and tiny;
+   * the series *is* the hero chart), so they keep the warm tick. The three
+   * breakdowns — model, provider, per-key — wait until that first series
+   * read settles (success *or* error: a failed chart must not strand the
+   * breakdowns, which answer independently and render their own states),
+   * with a bounded fallback so a hung primary cannot hold them forever.
+   * Firing all five `POST /analytics/query` bodies on one tick spends the
+   * radio and the JS thread parsing four below-the-fold payloads before
+   * the chart the user is actually looking at can paint.
+   *
+   * The latch is per credential episode (epoch + tier): a reconnect under
+   * a new epoch re-keys every query, and that burst is staggered again.
+   * It is *not* reset by a range switch or a window roll — those keep
+   * serving placeholder rows, so the breakdowns keep fetching alongside
+   * the series instead of blanking to skeletons mid-switch. Query keys
+   * are untouched: only `enabled` moves.
+   */
+  const epoch = useCredentialEpoch();
+  const latchEpisode = `${epoch}:${tier ?? 'none'}`;
+  const [breakdownsReady, setBreakdownsReady] = useState(false);
+  const [latchEpisodeSeen, setLatchEpisodeSeen] = useState(latchEpisode);
+  // Render-phase adjustment (the `useTabWarm`/`frozenSeriesRange` pattern):
+  // a new episode re-arms the latch before the commit that would otherwise
+  // enable the breakdowns on the new epoch's query keys.
+  if (latchEpisodeSeen !== latchEpisode) {
+    setLatchEpisodeSeen(latchEpisode);
+    setBreakdownsReady(false);
+  }
+  const seriesSettled = seriesQuery.isSuccess || seriesQuery.isError;
+  // Same render-phase pattern for the settle itself: the latch flips before
+  // the commit that renders the settled series, so the breakdowns enable in
+  // that commit — after the primary fetch has already been issued/served.
+  if (seriesSettled && !breakdownsReady) setBreakdownsReady(true);
+  useEffect(() => {
+    if (!queriesEnabled || breakdownsReady) return;
+    const fallback = setTimeout(() => setBreakdownsReady(true), 3_000);
+    return () => clearTimeout(fallback);
+  }, [queriesEnabled, breakdownsReady, latchEpisode]);
+  const breakdownsEnabled = queriesEnabled && breakdownsReady;
+
   // Carry the window with the data, as Overview does. While a range switch
   // is in flight `seriesQuery.data` still holds the *previous* window's
   // rows, but `timeRange` above is already the new window — rebuilding the
@@ -426,7 +472,7 @@ export default function UsageScreen() {
     // excluded every model that lost a bucket — and the donut's centre figure
     // is the sum of those rows.
     granular: false,
-    enabled: queriesEnabled && columns.spend.length > 0,
+    enabled: breakdownsEnabled && columns.spend.length > 0,
     limit: 200,
   });
 
@@ -438,7 +484,7 @@ export default function UsageScreen() {
     dimensions: [DIMENSIONS.provider],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
     granular: false,
-    enabled: queriesEnabled && within31Days && columns.spend.length > 0,
+    enabled: breakdownsEnabled && within31Days && columns.spend.length > 0,
     limit: 100,
   });
 
@@ -450,7 +496,7 @@ export default function UsageScreen() {
     dimensions: [DIMENSIONS.apiKey],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
     granular: false,
-    enabled: queriesEnabled && columns.spend.length > 0,
+    enabled: breakdownsEnabled && columns.spend.length > 0,
     limit: 100,
   });
 
@@ -802,7 +848,13 @@ export default function UsageScreen() {
               : 'Connect a Management key to see spend, requests and tokens.'
           }
           primaryAction={
-            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+            <Button
+              label="Connect a key"
+              block
+              onPress={() =>
+                router.push({ pathname: '/connect', params: { intent: 'management' } })
+              }
+            />
           }
         />
       </Screen>

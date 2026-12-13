@@ -178,8 +178,9 @@ PRIVACY
   - Your API key is stored only on your device, in the Android Keystore.
   - It is sent only to openrouter.ai, over HTTPS, to run the request you asked
     for, plus three fixed attribution headers that contain nothing about you.
-  - The developer collects nothing. There is no analytics SDK, no crash
-    reporting, and no third-party network call of any kind.
+  - The developer collects nothing. No analytics SDK, no crash reporting;
+    lab logos load via openrouter.ai's image proxy (Google favicons), with
+    no key or account data sent.
   - The app asks for no runtime permissions at all. There is no permission
     prompt, and it never asks for your location, contacts, camera, microphone,
     or files.
@@ -199,7 +200,7 @@ its own terms, pricing and privacy policy, available at openrouter.ai.
 | **Email** | Your real, monitored developer contact address. Google publishes it on the listing. |
 | **Website** | The repo or project site, if you have one. |
 | **Phone** | Only if you are willing to publish it. Optional. |
-| **Privacy policy URL** | **Mandatory.** Must be a live, public HTTPS page, specific to this app, and must name OpenRouter as the recipient of the transmitted API key. See the gap noted in `play-data-safety.md` §3 — the app has no in-app link to one today. |
+| **Privacy policy URL** | **Mandatory.** Must be a live, public HTTPS page, specific to this app, and must name OpenRouter as the recipient of the transmitted API key. The app's Settings → LEGAL section already discloses the policy in-app (hosted rows once `LEGAL_DOMAIN` is set, otherwise the in-app summary); the hosted URL itself still has to be published and entered here. See `play-data-safety.md` §3. |
 | **App category** | Business |
 | **Tags** | Analytics, API, AI, Finance, Developer tools (if offered) |
 | **Contact email in-app** | Optional, but recommended — Google's own guidance. |
@@ -231,8 +232,8 @@ with them:
 | "talks directly to OpenRouter's public API — no server" | `src/lib/api/client.ts:32`, a hard-coded `https://openrouter.ai/api/v1` |
 | "three fixed attribution headers that contain nothing about you" | `src/lib/api/client.ts:39-43`, `ATTRIBUTION_HEADERS` — build-time constants, no device value |
 | "The developer collects nothing" | Zero `console.*` in `src/`; no analytics or crash SDK in `package.json`; only 23 Expo first-party modules autolink |
-| "asks for no runtime permissions at all" | `app.json` sets `android.blockedPermissions` for `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE` and `WRITE_EXTERNAL_STORAGE` — permissions Expo's template and `expo-image` inject and the app never uses. `android-permissions.md` has the prebuild-verified list and the manifest that results. **Confirm on the real artifact** with `aapt2 dump permissions app-release.apk`: expect exactly `INTERNET` and `VIBRATE`. |
-| "no runtime permissions" | `INTERNET` and `VIBRATE` are both normal permissions, granted at install, never prompted for |
+| "asks for no runtime permissions at all" | `app.json` blocks `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES` and `WRITE_EXTERNAL_STORAGE`. The release merged manifest (`android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml`, re-verified 2026-12-13) declares `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT` and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`. **Confirm on the real artifact** with `aapt2 dump permissions app-release.apk` against that list. |
+| "no runtime permissions" | Every permission in the release merged manifest is a normal, install-time permission, granted at install and never prompted for; the app never invokes a biometric prompt despite the library-declared `USE_BIOMETRIC`/`USE_FINGERPRINT` |
 | "stored in the Android Keystore… excluded from Android backup" | `src/lib/storage/vault.ts`; `secure_store_backup_rules.xml` excludes the `SecureStore` prefs domain |
 | "read at request time and never written to logs or a database" | `loadCredential()` at call time; `memorySecret` is module-local and cleared on disconnect |
 | "Settings > Delete all local data erases the app's copy" | `src/app/(tabs)/settings.tsx`, **PRIVACY** section → `clearAllLocalData()` in `src/lib/storage/clearAll.ts` |

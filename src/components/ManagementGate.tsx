@@ -101,7 +101,7 @@ export function ManagementGate({ capability, style }: ManagementGateProps) {
         label={MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey}
         size="sm"
         variant="secondary"
-        onPress={() => router.push('/connect')}
+        onPress={() => router.push({ pathname: '/connect', params: { intent: 'management' } })}
       />
     </View>
   );
