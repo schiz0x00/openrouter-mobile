@@ -24,6 +24,25 @@ import { useEffect, useState } from 'react';
 /** Long enough for the focused tab's first burst of requests to be answered. */
 export const WARM_AFTER_MS = 4_000;
 
+/**
+ * Whether the calling screen's tab is the one on screen right now.
+ *
+ * `NativeTabs` keeps every tab mounted for the whole session, so "mounted"
+ * says nothing about "visible": without this gate each blurred tab's
+ * `refetchInterval` polls forever (~19 requests/min across five tabs on a
+ * management session) and re-parses payloads on the JS thread while the user
+ * scrolls another tab. Polling hooks gate their interval on this; the warm
+ * latch below still governs only the *first* fetch.
+ *
+ * Defaults to `true` outside native tabs and where the router reports no
+ * focus state (a stack route is mounted only while on screen), matching
+ * `useTabWarm`'s contract.
+ */
+export function useTabFocused(): boolean {
+  const focused = useIsFocused();
+  return focused ?? true;
+}
+
 export function useTabWarm(): boolean {
   const focused = useIsFocused();
   // Latched during render: once focused, always warm. A render-phase state

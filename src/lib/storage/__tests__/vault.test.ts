@@ -224,6 +224,147 @@ describe('a wipe that reported success cannot be undone by a read in flight', ()
   });
 });
 
+describe('read-your-writes while a mutation is still pending', () => {
+  it('a read during a slow save waits and returns the NEW secret, never the old mirror', async () => {
+    const { vault, secure } = freshVault();
+    await vault.saveCredential(KEY_A, PROFILE_A);
+    expect(vault.peekCredential()).toBe(KEY_A);
+
+    const write = defer<void>();
+    secure.setItemAsync.mockImplementationOnce(async (key: string, value: string) => {
+      await write.promise;
+      secure.__store.set(key, value);
+    });
+    const saving = vault.saveCredential(KEY_B, PROFILE_B);
+
+    // The mirror still holds A and the keychain still holds A — but B is the
+    // requested state. Handing out A here is how a request authenticates as
+    // the previous account during a connect.
+    const loading = vault.loadCredential();
+    let settled = false;
+    void loading.then(() => {
+      settled = true;
+    });
+    await settle();
+    expect(settled).toBe(false);
+    expect(vault.peekCredential()).toBe(KEY_A);
+
+    write.resolve();
+    await saving;
+    expect(await loading).toBe(KEY_B);
+    expect(vault.peekCredential()).toBe(KEY_B);
+  });
+
+  it('a read during a disconnect queued behind a slow save returns null, not the old secret', async () => {
+    const { vault, secure } = freshVault();
+    await vault.saveCredential(KEY_A, PROFILE_A);
+
+    const write = defer<void>();
+    secure.setItemAsync.mockImplementationOnce(async (key: string, value: string) => {
+      await write.promise;
+      secure.__store.set(key, value);
+    });
+    const saving = vault.saveCredential(KEY_B, PROFILE_B);
+    const clearing = vault.clearCredential();
+    // The disconnect is requested: the mirror is dropped synchronously, yet
+    // B's save is still queued ahead of the delete. A read now must wait for
+    // both slots and answer with the final state — nothing.
+    const loading = vault.loadCredential();
+
+    write.resolve();
+    await Promise.all([saving, clearing]);
+    expect(await loading).toBeNull();
+    expect(vault.peekCredential()).toBeNull();
+    expect(secure.__store.has(SECRET_STORAGE_KEY)).toBe(false);
+  });
+
+  it('a profile read during a slow save returns the incoming profile', async () => {
+    const { vault, secure } = freshVault();
+    await vault.saveCredential(KEY_A, PROFILE_A);
+
+    const write = defer<void>();
+    secure.setItemAsync.mockImplementationOnce(async () => {
+      await write.promise;
+    });
+    const saving = vault.saveCredential(KEY_B, PROFILE_B);
+    const loading = vault.loadProfile();
+
+    write.resolve();
+    await saving;
+    expect(await loading).toMatchObject({ userId: 'user-b' });
+  });
+});
+
+describe('stored profile validation', () => {
+  it('drops and clears a profile whose tier is garbage', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: 'sk-or-v1-aaaa…aaaa', tier: 'management ' })
+    );
+
+    expect(await vault.loadProfile()).toBeNull();
+    expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+  });
+
+  it('drops and clears a profile whose label is not a string', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(PROFILE_STORAGE_KEY, JSON.stringify({ label: 42, tier: 'regular' }));
+
+    expect(await vault.loadProfile()).toBeNull();
+    expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+  });
+
+  it('drops and clears a bare JSON string masquerading as a profile', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(PROFILE_STORAGE_KEY, JSON.stringify('regular'));
+
+    expect(await vault.loadProfile()).toBeNull();
+    expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+  });
+
+  it('keeps a valid profile and degrades malformed metadata to absent', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: 'l', tier: 'management', userId: 7, verifiedAt: 'soon' })
+    );
+
+    expect(await vault.loadProfile()).toEqual({
+      label: 'l',
+      tier: 'management',
+      userId: null,
+      verifiedAt: undefined,
+    });
+  });
+});
+
+describe('persistProfile', () => {
+  it('refreshes the stored profile without rewriting the keychain secret', async () => {
+    const { vault, secure } = freshVault();
+    await vault.saveCredential(KEY_A, PROFILE_A);
+    const writesAfterSave = secure.setItemAsync.mock.calls.length;
+
+    await vault.persistProfile({ ...PROFILE_A, label: 'renamed', verifiedAt: 123 });
+
+    expect(secure.setItemAsync.mock.calls.length).toBe(writesAfterSave);
+    expect(await vault.loadProfile()).toMatchObject({ label: 'renamed', verifiedAt: 123 });
+    expect(vault.peekCredential()).toBe(KEY_A);
+  });
+
+  it('a disconnect requested after persistProfile still removes the profile', async () => {
+    const { vault, storage } = freshVault();
+    await vault.saveCredential(KEY_A, PROFILE_A);
+
+    const persisting = vault.persistProfile({ ...PROFILE_A, label: 'renamed' });
+    const clearing = vault.clearCredential();
+    await Promise.all([persisting, clearing]);
+
+    expect(await vault.loadProfile()).toBeNull();
+    expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+  });
+});
+
 /**
  * The web build has no secure store, and that has to be true in the environment
  * the HTML is rendered in as well as in the browser.

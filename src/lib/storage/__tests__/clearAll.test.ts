@@ -16,7 +16,12 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { QueryClient } from '@tanstack/query-core';
 import * as SecureStore from 'expo-secure-store';
 
-import { clearAllLocalData, PERSISTED_STORAGE_KEYS } from '../clearAll';
+import {
+  clearAllLocalData,
+  currentWipeGeneration,
+  isWipeGenerationCurrent,
+  PERSISTED_STORAGE_KEYS,
+} from '../clearAll';
 import { loadCredential, loadProfile, peekCredential, saveCredential } from '../vault';
 
 const RAW_KEY = 'sk-or-v1-aaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb';
@@ -193,6 +198,63 @@ describe('clearAllLocalData', () => {
     await inFlight;
     expect(client.getQueryCache().getAll()).toHaveLength(0);
     expect(client.getQueryData(['credits'])).toBeUndefined();
+  });
+
+  it('waits for a pending mutation to settle before clearing the cache', async () => {
+    // A mutation mid-flight can `setQueryData` account rows from its
+    // `onSuccess` when it lands. Clearing first would let that late success
+    // resurrect rows into the emptied cache, so the wipe settles pending
+    // mutations (credential already cleared) before the cache clear.
+    const client = makeClient();
+    client.setQueryData(['credits'], { total_credits: 1 });
+
+    let releaseMutation!: (value: string) => void;
+    const mutating = client
+      .getMutationCache()
+      .build(client, {
+        mutationFn: () =>
+          new Promise<string>((resolve) => {
+            releaseMutation = resolve;
+          }),
+        onSuccess: (value) => {
+          client.setQueryData(['credits'], { total_credits: value });
+        },
+      })
+      .execute(undefined);
+    // Let the mutation actually start (status `pending`) before the wipe.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(
+      client
+        .getMutationCache()
+        .getAll()
+        .some((m) => m.state.status === 'pending')
+    ).toBe(true);
+
+    let wipeSettled = false;
+    const wiping = clearAllLocalData(client).then((result) => {
+      wipeSettled = true;
+      return result;
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(wipeSettled).toBe(false);
+
+    releaseMutation('99');
+    await mutating.catch(() => undefined);
+    const result = await wiping;
+
+    expect(result.ok).toBe(true);
+    // The mutation's write landed *before* the clear, so nothing resurrects.
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+    expect(client.getQueryData(['credits'])).toBeUndefined();
+  });
+
+  it('bumps the wipe generation so superseded mutation handlers can refuse to write', async () => {
+    const before = currentWipeGeneration();
+    const result = await clearAllLocalData(makeClient());
+    expect(result.ok).toBe(true);
+    expect(currentWipeGeneration()).toBe(before + 1);
+    expect(isWipeGenerationCurrent(before)).toBe(false);
+    expect(isWipeGenerationCurrent(currentWipeGeneration())).toBe(true);
   });
 
   it('works with nothing stored — the control must not require a key', async () => {

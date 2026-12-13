@@ -50,7 +50,10 @@
  * repopulates the cache with the very data we just promised to erase, and the
  * promise silently fails. `cancelQueries()` defaults to `revert: true`, so
  * pending queries fall back to their previous state rather than an error, and
- * are then removed along with everything else.
+ * are then removed along with everything else. The credential is cleared
+ * right after the cancel — before anything else can retry against it — and
+ * in-flight mutations are then awaited (bounded) so a late `onSuccess`
+ * cannot write account rows back into the emptied cache.
  *
  * ## Honesty about failure
  *
@@ -101,6 +104,65 @@ export interface QueryCacheLike {
   getMutationCache?(): { getAll(): unknown[] };
 }
 
+/**
+ * Monotonic wipe generation.
+ *
+ * Bumped synchronously at the start of every `clearAllLocalData`. A mutation
+ * captures the generation in `onMutate` and checks it before its
+ * `onSuccess`/`onError` handlers restore optimistic state or write query
+ * data back: a mutation the wipe superseded must not resurrect account rows
+ * into the just-cleared cache when it settles late. (The mutation hooks that
+ * capture it live in `hooks/queries.ts`; this module owns the counter and
+ * the settlement await below, which is the other half of the same guard.)
+ */
+let wipeGeneration = 0;
+
+/** The current wipe generation. Capture in a mutation's `onMutate`. */
+export function currentWipeGeneration(): number {
+  return wipeGeneration;
+}
+
+/** True when no wipe has superseded `generation` — safe to write cache data. */
+export function isWipeGenerationCurrent(generation: number): boolean {
+  return generation === wipeGeneration;
+}
+
+/** How long the wipe waits for in-flight mutations to settle. Bounded so a
+ * wedged mutation cannot hold the compliance action open forever. */
+const MUTATION_SETTLE_TIMEOUT_MS = 2_000;
+const MUTATION_SETTLE_POLL_MS = 10;
+
+interface MutationLike {
+  state?: { status?: string };
+}
+
+/**
+ * Waits (bounded) until no mutation is pending.
+ *
+ * `cancelQueries` stops queries; it does nothing about mutations, whose
+ * `onSuccess` can `setQueryData` account rows straight back into a cache the
+ * wipe just emptied. The credential is already cleared by the time this runs,
+ * so a pending mutation's retry fails closed instead of landing — what
+ * remains is to let the handlers that are going to fire fire *before* the
+ * cache clear, not after it. Returns false when the bound expired with
+ * mutations still pending.
+ */
+async function awaitPendingMutations(queryClient: QueryCacheLike): Promise<boolean> {
+  const deadline = Date.now() + MUTATION_SETTLE_TIMEOUT_MS;
+  for (;;) {
+    let pending = 0;
+    try {
+      const mutations = (queryClient.getMutationCache?.().getAll() ?? []) as MutationLike[];
+      pending = mutations.filter((m) => m.state?.status === 'pending').length;
+    } catch {
+      return true;
+    }
+    if (pending === 0) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise<void>((resolve) => setTimeout(resolve, MUTATION_SETTLE_POLL_MS));
+  }
+}
+
 export interface ClearAllResult {
   /** True when every surface was wiped with nothing left over. */
   ok: boolean;
@@ -141,6 +203,10 @@ export async function clearAllLocalData(
 ): Promise<ClearAllResult> {
   const errors: string[] = [];
 
+  // 0a. Claim the wipe generation before anything settles: a mutation
+  // handler that fires from this line on can tell it has been superseded.
+  wipeGeneration += 1;
+
   // 0. Inventory AsyncStorage *before* anything is deleted.
   //
   // This has to happen first because step 2 removes the mirrored credential
@@ -172,6 +238,21 @@ export async function clearAllLocalData(
   } catch (err) {
     keychainCleared = false;
     errors.push(describe('Could not reach the keychain', err));
+  }
+
+  // 2b. Let in-flight mutations settle before the cache goes. The credential
+  // is already gone, so their retries fail closed; what this prevents is a
+  // late `onSuccess` writing account rows back after step 4 emptied the
+  // cache. Bounded — a mutation still pending at the bound is reported, not
+  // waited on forever.
+  if (queryClient) {
+    const settled = await awaitPendingMutations(queryClient);
+    if (!settled) {
+      errors.push(
+        'Some in-flight changes did not finish before the cache was cleared. ' +
+          'Close and reopen the app to be sure nothing remains.'
+      );
+    }
   }
 
   // 3. AsyncStorage: known keys, then a namespace sweep for anything else.

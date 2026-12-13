@@ -12,8 +12,13 @@
  *     re-renders one `Text`, not the screen around it; the same reasoning as the
  *     freshness line on Overview. The line moves once a minute, which is the
  *     finest unit it ever displays.
+ *   - **The interval pauses while the tab is blurred** (NativeTabs keeps
+ *     every tab mounted), snapping to `Date.now()` on refocus — the same
+ *     contract as `FreshnessNote`. Only used inside tab screens, which is
+ *     what makes `useIsFocused` safe here.
  */
 
+import { useIsFocused } from 'expo-router';
 import React, { useEffect, useState } from 'react';
 import { type StyleProp, type TextStyle } from 'react-native';
 
@@ -38,11 +43,26 @@ export function ResetCountdown({
   fallback?: string | null;
   style?: StyleProp<TextStyle>;
 }) {
+  const focused = useIsFocused();
   const [now, setNow] = useState(() => Date.now());
+
+  // Snap `now` forward on the blur→focus transition, during render (the
+  // React-docs adjustment pattern), so a countdown never resumes from the
+  // moment its tab was left.
+  const [wasFocused, setWasFocused] = useState(focused);
+  if (focused !== wasFocused) {
+    setWasFocused(focused);
+    // eslint-disable-next-line react-hooks/purity -- a focus edge is an external event, fired once per transition, so the read is stable for the frame it adjusts
+    if (focused) setNow(Date.now());
+  }
+
   useEffect(() => {
+    // Blurred: no interval (see the header note). Focused: tick (the snap
+    // above has already brought `now` current).
+    if (!focused) return;
     const id = setInterval(() => setNow(Date.now()), TICK_MS);
     return () => clearInterval(id);
-  }, []);
+  }, [focused]);
 
   const value = typeof reset === 'string' ? reset.trim() : '';
   const at = nextLimitReset(value === '' ? null : value, new Date(now));

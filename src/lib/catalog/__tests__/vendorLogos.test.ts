@@ -69,6 +69,18 @@ describe('buildProviderIconMap', () => {
     expect(direct).toMatch(/^https:\/\/t0\.gstatic\.com/);
   });
 
+  it('memoizes the build behind the providers array identity', () => {
+    // The `select` that calls this re-runs per render; the same array
+    // reference (structural sharing) must return the same map object so
+    // subscribers do not re-render on a rebuild that changed nothing.
+    expect(buildProviderIconMap(providers)).toBe(icons);
+    const rebuilt = buildProviderIconMap([...providers]);
+    expect(rebuilt).not.toBe(icons);
+    expect(rebuilt).toEqual(icons);
+    // …and the single-entry cache now keys on the new reference.
+    expect(buildProviderIconMap(providers)).not.toBe(icons);
+  });
+
   it('prefers the author table for a lab, and the live list for a provider', () => {
     expect(vendorLogoUrl('aion-labs', icons, 'author')).toContain('image-proxy');
     expect(vendorLogoUrl('AionLabs', icons, 'provider')).toBe(

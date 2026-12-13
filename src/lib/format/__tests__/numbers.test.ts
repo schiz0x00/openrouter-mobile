@@ -28,15 +28,19 @@ import {
   compactNumber,
   formatCap,
   formatDuration,
+  formatDurationAxis,
   formatExact,
   formatInteger,
   formatMoney,
+  formatMoneyAxis,
   formatPercent,
   formatPercentValue,
+  formatPricePer1M,
   formatThroughput,
   formatTickValue,
   formatTokens,
   parseAmountInput,
+  tickDecimalsForMax,
 } from '../numbers';
 
 describe('formatMoney', () => {
@@ -71,6 +75,18 @@ describe('formatMoney', () => {
     expect(formatExact(12.3456)).toBe('$12.35');
     expect(formatExact(1.5)).toBe('$1.50');
     expect(formatExact(-12.5)).toBe('-$12.50');
+  });
+
+  it('keeps six significant figures below a cent, never crossing the bound', () => {
+    // The old places formula kept ~2 significant digits: 0.00123 lost its
+    // last digit and 0.009999 rounded *up to* the cent it is under. Six
+    // significant figures names the charge a user copies out.
+    expect(formatExact(0.00123)).toBe('$0.00123');
+    expect(formatExact(0.004237)).toBe('$0.004237');
+    expect(formatExact(0.009999)).toBe('$0.009999');
+    expect(formatExact(0.0042)).toBe('$0.0042');
+    expect(formatExact(Number.NaN)).toBe('—');
+    expect(formatExact(Number.POSITIVE_INFINITY)).toBe('—');
   });
 
   it('uses 4 decimals between one cent and one dollar', () => {
@@ -134,10 +150,23 @@ describe('formatMoney', () => {
     // `withUnit` on the fixed-decimals path was the one place it was dropped,
     // so the caller that asked for a unit got a bare figure.
     expect(formatMoney(12.3, { withUnit: true, decimals: 0 })).toBe('$12 USD');
+    // The sub-cent bound was the one branch that dropped the unit.
+    expect(formatMoney(0.0042, { withUnit: true })).toBe('<$0.01 USD');
     // The fixed-decimals override is used by form fields, where the user typed
     // the digits: an explicit `decimals: 0` on a real sub-dollar value must not
     // be silently replaced by the sub-cent bound.
     expect(formatMoney(0.0042, { decimals: 6 })).toBe('$0.004200');
+  });
+
+  it('never throws on an unusable decimals option', () => {
+    // `decimals: NaN` used to throw a RangeError out of `toLocaleString`;
+    // a non-finite request now degrades to the adaptive bands, and a finite
+    // one is truncated and clamped instead of passed through raw.
+    expect(() => formatMoney(12.3, { decimals: Number.NaN })).not.toThrow();
+    expect(formatMoney(12.3, { decimals: Number.NaN })).toBe('$12.30');
+    expect(formatMoney(12.3, { decimals: Number.POSITIVE_INFINITY })).toBe('$12.30');
+    expect(formatMoney(12.3, { decimals: -2 })).toBe('$12');
+    expect(formatMoney(12.3, { decimals: 99 })).toBe('$12.3000000000');
   });
 
   it('compacts only at or above one thousand, with three significant figures', () => {
@@ -165,6 +194,114 @@ describe('formatTickValue', () => {
     expect(formatTickValue(0)).toBe('0');
     expect(formatTickValue(2500)).toBe('2.5K');
   });
+
+  it('is scale-aware when given a domain: sub-cent ticks stay distinct', () => {
+    // Four gridlines over a $0.004 domain, four different labels — the
+    // single-value `<$0.01` bound above is what repeated down the axis.
+    const labels = [0, 0.001, 0.002, 0.003, 0.004].map((t) => formatTickValue(t, 'money', 0.004));
+    expect(new Set(labels).size).toBe(labels.length);
+    expect(labels[0]).toBe('$0');
+    expect(labels).not.toContain('<$0.01');
+  });
+
+  it('renders a dash, never the literal text NaN, for a non-finite tick', () => {
+    expect(formatTickValue(Number.NaN, 'money')).toBe('—');
+    expect(formatTickValue(Number.NaN)).toBe('—');
+    expect(formatTickValue(Number.POSITIVE_INFINITY, 'money')).toBe('—');
+  });
+});
+
+describe('formatMoneyAxis', () => {
+  it('never repeats the sub-cent bound down an axis', () => {
+    const labels = [0, 0.001, 0.002, 0.003, 0.004].map((t) => formatMoneyAxis(t, 0.004));
+    expect(labels).toEqual(['$0', '$0.001', '$0.002', '$0.003', '$0.004']);
+    expect(new Set(labels).size).toBe(labels.length);
+  });
+
+  it('compacts at thousands and trims below them', () => {
+    expect(formatMoneyAxis(0, 5000)).toBe('$0');
+    expect(formatMoneyAxis(2500, 5000)).toBe('$2.5K');
+    expect(formatMoneyAxis(5000, 5000)).toBe('$5K');
+    expect(formatMoneyAxis(0.5, 5)).toBe('$0.5');
+    expect(formatMoneyAxis(2.5, 5)).toBe('$2.5');
+    // No domain: the tick's own magnitude is the domain, still distinct.
+    expect(formatMoneyAxis(0.0042)).toBe('$0.0042');
+  });
+
+  it('renders a dash for non-finite values', () => {
+    expect(formatMoneyAxis(Number.NaN)).toBe('—');
+    expect(formatMoneyAxis(Number.POSITIVE_INFINITY)).toBe('—');
+    expect(formatMoneyAxis(null)).toBe('—');
+  });
+});
+
+describe('tickDecimalsForMax', () => {
+  it('gives sub-cent money domains enough places to tell ticks apart', () => {
+    // One guard digit past the step's own place: 0.004/4 = 0.001 needs 3,
+    // and the guard makes it 4 so adjacent ticks cannot round together.
+    expect(tickDecimalsForMax(0.004, 'money')).toBe(4);
+    expect(tickDecimalsForMax(0.04, 'money')).toBe(3);
+    expect(tickDecimalsForMax(1, 'money')).toBe(2);
+    // Everyday domains stay at everyday precision.
+    expect(tickDecimalsForMax(5000, 'money')).toBe(0);
+    expect(tickDecimalsForMax(100, 'money')).toBe(0);
+  });
+
+  it('keeps counts integral and degrades unusable maxima to defaults', () => {
+    expect(tickDecimalsForMax(5000, 'count')).toBe(0);
+    expect(tickDecimalsForMax(5000, 'tokens')).toBe(0);
+    expect(tickDecimalsForMax(0.004, 'count')).toBe(0);
+    expect(tickDecimalsForMax(Number.NaN, 'money')).toBe(2);
+    expect(tickDecimalsForMax(0, 'money')).toBe(2);
+    expect(tickDecimalsForMax(Number.NEGATIVE_INFINITY, 'count')).toBe(0);
+    expect(tickDecimalsForMax(250, 'duration')).toBe(0);
+    expect(tickDecimalsForMax(5000, 'duration')).toBe(1);
+  });
+});
+
+describe('formatDurationAxis', () => {
+  it('names milliseconds, seconds, minutes, hours — never a compact suffix', () => {
+    expect(formatDurationAxis(0)).toBe('0ms');
+    expect(formatDurationAxis(250)).toBe('250ms');
+    expect(formatDurationAxis(1000)).toBe('1s');
+    expect(formatDurationAxis(1200)).toBe('1.2s');
+    expect(formatDurationAxis(2000)).toBe('2s');
+    expect(formatDurationAxis(12_500)).toBe('12.5s');
+    expect(formatDurationAxis(90_000)).toBe('1.5m');
+    expect(formatDurationAxis(120_000)).toBe('2m');
+    expect(formatDurationAxis(3_600_000)).toBe('1h');
+    // The compact trap this exists to avoid: 1000ms is not "1K".
+    expect(formatDurationAxis(1000)).not.toContain('K');
+  });
+
+  it('renders a dash for non-finite values', () => {
+    expect(formatDurationAxis(Number.NaN)).toBe('—');
+    expect(formatDurationAxis(Number.POSITIVE_INFINITY)).toBe('—');
+    expect(formatDurationAxis(null)).toBe('—');
+  });
+});
+
+describe('formatPricePer1M', () => {
+  it('trims trailing zeros at every magnitude', () => {
+    expect(formatPricePer1M(0.06)).toBe('$0.06');
+    expect(formatPricePer1M(0.24)).toBe('$0.24');
+    expect(formatPricePer1M(0.3)).toBe('$0.3');
+    expect(formatPricePer1M(3)).toBe('$3');
+    expect(formatPricePer1M(3.0)).toBe('$3');
+    expect(formatPricePer1M(0.6375)).toBe('$0.6375');
+    expect(formatPricePer1M(0.0214)).toBe('$0.0214');
+    expect(formatPricePer1M(2.63)).toBe('$2.63');
+    expect(formatPricePer1M(0)).toBe('$0');
+    expect(formatPricePer1M(75)).toBe('$75');
+    expect(formatPricePer1M(1250)).toBe('$1,250');
+  });
+
+  it('renders a dash for absent or non-finite prices, never NaN', () => {
+    expect(formatPricePer1M(null)).toBe('—');
+    expect(formatPricePer1M(undefined)).toBe('—');
+    expect(formatPricePer1M(Number.NaN)).toBe('—');
+    expect(formatPricePer1M(Number.POSITIVE_INFINITY)).toBe('—');
+  });
 });
 
 describe('formatPercentValue', () => {
@@ -176,11 +313,31 @@ describe('formatPercentValue', () => {
     expect(formatPercentValue(0)).toBe('0.0%');
     expect(formatPercentValue(73.42)).toBe('73.4%');
   });
+
+  it('owns the % suffix and survives an unusable decimals request', () => {
+    // The suffix is the formatter's: callers must not append a literal `%`.
+    expect(formatPercentValue(91.7)).toBe('91.7%');
+    expect(formatPercentValue(91.7)).not.toContain('%%');
+    // NaN used to become 0 dp via toFixed; >100 used to throw. Both degrade
+    // to this function's 1 dp default / the 0..4 clamp.
+    expect(() => formatPercentValue(73.42, Number.NaN)).not.toThrow();
+    expect(formatPercentValue(73.42, Number.NaN)).toBe('73.4%');
+    expect(formatPercentValue(73.42, 250)).toBe('73.4200%');
+    expect(formatPercentValue(Number.NaN)).toBe('—');
+    expect(formatPercentValue(Number.POSITIVE_INFINITY)).toBe('—');
+  });
 });
 
 describe('compactNumber', () => {
   it('leaves sub-thousand values alone', () => {
     expect(compactNumber(999)).toBe('999');
+  });
+
+  it('renders a dash for non-finite values instead of the text NaN', () => {
+    // This fall-through is what put the literal "NaN" on a chart axis.
+    expect(compactNumber(Number.NaN)).toBe('—');
+    expect(compactNumber(Number.POSITIVE_INFINITY)).toBe('—');
+    expect(compactNumber(Number.NEGATIVE_INFINITY)).toBe('—');
   });
 
   it('scales by thousands, millions, billions, trillions', () => {
@@ -206,21 +363,30 @@ describe('compactNumber', () => {
 });
 
 describe('formatTokens', () => {
-  it('is exact below ten thousand', () => {
-    expect(formatTokens(9999)).toBe('9,999');
+  it('is exact below one thousand, at one precision everywhere', () => {
+    // The old 10k threshold rendered 9,999 exact beside 12.5K compact in the
+    // same stat row. One precision: exact under 1K, compact from 1K.
+    expect(formatTokens(999)).toBe('999');
+    expect(formatTokens(0)).toBe('0');
   });
 
-  it('compacts above ten thousand', () => {
+  it('compacts at and above one thousand, three significant figures', () => {
+    expect(formatTokens(1000)).toBe('1K');
+    expect(formatTokens(9999)).toBe('10K');
     expect(formatTokens(150000)).toBe('150K');
     expect(formatTokens(12500)).toBe('12.5K');
+    expect(formatTokens(5_110_000_000)).toBe('5.11B');
   });
 
   it('can be forced exact', () => {
     expect(formatTokens(150000, false)).toBe('150,000');
+    expect(formatTokens(1234.6, false)).toBe('1,235');
   });
 
-  it('rounds fractional token counts', () => {
-    expect(formatTokens(1234.6)).toBe('1,235');
+  it('rounds fractional token counts below the compact threshold', () => {
+    expect(formatTokens(123.6)).toBe('124');
+    expect(formatTokens(Number.NaN)).toBe('—');
+    expect(formatTokens(null)).toBe('—');
   });
 });
 
@@ -262,6 +428,46 @@ describe('formatPercent', () => {
   it('renders an explicit sign on request', () => {
     expect(formatPercent(0.12, { withSign: true })).toBe('+12.0%');
   });
+
+  it('compacts past 999% instead of printing a raw five-digit percent', () => {
+    // 9,294% with no grouping beside a grouped 34,288 was the Overview bug;
+    // `boundedDelta` suppresses the tiny-base case upstream, and past the
+    // cap this is the form a shown percent takes.
+    expect(formatPercent(92.94)).toBe('9.29K%');
+    expect(formatPercent(419.37)).toBe('41.94K%');
+    expect(formatPercent(-92.94)).toBe('-9.29K%');
+    expect(formatPercent(92.94, { withSign: true })).toBe('+9.29K%');
+    // The seam: 999.6% must not render as the ungrouped "1000%".
+    expect(formatPercent(9.996)).toBe('1K%');
+    expect(formatPercent(9.99)).toBe('999%');
+  });
+
+  it('groups thousands when an explicit precision is requested', () => {
+    // Compacting here would discard the decimals the caller asked for.
+    expect(formatPercent(12.345, { decimals: 2 })).toBe('1,234.50%');
+    expect(formatPercent(-12.345, { decimals: 2 })).toBe('-1,234.50%');
+  });
+
+  it('sanitises decimals instead of throwing or silently rendering 0 dp', () => {
+    expect(() => formatPercent(0.5, { decimals: Number.NaN })).not.toThrow();
+    // Non-finite degrades to the adaptive bands (1 dp at this magnitude),
+    // not toFixed(NaN)'s silent 0 dp.
+    expect(formatPercent(0.5, { decimals: Number.NaN })).toBe('50.0%');
+    expect(formatPercent(0.5, { decimals: Number.POSITIVE_INFINITY })).toBe('50.0%');
+    // Finite requests are truncated and clamped to 0..4.
+    expect(formatPercent(0.456, { decimals: 2.9 })).toBe('45.60%');
+    expect(formatPercent(0.456, { decimals: -3 })).toBe('46%');
+    expect(formatPercent(0.456, { decimals: 99 })).toBe('45.6000%');
+  });
+
+  it('renders a dash for every non-finite ratio', () => {
+    expect(formatPercent(Number.NaN)).toBe('—');
+    expect(formatPercent(Number.POSITIVE_INFINITY)).toBe('—');
+    expect(formatPercent(Number.NEGATIVE_INFINITY)).toBe('—');
+    expect(formatPercent(undefined)).toBe('—');
+    // Finite, but scaling it by 100 overflows — still a dash, never `—%`.
+    expect(formatPercent(1e308)).toBe('—');
+  });
 });
 
 describe('formatDuration', () => {
@@ -287,6 +493,16 @@ describe('formatThroughput', () => {
   it('refuses to divide by a non-positive window', () => {
     expect(formatThroughput(10, 0)).toBe('—');
     expect(formatThroughput(10, -1)).toBe('—');
+  });
+
+  it('renders a dash for a non-finite count, not a false <1/hr bound', () => {
+    // A NaN count used to fall through every band to `<1/hr` — a bound
+    // presented as a measurement.
+    expect(formatThroughput(Number.NaN, 60)).toBe('—');
+    expect(formatThroughput(Number.POSITIVE_INFINITY, 60)).toBe('—');
+    expect(formatThroughput(10, Number.NaN)).toBe('—');
+    // The division itself overflowing is unavailable too, not `Infinity/s`.
+    expect(formatThroughput(1e308, 1e-300)).toBe('—');
   });
 
   it('scales the unit to the rate', () => {

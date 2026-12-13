@@ -44,6 +44,9 @@ type IconName =
   | 'category'
   | 'key'
   | 'check'
+  | 'eye'
+  | 'eye-off'
+  | 'cube'
   | 'close';
 
 interface IconSpec {
@@ -84,6 +87,13 @@ const ICONS: Record<IconName, IconSpec> = {
   // Verified in both shipped symbol tables: sf-symbols-typescript 2.2.0 and
   // expo-symbols' symbols.json.
   check: { ios: 'checkmark', android: 'check' },
+  eye: { ios: 'eye.fill', android: 'visibility' },
+  'eye-off': { ios: 'eye.slash.fill', android: 'visibility_off' },
+  // Material Symbols has no glyph named `cube`; `view_in_ar` is its cube
+  // outline glyph and is present in symbols.json. An unverified name would
+  // be a silent blank on Android, so the verified equivalent is used here
+  // rather than the SF name copied across.
+  cube: { ios: 'cube.fill', android: 'view_in_ar' },
   close: { ios: 'xmark', android: 'close' },
 };
 

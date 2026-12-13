@@ -12,6 +12,7 @@ import { bucketKey, fillTimeBuckets, granularityToMs, type TimeRange } from '../
 import { seriesFallback } from '../../theme/tokens';
 import {
   findBucketColumn,
+  firstReported,
   parseBucket,
   readDimensionLabel,
   readNumber,
@@ -56,8 +57,20 @@ export interface RankedItem {
   key: string;
   label: string;
   value: number;
-  /** 0..1 of the total across all items. */
+  /**
+   * 0..1 of the total across all items. Kept as a plain number for compat —
+   * a zero grand total used to hand every row `share: 0`, which screens
+   * rendered as a confident "0%". Read `hasShare` before rendering it.
+   */
   share: number;
+  /**
+   * False when the grand total is 0 (or otherwise not positive): there is no
+   * share to show, so screens must suppress share text entirely rather than
+   * printing "0%" beside every row of an all-zero ranking. `share` stays `0`
+   * in that case as the compat shim, but `0` here means "undefined", not
+   * "a measured zero percent".
+   */
+  hasShare: boolean;
   /** Supporting metrics, when the query returned them. */
   requestCount: number;
   tokens: number;
@@ -191,9 +204,17 @@ export function buildRanked(
     limit?: number;
     /** Include the remaining rows rolled into one "Other" bucket. */
     collapseRest?: boolean;
+    /**
+     * Secondary sort key, applied only between rows whose primary value ties.
+     * At a zero grand total every value ties, so this is what decides the
+     * order a screen claims is "ranked": pass `'tokens'` for spend-by-model
+     * (and label it as ranked by tokens) or `'requests'` for spend-by-key.
+     * Without it, ties fall through to request count, then key.
+     */
+    tieBreak?: 'tokens' | 'requests';
   }
 ): RankedItem[] {
-  const { dimension, valueColumn, limit, collapseRest = true } = options;
+  const { dimension, valueColumn, limit, collapseRest = true, tieBreak } = options;
 
   const totals = new Map<
     string,
@@ -208,9 +229,12 @@ export function buildRanked(
     const requestCount = readNumberOrZero(row, 'request_count');
     // Both the API's `tokens_*` names and the ones `adaptRows` normalises to,
     // so the token total is right whether or not the caller adapted first.
+    // `firstReported`, not `||`: a reported `tokens_prompt: 0` is a
+    // measurement and must win over a stale `prompt_tokens`, exactly as
+    // `summarizeRows` already treats it.
     const tokens =
-      (readNumberOrZero(row, 'tokens_prompt') || readNumberOrZero(row, 'prompt_tokens')) +
-      (readNumberOrZero(row, 'tokens_completion') || readNumberOrZero(row, 'completion_tokens'));
+      firstReported(row, 'tokens_prompt', 'prompt_tokens') +
+      firstReported(row, 'tokens_completion', 'completion_tokens');
     if (existing) {
       existing.value += value;
       existing.requestCount += requestCount;
@@ -221,7 +245,24 @@ export function buildRanked(
   }
 
   const grandTotal = [...totals.values()].reduce((sum, item) => sum + item.value, 0);
-  const sorted = [...totals.entries()].sort((a, b) => b[1].value - a[1].value);
+  // A share only exists against a positive total. At exactly zero every row
+  // used to carry `share: 0` and screens printed "0%" twelve times over a
+  // wall of empty tracks — `hasShare` is how a screen knows to suppress the
+  // share text (and re-rank by the tie-break metric) instead.
+  const hasShare = grandTotal > 0;
+  // Deterministic order, always: value desc, then the caller's tie-break
+  // metric desc, then requests desc, then key asc. Array sort stability was
+  // previously the only thing deciding the order of an all-zero ranking, so
+  // "Chatroom · 4 req" sat above a key with 26,389 requests on insertion
+  // order alone while claiming to be ranked.
+  const sorted = [...totals.entries()].sort((a, b) => {
+    if (b[1].value !== a[1].value) return b[1].value - a[1].value;
+    const aTie = tieBreak === 'tokens' ? a[1].tokens : a[1].requestCount;
+    const bTie = tieBreak === 'tokens' ? b[1].tokens : b[1].requestCount;
+    if (bTie !== aTie) return bTie - aTie;
+    if (b[1].requestCount !== a[1].requestCount) return b[1].requestCount - a[1].requestCount;
+    return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+  });
 
   const head = limit ? sorted.slice(0, limit) : sorted;
   const tail = limit ? sorted.slice(limit) : [];
@@ -231,6 +272,7 @@ export function buildRanked(
     label: v.label,
     value: v.value,
     share: grandTotal > 0 ? v.value / grandTotal : 0,
+    hasShare,
     requestCount: v.requestCount,
     tokens: v.tokens,
   }));
@@ -244,6 +286,7 @@ export function buildRanked(
       label: `${tail.length} more`,
       value: restValue,
       share: grandTotal > 0 ? restValue / grandTotal : 0,
+      hasShare,
       requestCount: restRequests,
       tokens: restTokens,
     });
@@ -280,6 +323,55 @@ export function percentChange(current: number, previous: number): number | null 
   if (!Number.isFinite(current) || !Number.isFinite(previous)) return null;
   if (previous === 0) return current === 0 ? 0 : null;
   return (current - previous) / Math.abs(previous);
+}
+
+/** The three answers {@link boundedDelta} can give about a period delta. */
+export type BoundedDelta =
+  /** No meaningful comparison: previous is missing, non-finite, or not positive. */
+  | { kind: 'none' }
+  /** A percentage worth showing. `value` is a ratio, as `percentChange` returns: feed it to `formatPercent`. */
+  | { kind: 'percent'; value: number }
+  /** The base is too small (or the swing too large) for a percent to mean anything; show the absolute `previous` instead. */
+  | { kind: 'fromBase'; previous: number };
+
+/**
+ * A period delta that refuses to print nonsense.
+ *
+ * `percentChange` alone happily reports `↑ 41937%` for tokens growing off a
+ * previous window of 366 requests — a true ratio and a meaningless headline.
+ * This wraps it with the two guards a screen needs before it prints a
+ * percent:
+ *
+ *   - `previous <= 0` or non-finite on either side → `'none'` (render no
+ *     delta at all, never `Infinity%` or a fake `+100%` off a zero base);
+ *   - `previous < minBase`, or the swing exceeds ±999% → `'fromBase'`, and
+ *     the caller renders the absolute previous figure ("from 366 requests")
+ *     instead of a five-digit percent.
+ *
+ * `minBase` is per-metric — requests and tokens have very different notions
+ * of "small" — so it is the caller's to set; the ±999% cap applies either
+ * way. An unusable `minBase` (non-finite, negative) is treated as no floor
+ * rather than failing the comparison.
+ */
+export function boundedDelta(
+  current: number,
+  previous: number,
+  opts?: { minBase?: number }
+): BoundedDelta {
+  if (!Number.isFinite(current) || !Number.isFinite(previous) || previous <= 0) {
+    return { kind: 'none' };
+  }
+  const minBase =
+    opts?.minBase !== undefined && Number.isFinite(opts.minBase) && opts.minBase > 0
+      ? opts.minBase
+      : 0;
+  if (previous < minBase) return { kind: 'fromBase', previous };
+  const value = percentChange(current, previous);
+  // `previous > 0` and both sides finite, so `value` cannot be null here;
+  // the re-check keeps the type honest without an assertion.
+  if (value === null) return { kind: 'none' };
+  if (Math.abs(value) > 9.99) return { kind: 'fromBase', previous };
+  return { kind: 'percent', value };
 }
 
 /** Nearest-rank percentile over a numeric sample. `p` is 0..1. */

@@ -52,4 +52,12 @@ export const queryKeys = {
     ['guardrails', tier ?? 'none', epoch] as const,
   guardrailAssignments: (tier: CredentialTier | null, id: string, epoch: number) =>
     ['guardrails', id, 'assignments', tier ?? 'none', epoch] as const,
+  /**
+   * The bulk assignment counts (`fetchAll*Assignments`, grouped client-side).
+   * Its own root segment so invalidating one guardrail's assignments does not
+   * match it, and so it can be invalidated as a whole after any assignment
+   * write.
+   */
+  guardrailAssignmentCounts: (tier: CredentialTier | null, epoch: number) =>
+    ['guardrailAssignmentCounts', tier ?? 'none', epoch] as const,
 };

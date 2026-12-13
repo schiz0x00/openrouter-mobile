@@ -39,6 +39,7 @@ import { useIsFocused } from 'expo-router';
 import React, { createContext, useContext } from 'react';
 import {
   Platform,
+  Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -50,6 +51,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ThemeGate, useTheme } from '../../theme/ThemeProvider';
 import { RefreshLine } from './States';
+import { Text } from './Text';
 
 export type ScreenChrome =
   /** A native stack header above the screen, nothing below it. */
@@ -115,6 +117,40 @@ export function useScreenInsets(): ScreenInsets {
         edgeTop: insets.top,
       };
   }
+}
+
+/**
+ * The one screen title: `title1` with the `header` role and an optional
+ * caption, at the same top padding on every tab. Usage and Settings opened
+ * with no title at all while Overview, Models and API keys opened at 30pt —
+ * tab-switch orientation was lost on two of five tabs, and their scrolled
+ * states had no place anchor. Rendered as the first child of `Screen`, the
+ * chrome's own top inset plus this title's padding is the entire anatomy,
+ * identical wherever it is adopted. It lives in the `Screen` chrome module
+ * because the padding that makes it identical is the chrome's to give.
+ */
+export function ScreenTitle({
+  title,
+  caption,
+  style,
+}: {
+  title: string;
+  caption?: string;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const theme = useTheme();
+  return (
+    <View style={style}>
+      <Text variant="title1" accessibilityRole="header">
+        {title}
+      </Text>
+      {caption ? (
+        <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
+          {caption}
+        </Text>
+      ) : null}
+    </View>
+  );
 }
 
 export interface ScreenProps {
@@ -185,6 +221,40 @@ function ScreenBody({
   // nothing moves — but the token is where a surface change has to land.
   const ground = { backgroundColor: theme.chart.plane };
 
+  // Web has no pull gesture, so a screen with something to re-read gets a
+  // visible 44pt ghost Refresh pinned at the top-right instead of a remedy
+  // that only exists on touch devices. Native keeps the `RefreshControl`
+  // below and renders nothing here.
+  const webRefresh =
+    onRefresh && Platform.OS === 'web' ? (
+      <Pressable
+        testID="screen-web-refresh"
+        onPress={onRefresh}
+        disabled={refreshing}
+        accessibilityRole="button"
+        accessibilityLabel="Refresh"
+        accessibilityState={{ disabled: refreshing, busy: refreshing }}
+        style={({ pressed }) => [
+          styles.webRefresh,
+          {
+            top: insets.edgeTop - insets.opaqueTop + theme.spacing.sm,
+            right: theme.spacing.lg,
+            minHeight: 44,
+            paddingHorizontal: theme.spacing.lg,
+            borderRadius: theme.radius.pill,
+            backgroundColor: theme.colors.surfaceElevated,
+            borderWidth: theme.hairline,
+            borderColor: theme.colors.border,
+          },
+          pressed ? styles.webRefreshPressed : null,
+        ]}
+      >
+        <Text variant="captionStrong" tone="accent">
+          Refresh
+        </Text>
+      </Pressable>
+    ) : null;
+
   if (!scroll) {
     return (
       <View
@@ -192,19 +262,32 @@ function ScreenBody({
         style={[styles.flex, ground, { paddingTop: insets.top, paddingBottom: insets.bottom }]}
       >
         {children}
+        {webRefresh}
       </View>
     );
   }
 
   return (
     <View style={[styles.flex, ground, { paddingTop: insets.opaqueTop }]}>
+      {webRefresh}
       <ScrollView
         testID={testID}
         style={[styles.flex, ground]}
         contentContainerStyle={[
           {
+            // Capped once, centrally, where the insets already live: on a
+            // tablet or the web build the content used to stretch a ~1000px
+            // chart ribbon edge to edge. 640 is pixel-identical at phone
+            // widths (360dp unchanged) and a readable measure above them.
+            // A caller may still widen its own section via `contentStyle`.
+            maxWidth: 640,
+            width: '100%',
+            alignSelf: 'center',
             paddingTop: insets.top - insets.opaqueTop + theme.spacing.sm,
             paddingHorizontal: theme.spacing.lg,
+            // The consistent bottom-inset token: `insets.bottom` (whatever
+            // chrome sits below, incl. NativeTabs) plus one `huge` step of
+            // breathing room, so every scroll screen ends the same way.
             paddingBottom: insets.bottom + theme.spacing.huge,
             gap: theme.spacing.xl,
           },
@@ -252,4 +335,11 @@ function ScreenBody({
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
+  webRefresh: {
+    position: 'absolute',
+    zIndex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  webRefreshPressed: { opacity: 0.7 },
 });

@@ -217,7 +217,22 @@ function candidatesForSource(source: LogoSource): string[] {
  * author slug (`aion-labs`) and an endpoint's provider name (`AionLabs`) both
  * resolve. A record without an icon contributes nothing.
  */
+/**
+ * The last build, keyed by input identity.
+ *
+ * `buildProviderIconMap` runs in a query `select`, so without the memo it
+ * rebuilds the map — and hands every subscriber a fresh object — on each
+ * render the select re-runs, even though structural sharing kept the
+ * providers array itself identical. Identity is the right key: React Query
+ * preserves the array reference when the data has not changed, and a new
+ * reference rebuilds. Single-entry by design; `VendorLogo` rows all read
+ * the one live map.
+ */
+let cachedProviders: readonly ProviderIconRecord[] | null = null;
+let cachedIconMap: ProviderIconMap | null = null;
+
 export function buildProviderIconMap(providers: readonly ProviderIconRecord[]): ProviderIconMap {
+  if (providers === cachedProviders && cachedIconMap !== null) return cachedIconMap;
   const map: Record<string, string> = {};
   for (const provider of providers) {
     const url = provider.icon?.url;
@@ -228,6 +243,8 @@ export function buildProviderIconMap(providers: readonly ProviderIconRecord[]): 
       if (key && !(key in map)) map[key] = url;
     }
   }
+  cachedProviders = providers;
+  cachedIconMap = map;
   return map;
 }
 

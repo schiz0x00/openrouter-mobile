@@ -5,17 +5,18 @@
  *   - a figure and its unit are one typographic object, so `$12.40` never
  *     renders with the currency symbol at a different optical weight
  *   - a delta always carries a direction word or arrow, never colour alone
- *   - a meter reserves its track even when empty, so a card does not resize
- *     when data arrives
+ *   - a meter reserves its track whenever a cap exists, so a card does not
+ *     resize when data arrives — but renders no track at all for "no limit",
+ *     where an empty track reads as a broken meter
  */
 
 import React from 'react';
 import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { type Theme } from '../../theme/tokens';
-import { useTheme } from '../../theme/ThemeProvider';
+import { haptics, useTheme } from '../../theme/ThemeProvider';
 import { formatExact, formatMoney, formatPercent } from '../../lib/format/numbers';
-import { Surface } from './GlassSurface';
+import { Surface } from './Surface';
 import { Text, type TextTone } from './Text';
 
 export interface StatProps {
@@ -24,10 +25,18 @@ export interface StatProps {
   /** Rendered small under the value — a unit, a window, a caveat. */
   detail?: string;
   tone?: TextTone;
+  /**
+   * Tabular figures for values that sit in a column beside other values.
+   * Opt-in per instance: §6.5 keeps the stat-tile value proportional by
+   * default, and a grid that needs aligned digits asks for them here.
+   */
+  tabular?: boolean;
   /** Percentage change vs a previous period. Omit entirely when unknown. */
   delta?: number | null;
   /** Whether a rising value is good. Spend rising is not. */
   higherIsBetter?: boolean;
+  /** Colour treatment for `delta`. `neutral` for volume (see `Delta`). */
+  deltaTone?: DeltaTone;
   align?: 'left' | 'center' | 'right';
   style?: StyleProp<ViewStyle>;
 }
@@ -37,8 +46,10 @@ export function Stat({
   value,
   detail,
   tone = 'primary',
+  tabular,
   delta,
   higherIsBetter = true,
+  deltaTone,
   align = 'left',
   style,
 }: StatProps) {
@@ -52,10 +63,12 @@ export function Stat({
       <Text variant="overline" tone="tertiary" numberOfLines={1}>
         {label}
       </Text>
-      {/* `numberOfLines` on every line: a stat is a figure that can be eight
-          digits wide ("$1,234,567"), and a column of them has to survive a
-          320pt phone without spilling into its neighbour. The accessible
-          label still carries the full value. */}
+      {/* Two lines, never shrunk to fit: `adjustsFontSizeToFit` made
+          neighbouring tiles render the same figure at different sizes, which
+          reads as a broken grid, and at large Dynamic Type sizes a value
+          that has shrunk to 70% is a value nobody can read. Wrapping to a
+          second line keeps one size for every tile; the card grows instead.
+          The accessible label still carries the full value. */}
       {/* No `accessibilityLabel` here on purpose: the overline, the value and
           the detail are three consecutive children and VoiceOver already
           reads them in order. Composing them again into the value's own label
@@ -63,15 +76,14 @@ export function Stat({
       <Text
         variant="title2"
         tone={tone}
-        numberOfLines={1}
-        adjustsFontSizeToFit
-        minimumFontScale={0.7}
+        tabular={tabular}
+        numberOfLines={2}
         style={{ marginTop: 6, textAlign: align }}
       >
         {value}
       </Text>
       {delta !== undefined && delta !== null && (
-        <Delta ratio={delta} higherIsBetter={higherIsBetter} />
+        <Delta ratio={delta} higherIsBetter={higherIsBetter} tone={deltaTone} />
       )}
       {detail ? (
         <Text variant="caption" tone="tertiary" numberOfLines={2} style={{ marginTop: 2 }}>
@@ -82,26 +94,43 @@ export function Stat({
   );
 }
 
+/** How a `Delta` is coloured. `semantic` judges the change; `neutral` states it. */
+export type DeltaTone = 'semantic' | 'neutral';
+
 /**
  * Change vs a comparison period.
  *
  * Colour is paired with an arrow glyph and a sign, so the meaning survives
  * greyscale and colour-vision deficiency — the two places a red/green pair
  * usually fails.
+ *
+ * `tone="neutral"` renders in the tertiary text tone with no red/green at
+ * all. That is the right treatment for a volume change (requests, tokens):
+ * growth there is a fact, not a verdict, and painting every upward volume
+ * delta danger-red made a healthy screen read as an error. Semantic colour
+ * is reserved for changes that have a direction worth judging (cost per
+ * request, spend against a cap).
  */
 export function Delta({
   ratio,
   higherIsBetter = true,
+  tone = 'semantic',
   size = 'caption',
 }: {
   ratio: number;
+  /**
+   * @deprecated Compat shim. New call sites pass `tone`: `'semantic'` keeps
+   * judging by this flag, `'neutral'` never colours by direction. Removal
+   * is deferred until every screen has migrated.
+   */
   higherIsBetter?: boolean;
+  tone?: DeltaTone;
   size?: 'caption' | 'captionStrong';
 }) {
   const theme = useTheme();
   if (!Number.isFinite(ratio)) {
     return (
-      <Text variant="caption" tone="tertiary">
+      <Text variant={size} tone="tertiary">
         —
       </Text>
     );
@@ -110,7 +139,7 @@ export function Delta({
   const rising = ratio > 0;
   const flat = Math.abs(ratio) < 0.001;
   const good = flat ? null : rising === higherIsBetter;
-  const color = deltaColor(theme, good);
+  const color = tone === 'neutral' ? theme.colors.textTertiary : deltaColor(theme, good);
   const arrow = flat ? '→' : rising ? '↑' : '↓';
 
   return (
@@ -125,8 +154,19 @@ export function Delta({
 }
 
 export interface ProgressMeterProps {
-  /** 0..1. Values outside the range are clamped. */
+  /**
+   * Fraction of a cap, nominally 0..1. A value above 1 is an overage: the
+   * fill clamps at the cap and a ticked overflow segment marks the excess
+   * (see `unclampedRatio`). Below 0 clamps to an empty fill.
+   */
   value: number | null;
+  /**
+   * The true ratio when over the cap (e.g. 1.024 for $20.48 of $20.00).
+   * Takes precedence over `value` for the readout and the overflow segment,
+   * so a caller holding the unclamped figure never has to clamp it first
+   * and lose the overage. Omit when `value` already carries it.
+   */
+  unclampedRatio?: number;
   tone?: 'accent' | 'success' | 'warning' | 'danger';
   height?: number;
   /** Renders above the track, e.g. "38% of a $50 cap". */
@@ -150,14 +190,18 @@ export interface ProgressMeterProps {
  * than alarming: an unknown quantity is not a nearly-exhausted one.
  */
 export function consumptionTone(used: number | null): 'accent' | 'warning' | 'danger' {
-  if (used === null) return 'accent';
-  if (used >= 0.9) return 'danger';
+  if (used === null || !Number.isFinite(used)) return 'accent';
+  // Danger is for an overage or the last 5% before it. Exactly-at-the-cap
+  // and over-the-cap now differ by one segment of track (the overflow ticks)
+  // rather than by nothing.
+  if (used > 1 || used >= 0.95) return 'danger';
   if (used >= 0.75) return 'warning';
   return 'accent';
 }
 
 export function ProgressMeter({
   value,
+  unclampedRatio,
   tone = 'accent',
   height = 6,
   caption,
@@ -165,7 +209,7 @@ export function ProgressMeter({
   style,
 }: ProgressMeterProps) {
   const theme = useTheme();
-  const clamped = value === null ? null : Math.max(0, Math.min(1, value));
+  const effective = unclampedRatio ?? value;
   const fill =
     tone === 'accent'
       ? theme.colors.accent
@@ -174,6 +218,41 @@ export function ProgressMeter({
         : tone === 'warning'
           ? theme.colors.warning
           : theme.colors.danger;
+
+  // No cap, or a consumption nobody measured: **no track at all**. An empty
+  // grey track beside a "—" reads as a broken or still-loading meter (the
+  // uncapped-key card did exactly this), and the warning tone never showed
+  // because the fill was 0% wide. The label and "No limit" carry the whole
+  // statement. A NaN ratio is unmeasured too, never rendered as a width.
+  if (effective === null || effective === undefined || !Number.isFinite(effective)) {
+    const name = accessibilityLabel ?? caption ?? 'Progress';
+    return (
+      <View
+        accessible
+        accessibilityLabel={`${name}: No limit`}
+        style={[caption ? styles.meterCaption : null, style]}
+      >
+        {caption ? (
+          <Text variant="caption" tone="tertiary" numberOfLines={1} style={styles.meterCaptionText}>
+            {caption}
+          </Text>
+        ) : null}
+        <Text variant="caption" tone="secondary" tabular numberOfLines={1}>
+          No limit
+        </Text>
+      </View>
+    );
+  }
+
+  const clamped = Math.max(0, Math.min(1, effective));
+  const over = effective > 1;
+  // The overflow segment is a marker past the cap, not a scaled measure: its
+  // share is floored so a 2% overage is visible at all and capped so a 3×
+  // overage still reads as a meter. The exact figure is in the caption
+  // percentage and the accessibility label, both from `effective`.
+  const overflowShare = over ? Math.min(0.35, Math.max(0.08, effective - 1)) : 0;
+  const percent = formatPercent(effective, { decimals: 0 });
+  const name = accessibilityLabel ?? caption ?? 'Progress';
 
   return (
     <View style={style}>
@@ -186,41 +265,66 @@ export function ProgressMeter({
             {caption}
           </Text>
           <Text variant="caption" tone="secondary" tabular numberOfLines={1}>
-            {clamped === null ? '—' : formatPercent(clamped, { decimals: 0 })}
+            {percent}
           </Text>
         </View>
       ) : null}
       <View
+        testID="progress-track"
+        accessible
         style={[
           styles.track,
           { height, borderRadius: height / 2, backgroundColor: theme.colors.track },
         ]}
         accessibilityRole="progressbar"
-        accessibilityLabel={accessibilityLabel ?? caption ?? 'Progress'}
-        // Omitted entirely when the value is unavailable. The old code sent
-        // `now: 0` for an uncapped key, so VoiceOver announced a confident
-        // "0 percent" for a quantity nobody measured — the precise opposite of
-        // the rule that a null renders as a dash and never as zero. The hint
-        // carries what the omitted value no longer states.
-        accessibilityValue={
-          clamped === null ? undefined : { min: 0, max: 100, now: Math.round(clamped * 100) }
-        }
-        accessibilityHint={clamped === null ? 'No limit set' : undefined}
+        accessibilityLabel={over ? `${name}: ${percent} used, over the limit` : name}
+        accessibilityValue={{ min: 0, max: 100, now: Math.round(clamped * 100) }}
       >
         <View
           style={{
-            width: `${(clamped ?? 0) * 100}%`,
+            width: `${(clamped - overflowShare * clamped) * 100}%`,
             height: '100%',
             borderRadius: height / 2,
             backgroundColor: fill,
           }}
         />
+        {over ? (
+          <View
+            testID="progress-overflow"
+            style={{
+              position: 'absolute',
+              right: 0,
+              top: 0,
+              bottom: 0,
+              width: `${overflowShare * 100}%`,
+              backgroundColor: fill,
+              flexDirection: 'row',
+              justifyContent: 'space-evenly',
+              overflow: 'hidden',
+            }}
+          >
+            {[0, 1, 2].map((tick) => (
+              <View
+                key={tick}
+                style={{ width: 2, height: '100%', backgroundColor: theme.colors.track }}
+              />
+            ))}
+          </View>
+        ) : null}
       </View>
     </View>
   );
 }
 
-/** A small status pill. Not interactive unless `onPress` is given. */
+/**
+ * A small status pill. Not interactive unless `onPress` is given.
+ *
+ * Tones sit on the matching semantic subtle fill (W1-1), so a chip is a
+ * tinted wash with a same-hue label rather than coloured text on bare
+ * ground. `management` is the deliberately neutral treatment for the
+ * MANAGEMENT tier label: it names a credential class, it is not a warning,
+ * and it must never render in warning amber.
+ */
 export function Chip({
   label,
   tone = 'neutral',
@@ -228,7 +332,7 @@ export function Chip({
   style,
 }: {
   label: string;
-  tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' | 'info';
+  tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' | 'info' | 'management';
   onPress?: () => void;
   style?: StyleProp<ViewStyle>;
 }) {
@@ -236,10 +340,11 @@ export function Chip({
   const map: Record<string, { bg: string; fg: string }> = {
     neutral: { bg: theme.colors.surfacePressed, fg: theme.colors.textSecondary },
     accent: { bg: theme.colors.accentSubtle, fg: theme.colors.accent },
-    success: { bg: 'transparent', fg: theme.colors.success },
-    warning: { bg: 'transparent', fg: theme.colors.warning },
-    danger: { bg: 'transparent', fg: theme.colors.danger },
-    info: { bg: 'transparent', fg: theme.colors.info },
+    success: { bg: theme.colors.successSubtle, fg: theme.colors.success },
+    warning: { bg: theme.colors.warningSubtle, fg: theme.colors.warning },
+    danger: { bg: theme.colors.dangerSubtle, fg: theme.colors.danger },
+    info: { bg: theme.colors.infoSubtle, fg: theme.colors.info },
+    management: { bg: theme.colors.infoSubtle, fg: theme.colors.textSecondary },
   };
   const c = map[tone] ?? map.neutral!;
 
@@ -252,12 +357,19 @@ export function Chip({
   );
 
   if (!onPress) return body;
+  // The visual chip stays ~22pt; the touch target is brought up to the 44pt
+  // house minimum with hitSlop alone, so the next caller cannot ship a
+  // tappable chip (a guardrail region selector did) below the floor. The
+  // hitSlop is derived from the chip's own measured height, not hardcoded.
+  const chipHeight = theme.type.micro.lineHeight + theme.spacing.xs * 2;
+  const hitSlop = Math.max(0, Math.ceil((44 - chipHeight) / 2));
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
       accessibilityLabel={label}
-      style={style}
+      hitSlop={hitSlop}
+      style={({ pressed }) => [pressed ? styles.pressedChip : null, style]}
     >
       {body}
     </Pressable>
@@ -291,7 +403,11 @@ export function PressableCard({
   return (
     <Pressable
       testID={testID}
-      onPress={onPress}
+      onPress={() => {
+        if (disabled) return;
+        void haptics.selection();
+        onPress?.();
+      }}
       disabled={disabled}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
@@ -350,22 +466,44 @@ export function MoneyDisplay({
   );
 }
 
+/**
+ * One heading voice for every section: an overline noun phrase on the left,
+ * an optional right-aligned scope token (`30D`, `LAST 7 DAYS`) beside the
+ * optional action. The range is stated once, here, instead of being repeated
+ * in captions under every widget — and the title carries the `header` role,
+ * so heading navigation lands on every section instead of nowhere.
+ */
 export function SectionHeader({
   title,
+  scope,
   action,
   style,
 }: {
   title: string;
+  /** Right-aligned scope token, e.g. `30D`. */
+  scope?: string;
   action?: React.ReactNode;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   return (
     <View style={[styles.sectionHeader, { marginBottom: theme.spacing.sm }, style]}>
-      <Text variant="overline" tone="tertiary" style={styles.sectionTitle}>
+      <Text
+        variant="overline"
+        tone="tertiary"
+        accessibilityRole="header"
+        style={styles.sectionTitle}
+      >
         {title}
       </Text>
-      {action}
+      <View style={styles.sectionHeaderRight}>
+        {scope ? (
+          <Text variant="overline" tone="tertiary" tabular>
+            {scope}
+          </Text>
+        ) : null}
+        {action}
+      </View>
     </View>
   );
 }
@@ -392,7 +530,9 @@ const styles = StyleSheet.create({
   track: { overflow: 'hidden', width: '100%' },
   chip: { paddingHorizontal: 8, paddingVertical: 4, alignSelf: 'flex-start' },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  sectionHeaderRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   sectionTitle: { flexShrink: 1 },
+  pressedChip: { opacity: 0.7 },
   centered: { alignItems: 'center' },
 });
 

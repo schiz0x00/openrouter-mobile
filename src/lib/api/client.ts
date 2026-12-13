@@ -27,7 +27,14 @@
 import { z } from 'zod';
 
 import { loadCredential } from '../storage/vault';
-import { ApiError, errorFromResponse, timedOutError, toApiError } from './errors';
+import {
+  API_MAX_ATTEMPTS,
+  ApiError,
+  errorFromResponse,
+  shouldRetryApiError,
+  timedOutError,
+  toApiError,
+} from './errors';
 
 export const API_BASE_URL = 'https://openrouter.ai/api/v1';
 
@@ -89,8 +96,20 @@ export function isAppHiddenFromMarketplace(): boolean {
 }
 
 const DEFAULT_TIMEOUT_MS = 20_000;
-const MAX_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 400;
+
+/**
+ * The largest response body this client will buffer, by its declared
+ * `Content-Length`. The model catalog is legitimately ~1MB and generation
+ * content can be larger, so the cap sits well above both at 16MB — it exists
+ * to stop a pathological or error-page body (a CDN HTML page, a decompression
+ * surprise) being buffered whole into memory on a low-end target before any
+ * schema sees it. Asked only of the header, when present: no streaming cap is
+ * assumed, because `ReadableStream` reader support is not verified on every
+ * Hermes target. Overflow is a `parse` failure — the response is not a shape
+ * this app can use.
+ */
+const MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
 /** Jitter so a burst of parallel queries does not retry in lockstep. */
 const jitter = (ms: number) => ms * (0.7 + Math.random() * 0.6);
 
@@ -106,11 +125,14 @@ const MAX_HONOURED_RETRY_AFTER_MS = 5_000;
  * Methods that are safe to replay: the request has no effect beyond producing
  * its own response. PATCH belongs here because `PATCH /keys/{hash}` sets
  * fields to a value the caller already knows, so a duplicate application is a
- * no-op. POST is excluded by default — a replayed `POST /keys` mints a *second*
- * live credential whose secret the app can never show or revoke, because the
- * raw key is returned exactly once.
+ * no-op. PUT belongs here for the same reason: the codebase's only PUT is the
+ * workspace-budget upsert, a set-value write (`{limit_usd}` to a fixed path),
+ * so replaying it is exactly as safe as the PATCH case. POST is excluded by
+ * default — a replayed `POST /keys` mints a *second* live credential whose
+ * secret the app can never show or revoke, because the raw key is returned
+ * exactly once.
  */
-const IDEMPOTENT_METHODS = new Set(['GET', 'DELETE', 'PATCH']);
+const IDEMPOTENT_METHODS = new Set(['GET', 'PUT', 'DELETE', 'PATCH']);
 
 function isIdempotentMethod(method: string): boolean {
   return IDEMPOTENT_METHODS.has(method);
@@ -187,23 +209,6 @@ export function parseRetryAfter(raw: string | null): number | undefined {
   if (Number.isNaN(at)) return undefined;
   const delta = at - Date.now();
   return delta > 0 ? delta : undefined;
-}
-
-function isRetryableStatus(status: number): boolean {
-  // 500 is here because it is the *generic* server fault and the retry loop is
-  // already bounded at three attempts with backoff, so replaying it costs one
-  // extra round trip against a genuinely transient error. 501 and 505 are not:
-  // "not implemented" and "HTTP version not supported" are statements about the
-  // server that will still be true on the second attempt, so retrying them
-  // only spends the user's time and rate limit to learn nothing.
-  return (
-    status === 408 ||
-    status === 429 ||
-    status === 500 ||
-    status === 502 ||
-    status === 503 ||
-    status === 504
-  );
 }
 
 function cancelled(): ApiError {
@@ -320,24 +325,15 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
   // worst of the three outcomes.
   if (appHiddenFromMarketplace) headers['X-OpenRouter-App-Visibility'] = 'hidden';
 
-  if (auth) {
-    const secret = await loadCredential();
-    if (!secret) {
-      throw new ApiError({
-        kind: 'unauthorized',
-        message: 'No OpenRouter credential is connected.',
-        remedy: 'Connect an API key in Settings.',
-      });
-    }
-    headers.Authorization = `Bearer ${secret}`;
-  }
-
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-  // The signal may have aborted during the credential read above, in which
-  // case the listener is registered too late to ever fire.
-  if (signal?.aborted) throw cancelled();
-
+  // The deadline is armed **before** the credential read, and the read is
+  // raced against it. The vault read sits on the critical path of every
+  // authenticated request and has no internal timeout of its own, so arming
+  // the timer only after `loadCredential()` resolved meant a hung keychain
+  // stalled the attempt with no bound at all — and spent none of the caller's
+  // cancellation either, because the outer listener was registered too late
+  // to ever fire.
   const controller = new AbortController();
   // Latched rather than inferred: `controller.signal.aborted` is true for
   // either signal, so it cannot tell a deadline from a cancellation after the
@@ -350,35 +346,95 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
   const onOuterAbort = () => controller.abort();
   if (signal?.aborted) controller.abort();
   else signal?.addEventListener('abort', onOuterAbort);
+  const cleanup = () => {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', onOuterAbort);
+  };
 
-  // Rejects the moment either signal fires, so the body read below can lose a
-  // race it would otherwise be free to stall in. `fetch` rejects an aborted
-  // body stream itself, but relying on that leaves the deadline's guarantee
-  // resting on a platform behaviour rather than on this code.
+  // Rejects the moment either signal fires, so each read below (credential,
+  // then body) can lose a race it would otherwise be free to stall in.
+  // `fetch` rejects an aborted body stream itself, but relying on that
+  // leaves the deadline's guarantee resting on a platform behaviour rather
+  // than on this code.
   const aborted = new Promise<never>((_resolve, reject) => {
     controller.signal.addEventListener('abort', () => reject(abortError()), { once: true });
   });
-  // Handled before it can be observed. The race below is not constructed until
-  // `fetch` resolves with headers, so a deadline that fires while the headers
-  // are still in flight — the common case, and the one the cancellation tests
-  // cover — rejects this promise with nothing listening. Node reports that as
-  // an unhandled rejection and `--unhandled-rejections=strict` (the default
-  // since 15) turns it into a process exit; in Jest it fails the test that
-  // triggered it. Attaching the handler here is not swallowing an error the
-  // caller should see: when the deadline fires it is `fetch`'s own abort
-  // rejection that is awaited and mapped, and this promise is only ever the
-  // loser of the race.
+  // Handled before it can be observed. The body race below is not constructed
+  // until `fetch` resolves with headers, so a deadline that fires while the
+  // headers are still in flight — the common case, and the one the
+  // cancellation tests cover — rejects this promise with nothing listening.
+  // Node reports that as an unhandled rejection and
+  // `--unhandled-rejections=strict` (the default since 15) turns it into a
+  // process exit; in Jest it fails the test that triggered it. Attaching the
+  // handler here is not swallowing an error the caller should see: when the
+  // deadline fires it is `fetch`'s own abort rejection that is awaited and
+  // mapped, and this promise is only ever the loser of a race.
   void aborted.catch(() => {});
+
+  if (auth) {
+    let secret: string | null;
+    try {
+      secret = await Promise.race([loadCredential(), aborted]);
+    } catch (err) {
+      cleanup();
+      // The caller's abort is checked first, for the same reason as in the
+      // fetch catch below: it is a lifecycle fact, never a timeout.
+      if (signal?.aborted) {
+        throw new ApiError({
+          kind: 'cancelled',
+          message: 'The request was cancelled.',
+          cause: err,
+        });
+      }
+      if (timedOut) throw timedOutError(err);
+      throw toApiError(err);
+    }
+    // The signal may have aborted while the read was in flight and won its
+    // own race against the already-resolved credential; honour it here.
+    if (signal?.aborted) {
+      cleanup();
+      throw cancelled();
+    }
+    if (!secret) {
+      cleanup();
+      throw new ApiError({
+        kind: 'unauthorized',
+        message: 'No OpenRouter credential is connected.',
+        remedy: 'Connect an API key in Settings.',
+      });
+    }
+    headers.Authorization = `Bearer ${secret}`;
+  }
+
+  // The signal may have aborted during the credential read above, in which
+  // case the listener is registered too late to ever fire.
+  if (signal?.aborted) {
+    cleanup();
+    throw cancelled();
+  }
 
   let response: Response;
   let parsed: unknown;
   try {
     response = await fetch(url, {
-      method: method as 'GET' | 'POST' | 'PATCH' | 'DELETE',
+      method: method as 'GET' | 'PUT' | 'POST' | 'PATCH' | 'DELETE',
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
+    // Declared-size pre-check, inside the deadline and before any buffering:
+    // a body far above anything this API legitimately returns is refused as
+    // unreadable rather than read whole into memory. Only the header is
+    // trusted, and only when it is present and numeric — an absent or
+    // malformed length simply proceeds to the bounded body read below.
+    const contentLength = Number(response.headers.get('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BODY_BYTES) {
+      throw new ApiError({
+        kind: 'parse',
+        message: 'OpenRouter returned a response this app could not read.',
+        remedy: 'This usually means the API changed. Update the app.',
+      });
+    }
     // **Inside the deadline, deliberately.** Clearing the timer before this read
     // meant the per-attempt deadline only ever covered the response *headers*:
     // a server that sent a status line and then went quiet on the body escaped
@@ -405,8 +461,9 @@ export async function attempt(options: RequestOptions): Promise<unknown> {
     if (timedOut) throw timedOutError(err);
     throw toApiError(err);
   } finally {
-    clearTimeout(timeout);
-    signal?.removeEventListener('abort', onOuterAbort);
+    // Runs only after the body read above has settled (success or failure):
+    // the timer therefore covers credential read, headers and body alike.
+    cleanup();
   }
 
   if (!response.ok) {
@@ -443,7 +500,11 @@ export async function request(options: RequestOptions): Promise<unknown> {
   let lastError: ApiError | null = null;
   const idempotent = options.idempotent ?? isIdempotentMethod(options.method ?? 'GET');
 
-  for (let n = 0; n < MAX_ATTEMPTS; n++) {
+  // This loop — and only this loop — owns the retry budget for a logical
+  // request (`API_MAX_ATTEMPTS`, from `errors.ts`). React Query retries no
+  // `ApiError`, so the worst case per logical query is exactly that many
+  // HTTP attempts, never a multiple of it.
+  for (let n = 0; n < API_MAX_ATTEMPTS; n++) {
     // A signal aborted during the backoff sleep must not start another attempt.
     if (options.signal?.aborted) throw cancelled();
     try {
@@ -452,18 +513,13 @@ export async function request(options: RequestOptions): Promise<unknown> {
       const apiError = toApiError(err);
       // A non-idempotent call fails fast: the user decides whether a timed-out
       // `POST /keys` is worth repeating, because only they know whether the
-      // first one landed.
-      const status = apiError.status;
-      const retryable =
-        idempotent &&
-        apiError.shouldAutoRetry &&
-        (status === undefined || isRetryableStatus(status)) &&
-        // A per-attempt deadline is spent, not retried. Replaying would put
-        // `timeoutMs` in front of the user once per attempt — 20s × 3 with
-        // backoff, so a stalled network reads as a minute of spinner. One
-        // deadline is the honest answer; the retry button is the user's.
-        apiError.kind !== 'timeout';
-      if (!retryable || n === MAX_ATTEMPTS - 1) throw apiError;
+      // first one landed. `shouldRetryApiError` is the shared status/kind
+      // table from `errors.ts` — it also excludes a spent per-attempt
+      // deadline, whose replay would put `timeoutMs` in front of the user
+      // once per attempt (20s × 3 with backoff) instead of one honest
+      // deadline and the user's own retry button.
+      const retryable = idempotent && shouldRetryApiError(apiError);
+      if (!retryable || n === API_MAX_ATTEMPTS - 1) throw apiError;
       const delay = Math.max(apiError.retryAfterMs ?? 0, jitter(BASE_BACKOFF_MS * 2 ** n));
       // The server named a wait longer than we will sit through. Replaying
       // inside that window is a guaranteed failure, so say so instead.

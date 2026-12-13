@@ -8,6 +8,11 @@
  * Without it, a live-updating spend counter re-flows on every refresh as `1`
  * becomes `11` and the digits visibly shift, which is the single most common
  * tell of a cheap dashboard. Proportional digits are reserved for prose.
+ *
+ * A style that carries a `fontFamily` (`mono`) has it applied here too, so
+ * the family lives in the token rather than as an inline override at the call
+ * sites that remembered it — every other use of `variant="mono"` rendered
+ * code-aligned text in a proportional font.
  */
 
 import {
@@ -67,6 +72,8 @@ export function Text({
   const theme = useTheme();
   const scale = theme.type[variant];
   const useTabular = tabular ?? scale.tabular;
+  // Only `mono` carries a family today; the other styles have no such key.
+  const fontFamily = 'fontFamily' in scale ? scale.fontFamily : undefined;
 
   return (
     <RNText
@@ -77,6 +84,7 @@ export function Text({
           lineHeight: scale.lineHeight,
           fontWeight: scale.fontWeight,
           letterSpacing: scale.letterSpacing,
+          fontFamily,
           color: theme.colors[TONE_COLOR[tone]],
         },
         scale.tabular || useTabular ? styles.tabular : null,

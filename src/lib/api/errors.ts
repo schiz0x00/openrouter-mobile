@@ -122,6 +122,69 @@ export function isApiError(value: unknown): value is ApiError {
   return value instanceof ApiError;
 }
 
+/* --------------------------------------------------------- retry budget -- */
+
+/**
+ * The one retry budget for a logical request: three HTTP attempts, owned by
+ * the client (`client.ts`). React Query must not add its own attempts on top
+ * of an `ApiError` — that multiplied a logical query to nine HTTP requests
+ * (3 client attempts × 3 query executions). The QueryClient default therefore
+ * retries only non-`ApiError` throws (`shouldRetryQuery` below), which can
+ * only come from programming faults outside the client's loop.
+ */
+export const API_MAX_ATTEMPTS = 3;
+
+/**
+ * The single retryable-status table, shared by the client loop, the legacy
+ * `isWorthRetrying` predicate in `hooks/queries.ts`, and the tests that pin
+ * all layers to the same answer.
+ *
+ * 408/429/500/502/503/504 are transient by definition. 501 and 505 are
+ * statements about the server that will still be true on a replay, so they
+ * are excluded even though they classify as kind `server`; every other 4xx
+ * (400 included, 401/402/403/404 as well) is a property of the request or the
+ * credential, not of the moment, and replaying it only spends rate limit.
+ */
+const RETRYABLE_STATUSES: ReadonlySet<number> = new Set([408, 429, 500, 502, 503, 504]);
+
+export function isRetryableStatus(status: number): boolean {
+  return RETRYABLE_STATUSES.has(status);
+}
+
+/**
+ * Whether the *client* should make another attempt after this failure.
+ *
+ * This is the eligibility predicate for one more client attempt, not for a
+ * React Query replay: by the time an `ApiError` reaches React Query the
+ * client has already spent `API_MAX_ATTEMPTS`, so the query layer retries
+ * none of them (see `shouldRetryQuery`). The client loop additionally
+ * honours a server-named `Retry-After` window that is too long to sit
+ * through, which this predicate deliberately does not encode.
+ *
+ * A spent per-attempt deadline (`timeout`) is never replayed: replaying
+ * would put a full `timeoutMs` of spinner in front of the user per attempt.
+ */
+export function shouldRetryApiError(error: unknown): boolean {
+  const apiError = toApiError(error);
+  if (apiError.kind === 'timeout') return false;
+  if (!apiError.shouldAutoRetry) return false;
+  if (apiError.status !== undefined && !isRetryableStatus(apiError.status)) return false;
+  return true;
+}
+
+/**
+ * The React Query gate: retry only failures the client never saw.
+ *
+ * Every fetch path in the app throws `ApiError` (the client converts
+ * transport failures itself), so an `ApiError` here means the client's loop
+ * already exhausted its budget or already decided the failure is final.
+ * Anything else is a throw from outside that loop, where the query client's
+ * small `failureCount < 2` budget remains a harmless safety net.
+ */
+export function shouldRetryQuery(error: unknown): boolean {
+  return !isApiError(error);
+}
+
 const MANAGEMENT_HINT = /only management keys|management key/i;
 const CREDITS_HINT = /insufficient credits|not enough credits|add credits/i;
 
@@ -209,6 +272,24 @@ export function errorFromResponse(status: number, body: unknown): ApiError {
       status,
       code: envelope?.code,
       message: 'OpenRouter returned a server error.',
+      cause: body,
+    });
+  }
+
+  if (status === 408) {
+    // Explicit, and retryable: 408 is the one 4xx in the retryable-status
+    // table (a server-side request timeout is transient by definition), but
+    // the generic 4xx fallthrough below classifies it `bad_request` with
+    // `retryable: false`, which silently made the client's inclusion of 408
+    // dead code. The kind stays `bad_request` — the request was refused, not
+    // the transport — and the retryable flag is what carries the exception.
+    return new ApiError({
+      kind: 'bad_request',
+      status,
+      code: envelope?.code,
+      message: 'OpenRouter timed out the request.',
+      remedy: 'Try again.',
+      retryable: true,
       cause: body,
     });
   }

@@ -36,6 +36,35 @@ export function readNumberOrZero(row: AnalyticsRow, column: string): number {
   return readNumber(row, column) ?? 0;
 }
 
+/**
+ * The first of `columns` the row actually carries a number under, or `0` when
+ * the row carries none of them.
+ *
+ * The distinction a `||` chain cannot express, and the reason this lives here
+ * rather than being re-derived per caller: a column present with the value
+ * `0` is a *measurement* and wins over the next alias, while an *absent*
+ * column falls through. `readNumberOrZero(a) || readNumberOrZero(b)` reads a
+ * reported `tokens_prompt: 0` as missing and substitutes a stale
+ * `prompt_tokens`, so the two modules that total tokens disagreed about what
+ * a zero means. Both call shapes are accepted — `firstReported(row, a, b)`
+ * and `firstReported(row, [a, b])` — so a caller holding a column list does
+ * not need to spread it.
+ */
+export function firstReported(row: AnalyticsRow, columns: readonly string[]): number;
+export function firstReported(row: AnalyticsRow, ...columns: string[]): number;
+export function firstReported(
+  row: AnalyticsRow,
+  first: string | readonly string[],
+  ...rest: string[]
+): number {
+  const columns = Array.isArray(first) ? first : [first, ...rest];
+  for (const column of columns) {
+    const value = readNumber(row, column);
+    if (value !== null) return value;
+  }
+  return 0;
+}
+
 /** Reads a cell as a trimmed string, or `null`. */
 export function readString(row: AnalyticsRow, column: string): string | null {
   const raw = row[column];

@@ -5,7 +5,8 @@
  * the previous account's spend under the new key for one round trip.
  */
 
-import { keepSameAccountData } from '../queries';
+import { errorFromResponse, shouldRetryApiError } from '../../lib/api/errors';
+import { isWorthRetrying, keepSameAccountData } from '../queries';
 import { queryKeys } from '../queryKeys';
 
 const rows = { rows: [{ cost: 1 }], truncated: false, rowCount: 1 };
@@ -23,6 +24,15 @@ test('drops it across an epoch change (a credential swap)', () => {
 test('drops it across a tier change', () => {
   const previous = { queryKey: queryKeys.analytics('regular', '7d:day', '{a}', 4) };
   expect(keepSameAccountData(rows, previous, 'management', 4)).toBeUndefined();
+});
+
+test('the legacy isWorthRetrying predicate agrees with the errors.ts taxonomy', () => {
+  // The two predicates used to encode opposite policies (408 retried by
+  // status in the client, blocked by kind here). One table now feeds both.
+  for (const status of [408, 429, 500, 502, 503, 504, 501, 505, 400, 401, 403, 404]) {
+    const error = errorFromResponse(status, { error: { message: 'x' } });
+    expect(isWorthRetrying(error)).toBe(shouldRetryApiError(error));
+  }
 });
 
 test('has nothing to keep without a previous query', () => {

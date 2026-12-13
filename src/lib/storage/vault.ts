@@ -102,17 +102,29 @@ let memorySecret: string | null = null;
 let memoryProfile: CredentialProfile | null = null;
 
 /**
- * Bumped synchronously when a mutation is *requested* — before its durable
- * write, which is the whole point.
+ * Two counters, because "requested" and "applied" are different facts and a
+ * read must not confuse them.
  *
- * A read that was already in flight when a mutation was requested is holding a
- * value read from the old state; publishing that value into the mirror can
- * undo a `clearCredential()` that has already resolved. The wipe reports
- * success, and the app keeps authenticating with a secret the user was told had
- * been deleted. Reads therefore capture this counter before they await, publish
+ * `requestedGeneration` is bumped synchronously when a mutation is
+ * *requested* — before its durable write, which is the whole point. A read
+ * that was already in flight when a mutation was requested is holding a value
+ * read from the old state; publishing that value into the mirror can undo a
+ * `clearCredential()` that has already resolved. The wipe reports success, and
+ * the app keeps authenticating with a secret the user was told had been
+ * deleted. Reads therefore capture this counter before they await, publish
  * only if it is unchanged, and ask again when it moved.
+ *
+ * `appliedGeneration` is bumped by each queue slot as it *applies* its
+ * mutation. While `applied < requested` the mirror still describes a
+ * superseded state, so a read must not serve it — nor fall through to the
+ * keychain, whose value is equally pre-mutation. Reads await the queue tail
+ * until the counters meet (read-your-writes), then serve the mirror. This is
+ * what stops a disconnect queued behind a slow save from still authenticating
+ * requests with the old credential, and a read during connect from
+ * authenticating as the previous account.
  */
-let vaultGeneration = 0;
+let requestedGeneration = 0;
+let appliedGeneration = 0;
 
 /**
  * How many times a read will re-ask the keychain when a mutation keeps
@@ -134,8 +146,17 @@ const READ_ATTEMPTS = 3;
  */
 let mutationQueue: Promise<unknown> = Promise.resolve();
 
-function serialise<T>(mutation: () => Promise<T>): Promise<T> {
-  const run = mutationQueue.then(mutation, mutation);
+function serialise<T>(generation: number, mutation: () => Promise<T>): Promise<T> {
+  const run = mutationQueue.then(async () => {
+    try {
+      return await mutation();
+    } finally {
+      // The slot applied its mutation (or failed trying): either way it is no
+      // longer pending, and a read waiting on the tail may now trust the
+      // mirror this slot left behind.
+      if (generation > appliedGeneration) appliedGeneration = generation;
+    }
+  });
   // The queue must never reject: one failed write would otherwise make every
   // later mutation reject with a stale error.
   mutationQueue = run.then(
@@ -143,6 +164,32 @@ function serialise<T>(mutation: () => Promise<T>): Promise<T> {
     () => undefined
   );
   return run;
+}
+
+/**
+ * Waits until every mutation requested so far has applied.
+ *
+ * Awaiting the queue *tail* is the wait; the loop only exists for a mutation
+ * requested while the wait was in flight, which appends a new tail. Every
+ * generation bumper goes through `serialise`, so a changed tail is the signal
+ * that the requested counter moved again.
+ */
+async function awaitAppliedMutations(): Promise<void> {
+  while (appliedGeneration < requestedGeneration) {
+    const tail = mutationQueue;
+    await tail;
+    if (mutationQueue === tail) break;
+  }
+}
+
+/**
+ * Claims the next generation for a mutation about to be queued. Synchronous,
+ * before any await, so a read that starts after this call can see that the
+ * mirror is stale.
+ */
+function claimGeneration(): number {
+  requestedGeneration += 1;
+  return requestedGeneration;
 }
 
 /** Structured-clone-safe shape handed to anything that must not see the key. */
@@ -153,6 +200,73 @@ function sanitiseProfile(profile: CredentialProfile): CredentialProfile {
     userId: profile.userId ?? null,
     verifiedAt: profile.verifiedAt,
   };
+}
+
+/**
+ * Validates a profile read back from storage before anything trusts it for
+ * the optimistic-connected path.
+ *
+ * The stored value is cast, not checked, on the way in — so a corrupt or
+ * legacy write (a bare JSON string, a tier with drifted whitespace, a label
+ * that is not a string) used to be sanitised into a truthy profile with a
+ * garbage tier, and `hydrate()` then started the session connected under
+ * anonymous capabilities. Anything that is not exactly
+ * `{ label: string, tier: 'regular' | 'management' }` is dropped: the caller
+ * clears the stored key and the session falls back to a full re-verify.
+ * `userId`/`verifiedAt` are metadata the probe refreshes anyway, so a
+ * malformed one degrades to absent rather than discarding a good label/tier.
+ */
+function parseStoredProfile(raw: unknown): CredentialProfile | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.label !== 'string') return null;
+  if (record.tier !== 'regular' && record.tier !== 'management') return null;
+  return {
+    label: record.label,
+    tier: record.tier,
+    userId: typeof record.userId === 'string' ? record.userId : null,
+    verifiedAt:
+      typeof record.verifiedAt === 'number' && Number.isFinite(record.verifiedAt)
+        ? record.verifiedAt
+        : undefined,
+  };
+}
+
+/**
+ * Writes the profile mirror to AsyncStorage. Failures are swallowed: the
+ * profile is a cache for UI speed, and losing it only costs the next launch
+ * its optimistic session, never the credential itself.
+ *
+ * The direct write (no queue hop) is the one `saveCredential` uses inside its
+ * own slot — queueing a second mutation from inside a slot would deadlock
+ * against itself. `persistProfile` is the queued public form.
+ */
+async function writeProfileToStorage(profile: CredentialProfile): Promise<void> {
+  try {
+    await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)));
+  } catch {
+    // The profile is a cache for UI speed; losing it is not fatal.
+  }
+}
+
+/**
+ * Persists a refreshed profile without touching the keychain.
+ *
+ * `verify()` learns the authoritative label/tier/userId on every launch and
+ * foreground; before this existed the only writer was `saveCredential` at
+ * connect time, whose own failure is swallowed — so a renamed key kept
+ * showing its stale label forever, and a lost first write repeated the cold
+ * `checking` path on every launch. Serialised behind the mutation queue like
+ * every other vault write, so a disconnect requested after this call still
+ * wins: its slot runs last and removes the profile this one wrote.
+ */
+export function persistProfile(profile: CredentialProfile): Promise<void> {
+  const generation = claimGeneration();
+  const clean = sanitiseProfile(profile);
+  return serialise(generation, async () => {
+    memoryProfile = clean;
+    await writeProfileToStorage(clean);
+  });
 }
 
 /**
@@ -201,8 +315,8 @@ export function isEphemeralStorage(): boolean {
  * the last-requested state is the state the vault is left in.
  */
 export function saveCredential(secret: string, profile: CredentialProfile): Promise<void> {
-  vaultGeneration += 1;
-  return serialise(async () => {
+  const generation = claimGeneration();
+  return serialise(generation, async () => {
     const store = secureStore();
     if (store) {
       await store.setItemAsync(SECRET_KEY, secret, {
@@ -218,39 +332,48 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
     // session-only). Nothing above this line may mutate the mirror.
     memorySecret = secret;
     memoryProfile = sanitiseProfile(profile);
-    try {
-      await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)));
-    } catch {
-      // The profile is a cache for UI speed; losing it is not fatal.
-    }
+    await writeProfileToStorage(profile);
   });
 }
 
 /**
  * Reads the stored secret.
  *
- * A read that loses a race with a mutation does not publish its stale value:
- * the generation check below re-reads instead, so a `clearCredential()` that
- * has resolved is never undone by an in-flight read landing afterwards, and a
- * read never returns a value the vault has already replaced. Bounded, because a
- * read that keeps losing is a read whose answer nobody can use — `null` makes
- * every caller fail closed.
+ * Read-your-writes first: while a mutation is requested but not yet applied
+ * (`applied < requested`), the mirror and the keychain both still describe
+ * the superseded credential, so the read awaits the queue tail and only then
+ * serves the mirror. Serving the old secret in that window is how a request
+ * issued during a sign-out — or a read during connect — authenticated as the
+ * wrong account.
+ *
+ * With nothing pending, the mirror short-circuits; a cold read falls through
+ * to the keychain under a generation guard, so a value read before a mutation
+ * was requested is never published over that mutation's result. Bounded by
+ * `READ_ATTEMPTS` as a fail-closed backstop: a read that keeps losing races
+ * returns `null`, which every caller treats as "no credential".
  */
 export async function loadCredential(): Promise<string | null> {
   const store = secureStore();
   for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
+    if (appliedGeneration < requestedGeneration) {
+      await awaitAppliedMutations();
+      // The mutation(s) applied while we waited published the new mirror (or
+      // cleared it). Serve that — never the pre-mutation keychain value.
+      if (memorySecret) return memorySecret;
+      continue;
+    }
     // Checked each pass, not only up front: a concurrent save may have
     // published the mirror while this read was waiting on the keychain.
     if (memorySecret) return memorySecret;
     if (!store) return null;
-    const generation = vaultGeneration;
+    const generation = requestedGeneration;
     let value: string | null;
     try {
       value = await store.getItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE });
     } catch {
       return null;
     }
-    if (vaultGeneration === generation) {
+    if (requestedGeneration === generation) {
       if (value) memorySecret = value;
       return value;
     }
@@ -259,28 +382,50 @@ export async function loadCredential(): Promise<string | null> {
 }
 
 /**
- * Reads the mirrored profile. Same generation guard as `loadCredential`, so a
- * wipe that reported success cannot leave a profile behind in memory either.
+ * Reads the mirrored profile. Same pending-mutation wait and generation
+ * guard as `loadCredential`, so a wipe that reported success cannot leave a
+ * profile behind in memory either — and a stored profile that fails
+ * validation (see `parseStoredProfile`) is dropped and cleared rather than
+ * trusted, forcing the caller back to a full re-verify.
  */
 export async function loadProfile(): Promise<CredentialProfile | null> {
   for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
+    if (appliedGeneration < requestedGeneration) {
+      await awaitAppliedMutations();
+      if (memoryProfile) return memoryProfile;
+      continue;
+    }
     if (memoryProfile) return memoryProfile;
-    const generation = vaultGeneration;
+    const generation = requestedGeneration;
     let raw: string | null;
     try {
       raw = await AsyncStorage.getItem(PROFILE_KEY);
     } catch {
       return null;
     }
-    if (vaultGeneration !== generation) continue;
+    if (requestedGeneration !== generation) continue;
     if (!raw) return null;
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(raw) as CredentialProfile;
-      memoryProfile = sanitiseProfile(parsed);
-      return memoryProfile;
+      parsed = JSON.parse(raw) as unknown;
     } catch {
+      parsed = null;
+    }
+    const profile = parsed === null ? null : parseStoredProfile(parsed);
+    if (!profile) {
+      // Drop and clear: leaving the value in storage would re-present the
+      // same garbage on every launch, and trusting it would start the session
+      // connected under whatever tier it happened to claim.
+      memoryProfile = null;
+      try {
+        await AsyncStorage.removeItem(PROFILE_KEY);
+      } catch {
+        /* the in-memory drop above is the half that gates this session */
+      }
       return null;
     }
+    memoryProfile = profile;
+    return memoryProfile;
   }
   return null;
 }
@@ -308,10 +453,10 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
  * it.
  */
 export function clearCredential(): Promise<boolean> {
-  vaultGeneration += 1;
+  const generation = claimGeneration();
   memorySecret = null;
   memoryProfile = null;
-  return serialise(async () => {
+  return serialise(generation, async () => {
     memorySecret = null;
     memoryProfile = null;
     const store = secureStore();

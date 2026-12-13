@@ -231,7 +231,12 @@ chartreuse in dark, `#FCFCFE` and `#5C7500` in light. One deliberate deviation â
 light theme uses violet `#7624F4`, and this app keeps a single brand hue across both themes
 instead, because chartreuse is unreadable on white (17:1 dark, ~1.1:1 light) and violet is exactly
 the hue that makes a dashboard read as generic AI output. Every text, semantic and series colour is
-contrast-verified against its own ground; all seven series colours clear 4.5:1 on both.
+contrast-verified against its own ground â€” `src/theme/__tests__/tokens.test.ts` pins every text
+pair at 4.5:1 or better in both themes. The eight series colours are graphical fills, not text:
+each clears 3:1 against its chart plane in both themes (the non-text floor), labels are always set
+in text tones rather than a series colour, and the five light slots that measured under 4.5:1
+against the light chart plane (chartreuse, blue, orange, teal, emerald) have been darkened to
+clear 4.5:1 there as well.
 
 ---
 

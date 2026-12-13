@@ -1,0 +1,147 @@
+/**
+ * Button contracts (W1-5):
+ *   - minHeight (36/44/52), never fixed height — the box grows with Dynamic
+ *     Type; sm keeps hitSlop to an effective 44pt target.
+ *   - Disabled renders like secondary (surfacePressed/textDisabled), never
+ *     the accent fill at 45% opacity.
+ *   - `selected` is announced in accessibilityState; `filledDanger` is a
+ *     solid danger fill for destructive sheet confirms.
+ *   - Pressed reads scale press.scale (0.97); hover reads the pressed wash.
+ */
+
+import { fireEvent, render, screen } from '@testing-library/react-native';
+import React from 'react';
+import { StyleSheet } from 'react-native';
+
+import { themes } from '@/theme/tokens';
+import { ThemeProvider } from '@/theme/ThemeProvider';
+
+import { Button } from '../Button';
+
+function renderInTheme(element: React.ReactElement) {
+  return render(<ThemeProvider>{element}</ThemeProvider>);
+}
+
+function flatten(
+  node: { props: { style?: unknown } },
+  state: Record<string, unknown> = { pressed: false }
+): Record<string, unknown> {
+  const style = node.props.style;
+  const resolved =
+    typeof style === 'function' ? (style as (s: Record<string, unknown>) => unknown)(state) : style;
+  return (StyleSheet.flatten(resolved as never) ?? {}) as Record<string, unknown>;
+}
+
+const eitherPressed = [themes.light.colors.surfacePressed, themes.dark.colors.surfacePressed];
+const eitherDisabledInk = [themes.light.colors.textDisabled, themes.dark.colors.textDisabled];
+const eitherDanger = [themes.light.colors.danger, themes.dark.colors.danger];
+
+describe('Button sizing', () => {
+  it.each([
+    ['sm', 36],
+    ['md', 44],
+    ['lg', 52],
+  ] as const)('%s uses minHeight %i and never a fixed height', async (size, minHeight) => {
+    await renderInTheme(<Button label="Go" size={size} testID="btn" onPress={jest.fn()} />);
+    const style = flatten(screen.getByTestId('btn'));
+    expect(style.minHeight).toBe(minHeight);
+    expect(style.height).toBeUndefined();
+  });
+
+  it('brings the sm button to an effective 44pt target with hitSlop', async () => {
+    await renderInTheme(<Button label="Go" size="sm" testID="btn" onPress={jest.fn()} />);
+    expect(screen.getByTestId('btn').props.hitSlop).toBe(4);
+  });
+
+  it('lets the label wrap so the box can grow at large type sizes', async () => {
+    await renderInTheme(
+      <Button label="A long destructive action label" testID="btn" onPress={jest.fn()} />
+    );
+    expect(screen.getByText('A long destructive action label').props.numberOfLines).toBeUndefined();
+  });
+});
+
+describe('Button states', () => {
+  it('disabled renders surfacePressed with textDisabled ink — no accent at 45%', async () => {
+    await renderInTheme(<Button label="Save" disabled testID="btn" onPress={jest.fn()} />);
+    const style = flatten(screen.getByTestId('btn'));
+    expect(eitherPressed).toContain(style.backgroundColor);
+    expect(style.opacity).toBeUndefined();
+    expect(style.backgroundColor).not.toBe(themes.light.colors.accent);
+    expect(style.backgroundColor).not.toBe(themes.dark.colors.accent);
+    expect(eitherDisabledInk).toContain(flatten(screen.getByText('Save') as never).color);
+    expect(screen.getByRole('button').props.accessibilityState).toEqual(
+      expect.objectContaining({ disabled: true })
+    );
+  });
+
+  it('announces selected in accessibilityState', async () => {
+    await renderInTheme(<Button label="No limit" selected testID="btn" onPress={jest.fn()} />);
+    expect(screen.getByRole('button').props.accessibilityState).toEqual(
+      expect.objectContaining({ selected: true, disabled: false })
+    );
+  });
+
+  it('unselected buttons announce selected: false', async () => {
+    await renderInTheme(<Button label="Cap it" testID="btn" onPress={jest.fn()} />);
+    expect(screen.getByRole('button').props.accessibilityState).toEqual(
+      expect.objectContaining({ selected: false })
+    );
+  });
+
+  it('filledDanger is a solid danger fill', async () => {
+    await renderInTheme(
+      <Button
+        label="Delete key"
+        variant="destructive"
+        filledDanger
+        testID="btn"
+        onPress={jest.fn()}
+      />
+    );
+    expect(eitherDanger).toContain(flatten(screen.getByTestId('btn')).backgroundColor);
+  });
+
+  it('destructive without filledDanger stays the outline treatment', async () => {
+    await renderInTheme(
+      <Button label="Delete key" variant="destructive" testID="btn" onPress={jest.fn()} />
+    );
+    const style = flatten(screen.getByTestId('btn'));
+    expect(style.backgroundColor).toBe('transparent');
+    expect(eitherDanger).toContain(style.borderColor);
+  });
+});
+
+describe('Button press feedback', () => {
+  it('pressed applies the shared press scale and wash', async () => {
+    await renderInTheme(<Button label="Go" testID="btn" onPress={jest.fn()} />);
+    // Drive Pressability's responder grant (the path a real touch takes),
+    // which flips the Pressable into its pressed state.
+    const event = {
+      persist: () => {},
+      stopPropagation: () => {},
+      preventDefault: () => {},
+      nativeEvent: {
+        timestamp: 1,
+        locationX: 10,
+        locationY: 10,
+        pageX: 10,
+        pageY: 10,
+        target: 1,
+        touches: [],
+        changedTouches: [],
+      },
+    };
+    await fireEvent(screen.getByTestId('btn'), 'responderGrant', event);
+    const style = flatten(screen.getByTestId('btn'));
+    expect(style.transform).toEqual([{ scale: themes.light.press.scale }]);
+    expect(style.backgroundColor).toBe(themes.light.colors.accentPressed);
+  });
+
+  it('fires onPress', async () => {
+    const onPress = jest.fn();
+    await renderInTheme(<Button label="Go" testID="btn" onPress={onPress} />);
+    await fireEvent.press(screen.getByTestId('btn'));
+    expect(onPress).toHaveBeenCalledTimes(1);
+  });
+});

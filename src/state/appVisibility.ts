@@ -46,6 +46,14 @@ export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
     // Checked again *after* the await, which is the whole point of the
     // `hydrated` flag: a toggle flipped while this read was in flight wins.
     if (get().hydrated) return;
+    if (hidden === null) {
+      // The read failed: the stored value is unknown, not "visible". Do not
+      // set `hydrated` (that would lock the in-memory default in for the
+      // session and let it be written back over the real stored value) and
+      // do not push anything into the client — it keeps its visible default
+      // until a later `hydrate()` (the next foreground) retries the read.
+      return;
+    }
     setAppVisibility(hidden);
     set({ hidden, hydrated: true });
   },

@@ -11,7 +11,7 @@
  * is actually fine.
  */
 
-import { summarizeKeyUsage } from '../summary';
+import { summarizeActivity, summarizeBalance, summarizeKeyUsage, summarizeRows } from '../summary';
 
 describe('summarizeKeyUsage: the cap meter measures the reset window', () => {
   it('uses the remaining figure as the numerator, not lifetime usage', () => {
@@ -87,6 +87,102 @@ describe('summarizeKeyUsage: the free-model allowance', () => {
     expect(summary.freeModelLimit).toBeNull();
     expect(summary.freeModelRemaining).toBeNull();
     expect(summary.isFreeTier).toBe(false);
+  });
+});
+
+describe('summarizeBalance: overage is stated, not clamped away', () => {
+  it('surfaces overage and the unclamped utilisation past 100%', () => {
+    // The Overview hero: $20.48 used of $20.00 purchased. The clamped
+    // utilisation reads a full 100% meter for this and for exactly-exhausted
+    // alike; the unclamped pair is what tells them apart in words.
+    const balance = summarizeBalance({ total_credits: 20, total_usage: 20.48 });
+    expect(balance.overageUsd).toBeCloseTo(0.48, 10);
+    expect(balance.utilisationUnclamped).toBeCloseTo(1.024, 10);
+    expect(balance.utilisation).toBe(1);
+    expect(balance.isExhausted).toBe(true);
+    expect(balance.isOver).toBe(true);
+    expect(balance.remaining).toBe(0);
+  });
+
+  it('distinguishes exactly exhausted from over', () => {
+    const exact = summarizeBalance({ total_credits: 20, total_usage: 20 });
+    expect(exact.isExhausted).toBe(true);
+    expect(exact.isOver).toBe(false);
+    expect(exact.overageUsd).toBe(0);
+    expect(exact.utilisationUnclamped).toBe(1);
+
+    const within = summarizeBalance({ total_credits: 20, total_usage: 5 });
+    expect(within.isExhausted).toBe(false);
+    expect(within.isOver).toBe(false);
+    expect(within.overageUsd).toBe(0);
+    expect(within.utilisationUnclamped).toBeCloseTo(0.25, 10);
+  });
+
+  it('keeps the new fields null/false when a side is unreported', () => {
+    const unknown = summarizeBalance({ total_credits: 20, total_usage: null });
+    expect(unknown.utilisationUnclamped).toBeNull();
+    expect(unknown.overageUsd).toBeNull();
+    expect(unknown.isExhausted).toBe(false);
+    expect(unknown.isOver).toBe(false);
+
+    const missing = summarizeBalance(null);
+    expect(missing.utilisationUnclamped).toBeNull();
+    expect(missing.overageUsd).toBeNull();
+    expect(missing.isExhausted).toBe(false);
+    expect(missing.isOver).toBe(false);
+  });
+
+  it('reports no unclamped ratio against a zero purchase total', () => {
+    const zero = summarizeBalance({ total_credits: 0, total_usage: 0 });
+    expect(zero.utilisationUnclamped).toBeNull();
+    expect(zero.isExhausted).toBe(false);
+    expect(zero.overageUsd).toBe(0);
+  });
+});
+
+describe('spendFree / hasActivity / spendIsZero', () => {
+  it('names free activity in query rows', () => {
+    // The state the $0.00 heroes hid: 34,288 real requests, not a cent spent.
+    const summary = summarizeRows([
+      { total_usage: 0, request_count: 34288, tokens_prompt: 5_110_000_000 },
+    ]);
+    expect(summary.spendFree).toBe(true);
+    expect(summary.hasActivity).toBe(true);
+    expect(summary.spendIsZero).toBe(true);
+    expect(summary.isEmpty).toBe(false);
+  });
+
+  it('does not call an empty window free spend', () => {
+    const summary = summarizeRows([]);
+    expect(summary.spendFree).toBe(false);
+    expect(summary.hasActivity).toBe(false);
+    expect(summary.spendIsZero).toBe(true);
+  });
+
+  it('does not call paying activity free', () => {
+    const summary = summarizeRows([{ total_usage: 1.25, request_count: 4 }]);
+    expect(summary.spendFree).toBe(false);
+    expect(summary.hasActivity).toBe(true);
+    expect(summary.spendIsZero).toBe(false);
+  });
+
+  it('counts token-only rows as activity without calling them free spend', () => {
+    const summary = summarizeRows([{ tokens_prompt: 900 }]);
+    expect(summary.hasActivity).toBe(true);
+    expect(summary.spendFree).toBe(false);
+    expect(summary.spendIsZero).toBe(true);
+  });
+
+  it('names free activity in the activity rollup too', () => {
+    const summary = summarizeActivity([
+      { date: '2026-09-27', usage: 0, requests: 12, prompt_tokens: 100, completion_tokens: 50 },
+    ] as never[]);
+    expect(summary.spendFree).toBe(true);
+    expect(summary.hasActivity).toBe(true);
+    expect(summary.spendIsZero).toBe(true);
+    // The rollup's ranked rows carry the share shim too.
+    expect(summary.topModels[0]?.hasShare).toBe(false);
+    expect(summary.topModels[0]?.share).toBe(0);
   });
 });
 

@@ -26,6 +26,8 @@
  * rank" only holds if a slot means the same thing in both themes.
  */
 
+import { Platform, StyleSheet } from 'react-native';
+
 export type ThemeName = 'light' | 'dark';
 
 export interface ThemeColors {
@@ -44,6 +46,13 @@ export interface ThemeColors {
   border: string;
   /** Stronger outline for focused or selected elements. */
   borderStrong: string;
+  /**
+   * Outline for a surface sitting above `surface` (sheets, elevated cards).
+   * Dark shadows cannot separate near-black surfaces, so an elevated surface
+   * is told apart by its lifted fill plus this stronger border — it carries
+   * the `borderStrong` value in both themes.
+   */
+  borderElevated: string;
   /** Full-bleed dividers between rows. */
   separator: string;
 
@@ -62,11 +71,34 @@ export interface ThemeColors {
   accentSubtle: string;
   /** Slightly stronger accent wash. */
   accentMuted: string;
+  /**
+   * Fill for a selected control (a selected segmented option, a selected row).
+   * One step stronger than `accentSubtle` so selection reads at a glance, yet
+   * still pale/deep enough that `accent` text on it clears 4.5:1 — which is
+   * what caps its strength in light, where `accentMuted` already fails that.
+   */
+  selectedSubtle: string;
+  /**
+   * Native tab-bar indicator fill behind the selected tab. Brighter — further
+   * from the bar ground — than `accentSubtle` in both themes, so the selected
+   * tab reads as a pill rather than a smudge on black.
+   */
+  tabIndicatorActive: string;
+  /** Inactive tab icon tint. The `textSecondary` value, named for the tab bar. */
+  tabIconInactive: string;
 
   success: string;
+  /** Pale/deep wash behind `success` text — its chip and notice fill. */
+  successSubtle: string;
   warning: string;
+  /** Pale/deep wash behind `warning` text — its chip and notice fill. */
+  warningSubtle: string;
   danger: string;
+  /** Pale/deep wash behind `danger` text — its chip and notice fill. */
+  dangerSubtle: string;
   info: string;
+  /** Pale/deep wash behind `info` text — its chip and notice fill. */
+  infoSubtle: string;
 
   /** Translucent fills for overlays (scrims, pressed tints). */
   scrim: string;
@@ -107,9 +139,43 @@ export interface ChartColors {
   crosshairOpacity: number;
 }
 
+/**
+ * One elevation level as a spreadable react-native style. Light carries the
+ * separation (real shadow + Android `elevation`); dark is a deliberate no-op
+ * (every field zero) because a black shadow on a near-black ground is
+ * invisible — there, separation comes from the lifted `surfaceElevated` fill
+ * and the `borderElevated` outline instead.
+ */
+export interface ElevationStyle {
+  shadowColor: string;
+  shadowOffset: { width: number; height: number };
+  shadowOpacity: number;
+  shadowRadius: number;
+  elevation: number;
+}
+
+export interface ThemeElevation {
+  /** A card resting on the page ground. */
+  card: ElevationStyle;
+  /** A raised surface — a menu, a popover, a pressed card. */
+  raised: ElevationStyle;
+  /** Alias of `raised`, for callers that think in "elevated" surfaces. */
+  elevated: ElevationStyle;
+  /** A bottom sheet, the highest surface in the app. */
+  sheet: ElevationStyle;
+}
+
 export interface Theme {
   name: ThemeName;
   colors: ThemeColors;
+  /** Motion durations, easings and press feedback. One system, not per-screen. */
+  motion: typeof Motion;
+  /** Press scale/opacity, shared with `motion.press`. */
+  press: typeof Press;
+  /** Per-theme shadow/elevation levels. Spread onto the surface they lift. */
+  elevation: ThemeElevation;
+  /** Alias of `elevation`, so sheet code can read `theme.shadow.sheet`. */
+  shadow: ThemeElevation;
   /** Chart-only palette. §6.4 — gridlines, baseline, axis ink, crosshair. */
   chart: ChartColors;
   /**
@@ -158,6 +224,63 @@ export const Radius = {
 } as const;
 
 /**
+ * Press feedback, shared by every pressable control. One scale, not a
+ * per-component opinion: 0.97 is noticeable without the layout feeling
+ * rubbery on a low-end screen, and 0.72 is the settled pressed opacity the
+ * button already used. Callers gate the scale on `useReduceMotion`.
+ */
+export const Press = {
+  scale: 0.97,
+  opacity: 0.72,
+} as const;
+
+/**
+ * Motion. Durations are milliseconds for `withTiming`/`Animated.timing`; the
+ * easings are cubic-bezier control points (pass through your animation
+ * library's bezier helper — tokens stay free of any animation runtime, so a
+ * pure token test never has to load Reanimated to read a duration).
+ */
+export const Motion = {
+  duration: {
+    fast: 120,
+    base: 200,
+    slow: 320,
+  },
+  easing: {
+    standard: [0.2, 0, 0, 1],
+    easeOut: [0.16, 1, 0.3, 1],
+    easeInOut: [0.42, 0, 0.58, 1],
+  },
+  press: Press,
+} as const;
+
+/**
+ * The one monospace family. iOS has no `monospace` alias, so it names Menlo;
+ * Android and web answer the generic `monospace`. Carried on the `mono` style
+ * itself (applied by `ui/Text`) instead of as an inline override at each call
+ * site that happened to remember it.
+ */
+const monoFontFamily: string =
+  Platform.select({ ios: 'Menlo', default: 'monospace' }) ?? 'monospace';
+
+/**
+ * Primary prose metrics, shared by `body` and its alias `callout` below.
+ * `callout` used to be a near-duplicate step (16/22 regular vs 15/20 medium —
+ * 1pt and a weight notch apart), so "secondary text" had two renderings
+ * chosen by habit rather than hierarchy. It is now the same style under a
+ * second name: the variant says *which job* the text is doing (callout =
+ * secondary prose, set in the secondary tone by the caller), the metrics are
+ * one step, and the tone carries the hierarchy.
+ */
+const bodyTypeStyle = {
+  fontSize: 16,
+  lineHeight: 22,
+  fontWeight: '400' as const,
+  letterSpacing: -0.1,
+  tabular: false,
+} as const;
+
+/**
  * Type scale. Sizes are in points; line heights are multiples that keep
  * multi-line rows optically balanced. `tabular` marks the styles that carry
  * figures and must not jitter as digits change.
@@ -196,6 +319,18 @@ export const TypeScale = {
     // centre, both of which §6.5 names as proportional-nums.
     tabular: false,
   },
+  /**
+   * The step between `headline` (18) and `title2` (24): state titles and
+   * screen-level sub-headings. Named by the spec long before it existed —
+   * error states rendered it as `headline` for want of the token.
+   */
+  title3: {
+    fontSize: 20,
+    lineHeight: 25,
+    fontWeight: '600' as const,
+    letterSpacing: -0.3,
+    tabular: false,
+  },
   headline: {
     fontSize: 18,
     lineHeight: 24,
@@ -203,13 +338,7 @@ export const TypeScale = {
     letterSpacing: -0.2,
     tabular: false,
   },
-  body: {
-    fontSize: 16,
-    lineHeight: 22,
-    fontWeight: '400' as const,
-    letterSpacing: -0.1,
-    tabular: false,
-  },
+  body: bodyTypeStyle,
   bodyStrong: {
     fontSize: 16,
     lineHeight: 22,
@@ -217,13 +346,8 @@ export const TypeScale = {
     letterSpacing: -0.1,
     tabular: false,
   },
-  callout: {
-    fontSize: 15,
-    lineHeight: 20,
-    fontWeight: '500' as const,
-    letterSpacing: -0.1,
-    tabular: false,
-  },
+  /** Alias of `body` — see `bodyTypeStyle` above. Same metrics, secondary job. */
+  callout: bodyTypeStyle,
   caption: {
     fontSize: 13,
     lineHeight: 18,
@@ -235,6 +359,18 @@ export const TypeScale = {
     fontSize: 13,
     lineHeight: 18,
     fontWeight: '600' as const,
+    letterSpacing: 0,
+    tabular: false,
+  },
+  /**
+   * Freshness and footnote lines ("updated 4m ago", source notes). Same
+   * 13/18 slot as `caption`, one weight quieter — the job is metadata, and
+   * `caption`'s medium weight made every footnote compete with its figure.
+   */
+  footnote: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '400' as const,
     letterSpacing: 0,
     tabular: false,
   },
@@ -259,6 +395,11 @@ export const TypeScale = {
     fontWeight: '400' as const,
     letterSpacing: 0,
     tabular: true,
+    // The family is the point of this style: without it `mono` rendered in
+    // the proportional system font and IDs did not align digit-for-digit.
+    // `ui/Text` applies it; raw inputs that borrow mono metrics must take it
+    // too (`theme.type.mono.fontFamily`).
+    fontFamily: monoFontFamily,
   },
 } as const;
 
@@ -267,35 +408,55 @@ export type TypeStyle = keyof typeof TypeScale;
 const darkColors: ThemeColors = {
   background: '#03080A',
   surface: '#080D0F',
-  surfaceElevated: '#0F1618',
+  // Lifted from #0F1618: shadow cannot separate near-black surfaces, so the
+  // elevated step is told apart by fill (now 1.14:1 over `background`, was
+  // 1.10) plus the `borderElevated` outline. Still one step below
+  // `surfacePressed`, and `textTertiary` on it stays at 4.95:1.
+  surfaceElevated: '#111A1C',
   surfaceSunken: '#010506',
   surfacePressed: '#141C1F',
 
   border: '#171C1E',
   borderStrong: '#2A3336',
-  separator: '#12181A',
+  borderElevated: '#2A3336',
+  // Strengthened from #12181A (1.09:1 on `surface` — invisible in a card) to
+  // the border value, i.e. ~border level on the surface a divider draws on.
+  separator: '#171C1E',
 
   text: '#DFE1E2',
   textSecondary: '#8A9799',
   // #7E8A89 clears 4.5:1 on every surface it can land on (4.84 on
-  // `surfacePressed`, 5.12 on `surfaceElevated`, 5.74 on `surfaceSunken`).
+  // `surfacePressed`, 4.95 on `surfaceElevated`, 5.74 on `surfaceSunken`).
   // The previous #74807F measured 4.23 on `surfacePressed` — below AA.
   textTertiary: '#7E8A89',
-  textDisabled: '#4A5354',
+  // #636F70 clears 3:1 on `surfacePressed` (3.32, the lightest — hence
+  // hardest — ground it lands on; was 2.19 at #4A5354) while staying well
+  // below `textTertiary`. The quietness now comes from primitives not
+  // dimming a disabled row a second time with opacity, not from the token.
+  textDisabled: '#636F70',
 
   accent: '#C8FF00',
   accentPressed: '#A6D100',
   onAccent: '#03080A',
   accentSubtle: '#161F08',
   accentMuted: '#232F0D',
+  selectedSubtle: '#1C2A0B',
+  tabIndicatorActive: '#232F0D',
+  tabIconInactive: '#8A9799',
 
   success: '#3DD68C',
+  successSubtle: '#0E2B1E',
   warning: '#F0B429',
+  warningSubtle: '#2B2108',
   danger: '#FF6B6B',
+  dangerSubtle: '#33131A',
   info: '#56B4E9',
+  infoSubtle: '#0C2436',
 
   scrim: 'rgba(1, 5, 6, 0.72)',
-  skeleton: '#141C1F',
+  // One step lighter than the old `surfacePressed` value (1.25:1 on
+  // `surface`, was 1.13) so the pulse trough reads on the card it sits on.
+  skeleton: '#1B2529',
   track: '#1B2326',
 };
 
@@ -308,7 +469,14 @@ const lightColors: ThemeColors = {
 
   border: '#E4E4E7',
   borderStrong: '#C9C9CE',
-  separator: '#ECECEF',
+  // Same value as `borderStrong`: in light an elevated surface is separated
+  // by shadow (see `lightElevation`) *and* this outline, whereas on `surface`
+  // alone the two whites would be indistinguishable at 1.02:1.
+  borderElevated: '#C9C9CE',
+  // Strengthened from #ECECEF (1.18:1 on `surface`) toward border level
+  // (1.23:1, against border's 1.27) — visible inside a white card without
+  // reaching the card outline's own strength.
+  separator: '#E7E7EA',
 
   text: '#09090B',
   textSecondary: '#52525B',
@@ -317,7 +485,10 @@ const lightColors: ThemeColors = {
   // 4.21 on `surfacePressed` — below AA. The hierarchy gap to
   // `textSecondary` (7.03) is preserved.
   textTertiary: '#686871',
-  textDisabled: '#A1A1AA',
+  // #83838B clears 3:1 on `surfacePressed` (3.28, the darkest — hence
+  // hardest — ground it lands on; was 2.23 at #A1A1AA) while staying below
+  // `textTertiary` (4.81 there). See the dark note: no second opacity dim.
+  textDisabled: '#83838B',
 
   // #5C7500 is the design-system source value, 5.12:1 on the light ground and
   // the darkest of the near-equivalent candidates against the near-black text,
@@ -328,14 +499,29 @@ const lightColors: ThemeColors = {
   onAccent: '#FFFFFF',
   accentSubtle: '#F1F5E4',
   accentMuted: '#E4EBC2',
+  // One step stronger than `accentSubtle`, capped where `accent` on it still
+  // clears 4.5:1 (4.62 here; `accentMuted` measures 4.24 and fails as a text
+  // ground, so selection cannot simply reuse it in light).
+  selectedSubtle: '#EEF3DB',
+  // The `accentMuted` value: a full step further from the bar ground than
+  // `accentSubtle` (1.21:1 over `background`, was 1.08), so the selected-tab
+  // pill is visible on white as well as on black.
+  tabIndicatorActive: '#E4EBC2',
+  tabIconInactive: '#52525B',
 
   success: '#0E7A4E',
+  successSubtle: '#E7F4EE',
   warning: '#8A5B00',
+  warningSubtle: '#FBF0D9',
   danger: '#C42B2B',
+  dangerSubtle: '#FDECEC',
   info: '#0B6E99',
+  infoSubtle: '#E8F2F8',
 
   scrim: 'rgba(9, 9, 11, 0.32)',
-  skeleton: '#EFEFF2',
+  // Darkened from the old `surfacePressed` value (1.15:1 on `surface`) so the
+  // skeleton pulse trough clears 1.2:1 on the white card it sits on.
+  skeleton: '#E6E6EA',
   track: '#E4E4E7',
 };
 
@@ -369,15 +555,78 @@ const lightChart: ChartColors = {
 };
 
 /**
+ * Elevation levels. Light does the separation with shadow — the old palette
+ * had `surface === surfaceElevated === chart.surface === #FFFFFF` on a
+ * `#FCFCFE` ground (1.02:1), so a card or sheet was only ever a hairline.
+ * Dark is all zeros on purpose: a shadow on `#03080A` separates nothing, and
+ * faking it would only cost a compositing layer on the low-end target. Dark
+ * elevation is the lifted `surfaceElevated` fill plus `borderElevated`.
+ */
+const lightRaised: ElevationStyle = {
+  shadowColor: '#09090B',
+  shadowOffset: { width: 0, height: 4 },
+  shadowOpacity: 0.1,
+  shadowRadius: 16,
+  elevation: 4,
+};
+
+const lightElevation: ThemeElevation = {
+  card: {
+    shadowColor: '#09090B',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.06,
+    shadowRadius: 8,
+    elevation: 1,
+  },
+  raised: lightRaised,
+  elevated: lightRaised,
+  sheet: {
+    shadowColor: '#09090B',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.14,
+    shadowRadius: 24,
+    elevation: 8,
+  },
+};
+
+const darkNoElevation: ElevationStyle = {
+  shadowColor: '#000000',
+  shadowOffset: { width: 0, height: 0 },
+  shadowOpacity: 0,
+  shadowRadius: 0,
+  elevation: 0,
+};
+
+const darkElevation: ThemeElevation = {
+  card: darkNoElevation,
+  raised: darkNoElevation,
+  elevated: darkNoElevation,
+  sheet: darkNoElevation,
+};
+
+/**
  * The eight categorical slots, in the fixed order §6.4 declares. **Slot order
  * is normative**: colour follows the entity, never its rank, so the value at
  * index *n* has to mean the same series in both themes or a theme switch
  * recolours the data. A ninth series folds into an explicit "Other" row in
  * `textTertiary` — never index 8 of this array, and never a generated hue.
+ *
+ * **Series colours are graphical fills, not text.** The floor for a fill
+ * against the chart plane is 3:1 (the non-text contrast requirement), and
+ * every slot in both themes clears it. Labels are always set in text tones,
+ * never in a series colour. The light slots that measured under 4.5:1
+ * against the light chart plane — 1 chartreuse, 2 blue, 4 orange, 5 teal
+ * and 8 emerald — are additionally darkened (uniformly scaled, so each hue
+ * stays itself) until they clear 4.5:1 there too; `tokens.test.ts` pins
+ * both floors so the palette cannot drift back under them.
  */
 export const darkTheme: Theme = {
   name: 'dark',
   colors: darkColors,
+  motion: Motion,
+  press: Press,
+  elevation: darkElevation,
+  shadow: darkElevation,
   chart: darkChart,
   series: [
     '#C8FF00', // 1 chartreuse (brand)
@@ -392,27 +641,35 @@ export const darkTheme: Theme = {
   spacing: Spacing,
   radius: Radius,
   type: TypeScale,
-  hairline: 0.5,
+  // Single-sourced from the platform: one physical pixel on the device at
+  // hand, instead of a fixed 0.5 that read differently at every density.
+  hairline: StyleSheet.hairlineWidth,
 };
 
 export const lightTheme: Theme = {
   name: 'light',
   colors: lightColors,
+  motion: Motion,
+  press: Press,
+  elevation: lightElevation,
+  shadow: lightElevation,
   chart: lightChart,
   series: [
-    '#769800', // 1 chartreuse (brand)
-    '#0077e8', // 2 blue
+    '#617d00', // 1 chartreuse (brand) — darkened from #769800 (3.35:1 on white)
+    '#0071dc', // 2 blue — darkened from #0077e8 (4.37:1)
     '#dc007a', // 3 magenta
-    '#bd5b00', // 4 orange
-    '#008e82', // 5 teal
+    '#b75800', // 4 orange — darkened from #bd5b00 (4.40:1 on the chart plane)
+    '#008176', // 5 teal — darkened from #008e82 (4.05:1)
     '#e50025', // 6 red
     '#a517ff', // 7 violet
-    '#009342', // 8 emerald
+    '#00843b', // 8 emerald — darkened from #009342 (4.00:1)
   ],
   spacing: Spacing,
   radius: Radius,
   type: TypeScale,
-  hairline: 0.5,
+  // Single-sourced from the platform: one physical pixel on the device at
+  // hand, instead of a fixed 0.5 that read differently at every density.
+  hairline: StyleSheet.hairlineWidth,
 };
 
 export const themes: Record<ThemeName, Theme> = { dark: darkTheme, light: lightTheme };

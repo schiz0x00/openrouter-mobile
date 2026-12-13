@@ -1,0 +1,96 @@
+/**
+ * The grouped-list signature: one bordered surface, hairline dividers between
+ * rows, no trailing rule.
+ *
+ * This is the pattern key detail already proved with its private
+ * RowGroup/RowDivider copies, promoted so settings, model detail and future
+ * grouped screens stop rebuilding separators by hand. The divider insets to
+ * the text column (`spacing.lg`, the ListRow horizontal padding) in the
+ * comfortable density and one step tighter (`spacing.md`) in compact rows.
+ *
+ * `density` flows to descendant `ListRow`s through context: a row inside a
+ * compact group renders compact unless it sets its own `density`. Controls
+ * imports this context one-way; this file imports nothing from Controls, so
+ * there is no cycle.
+ */
+
+import React, { createContext } from 'react';
+import { View, type StyleProp, type ViewStyle } from 'react-native';
+
+import { useTheme } from '../../theme/ThemeProvider';
+
+export type GroupedDensity = 'comfortable' | 'compact';
+
+export const GroupedDensityContext = createContext<GroupedDensity | null>(null);
+
+export interface RowDividerProps {
+  /** Override the text-column inset. Defaults by density (lg / md). */
+  inset?: number;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+export function RowDivider({ inset, style, testID }: RowDividerProps) {
+  const theme = useTheme();
+  const density = React.useContext(GroupedDensityContext);
+  const resolvedInset = inset ?? (density === 'compact' ? theme.spacing.md : theme.spacing.lg);
+
+  return (
+    <View
+      testID={testID}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={[
+        {
+          height: theme.hairline,
+          backgroundColor: theme.colors.separator,
+          marginLeft: resolvedInset,
+        },
+        style,
+      ]}
+    />
+  );
+}
+
+export interface RowGroupProps {
+  children: React.ReactNode;
+  density?: GroupedDensity;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+/**
+ * Stacks rows in one surface with hairline separation and **no trailing
+ * rule**: dividers go strictly between children. `overflow: 'hidden'` clips
+ * a row's pressed fill to the card radius instead of painting over the
+ * border corners.
+ */
+export function RowGroup({ children, density = 'comfortable', style, testID }: RowGroupProps) {
+  const theme = useTheme();
+  const rows = React.Children.toArray(children);
+
+  return (
+    <GroupedDensityContext.Provider value={density}>
+      <View
+        testID={testID}
+        style={[
+          {
+            backgroundColor: theme.colors.surface,
+            borderColor: theme.colors.border,
+            borderWidth: theme.hairline,
+            borderRadius: theme.radius.md,
+            overflow: 'hidden',
+          },
+          style,
+        ]}
+      >
+        {rows.map((child, index) => (
+          <React.Fragment key={index}>
+            {child}
+            {index < rows.length - 1 ? <RowDivider /> : null}
+          </React.Fragment>
+        ))}
+      </View>
+    </GroupedDensityContext.Provider>
+  );
+}

@@ -23,6 +23,7 @@
 
 import React from 'react';
 import {
+  AccessibilityInfo,
   Linking,
   Pressable,
   StyleSheet,
@@ -50,7 +51,7 @@ import {
 import { formatLastUpdated, formatRelative } from '../../lib/format/dates';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Button } from './Button';
-import { Surface } from './GlassSurface';
+import { Surface, type SurfaceLevel } from './Surface';
 import { Icon, type IconName } from './Icon';
 import { Text, type TextTone } from './Text';
 
@@ -94,26 +95,41 @@ const PulseContext = React.createContext(false);
  * them in one of these, and a lone `Skeleton` with no pulse above it still
  * animates on its own, so the component is never silently static.
  */
+/**
+ * The pulse trough and peak. The floor is a contrast floor, not an aesthetic
+ * choice: at the old 0.55 trough the light skeleton fill blended to within a
+ * few RGB points of the card behind it and loading read as a blank screen.
+ * 0.75 keeps the trough at ≥1.2:1 against `surface` for the skeleton token's
+ * paired themes, and reduced motion rests at the midpoint rather than the
+ * trough.
+ */
+const PULSE_TROUGH = 0.75;
+const PULSE_PEAK = 1;
+const PULSE_REST = 0.85;
+
 export function SkeletonPulse({
   children,
   style,
-  accessibilityLabel,
+  accessibilityLabel = 'Loading',
 }: {
   children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
-  /** Announced for the group, e.g. "Loading". The blocks inside are silent. */
+  /** Announced for the group. Defaults to "Loading". The blocks inside are silent. */
   accessibilityLabel?: string;
 }) {
   const reduceMotion = useReduceMotion();
-  const opacity = useSharedValue(0.55);
+  const opacity = useSharedValue(PULSE_TROUGH);
 
   React.useEffect(() => {
     if (reduceMotion) {
-      opacity.value = 0.55;
+      opacity.value = PULSE_REST;
       return;
     }
     opacity.value = withRepeat(
-      withSequence(withTiming(0.9, { duration: 750 }), withTiming(0.55, { duration: 750 })),
+      withSequence(
+        withTiming(PULSE_PEAK, { duration: 750 }),
+        withTiming(PULSE_TROUGH, { duration: 750 })
+      ),
       -1,
       false
     );
@@ -185,25 +201,94 @@ export function SkeletonList({ rows = 6, style }: { rows?: number; style?: Style
   );
 }
 
-/** Matches the shape of a stat block. */
+/**
+ * Matches the shape of a stat block at its real heights: the overline line
+ * box is 14pt and the `title2` value line box is 30pt, with `Stat`'s own 6pt
+ * gap between them. (The blocks used to be 10/26 — glyph heights rather than
+ * line boxes — so every tile grew 8pt when the data landed.)
+ */
 export function SkeletonStats({ count = 3 }: { count?: number }) {
   const theme = useTheme();
   return (
     <SkeletonPulse style={[styles.skeletonStats, { gap: theme.spacing.lg }]}>
       {Array.from({ length: count }).map((_, i) => (
         <View key={i} style={styles.skeletonStat}>
-          <Skeleton width={56} height={10} />
-          <Skeleton width={84} height={26} style={{ marginTop: 10 }} />
+          <Skeleton width={56} height={theme.type.overline.lineHeight} />
+          <Skeleton
+            width={84}
+            height={theme.type.title2.lineHeight}
+            style={{ marginTop: theme.spacing.xs + 2 }}
+          />
         </View>
       ))}
     </SkeletonPulse>
   );
 }
 
-/** A block-approximating skeleton for a chart area. */
-export function SkeletonChart({ height = 180 }: { height?: number }) {
+/** Relative bar heights for the chart skeleton's plot area. */
+const SKELETON_CHART_BARS = [0.45, 0.7, 0.55, 0.85, 0.62] as const;
+
+/**
+ * A chart-shaped skeleton: a readout strip over a plot of bars on a
+ * baseline, over an axis strip. `height` is the plot height (190pt is the
+ * real chart's), and the readout/axis strips add their real 22pt each, so
+ * the block the user sees while loading is the block the chart occupies —
+ * a single solid rectangle promised a layout and then broke it by ~90pt.
+ * One pulse, static bars: no extra animations for a placeholder.
+ */
+export function SkeletonChart({ height = 190 }: { height?: number }) {
   const theme = useTheme();
-  return <Skeleton height={height} radius={theme.radius.md} />;
+  return (
+    <SkeletonPulse style={{ gap: theme.spacing.sm }}>
+      <Skeleton width="42%" height={22} />
+      <View style={{ height, gap: theme.spacing.xs }}>
+        <View
+          style={{ flex: 1, flexDirection: 'row', alignItems: 'flex-end', gap: theme.spacing.sm }}
+        >
+          {SKELETON_CHART_BARS.map((fraction, i) => (
+            <View
+              key={i}
+              style={{
+                flex: 1,
+                height: `${fraction * 100}%`,
+                borderTopLeftRadius: theme.radius.xs,
+                borderTopRightRadius: theme.radius.xs,
+                backgroundColor: theme.colors.skeleton,
+              }}
+            />
+          ))}
+        </View>
+        <View
+          style={{
+            height: 2,
+            borderRadius: theme.radius.xs,
+            backgroundColor: theme.colors.skeleton,
+          }}
+        />
+      </View>
+      <Skeleton width="100%" height={22} />
+    </SkeletonPulse>
+  );
+}
+
+/**
+ * The bar-row skeleton for a `RankedBars` breakdown: a caption line over an
+ * 8pt track, 8pt apart, matching the ranked row's own metrics. (The old
+ * `SkeletonList` avatar rows are the shape of a `ListRow`, and ranked rows
+ * are not list rows — the swap moved everything below them.)
+ */
+export function SkeletonBars({ rows = 3, style }: { rows?: number; style?: StyleProp<ViewStyle> }) {
+  const theme = useTheme();
+  return (
+    <SkeletonPulse style={[{ gap: theme.spacing.md }, style]}>
+      {Array.from({ length: rows }).map((_, i) => (
+        <View key={i} style={{ gap: theme.spacing.sm }}>
+          <Skeleton width="45%" height={theme.type.caption.lineHeight} />
+          <Skeleton height={8} radius={theme.radius.pill} />
+        </View>
+      ))}
+    </SkeletonPulse>
+  );
 }
 
 /* -------------------------------------------------------------- refresh -- */
@@ -373,23 +458,73 @@ export function FreshnessLine({ state, now, suffix = '', style }: FreshnessLineP
 }
 
 /**
+ * Announce a transient confirmation to assistive technology: a copy
+ * succeeding, a search settling on "N of M match", a freshness line flipping
+ * to offline. `AccessibilityInfo.announceForAccessibility` speaks on both
+ * iOS and Android in RN 0.86, so one call is the whole helper — layering an
+ * `accessibilityLiveRegion` on the same message would announce it twice.
+ * Callers own the timing (debounce search counts; announce state flips, not
+ * ticks); this only guards the empty string.
+ */
+export function announce(message: string): void {
+  if (!message) return;
+  void AccessibilityInfo.announceForAccessibility(message);
+}
+
+/**
  * A footnote-sized inline text action: "Retry" beside the sentence it belongs
  * to, the docs link inside the gated card. Shared so the two are the *same*
  * control — an accent label, a pressed state, and a 44 pt effective target
  * (the 13 pt `hitSlop` makes up the difference between the 18 pt line box and
  * the house minimum). A bare `Text onPress` has none of the three.
+ *
+ * `variant="row"` is the full-width form for a remedy that is the most
+ * safety-relevant control on its screen (the Overview's "set a limit" link
+ * was a ~26pt bare text tap): a 44pt-minimum surface row with a chevron,
+ * `link` by default. There is no third one-off pattern.
  */
-function InlineLink({
+export function InlineLink({
   label,
   onPress,
   role = 'button',
+  variant = 'inline',
+  style,
 }: {
   label: string;
   onPress: () => void;
   /** `link` for a target outside the app, `button` for an in-app action. */
   role?: 'button' | 'link';
+  variant?: 'inline' | 'row';
+  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
+  if (variant === 'row') {
+    return (
+      <Pressable
+        onPress={onPress}
+        accessibilityRole={role}
+        accessibilityLabel={label}
+        style={({ pressed }) => [
+          styles.inlineLinkRow,
+          {
+            minHeight: 44,
+            backgroundColor: theme.colors.surface,
+            borderWidth: theme.hairline,
+            borderColor: theme.colors.border,
+            borderRadius: theme.radius.md,
+            paddingHorizontal: theme.spacing.md,
+          },
+          pressed ? styles.pressed : null,
+          style,
+        ]}
+      >
+        <Text variant="captionStrong" tone="accent" style={styles.noticeText}>
+          {label}
+        </Text>
+        <Icon name="chevron" size={16} tone="tertiary" />
+      </Pressable>
+    );
+  }
   return (
     <Pressable
       onPress={onPress}
@@ -469,11 +604,24 @@ export function Notice({
   tone,
   title,
   body,
+  level = 'base',
+  alert = false,
+  compact = false,
   style,
 }: {
   tone: 'warning' | 'info' | 'danger';
   title: string;
   body: string;
+  /**
+   * Surface treatment. `sunken` is the wells-and-quiet variant the Usage
+   * screen carried as a private copy; it lives here now so there is exactly
+   * one `Notice` in the app.
+   */
+  level?: SurfaceLevel;
+  /** Announces as an alert and takes a tone-coloured border. */
+  alert?: boolean;
+  /** Tight inline form: smaller padding for a notice inside flowed content. */
+  compact?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
@@ -486,7 +634,17 @@ export function Notice({
   const icon: IconName = tone === 'info' ? 'info' : 'warning';
 
   return (
-    <Surface level="base" padding={theme.spacing.md} style={[{ gap: theme.spacing.xs }, style]}>
+    <Surface
+      level={level}
+      padding={compact ? theme.spacing.sm : theme.spacing.md}
+      accessible={alert || undefined}
+      accessibilityRole={alert ? 'alert' : undefined}
+      style={[
+        { gap: theme.spacing.xs },
+        alert ? { borderWidth: theme.hairline, borderColor: color } : null,
+        style,
+      ]}
+    >
       <View style={styles.noticeHeader}>
         <Icon name={icon} size={16} color={color} />
         <Text variant="captionStrong" style={{ color, flexShrink: 1 }}>
@@ -528,32 +686,60 @@ export function EmptyState({
     <View
       style={[
         styles.centered,
-        { paddingVertical: compact ? theme.spacing.xxl : theme.spacing.huge },
+        { paddingVertical: compact ? theme.spacing.lg : theme.spacing.huge },
         style,
       ]}
     >
       {icon ? (
-        <View style={{ marginBottom: theme.spacing.md }}>
-          {/* 28px is the spec'd size, not the Icon default — the empty state is
-              one of the two places in the app where the glyph is a structural
-              part of the composition rather than decoration on a control. */}
-          <Icon name={icon} size={STATE_ICON_SIZE} tone="tertiary" />
-        </View>
+        compact ? (
+          // The compact form's anchor: the glyph in a sunken disc, so the
+          // state reads as a deliberate panel inside a section rather than
+          // loose text between the SectionHeader above and the content below.
+          <View
+            style={{
+              width: STATE_ICON_SIZE * 2,
+              height: STATE_ICON_SIZE * 2,
+              borderRadius: theme.radius.pill,
+              backgroundColor: theme.colors.surfaceSunken,
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginBottom: theme.spacing.md,
+            }}
+          >
+            <Icon name={icon} size={STATE_ICON_SIZE} tone="tertiary" />
+          </View>
+        ) : (
+          <View style={{ marginBottom: theme.spacing.md }}>
+            {/* 28px is the spec'd size, not the Icon default — the empty state is
+                one of the two places in the app where the glyph is a structural
+                part of the composition rather than decoration on a control. */}
+            <Icon name={icon} size={STATE_ICON_SIZE} tone="tertiary" />
+          </View>
+        )
       ) : null}
-      <Text variant="headline" center>
+      <Text
+        variant={compact ? 'title3' : 'headline'}
+        tone="primary"
+        center
+        numberOfLines={compact ? 1 : undefined}
+        accessibilityRole={compact ? 'header' : undefined}
+      >
         {title}
       </Text>
       {body ? (
         <Text
-          variant="callout"
+          variant={compact ? 'caption' : 'callout'}
           tone="secondary"
           center
+          numberOfLines={compact ? 1 : undefined}
           style={{ marginTop: theme.spacing.sm, maxWidth: 320 }}
         >
           {body}
         </Text>
       ) : null}
-      {action ? <View style={{ marginTop: theme.spacing.xl }}>{action}</View> : null}
+      {action ? (
+        <View style={{ marginTop: compact ? theme.spacing.md : theme.spacing.xl }}>{action}</View>
+      ) : null}
     </View>
   );
 }
@@ -598,7 +784,11 @@ export function ErrorState({
       <View style={{ marginBottom: theme.spacing.md }}>
         <Icon name="warning" size={STATE_ICON_SIZE} tone="danger" />
       </View>
-      <Text variant="headline" center tone="danger">
+      {/* Primary tone, never danger: the icon and the `alert` role carry the
+          severity. A whole server message set in danger red reads as alarm
+          rather than information, and on long messages it becomes a large
+          red headline shouting over the remedy under it. */}
+      <Text variant="headline" center tone="primary">
         {error.message}
       </Text>
       {error.remedy ? (
@@ -711,8 +901,128 @@ export function GatedState({
   );
 }
 
+/* ------------------------------------------------------------ no-key -- */
+
+/**
+ * The one "no key connected" state, identical on every tab.
+ *
+ * The launch screen, Usage, Keys and Settings each drew this state a
+ * different way — centred block with a full-width button, a loose
+ * `EmptyState`, a left-aligned gate card with two stacked buttons, an
+ * account card — for one concept the user meets everywhere. This replaces
+ * all four shapes with the same left-aligned bordered card: a glyph disc,
+ * a headline, one line of copy, **one** primary action and at most one
+ * secondary. Callers pass the actions as nodes (usually `Button`s), so
+ * destinations stay with the screen that owns them; the shape does not
+ * move between tabs.
+ */
+export function NoKeyState({
+  icon = 'key',
+  headline,
+  copy,
+  primaryAction,
+  secondaryAction,
+  style,
+}: {
+  icon?: IconName;
+  headline: string;
+  copy?: string;
+  primaryAction: React.ReactNode;
+  secondaryAction?: React.ReactNode;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const theme = useTheme();
+  return (
+    <Surface level="base" padding={theme.spacing.lg} style={style}>
+      <View
+        style={{
+          width: STATE_ICON_SIZE * 2,
+          height: STATE_ICON_SIZE * 2,
+          borderRadius: theme.radius.pill,
+          backgroundColor: theme.colors.surfaceSunken,
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <Icon name={icon} size={STATE_ICON_SIZE} tone="tertiary" />
+      </View>
+      <Text variant="headline" accessibilityRole="header" style={{ marginTop: theme.spacing.md }}>
+        {headline}
+      </Text>
+      {copy ? (
+        <Text variant="callout" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
+          {copy}
+        </Text>
+      ) : null}
+      <View style={[styles.noKeyActions, { marginTop: theme.spacing.lg, gap: theme.spacing.sm }]}>
+        {primaryAction}
+        {secondaryAction}
+      </View>
+    </Surface>
+  );
+}
+
+/* ---------------------------------------------------------- disclosure -- */
+
+/**
+ * A "Why this matters" expander: depth behind one quiet row, so a screen
+ * can carry the full explanation without spending its first fold on prose.
+ *
+ * The row is a single 44pt stop whose `expanded` state is announced; the
+ * chevron rotates rather than swapping glyphs. Children render only while
+ * open — collapsed depth costs no layout and no screen-reader stops.
+ */
+export function Disclosure({
+  title = 'Why this matters',
+  children,
+  defaultOpen = false,
+  style,
+}: {
+  title?: string;
+  children: React.ReactNode;
+  defaultOpen?: boolean;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const theme = useTheme();
+  const [open, setOpen] = React.useState(defaultOpen);
+  return (
+    <View style={style}>
+      <Pressable
+        onPress={() => setOpen((value) => !value)}
+        accessibilityRole="button"
+        accessibilityLabel={title}
+        accessibilityState={{ expanded: open }}
+        style={({ pressed }) => [
+          styles.disclosureRow,
+          { minHeight: 44, gap: theme.spacing.sm },
+          pressed ? styles.pressed : null,
+        ]}
+      >
+        <Text variant="captionStrong" tone="secondary" style={styles.noticeText}>
+          {title}
+        </Text>
+        <Icon
+          name="chevron"
+          size={16}
+          tone="tertiary"
+          style={{ transform: [{ rotate: open ? '90deg' : '0deg' }] }}
+        />
+      </Pressable>
+      {open ? children : null}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   noticeHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  inlineLinkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    alignSelf: 'stretch',
+  },
+  noKeyActions: { alignItems: 'flex-start' },
+  disclosureRow: { flexDirection: 'row', alignItems: 'center', alignSelf: 'flex-start' },
   // No `flex: 1` here. These states are routinely rendered INSIDE a Section,
   // which is an auto-height column; a flex:1 child of one resolves to zero
   // height and the message silently disappears. Callers that want to fill the

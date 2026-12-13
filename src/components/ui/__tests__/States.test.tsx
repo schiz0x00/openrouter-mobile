@@ -20,18 +20,67 @@
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { Linking } from 'react-native';
+import { AccessibilityInfo, Linking, StyleSheet } from 'react-native';
 
-import { FreshnessLine, GatedState, PartialNotice, RefreshLine } from '@/components/ui';
+import {
+  Button,
+  Disclosure,
+  EmptyState,
+  ErrorState,
+  FreshnessLine,
+  GatedState,
+  InlineLink,
+  NoKeyState,
+  Notice,
+  PartialNotice,
+  RefreshLine,
+  SkeletonBars,
+  Text,
+  SkeletonPulse,
+  announce,
+} from '@/components/ui';
+import { ApiError } from '@/lib/api/errors';
 import {
   MANAGEMENT_KEYS_DOCS_URL,
   MANAGEMENT_REQUIRED_COPY,
   MANAGEMENT_REQUIRED_STATE,
 } from '@/lib/api/capabilities';
-import { ThemeProvider } from '@/theme/ThemeProvider';
+import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
+import type { Theme } from '@/theme/tokens';
+
+let capturedTheme: Theme | null = null;
+
+function ThemeProbe() {
+  const theme = useTheme();
+  React.useEffect(() => {
+    capturedTheme = theme;
+  }, [theme]);
+  return null;
+}
 
 function renderInTheme(element: React.ReactElement) {
-  return render(<ThemeProvider>{element}</ThemeProvider>);
+  capturedTheme = null;
+  return render(
+    <ThemeProvider>
+      <ThemeProbe />
+      {element}
+    </ThemeProvider>
+  );
+}
+
+function flatStyleOf(node: { props: { style?: unknown } }): Record<string, unknown> {
+  return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
+}
+
+/** Ancestors of a rendered node, nearest first (test-instance parent chain). */
+function ancestorsOf(node: { parent: unknown }): { props: Record<string, unknown> }[] {
+  const chain: { props: Record<string, unknown> }[] = [];
+  let current = node.parent as { props: Record<string, unknown>; parent: unknown } | null;
+  while (current) {
+    chain.push(current);
+    current = current.parent as typeof current;
+  }
+  return chain;
 }
 
 /** A fixed "now" so nothing in this file depends on the wall clock. */
@@ -176,5 +225,166 @@ describe('GatedState', () => {
     // card explained a screen the user was not on.
     expect(screen.getByText(MANAGEMENT_REQUIRED_COPY['byok.manage'].title)).toBeTruthy();
     expect(screen.queryByText(MANAGEMENT_REQUIRED_COPY['keys.manage'].title)).toBeNull();
+  });
+});
+
+describe('Notice', () => {
+  it('announces as an alert with a tone border when `alert` is set', async () => {
+    await renderInTheme(
+      <Notice tone="warning" title="Partial total" body="One source failed." alert level="sunken" />
+    );
+    const notice = screen.getByRole('alert');
+    expect(notice).toBeTruthy();
+    expect(flatStyleOf(notice).borderColor).toBe(capturedTheme?.colors.warning);
+  });
+
+  it('is a quiet non-alert by default, in a tighter compact form on request', async () => {
+    await renderInTheme(<Notice tone="info" title="Heads up" body="Body copy." compact />);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('Heads up')).toBeTruthy();
+    // Compact padding is the `sm` step (8), not the standard `md` (12): the
+    // `Surface` wrapping the body carries it as its `padding` prop.
+    const paddings = ancestorsOf(screen.getByText('Body copy.'))
+      .map((node) => node.props.padding ?? flatStyleOf(node).padding)
+      .filter((padding) => typeof padding === 'number');
+    expect(paddings).toContain(capturedTheme?.spacing.sm);
+    expect(paddings).not.toContain(capturedTheme?.spacing.md);
+  });
+});
+
+describe('EmptyState (compact)', () => {
+  it('anchors the glyph in a sunken disc with a primary title3 headline', async () => {
+    await renderInTheme(
+      <EmptyState
+        compact
+        icon="search"
+        title="Nothing billed here"
+        body="OpenRouter answered and nothing was billed."
+        action={<Button label="View wider range" onPress={() => {}} />}
+      />
+    );
+    const title = screen.getByText('Nothing billed here');
+    // title3 is the compact headline step (20pt), in the primary tone.
+    expect(flatStyleOf(title).fontSize).toBe(20);
+    expect(flatStyleOf(title).color).toBe(capturedTheme?.colors.text);
+    // One line, by construction.
+    expect(title.props.numberOfLines).toBe(1);
+    expect(screen.getByRole('header')).toBeTruthy();
+    expect(screen.getByText('View wider range')).toBeTruthy();
+  });
+});
+
+describe('ErrorState', () => {
+  it('keeps the danger icon and alert role but never a danger title', async () => {
+    const error = new ApiError({
+      kind: 'server',
+      message: 'The server refused the query.',
+      remedy: 'Try again in a moment.',
+      retryable: true,
+    });
+    await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
+    // The container carries the alert role (it is not itself an accessible
+    // stop — the retry inside it must stay independently focusable).
+    const roles = ancestorsOf(screen.getByText('The server refused the query.')).map(
+      (node) => node.props.accessibilityRole
+    );
+    expect(roles).toContain('alert');
+    const title = screen.getByText('The server refused the query.');
+    expect(flatStyleOf(title).color).toBe(capturedTheme?.colors.text);
+    expect(flatStyleOf(title).color).not.toBe(capturedTheme?.colors.danger);
+    expect(screen.getByText('Try again')).toBeTruthy();
+  });
+});
+
+describe('NoKeyState', () => {
+  it('offers exactly one primary action', async () => {
+    const onConnect = jest.fn();
+    await renderInTheme(
+      <NoKeyState
+        headline="Connect your key"
+        copy="Public data works without one. Your account does not."
+        primaryAction={<Button label="Connect a key" onPress={onConnect} />}
+      />
+    );
+    const buttons = screen.getAllByRole('button');
+    expect(buttons).toHaveLength(1);
+    expect(screen.getByRole('header')).toBeTruthy();
+    await fireEvent.press(screen.getByText('Connect a key'));
+    expect(onConnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('adds at most one secondary action after the primary', async () => {
+    await renderInTheme(
+      <NoKeyState
+        headline="Connect your key"
+        primaryAction={<Button label="Connect a key" onPress={() => {}} />}
+        secondaryAction={<Button label="Create a key" variant="secondary" onPress={() => {}} />}
+      />
+    );
+    expect(screen.getAllByRole('button')).toHaveLength(2);
+  });
+});
+
+describe('Disclosure', () => {
+  it('keeps its depth collapsed until expanded, announcing the state', async () => {
+    await renderInTheme(
+      <Disclosure>
+        <Text>Because the cap protects the whole balance.</Text>
+      </Disclosure>
+    );
+    const toggle = screen.getByRole('button', { name: 'Why this matters' });
+    expect(toggle.props.accessibilityState).toEqual({ expanded: false });
+    expect(screen.queryByText('Because the cap protects the whole balance.')).toBeNull();
+
+    await fireEvent.press(toggle);
+    expect(screen.getByText('Because the cap protects the whole balance.')).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Why this matters' }).props.accessibilityState
+    ).toEqual({ expanded: true });
+
+    await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
+    expect(screen.queryByText('Because the cap protects the whole balance.')).toBeNull();
+  });
+});
+
+describe('announce', () => {
+  it('speaks through AccessibilityInfo and ignores empty messages', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    announce('Debug summary copied');
+    expect(spy).toHaveBeenCalledWith('Debug summary copied');
+    announce('');
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+  });
+});
+
+describe('InlineLink row variant', () => {
+  it('is a 44pt link row that fires its action', async () => {
+    const onPress = jest.fn();
+    await renderInTheme(
+      <InlineLink label="Set a limit" role="link" variant="row" onPress={onPress} />
+    );
+    const link = screen.getByRole('link', { name: 'Set a limit' });
+    expect(flatStyleOf(link).minHeight).toBe(44);
+    await fireEvent.press(link);
+    expect(onPress).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SkeletonPulse / SkeletonBars', () => {
+  it('announces Loading by default', async () => {
+    await renderInTheme(
+      <SkeletonPulse>
+        <React.Fragment />
+      </SkeletonPulse>
+    );
+    expect(screen.getByLabelText('Loading')).toBeTruthy();
+  });
+
+  it('renders bar-shaped rows under one Loading announcement', async () => {
+    await renderInTheme(<SkeletonBars rows={2} />);
+    expect(screen.getByLabelText('Loading')).toBeTruthy();
   });
 });

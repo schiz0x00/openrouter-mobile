@@ -27,12 +27,63 @@ import { ThemeProvider, useTheme } from '../ThemeProvider';
 // jsdom does not implement the web globals React's DOM server build reads at
 // module scope. Node's are drop-ins, and they have to exist before that module
 // loads.
+//
+// `MessageChannel` is the exception: it must NOT be Node's worker_threads
+// implementation. `react-dom/client` pulls in the scheduler, which builds a
+// module-scope `MessageChannel` whose ports are never closed or unref'd —
+// real worker ports keep Jest's event loop alive ("did not exit
+// gracefully…force exiting"), and a suite that trains everyone to ignore
+// `--detectOpenHandles` masks the next real leak. So before any react-dom
+// code loads we install a fake backed by `queueMicrotask`: it satisfies the
+// scheduler's uses (`port1.onmessage = …`, `port2.postMessage(…)`) with no
+// OS handles at all. The root unmount below then has nothing left behind.
+class FakeMessagePort {
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onmessageerror: ((event: { data: unknown }) => void) | null = null;
+  peer: FakeMessagePort | null = null;
+
+  postMessage(data: unknown): void {
+    const peer = this.peer;
+    if (!peer) return;
+    queueMicrotask(() => peer.onmessage?.({ data }));
+  }
+
+  addEventListener(type: string, listener: (event: { data: unknown }) => void): void {
+    if (type === 'message') this.onmessage = listener;
+  }
+
+  removeEventListener(type: string, listener: (event: { data: unknown }) => void): void {
+    if (type === 'message' && this.onmessage === listener) this.onmessage = null;
+  }
+
+  start(): void {
+    // A fake port has no buffered backlog to flush.
+  }
+
+  close(): void {
+    this.onmessage = null;
+    this.peer = null;
+  }
+}
+
+class FakeMessageChannel {
+  port1: FakeMessagePort;
+  port2: FakeMessagePort;
+
+  constructor() {
+    this.port1 = new FakeMessagePort();
+    this.port2 = new FakeMessagePort();
+    this.port1.peer = this.port2;
+    this.port2.peer = this.port1;
+  }
+}
+
 const nodeGlobals = globalThis as {
   MessageChannel?: unknown;
   TextDecoder?: unknown;
   TextEncoder?: unknown;
 };
-nodeGlobals.MessageChannel ??= require('node:worker_threads').MessageChannel;
+nodeGlobals.MessageChannel = FakeMessageChannel;
 nodeGlobals.TextEncoder ??= require('node:util').TextEncoder;
 nodeGlobals.TextDecoder ??= require('node:util').TextDecoder;
 

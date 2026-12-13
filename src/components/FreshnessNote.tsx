@@ -21,12 +21,28 @@
  *     `ApiError` and not as a boolean);
  *   - otherwise the neutral "Updated…" line, which escalates to `warning` on
  *     its own past fifteen minutes.
+ *
+ * Two behaviours were added in the production pass:
+ *
+ *   - **The interval pauses while the tab is blurred.** NativeTabs keeps
+ *     Overview and Usage mounted, so an unconditional 30s interval ticked
+ *     forever in tabs nobody was looking at — waking the JS thread on the
+ *     same boundary as the analytics poll burst. Focus resumes the tick and
+ *     snaps `now` to the wall clock, so a refocused tab never shows a stale
+ *     age from before it was blurred. This component is only used inside tab
+ *     screens, which is what makes `useIsFocused` safe here.
+ *   - **Tapping the line toggles relative ↔ absolute time** ("Updated 4 min
+ *     ago" ↔ "Updated Sep 28, 2:32 PM"), via the pure formatters in
+ *     `lib/format/dates`. The suffix rides along in both forms.
  */
 
+import { useIsFocused } from 'expo-router';
 import React, { useEffect, useState } from 'react';
+import { Pressable } from 'react-native';
 
-import { FreshnessLine, Text, type FreshnessLineState } from './ui';
+import { FreshnessLine, Text, type FreshnessLineState, type TextTone } from './ui';
 import type { ApiError } from '../lib/api/errors';
+import { formatLastUpdated, formatRelative, formatTimestamp } from '../lib/format/dates';
 
 /**
  * How long a figure counts as freshly read.
@@ -38,6 +54,9 @@ import type { ApiError } from '../lib/api/errors';
  * escalation to communicate.
  */
 export const FRESH_WINDOW_MS = 60_000;
+
+/** §6.9: the stale line "switches to `warning` past 15 min". */
+const STALE_WARNING_MS = 15 * 60 * 1000;
 
 export function FreshnessNote({
   timestamp,
@@ -52,14 +71,33 @@ export function FreshnessNote({
   error?: ApiError | null;
   intervalMs?: number;
 }) {
+  const focused = useIsFocused();
   const [now, setNow] = useState(() => Date.now());
+  const [showAbsolute, setShowAbsolute] = useState(false);
+
+  // Snap `now` forward on the blur→focus transition, during render (the
+  // React-docs adjustment pattern): the age on screen may be minutes behind
+  // the wall clock after time spent blurred, and the first focused frame
+  // must already show the true age.
+  const [wasFocused, setWasFocused] = useState(focused);
+  if (focused !== wasFocused) {
+    setWasFocused(focused);
+    // eslint-disable-next-line react-hooks/purity -- a focus edge is an external event, fired once per transition, so the read is stable for the frame it adjusts
+    if (focused) setNow(Date.now());
+  }
+
   useEffect(() => {
+    // Blurred: no interval at all — the tab is mounted but unseen, and a
+    // tick there is pure wake-up cost. Focused: tick (the snap above has
+    // already brought `now` current).
+    if (!focused) return;
     const id = setInterval(() => setNow(Date.now()), intervalMs);
     return () => clearInterval(id);
-  }, [intervalMs]);
+  }, [focused, intervalMs]);
 
   // Nothing has ever loaded. `formatRelative` has no meaningful value for that,
   // and "Offline · showing data from —" would be worse than saying so plainly.
+  // There is also no instant to absolutise, so the line is not a toggle.
   if (timestamp === null) {
     return (
       <Text variant="caption" tone="tertiary">
@@ -76,5 +114,48 @@ export function FreshnessNote({
       ? { kind: 'current', updatedAt: timestamp }
       : { kind: 'stale', updatedAt: timestamp };
 
-  return <FreshnessLine state={state} now={now} suffix={suffix} />;
+  // The absolute form reuses `FreshnessLine`'s own wording and tone per kind,
+  // with `formatTimestamp` in place of the relative age. The relative text is
+  // composed here only for the toggle's accessibility label, so the focused
+  // control announces both what it currently says and what tapping does.
+  const prefix =
+    state.kind === 'offline'
+      ? 'Offline · showing data from'
+      : state.kind === 'refreshFailed'
+        ? "Couldn't refresh · showing data from"
+        : 'Updated';
+  const tone: TextTone =
+    state.kind === 'offline'
+      ? 'info'
+      : state.kind === 'refreshFailed'
+        ? 'danger'
+        : state.kind === 'stale' && now - timestamp > STALE_WARNING_MS
+          ? 'warning'
+          : 'tertiary';
+  const absoluteText = `${prefix} ${formatTimestamp(timestamp)}${suffix}`;
+  const relativeText =
+    state.kind === 'offline' || state.kind === 'refreshFailed'
+      ? `${prefix} ${formatRelative(timestamp, now)}${suffix}`
+      : `${formatLastUpdated(timestamp, now)}${suffix}`;
+
+  return (
+    <Pressable
+      onPress={() => setShowAbsolute((value) => !value)}
+      accessibilityRole="button"
+      accessibilityLabel={`${showAbsolute ? relativeText : absoluteText}. ${
+        showAbsolute ? 'Show relative time' : 'Show absolute time'
+      }`}
+      // The 13pt hitSlop lifts the 18pt line box to the 44pt house minimum,
+      // the same arithmetic as `InlineLink` — a toggle nobody can reliably tap.
+      hitSlop={13}
+    >
+      {showAbsolute ? (
+        <Text variant="caption" tone={tone} numberOfLines={1}>
+          {absoluteText}
+        </Text>
+      ) : (
+        <FreshnessLine state={state} now={now} suffix={suffix} />
+      )}
+    </Pressable>
+  );
 }

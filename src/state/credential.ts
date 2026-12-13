@@ -23,10 +23,30 @@ import {
   loadCredential,
   loadProfile,
   maskSecret,
+  persistProfile,
   saveCredential,
   type CredentialProfile,
   type CredentialTier,
 } from '../lib/storage/vault';
+
+/**
+ * How long a foreground `verify()` may be skipped for. The AppState path
+ * fires on every return to the foreground — notification-shade peeks and
+ * app-switcher round trips included — and probing `/key` each time re-spends
+ * a request the probe seconds ago already answered. An explicit verify (the
+ * bare call every pull-to-refresh and the launch hydrate make) always probes.
+ */
+export const VERIFY_RECENCY_MS = 30_000;
+
+export interface VerifyOptions {
+  /**
+   * The AppState foreground path. Subject to the `VERIFY_RECENCY_MS` guard;
+   * an explicit verify omits this and always probes.
+   */
+  source?: 'foreground';
+  /** Probe even inside the recency window. */
+  force?: boolean;
+}
 
 /**
  * The app's own handle on the query cache, handed over once by the root layout.
@@ -162,8 +182,12 @@ interface CredentialState {
   hydrate: () => Promise<void>;
   /** Stores a key and immediately verifies what it can do. */
   connect: (secret: string) => Promise<void>;
-  /** Re-checks the stored key. Safe to call on pull-to-refresh. */
-  verify: () => Promise<void>;
+  /**
+   * Re-checks the stored key. Safe to call on pull-to-refresh — an explicit
+   * call always probes. The foreground (`AppState`) path passes
+   * `{ source: 'foreground' }` and is held to the recency guard instead.
+   */
+  verify: (opts?: VerifyOptions) => Promise<void>;
   disconnect: () => Promise<void>;
   clearError: () => void;
 }
@@ -266,8 +290,16 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     }
   },
 
-  verify: async () => {
+  verify: async (opts?: VerifyOptions) => {
     if (get().status === 'disconnected') return;
+    // Recency guard, foreground path only: a credential verified seconds ago
+    // needs no second probe, and skipping it must not claim the supersession
+    // token or flip `isRevalidating` — either would churn every screen that
+    // subscribed to the profile for a shade-peek. Checked before both.
+    if (opts?.source === 'foreground' && opts.force !== true) {
+      const last = get().lastVerifiedAt;
+      if (last !== null && Date.now() - last < VERIFY_RECENCY_MS) return;
+    }
     // An explicit connect owns the credential right now. Probing the *stored*
     // one would at best report on a key the user is leaving, and at worst
     // claim the newest supersession token and turn the paste they are still
@@ -297,18 +329,34 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       const info = await probeKey(secret);
       if (superseded(mine)) return;
       const previous = get().profile;
-      const profile: CredentialProfile = {
+      const verifiedAt = Date.now();
+      const refreshed: CredentialProfile = {
         label: info.label ?? previous?.label ?? maskSecret(secret),
         tier: info.is_management_key ? 'management' : 'regular',
         userId: info.creator_user_id ?? previous?.userId ?? null,
-        verifiedAt: Date.now(),
+        verifiedAt,
       };
-      seedKeyInfo(profile.tier, get().epoch, info);
+      // Persist the refreshed profile (vault-only, no keychain rewrite) so a
+      // server-side rename — or a first write lost at connect time — stops
+      // repeating the cold `checking` path on every launch. Awaited so the
+      // supersession check below still gates the store write.
+      await persistProfile(refreshed);
+      if (superseded(mine)) return;
+      // Unchanged label/tier/userId: reuse the previous profile object
+      // identity untouched and move only `lastVerifiedAt`. A fresh object per
+      // foreground probe re-rendered every component subscribed to the
+      // profile itself (Settings, connect, key detail) for no visible change.
+      const unchanged =
+        previous !== null &&
+        previous.label === refreshed.label &&
+        previous.tier === refreshed.tier &&
+        (previous.userId ?? null) === (refreshed.userId ?? null);
+      seedKeyInfo(refreshed.tier, get().epoch, info);
       set({
         status: 'connected',
-        profile,
+        profile: unchanged ? previous : refreshed,
         error: null,
-        lastVerifiedAt: profile.verifiedAt ?? null,
+        lastVerifiedAt: verifiedAt,
       });
     } catch (err) {
       const error = toApiError(err);
@@ -390,23 +438,65 @@ async function probeKey(secret: string): Promise<KeyInfo> {
   // portal or a half-open connection never settles, so `connect()` and the
   // Connect screen's spinner waited on it indefinitely. A probe that never
   // answers is exactly the case the user cannot tell from a hang.
+  //
+  // The deadline covers the *body read* as well as the headers: the timer
+  // stays armed until `response.json()` settles, and both awaits race an
+  // abort promise exactly as the client's `attempt()` does. Clearing the
+  // timer in a `finally` around `fetch` alone left a server that sends
+  // headers and then stalls the body hanging connect/verify forever.
   const controller = new AbortController();
-  const deadline = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-  let response: Response;
+  let timedOut = false;
+  const deadline = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, PROBE_TIMEOUT_MS);
+  // Rejects the moment the deadline fires, so the body read can lose a race
+  // it would otherwise be free to stall in. Handled up front (the catch
+  // below): the deadline can fire while the headers are still in flight,
+  // before any race is listening, and an unhandled rejection there is a
+  // process exit under Node's default policy, not a timeout.
+  const aborted = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener(
+      'abort',
+      () =>
+        reject(new ApiError({ kind: 'timeout', message: 'OpenRouter took too long to respond.' })),
+      { once: true }
+    );
+  });
+  void aborted.catch(() => {});
+
   try {
-    response = await fetch('https://openrouter.ai/api/v1/key', {
-      method: 'GET',
-      headers: { Accept: 'application/json', Authorization: `Bearer ${secret}` },
-      signal: controller.signal,
-    });
+    const response = await Promise.race([
+      fetch('https://openrouter.ai/api/v1/key', {
+        method: 'GET',
+        headers: { Accept: 'application/json', Authorization: `Bearer ${secret}` },
+        signal: controller.signal,
+      }),
+      aborted,
+    ]);
+    const body: unknown = await Promise.race([response.json().catch(() => null), aborted]);
+
+    if (!response.ok) throw errorFromResponse(response.status, body);
+
+    const parsed = keyInfoSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new ApiError({
+        kind: 'parse',
+        message: 'OpenRouter returned a response this app could not read for that key.',
+      });
+    }
+    return parsed.data.data;
   } catch (err) {
-    // This is the app's own deadline, not a user cancellation, and the two are
-    // indistinguishable to `fetch`. `toApiError` resolves every abort as
-    // `cancelled`, which is unretryable — and `connect()` deliberately treats a
-    // rejection while a working credential is live as "keep the old key", so a
-    // slow network on the Connect screen silently changed nothing and said
-    // nothing. The deadline is the one abort that is neither of the others.
-    if (err instanceof Error && err.name === 'AbortError') {
+    // This is the app's own deadline, not a user cancellation, and the two
+    // are indistinguishable to `fetch`. `toApiError` resolves every abort as
+    // `cancelled`, which is unretryable — and `connect()` deliberately treats
+    // a rejection while a working credential is live as "keep the old key",
+    // so a slow network on the Connect screen silently changed nothing and
+    // said nothing. The deadline is the one abort that is neither of the
+    // others: the race above rejects with the timeout `ApiError` directly,
+    // and a fetch-level `AbortError` under `timedOut` maps to the same.
+    if (err instanceof ApiError) throw err;
+    if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
       throw new ApiError({
         kind: 'timeout',
         message: 'OpenRouter took too long to respond.',
@@ -417,18 +507,6 @@ async function probeKey(secret: string): Promise<KeyInfo> {
   } finally {
     clearTimeout(deadline);
   }
-  const body: unknown = await response.json().catch(() => null);
-
-  if (!response.ok) throw errorFromResponse(response.status, body);
-
-  const parsed = keyInfoSchema.safeParse(body);
-  if (!parsed.success) {
-    throw new ApiError({
-      kind: 'parse',
-      message: 'OpenRouter returned a response this app could not read for that key.',
-    });
-  }
-  return parsed.data.data;
 }
 
 /* ------------------------------------------------------------ selectors -- */

@@ -1,0 +1,261 @@
+/**
+ * The one text field.
+ *
+ * Until this primitive existed, every form screen carried its own byte-identical
+ * `Field` (label/hint/error) and `inputChrome` copy, plus three divergent
+ * one-offs (connect's secret row, activity's fixed-height input, the models
+ * search bar with no border at all) — and none of them reacted to focus, so
+ * neither keyboard nor switch-control users could see which field was active.
+ *
+ * Contract:
+ *   - Focus is visible: the border goes accent on focus, danger whenever an
+ *     error is present (error wins), over the sunken fill. The cursor and
+ *     selection are the accent, not the platform-default blue against a
+ *     chartreuse brand, and the placeholder is `textTertiary`.
+ *   - Height is a floor, never a frame: `minHeight: 48` in a growing row, so
+ *     multiline text and 2.0x Dynamic Type expand the field instead of
+ *     clipping inside `height: 48`.
+ *   - The hint and error are composed onto the real TextInput's
+ *     `accessibilityHint` (the visible label is its accessibility label), so
+ *     a screen-reader user hears *why* the field is invalid in place.
+ *   - Errors announce on transition only: a ref compares the previous error
+ *     string and `announceForAccessibility` fires when it changes to a new
+ *     non-empty value — never per keystroke while the same error stands.
+ *     On web the same message rides an aria-live region instead (one speech
+ *     mechanism per platform, so nothing double-speaks).
+ */
+
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AccessibilityInfo,
+  Platform,
+  StyleSheet,
+  TextInput,
+  View,
+  type KeyboardTypeOptions,
+  type StyleProp,
+  type TextInputProps,
+  type ViewStyle,
+} from 'react-native';
+
+import { useTheme } from '../../theme/ThemeProvider';
+import { IconButton } from './Button';
+import { Icon } from './Icon';
+import { Text } from './Text';
+
+interface TextFieldBaseProps {
+  label?: string;
+  hint?: string;
+  error?: string | null;
+  leading?: React.ReactNode;
+  trailing?: React.ReactNode;
+  /** Slot under the hint/error line (e.g. connect's format-feedback row). */
+  footer?: React.ReactNode;
+  mono?: boolean;
+  variant?: 'field' | 'search';
+  value: string;
+  onChangeText: (text: string) => void;
+  placeholder: string;
+  /** Secure entry. Pair with `onSecureToggle` for the built-in reveal button. */
+  secure?: boolean;
+  onSecureToggle?: () => void;
+  /** Label for the built-in reveal button. */
+  secureToggleLabel?: string;
+  multiline?: boolean;
+  keyboardType?: KeyboardTypeOptions;
+  autoComplete?: TextInputProps['autoComplete'];
+  /** Search variant only: clear button shown while `value` is non-empty. */
+  onClear?: () => void;
+  clearAccessibilityLabel?: string;
+  disabled?: boolean;
+  editable?: boolean;
+  returnKeyType?: TextInputProps['returnKeyType'];
+  onSubmitEditing?: TextInputProps['onSubmitEditing'];
+  onFocus?: TextInputProps['onFocus'];
+  onBlur?: TextInputProps['onBlur'];
+  autoFocus?: boolean;
+  maxLength?: number;
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}
+
+/**
+ * A visible label *is* the accessibility label. Without one, the caller must
+ * say what the field is — an unlabelled input announces as "edit box" and a
+ * placeholder is not a label.
+ */
+export type TextFieldProps = TextFieldBaseProps &
+  (
+    | { label: string; accessibilityLabel?: string }
+    | { label?: undefined; accessibilityLabel: string }
+  );
+
+type RevealIconName = 'eye' | 'eye-off';
+
+export function TextField(props: TextFieldProps) {
+  const {
+    label,
+    hint,
+    error,
+    leading,
+    trailing,
+    footer,
+    mono = false,
+    variant = 'field',
+    value,
+    onChangeText,
+    placeholder,
+    secure = false,
+    onSecureToggle,
+    secureToggleLabel,
+    multiline = false,
+    keyboardType,
+    autoComplete,
+    onClear,
+    clearAccessibilityLabel = 'Clear text',
+    disabled = false,
+    editable,
+    returnKeyType,
+    onSubmitEditing,
+    onFocus,
+    onBlur,
+    autoFocus,
+    maxLength,
+    style,
+    testID,
+  } = props;
+  const accessibilityLabel =
+    'accessibilityLabel' in props && props.accessibilityLabel ? props.accessibilityLabel : label;
+  const theme = useTheme();
+  const [focused, setFocused] = useState(false);
+
+  // Announce the error on string transition only (see the header contract).
+  const previousError = useRef<string | null>(null);
+  useEffect(() => {
+    const current = error ?? null;
+    if (current && current !== previousError.current && Platform.OS !== 'web') {
+      AccessibilityInfo.announceForAccessibility(current);
+    }
+    previousError.current = current;
+  }, [error]);
+
+  const isSearch = variant === 'search';
+  const borderColor = error
+    ? theme.colors.danger
+    : focused
+      ? theme.colors.accent
+      : theme.colors.border;
+
+  const showClear = isSearch && !trailing && Boolean(onClear) && value.length > 0 && !disabled;
+  const showSecureToggle = !trailing && Boolean(onSecureToggle) && !isSearch;
+  const revealIcon: RevealIconName = secure ? 'eye' : 'eye-off';
+
+  const inputTextStyle = {
+    flex: 1,
+    minWidth: 0,
+    color: disabled ? theme.colors.textDisabled : theme.colors.text,
+    fontSize: mono ? theme.type.mono.fontSize : theme.type.body.fontSize,
+    lineHeight: mono ? theme.type.mono.lineHeight : theme.type.body.lineHeight,
+    fontFamily: mono ? theme.type.mono.fontFamily : undefined,
+    paddingVertical: theme.spacing.xxs,
+    textAlignVertical: multiline ? ('top' as const) : undefined,
+  };
+
+  return (
+    <View style={[{ gap: theme.spacing.xs }, style]}>
+      {label ? (
+        <Text variant="overline" tone="tertiary">
+          {label}
+        </Text>
+      ) : null}
+
+      <View
+        style={[
+          styles.row,
+          {
+            minHeight: theme.spacing.huge,
+            borderRadius: isSearch ? theme.radius.md : theme.radius.sm,
+            borderWidth: isSearch ? 0 : theme.hairline,
+            borderColor,
+            backgroundColor: theme.colors.surfaceSunken,
+            paddingHorizontal: theme.spacing.md,
+            paddingVertical: theme.spacing.sm,
+            gap: theme.spacing.sm,
+            alignItems: multiline ? 'flex-start' : 'center',
+          },
+        ]}
+      >
+        {leading ?? (isSearch ? <Icon name="search" size={18} tone="tertiary" /> : null)}
+
+        <TextInput
+          testID={testID}
+          value={value}
+          onChangeText={onChangeText}
+          placeholder={placeholder}
+          placeholderTextColor={theme.colors.textTertiary}
+          selectionColor={theme.colors.accent}
+          cursorColor={theme.colors.accent}
+          secureTextEntry={secure}
+          editable={editable ?? !disabled}
+          multiline={multiline}
+          keyboardType={keyboardType}
+          autoComplete={autoComplete}
+          returnKeyType={returnKeyType}
+          onSubmitEditing={onSubmitEditing}
+          autoFocus={autoFocus}
+          maxLength={maxLength}
+          autoCapitalize="none"
+          autoCorrect={false}
+          spellCheck={false}
+          accessibilityLabel={accessibilityLabel}
+          accessibilityHint={[hint, error].filter(Boolean).join(' ') || undefined}
+          accessibilityState={{ disabled }}
+          onFocus={(event) => {
+            setFocused(true);
+            onFocus?.(event);
+          }}
+          onBlur={(event) => {
+            setFocused(false);
+            onBlur?.(event);
+          }}
+          style={inputTextStyle}
+        />
+
+        {trailing ??
+          (showSecureToggle ? (
+            <IconButton
+              label={secureToggleLabel ?? (secure ? 'Show text' : 'Hide text')}
+              size={36}
+              onPress={() => onSecureToggle?.()}
+            >
+              <Icon name={revealIcon} size={18} tone="tertiary" />
+            </IconButton>
+          ) : showClear ? (
+            <IconButton label={clearAccessibilityLabel} size={36} onPress={() => onClear?.()}>
+              <Icon name="close" size={16} tone="tertiary" />
+            </IconButton>
+          ) : null)}
+      </View>
+
+      {error ? (
+        <Text
+          variant="caption"
+          tone="danger"
+          accessibilityLiveRegion={Platform.OS === 'web' ? 'polite' : undefined}
+        >
+          {error}
+        </Text>
+      ) : hint ? (
+        <Text variant="caption" tone="tertiary">
+          {hint}
+        </Text>
+      ) : null}
+
+      {footer}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  row: { flexDirection: 'row' },
+});

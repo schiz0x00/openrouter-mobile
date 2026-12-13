@@ -93,23 +93,61 @@ export async function restorePublicQueryCache(client: QueryClient): Promise<bool
 }
 
 /**
+ * Module-scope persist state.
+ *
+ * These used to be locals of `persistPublicQueryCache`, which meant
+ * `clearPublicQueryCache` — a separate function doing the "delete all local
+ * data" wipe — could neither cancel the debounced write nor await the
+ * in-flight one: a timer armed before the wipe fired after the delete, and
+ * the wiped file quietly came back. At module scope the wipe can suppress,
+ * cancel and drain the very chain the persister writes through.
+ *
+ * `persistSuppressed` lasts for the rest of the process once set (a relaunch
+ * starts a fresh module and may persist again), never merely until the next
+ * fetch: the still-mounted Models tab refetching the public catalog seconds
+ * after a wipe must not resurrect the file the wipe just reported deleted.
+ */
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let persistWriting: Promise<void> = Promise.resolve();
+let persistSuppressed = false;
+/** True when the pending write was armed by a `persist: 'deferred'` query. */
+let persistDeferredPending = false;
+
+/**
  * Keeps the stored copy current. Subscribes to the cache and writes the
  * public queries shortly after any of them settles; returns the unsubscribe.
+ *
+ * A query carrying `meta.persist === 'deferred'` (the model catalog — see
+ * `useModels`) additionally yields a macrotask before the dehydrate +
+ * stringify, so that megabyte-scale serialisation never lands on the frame
+ * that committed the list update.
  */
 export function persistPublicQueryCache(client: QueryClient): () => void {
   const uri = cacheUri();
   if (!uri) return () => {};
 
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let writing: Promise<void> = Promise.resolve();
-
-  const write = () => {
-    timer = null;
+  const write = async () => {
+    persistTimer = null;
+    if (persistSuppressed) return;
+    const deferred = persistDeferredPending;
+    persistDeferredPending = false;
+    if (deferred) {
+      // Off the commit frame: let the render that consumed this update
+      // finish before paying for the serialisation.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      // The wipe may have landed during the yield; re-check before writing.
+      if (persistSuppressed) return;
+    }
     const state = dehydrate(client, { shouldDehydrateQuery: isPersistedPublicQuery });
     const stored: StoredCache = { version: VERSION, savedAt: Date.now(), state };
+    const payload = JSON.stringify(stored);
+    if (persistSuppressed) return;
     // Serialised behind the previous write so two never interleave on disk.
-    writing = writing
-      .then(() => writeAsStringAsync(uri, JSON.stringify(stored)))
+    // Because this append is synchronous once the checks above pass, a wipe
+    // that starts afterwards awaits *this* chain (it reads the module
+    // variable) and deletes only once it has landed.
+    persistWriting = persistWriting
+      .then(() => writeAsStringAsync(uri, payload))
       .catch(() => {
         // Out of space, or a sandbox that refuses writes. The in-memory cache
         // is unaffected; the next launch is a cold one.
@@ -117,20 +155,43 @@ export function persistPublicQueryCache(client: QueryClient): () => void {
   };
 
   const unsubscribe = client.getQueryCache().subscribe((event) => {
+    if (persistSuppressed) return;
     if (event.type !== 'updated' || event.action.type !== 'success') return;
     if (!isPersistedPublicQuery(event.query)) return;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(write, WRITE_DEBOUNCE_MS);
+    const meta = event.query.meta as { persist?: unknown } | undefined;
+    persistDeferredPending = meta?.persist === 'deferred';
+    if (persistTimer) clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      void write();
+    }, WRITE_DEBOUNCE_MS);
   });
 
   return () => {
-    if (timer) clearTimeout(timer);
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
     unsubscribe();
   };
 }
 
-/** Removes the stored copy. Idempotent; part of the local-data wipe. */
+/**
+ * Removes the stored copy — and keeps it removed for this process.
+ *
+ * Order is the contract: suppress first (synchronously, so no write armed
+ * from here on can pass its checks), cancel the debounced write, await the
+ * in-flight write chain, and only then delete. A write already serialising
+ * when the wipe starts therefore lands *before* the delete, never after it.
+ * Idempotent; part of the local-data wipe.
+ */
 export async function clearPublicQueryCache(): Promise<void> {
+  persistSuppressed = true;
+  persistDeferredPending = false;
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  await persistWriting;
   const uri = cacheUri();
   if (!uri) return;
   await deleteAsync(uri, { idempotent: true });

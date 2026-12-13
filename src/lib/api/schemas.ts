@@ -49,6 +49,57 @@ const strOrNull = z.string().nullable().optional();
 
 const envelope = <T extends z.ZodType>(inner: T) => z.looseObject({ data: inner });
 
+/**
+ * A **read-side** enum the server may extend.
+ *
+ * OpenRouter adds enum values without notice (a fourth data region, a new
+ * builtin content filter, a `yearly` reset cadence), and a closed `z.enum`
+ * lets one new value fail parsing of the *entire list* — the
+ * containment-policy screen becomes a permanent parse error exactly when the
+ * user needs it. So the read schema accepts any string and preserves the raw
+ * value for display and echo-back, exactly as `limitResetSchema` already does
+ * for `/key`.
+ *
+ * The output type deliberately stays the known-values union (the cast in the
+ * transform): existing screens narrow at their edit/display boundary
+ * (`asResetChoice`, the guardrail editor's region/builtin tables), and
+ * keeping the union keeps those screens compiling unchanged through Wave 1.
+ * The type is a shading of the truth — an unknown value rides through cast
+ * to a union member it is not — so display code must render values verbatim
+ * and never assume exhaustiveness, and write paths must narrow to the known
+ * choices before sending (the write-input unions in `openrouter.ts` stay
+ * narrow for exactly this reason). Non-string values still fail: a region
+ * that arrives as a number is malformed, not merely new.
+ */
+function openReadEnum<const T extends readonly [string, ...string[]]>(values: T) {
+  return z.union([z.enum(values), z.string()]).transform((v) => v as T[number]);
+}
+
+/** The reset cadences both budget reads accept — now open to future values. */
+const resetIntervalSchema = openReadEnum(['daily', 'weekly', 'monthly']);
+
+/**
+ * Per-row isolation for the two **public catalog** lists.
+ *
+ * One malformed model (or provider) row must drop that row, not the whole
+ * catalog: the failure mode is proven — one row carrying an unexpected
+ * `alias_target` shape once took down all 458 models. Deliberately *only*
+ * for models/providers: a guardrail, workspace or BYOK row that fails to
+ * parse is a security-relevant record, and silently dropping it would hide a
+ * policy the account believes is in force, so those lists stay strict. A
+ * non-array `data` still fails — that is a wrong envelope, not a bad row.
+ */
+function isolateRows<T extends z.ZodType>(rowSchema: T) {
+  return z.array(z.unknown()).transform((rows) => {
+    const kept: z.infer<T>[] = [];
+    for (const row of rows) {
+      const parsed = rowSchema.safeParse(row);
+      if (parsed.success) kept.push(parsed.data);
+    }
+    return kept;
+  });
+}
+
 /* ------------------------------------------------------- GET /api/v1/key -- */
 
 /**
@@ -256,12 +307,17 @@ export const analyticsQuerySchema = z.looseObject({
     // time, which is the layer this file's own header says coercion belongs in.
     data: z.array(z.record(z.string(), z.unknown())),
     metadata: z.looseObject({
-      query_time_ms: numericRequired,
-      row_count: numericRequired,
-      truncated: z.boolean().nullish(),
+      // Unused metadata, modelled nullable: no consumer reads either figure,
+      // so a null (or a missing value) here must not kill analytics screens
+      // whose rows are perfectly good.
+      query_time_ms: numeric,
+      row_count: numeric,
+      // Optional metadata: a malformed flag drops to undefined, never the rows.
+      truncated: z.boolean().nullish().catch(undefined),
     }),
     cachedAt: numeric,
-    warnings: z.array(z.string()).nullish(),
+    // Optional metadata, same reasoning as `truncated`.
+    warnings: z.array(z.string()).nullish().catch(undefined),
   }),
 });
 
@@ -410,7 +466,8 @@ export const modelSchema = z.looseObject({
   playground_settings: z.record(z.string(), z.unknown()).nullish(),
 });
 
-export const modelListSchema = envelope(z.array(modelSchema));
+/** Per-row isolated: one malformed model drops, the other 627 survive. */
+export const modelListSchema = envelope(isolateRows(modelSchema));
 
 /**
  * `GET /api/v1/model/{author}/{slug}` — **singular** — returns `{ data: Model }`,
@@ -535,7 +592,8 @@ export const providerSchema = z.looseObject({
   datacenters: z.array(z.string()).nullish(),
 });
 
-export const providerListSchema = envelope(z.array(providerSchema));
+/** Per-row isolated, like the catalog: a slugless provider row drops alone. */
+export const providerListSchema = envelope(isolateRows(providerSchema));
 
 /**
  * `GET /api/frontend/v1/all-providers` — the openrouter.ai site's own provider
@@ -551,7 +609,8 @@ export const frontendProviderSchema = z.looseObject({
   icon: z.looseObject({ url: strOrNull }).nullish(),
 });
 
-export const frontendProviderListSchema = envelope(z.array(frontendProviderSchema));
+/** Per-row isolated, like the catalog: a slugless provider row drops alone. */
+export const frontendProviderListSchema = envelope(isolateRows(frontendProviderSchema));
 
 /**
  * `GET /api/v1/endpoints/zdr` — a flat list of endpoints, one per provider.
@@ -589,19 +648,21 @@ export const organizationMemberSchema = z.looseObject({
   role: strOrNull,
 });
 
-export const organizationMemberListSchema = envelope(z.array(organizationMemberSchema)).or(
-  z.looseObject({
-    data: z.array(organizationMemberSchema),
-    total_count: numeric,
-  })
-);
+/**
+ * One roster shape, `total_count` included (`null` when the route does not
+ * report it). The previous `.or()` union narrowed to whichever branch
+ * matched and dropped the sibling `total_count`, which is why the members
+ * screen could only report the count the page happened to return and could
+ * not tell a truncated roster from a complete one.
+ */
+export const organizationMemberListSchema = z.looseObject({
+  data: z.array(organizationMemberSchema),
+  total_count: numeric,
+});
 
 /**
  * The same roster shape for `GET /workspaces/{id}/members`, where
- * `total_count` is always present. Kept separate from the `.or()` above
- * because that union narrows to whichever branch matched and drops the
- * sibling field, which is why the members screen can only report the count
- * the page happened to return.
+ * `total_count` is always present.
  */
 export const memberListSchema = z.looseObject({
   data: z.array(organizationMemberSchema),
@@ -643,9 +704,10 @@ export const byokCredentialSchema = z.looseObject({
 
 export const byokCredentialListSchema = z.looseObject({
   data: z.array(byokCredentialSchema).nullish(),
-  // required and numeric in the spec, so it goes through the helper that
-  // refuses to invent a 0 rather than the one that defaults to it.
-  total_count: numericRequired,
+  // Nullable numeric: a null/missing count means "unknown total", never a
+  // zero — and it must not kill a list whose rows are fine. Consumers treat
+  // null as unknown (no asserted total), not as `data.length`.
+  total_count: numeric,
 });
 
 /** Single-credential routes return `{ data: <BYOKKey> }`. */
@@ -683,9 +745,10 @@ export const workspaceSchema = z.looseObject({
 
 export const workspaceListSchema = z.looseObject({
   data: z.array(workspaceSchema).nullish(),
-  // required and numeric in the spec, so it goes through the helper that
-  // refuses to invent a 0 rather than the one that defaults to it.
-  total_count: numericRequired,
+  // Nullable numeric: a null/missing count means "unknown total", never a
+  // zero — and it must not kill a list whose rows are fine. Consumers treat
+  // null as unknown (no asserted total), not as `data.length`.
+  total_count: numeric,
 });
 
 /**
@@ -719,8 +782,9 @@ export const workspaceBudgetSchema = z.looseObject({
   id: strOrNull,
   workspace_id: strOrNull,
   limit_usd: numericRequired,
-  /** Null means a lifetime (one-time) budget rather than a resetting one. */
-  reset_interval: z.enum(['daily', 'weekly', 'monthly']).nullish(),
+  /** Null means a lifetime (one-time) budget rather than a resetting one.
+   * Open on read: a future cadence (e.g. `yearly`) parses verbatim. */
+  reset_interval: resetIntervalSchema.nullish(),
   created_at: strOrNull,
   updated_at: strOrNull,
 });
@@ -764,15 +828,22 @@ export const workspaceMemberRemovalSchema = z.looseObject({ removed_count: numer
 
 /**
  * `/guardrails` is a policy surface: a guardrail restricts which models,
- * providers and data regions a set of keys may use, and can cap spend. Every
- * enum below is a **closed** set in the spec with no
- * `x-speakeasy-unknown-values: allow`, so a closed `z.enum` is correct here and
- * a new server value should fail loudly rather than render as a bare string.
+ * providers and data regions a set of keys may use, and can cap spend.
+ *
+ * The enums below were modelled closed (the spec publishes no
+ * `x-speakeasy-unknown-values: allow` here), which meant one new server
+ * value — a fourth data region, a new builtin filter, a new content-filter
+ * action — failed parsing of the whole guardrail list and bricked the
+ * containment-policy screen. They are **open on read** now (see
+ * `openReadEnum`): unknown values parse verbatim and render as-is, while the
+ * write-input unions in `openrouter.ts` stay narrow, so the app can display
+ * a policy it cannot yet edit rather than refusing to show it at all. A
+ * value that is not a string at all is still malformed and still fails.
  */
-export const guardrailDataRegionSchema = z.enum(['global', 'europe', 'us']);
-export const contentFilterActionSchema = z.enum(['redact', 'block', 'flag']);
-export const promptInjectionScanScopeSchema = z.enum(['user_only', 'all_messages']);
-export const contentFilterBuiltinSlugSchema = z.enum([
+export const guardrailDataRegionSchema = openReadEnum(['global', 'europe', 'us']);
+export const contentFilterActionSchema = openReadEnum(['redact', 'block', 'flag']);
+export const promptInjectionScanScopeSchema = openReadEnum(['user_only', 'all_messages']);
+export const contentFilterBuiltinSlugSchema = openReadEnum([
   'email',
   'phone',
   'ssn',
@@ -804,7 +875,7 @@ export const guardrailSchema = z.looseObject({
   /** Null means the guardrail is account-wide rather than workspace-scoped. */
   workspace_id: strOrNull,
   limit_usd: numeric,
-  reset_interval: z.enum(['daily', 'weekly', 'monthly']).nullish(),
+  reset_interval: resetIntervalSchema.nullish(),
   include_byok_in_budgets: z.boolean().nullish(),
   /**
    * `allowed_*` is an allow-list and `ignored_*` is a deny-list. Both are
@@ -839,7 +910,8 @@ export const guardrailSchema = z.looseObject({
 
 export const guardrailListSchema = z.looseObject({
   data: z.array(guardrailSchema).nullish(),
-  total_count: numericRequired,
+  // Nullable: null = unknown total (see `byokCredentialListSchema`).
+  total_count: numeric,
 });
 
 export const guardrailEnvelopeSchema = envelope(guardrailSchema);
@@ -881,12 +953,13 @@ export const memberAssignmentSchema = z.looseObject({
 
 export const keyAssignmentListSchema = z.looseObject({
   data: z.array(keyAssignmentSchema).nullish(),
-  total_count: numericRequired,
+  // Nullable: null = unknown total (see `byokCredentialListSchema`).
+  total_count: numeric,
 });
 
 export const memberAssignmentListSchema = z.looseObject({
   data: z.array(memberAssignmentSchema).nullish(),
-  total_count: numericRequired,
+  total_count: numeric,
 });
 
 /* ---------------------------------------------------------- /generation -- */

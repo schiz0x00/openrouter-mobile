@@ -24,10 +24,27 @@
  *   - On iOS the keyboard is avoided with padding, which the 92 % cap includes,
  *     so the body shrinks and keeps the focused field and the submit row in
  *     view. Android resizes the window for the keyboard on its own.
+ *
+ * Accessibility contract:
+ *   - The scrim is hidden from assistive technology entirely (it used to be
+ *     the first, invisible "Close" stop in focus order, duplicating the X).
+ *     Sighted tap still dismisses; AT users dismiss via the labelled X,
+ *     Escape, or hardware back.
+ *   - The sheet panel is modal (`accessibilityViewIsModal` on iOS,
+ *     `accessibilityModal` on web) so focus is confined to it, and on open
+ *     accessibility focus is moved to the header programmatically. On web
+ *     the Modal focus trap landing on the first focusable control (the X)
+ *     is the accepted fallback.
+ *   - `onBackRequest` is distinct from `onRequestClose`: the Modal callback
+ *     (Android hardware/predictive back) routes to `onBackRequest` when one
+ *     is supplied — wizard/dirty sheets step back or confirm instead of
+ *     discarding — while scrim and X always mean "close" via
+ *     `onRequestClose`.
  */
 
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
+  AccessibilityInfo,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -35,10 +52,13 @@ import {
   ScrollView,
   StyleSheet,
   View,
+  findNodeHandle,
+  type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import type { Theme } from '../../theme/tokens';
 import { IconButton } from './Button';
 import { Icon } from './Icon';
 import { Text } from './Text';
@@ -46,6 +66,13 @@ import { Text } from './Text';
 export interface SheetProps {
   visible: boolean;
   onRequestClose: () => void;
+  /**
+   * Hardware/predictive back handler (the Modal `onRequestClose`). Distinct
+   * from `onRequestClose`: scrim/X call the close handler, back calls this.
+   * Wizard sheets step back a step here; dirty sheets confirm discard.
+   * Falls back to `onRequestClose` when unset.
+   */
+  onBackRequest?: () => void;
   /**
    * When false the scrim, the X and the Android back button stop dismissing.
    * Used while a mutation is in flight, where a dismissal would drop the only
@@ -60,9 +87,19 @@ export interface SheetProps {
 
 const noop = () => {};
 
+/**
+ * The sheet's elevation token (light: a real shadow + Android elevation;
+ * dark: deliberate zeros — shadow cannot separate near-black surfaces, so
+ * the lifted `surfaceElevated` fill and border do the work there).
+ */
+function elevatedShadow(theme: Theme): ViewStyle {
+  return theme.elevation.sheet;
+}
+
 export function Sheet({
   visible,
   onRequestClose,
+  onBackRequest,
   dismissible = true,
   title,
   subtitle,
@@ -72,6 +109,23 @@ export function Sheet({
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const insets = useSafeAreaInsets();
+  const headerRef = useRef<View>(null);
+
+  // Move accessibility focus to the sheet header when it opens, so a
+  // screen-reader user lands on the title ("New key") rather than whatever
+  // sat behind the sheet. Native only: on web the focus trap owns this.
+  useEffect(() => {
+    if (!visible || Platform.OS === 'web') return;
+    const node = headerRef.current ? findNodeHandle(headerRef.current) : null;
+    // Fall back to the component instance itself where findNodeHandle has
+    // no native tag for it (test renderer); RN accepts either form.
+    const target = node ?? headerRef.current;
+    if (target != null) {
+      AccessibilityInfo.setAccessibilityFocus(target as never);
+    }
+  }, [visible]);
+
+  const handleBack = !dismissible ? noop : (onBackRequest ?? onRequestClose);
 
   return (
     <Modal
@@ -80,16 +134,17 @@ export function Sheet({
       animationType={reduceMotion ? 'none' : 'slide'}
       statusBarTranslucent
       navigationBarTranslucent
-      onRequestClose={dismissible ? onRequestClose : noop}
+      onRequestClose={handleBack}
       testID={testID}
     >
       <View style={styles.root}>
         <Pressable
+          testID={testID ? `${testID}-scrim` : undefined}
           style={[StyleSheet.absoluteFill, { backgroundColor: theme.colors.scrim }]}
           onPress={dismissible ? onRequestClose : undefined}
-          accessibilityRole="button"
-          accessibilityLabel="Close"
-          accessibilityState={{ disabled: !dismissible }}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          focusable={false}
           disabled={!dismissible}
         />
         <KeyboardAvoidingView
@@ -97,6 +152,11 @@ export function Sheet({
           style={styles.host}
         >
           <View
+            accessibilityViewIsModal
+            // Web-only modal trait; RN's native types do not declare it, and
+            // react-native-web maps it to aria-modal. Spread so the prop is
+            // absent (not false) on native.
+            {...(Platform.OS === 'web' ? { accessibilityModal: true } : null)}
             style={[
               styles.sheet,
               {
@@ -110,9 +170,10 @@ export function Sheet({
                 paddingBottom: Math.max(insets.bottom, theme.spacing.lg),
                 gap: theme.spacing.md,
               },
+              elevatedShadow(theme),
             ]}
           >
-            <View style={[styles.header, { gap: theme.spacing.md }]}>
+            <View ref={headerRef} style={[styles.header, { gap: theme.spacing.md }]}>
               <View style={styles.title}>
                 <Text variant="headline" accessibilityRole="header">
                   {title}

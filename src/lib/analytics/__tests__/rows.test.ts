@@ -10,7 +10,14 @@
  * comment.
  */
 
-import { adaptRows, findBucketColumn, parseBucket, readNumber, readString } from '../rows';
+import {
+  adaptRows,
+  findBucketColumn,
+  firstReported,
+  parseBucket,
+  readNumber,
+  readString,
+} from '../rows';
 import { buildRanked, buildTimeSeries } from '../series';
 import { summarizeRows } from '../summary';
 import { buildTimeRange } from '../../format/dates';
@@ -136,6 +143,29 @@ describe('summarizeRows over an empty response', () => {
     expect(summary.isEmpty).toBe(true);
     expect(summary.costPerRequest).toBeNull();
     expect(summary.reasoningShare).toBeNull();
+  });
+});
+
+describe('firstReported', () => {
+  it('lets a reported zero win over the next alias', () => {
+    // The defect this replaced: `readNumberOrZero(a) || readNumberOrZero(b)`
+    // read a measured 0 as "missing" and substituted the stale alias.
+    const row = { tokens_prompt: 0, prompt_tokens: 500 };
+    expect(firstReported(row, 'tokens_prompt', 'prompt_tokens')).toBe(0);
+    expect(firstReported(row, ['tokens_prompt', 'prompt_tokens'])).toBe(0);
+  });
+
+  it('falls through only when the earlier column is absent', () => {
+    expect(firstReported({ prompt_tokens: 500 }, 'tokens_prompt', 'prompt_tokens')).toBe(500);
+    expect(firstReported({ cost: 3.25 }, 'total_usage', 'usage', 'cost')).toBe(3.25);
+    // A present-but-blank cell is absent, matching `readNumber`.
+    expect(
+      firstReported({ tokens_prompt: '  ', prompt_tokens: 7 }, 'tokens_prompt', 'prompt_tokens')
+    ).toBe(7);
+  });
+
+  it('returns 0 when the row carries none of the columns', () => {
+    expect(firstReported({ model: 'm' }, 'tokens_prompt', 'prompt_tokens')).toBe(0);
   });
 });
 

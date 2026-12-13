@@ -32,6 +32,47 @@
 
 const USD = 'USD';
 
+/**
+ * A caller-supplied `decimals` that is safe to hand to `toFixed` /
+ * `toLocaleString`. Both throw a `RangeError` on a non-finite or out-of-range
+ * value (`decimals: Number.NaN` used to crash `formatMoney` outright), and
+ * `Math.max(0, Math.trunc(Number.NaN))` is `NaN`, so the trunc/clamp has to
+ * be guarded by a finite check first. A non-finite request degrades to
+ * `fallback` (the adaptive bands, or the function's own default) rather than
+ * silently becoming 0 dp; a finite one is truncated and clamped to
+ * `0..max`.
+ */
+function sanitiseDecimals(
+  decimals: number | undefined,
+  fallback: number | undefined,
+  max: number
+): number | undefined {
+  if (decimals === undefined || !Number.isFinite(decimals)) return fallback;
+  return Math.min(max, Math.max(0, Math.trunc(decimals)));
+}
+
+/** `1.00000` → `1`, `0.6375000000` → `0.6375`. Integer text is left alone. */
+function trimTrailingZeros(text: string): string {
+  if (!text.includes('.')) return text;
+  return text.replace(/0+$/, '').replace(/\.$/, '');
+}
+
+/**
+ * Exponential form with a 6-significant-figure mantissa and the padding
+ * zeros trimmed (`4.90000e-13` → `4.9e-13`). Below `5e-13` a fixed decimal
+ * rendering would need more places than `toFixed` can name, so an exponent
+ * is the only honest form left. `keepPointZero` leaves `1.0e-13` rather
+ * than `1e-13` (the form `formatExact` has always produced there).
+ */
+function trimmedExponential(abs: number, keepPointZero: boolean): string {
+  const [mantissa, exponent] = abs.toExponential(5).split('e');
+  // Not `trimTrailingZeros`: stripping the zeros off `1.00000` leaves the
+  // bare point `1.`, which is the branch `keepPointZero` exists to handle.
+  let trimmed = (mantissa ?? '').replace(/0+$/, '');
+  if (trimmed.endsWith('.')) trimmed = keepPointZero ? `${trimmed}0` : trimmed.slice(0, -1);
+  return exponent === undefined ? trimmed : `${trimmed}e${exponent}`;
+}
+
 export interface MoneyOptions {
   /**
    * Render `$1.23K` instead of `$1,234.39`. **On by default** at and above
@@ -71,10 +112,15 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
   const symbol = bare ? '' : '$';
   const unit = withUnit ? ` ${USD}` : '';
 
-  if (decimals !== undefined) {
+  // Sanitised first: a NaN/Infinity `decimals` degraded here used to throw
+  // a RangeError out of `toLocaleString`; now it falls back to the adaptive
+  // bands below. The cap (10) is above the 6 dp form fields legitimately ask
+  // for (`formatMoney(0.0042, {decimals: 6})`) and below anything that throws.
+  const places = sanitiseDecimals(decimals, undefined, 10);
+  if (places !== undefined) {
     return `${sign}${symbol}${abs.toLocaleString('en-US', {
-      minimumFractionDigits: decimals,
-      maximumFractionDigits: decimals,
+      minimumFractionDigits: places,
+      maximumFractionDigits: places,
     })}${unit}`;
   }
 
@@ -83,7 +129,9 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
   // trailing zeros" is honest for a value this small. Unsigned because it is a
   // statement about magnitude, not about direction — `-$0.01` would be a
   // different claim entirely. `formatExact` is where the signed figure lives.
-  if (abs > 0 && abs < 0.01) return `<${symbol}0.01`;
+  // The unit rides along here too: this was the one branch that dropped it,
+  // so a sub-cent figure asked to name its currency came back unitless.
+  if (abs > 0 && abs < 0.01) return `<${symbol}0.01${unit}`;
 
   if (compact && abs >= 1000) {
     return `${sign}${symbol}${compactNumber(abs)}${unit}`;
@@ -111,9 +159,11 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
  * Shares `formatMoney`'s bands above a cent, so the two can never disagree
  * about `$12.35`, and carries two details of its own below one:
  *
- *   - Enough decimal places to represent the value, with the padding zeros
- *     dropped — `ceil(-log10(x)) + 1` significant digits, which is one short of
- *     the places `x` actually occupies.
+ *   - Six significant figures, with the padding zeros dropped —
+ *     `ceil(-log10(x)) + 5` decimal places. The previous `+ 1` kept only ~2
+ *     significant digits: `0.00123` rendered `$0.0012` and `0.009999` rendered
+ *     `$0.01`, crossing the cent bound this function exists to stay under.
+ *     Trailing-zero stripping keeps the familiar values (`0.0042`) unchanged.
  *   - Exponential notation below `5e-13`, the floor under which `toFixed`
  *     returns `"0"`. There is no decimal rendering that small, so an exponent is
  *     the only honest option left and it still names the magnitude.
@@ -128,13 +178,43 @@ export function formatExact(value: number | null | undefined, options: MoneyOpti
   const unit = withUnit ? ` ${USD}` : '';
 
   if (abs > 0 && abs < 0.01) {
-    if (abs < 5e-13) return `${sign}${symbol}${abs.toExponential(1)}${unit}`;
-    const digits = Math.min(20, Math.max(4, Math.ceil(-Math.log10(abs)) + 1));
-    const text = abs.toFixed(digits).replace(/0+$/, '').replace(/\.$/, '');
+    if (abs < 5e-13) return `${sign}${symbol}${trimmedExponential(abs, true)}${unit}`;
+    // Six significant figures: the first significant digit sits at place
+    // `ceil(-log10(abs))`, so five more places name six digits in all. The
+    // cap keeps `toFixed` inside its range for the smallest fixed values.
+    const digits = Math.min(20, Math.ceil(-Math.log10(abs)) + 5);
+    const text = trimTrailingZeros(abs.toFixed(digits));
     return `${sign}${symbol}${text}${unit}`;
   }
 
   return formatMoney(value, options);
+}
+
+/**
+ * A per-1M-token list price with the trailing zeros trimmed: `$0.06`, `$3`,
+ * `$0.6375`.
+ *
+ * `formatMoney`'s bands are for account spend (`<$0.01` bounds, 4 dp under a
+ * dollar, 2 dp above), which makes a pricing card read as raw floats —
+ * `$0.0600 / $0.2400` beside `$3.00` beside `$0.6375` on adjacent lines. A
+ * list *rate* has one precision rule instead: show the digits the rate
+ * actually carries, up to 10 decimal places, with grouping at thousands and
+ * no compaction (`$1,250`, not `$1.25K` — a rate column is compared digit by
+ * digit). `null`/non-finite is `—`, never a confident `$0`.
+ */
+export function formatPricePer1M(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  const sign = value < 0 ? '-' : '';
+  const abs = Math.abs(value);
+  if (abs === 0) return '$0';
+  const text = abs.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 10,
+  });
+  // A positive rate below 1e-10 would round to a false "$0" at 10 dp; name
+  // its magnitude exponentially instead, as `formatExact` does.
+  if (text.replace(/,/g, '') === '0') return `${sign}$${trimmedExponential(abs, false)}`;
+  return `${sign}$${text}`;
 }
 
 /**
@@ -147,6 +227,10 @@ export function formatExact(value: number | null | undefined, options: MoneyOpti
  * `15.00K`.
  */
 export function compactNumber(value: number): string {
+  // A non-finite value used to fall through every branch to `String(value)`,
+  // putting the literal text "NaN" on a chart axis. Unavailable is a dash,
+  // like every sibling formatter.
+  if (!Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
   if (abs < 1000) return String(value);
   const units: [number, string][] = [
@@ -187,14 +271,35 @@ export function formatInteger(value: number | null | undefined): string {
   return Math.round(value).toLocaleString('en-US');
 }
 
-/** Token counts: exact under 10k, compact above. */
+/**
+ * Token counts at one precision everywhere: exact below 1,000, compact
+ * (3 significant figures via `compactNumber`) at and above it.
+ *
+ * The old 10k threshold mixed precisions line-to-line — `9,999` exact beside
+ * `12.5K` compact beside `5.11B` — so the same quantity read as exact in one
+ * tile and approximated in the next. Pass `compact: false` where the exact
+ * integer is the point (a generation's per-field token counts).
+ */
 export function formatTokens(value: number | null | undefined, compact = true): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  if (compact && Math.abs(value) >= 10_000) return compactNumber(value);
+  if (compact && Math.abs(value) >= 1000) return compactNumber(value);
   return formatInteger(value);
 }
 
-/** `0.42%`, `1.2%`, `12%`, `—`. Guarded against a zero denominator. */
+/**
+ * `0.42%`, `1.2%`, `12%`, `9.29K%`, `—`. Guarded against a zero denominator.
+ *
+ * Magnitudes past 999% compact (`9294%` → `9.29K%`): a raw five-digit percent
+ * has no grouping (`41937%` beside a grouped `34,288`), breaks the tile it
+ * sits in, and — off a tiny previous base — says nothing a percent can say.
+ * Callers that need to suppress that case outright should use
+ * `boundedDelta` from `lib/analytics/series`; when a percent is shown, this
+ * is how it is shown. An explicit `decimals` request is honoured exactly
+ * instead, with thousands grouping (`1,234.50%`): compacting would discard
+ * the precision the caller asked for. `decimals` is sanitised (finite,
+ * truncated, clamped to 0..4); a non-finite request falls back to the
+ * adaptive bands rather than throwing or silently rendering 0 dp.
+ */
 export function formatPercent(
   ratio: number | null | undefined,
   options: { decimals?: number; withSign?: boolean } = {}
@@ -203,6 +308,9 @@ export function formatPercent(
   if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return '—';
 
   const pct = ratio * 100;
+  // A finite ratio can still overflow to Infinity when scaled (`1e308 * 100`);
+  // without this the compact branch would render the dash as `—%`.
+  if (!Number.isFinite(pct)) return '—';
   // `+` only for a positive: a negative already carries its own `-` through
   // `toFixed`, so prefixing one would produce `+-12.0%`.
   const sign = withSign && pct > 0 ? '+' : '';
@@ -215,8 +323,8 @@ export function formatPercent(
   // pill exists to show.
   if (abs > 0 && abs < 0.01) return `${pct < 0 ? '-' : sign}<0.01%`;
 
-  if (options.decimals !== undefined) {
-    const places = Math.max(0, Math.trunc(options.decimals));
+  const places = sanitiseDecimals(options.decimals, undefined, 4);
+  if (places !== undefined) {
     const resolution = 10 ** -places;
     // A share that would round to a flat "0%" at the requested precision is
     // still a real share — 0.4 % of a spend breakdown is not nothing, and
@@ -224,21 +332,47 @@ export function formatPercent(
     // bound is the same answer the adaptive path gives below 0.01 %, carried
     // into fixed-precision mode, with the direction kept in front of it.
     if (abs > 0 && abs < resolution) return `${pct < 0 ? '-' : sign}<${resolution}%`;
-    return `${sign}${pct.toFixed(places)}%`;
+    const prefix = pct < 0 ? '-' : sign;
+    return `${prefix}${abs.toLocaleString('en-US', {
+      minimumFractionDigits: places,
+      maximumFractionDigits: places,
+    })}%`;
   }
   if (abs === 0) return `${sign}0%`;
   if (abs < 1) return `${sign}${pct.toFixed(2)}%`;
   if (abs < 100) return `${sign}${pct.toFixed(1)}%`;
-  return `${sign}${pct.toFixed(0)}%`;
+  // Past 999% the compact answer takes over (`9294%` → `9.29K%`). The
+  // rounded check matters at the seam: 999.6% would render "1000%" at 0 dp,
+  // which is neither grouped nor compact — compacting the rounded magnitude
+  // names it `1K%` instead, at the same precision this branch always used.
+  const roundedAbs = Math.round(abs);
+  if (roundedAbs > 999) {
+    return `${pct < 0 ? '-' : sign}${compactNumber(roundedAbs)}%`;
+  }
+  return `${sign}${abs.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  })}%`;
 }
 
-/** A ratio already expressed 0..100. */
+/**
+ * A ratio already expressed 0..100.
+ *
+ * Unchanged apart from `decimals` sanitisation (below): the formatter owns
+ * the `%` suffix, so callers must not add a literal `%` of their own —
+ * `formatPercentValue(91.7)` is `"91.7%"`, and a caller that writes
+ * `${formatPercentValue(x)}%` prints a double percent.
+ */
 export function formatPercentValue(pct: number | null | undefined, decimals = 1): string {
   if (pct === null || pct === undefined || !Number.isFinite(pct)) return '—';
   // Signed for the same reason as `formatPercent`'s bound: an unsigned `<0.1%`
   // on a negative delta states the opposite of what happened.
   if (pct !== 0 && Math.abs(pct) < 0.1) return `${pct < 0 ? '-' : ''}<0.1%`;
-  return `${pct.toFixed(decimals)}%`;
+  // `toFixed` throws a RangeError for a negative or >100 `decimals` and
+  // treats NaN as 0; sanitise to the documented 0..4 window, defaulting to
+  // this function's own 1 dp when the request is not a finite number.
+  const places = sanitiseDecimals(decimals, 1, 4) ?? 1;
+  return `${pct.toFixed(places)}%`;
 }
 
 /**
@@ -251,8 +385,18 @@ export function formatPercentValue(pct: number | null | undefined, decimals = 1)
  * left to `formatMoney` because an axis runs them into the top-left corner,
  * where `$0.0000042` is a collision rather than a fact.
  */
-export function formatTickValue(value: number, kind: 'money' | 'count' = 'count'): string {
+export function formatTickValue(
+  value: number,
+  kind: 'money' | 'count' = 'count',
+  domainMax?: number
+): string {
+  if (!Number.isFinite(value)) return '—';
   if (kind === 'money') {
+    // With a domain to judge against, ticks are scale-aware and distinct
+    // (see `formatMoneyAxis`). Without one, the legacy single-value bound
+    // stands: one sub-cent figure read on its own is `<$0.01`, and
+    // `formatExact` is where its exact digits live.
+    if (domainMax !== undefined) return formatMoneyAxis(value, domainMax);
     const abs = Math.abs(value);
     if (abs === 0) return '$0';
     if (abs < 0.01) return '<$0.01';
@@ -260,6 +404,95 @@ export function formatTickValue(value: number, kind: 'money' | 'count' = 'count'
   }
   if (value === 0) return '0';
   return compactNumber(value);
+}
+
+/** What kind of axis a tick is being formatted for. */
+export type TickKind = 'money' | 'count' | 'tokens' | 'duration';
+
+/**
+ * Decimal places an axis over `[0, max]` needs for its labels to tell
+ * adjacent gridlines apart.
+ *
+ * The failure this prevents is a sub-cent money domain: `niceTicks(0, 0.004)`
+ * steps by `0.001`, and a formatter fixed at cents prints `<$0.01` four
+ * times beside four different gridlines. Money therefore derives its places
+ * from the domain — one guard digit past the place the (rough, four-to-a-
+ * domain) step itself occupies, so neighbouring ticks can never round
+ * together — clamped to `0..12`. Counts and token axes are integers (`0`);
+ * a duration axis shows whole milliseconds under a second and one decimal
+ * of a second up to a minute (`formatDurationAxis` carries its own
+ * precision; this is for callers formatting a raw axis generically). An
+ * unusable `max` falls back to the kind's everyday default (cents for
+ * money, integers otherwise) rather than throwing.
+ */
+export function tickDecimalsForMax(max: number, kind: TickKind = 'count'): number {
+  if (kind === 'count' || kind === 'tokens') return 0;
+  if (!Number.isFinite(max) || max <= 0) return kind === 'money' ? 2 : 0;
+  const absMax = Math.abs(max);
+  if (kind === 'duration') {
+    if (absMax < 1000) return 0;
+    return absMax < 60_000 ? 1 : 0;
+  }
+  const step = absMax / 4;
+  if (step >= 10) return 0;
+  if (step >= 1) return 1;
+  const places = Math.ceil(-Math.log10(step)) + 1;
+  return Math.min(12, Math.max(0, places));
+}
+
+/**
+ * A money axis tick that never repeats itself down an axis.
+ *
+ * `0` is `$0`. At or above a thousand the compact form takes over (`$2.5K`).
+ * Below that the tick is written with the decimals its domain needs
+ * (`tickDecimalsForMax(domainMax, 'money')`, trailing zeros trimmed), so a
+ * sub-cent domain reads `$0.001 / $0.002 / $0.003 / $0.004` instead of four
+ * identical `<$0.01` labels. The second argument is the axis **domain max**
+ * (not a decimals count); omit it for a lone tick, and this tick's own
+ * magnitude stands in as the domain. The `<$0.01` bound is deliberately
+ * absent here — it is a single-value answer, and on an axis it is the
+ * repetition bug above. Non-finite is `—`.
+ */
+export function formatMoneyAxis(value: number | null | undefined, domainMax?: number): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  const sign = value < 0 ? '-' : '';
+  const abs = Math.abs(value);
+  if (abs === 0) return '$0';
+  if (abs >= 1000) return `${sign}$${compactNumber(abs)}`;
+  const domain =
+    domainMax !== undefined && Number.isFinite(domainMax) && Math.abs(domainMax) > 0
+      ? Math.abs(domainMax)
+      : abs;
+  const places = tickDecimalsForMax(domain, 'money');
+  const text = abs.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: places,
+  });
+  // A tick too small for its domain's places would round to a false "$0";
+  // with the guard digit in `tickDecimalsForMax` this needs a domain vastly
+  // wider than the tick, but name the magnitude rather than asserting zero.
+  if (text.replace(/,/g, '') === '0') return `${sign}$${trimmedExponential(abs, false)}`;
+  return `${sign}$${text}`;
+}
+
+/**
+ * A duration axis tick: `250ms`, `1.2s`, `2s`, `1.5m`, `2h`.
+ *
+ * Latency axes must never go through `compactNumber`, which renders 1000 ms
+ * as `1K` — a label that reads as a count on an axis whose unit is time.
+ * Whole milliseconds under a second, one decimal of a second below a minute
+ * (trimmed: `2s`, not `2.0s`), then minutes, then hours. Non-finite is `—`.
+ */
+export function formatDurationAxis(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
+  const sign = ms < 0 ? '-' : '';
+  const roundedMs = Math.round(Math.abs(ms));
+  if (roundedMs < 1000) return `${sign}${roundedMs}ms`;
+  const seconds = roundedMs / 1000;
+  if (seconds < 60) return `${sign}${trimTrailingZeros(seconds.toFixed(1))}s`;
+  const minutes = seconds / 60;
+  if (minutes < 60) return `${sign}${trimTrailingZeros(minutes.toFixed(1))}m`;
+  return `${sign}${trimTrailingZeros((minutes / 60).toFixed(1))}h`;
 }
 
 /** `1.2 s`, `840 ms`, `2 m 05 s`. Latency is stored in milliseconds. */
@@ -285,8 +518,14 @@ export function formatDuration(ms: number | null | undefined): string {
 
 /** Requests-per-second, from a count and a window in seconds. */
 export function formatThroughput(count: number, windowSeconds: number): string {
+  // A non-finite (or negative) count used to sail through to the `<1/hr`
+  // bound — a false measurement presented as a floor. Unavailable is a dash.
+  if (!Number.isFinite(count) || count < 0) return '—';
   if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return '—';
   const perSecond = count / windowSeconds;
+  // An extreme count/window pair can overflow the division to Infinity,
+  // which `toFixed` would print literally as the rate.
+  if (!Number.isFinite(perSecond)) return '—';
   if (perSecond >= 1) return `${perSecond.toFixed(perSecond < 10 ? 1 : 0)}/s`;
   const perMinute = perSecond * 60;
   if (perMinute >= 1) return `${perMinute.toFixed(perMinute < 10 ? 1 : 0)}/min`;

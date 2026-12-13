@@ -126,7 +126,14 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   // paint is the right palette. The splash is still up while this is pending.
   // On web the children render at once and the preference lands afterwards.
   const [hydrated, setHydrated] = useState(preferenceSettled);
-  const [reduceMotion, setReduceMotion] = useState(false);
+  // Optimistically reduced until the OS answer lands, not the other way
+  // round: starting at false played one full chart draw-on / sheet slide on
+  // launch for exactly the users who enabled Reduce Motion to avoid it,
+  // before the async read flipped the provider. Starting at true costs a
+  // user without the setting one settle tick — their entrance animations
+  // begin once `isReduceMotionEnabled` resolves false below, and chart
+  // effects keyed on `reduceMotion` abort to their final state either way.
+  const [reduceMotion, setReduceMotion] = useState(true);
 
   useEffect(() => {
     let cancelled = false;

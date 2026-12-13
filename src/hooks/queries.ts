@@ -25,10 +25,10 @@
  *     value on a spend cap is worse than a brief stale row.
  */
 
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 
-import { ApiError, toApiError } from '../lib/api/errors';
+import { ApiError, shouldRetryApiError, toApiError } from '../lib/api/errors';
 import {
   addWorkspaceMembers,
   type AnalyticsQueryInput,
@@ -51,6 +51,8 @@ import {
   fetchActivity,
   fetchAnalyticsMeta,
   fetchApiKey,
+  fetchAllKeyAssignments,
+  fetchAllMemberAssignments,
   fetchApiKeys,
   fetchByokCredentials,
   fetchCredits,
@@ -103,13 +105,23 @@ import type {
   Workspace,
   WorkspaceBudget,
 } from '../lib/api/schemas';
+import { adaptRows, METRICS } from '../lib/analytics/rows';
+import { buildTimeSeries, type Series } from '../lib/analytics/series';
 import { buildProviderIconMap, type ProviderIconMap } from '../lib/catalog/vendorLogos';
-import { buildTimeRange, toApiTimestamp, type RangeKey, type TimeRange } from '../lib/format/dates';
+import {
+  buildTimeRange,
+  startOfUtcDay,
+  toApiTimestamp,
+  type RangeKey,
+  type TimeRange,
+} from '../lib/format/dates';
 import type { CredentialTier } from '../lib/storage/vault';
 import { useCredentialEpoch } from '../state/credential';
 import { queryKeys } from './queryKeys';
+import { useTabFocused } from './useTabWarm';
 
 export { queryKeys } from './queryKeys';
+export { useTabFocused };
 
 /**
  * Server state cadences. Spec §5.3: `refetchInterval` 30 s on Usage and on the
@@ -130,42 +142,23 @@ export const REFETCH_INTERVALS = {
 } as const;
 
 /**
- * Whether a failed query is worth replaying.
+ * Whether a failed query is worth replaying. **Kept for compatibility; the
+ * canonical predicate is `shouldRetryApiError` in `lib/api/errors.ts`**, and
+ * this now delegates to it so the two can never drift into opposite policies
+ * again (they did: the client retried 408 by status while this one blocked
+ * its `bad_request` kind outright).
  *
- * The root layout's client default answers this too, but it is a *default*: a
- * query that sets its own `retry` replaces the whole predicate, not just the
- * count. `useGeneration` set `retry: 1`, which replays everything — a 404 for a
- * generation id the account never had, a 403 because I/O logging was off, a 400
- * because the id was malformed — against a request whose answer cannot change.
- * So the predicate is stated once, here, and a query that opts into retrying
- * opts into *this* rather than into "everything".
- *
- * Replaying is not free: each replay is a request against a metered API, and a
- * 429 that arrived carrying `Retry-After` is the server naming a window the
- * inner client already promised not to replay inside.
+ * There are no per-query `retry` overrides left in this module. The client
+ * loop in `lib/api/client.ts` is the single retry owner (`API_MAX_ATTEMPTS`
+ * = 3 per logical query), and the QueryClient default retries only
+ * non-`ApiError` throws (`shouldRetryQuery` in `errors.ts`, configured in
+ * the root layout). A query that set its own `retry` used to replace that
+ * whole predicate — `useGeneration`'s old `retry: 1` replayed 404s, 403s,
+ * 400s and cancellations against answers that cannot change, on top of the
+ * client's own three attempts.
  */
 export function isWorthRetrying(error: unknown): boolean {
-  const apiError = error instanceof ApiError ? error : toApiError(error);
-  // A cancellation is a fact about this app's lifecycle, not a failure.
-  if (apiError.kind === 'cancelled') return false;
-  // The answer is a property of the credential, not of the moment.
-  if (apiError.kind === 'unauthorized') return false;
-  if (apiError.kind === 'forbidden' || apiError.kind === 'forbidden_management_key') return false;
-  if (apiError.kind === 'not_found') return false;
-  if (apiError.kind === 'insufficient_credits') return false;
-  // A refused request will be refused identically.
-  if (apiError.kind === 'bad_request' || apiError.kind === 'parse') return false;
-  // A rate limit the server has already told us to wait out.
-  if (apiError.kind === 'rate_limited' && apiError.retryAfterMs !== undefined) return false;
-  // A spent deadline is spent. The inner client already declined to replay a
-  // request whose per-attempt deadline ran out — replaying it here would put
-  // `timeoutMs` in front of the user once per attempt (20 s × 3 with backoff,
-  // so a stalled network reads as a minute of spinner), which is exactly what
-  // that decision exists to prevent. This predicate is the *only* place that
-  // knows it, because a query that sets its own `retry` replaces the root
-  // client's default rather than merging with it.
-  if (apiError.kind === 'timeout') return false;
-  return apiError.shouldAutoRetry;
+  return shouldRetryApiError(error);
 }
 
 /**
@@ -194,6 +187,9 @@ export function deleteIsConverged(error: unknown): boolean {
 /** `GET /api/v1/key`. Both tiers. Also the app's connection check. */
 export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
+  // Blurred mounted tabs issue zero periodic requests; returning to the tab
+  // refetches once if stale. Steady-state polling is the focused tab only.
+  const focused = useTabFocused();
   return useQuery<Awaited<ReturnType<typeof fetchKeyInfo>>, ApiError>({
     queryKey: queryKeys.keyInfo(tier, epoch),
     enabled,
@@ -203,7 +199,7 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
     // itself considers fresh, so the cadence the spec asked for and the cadence
     // the user experiences are not the same number.
     staleTime: REFETCH_INTERVALS.live,
-    refetchInterval: REFETCH_INTERVALS.live,
+    refetchInterval: focused ? REFETCH_INTERVALS.live : false,
     // Deliberately *not* refetched on focus, unlike every other account query.
     // The credential store already probes `/key` on every return to the
     // foreground and writes the answer under this key (`seedKeyInfo`), so a
@@ -225,13 +221,14 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
 /** `GET /api/v1/credits`. Management key only. */
 export function useCredits(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
+  const focused = useTabFocused();
   return useQuery<Awaited<ReturnType<typeof fetchCredits>>, ApiError>({
     queryKey: queryKeys.credits(tier, epoch),
     enabled: enabled && tier === 'management',
     queryFn: ({ signal }) => fetchCredits(signal),
     // At the interval, for the same reason as `/key` above.
     staleTime: REFETCH_INTERVALS.credits,
-    refetchInterval: REFETCH_INTERVALS.credits,
+    refetchInterval: focused ? REFETCH_INTERVALS.credits : false,
     refetchOnWindowFocus: true,
   });
 }
@@ -248,6 +245,84 @@ export function useAnalyticsMeta(tier: CredentialTier | null, enabled = true) {
     staleTime: 24 * 60 * 60 * 1000,
     gcTime: 7 * 24 * 60 * 60 * 1000,
   });
+}
+
+/* ------------------------------------------------------- rolling windows -- */
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+/**
+ * The start of the bucket containing `now` for a range: the top of the hour
+ * for `24h`, UTC midnight for the day/week ranges. This is the value a
+ * derived window is built from, so it is also the moment the window rolls.
+ */
+export function nowBucketStart(range: RangeKey, now: Date = new Date()): Date {
+  if (range === '24h') {
+    return new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours())
+    );
+  }
+  return startOfUtcDay(now);
+}
+
+/** Milliseconds from `now` until the next bucket boundary for `range`. */
+function msUntilNextBucket(range: RangeKey, now: Date): number {
+  const bucketStart = nowBucketStart(range, now).getTime();
+  const period = range === '24h' ? HOUR_MS : DAY_MS;
+  return bucketStart + period - now.getTime();
+}
+
+/**
+ * The current rolling-window bucket, ticking as the window rolls.
+ *
+ * Derived analytics windows used to be memoised on `[range]` alone, and
+ * `NativeTabs` keeps screens mounted for the whole session: after UTC
+ * midnight the "last 7 days" window still excluded the newest completed day
+ * and included one that should have aged out, while `refetchInterval`
+ * burned a request every 30s re-reading the frozen window. Now the bucket
+ * ticks hourly for `24h` and at UTC midnight for `7d`/`30d`/`90d`, and
+ * `useAnalytics` folds the bucket into its query key, so a roll is a new
+ * cache entry fetched exactly once — after which a completed window is
+ * immutable and does not poll (see `useAnalytics`).
+ *
+ * `enabled: false` (an explicit, caller-supplied window) leaves the bucket
+ * parked: no timer runs for a window this hook does not own.
+ */
+export function useNowBucket(range: RangeKey, enabled = true): Date {
+  const [bucket, setBucket] = useState<Date>(() => nowBucketStart(range));
+  const [previousRange, setPreviousRange] = useState(range);
+  const [wasEnabled, setWasEnabled] = useState(enabled);
+  // A range change — or re-enabling after a parked explicit window —
+  // re-buckets synchronously, before the commit, using the same render-phase
+  // adjustment `useTabWarm` uses for derived state. (The ticking timer below
+  // is the subscription; this only re-derives from its inputs.)
+  if (range !== previousRange || (enabled && !wasEnabled)) {
+    setPreviousRange(range);
+    setWasEnabled(enabled);
+    setBucket(nowBucketStart(range));
+  } else if (enabled !== wasEnabled) {
+    setWasEnabled(enabled);
+  }
+
+  useEffect(() => {
+    if (!enabled) return;
+    const period = range === '24h' ? HOUR_MS : DAY_MS;
+    let interval: ReturnType<typeof setInterval> | undefined;
+    const timer = setTimeout(
+      () => {
+        setBucket(nowBucketStart(range));
+        interval = setInterval(() => setBucket(nowBucketStart(range)), period);
+      },
+      msUntilNextBucket(range, new Date())
+    );
+    return () => {
+      clearTimeout(timer);
+      if (interval !== undefined) clearInterval(interval);
+    };
+  }, [range, enabled]);
+
+  return bucket;
 }
 
 export interface AnalyticsQueryOptions {
@@ -321,18 +396,18 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
     ...rest
   } = options;
   const epoch = useCredentialEpoch();
-  // One range object for both the request and the chart's bucket grid. If the
-  // two were built separately they would differ by the elapsed milliseconds on
-  // every range change, and the chart would plot a grid the query never asked
-  // for.
-  // Derived ranges are memoised on the selection. This is load-bearing, not
-  // an optimisation: the fingerprint below embeds the window's ISO
-  // timestamps, and `buildTimeRange` reads the clock. Building it inline
-  // would hand the query a *new cache key on every render*, which makes
-  // react-query treat every render as a cache miss and refetch forever. Every
-  // current call site passes a memoised `timeRange` — this closes the trap for
-  // the next one.
-  const derivedRange = useMemo(() => buildTimeRange(range), [range]);
+  const focused = useTabFocused();
+  // The derived window rolls with its bucket (hourly for 24h, UTC-daily for
+  // 7d/30d/90d — see `useNowBucket`). One range object serves both the
+  // request and the chart's bucket grid: built separately, the two would
+  // differ by elapsed milliseconds and the chart would plot a grid the query
+  // never asked for. Memoising on `[range, bucket]` is load-bearing, not an
+  // optimisation — the fingerprint embeds the window's ISO timestamps, and
+  // building the range inline would hand the query a new cache key on every
+  // render. An explicit window (a previous period, or a caller-built current
+  // window) is the caller's to roll; no bucket timer runs for it.
+  const bucket = useNowBucket(range, !explicitRange);
+  const derivedRange = useMemo(() => buildTimeRange(range, bucket), [range, bucket]);
   const timeRange = explicitRange ?? derivedRange;
   // Not memoised, deliberately. The inputs are caller-supplied arrays, so a
   // memo keyed on their identity would miss on every render anyway — wrapping
@@ -341,14 +416,35 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
   // around; the render path's real cost is the chart's SVG geometry, and that
   // is memoised where its inputs *are* stable (see the `chartTimestamps` /
   // `chartValues` memos on both analytics screens).
-  const fingerprint = analyticsFingerprint({ ...rest, timeRange: explicitRange });
+  //
+  // The effective window (not only an explicit one) is fingerprinted, and
+  // the bucket ISO below joins the key as well: either alone would suffice
+  // for derived windows today, but stating the roll in both places keeps a
+  // future fingerprint change from silently re-freezing windows at mount.
+  const fingerprint = analyticsFingerprint({ ...rest, timeRange });
   // Part of the query's identity, not just its body: a ranked request and a
   // bucketed one over identical metrics and dimensions are two different
   // requests, and sharing a cache entry would serve one shape for the other.
   const granularityKey = granular ? timeRange.granularity : 'none';
+  const bucketIso = (explicitRange?.start ?? bucket).toISOString();
+  // A previous-period window ends where the current one begins; it is
+  // complete and immutable, so it must never poll.
+  const isPreviousPeriod =
+    explicitRange !== undefined && explicitRange.end.getTime() <= derivedRange.start.getTime();
+  // Only a mutable current window polls: `24h` (end is `now`) and `90d`
+  // (end deliberately stays at `now`). Completed `7d`/`30d` windows end at
+  // UTC midnight and cannot change until the bucket rolls, at which point
+  // the new key fetches once — polling them every 30s re-read byte-identical
+  // rows for the life of the session.
+  const mayPoll = focused && !isPreviousPeriod && (range === '24h' || range === '90d');
 
-  return useQuery<{ rows: AnalyticsRow[]; truncated: boolean; rowCount: number }, ApiError>({
-    queryKey: queryKeys.analytics(tier, `${range}:${granularityKey}`, fingerprint, epoch),
+  return useQuery<{ rows: AnalyticsRow[]; truncated: boolean; rowCount: number | null }, ApiError>({
+    queryKey: queryKeys.analytics(
+      tier,
+      `${range}:${granularityKey}:${bucketIso}`,
+      fingerprint,
+      epoch
+    ),
     enabled: enabled && tier === 'management',
     placeholderData: (previous, previousQuery) =>
       keepSameAccountData(previous, previousQuery, tier ?? 'none', epoch),
@@ -377,9 +473,84 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
       };
     },
     staleTime: REFETCH_INTERVALS.live,
-    refetchInterval: REFETCH_INTERVALS.live,
+    refetchInterval: mayPoll ? REFETCH_INTERVALS.live : false,
+    // Timestamp/bucket-keyed entries accumulate on every range toggle or
+    // roll; five minutes is safely above the 30s staleTime and the
+    // placeholder's needs, without retaining dead row sets for half an hour.
+    // Public catalog and meta queries keep their deliberate long gcTimes.
+    gcTime: 5 * 60_000,
     refetchOnWindowFocus: true,
   });
+}
+
+/* ------------------------------------------------------- overview bundle -- */
+
+/**
+ * The metrics the Overview tab's stat tiles read, named exactly as
+ * `/analytics/query` names them (see the Overview screen for why `cost` is
+ * never asked for). `total_usage` leads because the chart series is derived
+ * from the same response's `total_usage` column.
+ */
+export const OVERVIEW_STAT_METRICS: readonly string[] = [
+  METRICS.totalUsage,
+  METRICS.requestCount,
+  METRICS.tokensPrompt,
+  METRICS.tokensCompletion,
+  METRICS.reasoningTokens,
+];
+
+/** `adaptRows` renames `total_usage` onto `cost`; the series reads that name. */
+const OVERVIEW_COST_COLUMN = 'cost';
+
+export interface OverviewAnalyticsData {
+  rows: AnalyticsRow[];
+  truncated: boolean;
+  rowCount: number | null;
+  /** Rows after `adaptRows` — the shape the summary/ranking helpers read. */
+  adaptedRows: AnalyticsRow[];
+  /** Dense chart series built from this same response's spend column. */
+  series: Series;
+  /** The exact window the query ran over, so chart grid and request agree. */
+  timeRange: TimeRange;
+}
+
+/**
+ * Overview's current-period analytics in **one** request.
+ *
+ * The tab used to fire two overlapping calls per poll — a series query for
+ * `[total_usage]` and a stats query for `OVERVIEW_STAT_METRICS` (which
+ * includes `total_usage` first) over the identical window — paying a second
+ * request, zod parse and `adaptRows` pass every 30s for a subset of rows it
+ * already held. This hook issues the single stats call and derives the
+ * chart series from its `total_usage` column via `buildTimeSeries`, exactly
+ * as the Usage tab already merged its metrics. One query state drives both
+ * sections: a failed first load is one error, retained data stays under a
+ * stale note (see `keepSameAccountData`).
+ */
+export function useOverviewAnalytics(tier: CredentialTier | null, range: RangeKey, enabled = true) {
+  const bucket = useNowBucket(range, enabled);
+  const timeRange = useMemo(() => buildTimeRange(range, bucket), [range, bucket]);
+  const query = useAnalytics({
+    tier,
+    range,
+    timeRange,
+    metrics: [...OVERVIEW_STAT_METRICS],
+    enabled,
+  });
+  const data = useMemo<OverviewAnalyticsData | undefined>(() => {
+    if (!query.data) return undefined;
+    const adaptedRows = adaptRows(query.data.rows);
+    return {
+      ...query.data,
+      adaptedRows,
+      series: buildTimeSeries(adaptedRows, {
+        valueColumn: OVERVIEW_COST_COLUMN,
+        range: timeRange,
+      }),
+      timeRange,
+    };
+  }, [query.data, timeRange]);
+  return { ...query, data, timeRange };
 }
 
 /**
@@ -395,6 +566,12 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
  * the cache clear on a swap does not reach an observer's last result. The
  * previous query's key is compared on tier and epoch, so a window change keeps
  * its data and an account change starts from nothing.
+ *
+ * Contract for consumers: while `isPlaceholderData`, labels may already name
+ * the new window while numbers still show the old one — screens dim the
+ * chart, caption the staleness, and gate every error branch on
+ * `data === undefined`, so a failed refetch with retained data stays visible
+ * under a stale freshness note instead of swapping to a full-screen error.
  */
 export function keepSameAccountData<T>(
   previous: T | undefined,
@@ -416,6 +593,9 @@ export function useActivity(tier: CredentialTier | null, enabled = true) {
     enabled: enabled && tier === 'management',
     queryFn: ({ signal }) => fetchActivity({}, signal),
     staleTime: 5 * 60_000,
+    // Explicit focus policy: a mounted tab returning from background refetches
+    // once stale instead of showing hours-old data until a manual pull.
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -431,6 +611,12 @@ export function useModels(
     queryFn: ({ signal }) => fetchModels(signal),
     staleTime: 60 * 60_000,
     gcTime: 24 * 60 * 60_000,
+    // The catalog is hundreds of rows; structural sharing deep-compares it on
+    // every refetch for no visible gain, and the persisted-cache layer defers
+    // this query's stringify off the commit frame (`meta.persist: 'deferred'`,
+    // honoured by `lib/storage/queryCache.ts`).
+    structuralSharing: false,
+    meta: { persist: 'deferred' },
   });
 }
 
@@ -448,7 +634,9 @@ export function useProviderIcons(): ProviderIconMap {
     select: (providers) => buildProviderIconMap(providers ?? []),
     staleTime: 24 * 60 * 60_000,
     gcTime: 7 * 24 * 60 * 60_000,
-    retry: false,
+    // No `retry` override: the shared client/QueryClient policy applies. A
+    // failed icon read still yields the empty map above — the error never
+    // reaches a screen either way.
   });
   return query.data ?? EMPTY_ICONS;
 }
@@ -513,14 +701,13 @@ export function useGeneration(id: string | null) {
     enabled: Boolean(id),
     queryFn: ({ signal }) => fetchGeneration(id as string, signal),
     staleTime: 10 * 60_000,
-    // One retry is still worth it here — a generation id is immutable once
-    // written, but a freshly-issued one can be briefly unavailable — but only
-    // for a failure a retry could actually fix. The old `retry: 1` was a
-    // *count*, and a count replaces the client's predicate wholesale, so it
-    // replayed 404s ("this id is not on your account"), 403s (I/O logging was
-    // off), 400s and cancellations too. Each of those is a request against a
-    // metered API whose answer cannot have changed.
-    retry: (failureCount, error) => failureCount < 1 && isWorthRetrying(error),
+    refetchOnWindowFocus: true,
+    // No `retry` override. This hook used to carry `retry: 1` gated on a
+    // local predicate — a count that replaced the shared policy wholesale
+    // and replayed the client's attempts on top of its own. The client loop
+    // is the single retry owner now; a freshly-issued generation id that is
+    // briefly unavailable is covered by its bounded attempts, and a 404/403
+    // answer (not on this account / I/O logging off) is final at that layer.
   });
 }
 
@@ -531,9 +718,12 @@ export function useGenerationContent(id: string | null) {
     enabled: Boolean(id),
     queryFn: ({ signal }) => fetchGenerationContent(id as string, signal),
     staleTime: 10 * 60_000,
-    // Content is only stored when I/O logging was on at generation time, so a
-    // 404/403 is an expected outcome and must not be retried.
-    retry: false,
+    // Large, id-keyed payloads: retain for minutes, not the global half hour
+    // (see `useAnalytics`). No `retry` override — content is only stored when
+    // I/O logging was on, so a 404/403 is an expected outcome, and the shared
+    // policy retries no `ApiError` at the query layer in any case.
+    gcTime: 5 * 60_000,
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -541,6 +731,7 @@ export function useGenerationContent(id: string | null) {
 
 export function useApiKeys(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
+  const focused = useTabFocused();
   return useQuery<ApiKeyRecord[], ApiError>({
     queryKey: queryKeys.apiKeys(tier, epoch),
     enabled: enabled && tier === 'management',
@@ -551,8 +742,8 @@ export function useApiKeys(tier: CredentialTier | null, enabled = true) {
     // Spec §5.3's 5-minute cadence on the key list, which had a constant named
     // for it and no caller: without an interval a keys screen left open never
     // re-reads, so a key created or disabled from another device stays invisible
-    // for as long as the tab is up.
-    refetchInterval: REFETCH_INTERVALS.keyList,
+    // for as long as the tab is up. Focused tab only, like every interval here.
+    refetchInterval: focused ? REFETCH_INTERVALS.keyList : false,
     refetchOnWindowFocus: true,
   });
 }
@@ -574,6 +765,7 @@ export function useApiKey(hash: string | null, tier: CredentialTier | null, enab
     enabled: enabled && tier === 'management' && Boolean(hash),
     queryFn: ({ signal }) => fetchApiKey(hash as string, signal),
     staleTime: 30_000,
+    refetchOnWindowFocus: true,
     // The update mutation invalidates this key beside the list, so an edit made
     // here is visible here. No cadence of its own: the list beside it is what
     // re-reads on a timer.
@@ -687,6 +879,52 @@ export function useDeleteApiKey(tier: CredentialTier | null) {
   });
 }
 
+/* ------------------------------------------------- list totals (additive) -- */
+
+/**
+ * A list result that also carries the server-reported total.
+ *
+ * Threaded additively: `data` stays the array existing screens already read
+ * (`.length`, `.map`, `.filter` unchanged), and `totalCount` rides beside it
+ * — on the array itself (`query.data.totalCount`) and on the hook result
+ * (`query.totalCount`) — so a screen can tell "the whole roster" from "one
+ * page of it" without any existing call site changing shape. `null` means
+ * the total is unknown (the response did not report one); a screen must
+ * never present `data.length` as a total in that case.
+ */
+export type ListWithTotal<T> = T[] & { totalCount: number | null };
+
+/** Attaches the server total to a fetched page without mutating the source array. */
+export function withTotal<T>(rows: readonly T[], totalCount: number | null): ListWithTotal<T> {
+  return Object.assign([...rows], { totalCount });
+}
+
+/**
+ * Normalises a list fetch result to `{data, totalCount}`.
+ *
+ * Accepts both the current object shape (`{data, totalCount}` from the API
+ * layer) and a bare array (the members/workspaces fetches before their
+ * totals were threaded through, and the shape screen-test mocks return). An
+ * array's total is its own length — those routes return the full list — but
+ * an object form with an explicit total always wins, including when the
+ * total exceeds the page held.
+ */
+export function normalizeListResponse<T>(raw: unknown): { data: T[]; totalCount: number | null } {
+  if (Array.isArray(raw)) {
+    return { data: raw as T[], totalCount: raw.length };
+  }
+  if (typeof raw === 'object' && raw !== null) {
+    const record = raw as Record<string, unknown>;
+    const data = Array.isArray(record.data) ? (record.data as T[]) : [];
+    const total = record.totalCount ?? record.total_count;
+    return {
+      data,
+      totalCount: typeof total === 'number' && Number.isFinite(total) ? total : null,
+    };
+  }
+  return { data: [], totalCount: null };
+}
+
 /* ----------------------------------------------------------------- byok -- */
 
 export function useByokCredentials(tier: CredentialTier | null, enabled = true) {
@@ -694,12 +932,17 @@ export function useByokCredentials(tier: CredentialTier | null, enabled = true) 
   // produce byte-identical cache keys, so without it a key swap would serve
   // the previous account's upstream provider credentials with no network call.
   const epoch = useCredentialEpoch();
-  return useQuery<{ data: ByokCredential[]; totalCount: number }, ApiError>({
+  const query = useQuery<{ data: ByokCredential[]; totalCount: number | null }, ApiError>({
     queryKey: ['byok', tier ?? 'none', epoch],
     enabled: enabled && tier === 'management',
-    queryFn: ({ signal }) => fetchByokCredentials({}, signal),
+    queryFn: async ({ signal }) =>
+      normalizeListResponse<ByokCredential>(await fetchByokCredentials({}, signal)),
     staleTime: 60_000,
+    refetchOnWindowFocus: true,
   });
+  // `totalCount` also rides on the hook result, beside `data`, so every
+  // total-threading hook reads the same way (`query.totalCount`).
+  return { ...query, totalCount: query.data?.totalCount ?? null };
 }
 
 export function useCreateByokCredential(tier: CredentialTier | null) {
@@ -722,7 +965,7 @@ export function useUpdateByokCredential(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
   const listKey = ['byok', tier ?? 'none', epoch] as const;
-  type ByokList = { data: ByokCredential[]; totalCount: number };
+  type ByokList = { data: ByokCredential[]; totalCount: number | null };
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: ByokUpdateInput }) =>
       updateByokCredential(id, input),
@@ -778,27 +1021,35 @@ export function useDeleteByokCredential(tier: CredentialTier | null) {
  * person's email address appears, so the screen that consumes this is careful
  * about saying where the list came from.
  *
- * `fetchOrganizationMembers` narrows the response to the array, so the
- * `total_count` the schema also accepts is not reachable from here. The
- * consuming screen therefore labels its count as *what the API returned*
- * rather than a total, so a paged response can never be presented as the
- * complete roster. Lifting the field through the endpoint function is a
- * one-line change in the API layer; it is not made here because that file is
- * the API layer's contract, not a consumer's. The route *is* offset/limit
+ * The server-reported `total_count` is threaded through additively (see
+ * `ListWithTotal`): `data` remains the array screens already read, and the
+ * total rides on it and on the hook result, so a consumer can label counts
+ * "of those shown" when the page held is short of the total — and must not
+ * assert a total at all when it is `null`. The route *is* offset/limit
  * paged, so the distinction is real rather than defensive.
  */
 export function useOrganizationMembers(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
-  return useQuery<OrganizationMember[], ApiError>({
+  const query = useQuery<{ data: OrganizationMember[]; totalCount: number | null }, ApiError>({
     // Credential-scoped, and more sharply than most: two Management keys for
     // two organizations produce byte-identical keys, so without the epoch a
     // key swap would serve the previous organization's roster — other people's
     // email addresses — with no network call at all.
     queryKey: queryKeys.organizationMembers(tier, epoch),
     enabled: enabled && tier === 'management',
-    queryFn: ({ signal }) => fetchOrganizationMembers(signal),
+    queryFn: async ({ signal }) =>
+      normalizeListResponse<OrganizationMember>(await fetchOrganizationMembers(signal)),
     staleTime: 5 * 60_000,
+    refetchOnWindowFocus: true,
+    // Structural sharing would rebuild the array and drop the attached
+    // total; this roster is small, so the plain result is kept as fetched.
+    structuralSharing: false,
   });
+  const data = useMemo(
+    () => (query.data ? withTotal(query.data.data, query.data.totalCount) : undefined),
+    [query.data]
+  );
+  return { ...query, data, totalCount: query.data?.totalCount ?? null };
 }
 
 /* ----------------------------------------------------------- workspaces -- */
@@ -807,12 +1058,21 @@ export function useWorkspaces(tier: CredentialTier | null, enabled = true) {
   // Same reason as useByokCredentials: workspaces belong to an account, and two
   // management keys for two accounts collide on the tier alone.
   const epoch = useCredentialEpoch();
-  return useQuery<Workspace[], ApiError>({
+  const query = useQuery<{ data: Workspace[]; totalCount: number | null }, ApiError>({
     queryKey: ['workspaces', tier ?? 'none', epoch],
     enabled: enabled && tier === 'management',
-    queryFn: ({ signal }) => fetchWorkspaces(signal),
+    queryFn: async ({ signal }) => normalizeListResponse<Workspace>(await fetchWorkspaces(signal)),
     staleTime: 5 * 60_000,
+    refetchOnWindowFocus: true,
+    // As `useOrganizationMembers`: keep the fetched page (and its attached
+    // total) exactly as returned rather than a structurally-shared rebuild.
+    structuralSharing: false,
   });
+  const data = useMemo(
+    () => (query.data ? withTotal(query.data.data, query.data.totalCount) : undefined),
+    [query.data]
+  );
+  return { ...query, data, totalCount: query.data?.totalCount ?? null };
 }
 
 export function useWorkspaceBudgets(tier: CredentialTier | null, workspaceId: string | null) {
@@ -822,6 +1082,7 @@ export function useWorkspaceBudgets(tier: CredentialTier | null, workspaceId: st
     enabled: Boolean(workspaceId) && tier === 'management',
     queryFn: ({ signal }) => fetchWorkspaceBudgets(workspaceId as string, signal),
     staleTime: 60_000,
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -872,11 +1133,72 @@ export function useDeleteWorkspaceBudget(tier: CredentialTier | null) {
  */
 export function useGuardrails(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
-  return useQuery<{ data: Guardrail[]; totalCount: number }, ApiError>({
+  return useQuery<{ data: Guardrail[]; totalCount: number | null }, ApiError>({
     queryKey: queryKeys.guardrails(tier, epoch),
     enabled: enabled && tier === 'management',
     queryFn: ({ signal }) => fetchGuardrails({}, signal),
     staleTime: 60_000,
+    refetchOnWindowFocus: true,
+  });
+}
+
+/** Assignment counts for one guardrail, from the bulk assignment lists. */
+export interface GuardrailAssignmentCount {
+  keyCount: number;
+  memberCount: number;
+}
+
+/** Every guardrail's assignment counts, plus the account-wide row totals. */
+export interface GuardrailAssignmentCounts {
+  byGuardrailId: Record<string, GuardrailAssignmentCount>;
+  keyCount: number;
+  memberCount: number;
+}
+
+/**
+ * Groups bulk assignment rows by `guardrail_id`. Rows with no guardrail id
+ * (an optimistic row the server has not echoed yet) count toward the totals
+ * but belong to no guardrail, so they are not attributed to one.
+ */
+export function countGuardrailAssignments(
+  keyRows: readonly KeyAssignment[],
+  memberRows: readonly MemberAssignment[]
+): GuardrailAssignmentCounts {
+  const byGuardrailId: Record<string, GuardrailAssignmentCount> = {};
+  const bump = (id: string | null | undefined, field: 'keyCount' | 'memberCount') => {
+    if (!id) return;
+    const entry = (byGuardrailId[id] ??= { keyCount: 0, memberCount: 0 });
+    entry[field] += 1;
+  };
+  for (const row of keyRows) bump(row.guardrail_id, 'keyCount');
+  for (const row of memberRows) bump(row.guardrail_id, 'memberCount');
+  return { byGuardrailId, keyCount: keyRows.length, memberCount: memberRows.length };
+}
+
+/**
+ * How many keys and members each guardrail governs, in one bulk read.
+ *
+ * The guardrail cards used to fire both per-guardrail assignment queries for
+ * every card on mount just to print a count. This hook makes the two
+ * account-wide `fetchAll*Assignments` calls once and groups them here; the
+ * per-guardrail detail (`useGuardrailAssignments`) is then fetched only for
+ * the card actually expanded. Counts are keyed by guardrail id; a guardrail
+ * with no entry governs nothing.
+ */
+export function useGuardrailAssignmentCounts(tier: CredentialTier | null, enabled = true) {
+  const epoch = useCredentialEpoch();
+  return useQuery<GuardrailAssignmentCounts, ApiError>({
+    queryKey: queryKeys.guardrailAssignmentCounts(tier, epoch),
+    enabled: enabled && tier === 'management',
+    queryFn: async ({ signal }) => {
+      const [keys, members] = await Promise.all([
+        fetchAllKeyAssignments({}, signal),
+        fetchAllMemberAssignments({}, signal),
+      ]);
+      return countGuardrailAssignments(keys.data ?? [], members.data ?? []);
+    },
+    staleTime: 60_000,
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -887,6 +1209,10 @@ export function useGuardrails(tier: CredentialTier | null, enabled = true) {
  * *different policy* from one that governs every key, so a list showing only
  * the policy without saying what it applies to would read as "active for
  * everything" when it is in fact active for nothing.
+ *
+ * Pass `enabled: false` for a collapsed card: no assignment request fires
+ * until the card is expanded (its count comes from
+ * `useGuardrailAssignmentCounts` meanwhile). Defaults to enabled, as before.
  */
 export function useGuardrailAssignments(
   tier: CredentialTier | null,
@@ -897,17 +1223,19 @@ export function useGuardrailAssignments(
   const id = guardrailId ?? '';
   const active = enabled && tier === 'management' && Boolean(guardrailId);
   return {
-    keys: useQuery<{ data: KeyAssignment[]; totalCount: number }, ApiError>({
+    keys: useQuery<{ data: KeyAssignment[]; totalCount: number | null }, ApiError>({
       queryKey: queryKeys.guardrailAssignments(tier, id, epoch),
       enabled: active,
       queryFn: ({ signal }) => fetchGuardrailKeyAssignments(guardrailId as string, {}, signal),
       staleTime: 60_000,
+      refetchOnWindowFocus: true,
     }),
-    members: useQuery<{ data: MemberAssignment[]; totalCount: number }, ApiError>({
+    members: useQuery<{ data: MemberAssignment[]; totalCount: number | null }, ApiError>({
       queryKey: [...queryKeys.guardrailAssignments(tier, id, epoch), 'members'],
       enabled: active,
       queryFn: ({ signal }) => fetchGuardrailMemberAssignments(guardrailId as string, {}, signal),
       staleTime: 60_000,
+      refetchOnWindowFocus: true,
     }),
   };
 }
@@ -933,7 +1261,7 @@ export function useUpdateGuardrail(tier: CredentialTier | null) {
     onSuccess: (updated, { id }) => {
       // The response is the record: the list shows the edit now, and the
       // invalidation below only confirms it.
-      client.setQueryData<{ data: Guardrail[]; totalCount: number }>(listKey, (list) =>
+      client.setQueryData<{ data: Guardrail[]; totalCount: number | null }>(listKey, (list) =>
         list ? { ...list, data: list.data.map((row) => (row.id === id ? updated : row)) } : list
       );
       void client.invalidateQueries({ queryKey: listKey });
@@ -1009,7 +1337,8 @@ interface AssignmentInput {
 }
 
 type AssignmentList =
-  { data: KeyAssignment[]; totalCount: number } | { data: MemberAssignment[]; totalCount: number };
+  | { data: KeyAssignment[]; totalCount: number | null }
+  | { data: MemberAssignment[]; totalCount: number | null };
 
 interface AssignmentOptimistic {
   kind: 'keys' | 'members';
@@ -1023,6 +1352,15 @@ const nullAssignmentFields = {
   created_at: null,
 };
 
+/**
+ * Optimistic total shift. An unknown (`null`) total stays unknown — the
+ * settled refetch supplies the server's word — rather than being asserted
+ * from the page held.
+ */
+function shiftTotal(list: AssignmentList, delta: number): number | null {
+  return list.totalCount === null ? null : Math.max(0, list.totalCount + delta);
+}
+
 function addKeys(list: AssignmentList, ids: string[]): AssignmentList {
   const rows = list.data as KeyAssignment[];
   const missing = ids.filter((id) => !rows.some((row) => row.key_hash === id));
@@ -1032,13 +1370,13 @@ function addKeys(list: AssignmentList, ids: string[]): AssignmentList {
     key_name: null,
     key_label: null,
   }));
-  return { data: [...rows, ...added], totalCount: list.totalCount + added.length };
+  return { data: [...rows, ...added], totalCount: shiftTotal(list, added.length) };
 }
 
 function removeKeys(list: AssignmentList, ids: string[]): AssignmentList {
   const rows = list.data as KeyAssignment[];
   const kept = rows.filter((row) => !ids.includes(row.key_hash));
-  return { data: kept, totalCount: Math.max(0, list.totalCount - (rows.length - kept.length)) };
+  return { data: kept, totalCount: shiftTotal(list, -(rows.length - kept.length)) };
 }
 
 function addMembers(list: AssignmentList, ids: string[]): AssignmentList {
@@ -1049,13 +1387,13 @@ function addMembers(list: AssignmentList, ids: string[]): AssignmentList {
     user_id,
     organization_id: null,
   }));
-  return { data: [...rows, ...added], totalCount: list.totalCount + added.length };
+  return { data: [...rows, ...added], totalCount: shiftTotal(list, added.length) };
 }
 
 function removeMembers(list: AssignmentList, ids: string[]): AssignmentList {
   const rows = list.data as MemberAssignment[];
   const kept = rows.filter((row) => !ids.includes(row.user_id));
-  return { data: kept, totalCount: Math.max(0, list.totalCount - (rows.length - kept.length)) };
+  return { data: kept, totalCount: shiftTotal(list, -(rows.length - kept.length)) };
 }
 
 export function useAssignKeys(tier: CredentialTier | null) {
@@ -1157,6 +1495,7 @@ export function useWorkspaceMembers(
     enabled: enabled && tier === 'management' && Boolean(workspaceId),
     queryFn: ({ signal }) => fetchWorkspaceMembers(workspaceId as string, {}, signal),
     staleTime: 60_000,
+    refetchOnWindowFocus: true,
   });
 }
 

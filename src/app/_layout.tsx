@@ -34,7 +34,7 @@ import { AppState, Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { ApiError, toApiError } from '../lib/api/errors';
+import { isApiError } from '../lib/api/errors';
 import { persistPublicQueryCache, restorePublicQueryCache } from '../lib/storage/queryCache';
 import { primeVault } from '../lib/storage/vault';
 import { useAppVisibilityStore } from '../state/appVisibility';
@@ -83,11 +83,22 @@ if (Platform.OS !== 'web') {
 /**
  * Everything the first frame needs from disk, started at import so it runs
  * while the bundle initialises: the theme preference (so the first frame is
- * the right palette) and the stored public catalog (so the Models tab has
- * rows before the network answers). Neither is account data. Bounded, so a
- * storage layer that hangs can delay the first frame by at most this long.
+ * the right palette). Neither is account data. Bounded, so a storage layer
+ * that hangs can delay the first frame by at most this long.
+ *
+ * The stored public catalog is deliberately *not* in this gate: it is a
+ * megabyte-scale parse the first tab (Overview) never reads, and gating
+ * first paint on it cost tens-to-hundreds of milliseconds on low-end Android
+ * for rows the Models tab would not show for seconds. It restores
+ * fire-and-forget against the soft deadline below and hydrates underneath
+ * the first frame instead.
  */
 const BOOT_DEADLINE_MS = 1_500;
+
+/** How long catalog restore may run before the boot race simply stops
+ * waiting for it. The restore itself is never cancelled — it lands whenever
+ * the read finishes, raced only against this soft deadline. */
+const RESTORE_SOFT_DEADLINE_MS = 250;
 
 // The keychain read, started now rather than from the credential store's
 // effect, which runs only after the first full render. See `primeVault`.
@@ -99,30 +110,14 @@ function createQueryClient(): QueryClient {
       queries: {
         staleTime: 60_000,
         gcTime: 30 * 60_000,
-        retry: (failureCount, error) => {
-          const apiError = error instanceof ApiError ? error : toApiError(error);
-          // 401/403/404 will not fix themselves and retrying them burns the
-          // user's rate limit for a guaranteed identical answer.
-          if (apiError.kind === 'unauthorized') return false;
-          if (apiError.kind === 'forbidden_management_key') return false;
-          if (apiError.kind === 'forbidden') return false;
-          if (apiError.kind === 'not_found') return false;
-          if (apiError.kind === 'parse') return false;
-          // A cancellation is not a failure to retry, at all, ever.
-          if (apiError.kind === 'cancelled') return false;
-          // A deadline that ran out was already spent. The inner client refuses
-          // to replay a timeout — replaying it here puts another `timeoutMs` in
-          // front of the user, so a stalled network reads as a minute of
-          // spinner instead of one honest deadline and a retry button.
-          if (apiError.kind === 'timeout') return false;
-          // …and neither is a rate limit the server has already told us to
-          // wait out. The inner client decided not to replay inside the named
-          // window; replaying it one layer up would recreate exactly the
-          // request storm that decision exists to prevent, and would do it
-          // across the whole burst of parallel analytics queries at once.
-          if (apiError.kind === 'rate_limited' && apiError.retryAfterMs !== undefined) return false;
-          return failureCount < 2;
-        },
+        // The API client is the single retry owner for `ApiError`s (its own
+        // 3-attempt budget, behind its retry taxonomy in `lib/api/errors`).
+        // Retrying an `ApiError` here as well multiplied every logical query
+        // into up to 9 requests — 3 client attempts × 3 query attempts —
+        // including replays of timeouts and named rate-limit waits the
+        // client had deliberately refused. This layer therefore retries only
+        // failures that never became an `ApiError`, and only twice.
+        retry: (count, err) => !isApiError(err) && count < 2,
         refetchOnWindowFocus: false,
         refetchOnReconnect: true,
       },
@@ -191,16 +186,32 @@ function RootNavigator() {
   );
 }
 
-/** Refetches the active credential when the app returns to the foreground. */
+/**
+ * Foreground housekeeping when the app returns to the foreground:
+ *
+ *  - the credential is re-verified on the *foreground* path, so a key
+ *    verified seconds ago (a shade peek, an app-switcher round trip) is
+ *    covered by the store's recency guard instead of a fresh probe;
+ *  - account queries refetch through React Query's focus manager, wired to
+ *    `AppState` at module scope above — queries opt in per-hook with
+ *    `refetchOnWindowFocus`, and the public catalog, which never opts in,
+ *    is excluded from the forced refetch;
+ *  - app-visibility hydration retries, if its first read failed and left
+ *    the store un-hydrated (a successful read makes this a no-op).
+ */
 function useForegroundVerification(): null {
   const verify = useCredentialStore((s) => s.verify);
+  const hydrateAppVisibility = useAppVisibilityStore((s) => s.hydrate);
   useEffect(() => {
     if (Platform.OS === 'web') return;
     const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') void verify();
+      if (state === 'active') {
+        void verify({ source: 'foreground' });
+        void hydrateAppVisibility();
+      }
     });
     return () => sub.remove();
-  }, [verify]);
+  }, [verify, hydrateAppVisibility]);
   return null;
 }
 
@@ -223,20 +234,31 @@ export default function RootLayout() {
   // the very launch where it matters most.
   setQueryClient(queryClient);
 
-  // The boot gate. Nothing renders until the two disk reads above have
-  // answered (or the deadline has passed); the splash is still up, so the
-  // user sees the launch screen for the few milliseconds this takes instead of
-  // a light-palette frame repainting dark or a catalog skeleton repainting
-  // with rows. On web the reads are no-ops and this resolves at once.
+  // Fire-and-forget catalog restore, started on mount and raced against a
+  // short soft deadline. It is never awaited by the boot gate: the restore
+  // promise keeps running after the race settles and hydrates the catalog
+  // underneath the first frame, well before the Models tab is warm.
+  useEffect(() => {
+    const softDeadline = new Promise<void>((resolve) =>
+      setTimeout(resolve, RESTORE_SOFT_DEADLINE_MS)
+    );
+    void Promise.race([restorePublicQueryCache(queryClient), softDeadline]).catch(() => {
+      // `restorePublicQueryCache` never rejects by contract; this only keeps
+      // a future regression there from becoming an unhandled rejection.
+    });
+  }, [queryClient]);
+
+  // The boot gate. Nothing renders until the theme preference has answered
+  // (or the deadline has passed); the splash is still up, so the user sees
+  // the launch screen for the few milliseconds this takes instead of a
+  // light-palette frame repainting dark. The catalog restore above is not
+  // part of this gate. On web the read is a no-op and this resolves at once.
   const [booted, setBooted] = useState(Platform.OS === 'web');
   useEffect(() => {
     if (booted) return;
     let cancelled = false;
     const deadline = new Promise<void>((resolve) => setTimeout(resolve, BOOT_DEADLINE_MS));
-    void Promise.race([
-      Promise.all([themePreferenceReady, restorePublicQueryCache(queryClient)]),
-      deadline,
-    ]).finally(() => {
+    void Promise.race([themePreferenceReady, deadline]).finally(() => {
       if (!cancelled) setBooted(true);
     });
     return () => {

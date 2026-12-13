@@ -588,15 +588,22 @@ export async function fetchZdrEndpoints(signal?: AbortSignal): Promise<ZdrEndpoi
   return res.data;
 }
 
-/** `GET /api/v1/organization/members` — **Management key required.** */
+/**
+ * `GET /api/v1/organization/members` — **Management key required.**
+ *
+ * Returns `{ data, totalCount }` (`totalCount` null when the route does not
+ * report one) so a truncated page is distinguishable from a complete
+ * roster: returning the bare array made page-size counts read as roster
+ * statistics.
+ */
 export async function fetchOrganizationMembers(
   signal?: AbortSignal
-): Promise<OrganizationMember[]> {
+): Promise<{ data: OrganizationMember[]; totalCount: number | null }> {
   const res = await requestTyped(
     { path: '/organization/members', signal },
     organizationMemberListSchema
   );
-  return res.data;
+  return { data: res.data, totalCount: res.total_count };
 }
 
 /* ------------------------------------------------------------------ byok -- */
@@ -610,7 +617,7 @@ export async function fetchOrganizationMembers(
 export async function fetchByokCredentials(
   params: { offset?: number; limit?: number; workspaceId?: string; provider?: string } = {},
   signal?: AbortSignal
-): Promise<{ data: ByokCredential[]; totalCount: number }> {
+): Promise<{ data: ByokCredential[]; totalCount: number | null }> {
   const res = await requestTyped(
     {
       path: '/byok',
@@ -733,10 +740,18 @@ function workspaceWriteBody(input: WorkspaceWriteFields): Record<string, unknown
   return body;
 }
 
-/** `GET /api/v1/workspaces` — **Management key required.** */
-export async function fetchWorkspaces(signal?: AbortSignal): Promise<Workspace[]> {
+/**
+ * `GET /api/v1/workspaces` — **Management key required.**
+ *
+ * Returns `{ data, totalCount }` (`totalCount` null when unreported) for the
+ * same reason as `fetchOrganizationMembers`: the bare array could not say
+ * whether the workspace list was complete.
+ */
+export async function fetchWorkspaces(
+  signal?: AbortSignal
+): Promise<{ data: Workspace[]; totalCount: number | null }> {
   const res = await requestTyped({ path: '/workspaces', signal }, workspaceListSchema);
-  return res.data ?? [];
+  return { data: res.data ?? [], totalCount: res.total_count };
 }
 
 /**
@@ -998,7 +1013,7 @@ export async function fetchWorkspaceMembers(
 export async function fetchGuardrails(
   params: { offset?: number; limit?: number; workspaceId?: string } = {},
   signal?: AbortSignal
-): Promise<{ data: Guardrail[]; totalCount: number }> {
+): Promise<{ data: Guardrail[]; totalCount: number | null }> {
   const res = await requestTyped(
     {
       path: '/guardrails',
@@ -1028,6 +1043,22 @@ export async function fetchGuardrail(id: string, signal?: AbortSignal): Promise<
  * set, so one field type covers both; `name` is required on create and
  * optional on update, which the two input types express rather than a
  * nullable `name`.
+ *
+ * **Editable in this app vs web-only (for the guardrail editor):** the app
+ * edits the name/description, the spend cap (`limit_usd`/`reset_interval`),
+ * `include_byok_in_budgets`, and the zero-data-retention flags — the
+ * per-provider `enforce_zdr_*` fields are the authority (the deprecated
+ * `enforce_zdr` master is only a five-field shortcut). The allow/deny lists
+ * (`allowed_*`/`ignored_*` models and providers), the training flags
+ * (`enable_*_training`/`enable_free_model_publication`) and the content
+ * filters (`content_filters`, `content_filter_builtins`) are **read-only
+ * here and edited on the web**: the types below still model the full wire
+ * write surface so a value read from the server can be echoed back
+ * untouched, but the editor must not offer controls for them. The enum
+ * fields typed here (`reset_interval`, `allowed_data_regions`, filter
+ * actions/slugs/scopes) are the **narrow write choices** — a guardrail read
+ * back with an unknown value (see `openReadEnum` in `schemas.ts`) must be
+ * narrowed to one of these, or left unedited, before it is sent.
  */
 export interface GuardrailWriteFields {
   description?: string | null;
@@ -1142,43 +1173,89 @@ export async function deleteGuardrail(id: string, signal?: AbortSignal): Promise
 
 /* ------------------------------------------------ guardrail assignments -- */
 
-/** Every key assignment on the account, across all guardrails. */
+/** Page size for the bulk assignment walks below. */
+const ASSIGNMENT_PAGE_SIZE = 100;
+/**
+ * Hard bound on bulk pages (100 × 100 = 10,000 assignments) so a route that
+ * ignores `offset` cannot loop this walk forever.
+ */
+const ASSIGNMENT_MAX_PAGES = 100;
+
+/**
+ * Walks a paged assignment route to completion.
+ *
+ * The bulk counters (how many keys/members a guardrail governs, across the
+ * whole account) are only honest over *every* page, so `fetchAll*` pages
+ * until the server's `totalCount` is satisfied or a short page ends the
+ * list. `totalCount` stays the server's word (`null` when unreported) —
+ * never `data.length`, which would dress a truncated walk up as complete.
+ */
+async function collectAssignmentPages<T>(
+  pageSize: number,
+  fetchPage: (offset: number) => Promise<{ data: T[]; totalCount: number | null }>
+): Promise<{ data: T[]; totalCount: number | null }> {
+  const data: T[] = [];
+  let totalCount: number | null = null;
+  for (let page = 0; page < ASSIGNMENT_MAX_PAGES; page++) {
+    const res = await fetchPage(data.length);
+    data.push(...res.data);
+    totalCount = res.totalCount;
+    if (totalCount !== null ? data.length >= totalCount : res.data.length < pageSize) break;
+    if (res.data.length === 0) break;
+  }
+  return { data, totalCount };
+}
+
+/**
+ * Every key assignment on the account, across all guardrails.
+ *
+ * With no `offset` this pages through the whole collection (bulk counts
+ * consume it). An explicit `offset` keeps the original single-page read.
+ */
 export async function fetchAllKeyAssignments(
   params: { offset?: number; limit?: number } = {},
   signal?: AbortSignal
-): Promise<{ data: KeyAssignment[]; totalCount: number }> {
-  const res = await requestTyped(
-    {
-      path: '/guardrails/assignments/keys',
-      query: { offset: params.offset, limit: params.limit },
-      signal,
-    },
-    keyAssignmentListSchema
+): Promise<{ data: KeyAssignment[]; totalCount: number | null }> {
+  const fetchPage = (offset: number, limit?: number) =>
+    requestTyped(
+      {
+        path: '/guardrails/assignments/keys',
+        query: { offset, limit },
+        signal,
+      },
+      keyAssignmentListSchema
+    ).then((res) => ({ data: res.data ?? [], totalCount: res.total_count }));
+  if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
+  return collectAssignmentPages(params.limit ?? ASSIGNMENT_PAGE_SIZE, (offset) =>
+    fetchPage(offset, params.limit ?? ASSIGNMENT_PAGE_SIZE)
   );
-  return { data: res.data ?? [], totalCount: res.total_count };
 }
 
 /** Every member assignment on the account, across all guardrails. */
 export async function fetchAllMemberAssignments(
   params: { offset?: number; limit?: number } = {},
   signal?: AbortSignal
-): Promise<{ data: MemberAssignment[]; totalCount: number }> {
-  const res = await requestTyped(
-    {
-      path: '/guardrails/assignments/members',
-      query: { offset: params.offset, limit: params.limit },
-      signal,
-    },
-    memberAssignmentListSchema
+): Promise<{ data: MemberAssignment[]; totalCount: number | null }> {
+  const fetchPage = (offset: number, limit?: number) =>
+    requestTyped(
+      {
+        path: '/guardrails/assignments/members',
+        query: { offset, limit },
+        signal,
+      },
+      memberAssignmentListSchema
+    ).then((res) => ({ data: res.data ?? [], totalCount: res.total_count }));
+  if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
+  return collectAssignmentPages(params.limit ?? ASSIGNMENT_PAGE_SIZE, (offset) =>
+    fetchPage(offset, params.limit ?? ASSIGNMENT_PAGE_SIZE)
   );
-  return { data: res.data ?? [], totalCount: res.total_count };
 }
 
 export async function fetchGuardrailKeyAssignments(
   guardrailId: string,
   params: { offset?: number; limit?: number } = {},
   signal?: AbortSignal
-): Promise<{ data: KeyAssignment[]; totalCount: number }> {
+): Promise<{ data: KeyAssignment[]; totalCount: number | null }> {
   const res = await requestTyped(
     {
       path: `/guardrails/${encodeURIComponent(guardrailId)}/assignments/keys`,
@@ -1194,7 +1271,7 @@ export async function fetchGuardrailMemberAssignments(
   guardrailId: string,
   params: { offset?: number; limit?: number } = {},
   signal?: AbortSignal
-): Promise<{ data: MemberAssignment[]; totalCount: number }> {
+): Promise<{ data: MemberAssignment[]; totalCount: number | null }> {
   const res = await requestTyped(
     {
       path: `/guardrails/${encodeURIComponent(guardrailId)}/assignments/members`,

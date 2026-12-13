@@ -27,15 +27,40 @@ export interface Scale {
  * 0, 25, 50 rather than 0, 23.7, 47.3, which is what a naive
  * `max / 4` produces and why so many hand-rolled charts look amateur.
  */
+/**
+ * The "nice" step for a span: 1/2/5 × 10^n nearest above the raw step.
+ * Single-sourced here so `niceTicks` and `domainMaxFor` can never disagree
+ * about where the axis grid falls.
+ */
+function niceStep(span: number, targetCount: number): number {
+  const rawStep = span / Math.max(1, targetCount);
+  const magnitude = 10 ** Math.floor(Math.log10(rawStep));
+  const normalized = rawStep / magnitude;
+  return (normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10) * magnitude;
+}
+
+/**
+ * The axis ceiling for a data max: extended up to the top nice tick, so the
+ * peak sits *below* the highest labelled gridline instead of above it.
+ * (`niceTicks(0, 1.2)` stops at 1.0; the domain must reach 1.5 for the
+ * $1.20 peak to be readable against the scale.) A non-positive or non-finite
+ * max has no scale to extend and falls back to 1 — callers gate tick labels
+ * on `hasData`, so the fallback never invents a labelled range.
+ */
+export function domainMaxFor(max: number, targetCount = 4): number {
+  if (!Number.isFinite(max) || max <= 0) return 1;
+  const step = niceStep(max, targetCount);
+  if (!Number.isFinite(step) || step <= 0) return max;
+  // Re-round to kill floating point dust (0.004 must stay 0.004, not
+  // 0.004000000000000001).
+  return Number((Math.ceil(max / step) * step).toPrecision(12));
+}
+
 export function niceTicks(min: number, max: number, targetCount = 4): number[] {
   if (!Number.isFinite(min) || !Number.isFinite(max) || min === max) {
     return [min || 0];
   }
-  const span = max - min;
-  const rawStep = span / Math.max(1, targetCount);
-  const magnitude = 10 ** Math.floor(Math.log10(rawStep));
-  const normalized = rawStep / magnitude;
-  const step = (normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10) * magnitude;
+  const step = niceStep(max - min, targetCount);
 
   const first = Math.ceil(min / step) * step;
   const ticks: number[] = [];
@@ -119,11 +144,34 @@ export function arcPath(
   outerRadius: number,
   innerRadius: number,
   startAngle: number,
-  endAngle: number
+  endAngle: number,
+  /**
+   * Inset in points along the arc, applied to *both* ends of the slice.
+   * Adjacent slices sharing exact boundary points show the track through
+   * the anti-aliased seam as a hairline gap; insetting each slice by
+   * `deltaAngle = inset / midRadius` (clamped to at most half the sweep,
+   * so a huge inset can never invert the arc) trades that artefact for a
+   * deliberate, even separator. Defaults to 0 — the exact shared-boundary
+   * path existing callers/tests were built on.
+   */
+  inset = 0
 ): string {
-  // A zero-length arc renders as nothing in SVG; nudge it so a single
-  // 100%-share segment still draws.
-  const sweep = Math.max(endAngle - startAngle, 0.0001);
+  const rawSweep = Math.max(endAngle - startAngle, 0);
+  const midRadius = (outerRadius + innerRadius) / 2;
+  const delta = inset > 0 && midRadius > 0 ? Math.min(inset / midRadius, rawSweep / 2) : 0;
+  let effectiveStart = startAngle + delta;
+  let effectiveEnd = endAngle - delta;
+  if (effectiveEnd - effectiveStart < 0.0001) {
+    // A zero-length arc renders as nothing in SVG; nudge it (centred on the
+    // slice midpoint) so a single 100%-share segment — or a slice the inset
+    // clamp has consumed — still draws. This also covers the clamped-to-
+    // half-sweep case: the arc collapses to a hair at the midpoint rather
+    // than inverting.
+    const mid = (startAngle + endAngle) / 2;
+    effectiveStart = mid - 0.00005;
+    effectiveEnd = mid + 0.00005;
+  }
+  const sweep = effectiveEnd - effectiveStart;
   const largeArc = sweep > Math.PI ? 1 : 0;
 
   const p = (r: number, a: number): Point => ({
@@ -131,10 +179,10 @@ export function arcPath(
     y: cy - r * Math.cos(a),
   });
 
-  const o0 = p(outerRadius, startAngle);
-  const o1 = p(outerRadius, startAngle + sweep);
-  const i1 = p(innerRadius, startAngle + sweep);
-  const i0 = p(innerRadius, startAngle);
+  const o0 = p(outerRadius, effectiveStart);
+  const o1 = p(outerRadius, effectiveEnd);
+  const i1 = p(innerRadius, effectiveEnd);
+  const i0 = p(innerRadius, effectiveStart);
 
   return [
     `M ${round(o0.x)} ${round(o0.y)}`,

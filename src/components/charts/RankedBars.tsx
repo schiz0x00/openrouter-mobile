@@ -19,7 +19,7 @@
  *     ungrouped stream of fragments with nothing saying what is being compared.
  */
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef, type ReactNode } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   Easing,
@@ -32,6 +32,7 @@ import Animated, {
 import type { RankedItem } from '../../lib/analytics/series';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Text } from '../ui/Text';
+import { Icon } from '../ui/Icon';
 
 const AnimatedView = Animated.createAnimatedComponent(View);
 
@@ -42,6 +43,22 @@ export interface RankedBarsProps {
   /** Formats the secondary line under the value, e.g. the share. */
   formatDetail?: (item: RankedItem) => string | undefined;
   onPressItem?: (item: RankedItem) => void;
+  /**
+   * Whether a row is a press target, when `onPressItem` is supplied.
+   * Defaults to `key !== '__other__'`: the synthetic folded tail is not an
+   * entity a caller can navigate to, so it must never render as a button
+   * with a press state and no effect (charts#7). A caller with stricter
+   * rules (model rows only, say) passes its own predicate; non-pressable
+   * rows render as plain, individually readable content.
+   */
+  isItemPressable?: (item: RankedItem) => boolean;
+  /**
+   * A leading slot rendered inside the row (inside the `Pressable` when the
+   * row is pressable), e.g. a 20–24px `VendorLogo`. Sized by the caller;
+   * this component only reserves the slot so label truncation is identical
+   * with and without it.
+   */
+  leading?: (item: RankedItem) => ReactNode;
   /**
    * Caps how many rows render. Items beyond the cap are **dropped, not folded
    * into an "N more" bucket** — this component has no knowledge of the
@@ -66,12 +83,11 @@ export interface RankedBarsProps {
    */
   accessibilityLabel?: string;
   /**
-   * Categorical override, for a caller that genuinely has a series *identity*
-   * per row — a per-provider donut fed by the same rows, say. Cycles by
-   * position, so it is only correct when the caller has already decided the
-   * order is fixed.
-   *
-   * The default is deliberately **not** this: see the colour note below.
+   * Compat shim, deliberately **ignored**: categorical colour by rank is the
+   * failure §6.4 forbids ("colour follows the entity, not its rank"), and
+   * every bar in a ranked list encodes the same measure. Accepted so
+   * existing callsites that pass `colors={theme.series}` keep compiling
+   * until they are migrated; removal is deferred.
    */
   colors?: readonly string[];
   /**
@@ -88,14 +104,55 @@ const BAR_HEIGHT = 8;
 /** Enough rows to name the shape of the chart without reciting a paragraph. */
 const SUMMARY_ROWS = 3;
 
+/**
+ * Fixed width of the right-hand value column. A fixed, tabular, right-aligned
+ * column (value on the first line, its detail under it) means the label's
+ * flex width — and therefore where a long model id truncates — is identical
+ * on every screen, which the old inline `value + detail` header was not:
+ * Overview showed the full id while Usage cut it mid-date because the detail
+ * stole the label's width there (visual#8, visual#14).
+ */
+const VALUE_COLUMN_WIDTH = 84;
+
+/** The synthetic folded-tail key `buildRanked` emits for the collapsed rest. */
+const OTHER_KEY = '__other__';
+
+/** A detail segment that is nothing but a formatted percent, e.g. `0%`, `12%`. */
+const PERCENT_SEGMENT = /^-?<?[\d][\d,]*(\.\d+)?%$/;
+
+/**
+ * The detail a row may show, with the share suppressed when the item has
+ * none. `hasShare === false` (zero grand total) means `share` is the compat
+ * shim `0` meaning "undefined", never a measured 0% — so a bare `0%` detail
+ * disappears entirely and a compound `0% · 12M tok` detail keeps the part
+ * that still carries signal (tokens/requests), which is exactly the figure
+ * an all-zero ranking is ranked by.
+ */
+function visibleDetail(
+  item: RankedItem,
+  formatDetail?: (item: RankedItem) => string | undefined
+): string | undefined {
+  const detail = formatDetail?.(item);
+  if (!detail || item.hasShare !== false) return detail;
+  const kept = detail
+    .split(' · ')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0 && !PERCENT_SEGMENT.test(segment));
+  return kept.length > 0 ? kept.join(' · ') : undefined;
+}
+
 export function RankedBars({
   items,
   formatValue,
   formatDetail,
   onPressItem,
+  isItemPressable,
+  leading,
   maxRows = 8,
   accessibilityLabel,
-  colors,
+  // `colors` is intentionally not destructured: accepted for compat and
+  // ignored (see the prop comment). Destructuring it only to drop it would
+  // leave a dead binding behind.
   color,
 }: RankedBarsProps) {
   const theme = useTheme();
@@ -118,7 +175,7 @@ export function RankedBars({
       return accessibilityLabel ? `${accessibilityLabel}: no data to rank` : 'No data to rank';
     }
     const head = rows.slice(0, SUMMARY_ROWS).map((item) => {
-      const detail = formatDetail?.(item);
+      const detail = visibleDetail(item, formatDetail);
       return `${item.label} ${formatValue(item.value)}${detail ? ` (${detail})` : ''}`;
     });
     const data = `Ranked chart, ${rows.length} ${
@@ -137,35 +194,39 @@ export function RankedBars({
    * a categorical identity the data does not have. It is also unstable: the
    * colours re-flow on every re-sort, so "orange is Anthropic" for thirty
    * seconds and "orange is Meta" the moment the user changes the range. A
-   * single-series ranking is slot 1 for every row, and a caller that does have
-   * real categorical identity passes `colors` explicitly.
+   * single-series ranking is slot 1 for every row. The folded `__other__`
+   * tail is muted to the tertiary ink, since it is an aggregate, not an
+   * entity either.
    */
   const seriesColor = color ?? theme.series[0] ?? theme.colors.accent;
-  // Cycled only when a caller explicitly asked for a categorical palette, and
-  // guarded because `colors` may be shorter than `rows` — a six-row list with a
-  // three-colour palette falls back to the single-series colour rather than
-  // rendering `undefined` into a `backgroundColor`.
-  const categorical = (index: number) => colors?.[index % colors.length] ?? seriesColor;
+  const pressablePredicate = isItemPressable ?? ((item: RankedItem) => item.key !== OTHER_KEY);
 
   const body = (
     <>
-      {rows.map((item, index) => (
-        <RankedBar
-          key={item.key}
-          item={item}
-          max={max}
-          index={index}
-          color={colors ? categorical(index) : seriesColor}
-          formatValue={formatValue}
-          formatDetail={formatDetail}
-          onPress={onPressItem ? () => onPressItem(item) : undefined}
-          animate={!reduceMotion}
-        />
-      ))}
+      {rows.map((item, index) => {
+        const isOther = item.key === OTHER_KEY;
+        return (
+          <RankedBar
+            key={item.key}
+            item={item}
+            max={max}
+            index={index}
+            color={isOther ? theme.colors.textTertiary : seriesColor}
+            formatValue={formatValue}
+            formatDetail={formatDetail}
+            leading={leading?.(item)}
+            pressable={onPressItem !== undefined && pressablePredicate(item)}
+            onPress={onPressItem ? () => onPressItem(item) : undefined}
+            animate={!reduceMotion}
+          />
+        );
+      })}
     </>
   );
 
-  // Interactive rows stay individually focusable — one node each.
+  // Interactive rows stay individually focusable — one node each. Rows the
+  // predicate excludes render as plain content inside the same list, which
+  // keeps them readable without a button role they do nothing behind.
   if (onPressItem) {
     return <View style={styles.list}>{body}</View>;
   }
@@ -184,6 +245,8 @@ function RankedBar({
   color,
   formatValue,
   formatDetail,
+  leading,
+  pressable,
   onPress,
   animate,
 }: {
@@ -193,68 +256,105 @@ function RankedBar({
   color: string;
   formatValue: (value: number) => string;
   formatDetail?: (item: RankedItem) => string | undefined;
+  leading?: ReactNode;
+  /** This row is an actual press target (predicate + handler both present). */
+  pressable: boolean;
   onPress?: () => void;
   animate: boolean;
 }) {
   const theme = useTheme();
-  // A zero max means every item is zero; render the track at full width but
-  // fill nothing, so the row still occupies its space and the list does not
-  // jump when real data arrives.
-  const ratio = max > 0 ? Math.max(0, Math.min(1, item.value / max)) : 0;
+  const isOther = item.key === OTHER_KEY;
+  // A zero max means every item is zero. There is no magnitude to encode, so
+  // the row collapses to a compact label/value line with **no track at all** —
+  // the old full-width empty pill read as a 100% bar encoding nothing, twelve
+  // times over (visual#2/#18/#35). The detail (tokens/requests) is the
+  // surviving signal and stays.
+  const showTrack = max > 0;
+  const ratio = showTrack ? Math.max(0, Math.min(1, item.value / max)) : 0;
   const progress = useSharedValue(animate ? 0 : ratio);
+  // The index stagger is a first-mount entrance only: replaying it on every
+  // ratio change (range/metric switch) made in-memory switches wipe in for
+  // half a second precisely while the user was comparing shapes
+  // (overview-usage#14). Later changes animate straight to the new ratio.
+  const hasAnimatedRef = useRef(false);
 
   React.useEffect(() => {
     if (!animate) {
       progress.value = ratio;
+      hasAnimatedRef.current = true;
       return;
     }
-    progress.value = withDelay(
-      index * 45,
-      withTiming(ratio, { duration: 420, easing: Easing.out(Easing.cubic) })
-    );
+    if (!hasAnimatedRef.current) {
+      hasAnimatedRef.current = true;
+      progress.value = withDelay(
+        index * 45,
+        withTiming(ratio, { duration: 420, easing: Easing.out(Easing.cubic) })
+      );
+      return;
+    }
+    progress.value = withTiming(ratio, { duration: 420, easing: Easing.out(Easing.cubic) });
   }, [ratio, index, animate, progress]);
 
   const fillStyle = useAnimatedStyle(() => ({ width: `${progress.value * 100}%` }));
 
-  const detail = formatDetail?.(item);
+  const detail = visibleDetail(item, formatDetail);
 
   const content = (
     <>
       <View style={styles.header}>
-        <Text variant="caption" tone="secondary" numberOfLines={1} style={styles.label}>
+        {leading ? <View style={styles.leading}>{leading}</View> : null}
+        <Text
+          variant="caption"
+          tone={isOther ? 'tertiary' : 'secondary'}
+          numberOfLines={1}
+          style={styles.label}
+        >
           {item.label}
         </Text>
         <View style={styles.values}>
-          <Text variant="captionStrong" tone="primary" tabular>
+          <Text
+            variant="captionStrong"
+            tone={isOther ? 'tertiary' : 'primary'}
+            tabular
+            numberOfLines={1}
+            style={styles.valueText}
+          >
             {formatValue(item.value)}
           </Text>
           {detail ? (
-            <Text variant="micro" tone="tertiary" tabular style={styles.detail}>
+            <Text variant="micro" tone="tertiary" tabular numberOfLines={1} style={styles.detail}>
               {detail}
             </Text>
           ) : null}
         </View>
-      </View>
-      <View
-        style={[
-          styles.track,
-          { backgroundColor: theme.colors.track, borderRadius: BAR_HEIGHT / 2 },
-        ]}
-      >
-        {ratio > 0 ? (
-          <AnimatedView
-            style={[
-              styles.fill,
-              { backgroundColor: color, borderRadius: BAR_HEIGHT / 2 },
-              fillStyle,
-            ]}
-          />
+        {pressable ? (
+          <View style={styles.chevronSlot}>
+            <Icon name="chevron" size={16} tone="tertiary" />
+          </View>
         ) : null}
       </View>
+      {showTrack ? (
+        <View
+          style={[
+            styles.track,
+            { backgroundColor: theme.colors.track, borderRadius: BAR_HEIGHT / 2 },
+          ]}
+        >
+          {ratio > 0 ? (
+            <AnimatedView
+              style={[
+                styles.fill,
+                { backgroundColor: color, borderRadius: BAR_HEIGHT / 2 },
+                fillStyle,
+              ]}
+            />
+          ) : null}
+        </View>
+      ) : null}
     </>
   );
 
-  if (!onPress) return content;
+  if (!pressable || !onPress) return content;
 
   return (
     <Pressable
@@ -276,10 +376,16 @@ function RankedBar({
 
 const styles = StyleSheet.create({
   list: { gap: 8 },
-  header: { flexDirection: 'row', alignItems: 'baseline', marginBottom: 6 },
+  header: { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 6 },
+  leading: { marginRight: 8, justifyContent: 'center' },
   label: { flex: 1, marginRight: 12 },
-  values: { flexDirection: 'row', alignItems: 'baseline' },
-  detail: { marginLeft: 6 },
+  // The fixed right column: value right-aligned on the first line, detail
+  // under it. `flexShrink: 0` so the label truncates against a width that
+  // never moves between screens or between values.
+  values: { width: VALUE_COLUMN_WIDTH, flexShrink: 0, alignItems: 'flex-end' },
+  valueText: { textAlign: 'right' },
+  detail: { textAlign: 'right' },
+  chevronSlot: { marginLeft: 4, height: 18, justifyContent: 'center', flexShrink: 0 },
   track: { height: BAR_HEIGHT, width: '100%', overflow: 'hidden' },
   fill: { height: BAR_HEIGHT },
   // 32pt of content (18pt caption line + 6pt margin + 8pt bar) plus 6pt above

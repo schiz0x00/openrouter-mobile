@@ -15,9 +15,11 @@
 
 import {
   buildTimeRange,
+  expiryState,
   formatBucketLabel,
   formatCountdown,
   formatDayLabel,
+  formatPointRangeLabel,
   formatRangeLabel,
   granularityToMs,
   nextLimitReset,
@@ -127,6 +129,74 @@ describe('formatRangeLabel', () => {
       new Date('2027-01-04T00:00:00.000Z')
     );
     expect(label).toContain('2027');
+  });
+});
+
+describe('formatPointRangeLabel', () => {
+  it('labels from the plotted bucket starts, not the exclusive range end', () => {
+    // The Overview off-by-one: seven daily buckets Sep 21–27 under an
+    // exclusive end of Sep 28 midnight were captioned "Sep 21 – Sep 28".
+    // The plotted first/last starts name the days that were actually shown.
+    const first = Date.parse('2026-09-21T00:00:00.000Z');
+    const last = Date.parse('2026-09-27T00:00:00.000Z');
+    expect(formatPointRangeLabel(first, last)).toBe('Sep 21 – Sep 27');
+    // The range end (Sep 28) through the old helper still says Sep 28: the
+    // two helpers answer different questions and are not interchangeable.
+    expect(formatRangeLabel(new Date(first), new Date('2026-09-28T00:00:00.000Z'))).toBe(
+      'Sep 21 – Sep 28'
+    );
+  });
+
+  it('accepts Dates, adds the year across one, and tolerates a reversed pair', () => {
+    expect(
+      formatPointRangeLabel(
+        new Date('2026-12-28T00:00:00.000Z'),
+        new Date('2027-01-04T00:00:00.000Z')
+      )
+    ).toContain('2027');
+    expect(
+      formatPointRangeLabel(
+        Date.parse('2026-09-27T00:00:00.000Z'),
+        Date.parse('2026-09-21T00:00:00.000Z')
+      )
+    ).toBe('Sep 21 – Sep 27');
+  });
+
+  it('renders a dash for an unusable bound', () => {
+    expect(formatPointRangeLabel(Number.NaN, 0)).toBe('—');
+    expect(formatPointRangeLabel(0, Number.POSITIVE_INFINITY)).toBe('—');
+  });
+});
+
+describe('expiryState', () => {
+  const now = new Date('2026-09-28T14:37:00.000Z');
+
+  it('calls a past expiry expired', () => {
+    expect(expiryState('2026-09-28T14:36:00.000Z', now)).toBe('expired');
+    expect(expiryState('2020-01-01T00:00:00.000Z', now)).toBe('expired');
+    // At the expiry instant itself the key is already expired.
+    expect(expiryState(now.toISOString(), now)).toBe('expired');
+  });
+
+  it('calls the next 30 days soon, and the boundary day itself not soon', () => {
+    expect(expiryState('2026-10-28T14:36:00.000Z', now)).toBe('soon');
+    expect(expiryState('2026-10-01T00:00:00.000Z', now)).toBe('soon');
+    // Exactly 30 days out is not "< 30d".
+    const thirtyDaysOut = new Date(now.getTime() + 30 * 86_400_000).toISOString();
+    expect(expiryState(thirtyDaysOut, now)).toBe('ok');
+    expect(expiryState('2027-09-28T00:00:00.000Z', now)).toBe('ok');
+  });
+
+  it('returns null when there is no expiry to judge', () => {
+    expect(expiryState(null, now)).toBeNull();
+    expect(expiryState(undefined, now)).toBeNull();
+    expect(expiryState('', now)).toBeNull();
+    expect(expiryState('not-a-date', now)).toBeNull();
+  });
+
+  it('defaults now to the current instant for single-argument callers', () => {
+    expect(expiryState('2999-01-01T00:00:00.000Z')).toBe('ok');
+    expect(expiryState('2000-01-01T00:00:00.000Z')).toBe('expired');
   });
 });
 

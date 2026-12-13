@@ -1,0 +1,226 @@
+/**
+ * Token contract pins.
+ *
+ * These exist because the contrast claims in README.md and in the token
+ * comments were hand-verified once and then drifted silently — light chart
+ * series shipped for a long time under a "clears 4.5:1 on both" claim that
+ * four of the eight slots failed, and no test noticed. So the floors are
+ * stated here as numbers, where a future palette tweak has to argue with
+ * them explicitly:
+ *
+ *   - text-bearing colours: >= 4.5:1 on every surface they can land on
+ *   - a semantic/accent foreground on its own subtle wash: >= 4.5:1
+ *   - disabled text: >= 3:1 on its hardest ground (it is still de-emphasised
+ *     relative to `textTertiary`; primitives must not dim it a second time)
+ *   - series colours: graphical fills, >= 3:1 against the chart plane — and
+ *     in light, where the slots were darkened for it, >= 4.5:1 there too.
+ *     Labels are never set in a series colour, so 4.5 is not their floor.
+ */
+
+import { Platform, StyleSheet } from 'react-native';
+
+import {
+  Motion,
+  Press,
+  TypeScale,
+  darkTheme,
+  lightTheme,
+  themes,
+  type Theme,
+  type ThemeColors,
+} from '../tokens';
+
+function luminance(hex: string): number {
+  const match = /^#([0-9a-f]{6})$/i.exec(hex);
+  if (!match?.[1]) throw new Error(`expected a #RRGGBB colour, got ${hex}`);
+  const digits = match[1];
+  const channels = [0, 2, 4].map((offset) => {
+    const srgb = parseInt(digits.slice(offset, offset + 2), 16) / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  const [r, g, b] = channels;
+  return 0.2126 * (r ?? 0) + 0.7152 * (g ?? 0) + 0.0722 * (b ?? 0);
+}
+
+function contrast(foreground: string, background: string): number {
+  const a = luminance(foreground);
+  const b = luminance(background);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
+const SURFACES = [
+  'background',
+  'surface',
+  'surfaceElevated',
+  'surfaceSunken',
+  'surfacePressed',
+] as const;
+
+const TEXT_TOKENS = [
+  'text',
+  'textSecondary',
+  'textTertiary',
+  'accent',
+  'success',
+  'warning',
+  'danger',
+  'info',
+] as const satisfies readonly (keyof ThemeColors)[];
+
+const WASH_PAIRS = [
+  ['success', 'successSubtle'],
+  ['warning', 'warningSubtle'],
+  ['danger', 'dangerSubtle'],
+  ['info', 'infoSubtle'],
+  ['accent', 'accentSubtle'],
+  ['accent', 'selectedSubtle'],
+] as const;
+
+describe('type scale', () => {
+  it('gives mono a real monospace family, distinct from the body styles', () => {
+    expect(TypeScale.mono.fontFamily).toBe(Platform.select({ ios: 'Menlo', default: 'monospace' }));
+    expect(TypeScale.mono.tabular).toBe(true);
+    const body = TypeScale.body as { fontFamily?: string };
+    expect(body.fontFamily).toBeUndefined();
+  });
+
+  it('has the footnote and title3 steps the spec named before they existed', () => {
+    expect(TypeScale.footnote).toMatchObject({ fontSize: 13, lineHeight: 18, fontWeight: '400' });
+    expect(TypeScale.title3).toMatchObject({ fontSize: 20, lineHeight: 25, fontWeight: '600' });
+  });
+
+  it('aliases the near-duplicate callout step to body', () => {
+    expect(TypeScale.callout).toBe(TypeScale.body);
+  });
+});
+
+describe('hairline', () => {
+  it('is the platform hairline in both themes, single-sourced', () => {
+    expect(darkTheme.hairline).toBe(StyleSheet.hairlineWidth);
+    expect(lightTheme.hairline).toBe(StyleSheet.hairlineWidth);
+  });
+});
+
+describe('motion, press and elevation tokens', () => {
+  it('pins the shared durations and press scale', () => {
+    expect(Motion.duration).toEqual({ fast: 120, base: 200, slow: 320 });
+    expect(Press).toEqual({ scale: 0.97, opacity: 0.72 });
+    expect(Motion.press).toBe(Press);
+    for (const theme of [darkTheme, lightTheme]) {
+      expect(theme.motion).toBe(Motion);
+      expect(theme.press).toBe(Press);
+    }
+    for (const points of Object.values(Motion.easing)) {
+      expect(points).toHaveLength(4);
+      expect(points.every((point) => Number.isFinite(point))).toBe(true);
+    }
+  });
+
+  it('carries real shadow in light and a deliberate no-op in dark', () => {
+    expect(lightTheme.elevation.card.elevation).toBeGreaterThan(0);
+    expect(lightTheme.elevation.sheet.elevation).toBeGreaterThan(
+      lightTheme.elevation.card.elevation
+    );
+    expect(lightTheme.elevation.sheet.shadowOpacity).toBeGreaterThan(
+      lightTheme.elevation.card.shadowOpacity
+    );
+    expect(lightTheme.shadow).toBe(lightTheme.elevation);
+
+    expect(darkTheme.elevation.sheet.elevation).toBe(0);
+    expect(darkTheme.elevation.sheet.shadowOpacity).toBe(0);
+    expect(darkTheme.shadow).toBe(darkTheme.elevation);
+    // Dark separates by outline instead: the elevated border is the strong one,
+    // and the lifted elevated fill sits further from the ground than `surface`.
+    expect(darkTheme.colors.borderElevated).toBe(darkTheme.colors.borderStrong);
+    expect(lightTheme.colors.borderElevated).toBe(lightTheme.colors.borderStrong);
+    expect(contrast(darkTheme.colors.surfaceElevated, darkTheme.colors.background)).toBeGreaterThan(
+      contrast(darkTheme.colors.surface, darkTheme.colors.background)
+    );
+  });
+});
+
+describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme: Theme) => {
+  it('keeps every text-bearing colour at 4.5:1 on every surface', () => {
+    for (const token of TEXT_TOKENS) {
+      for (const surface of SURFACES) {
+        expect(contrast(theme.colors[token], theme.colors[surface])).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+    expect(contrast(theme.colors.onAccent, theme.colors.accent)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('keeps each semantic/accent foreground at 4.5:1 on its subtle wash', () => {
+    for (const [foreground, wash] of WASH_PAIRS) {
+      expect(contrast(theme.colors[foreground], theme.colors[wash])).toBeGreaterThanOrEqual(4.5);
+    }
+    // The primary text that can sit on a wash (a chip's or notice's copy)
+    // clears the same bar on every one of them.
+    const washes = WASH_PAIRS.map(([, wash]) => wash);
+    for (const wash of washes) {
+      expect(contrast(theme.colors.text, theme.colors[wash])).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('keeps disabled text readable (>= 3:1) without making it a text tone', () => {
+    const hardest = Math.min(
+      ...SURFACES.map((surface) => contrast(theme.colors.textDisabled, theme.colors[surface]))
+    );
+    expect(hardest).toBeGreaterThanOrEqual(3);
+    expect(contrast(theme.colors.textDisabled, theme.colors.surface)).toBeLessThan(
+      contrast(theme.colors.textTertiary, theme.colors.surface)
+    );
+  });
+
+  it('keeps the separator at roughly border level on the surface it draws on', () => {
+    const separator = contrast(theme.colors.separator, theme.colors.surface);
+    const border = contrast(theme.colors.border, theme.colors.surface);
+    expect(separator).toBeGreaterThan(1.1);
+    expect(separator).toBeGreaterThanOrEqual(border * 0.95);
+  });
+
+  it('keeps the skeleton trough visible on surface (>= 1.2:1)', () => {
+    expect(contrast(theme.colors.skeleton, theme.colors.surface)).toBeGreaterThanOrEqual(1.2);
+  });
+
+  it('names the tab colours for the tab bar', () => {
+    expect(theme.colors.tabIconInactive).toBe(theme.colors.textSecondary);
+    // The indicator is a step further from the bar ground than the subtle
+    // wash — visible as a pill, not a smudge.
+    expect(contrast(theme.colors.tabIndicatorActive, theme.colors.background)).toBeGreaterThan(
+      contrast(theme.colors.accentSubtle, theme.colors.background)
+    );
+    // The selected icon sits on the indicator: graphical contrast floor.
+    expect(contrast(theme.colors.accent, theme.colors.tabIndicatorActive)).toBeGreaterThanOrEqual(
+      3
+    );
+  });
+});
+
+describe('series palette', () => {
+  it('has eight distinct slots in each theme', () => {
+    for (const theme of [darkTheme, lightTheme]) {
+      expect(theme.series).toHaveLength(8);
+      expect(new Set(theme.series.map((colour) => colour.toLowerCase())).size).toBe(8);
+    }
+  });
+
+  it('clears 3:1 against the chart plane in both themes (fills, not text)', () => {
+    for (const theme of [darkTheme, lightTheme]) {
+      for (const colour of theme.series) {
+        expect(contrast(colour, theme.chart.plane)).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  it('darkens the formerly failing light slots to clear 4.5:1 on the light plane', () => {
+    for (const colour of lightTheme.series) {
+      expect(contrast(colour, lightTheme.chart.plane)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+});
+
+describe('theme registry', () => {
+  it('ships exactly the light and dark themes', () => {
+    expect(Object.keys(themes).sort()).toEqual(['dark', 'light']);
+  });
+});

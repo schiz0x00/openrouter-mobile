@@ -12,8 +12,8 @@
  * never silently drops spend.
  */
 
-import React, { useMemo } from 'react';
-import { StyleSheet, View } from 'react-native';
+import React, { useMemo, useRef } from 'react';
+import { Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   Easing,
   useAnimatedStyle,
@@ -23,6 +23,7 @@ import Animated, {
 import Svg, { Circle, Path } from 'react-native-svg';
 
 import type { RankedItem } from '../../lib/analytics/series';
+import { formatExact, formatPercent } from '../../lib/format/numbers';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Text } from '../ui/Text';
 import { arcPath } from './geometry';
@@ -31,6 +32,15 @@ import { arcPath } from './geometry';
 // entrance animates a plain View wrapper instead — same UI-thread animation,
 // and it type-checks.
 const AnimatedView = Animated.createAnimatedComponent(View);
+
+/**
+ * Separator inset along each slice boundary, in points. Adjacent slices
+ * sharing exact boundary points show the track through the anti-aliased seam
+ * as a hairline gap that reads as missing data at low densities (charts#9);
+ * 1pt per side (converted to an angle in `arcPath`) reads as a deliberate
+ * separator instead.
+ */
+const SLICE_INSET_POINTS = 1;
 
 export interface DonutChartProps {
   items: readonly RankedItem[];
@@ -42,6 +52,20 @@ export interface DonutChartProps {
   centerLabel?: string;
   formatValue: (value: number) => string;
   maxSlices?: number;
+  /**
+   * Render a legend under the ring: one row per slice in slice order — colour
+   * dot, one-line label, share (only when the item has one), exact money.
+   * Without it the slices are identifiable only by fragile position-matching
+   * against the bars below (overview-usage#3). The folded `__rest__` row is
+   * last and tertiary.
+   */
+  legend?: boolean;
+  /**
+   * Makes legend rows pressable (the folded `__rest__` row stays inert).
+   * Receives the slice's `key`, so a model row can route to its detail the
+   * same way the ranked bars below it do.
+   */
+  onPressItem?: (key: string) => void;
 }
 
 export function DonutChart({
@@ -53,27 +77,54 @@ export function DonutChart({
   centerLabel,
   formatValue,
   maxSlices = 6,
+  legend = false,
+  onPressItem,
 }: DonutChartProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
 
+  // Colour follows the entity, not the rank (charts#6): slots are assigned
+  // over the displayed keys sorted alphabetically, so a slice keeps its hue
+  // when a range change re-sorts the ranking. The palette is the caller's
+  // `colors` when given, else the theme series; `__rest__` is neutral.
+  const palette = colors ?? theme.series;
   const slices = useMemo(
-    () => prepareSlices(items, maxSlices, theme.colors.textTertiary),
-    [items, maxSlices, theme.colors.textTertiary]
+    () => prepareSlices(items, maxSlices, theme.colors.textTertiary, palette),
+    [items, maxSlices, theme.colors.textTertiary, palette]
   );
   const cx = size / 2;
   const cy = size / 2;
   const outer = size / 2 - 2;
   const inner = outer - thickness;
 
+  // The centre total is the sum of the *filtered positives* — the same items
+  // the ring is drawn from. A caller-supplied `centerValue` should be that
+  // sum too; the default computed here always is (charts#11).
   const total = slices.reduce((sum, s) => sum + s.value, 0);
+  const hasNegatives = useMemo(
+    () => items.some((item) => Number.isFinite(item.value) && item.value < 0),
+    [items]
+  );
 
   const progress = useSharedValue(reduceMotion ? 1 : 0);
+  // Entrance on first mount only: keying it on `total` replayed the scale-in
+  // on every data change, including the instant in-memory ones a range
+  // switch makes (overview-usage#14).
+  const entrancePlayedRef = useRef(false);
   React.useEffect(() => {
-    progress.value = reduceMotion
-      ? 1
-      : withTiming(1, { duration: 560, easing: Easing.out(Easing.cubic) });
-  }, [progress, reduceMotion, total]);
+    if (reduceMotion) {
+      progress.value = 1;
+      entrancePlayedRef.current = true;
+      return;
+    }
+    if (entrancePlayedRef.current) {
+      progress.value = 1;
+      return;
+    }
+    entrancePlayedRef.current = true;
+    progress.value = 0;
+    progress.value = withTiming(1, { duration: 560, easing: Easing.out(Easing.cubic) });
+  }, [progress, reduceMotion]);
 
   const entranceStyle = useAnimatedStyle(() => {
     // A scale-in, not a rotation.
@@ -93,9 +144,16 @@ export function DonutChart({
 
   const a11y = useMemo(() => {
     if (slices.length === 0) return 'No spending to break down';
-    const parts = slices.map((s) => `${s.label} ${Math.round(s.share * 100)}%`).join(', ');
-    return `Spend by ${slices.length} ${slices.length === 1 ? 'category' : 'categories'}: ${parts}`;
-  }, [slices]);
+    const parts = slices
+      .map((s) => {
+        const share = s.hasShare === false ? '' : ` ${formatPercent(s.share)}`;
+        return `${s.label}${share} ${formatExact(s.value)}`;
+      })
+      .join(', ');
+    const exclusion = hasNegatives ? ' (negative values excluded)' : '';
+    const totalText = `Total ${formatExact(total)}${exclusion}`;
+    return `Spend by ${slices.length} ${slices.length === 1 ? 'category' : 'categories'}: ${parts}. ${totalText}`;
+  }, [slices, total, hasNegatives]);
 
   // `slices` is already filtered to positive values, so a non-empty list with
   // a zero total would mean a rounding artefact rather than spend. Refusing to
@@ -115,24 +173,32 @@ export function DonutChart({
   const single = slices.length === 1;
 
   return (
-    <View
-      style={{ width: size, height: size }}
-      accessible
-      accessibilityRole="image"
-      accessibilityLabel={a11y}
-    >
-      <Svg width={size} height={size}>
-        {/* Track, so a partially-spending month still reads as a ring. It is
-            the chart's gridline role — a rule drawn on the plot ground — not
-            the UI meter's track, which exists for a different surface. */}
-        <Circle
-          cx={cx}
-          cy={cy}
-          r={(outer + inner) / 2}
-          stroke={theme.chart.gridline}
-          strokeWidth={thickness}
-          fill="none"
-        />
+    <>
+      <View
+        style={{ width: size, height: size }}
+        accessible
+        accessibilityRole="image"
+        accessibilityLabel={a11y}
+      >
+        {/* The outer Svg holds only the track. The slices live in a sibling
+            AnimatedView overlay with its own Svg: an RN View nested inside
+            an <Svg> is a structure react-native-svg does not support, and
+            on Fabric/Android the nested layer could be ignored or
+            flattened differently, degrading the chart to a plain track ring
+            (charts#1). */}
+        <Svg width={size} height={size}>
+          {/* Track, so a partially-spending month still reads as a ring. It is
+              the chart's gridline role — a rule drawn on the plot ground — not
+              the UI meter's track, which exists for a different surface. */}
+          <Circle
+            cx={cx}
+            cy={cy}
+            r={(outer + inner) / 2}
+            stroke={theme.chart.gridline}
+            strokeWidth={thickness}
+            fill="none"
+          />
+        </Svg>
         <AnimatedView style={[StyleSheet.absoluteFill, entranceStyle]} pointerEvents="none">
           <Svg width={size} height={size}>
             {single ? (
@@ -142,45 +208,112 @@ export function DonutChart({
                 r={(outer + inner) / 2}
                 stroke={slices[0]?.color ?? colors?.[0] ?? theme.colors.accent}
                 strokeWidth={thickness}
-                strokeLinecap="round"
+                // Butt, not round: a round cap on a closed ring draws a
+                // semicircular knob at the seam point (charts#9).
+                strokeLinecap="butt"
                 fill="none"
               />
             ) : (
-              slices.map((slice, i) => (
+              slices.map((slice) => (
                 <Path
                   key={slice.key}
-                  d={arcPath(cx, cy, outer, inner, slice.startAngle, slice.endAngle)}
-                  // `slice.color` first: the folded "Other" row carries a
-                  // neutral, and a categorical array would otherwise hand it
-                  // the next hue in the fixed order.
-                  fill={slice.color ?? colors?.[i % (colors?.length || 1)] ?? theme.colors.accent}
+                  d={arcPath(
+                    cx,
+                    cy,
+                    outer,
+                    inner,
+                    slice.startAngle,
+                    slice.endAngle,
+                    SLICE_INSET_POINTS
+                  )}
+                  fill={slice.color ?? theme.colors.accent}
                 />
               ))
             )}
           </Svg>
         </AnimatedView>
-      </Svg>
 
-      {centreText ? (
-        <View style={styles.overlay} pointerEvents="none">
-          <Text variant="title2" tone="primary" numberOfLines={1} adjustsFontSizeToFit>
-            {centreText}
-          </Text>
-          {centerLabel ? (
-            <Text variant="micro" tone="tertiary" numberOfLines={1}>
-              {centerLabel}
+        {centreText ? (
+          <View style={styles.overlay} pointerEvents="none">
+            <Text variant="title2" tone="primary" numberOfLines={1} adjustsFontSizeToFit>
+              {centreText}
             </Text>
-          ) : null}
+            {centerLabel ? (
+              <Text variant="micro" tone="tertiary" numberOfLines={1}>
+                {centerLabel}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+
+      {legend ? (
+        <View style={styles.legend}>
+          {slices.map((slice) => {
+            const isRest = slice.key === OTHER_KEY;
+            const shareText = slice.hasShare === false ? undefined : formatPercent(slice.share);
+            const exact = formatExact(slice.value);
+            const row = (
+              <>
+                <View
+                  style={[
+                    styles.legendDot,
+                    { backgroundColor: slice.color ?? theme.colors.textTertiary },
+                  ]}
+                />
+                <Text
+                  variant="caption"
+                  tone={isRest ? 'tertiary' : 'secondary'}
+                  numberOfLines={1}
+                  style={styles.legendLabel}
+                >
+                  {slice.label}
+                </Text>
+                {shareText ? (
+                  <Text variant="caption" tone="tertiary" tabular numberOfLines={1}>
+                    {shareText}
+                  </Text>
+                ) : null}
+                <Text
+                  variant="captionStrong"
+                  tone={isRest ? 'tertiary' : 'primary'}
+                  tabular
+                  numberOfLines={1}
+                  style={styles.legendValue}
+                >
+                  {exact}
+                </Text>
+              </>
+            );
+            if (isRest || !onPressItem) {
+              return (
+                <View key={slice.key} style={styles.legendRow}>
+                  {row}
+                </View>
+              );
+            }
+            return (
+              <Pressable
+                key={slice.key}
+                onPress={() => onPressItem(slice.key)}
+                accessibilityRole="button"
+                accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
+                style={({ pressed }) => [styles.legendRow, pressed ? styles.legendPressed : null]}
+              >
+                {row}
+              </Pressable>
+            );
+          })}
         </View>
       ) : null}
-    </View>
+    </>
   );
 }
 
 interface Slice extends RankedItem {
   startAngle: number;
   endAngle: number;
-  /** Set only on the folded row, which is not a categorical series. */
+  /** Palette colour assigned by key; the folded row carries the neutral. */
   color?: string;
 }
 
@@ -201,11 +334,17 @@ const OTHER_KEY = '__rest__';
  *
  * The fold still carries the tail's own value, so no spend is dropped — it is
  * moved from N unlabelled arcs into one honestly-labelled row.
+ *
+ * Negative values are filtered here (a refund bucket has no arc), and every
+ * share/total the component derives comes from this filtered set, so the
+ * centre figure and the ring can never describe different totals
+ * (charts#11).
  */
 function prepareSlices(
   items: readonly RankedItem[],
   maxSlices: number,
-  otherColor: string
+  otherColor: string,
+  palette: readonly string[]
 ): Slice[] {
   const withValue = items.filter((i) => i.value > 0);
   if (withValue.length === 0) return [];
@@ -222,18 +361,37 @@ function prepareSlices(
             key: OTHER_KEY,
             label: 'Other',
             value: tail.reduce((s, i) => s + i.value, 0),
-            share: tail.reduce((s, i) => s + i.share, 0),
+            share: total > 0 ? tail.reduce((s, i) => s + i.value, 0) / total : 0,
+            hasShare: total > 0,
             requestCount: 0,
             tokens: 0,
           },
         ]
       : head;
 
+  // Stable entity colours: sort the displayed (non-folded) keys alphabetically
+  // and deal palette slots in that order. Re-sorting the ranking by value —
+  // a range switch — moves angles but not hues, and every displayed key gets
+  // a distinct slot while the set fits the palette (charts#6).
+  const sortedKeys = finalItems
+    .filter((item) => item.key !== OTHER_KEY)
+    .map((item) => item.key)
+    .sort();
+  const slotByKey = new Map<string, number>();
+  sortedKeys.forEach((key, index) => slotByKey.set(key, index));
+
   let angle = 0;
   return finalItems.map((item) => {
     const sweep = total > 0 ? (item.value / total) * Math.PI * 2 : 0;
     const slice: Slice = { ...item, startAngle: angle, endAngle: angle + sweep };
-    if (item.key === OTHER_KEY) slice.color = otherColor;
+    if (item.key === OTHER_KEY) {
+      slice.color = otherColor;
+    } else {
+      const slot = slotByKey.get(item.key);
+      if (slot !== undefined && palette.length > 0) {
+        slice.color = palette[slot % palette.length];
+      }
+    }
     angle += sweep;
     return slice;
   });
@@ -251,4 +409,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 28,
   },
+  legend: { gap: 6, marginTop: 12 },
+  legendRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 24 },
+  legendPressed: { opacity: 0.6 },
+  legendDot: { width: 10, height: 10, borderRadius: 5, flexShrink: 0 },
+  legendLabel: { flex: 1 },
+  legendValue: { minWidth: 72, textAlign: 'right' },
 });

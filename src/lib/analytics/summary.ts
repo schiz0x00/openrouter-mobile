@@ -17,7 +17,7 @@
  */
 
 import type { ActivityItem, AnalyticsRow } from '../api/schemas';
-import { readNumber, readNumberOrZero } from './rows';
+import { firstReported, readNumberOrZero } from './rows';
 import { percentile, type RankedItem } from './series';
 
 export interface ActivitySummary {
@@ -41,6 +41,16 @@ export interface ActivitySummary {
   topProviders: RankedItem[];
   /** True when no row carried usage at all. */
   isEmpty: boolean;
+  /**
+   * Requests happened and every one of them was free: `requests > 0` and
+   * `totalCost === 0`. This is the state a `$0.00` hero must not be allowed to
+   * hide — the activity is real, only the spend is absent.
+   */
+  spendFree: boolean;
+  /** Any requests, spend, or tokens at all — there is something to show. */
+  hasActivity: boolean;
+  /** `totalCost === 0`, whether or not anything happened in the window. */
+  spendIsZero: boolean;
 }
 
 /**
@@ -81,7 +91,15 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
 
   const toRanked = (totals: Map<string, number>, limit: number): RankedItem[] => {
     const grand = [...totals.values()].reduce((s, v) => s + v, 0);
-    const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1]);
+    const hasShare = grand > 0;
+    // Value desc, then key asc: the activity rollup carries no per-row
+    // request/token totals to break an all-zero tie with here, so a key
+    // order is what keeps the ranking deterministic instead of insertion-
+    // ordered. (`buildRanked` does the richer tie-break for query rows.)
+    const sorted = [...totals.entries()].sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+    });
     const head = sorted.slice(0, limit);
     const tail = sorted.slice(limit);
     const items: RankedItem[] = head.map(([key, value]) => ({
@@ -89,6 +107,7 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       label: key,
       value,
       share: grand > 0 ? value / grand : 0,
+      hasShare,
       requestCount: 0,
       tokens: 0,
     }));
@@ -102,6 +121,7 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
         label: `${tail.length} more`,
         value: rest,
         share: grand > 0 ? rest / grand : 0,
+        hasShare,
         requestCount: 0,
         tokens: 0,
       });
@@ -125,22 +145,11 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     topModels: toRanked(modelTotals, 8),
     topProviders: toRanked(providerTotals, 8),
     isEmpty: rows.length === 0 || (requests === 0 && totalCost === 0),
+    spendFree: requests > 0 && totalCost === 0,
+    hasActivity:
+      requests > 0 || totalCost !== 0 || promptTokens + completionTokens + reasoningTokens > 0,
+    spendIsZero: totalCost === 0,
   };
-}
-
-/**
- * The first of `columns` the row actually carries a number under.
- *
- * The distinction the `||` chain it replaced could not express: a column
- * present with the value `0` is a measurement, and only an *absent* column
- * falls through to the next name for the same quantity.
- */
-function firstReported(row: AnalyticsRow, columns: readonly string[]): number {
-  for (const column of columns) {
-    const value = readNumber(row, column);
-    if (value !== null) return value;
-  }
-  return 0;
 }
 
 export interface RowSummary {
@@ -153,6 +162,17 @@ export interface RowSummary {
   costPerRequest: number | null;
   tokensPerRequest: number | null;
   isEmpty: boolean;
+  /**
+   * Requests happened and every one of them was free: `requests > 0` and
+   * `totalCost === 0`. The state behind the honest "$0.00 — all requests
+   * free in this window" line: `spendIsZero` alone cannot distinguish it
+   * from a window where nothing happened at all.
+   */
+  spendFree: boolean;
+  /** Any requests, spend, or tokens at all — there is something to show. */
+  hasActivity: boolean;
+  /** `totalCost === 0`, whether or not anything happened in the window. */
+  spendIsZero: boolean;
 }
 
 /** Summarises `/analytics/query` rows, which carry a subset of the metrics. */
@@ -174,14 +194,14 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     // `cost` totals the stale figure. `readNumber` already draws that line —
     // `null` for absent, `0` for a reported zero — and the chain was throwing
     // the distinction away.
-    totalCost += firstReported(row, ['total_usage', 'usage', 'cost']);
+    totalCost += firstReported(row, 'total_usage', 'usage', 'cost');
     requests += readNumberOrZero(row, 'request_count');
     // `tokens_prompt` / `tokens_completion` are the names the API uses;
     // `prompt_tokens` / `completion_tokens` are what `adaptRows` normalises
     // them to. Both are read so a screen that forgets to adapt still totals
     // correctly instead of reporting zero.
-    promptTokens += firstReported(row, ['tokens_prompt', 'prompt_tokens']);
-    completionTokens += firstReported(row, ['tokens_completion', 'completion_tokens']);
+    promptTokens += firstReported(row, 'tokens_prompt', 'prompt_tokens');
+    completionTokens += firstReported(row, 'tokens_completion', 'completion_tokens');
     reasoningTokens += readNumberOrZero(row, 'reasoning_tokens');
   }
 
@@ -195,6 +215,10 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     costPerRequest: requests > 0 ? totalCost / requests : null,
     tokensPerRequest: requests > 0 ? (promptTokens + completionTokens) / requests : null,
     isEmpty: rows.length === 0 || (requests === 0 && totalCost === 0),
+    spendFree: requests > 0 && totalCost === 0,
+    hasActivity:
+      requests > 0 || totalCost !== 0 || promptTokens + completionTokens + reasoningTokens > 0,
+    spendIsZero: totalCost === 0,
   };
 }
 
@@ -226,6 +250,31 @@ export interface BalanceSummary {
   remaining: number | null;
   /** used / purchased, 0..1. `null` when either side is unreported or nothing was purchased. */
   utilisation: number | null;
+  /**
+   * used / purchased, **unclamped**: may exceed 1 (and may be negative when a
+   * credit adjustment has driven `used` below zero). This is the figure that
+   * distinguishes "exactly exhausted" from "over purchased credits", which
+   * the clamped `utilisation` deliberately cannot. `null` when either side
+   * is unreported or nothing was purchased (`purchased <= 0`) — a ratio
+   * against a zero denominator is not a number.
+   */
+  utilisationUnclamped: number | null;
+  /**
+   * `max(0, used - purchased)`: how far past the purchased credits the usage
+   * runs. `0` when usage is within credits (including exactly at them);
+   * `null` unless both sides are reported, for the same reason `remaining`
+   * is — a difference needs two figures.
+   */
+  overageUsd: number | null;
+  /**
+   * Usage has reached or passed everything purchased (`used >= purchased`
+   * with something actually used). Exactly-exhausted and over-limit are both
+   * exhausted; read `isOver`/`overageUsd` to tell them apart. `false` when
+   * the balance is unknown.
+   */
+  isExhausted: boolean;
+  /** Strictly past purchased credits: `used > purchased` (so `overageUsd > 0`). */
+  isOver: boolean;
   isEmpty: boolean;
 }
 
@@ -243,7 +292,17 @@ export function summarizeBalance(
   credits: { total_credits?: number | null; total_usage?: number | null } | null | undefined
 ): BalanceSummary {
   if (!credits) {
-    return { purchased: null, used: null, remaining: null, utilisation: null, isEmpty: true };
+    return {
+      purchased: null,
+      used: null,
+      remaining: null,
+      utilisation: null,
+      utilisationUnclamped: null,
+      overageUsd: null,
+      isExhausted: false,
+      isOver: false,
+      isEmpty: true,
+    };
   }
   // Absent stays absent; a value that is present is the server's own, sign and
   // all. Clamping `total_usage` at zero reported a confident `0.00` for an
@@ -252,6 +311,11 @@ export function summarizeBalance(
   const purchased = credits.total_credits == null ? null : Math.max(0, credits.total_credits);
   const used = credits.total_usage ?? null;
   const known = purchased !== null && used !== null;
+  // `used > 0` keeps a 0-of-0 balance from reading as exhausted: with nothing
+  // purchased and nothing used there is no overage to state. With a positive
+  // purchase total it is implied by `used >= purchased` anyway.
+  const isOver = known && used > purchased && used > 0;
+  const isExhausted = known && used >= purchased && used > 0;
   return {
     purchased,
     used,
@@ -260,6 +324,13 @@ export function summarizeBalance(
     // a meter reading "-12% used" is not a state that exists. The floor on
     // `remaining` is what carries the credit to the screen instead.
     utilisation: known && purchased > 0 ? Math.min(1, Math.max(0, used / purchased)) : null,
+    // The raw ratio beside the clamped one: 20.48 of 20.00 is 1.024, and
+    // clamping it to a full red meter is what made over-credit and
+    // exactly-exhausted indistinguishable on the hero.
+    utilisationUnclamped: known && purchased > 0 ? used / purchased : null,
+    overageUsd: known ? Math.max(0, used - purchased) : null,
+    isExhausted,
+    isOver,
     isEmpty: (purchased === null || purchased === 0) && (used === null || used === 0),
   };
 }

@@ -9,7 +9,7 @@
  */
 
 import { buildTimeRange, fillTimeBuckets, RANGE_OPTIONS, type RangeKey } from '../../format/dates';
-import { buildTimeSeries } from '../series';
+import { boundedDelta, buildRanked, buildTimeSeries, percentChange } from '../series';
 import { readNumber } from '../rows';
 import { summarizeBalance } from '../summary';
 
@@ -223,6 +223,148 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
     // An account with no requests has no average latency. Zero is a
     // measurement; this is the absence of one.
     expect(series.weightedMean).toBeNull();
+  });
+});
+
+describe('boundedDelta', () => {
+  it('refuses the raw 41937%-style figure off a tiny base', () => {
+    // Requests 366 -> 34,288 is +9,268%: a true ratio (`percentChange` still
+    // reports it — it stays pure) that no screen may print as a percent.
+    expect(percentChange(34288, 366)).toBeCloseTo(92.68, 2);
+    expect(boundedDelta(34288, 366)).toEqual({ kind: 'fromBase', previous: 366 });
+    expect(boundedDelta(34288, 366, { minBase: 1000 })).toEqual({
+      kind: 'fromBase',
+      previous: 366,
+    });
+  });
+
+  it('bounds by absolute percent even when the base is not tiny', () => {
+    // +1000% is past the ±999% cap; +999% exactly is still a percent.
+    expect(boundedDelta(1100, 100)).toEqual({ kind: 'fromBase', previous: 100 });
+    const atCap = boundedDelta(1099, 100);
+    expect(atCap.kind).toBe('percent');
+    if (atCap.kind === 'percent') expect(atCap.value).toBeCloseTo(9.99, 10);
+  });
+
+  it('honours a per-metric minimum base', () => {
+    // 500 -> 700 is a respectable +40% arithmetically, but under a caller-set
+    // floor of 1,000 requests the honest label is the absolute previous.
+    expect(boundedDelta(700, 500, { minBase: 1000 })).toEqual({
+      kind: 'fromBase',
+      previous: 500,
+    });
+    expect(boundedDelta(700, 500)).toEqual({ kind: 'percent', value: 0.4 });
+    // At the floor itself the percent stands.
+    expect(boundedDelta(2000, 1000, { minBase: 1000 })).toEqual({ kind: 'percent', value: 1 });
+  });
+
+  it('reports drops as signed percents', () => {
+    expect(boundedDelta(50, 100)).toEqual({ kind: 'percent', value: -0.5 });
+    expect(boundedDelta(100, 100)).toEqual({ kind: 'percent', value: 0 });
+  });
+
+  it('gives no delta when the comparison has no base to stand on', () => {
+    expect(boundedDelta(100, 0)).toEqual({ kind: 'none' });
+    expect(boundedDelta(0, 0)).toEqual({ kind: 'none' });
+    expect(boundedDelta(100, -5)).toEqual({ kind: 'none' });
+    expect(boundedDelta(Number.NaN, 100)).toEqual({ kind: 'none' });
+    expect(boundedDelta(100, Number.NaN)).toEqual({ kind: 'none' });
+    expect(boundedDelta(Number.POSITIVE_INFINITY, 100)).toEqual({ kind: 'none' });
+  });
+
+  it('ignores an unusable minBase rather than failing the comparison', () => {
+    expect(boundedDelta(700, 500, { minBase: Number.NaN })).toEqual({
+      kind: 'percent',
+      value: 0.4,
+    });
+    expect(boundedDelta(700, 500, { minBase: -10 })).toEqual({ kind: 'percent', value: 0.4 });
+  });
+});
+
+describe('buildRanked: zero totals and deterministic order', () => {
+  // The all-$0.00 wall: every value ties at zero, so the tie-break metric IS
+  // the ranking, and there is no share to print.
+  const freeRows = [
+    { model: 'chatroom', total_usage: 0, request_count: 4, tokens_prompt: 1000 },
+    { model: 'free/one', total_usage: 0, request_count: 26389, tokens_prompt: 5_060_000_000 },
+    { model: 'free/two', total_usage: 0, request_count: 100, tokens_prompt: 97_700 },
+  ];
+
+  it('marks every row hasShare=false at a zero grand total', () => {
+    const ranked = buildRanked(freeRows, { dimension: 'model', valueColumn: 'total_usage' });
+    expect(ranked.length).toBe(3);
+    for (const item of ranked) {
+      expect(item.hasShare).toBe(false);
+      // The compat shim stays a number, but screens must not render it.
+      expect(item.share).toBe(0);
+    }
+  });
+
+  it('orders a zero-total ranking by the named tie-break metric', () => {
+    const byTokens = buildRanked(freeRows, {
+      dimension: 'model',
+      valueColumn: 'total_usage',
+      tieBreak: 'tokens',
+    });
+    expect(byTokens.map((i) => i.key)).toEqual(['free/one', 'free/two', 'chatroom']);
+
+    const byRequests = buildRanked(freeRows, {
+      dimension: 'model',
+      valueColumn: 'total_usage',
+      tieBreak: 'requests',
+    });
+    expect(byRequests.map((i) => i.key)).toEqual(['free/one', 'free/two', 'chatroom']);
+  });
+
+  it('orders by tokens before requests when tieBreak is tokens', () => {
+    const rows = [
+      { model: 'a', total_usage: 0, request_count: 9999, tokens_prompt: 10 },
+      { model: 'b', total_usage: 0, request_count: 1, tokens_prompt: 20 },
+    ];
+    const ranked = buildRanked(rows, {
+      dimension: 'model',
+      valueColumn: 'total_usage',
+      tieBreak: 'tokens',
+    });
+    expect(ranked.map((i) => i.key)).toEqual(['b', 'a']);
+  });
+
+  it('breaks a full tie deterministically by key, whatever the input order', () => {
+    const rows = [
+      { model: 'zeta', total_usage: 0, request_count: 1, tokens_prompt: 5 },
+      { model: 'alpha', total_usage: 0, request_count: 1, tokens_prompt: 5 },
+    ];
+    const forward = buildRanked(rows, { dimension: 'model', valueColumn: 'total_usage' });
+    const reversed = buildRanked([...rows].reverse(), {
+      dimension: 'model',
+      valueColumn: 'total_usage',
+    });
+    expect(forward.map((i) => i.key)).toEqual(['alpha', 'zeta']);
+    expect(reversed.map((i) => i.key)).toEqual(['alpha', 'zeta']);
+  });
+
+  it('keeps value primary and hasShare=true against a positive total', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'cheap', total_usage: 1, request_count: 999, tokens_prompt: 999_999 },
+        { model: 'dear', total_usage: 3, request_count: 1, tokens_prompt: 1 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage', tieBreak: 'tokens' }
+    );
+    expect(ranked.map((i) => i.key)).toEqual(['dear', 'cheap']);
+    expect(ranked[0]?.hasShare).toBe(true);
+    expect(ranked[0]?.share).toBeCloseTo(0.75, 10);
+    expect(ranked[1]?.share).toBeCloseTo(0.25, 10);
+  });
+
+  it('takes a reported zero token column over its alias, not the alias value', () => {
+    // The `||` fallthrough: tokens_prompt 0 fell through to a stale
+    // prompt_tokens of 500. A reported zero is a measurement.
+    const ranked = buildRanked(
+      [{ model: 'm', total_usage: 1, tokens_prompt: 0, prompt_tokens: 500 }],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked[0]?.tokens).toBe(0);
   });
 });
 

@@ -8,20 +8,28 @@
  */
 
 import {
+  analyticsQuerySchema,
   apiKeyListSchema,
   createdApiKeySchema,
+  frontendProviderListSchema,
   generationSchema,
   guardrailListSchema,
   keyInfoSchema,
   modelDetailSchema,
   modelEndpointSchema,
   modelListSchema,
+  providerListSchema,
+  workspaceBudgetListSchema,
   workspaceListSchema,
 } from '../schemas';
 import {
   createApiKey,
   createGuardrail,
+  fetchAllKeyAssignments,
+  fetchByokCredentials,
   fetchModel,
+  fetchOrganizationMembers,
+  fetchWorkspaces,
   updateApiKey,
   updateGuardrail,
 } from '../openrouter';
@@ -122,6 +130,87 @@ describe('modelListSchema', () => {
 
   it('does not require alias_target at all', () => {
     expect(modelListSchema.safeParse({ data: [{ id: 'x/y' }] }).success).toBe(true);
+  });
+
+  it('drops one malformed row and keeps the rest of the catalog', () => {
+    // Per-row isolation: a model without a string `id` (or with a field of a
+    // wholly wrong shape) drops alone instead of taking down all 628 rows.
+    const parsed = modelListSchema.safeParse({
+      data: [
+        { id: 'openai/gpt-good' },
+        { name: 'no id at all' },
+        { id: 42 },
+        { id: 'anthropic/claude-good' },
+        { id: 'google/gemini-good' },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.map((m) => m.id)).toEqual([
+      'openai/gpt-good',
+      'anthropic/claude-good',
+      'google/gemini-good',
+    ]);
+  });
+
+  it('still fails a non-array catalog envelope', () => {
+    expect(modelListSchema.safeParse({ data: 'not-an-array' }).success).toBe(false);
+    expect(modelListSchema.safeParse({}).success).toBe(false);
+  });
+});
+
+/* ------------------------------------------------- provider list isolation -- */
+
+describe('providerListSchema', () => {
+  it('drops a slugless provider row and keeps the rest', () => {
+    const parsed = providerListSchema.safeParse({
+      data: [{ slug: 'openai' }, { name: 'no slug' }, { slug: 'anthropic' }],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.map((p) => p.slug)).toEqual(['openai', 'anthropic']);
+  });
+
+  it('drops a slugless frontend provider row and keeps the rest', () => {
+    const parsed = frontendProviderListSchema.safeParse({
+      data: [
+        { slug: 'openai', icon: { url: '/images/icons/OpenAI.svg' } },
+        { displayName: 'no slug here' },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data).toHaveLength(1);
+    expect(parsed.data.data[0]?.slug).toBe('openai');
+  });
+});
+
+/* ------------------------------------------------------ analytics metadata -- */
+
+describe('analyticsQuerySchema metadata', () => {
+  it('survives null query_time_ms/row_count — unused metadata must not kill rows', () => {
+    const parsed = analyticsQuerySchema.safeParse({
+      data: {
+        data: [{ date__day: '2026-09-27', total_usage: '1.25' }],
+        metadata: { query_time_ms: null, row_count: null },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.metadata.query_time_ms).toBeNull();
+    expect(parsed.data.data.metadata.row_count).toBeNull();
+    expect(parsed.data.data.data).toHaveLength(1);
+  });
+
+  it('survives absent metadata figures and a malformed truncated flag', () => {
+    const parsed = analyticsQuerySchema.safeParse({
+      data: { data: [], metadata: { truncated: 'yes' }, warnings: 'not-an-array' },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.metadata.query_time_ms).toBeNull();
+    expect(parsed.data.data.metadata.truncated).toBeUndefined();
+    expect(parsed.data.warnings).toBeUndefined();
   });
 });
 
@@ -334,10 +423,11 @@ describe('key mutation bodies', () => {
 /* ---------------------------------------------------------- guardrails -- */
 
 /**
- * `GET /api/v1/guardrails`. Every enum on this route is closed with no
- * `x-speakeasy-unknown-values: allow`, so a closed `z.enum` is the correct
- * model here and a new server value should fail rather than render as a bare
- * string the user cannot act on.
+ * `GET /api/v1/guardrails`. The read enums are **open**: a new server value
+ * (a fourth data region, a new builtin filter, a yearly cadence) parses
+ * verbatim instead of failing the whole list and bricking the
+ * containment-policy screen. The write-input unions in `openrouter.ts`
+ * stay narrow — display is permissive, sending is not.
  */
 describe('guardrailListSchema', () => {
   const GUARDRAIL = {
@@ -362,19 +452,59 @@ describe('guardrailListSchema', () => {
     expect(parsed.data.data?.[0]?.allowed_data_regions).toEqual(['us', 'europe']);
   });
 
-  it('rejects a data region outside the closed enum', () => {
-    // A region the app does not know about is a policy it cannot explain, so
-    // it must not be silently accepted and shown as a raw string.
+  it('keeps an unknown data region verbatim instead of failing the list', () => {
+    // A fourth server region must not brick the policy screen: the raw value
+    // survives for display/echo-back, and the write side narrows before send.
     const parsed = guardrailListSchema.safeParse({
       data: [{ ...GUARDRAIL, allowed_data_regions: ['antarctica'] }],
       total_count: 1,
     });
-    expect(parsed.success).toBe(false);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data?.[0]?.allowed_data_regions).toEqual(['antarctica']);
   });
 
-  it('rejects an unknown builtin filter slug', () => {
+  it('keeps an unknown builtin filter slug and action verbatim', () => {
     const parsed = guardrailListSchema.safeParse({
-      data: [{ ...GUARDRAIL, content_filter_builtins: [{ slug: 'nope', action: 'block' }] }],
+      data: [
+        {
+          ...GUARDRAIL,
+          content_filter_builtins: [{ slug: 'nope', action: 'quarantine', scan_scope: 'all' }],
+        },
+      ],
+      total_count: 1,
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data?.[0]?.content_filter_builtins?.[0]?.slug).toBe('nope');
+    expect(parsed.data.data?.[0]?.content_filter_builtins?.[0]?.action).toBe('quarantine');
+    expect(parsed.data.data?.[0]?.content_filter_builtins?.[0]?.scan_scope).toBe('all');
+  });
+
+  it('keeps an unknown reset_interval cadence on guardrails and budgets', () => {
+    const guardrail = guardrailListSchema.safeParse({
+      data: [{ ...GUARDRAIL, reset_interval: 'yearly' }],
+      total_count: 1,
+    });
+    expect(guardrail.success).toBe(true);
+    if (guardrail.success) {
+      expect(guardrail.data.data?.[0]?.reset_interval).toBe('yearly');
+    }
+
+    const budget = workspaceBudgetListSchema.safeParse({
+      data: [{ id: 'b1', limit_usd: 10, reset_interval: 'yearly' }],
+    });
+    expect(budget.success).toBe(true);
+    if (budget.success && !Array.isArray(budget.data)) {
+      expect(budget.data.data[0]?.reset_interval).toBe('yearly');
+    }
+  });
+
+  it('still rejects a non-string enum value', () => {
+    // Open means *new strings*, not anything-goes: a region arriving as a
+    // number is malformed, not merely unknown.
+    const parsed = guardrailListSchema.safeParse({
+      data: [{ ...GUARDRAIL, allowed_data_regions: [42] }],
       total_count: 1,
     });
     expect(parsed.success).toBe(false);
@@ -401,8 +531,19 @@ describe('guardrailListSchema', () => {
     expect(locked.data.data?.[0]?.allowed_models).toEqual([]);
   });
 
-  it('fails rather than inventing a total_count', () => {
-    expect(guardrailListSchema.safeParse({ data: [] }).success).toBe(false);
+  it('reports a missing total_count as null (unknown), never invented', () => {
+    const parsed = guardrailListSchema.safeParse({ data: [] });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.total_count).toBeNull();
+  });
+
+  it('accepts a null total_count without failing the rows', () => {
+    const parsed = guardrailListSchema.safeParse({ data: [GUARDRAIL], total_count: null });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.total_count).toBeNull();
+    expect(parsed.data.data).toHaveLength(1);
   });
 });
 
@@ -483,7 +624,94 @@ describe('workspaceListSchema', () => {
     expect(parsed.data.total_count).toBe(1);
   });
 
-  it('fails rather than reporting a zero total for a truncated list', () => {
-    expect(workspaceListSchema.safeParse({ data: [] }).success).toBe(false);
+  it('reports a missing total_count as null (unknown), not a zero', () => {
+    const parsed = workspaceListSchema.safeParse({ data: [] });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.total_count).toBeNull();
+  });
+});
+
+/* ------------------------------------------- list fetchers carry totalCount -- */
+
+describe('list fetchers thread totalCount additively', () => {
+  it('fetchWorkspaces returns { data, totalCount }', async () => {
+    interceptFetch({ data: [{ id: 'w1', name: 'Default' }], total_count: 7 });
+    await expect(fetchWorkspaces()).resolves.toEqual({
+      data: [{ id: 'w1', name: 'Default' }],
+      totalCount: 7,
+    });
+  });
+
+  it('fetchWorkspaces reports an unreported total as null, rows intact', async () => {
+    interceptFetch({ data: [{ id: 'w1', name: 'Default' }], total_count: null });
+    await expect(fetchWorkspaces()).resolves.toMatchObject({ totalCount: null });
+  });
+
+  it('fetchOrganizationMembers returns { data, totalCount }', async () => {
+    interceptFetch({ data: [{ id: 'u1', email: 'a@b.c' }], total_count: 42 });
+    await expect(fetchOrganizationMembers()).resolves.toEqual({
+      data: [{ id: 'u1', email: 'a@b.c' }],
+      totalCount: 42,
+    });
+  });
+
+  it('fetchOrganizationMembers reports null when the route omits the total', async () => {
+    interceptFetch({ data: [{ id: 'u1' }] });
+    await expect(fetchOrganizationMembers()).resolves.toEqual({
+      data: [{ id: 'u1' }],
+      totalCount: null,
+    });
+  });
+
+  it('fetchByokCredentials reports an unreported total as null', async () => {
+    interceptFetch({ data: [{ id: 'b1', provider: 'openai' }], total_count: null });
+    await expect(fetchByokCredentials()).resolves.toMatchObject({ totalCount: null });
+  });
+});
+
+/* ---------------------------------------------------- bulk assignment paging -- */
+
+describe('fetchAllKeyAssignments paging', () => {
+  it('walks pages until the server total is satisfied', async () => {
+    const page1 = {
+      data: [
+        { id: 'a1', guardrail_id: 'g1', key_hash: 'h1' },
+        { id: 'a2', guardrail_id: 'g1', key_hash: 'h2' },
+      ],
+      total_count: 3,
+    };
+    const page2 = {
+      data: [{ id: 'a3', guardrail_id: 'g2', key_hash: 'h3' }],
+      total_count: 3,
+    };
+    const bodies = [page1, page2];
+    const calls: { url: string; init: RequestInit }[] = [];
+    (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify(bodies.shift() ?? page2),
+      } as unknown as Response;
+    };
+
+    const res = await fetchAllKeyAssignments({ limit: 2 });
+    expect(res.data.map((a) => a.key_hash)).toEqual(['h1', 'h2', 'h3']);
+    expect(res.totalCount).toBe(3);
+    expect(calls).toHaveLength(2);
+    expect(String(calls[1]?.url)).toContain('offset=2');
+  });
+
+  it('keeps an explicit offset a single-page read', async () => {
+    const calls = interceptFetch({
+      data: [{ id: 'a1', key_hash: 'h1' }],
+      total_count: 50,
+    });
+    const res = await fetchAllKeyAssignments({ offset: 3, limit: 1 });
+    expect(res.data).toHaveLength(1);
+    expect(res.totalCount).toBe(50);
+    expect(calls).toHaveLength(1);
   });
 });

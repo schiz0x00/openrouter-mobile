@@ -451,6 +451,54 @@ export function formatCountdown(ms: number): string {
   return days < 14 ? `in ${days}d ${restHours}h` : `in ${days} days`;
 }
 
+/**
+ * `Mar 4 – Mar 11` from the first and last *plotted* bucket starts, in epoch
+ * ms (the `t` a series point carries).
+ *
+ * This exists because a range's `end` is exclusive: for 7d/30d it is the
+ * midnight that *starts* today, and the last bucket actually plotted is
+ * yesterday — labelling the caption with `formatRangeLabel(start, end)`
+ * claimed a day of data that was never queried or plotted ("Sep 21 – Sep 28"
+ * over seven buckets Sep 21–27), and disagreed with the chart's own axis.
+ * Callers pass `points[0].t` and `points.at(-1).t` instead, which is right
+ * for every granularity: post-trim last week for 90d, retained hours for
+ * 24h. `Date`s are accepted too, for callers holding them. An unusable
+ * bound renders `—`; a reversed pair is swapped rather than printed
+ * backwards.
+ */
+export function formatPointRangeLabel(first: number | Date, last: number | Date): string {
+  const firstMs = first instanceof Date ? first.getTime() : first;
+  const lastMs = last instanceof Date ? last.getTime() : last;
+  if (!Number.isFinite(firstMs) || !Number.isFinite(lastMs)) return '—';
+  const [startMs, endMs] = firstMs <= lastMs ? [firstMs, lastMs] : ([lastMs, firstMs] as const);
+  return formatRangeLabel(new Date(startMs), new Date(endMs));
+}
+
+/**
+ * How close a key's expiry is: `'expired'`, `'soon'` (inside 30 days), or
+ * `'ok'` past that. `null` when there is no expiry to judge — absent,
+ * empty, or unparseable — because "no expiry reported" and "never expires"
+ * are different facts and only the caller knows which the `null` holds.
+ *
+ * `now` is a parameter (defaulting to the current instant) so the boundary
+ * is testable without a clock, following `formatDayLabel`'s precedent. The
+ * comparison is between instants, so timezones do not enter into it; an
+ * expiry at exactly `now` is already expired, and one exactly 30 days out
+ * is not yet `'soon'`.
+ */
+export function expiryState(
+  iso: string | Date | null | undefined,
+  now: Date = new Date()
+): 'expired' | 'soon' | 'ok' | null {
+  if (iso === null || iso === undefined) return null;
+  const expiryMs = iso instanceof Date ? iso.getTime() : Date.parse(iso);
+  if (!Number.isFinite(expiryMs)) return null;
+  const diffMs = expiryMs - now.getTime();
+  if (diffMs <= 0) return 'expired';
+  if (diffMs < 30 * DAY_MS) return 'soon';
+  return 'ok';
+}
+
 /** `Mar 4 – Mar 11` or `Mar 4 – Apr 2, 2026` for a range header. */
 export function formatRangeLabel(start: Date, end: Date): string {
   // Both ends of a range boundary are UTC calendar days, so both are rendered

@@ -5,29 +5,70 @@
  * It owns the things that are easy to get subtly wrong on every screen — a
  * chevron that is announced as part of the button label, a disabled row that
  * still looks tappable, a value column that does not align between rows.
+ *
+ * Row rhythm variants (`density`, `inset`) exist so screens stop overriding
+ * padding per row: `inset` is for a row that already sits inside a padded
+ * surface (the Settings pattern), `density="compact"` is the tighter rhythm
+ * `RowGroup` groups use. Explicit props always win over the group density.
  */
 
-import React from 'react';
-import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import React, { useContext } from 'react';
+import {
+  I18nManager,
+  Pressable,
+  StyleSheet,
+  View,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 
 import { haptics, useTheme } from '../../theme/ThemeProvider';
+import type { Theme } from '../../theme/tokens';
+import { GroupedDensityContext } from './GroupedList';
+import { Icon } from './Icon';
 import { Text, type TextTone } from './Text';
+
+/** The selected-segment fill: `selectedSubtle`, contrast-pinned in tokens. */
+function selectedFill(theme: Theme): string {
+  return theme.colors.selectedSubtle;
+}
 
 export interface ListRowProps {
   title: string;
   subtitle?: string;
+  /** Max lines for the title. Defaults to 2 so large Dynamic Type wraps. */
+  titleLines?: number;
+  /** Max lines for the subtitle. Defaults to 2 (was 1: clipped at 2.0x). */
+  subtitleLines?: number;
   /** Right-aligned value. Kept tabular so a column of rows lines up. */
   value?: string;
   valueTone?: TextTone;
-  /** Secondary line under `value`, e.g. a percentage share. */
+  /** Secondary line under `value`, e.g. a percentage share. Max 2 lines. */
   detail?: string;
   leading?: React.ReactNode;
   trailing?: React.ReactNode;
   onPress?: () => void;
   /** Shows a chevron and marks the row as a link. */
   navigates?: boolean;
+  /**
+   * Shows an external-link glyph before the chevron, for rows that leave the
+   * app (the same affordance pair the docs links use).
+   */
+  external?: boolean;
   disabled?: boolean;
   destructive?: boolean;
+  /**
+   * Row rhythm. `compact` tightens vertical padding and height for grouped
+   * lists. Falls back to the enclosing `RowGroup` density when unset.
+   */
+  density?: 'default' | 'compact';
+  /**
+   * Grouped mode: drops the horizontal padding because the enclosing surface
+   * already pads (the Settings pattern that used to need 17 overrides).
+   */
+  inset?: boolean;
+  /** Disclosure state for expandable rows, merged into accessibilityState. */
+  expanded?: boolean;
   style?: StyleProp<ViewStyle>;
   testID?: string;
   accessibilityHint?: string;
@@ -36,6 +77,8 @@ export interface ListRowProps {
 export function ListRow({
   title,
   subtitle,
+  titleLines = 2,
+  subtitleLines = 2,
   value,
   valueTone = 'secondary',
   detail,
@@ -43,14 +86,29 @@ export function ListRow({
   trailing,
   onPress,
   navigates,
+  external = false,
   disabled = false,
   destructive = false,
+  density,
+  inset = false,
+  expanded,
   style,
   testID,
   accessibilityHint,
 }: ListRowProps) {
   const theme = useTheme();
+  const groupDensity = useContext(GroupedDensityContext);
+  // Own prop wins; otherwise the enclosing RowGroup density decides
+  // (`comfortable` there is this row's `default`).
+  const compact = (density ?? groupDensity) === 'compact';
+
+  // Precedence kept from the original row: a disabled row reads disabled even
+  // when destructive, and `valueTone` only colours an enabled value. What
+  // changed is the mechanism — no blanket opacity dim (which also washed the
+  // text below contrast thresholds); every text slot maps to textDisabled.
   const titleTone: TextTone = disabled ? 'disabled' : destructive ? 'danger' : 'primary';
+  const subtitleTone: TextTone = disabled ? 'disabled' : 'tertiary';
+  const detailTone: TextTone = disabled ? 'disabled' : 'tertiary';
 
   // One label for the whole row so a screen reader reads "Model, Claude Opus,
   // $12.40, 40% of spend" as a sentence rather than five fragments.
@@ -60,10 +118,10 @@ export function ListRow({
     <View
       style={[
         styles.row,
+        compact ? styles.rowCompact : null,
         {
-          paddingVertical: theme.spacing.md,
-          paddingHorizontal: theme.spacing.lg,
-          opacity: disabled ? 0.5 : 1,
+          paddingVertical: compact ? theme.spacing.sm : theme.spacing.md,
+          paddingHorizontal: inset ? 0 : theme.spacing.lg,
           gap: theme.spacing.md,
         },
         style,
@@ -72,11 +130,16 @@ export function ListRow({
       {leading ? <View style={styles.leading}>{leading}</View> : null}
 
       <View style={styles.main}>
-        <Text variant="body" tone={titleTone} numberOfLines={1}>
+        <Text variant="body" tone={titleTone} numberOfLines={titleLines}>
           {title}
         </Text>
         {subtitle ? (
-          <Text variant="caption" tone="tertiary" numberOfLines={1} style={{ marginTop: 2 }}>
+          <Text
+            variant="caption"
+            tone={subtitleTone}
+            numberOfLines={subtitleLines}
+            style={{ marginTop: theme.spacing.xxs }}
+          >
             {subtitle}
           </Text>
         ) : null}
@@ -95,15 +158,20 @@ export function ListRow({
             </Text>
           ) : null}
           {detail ? (
-            <Text variant="caption" tone="tertiary" tabular numberOfLines={1}>
+            <Text variant="caption" tone={detailTone} tabular numberOfLines={2}>
               {detail}
             </Text>
           ) : null}
         </View>
       ) : null}
 
+      {external ? (
+        <View style={styles.trailing}>
+          <Icon name="external" size={14} tone="tertiary" />
+        </View>
+      ) : null}
       {trailing ? <View style={styles.trailing}>{trailing}</View> : null}
-      {navigates && !trailing ? <Chevron /> : null}
+      {(navigates || external) && !trailing ? <Chevron /> : null}
     </View>
   );
 
@@ -120,8 +188,16 @@ export function ListRow({
       accessibilityRole="button"
       accessibilityLabel={a11yLabel}
       accessibilityHint={accessibilityHint}
-      accessibilityState={{ disabled }}
-      style={({ pressed }) => (pressed ? { backgroundColor: theme.colors.surfacePressed } : null)}
+      accessibilityState={{
+        disabled,
+        ...(expanded !== undefined ? { expanded } : null),
+      }}
+      style={({ pressed, hovered }) => [
+        // One press language: pressed fills surfacePressed, and web hover
+        // reads the same fill so mouse users get the affordance sighted
+        // touch users already had.
+        pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
+      ]}
     >
       {body}
     </Pressable>
@@ -133,17 +209,21 @@ function Chevron() {
   return (
     <View style={styles.trailing}>
       {/* The glyph is set on the headline metrics, not a literal, so the
-          chevron cannot drift away from the type scale. */}
-      <Text
-        variant="body"
-        tone="tertiary"
-        style={{
-          fontSize: theme.type.headline.fontSize,
-          lineHeight: theme.type.headline.lineHeight,
-        }}
-      >
-        ›
-      </Text>
+          chevron cannot drift away from the type scale. In RTL the chevron
+          points the other way; flipping a text glyph via scaleX is local to
+          this row (the Icon chevron handles its own flip in W1-6). */}
+      <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
+        <Text
+          variant="body"
+          tone="tertiary"
+          style={{
+            fontSize: theme.type.headline.fontSize,
+            lineHeight: theme.type.headline.lineHeight,
+          }}
+        >
+          ›
+        </Text>
+      </View>
     </View>
   );
 }
@@ -160,10 +240,15 @@ export interface SegmentedProps<T extends string> {
 /**
  * A single-choice control, used for the time range.
  *
- * The selected segment lifts to a raised fill with a hairline border so the
- * change is legible at a glance without a sliding indicator, which would cost
- * a measured width and a UI-thread animation for very little gain at four
- * options. Colour alone is never the only signal: the weight changes too.
+ * Semantics are radiogroup/radio with `accessibilityState.selected` — the
+ * pattern the Models sort control already proved out — never tablist/tab:
+ * these segments switch a value, they do not switch panels, and announcing
+ * "tab" promises a panel that does not exist.
+ *
+ * The selected segment lifts with an accent-tinted fill (`selectedSubtle`)
+ * and an accent label, so selection is never colour-only on white text over
+ * a near-black track. The change stays instant: a sliding pill would cost a
+ * measured width and a UI-thread animation, deferred until it earns it.
  */
 export function Segmented<T extends string>({
   options,
@@ -180,7 +265,7 @@ export function Segmented<T extends string>({
   );
   return (
     <View
-      accessibilityRole="tablist"
+      accessibilityRole="radiogroup"
       accessibilityLabel={accessibilityLabel}
       style={[
         {
@@ -203,9 +288,9 @@ export function Segmented<T extends string>({
               onChange(option.value);
             }}
             disabled={disabled}
-            accessibilityRole="tab"
+            accessibilityRole="radio"
             // `selected` *and* `disabled`. The disabled flag was missing, so a
-            // greyed-out range picker announced four live tabs and a
+            // greyed-out range picker announced four live options and a
             // screen-reader user could not tell it was inert.
             accessibilityState={{ selected, disabled }}
             accessibilityLabel={option.label}
@@ -226,7 +311,7 @@ export function Segmented<T extends string>({
                 alignItems: 'center',
                 justifyContent: 'center',
                 borderRadius: theme.radius.xs,
-                backgroundColor: selected ? theme.colors.surfaceElevated : 'transparent',
+                backgroundColor: selected ? selectedFill(theme) : 'transparent',
                 borderWidth: selected ? theme.hairline : 0,
                 borderColor: theme.colors.border,
               },
@@ -240,7 +325,7 @@ export function Segmented<T extends string>({
           >
             <Text
               variant="caption"
-              tone={selected ? 'primary' : 'tertiary'}
+              tone={selected ? 'accent' : 'tertiary'}
               style={selected ? { fontWeight: '700' } : undefined}
               numberOfLines={1}
             >
@@ -297,9 +382,15 @@ export function Avatar({
 }
 
 const styles = StyleSheet.create({
+  // minHeight, never height: at 2.0x Dynamic Type the two-line title/subtitle
+  // must grow the row instead of clipping inside a fixed box.
   row: { flexDirection: 'row', alignItems: 'center', minHeight: 56 },
+  rowCompact: { minHeight: 44 },
   main: { flex: 1, minWidth: 0 },
   leading: { width: 36, alignItems: 'center' },
   trailing: { width: 16, alignItems: 'flex-end' },
-  trailingValue: { alignItems: 'flex-end', maxWidth: 140 },
+  // Was a hard 140pt cap, which truncated long values at large type sizes.
+  // The value column now shrinks (and wraps its detail line) instead of
+  // clipping, while the title column keeps the remaining space.
+  trailingValue: { alignItems: 'flex-end', flexShrink: 1, minWidth: 0 },
 });

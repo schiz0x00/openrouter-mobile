@@ -12,7 +12,12 @@
 import { useCredentialStore, setQueryClient } from '../credential';
 import type { ApiError } from '../../lib/api/errors';
 import * as SecureStore from 'expo-secure-store';
-import { clearCredential, loadCredential, saveCredential } from '../../lib/storage/vault';
+import {
+  clearCredential,
+  loadCredential,
+  loadProfile,
+  saveCredential,
+} from '../../lib/storage/vault';
 
 const KEY_A = 'sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const KEY_B = 'sk-or-v1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -419,6 +424,30 @@ describe('the key probe has a deadline', () => {
     expect(await loadCredential()).toBeNull();
   });
 
+  it('rejects on a body that never arrives — the deadline covers the parse, not just headers', async () => {
+    // Headers arrive instantly; the body stalls forever (captive portal,
+    // half-open connection). Clearing the timer after `fetch` resolved —
+    // the old shape — hung connect() here indefinitely.
+    jest.useFakeTimers();
+    (globalThis as { fetch: unknown }).fetch = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: () => new Promise(() => {}),
+    }));
+
+    const connecting = useCredentialStore
+      .getState()
+      .connect(KEY_A)
+      .catch((e: unknown) => e);
+    await jest.advanceTimersByTimeAsync(20_000);
+    const error = (await connecting) as ApiError;
+    jest.useRealTimers();
+
+    expect(error.kind).toBe('timeout');
+    expect(await loadCredential()).toBeNull();
+  });
+
   it('passes an abort signal to the probe, so a deadline is possible at all', async () => {
     const route = stubKeyRoute();
     const connecting = useCredentialStore.getState().connect(KEY_A);
@@ -432,5 +461,118 @@ describe('the key probe has a deadline', () => {
         probe.succeed({ data: { label: PROFILE_A.label, is_management_key: false } })
       );
     await connecting;
+  });
+});
+
+describe('verify: the foreground recency guard', () => {
+  it('skips the probe on the foreground path when verified seconds ago', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: PROFILE_A,
+      lastVerifiedAt: Date.now(),
+    });
+
+    await useCredentialStore.getState().verify({ source: 'foreground' });
+    await route.settle();
+
+    expect(route.peek()).toHaveLength(0);
+    expect(useCredentialStore.getState().isRevalidating).toBe(false);
+  });
+
+  it('still probes when forced, and on an explicit bare verify()', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: PROFILE_A,
+      lastVerifiedAt: Date.now(),
+    });
+
+    const forced = useCredentialStore.getState().verify({ source: 'foreground', force: true });
+    await route.settle();
+    expect(route.peek()).toHaveLength(1);
+    route.drain().forEach((p) =>
+      p.succeed({
+        data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await forced;
+
+    // An explicit verify (pull-to-refresh) always probes, guard or not.
+    const explicit = useCredentialStore.getState().verify();
+    await route.settle();
+    expect(route.peek()).toHaveLength(1);
+    route.drain().forEach((p) =>
+      p.succeed({
+        data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await explicit;
+  });
+
+  it('probes on the foreground path once the window has passed', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: PROFILE_A,
+      lastVerifiedAt: Date.now() - 31_000,
+    });
+
+    const verifying = useCredentialStore.getState().verify({ source: 'foreground' });
+    await route.settle();
+    expect(route.peek()).toHaveLength(1);
+    route.drain().forEach((p) =>
+      p.succeed({
+        data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await verifying;
+  });
+});
+
+describe('verify: profile identity and persistence', () => {
+  it('reuses the previous profile object when label/tier/userId are unchanged', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    const before = { ...PROFILE_A };
+    useCredentialStore.setState({ status: 'connected', profile: before, lastVerifiedAt: 1 });
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((p) =>
+      p.succeed({
+        data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await verifying;
+
+    const state = useCredentialStore.getState();
+    // Same reference: subscribers selecting the profile do not re-render for
+    // a probe that changed nothing. Only the timestamp moved.
+    expect(state.profile).toBe(before);
+    expect(state.lastVerifiedAt).toBeGreaterThan(1);
+  });
+
+  it('replaces the profile and persists it when the server reports a rename', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A });
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((p) =>
+      p.succeed({
+        data: { label: 'renamed-key', is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await verifying;
+
+    expect(useCredentialStore.getState().profile?.label).toBe('renamed-key');
+    // The refreshed profile reached storage: the next launch starts from it
+    // instead of repeating the cold checking path with a stale label.
+    expect(await loadProfile()).toMatchObject({ label: 'renamed-key' });
   });
 });

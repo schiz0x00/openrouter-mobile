@@ -9,7 +9,14 @@
  */
 
 import { attempt, parseRetryAfter, request } from '../client';
-import { ApiError } from '../errors';
+import {
+  API_MAX_ATTEMPTS,
+  ApiError,
+  errorFromResponse,
+  isRetryableStatus,
+  shouldRetryApiError,
+  shouldRetryQuery,
+} from '../errors';
 import { saveCredential } from '../../storage/vault';
 
 const SECRET = 'sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -291,6 +298,108 @@ describe('request: cancellation', () => {
 
     const error = (await promise.catch((e: unknown) => e)) as ApiError;
     expect(error.kind).toBe('cancelled');
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe('retry taxonomy: one table, one budget', () => {
+  // [status, retryable] — the table `errors.ts` owns and every layer reads.
+  // 501/505 classify as kind `server` yet must not retry; 400 must not,
+  // 408 (dead code before it was mapped explicitly) must.
+  const TABLE: [number, boolean][] = [
+    [408, true],
+    [429, true],
+    [500, true],
+    [502, true],
+    [503, true],
+    [504, true],
+    [501, false],
+    [505, false],
+    [400, false],
+    [401, false],
+    [402, false],
+    [403, false],
+    [404, false],
+  ];
+
+  it('pins the attempt budget at three', () => {
+    expect(API_MAX_ATTEMPTS).toBe(3);
+  });
+
+  it.each(TABLE)(
+    'status %i: predicate and ApiError classification agree (%s)',
+    (status, expected) => {
+      expect(isRetryableStatus(status)).toBe(expected);
+      const error = errorFromResponse(status, { error: { message: 'x' } });
+      expect(shouldRetryApiError(error)).toBe(expected);
+      // The React Query gate retries no ApiError at all: the client loop has
+      // already spent (or refused) the budget by the time one reaches it.
+      expect(shouldRetryQuery(error)).toBe(false);
+    }
+  );
+
+  it('retries non-ApiError throws at the query layer only', () => {
+    expect(shouldRetryQuery(new Error('boom'))).toBe(true);
+  });
+
+  it('keeps 408 retryable instead of losing it to the bad_request fallthrough', () => {
+    const error = errorFromResponse(408, {});
+    expect(error.kind).toBe('bad_request');
+    expect(error.retryable).toBe(true);
+    expect(error.shouldAutoRetry).toBe(true);
+  });
+
+  it('a persistent 500 costs exactly API_MAX_ATTEMPTS HTTP calls, not a multiple', async () => {
+    const { calls, queue } = stubFetch();
+    queue(
+      { status: 500, body: { error: { message: 'boom' } } },
+      { status: 500, body: { error: { message: 'boom' } } },
+      { status: 500, body: { error: { message: 'boom' } } },
+      { status: 500, body: { error: { message: 'boom' } } }
+    );
+
+    const error = (await request({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.kind).toBe('server');
+    // Three attempts by the single owner. The old two-layer policy replayed
+    // this loop from React Query and could reach nine.
+    expect(calls).toHaveLength(API_MAX_ATTEMPTS);
+  });
+
+  it('replays a 408 the server then answers', async () => {
+    const { calls, queue } = stubFetch();
+    queue(
+      { status: 408, body: { error: { message: 'timed out' } } },
+      { status: 200, body: { data: { total_credits: 5, total_usage: 1 } } }
+    );
+
+    await request({ path: '/credits' });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('does not replay a 501 even though it classifies as a server error', async () => {
+    const { calls, queue } = stubFetch();
+    queue(
+      { status: 501, body: { error: { message: 'not implemented' } } },
+      { status: 200, body: {} }
+    );
+
+    const error = (await request({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.kind).toBe('server');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('refuses a declared body beyond the size cap as a parse failure, without buffering it', async () => {
+    const { calls, queue } = stubFetch();
+    queue({
+      status: 200,
+      headers: { 'content-length': String(16 * 1024 * 1024 + 1) },
+      body: {},
+    });
+
+    const error = (await attempt({ path: '/models', auth: false }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+    expect(error.kind).toBe('parse');
     expect(calls).toHaveLength(1);
   });
 });
