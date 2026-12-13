@@ -17,7 +17,7 @@ export {
   MoneyDisplay,
   SectionHeader,
   Section,
-  deltaColor,
+  CLIPBOARD_AUTO_CLEAR_CLAIM,
 } from './Display';
 export {
   Skeleton,
@@ -38,6 +38,7 @@ export {
   ErrorState,
   GatedState,
   NoKeyState,
+  NO_KEY_HEADLINES,
   Disclosure,
   announce,
   isOfflinePending,

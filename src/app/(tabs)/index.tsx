@@ -32,7 +32,14 @@
 
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { I18nManager, Pressable, StyleSheet, View } from 'react-native';
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  I18nManager,
+  Pressable,
+  StyleSheet,
+  View,
+} from 'react-native';
 
 import { RankedBars, TimeSeriesChart } from '../../components/charts';
 import { FreshnessNote } from '../../components/FreshnessNote';
@@ -47,7 +54,7 @@ import {
   EmptyState,
   ErrorState,
   MoneyDisplay,
-  PreviousWindowNote,
+  isOfflinePending,
   ProgressMeter,
   Screen,
   ScreenTitle,
@@ -57,11 +64,13 @@ import {
   Skeleton,
   SkeletonChart,
   SkeletonPulse,
+  SkeletonBars,
   SkeletonStats,
   Stat,
   Surface,
   Text,
 } from '../../components/ui';
+import { NO_KEY_HEADLINES } from '../../components/ui/States';
 import { Icon } from '../../components/ui/Icon';
 import { useQueryClient } from '@tanstack/react-query';
 import {
@@ -82,6 +91,7 @@ import {
   describeShape,
   peakPoint,
   trendDirection,
+  trendWord,
   type BoundedDelta,
   type RankedItem,
 } from '../../lib/analytics/series';
@@ -92,21 +102,17 @@ import type { KeyInfo } from '../../lib/api/schemas';
 import { openExternal } from '../../lib/external';
 import {
   RANGE_OPTIONS,
-  formatDayLabel,
+  formatBucketLabel,
   formatLastUpdated,
+  formatTimestamp,
   formatPointRangeLabel,
   type RangeKey,
   type TimeRange,
 } from '../../lib/format/dates';
-import {
-  formatExact,
-  formatInteger,
-  formatMoney,
-  formatPercent,
-  formatTokens,
-} from '../../lib/format/numbers';
+import { formatInteger, formatMoney, formatPercent, formatTokens } from '../../lib/format/numbers';
 import {
   useCan,
+  useCredentialEpoch,
   useCredentialStore,
   useCredentialTier,
   useIsConnected,
@@ -166,46 +172,58 @@ const MIN_TOUCH_TARGET = 44;
  */
 function OverviewSkeleton() {
   const theme = useTheme();
-  // One pulse for the whole page: fourteen blocks, one animation.
+  // SectionHeaders stay OUTSIDE every pulse: an accessible pulse groups its
+  // descendants into one stop and swallows descendant headings, so wrapping
+  // the page in a single pulse made heading navigation skip all five
+  // headings. The title block's pulse is the one labelled stop ("Loading
+  // overview"); each section body pulses silently (`null`) behind its
+  // always-reachable heading.
   return (
-    <SkeletonPulse style={{ gap: theme.spacing.xl }}>
-      <View style={{ gap: theme.spacing.md }}>
+    <View style={{ gap: theme.spacing.xl }}>
+      <SkeletonPulse accessibilityLabel="Loading overview" style={{ gap: theme.spacing.md }}>
         <Skeleton width="42%" height={30} />
         <Skeleton width="100%" height={44} radius={theme.radius.sm} />
         <Skeleton width="60%" height={13} />
-      </View>
+      </SkeletonPulse>
 
       <Section>
         <SectionHeader title="Left" />
-        <Skeleton height={44} width="55%" />
-        <Skeleton height={18} width="70%" />
+        <SkeletonPulse accessibilityLabel={null} style={{ gap: theme.spacing.md }}>
+          <Skeleton height={44} width="55%" />
+          <Skeleton height={18} width="70%" />
+        </SkeletonPulse>
       </Section>
 
       <Section>
         <SectionHeader title="Spend over time" />
-        <SkeletonChart height={190} />
-        <Skeleton width="70%" height={13} />
+        <SkeletonPulse accessibilityLabel={null} style={{ gap: theme.spacing.md }}>
+          <SkeletonChart height={190} />
+          <Skeleton width="70%" height={13} />
+        </SkeletonPulse>
       </Section>
 
       <Section>
         <SectionHeader title="This period" />
-        <SkeletonStats count={4} />
+        <SkeletonStats count={4} wrap accessibilityLabel={null} />
       </Section>
 
       <Section>
         <SectionHeader title="Key limits" />
-        <Skeleton width="100%" height={64} radius={theme.radius.md} />
+        <SkeletonPulse accessibilityLabel={null} style={{ gap: theme.spacing.md }}>
+          <Skeleton width="55%" height={18} />
+          <Skeleton width="100%" height={8} radius={theme.radius.md} />
+          <Skeleton width="70%" height={13} />
+          <Skeleton width="100%" height={8} radius={theme.radius.md} />
+          <Skeleton width="60%" height={13} />
+          <Skeleton width="100%" height={64} radius={theme.radius.md} />
+        </SkeletonPulse>
       </Section>
 
       <Section>
         <SectionHeader title="Top models" />
-        <View style={{ gap: theme.spacing.md }}>
-          <Skeleton width="80%" height={13} />
-          <Skeleton width="65%" height={13} />
-          <Skeleton width="70%" height={13} />
-        </View>
+        <SkeletonBars rows={3} accessibilityLabel={null} />
       </Section>
-    </SkeletonPulse>
+    </View>
   );
 }
 
@@ -232,7 +250,14 @@ function previousPeriod(current: TimeRange): TimeRange {
 }
 
 /** Mean spend per calendar day, for the "how fast am I burning it" caption. */
-function dailyMean(series: { mean: number; granularity: TimeRange['granularity'] }): number {
+function dailyMean(
+  series: { mean: number; granularity: TimeRange['granularity']; windowTotal: number },
+  range?: TimeRange
+): number {
+  if (range) {
+    const elapsedDays = (range.end.getTime() - range.start.getTime()) / 86_400_000;
+    if (elapsedDays > 0) return series.windowTotal / elapsedDays;
+  }
   const bucketsPerDay =
     series.granularity === 'hour' ? 24 : series.granularity === 'day' ? 1 : 1 / 7;
   return series.mean * bucketsPerDay;
@@ -264,6 +289,13 @@ function deltaForStat(
 }
 
 const NO_DELTA: BoundedDelta = { kind: 'none' };
+const RANGE_SEGMENT_OPTIONS = RANGE_OPTIONS.map((option) => ({
+  value: option.key,
+  label: option.shortLabel,
+}));
+function plural(n: number, singular: string): string {
+  return n === 1 ? `1 ${singular}` : `${formatInteger(n)} ${singular}s`;
+}
 
 /**
  * `summarizeKeyUsage` declares `is_free_tier` as an optional boolean while the
@@ -284,7 +316,9 @@ export default function OverviewScreen() {
   const credentialError = useCredentialStore((s) => s.error);
   const keyLabel = useCredentialStore((s) => s.profile?.label ?? null);
   const verify = useCredentialStore((s) => s.verify);
+  const verifying = useCredentialStore((s) => s.isRevalidating);
   const tier = useCredentialTier();
+  const epoch = useCredentialEpoch();
   const connected = useIsConnected();
   const canAnalytics = useCan('analytics.query');
   const canBalance = useCan('credits.balance');
@@ -320,18 +354,29 @@ export default function OverviewScreen() {
   const [frozenOverview, setFrozenOverview] = useState<{
     data: OverviewAnalyticsData;
     timeRange: TimeRange;
+    epoch: number;
+    tier: string | null;
   } | null>(null);
+  if (frozenOverview && (frozenOverview.epoch !== epoch || frozenOverview.tier !== tier)) {
+    setFrozenOverview(null);
+  }
   if (
     !overviewQuery.isPlaceholderData &&
     overviewQuery.data &&
-    frozenOverview?.data !== overviewQuery.data
+    frozenOverview?.data !== overviewQuery.data &&
+    (frozenOverview === null || frozenOverview.epoch === epoch)
   ) {
     setFrozenOverview({
       data: overviewQuery.data,
       timeRange: overviewQuery.timeRange,
+      epoch,
+      tier,
     });
   }
-  const displayedFrozenOverview = overviewQuery.isPlaceholderData ? frozenOverview : null;
+  const displayedFrozenOverview =
+    overviewQuery.isPlaceholderData && frozenOverview?.epoch === epoch && connected
+      ? frozenOverview
+      : null;
   const displayedOverviewData = displayedFrozenOverview?.data ?? overviewQuery.data;
   // `timeRange` below is the *displayed* window (the frozen pair's, while a
   // switch is in flight) and is what render labels read. Queries are still
@@ -371,7 +416,7 @@ export default function OverviewScreen() {
   });
   // Hoisted once for the ranking's leading logos: one map build for the list
   // instead of one provider-icons subscription per row.
-  const providerIcons = useProviderIcons();
+  const providerIcons = useProviderIcons(warm);
 
   const queryClient = useQueryClient();
   const [manualRefreshing, setManualRefreshing] = useState(false);
@@ -393,6 +438,12 @@ export default function OverviewScreen() {
         tasks.push(overviewQuery.refetch(), previousQuery.refetch(), modelsQuery.refetch());
       }
       await settleOrPaused(queryClient, tasks);
+      // Regular-key pull: verify() failure seeds nothing and keyQuery was
+      // deliberately excluded. If the store still shows an error, refetch
+      // /key through the normal path so failure surfaces.
+      if (useCredentialStore.getState().error) {
+        await settleOrPaused(queryClient, [keyQuery.refetch()]);
+      }
     } finally {
       refreshInFlightRef.current = false;
       setManualRefreshing(false);
@@ -408,6 +459,7 @@ export default function OverviewScreen() {
     overviewQuery,
     previousQuery,
     modelsQuery,
+    keyQuery,
   ]);
 
   // `previousQuery` is in the refresh set and in this flag. It drives the
@@ -426,12 +478,41 @@ export default function OverviewScreen() {
   // when no enabled query has data yet — notably the regular-key tier.
   const refreshBusy = manualRefreshing || refreshing;
 
+  // Busy state for an explicit retry from the checking gate below. The
+  // store's `isRevalidating` only covers a probe against an *already
+  // connected* credential; a first check never sets it, so keying the retry
+  // button off it alone left the button enabled with no progress while the
+  // probe ran. The error is retained during the probe, so busy cannot ride
+  // on error-clearing — it is this local latch (plus `verifying` /
+  // `refreshBusy`) or nothing.
+  const credentialRetryInFlightRef = useRef(false);
+  const [credentialRetrying, setCredentialRetrying] = useState(false);
+  const retryCredential = useCallback(async () => {
+    if (credentialRetryInFlightRef.current) return;
+    credentialRetryInFlightRef.current = true;
+    setCredentialRetrying(true);
+    try {
+      await verify();
+    } finally {
+      credentialRetryInFlightRef.current = false;
+      setCredentialRetrying(false);
+    }
+  }, [verify]);
+
   const series = displayedOverviewData?.series ?? null;
 
   const stats = useMemo(
     () => (displayedOverviewData ? summarizeRows(displayedOverviewData.adaptedRows) : null),
     [displayedOverviewData]
   );
+
+  // The server omits a metric it has no data for, so rows can carry requests
+  // and tokens with no spend column at all (`series.hasValue` false). That is
+  // "not reported", never a measured $0: every spend-as-zero claim below —
+  // the free-spend panel, the cost-per-request figure and its delta — is
+  // gated on this, exactly as Usage gates on `metricUnavailable`.
+  const spendUnavailable =
+    series !== null && !series.hasValue && (displayedOverviewData?.adaptedRows.length ?? 0) > 0;
 
   /*
    * The chart's `geometry`, `a11y` and pan-gesture memos are keyed on these
@@ -462,6 +543,51 @@ export default function OverviewScreen() {
     return summary.isEmpty ? null : summary;
   }, [previousQuery.data]);
 
+  // Settled previous pair, window- and epoch-tagged: deltas only when this
+  // stored window exactly equals previousPeriod(displayed window) and it was
+  // frozen under the current credential. Boolean placeholder equality is not
+  // enough — on a rapid A->B->C switch both sides can be placeholder again
+  // while holding B-current vs A-previous. A newly settled *empty* previous
+  // window clears the pair rather than leaving a stale non-empty summary
+  // eligible for the delta.
+  const [settledPrevious, setSettledPrevious] = useState<{
+    summary: ReturnType<typeof summarizeRows>;
+    startMs: number;
+    endMs: number;
+    data: unknown;
+    epoch: number;
+  } | null>(null);
+  if (
+    !previousQuery.isPlaceholderData &&
+    previousQuery.data &&
+    settledPrevious?.data !== previousQuery.data
+  ) {
+    if (previousStats) {
+      setSettledPrevious({
+        summary: previousStats,
+        startMs: previous.start.getTime(),
+        endMs: previous.end.getTime(),
+        data: previousQuery.data,
+        epoch,
+      });
+    } else if (settledPrevious !== null) {
+      // Newly settled data is a genuinely empty previous window: clear any
+      // pair frozen from an earlier read. Guarded on non-null so a render
+      // that already cleared it does not set state on every render.
+      setSettledPrevious(null);
+    }
+  }
+  const expectedPrevious = previousPeriod(timeRange);
+  const previousCoherent =
+    settledPrevious !== null &&
+    settledPrevious.epoch === epoch &&
+    settledPrevious.startMs === expectedPrevious.start.getTime() &&
+    settledPrevious.endMs === expectedPrevious.end.getTime();
+  const previousStatsForDelta = previousCoherent ? (settledPrevious?.summary ?? null) : null;
+  const previousTokensForDelta = previousStatsForDelta
+    ? previousStatsForDelta.promptTokens + previousStatsForDelta.completionTokens
+    : null;
+
   // Requests happened and every one was free: the honest zero-spend state.
   // The money figures demote and tokens take the chart's display slot.
   const spendFreeStats = stats?.spendFree ? stats : null;
@@ -483,17 +609,42 @@ export default function OverviewScreen() {
   );
 
   /**
-   * The ranking's grand total is zero (or absent): there is no spend share to
-   * show, so the bars re-value onto tokens — the figure the ranking is
-   * actually ordered by — instead of printing `$0.00 · 0%` down the list.
+   * True zero spend: every value is exactly 0, so there is no spend share to
+   * show and the bars re-value onto tokens — the figure the ranking is
+   * actually ordered by (the tokens tie-break) — instead of printing
+   * `$0.00 · 0%` down the list. Gated on every value being 0, not on
+   * `hasShare`: an all-negative (refund) ranking also has no share, but its
+   * values are real money figures in a spend order, so re-valuing them to
+   * tokens under a "ranked by tokens" caption would misstate both the
+   * figures and the order.
    */
-  const zeroSpendRanking = topModelsRaw.length > 0 && topModelsRaw[0]?.hasShare === false;
+  const zeroSpendRanking =
+    topModelsRaw.length > 0 && topModelsRaw.every((item) => item.value === 0);
+  /** Net-negative window: no positive spend, but negative values are real. */
+  const negativeSpendRanking =
+    !zeroSpendRanking &&
+    topModelsRaw.length > 0 &&
+    topModelsRaw.every((item) => item.value <= 0) &&
+    topModelsRaw.some((item) => item.value < 0);
   const topModels = useMemo(
     () =>
       zeroSpendRanking
         ? topModelsRaw.map((item) => ({ ...item, value: item.tokens }))
         : topModelsRaw,
     [topModelsRaw, zeroSpendRanking]
+  );
+
+  const topFormatValue = useCallback(
+    (value: number) => (zeroSpendRanking ? formatTokens(value) : formatMoney(value)),
+    [zeroSpendRanking]
+  );
+  const topFormatDetail = useCallback(
+    (item: RankedItem) => {
+      if (zeroSpendRanking) return `${formatInteger(item.requestCount)} req`;
+      if (item.key === '__other__') return `${formatTokens(item.tokens)} tok`;
+      return item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined;
+    },
+    [zeroSpendRanking]
   );
 
   const keyUsage = useMemo(
@@ -503,36 +654,32 @@ export default function OverviewScreen() {
   const balance = useMemo(() => summarizeBalance(creditsQuery.data ?? null), [creditsQuery.data]);
 
   const totalTokens = stats ? stats.promptTokens + stats.completionTokens : null;
-  const previousTotalTokens = previousStats
-    ? previousStats.promptTokens + previousStats.completionTokens
-    : null;
 
-  // A delta is only meaningful between a coherent pair: both windows settled,
-  // or both still serving the previous pair as placeholder data. Exactly one
-  // side placeholder means the two windows belong to different range
-  // selections, and their difference describes neither.
-  const deltaPairCoherent = overviewQuery.isPlaceholderData === previousQuery.isPlaceholderData;
+  // A delta is only meaningful against the settled, window- and epoch-tagged
+  // previous pair above (`previousCoherent`). Placeholder equality alone
+  // breaks on a rapid double range switch (B-current vs A-previous both
+  // serving placeholder), so it no longer gates anything.
+  const deltaPairCoherent = previousCoherent;
   // Volume deltas are neutral facts (tone="neutral" at the Stat); semantic
   // colour is reserved for cost per request, the one delta with a worth.
   const requestsDelta = deltaForStat(
-    deltaPairCoherent && stats && previousStats
-      ? boundedDelta(stats.requests, previousStats.requests, { minBase: MIN_REQUESTS_BASE })
+    deltaPairCoherent && stats && previousStatsForDelta
+      ? boundedDelta(stats.requests, previousStatsForDelta.requests, { minBase: MIN_REQUESTS_BASE })
       : NO_DELTA,
-    (previous) => `${formatInteger(previous)} requests`
+    (previous) => plural(previous, 'request')
   );
   const tokensDelta = deltaForStat(
-    deltaPairCoherent &&
-      stats &&
-      previousStats &&
-      totalTokens !== null &&
-      previousTotalTokens !== null
-      ? boundedDelta(totalTokens, previousTotalTokens, { minBase: MIN_TOKENS_BASE })
+    deltaPairCoherent && stats && totalTokens !== null && previousTokensForDelta !== null
+      ? boundedDelta(totalTokens, previousTokensForDelta, { minBase: MIN_TOKENS_BASE })
       : NO_DELTA,
     (previous) => `${formatTokens(previous)} tok`
   );
   const costPerRequestDelta = deltaForStat(
-    deltaPairCoherent && stats?.costPerRequest != null && previousStats?.costPerRequest != null
-      ? boundedDelta(stats.costPerRequest, previousStats.costPerRequest)
+    deltaPairCoherent &&
+      !spendUnavailable &&
+      stats?.costPerRequest != null &&
+      previousStatsForDelta?.costPerRequest != null
+      ? boundedDelta(stats.costPerRequest, previousStatsForDelta.costPerRequest)
       : NO_DELTA,
     (previous) => formatMoney(previous)
   );
@@ -552,6 +699,23 @@ export default function OverviewScreen() {
   const showKeyUsageFigure = !(keyUsage.monthly !== null && keyUsage.usage === keyUsage.monthly);
   const keyTrioAllZero = keyUsage.daily === 0 && keyUsage.weekly === 0 && keyUsage.monthly === 0;
 
+  // The empty-window remedy ("Show last 90 days") destroys itself when
+  // pressed — the range change unmounts the focused button and screen-reader
+  // focus falls to the top of the screen. Pending-focus flag: set by the
+  // remedy, consumed once the 90d commit lands, moving focus to the chart
+  // section (iOS `setAccessibilityFocus`; a no-op stub on Android) and
+  // announcing the new state on every platform, per Sheet.tsx's split.
+  const chartSectionRef = useRef<View>(null);
+  const remedyFocusPendingRef = useRef(false);
+  useEffect(() => {
+    if (!remedyFocusPendingRef.current || range !== '90d') return;
+    remedyFocusPendingRef.current = false;
+    const node = chartSectionRef.current ? findNodeHandle(chartSectionRef.current) : null;
+    const target = node ?? chartSectionRef.current;
+    if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+    announce('Showing last 90 days');
+  }, [range]);
+
   // Range switches keep the previous window on screen. A container `busy`
   // state is dropped by AT (Android maps only selected/disabled/checked; a
   // non-accessible iOS View surfaces nothing), so announce the transition
@@ -563,7 +727,11 @@ export default function OverviewScreen() {
     if (!wasSwitching && overviewQuery.isPlaceholderData) {
       announce('Showing previous window while the new range loads');
     } else if (wasSwitching && !overviewQuery.isPlaceholderData) {
-      announce(`Now showing ${timeRange.label}`);
+      // Name only the settled trend: Top models can still be serving the
+      // previous window as placeholder data under its own scope swap, so
+      // claiming the whole screen now shows the new range would be false
+      // for that section (mirrors Usage).
+      announce(`Now showing the ${timeRange.label} trend`);
     }
   }, [overviewQuery.isPlaceholderData, timeRange.label]);
 
@@ -572,6 +740,7 @@ export default function OverviewScreen() {
       keyQuery.dataUpdatedAt,
       creditsQuery.dataUpdatedAt,
       overviewQuery.dataUpdatedAt,
+      previousQuery.dataUpdatedAt,
       modelsQuery.dataUpdatedAt,
     ].filter((value): value is number => typeof value === 'number' && value > 0);
     return stamps.length > 0 ? Math.max(...stamps) : null;
@@ -579,6 +748,7 @@ export default function OverviewScreen() {
     keyQuery.dataUpdatedAt,
     creditsQuery.dataUpdatedAt,
     overviewQuery.dataUpdatedAt,
+    previousQuery.dataUpdatedAt,
     modelsQuery.dataUpdatedAt,
   ]);
 
@@ -597,9 +767,9 @@ export default function OverviewScreen() {
    * reports as offline rather than as a generic refresh failure.
    */
   const staleError = useMemo(() => {
-    const failed = [previousQuery, keyQuery, creditsQuery, overviewQuery, modelsQuery].find(
-      (query) => query.error !== null && query.data !== undefined
-    );
+    const failed = [previousQuery, keyQuery, creditsQuery, overviewQuery, modelsQuery]
+      .filter((query) => query.error !== null && query.data !== undefined)
+      .sort((a, b) => (b.errorUpdatedAt ?? 0) - (a.errorUpdatedAt ?? 0))[0];
     return failed?.error ? toApiError(failed.error) : null;
   }, [previousQuery, keyQuery, creditsQuery, overviewQuery, modelsQuery]);
 
@@ -624,12 +794,20 @@ export default function OverviewScreen() {
       })()
     : null;
 
+  const openModelLockRef = useRef(0);
   const openModel = useCallback(
     (item: RankedItem) => {
       // The collapsed remainder is not a model, and neither is a blank or
       // `unknown` model cell — routing to `/model/unknown` lands on a model
-      // screen that 404s. A model id is always `author/slug`.
+      // screen that 404s. A model id is always `author/slug`. Checked before
+      // the latch so a non-pressable row never arms it against a real press.
       if (item.key === '__other__' || !item.key.includes('/')) return;
+      // Double-tap guard: on a slow device the second tap lands before the
+      // transition and would stack a duplicate detail screen. Repeats inside
+      // 600ms are ignored.
+      const now = Date.now();
+      if (now - openModelLockRef.current < 600) return;
+      openModelLockRef.current = now;
       router.push({ pathname: '/model/[id]', params: { id: item.key } });
     },
     [router]
@@ -642,9 +820,16 @@ export default function OverviewScreen() {
 
   const renderModelLeading = useCallback(
     (item: RankedItem) => {
-      if (item.key === '__other__' || !item.key.includes('/')) return null;
+      if (item.key === '__other__' || !item.key.includes('/'))
+        return <View style={{ width: 20, height: 20 }} />;
       const vendor = item.key.split('/')[0];
-      return vendor ? <VendorLogo vendor={vendor} size={20} icons={providerIcons} /> : null;
+      // Same 20px spacer as the non-logo rows above: an empty vendor prefix
+      // must not shift this label left of every other row's.
+      return vendor ? (
+        <VendorLogo vendor={vendor} size={20} icons={providerIcons} transitionMs={0} />
+      ) : (
+        <View style={{ width: 20, height: 20 }} />
+      );
     },
     [providerIcons]
   );
@@ -665,22 +850,34 @@ export default function OverviewScreen() {
         <ScreenTitle title="Overview" />
         <View style={{ flex: 1, justifyContent: 'center', paddingBottom: theme.spacing.huge }}>
           <EmptyState
-            title={status === 'invalid' ? 'That key was rejected' : 'No API key connected'}
+            title={status === 'invalid' ? NO_KEY_HEADLINES.invalid : NO_KEY_HEADLINES.disconnected}
             body={
               status === 'invalid'
                 ? 'OpenRouter did not accept the stored key, so there is nothing to report. Connect a different key to continue.'
-                : 'OpenRouter has no way to tell this app who you are until it has a key. Connect an OpenRouter API key and this screen becomes your balance, your burn rate and your top models. You can browse the public model catalog without one.'
+                : 'OpenRouter has no way to tell this app who you are until it has a key. A Management key unlocks your balance, burn rate and top models; a regular key shows only its own spend and limits. You can browse the public model catalog without one.'
             }
           />
-          {credentialError?.remedy ? (
-            <Text
-              variant="caption"
-              tone="tertiary"
-              center
-              style={{ paddingHorizontal: theme.spacing.huge }}
-            >
-              {credentialError.remedy}
-            </Text>
+          {credentialError ? (
+            <>
+              <Text
+                variant="caption"
+                tone="tertiary"
+                center
+                style={{ paddingHorizontal: theme.spacing.huge }}
+              >
+                {credentialError.message}
+              </Text>
+              {credentialError.remedy ? (
+                <Text
+                  variant="caption"
+                  tone="tertiary"
+                  center
+                  style={{ paddingHorizontal: theme.spacing.huge }}
+                >
+                  {credentialError.remedy}
+                </Text>
+              ) : null}
+            </>
           ) : null}
           {/*
             `router.push`, not `<Link asChild>`.
@@ -711,14 +908,23 @@ export default function OverviewScreen() {
   // shown before the tier is known, because every section below is gated on it.
   if (!connected) {
     if (credentialError) {
+      // Retry is the credential probe itself (`verify()`), not the whole
+      // refresh batch. Busy rides the local retry latch plus `verifying` /
+      // `refreshBusy`: the error is retained while the probe runs, so
+      // error-clearing must not be what re-enters pending/skeleton.
+      const credentialBusy = credentialRetrying || verifying || refreshBusy;
       return (
         <Screen
           testID="overview-checking"
           contentStyle={FILL}
-          onRefresh={onRefresh}
-          refreshing={refreshBusy}
+          onRefresh={() => void retryCredential()}
+          refreshing={credentialBusy}
         >
-          <ErrorState error={credentialError} onRetry={onRefresh} busy={refreshBusy} />
+          <ErrorState
+            error={credentialError}
+            onRetry={() => void retryCredential()}
+            busy={credentialBusy}
+          />
         </Screen>
       );
     }
@@ -738,17 +944,23 @@ export default function OverviewScreen() {
    * `hasNonZero` is the honest test: every bucket zero means nothing was
    * billed, while an all-negative (refund) window is real activity.
    */
-  const seriesEmpty = series !== null && !series.hasNonZero;
+  // `spendUnavailable` is defined with the stats above, where the deltas
+  // also read it.
+  const seriesEmpty =
+    series !== null &&
+    !series.hasNonZero &&
+    (series.hasValue || (displayedOverviewData?.adaptedRows.length ?? 0) === 0);
+  const trimmedOnlyActive = series !== null && series.trimmedBucketValue !== 0;
 
-  // Series, stats and top models all empty together is one fact (an empty
-  // window), so it renders as one panel instead of three stacked empties.
-  const analyticsAllEmpty =
+  // Chart+stats collapse on empty alone; models keeps its own pending/error
+  // state below (#59). Top models section gates itself further down.
+  const chartStatsEmpty =
     canAnalytics &&
     displayedOverviewData !== undefined &&
     seriesEmpty &&
-    stats?.isEmpty === true &&
-    modelsQuery.data !== undefined &&
-    topModelsRaw.length === 0;
+    !trimmedOnlyActive &&
+    stats?.isEmpty === true;
+  const analyticsAllEmpty = chartStatsEmpty;
 
   const creditsSettled = creditsQuery.data !== undefined;
   const keySettled = keyQuery.data !== undefined;
@@ -786,9 +998,17 @@ export default function OverviewScreen() {
       : null;
 
   const peak = series ? peakPoint(series) : null;
+  const trend = series ? trendDirection(series) : 'flat';
+  const peakLabel = series
+    ? series.granularity === 'hour'
+      ? formatTimestamp(new Date(peak?.t ?? 0))
+      : series.granularity === 'week'
+        ? `week of ${formatBucketLabel(new Date(peak?.t ?? 0), 'day')}`
+        : formatBucketLabel(new Date(peak?.t ?? 0), series.granularity)
+    : '';
   const chartAccessibilityLabel =
     series && peak
-      ? `Spend over time. ${formatMoney(series.windowTotal)} total${series.trimmedPartialBucket && series.trimmedBucketValue !== 0 ? ` including the current ${series.granularity === 'week' ? 'week' : series.granularity === 'hour' ? 'hour' : 'partial period'} to date` : ''}. Peak ${formatMoney(peak.v)} on ${formatDayLabel(new Date(peak.t))}. ${describeShape(series)}. Trending ${trendDirection(series)}.`
+      ? `Spend over time. ${formatMoney(series.windowTotal)} total${series.trimmedPartialBucket && series.trimmedBucketValue !== 0 ? ` including the current ${series.granularity === 'week' ? 'week' : series.granularity === 'hour' ? 'hour' : 'partial period'} to date` : ''}. Peak ${formatMoney(peak.v)} on ${peakLabel}. ${describeShape(series)}. ${trendWord(trend)}.`
       : undefined;
 
   const openSetLimit = () => openExternal(KEYS_URL);
@@ -802,7 +1022,10 @@ export default function OverviewScreen() {
         label="Show last 90 days"
         variant="secondary"
         size="sm"
-        onPress={() => handleRangeChange('90d')}
+        onPress={() => {
+          remedyFocusPendingRef.current = true;
+          handleRangeChange('90d');
+        }}
       />
     ) : undefined;
 
@@ -814,10 +1037,7 @@ export default function OverviewScreen() {
           changes nothing is worse than no control. */}
       {canAnalytics ? (
         <Segmented
-          options={RANGE_OPTIONS.map((option) => ({
-            value: option.key,
-            label: option.shortLabel,
-          }))}
+          options={RANGE_SEGMENT_OPTIONS}
           value={range}
           onChange={handleRangeChange}
           accessibilityLabel="Reporting period"
@@ -889,7 +1109,7 @@ export default function OverviewScreen() {
         {canBalance ? (
           !creditsSettled ? (
             creditsQuery.isPending || !creditsQuery.error ? (
-              <SkeletonPulse>
+              <SkeletonPulse accessibilityLabel="Loading balance">
                 <Skeleton height={44} width="55%" />
               </SkeletonPulse>
             ) : (
@@ -903,18 +1123,10 @@ export default function OverviewScreen() {
             )
           ) : balance.isExhausted ? (
             <View style={{ gap: theme.spacing.sm }}>
-              <Text
-                variant="display"
-                accessibilityLabel={`${formatExact(balance.remaining, { bare: false, withUnit: true })} left`}
-              >
-                {formatMoney(balance.remaining)}
-              </Text>
-              <Text variant="captionStrong" tone="primary">
-                {`${formatMoney(balance.used, { compact: false })} of ${formatMoney(balance.purchased, { compact: false })} used`}
-              </Text>
-              <Text variant="micro" tone="tertiary">
-                Credits used
-              </Text>
+              <MoneyDisplay
+                amount={balance.remaining}
+                caption={`${formatMoney(balance.used, { compact: false })} of ${formatMoney(balance.purchased, { compact: false })} used`}
+              />
               {balance.overageUsd !== null && balance.overageUsd > 0 ? (
                 <Text variant="captionStrong" tone="danger">
                   {`${formatMoney(balance.overageUsd)} over purchased credits`}
@@ -927,9 +1139,9 @@ export default function OverviewScreen() {
                 warning, and the two now differ in words, not just in tone.
               */}
               <ProgressMeter
-                value={balance.utilisationUnclamped}
+                value={balance.utilisationUnclamped ?? 1}
                 tone={balance.isOver ? 'danger' : 'warning'}
-                accessibilityLabel="Credits used"
+                caption="Credits used"
               />
               <RemedyRow
                 label="Add credits at openrouter.ai/settings/credits"
@@ -943,14 +1155,18 @@ export default function OverviewScreen() {
             // exhausted balance. Say the actual state instead, and point at
             // the free-model allowance in Key limits below.
             <View style={{ gap: theme.spacing.sm }}>
-              <Text variant="captionStrong" tone="primary">
+              <Text variant="title1" tone="primary">
                 No credits purchased
               </Text>
-              <Text variant="caption" tone="tertiary">
-                {keyUsage.freeModelLimit !== null
-                  ? `Free models draw on a daily allowance of ${formatInteger(keyUsage.freeModelLimit)} requests — see Key limits below.`
-                  : 'Free models draw on a daily allowance — see Key limits below.'}
-              </Text>
+              {keyUsage.freeModelLimit !== null ? (
+                <Text variant="caption" tone="tertiary">
+                  {`Free models draw on a daily allowance of ${plural(keyUsage.freeModelLimit, 'request')} — see Key limits below.`}
+                </Text>
+              ) : (
+                <Text variant="caption" tone="tertiary">
+                  No credits have been purchased yet.
+                </Text>
+              )}
               <RemedyRow
                 label="Add credits at openrouter.ai/settings/credits"
                 hint="Opens openrouter.ai in your browser; this app has no purchase flow"
@@ -976,7 +1192,7 @@ export default function OverviewScreen() {
           )
         ) : !keySettled ? (
           keyQuery.isPending || !keyQuery.error ? (
-            <SkeletonPulse>
+            <SkeletonPulse accessibilityLabel="Loading key spend">
               <Skeleton height={44} width="55%" />
             </SkeletonPulse>
           ) : (
@@ -1002,29 +1218,49 @@ export default function OverviewScreen() {
       {canAnalytics ? (
         analyticsAllEmpty ? (
           <Section>
-            <SectionHeader title="Spend over time" />
-            <Surface level="base" padding={theme.spacing.lg}>
-              <EmptyState
-                compact
-                icon="usage"
-                style={STATE}
-                title="No activity in this window"
-                body="Nothing was recorded in this window."
-                action={showLast90DaysAction}
+            <View ref={chartSectionRef}>
+              <SectionHeader
+                title="Spend over time"
+                scope={overviewQuery.isPlaceholderData ? 'Previous window' : undefined}
               />
-            </Surface>
+              <Surface level="base" padding={theme.spacing.lg}>
+                <EmptyState
+                  compact
+                  icon="usage"
+                  style={STATE}
+                  title="No activity in this window"
+                  body="Nothing was recorded in this window."
+                  action={showLast90DaysAction}
+                />
+              </Surface>
+            </View>
           </Section>
         ) : (
           <Section>
-            <View style={{ gap: theme.spacing.md }}>
-              <SectionHeader title="Spend over time" />
-              {overviewQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+            <View ref={chartSectionRef} style={{ gap: theme.spacing.md }}>
+              <SectionHeader
+                title="Spend over time"
+                scope={overviewQuery.isPlaceholderData ? 'Previous window' : undefined}
+              />
               {!overviewSettled ? (
                 overviewQuery.isPending ? (
-                  <SkeletonPulse style={{ gap: theme.spacing.md }}>
-                    <SkeletonChart height={190} />
-                    <Skeleton width="70%" height={13} />
-                  </SkeletonPulse>
+                  isOfflinePending(overviewQuery.isPending, overviewQuery.fetchStatus, online) ? (
+                    <ErrorState
+                      compact
+                      style={STATE}
+                      error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+                      onRetry={() => void overviewQuery.refetch()}
+                      busy={false}
+                    />
+                  ) : (
+                    <SkeletonPulse
+                      accessibilityLabel="Loading spend over time"
+                      style={{ gap: theme.spacing.md }}
+                    >
+                      <SkeletonChart height={190} />
+                      <Skeleton width="70%" height={13} />
+                    </SkeletonPulse>
+                  )
                 ) : overviewQuery.error ? (
                   // The chart section owns this read's failure. The stats
                   // section below renders nothing in this state rather than a
@@ -1042,7 +1278,30 @@ export default function OverviewScreen() {
                     busy={overviewQuery.isFetching || previousQuery.isFetching}
                   />
                 ) : null
-              ) : series === null ? null : seriesEmpty ? (
+              ) : series === null ? null : spendUnavailable ? (
+                <Surface level="base" padding={theme.spacing.lg}>
+                  <Text variant="headline" tone="secondary">
+                    Spend was not reported for this window
+                  </Text>
+                  <Text variant="caption" tone="tertiary">
+                    OpenRouter returned activity without a spend figure, so no spend total can be
+                    shown.
+                  </Text>
+                </Surface>
+              ) : seriesEmpty && trimmedOnlyActive && series ? (
+                <Surface level="base" padding={theme.spacing.lg}>
+                  <Text variant="headline" tone="secondary">
+                    {series.granularity === 'week'
+                      ? 'Current week to date shows spend'
+                      : series.granularity === 'hour'
+                        ? 'Current hour to date shows spend'
+                        : 'Current period to date shows spend'}
+                  </Text>
+                  <Text variant="caption" tone="tertiary">
+                    {`${formatMoney(series.trimmedBucketValue)} in the current partial ${series.granularity === 'week' ? 'week' : series.granularity === 'hour' ? 'hour' : 'period'} — completed periods show no spend in this window.`}
+                  </Text>
+                </Surface>
+              ) : seriesEmpty ? (
                 spendFreeStats ? (
                   // Free but active: the spend chart is legitimately blank, so
                   // the well promotes tokens to the display slot and says the
@@ -1058,7 +1317,10 @@ export default function OverviewScreen() {
                     </Text>
                     <Text
                       variant="display"
-                      accessibilityLabel={`${formatInteger(spendFreeStats.promptTokens + spendFreeStats.completionTokens)} tokens`}
+                      accessibilityLabel={plural(
+                        spendFreeStats.promptTokens + spendFreeStats.completionTokens,
+                        'token'
+                      )}
                     >
                       {formatTokens(spendFreeStats.promptTokens + spendFreeStats.completionTokens)}
                     </Text>
@@ -1066,7 +1328,7 @@ export default function OverviewScreen() {
                       All requests free in this window
                     </Text>
                     <Text variant="caption" tone="tertiary">
-                      {`${formatInteger(spendFreeStats.requests)} requests · ${formatMoney(spendFreeStats.totalCost)} spend`}
+                      {`${plural(spendFreeStats.requests, 'request')} · ${formatMoney(spendFreeStats.totalCost)} spend`}
                     </Text>
                     {chartRangeLabel ? (
                       <Text variant="micro" tone="tertiary">
@@ -1093,7 +1355,6 @@ export default function OverviewScreen() {
                     values={chartValues}
                     granularity={series.granularity}
                     valueKind="money"
-                    height={190}
                     accessibilityLabel={chartAccessibilityLabel}
                     color={overviewSwitching ? theme.colors.textTertiary : undefined}
                   />
@@ -1101,7 +1362,7 @@ export default function OverviewScreen() {
                     {[
                       `${formatMoney(series.windowTotal)} total`,
                       describeShape(series),
-                      `~${formatMoney(dailyMean(series))}/day`,
+                      `~${formatMoney(dailyMean(series, timeRange))}/day`,
                     ].join(' · ')}
                   </Text>
                   {chartRangeLabel ? (
@@ -1129,20 +1390,31 @@ export default function OverviewScreen() {
       {canAnalytics && !analyticsAllEmpty && (overviewSettled || overviewQuery.isPending) ? (
         <Section>
           <View style={{ gap: theme.spacing.md }}>
-            <SectionHeader title="This period" />
-            {overviewQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+            <SectionHeader
+              title="This period"
+              scope={overviewQuery.isPlaceholderData ? 'Previous window' : undefined}
+            />
             {!overviewSettled ? (
               // Pending: skeleton. Failed with nothing cached: the chart
               // section above owns the one ErrorState for this shared read, so
               // this section stays quiet instead of shouting the same sentence.
+              // Offline-pending is the same ownership: quiet (`null`), never
+              // a skeleton pulsing indefinitely for a paused read.
               overviewQuery.isPending ? (
-                <SkeletonStats count={4} />
+                isOfflinePending(
+                  overviewQuery.isPending,
+                  overviewQuery.fetchStatus,
+                  online
+                ) ? null : (
+                  <SkeletonStats count={4} wrap accessibilityLabel="Loading this period" />
+                )
               ) : null
             ) : stats === null ? null : (
               <Surface level="base" padding={theme.spacing.lg}>
                 <View style={[styles.grid, { gap: theme.spacing.lg }]}>
                   <Stat
                     label="Requests"
+                    reserveDeltaSlot
                     value={formatInteger(stats.requests)}
                     delta={requestsDelta.delta}
                     deltaTone="neutral"
@@ -1151,6 +1423,7 @@ export default function OverviewScreen() {
                   />
                   <Stat
                     label="Tokens"
+                    reserveDeltaSlot
                     value={formatTokens(totalTokens)}
                     delta={tokensDelta.delta}
                     deltaTone="neutral"
@@ -1159,19 +1432,23 @@ export default function OverviewScreen() {
                   />
                   <Stat
                     label="Cost per request"
-                    value={formatMoney(stats.costPerRequest)}
+                    reserveDeltaSlot
+                    value={spendUnavailable ? formatMoney(null) : formatMoney(stats.costPerRequest)}
                     delta={costPerRequestDelta.delta}
                     deltaTone="semantic"
                     higherIsBetter={false}
                     detail={
-                      costPerRequestDelta.detail ??
-                      (stats.spendFree ? 'All requests free' : undefined)
+                      spendUnavailable
+                        ? 'Spend not reported'
+                        : (costPerRequestDelta.detail ??
+                          (stats.spendFree ? 'All requests free' : undefined))
                     }
                     style={styles.cell}
                   />
                   {stats.reasoningShare !== null ? (
                     <Stat
                       label="Reasoning share"
+                      reserveDeltaSlot
                       value={formatPercent(stats.reasoningShare, { decimals: 0 })}
                       detail={`of ${formatTokens(stats.completionTokens)} output`}
                       style={styles.cell}
@@ -1179,6 +1456,7 @@ export default function OverviewScreen() {
                   ) : (
                     <Stat
                       label="Reasoning share"
+                      reserveDeltaSlot
                       value="—"
                       detail="No output tokens"
                       style={styles.cell}
@@ -1201,7 +1479,15 @@ export default function OverviewScreen() {
         <SectionHeader title="Key limits" />
         {!keySettled ? (
           keyQuery.isPending || !keyQuery.error ? (
-            <SkeletonPulse>
+            <SkeletonPulse
+              accessibilityLabel="Loading key limits"
+              style={{ gap: theme.spacing.md }}
+            >
+              <Skeleton width="55%" height={18} />
+              <Skeleton width="100%" height={8} radius={theme.radius.md} />
+              <Skeleton width="70%" height={13} />
+              <Skeleton width="100%" height={8} radius={theme.radius.md} />
+              <Skeleton width="60%" height={13} />
               <Skeleton width="100%" height={64} radius={theme.radius.md} />
             </SkeletonPulse>
           ) : (
@@ -1228,13 +1514,10 @@ export default function OverviewScreen() {
 
             {keyUsage.isUncapped ? (
               <>
-                {/* The warning is a short labelled chip line with a neutral
-                    body — never a paragraph of amber text competing with the
-                    remedy link below it. */}
-                <View style={styles.chipLine}>
-                  <Icon name="warning" size={16} tone="warning" />
-                  <Chip label="No spend cap" tone="warning" />
-                </View>
+                {/* The meter below carries the "no spend cap" statement on
+                    its own; a warning chip repeating it (plus an icon line)
+                    stated the same fact three times. The sentence here is
+                    the consequence, not a second statement of the cap. */}
                 <Text variant="caption" tone="secondary">
                   A runaway loop bills the account until you notice.
                 </Text>
@@ -1249,27 +1532,26 @@ export default function OverviewScreen() {
               </>
             ) : (
               <>
-                <ProgressMeter
-                  value={keyUsage.limitUsed}
-                  tone={consumptionTone(keyUsage.limitUsed)}
-                  caption={
-                    keyUsage.limit !== null
-                      ? `Used against a ${formatMoney(keyUsage.limit)} cap`
-                      : 'Used against this key’s limit'
-                  }
-                />
-                {keyUsage.limitRemaining !== null ? (
-                  <Text variant="caption" tone="tertiary">
-                    {`${formatMoney(keyUsage.limitRemaining)} left`}
-                  </Text>
-                ) : null}
-                {/* §7.2's `limit_reset` countdown. A cap with no reset period
-                    refills never, which is worth stating under a meter that is
-                    otherwise read as "this refills". */}
-                <ResetCountdown
-                  reset={keyQuery.data?.limit_reset ?? null}
-                  fallback="Does not reset automatically"
-                />
+                <View style={{ gap: theme.spacing.xs }}>
+                  <ProgressMeter
+                    value={keyUsage.limitUsed}
+                    tone={consumptionTone(keyUsage.limitUsed)}
+                    caption={
+                      keyUsage.limit !== null
+                        ? `Used against a ${formatMoney(keyUsage.limit)} cap`
+                        : 'Used against this key’s limit'
+                    }
+                  />
+                  {keyUsage.limitRemaining !== null ? (
+                    <Text variant="caption" tone="tertiary">
+                      {`${formatMoney(keyUsage.limitRemaining)} left`}
+                    </Text>
+                  ) : null}
+                  <ResetCountdown
+                    reset={keyQuery.data?.limit_reset ?? null}
+                    fallback="Does not reset automatically"
+                  />
+                </View>
               </>
             )}
 
@@ -1279,47 +1561,35 @@ export default function OverviewScreen() {
                 same mini-meter treatment rather than a second visual
                 language for the same kind of quantity. */}
             {keyUsage.freeModelLimit !== null ? (
-              freeModelUsedFraction !== null ? (
-                <View style={{ gap: theme.spacing.xs }}>
-                  <ProgressMeter
-                    value={freeModelUsedFraction}
-                    tone="accent"
-                    caption="Free-model requests today"
-                  />
-                  <Text variant="caption" tone="secondary" tabular>
+              <View style={{ gap: theme.spacing.xs }}>
+                <View style={styles.spread}>
+                  <Text variant="caption" tone="secondary">
+                    Free-model requests today
+                  </Text>
+                  <Text variant="captionStrong" tabular>
                     {keyUsage.freeModelRemaining !== null
                       ? `${formatInteger(keyUsage.freeModelRemaining)} of ${formatInteger(
                           keyUsage.freeModelLimit
                         )} left`
                       : formatInteger(keyUsage.freeModelLimit)}
                   </Text>
-                  <Text variant="micro" tone="tertiary">
-                    {keyUsage.isFreeTier
-                      ? 'Free models draw on this daily allowance instead of your credits.'
-                      : 'Free models draw on a separate daily allowance, not on the spend cap above.'}
-                  </Text>
                 </View>
-              ) : (
-                <View style={{ gap: 2 }}>
-                  <View style={styles.spread}>
-                    <Text variant="caption" tone="secondary">
-                      Free-model requests today
-                    </Text>
-                    <Text variant="captionStrong" tabular>
-                      {keyUsage.freeModelRemaining !== null
-                        ? `${formatInteger(keyUsage.freeModelRemaining)} of ${formatInteger(
-                            keyUsage.freeModelLimit
-                          )} left`
-                        : formatInteger(keyUsage.freeModelLimit)}
-                    </Text>
-                  </View>
-                  <Text variant="micro" tone="tertiary">
-                    {keyUsage.isFreeTier
-                      ? 'Free models draw on this daily allowance instead of your credits.'
-                      : 'Free models draw on a separate daily allowance, not on the spend cap above.'}
-                  </Text>
-                </View>
-              )
+                {freeModelUsedFraction !== null ? (
+                  // No visible caption: the spread row above already carries
+                  // the label, and a meter caption would print it twice. The
+                  // accessibility label still names the meter.
+                  <ProgressMeter
+                    value={freeModelUsedFraction}
+                    tone="accent"
+                    accessibilityLabel="Free-model requests today"
+                  />
+                ) : null}
+                <Text variant="micro" tone="tertiary">
+                  {keyUsage.isFreeTier
+                    ? 'Free models draw on this daily allowance instead of your credits.'
+                    : 'Free models draw on a separate daily allowance, not on the spend cap above.'}
+                </Text>
+              </View>
             ) : null}
 
             {keyTrioAllZero ? (
@@ -1367,18 +1637,27 @@ export default function OverviewScreen() {
       ) : null}
 
       {/* ------------------------------------------------------ top models */}
-      {canAnalytics && !analyticsAllEmpty ? (
+      {canAnalytics &&
+      !(chartStatsEmpty && modelsSettled && topModelsRaw.length === 0 && !modelsQuery.error) ? (
         <Section>
           <View style={{ gap: theme.spacing.md }}>
-            <SectionHeader title="Top models" />
-            {modelsQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+            <SectionHeader
+              title="Top models"
+              scope={modelsQuery.isPlaceholderData ? 'Previous window' : undefined}
+            />
             {!modelsSettled ? (
               modelsQuery.isPending ? (
-                <SkeletonPulse style={{ gap: theme.spacing.md }}>
-                  <Skeleton width="80%" height={13} />
-                  <Skeleton width="65%" height={13} />
-                  <Skeleton width="70%" height={13} />
-                </SkeletonPulse>
+                isOfflinePending(modelsQuery.isPending, modelsQuery.fetchStatus, online) ? (
+                  <ErrorState
+                    compact
+                    style={STATE}
+                    error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+                    onRetry={() => void modelsQuery.refetch()}
+                    busy={false}
+                  />
+                ) : (
+                  <SkeletonBars rows={3} accessibilityLabel="Loading top models" />
+                )
               ) : modelsQuery.error ? (
                 <ErrorState
                   compact
@@ -1393,32 +1672,29 @@ export default function OverviewScreen() {
                 No models recorded in this window.
               </Text>
             ) : (
-              <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.md }}>
+              <View style={{ gap: theme.spacing.md }}>
                 {zeroSpendRanking ? (
                   <Text variant="caption" tone="tertiary">
                     Ranked by tokens — no spend in this window
                   </Text>
+                ) : negativeSpendRanking ? (
+                  <Text variant="caption" tone="tertiary">
+                    Ranked by spend — no positive spend in this window
+                  </Text>
                 ) : null}
                 <RankedBars
                   items={topModels}
-                  formatValue={
-                    zeroSpendRanking
-                      ? (value) => formatTokens(value)
-                      : (value) => formatMoney(value)
-                  }
-                  formatDetail={(item) => {
-                    if (zeroSpendRanking) return `${formatInteger(item.requestCount)} req`;
-                    if (item.key === '__other__') return `${formatTokens(item.tokens)} tok`;
-                    return item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined;
-                  }}
+                  formatValue={topFormatValue}
+                  formatDetail={topFormatDetail}
                   onPressItem={openModel}
                   isItemPressable={isModelPressable}
                   leading={renderModelLeading}
                   maxRows={MODEL_LIMIT + 1}
                   accessibilityLabel="Top models"
+                  accessibilityHint="Opens the model detail page"
                 />
                 {modelsQuery.data?.truncated ? <TruncationNote /> : null}
-              </Surface>
+              </View>
             )}
           </View>
         </Section>
@@ -1458,6 +1734,8 @@ function RemedyRow({
           : null,
         {
           minHeight: MIN_TOUCH_TARGET,
+          borderWidth: theme.hairline,
+          borderColor: theme.colors.borderStrong,
           borderRadius: theme.radius.md,
           paddingHorizontal: theme.spacing.md,
           paddingVertical: theme.spacing.xs,
@@ -1503,7 +1781,6 @@ const styles = StyleSheet.create({
   // so a physical right margin would become outer-edge space and the gutter
   // between label and figure would collapse.
   spreadText: { flexShrink: 1, marginEnd: 12 },
-  chipLine: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   remedyRow: {
     flexDirection: 'row',
     alignItems: 'center',

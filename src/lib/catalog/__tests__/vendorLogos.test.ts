@@ -2,8 +2,17 @@ import {
   buildProviderIconMap,
   normalizeVendor,
   vendorLogoCandidates,
-  vendorLogoUrl,
+  type ProviderIconMap,
 } from '../vendorLogos';
+
+/** The best single candidate, or `null` — the shape the deleted `vendorLogoUrl` had. */
+function vendorLogoUrl(
+  name: string,
+  icons: ProviderIconMap = {},
+  kind: 'author' | 'provider' = 'author'
+): string | null {
+  return vendorLogoCandidates(name, icons, kind)[0] ?? null;
+}
 
 describe('normalizeVendor', () => {
   it('folds the author slug, the provider name and the variant prefix together', () => {
@@ -117,5 +126,111 @@ describe('buildProviderIconMap', () => {
     expect(vendorLogoUrl('AionLabs', icons, 'provider')).toBe(
       'https://openrouter.ai/images/icons/Aion.png'
     );
+  });
+});
+
+describe('candidate fallback chain', () => {
+  it('flattens table then live list (author) / live list then table (provider)', () => {
+    const both = {
+      anthropic: 'https://t0.gstatic.com/faviconV2?url=https://anthropic.example&size=256',
+    };
+    const author = vendorLogoCandidates('anthropic', both, 'author');
+    expect(author).toHaveLength(2);
+    expect(author[0]).toBe('https://openrouter.ai/images/icons/Anthropic.svg');
+    expect(author[1]).toContain('/image-proxy?url=');
+    const provider = vendorLogoCandidates('anthropic', both, 'provider');
+    expect(provider).toHaveLength(2);
+    expect(provider[0]).toContain('/image-proxy?url=');
+    expect(provider[1]).toBe('https://openrouter.ai/images/icons/Anthropic.svg');
+    // The gstatic size rewrite still applies to proxied https URLs.
+    expect(decodeURIComponent(provider[0]!.split('url=')[1]!)).toContain('size=128');
+  });
+
+  it('deduplicates identical candidates from both sources', () => {
+    const same = { anthropic: 'https://openrouter.ai/images/icons/Anthropic.svg' };
+    expect(vendorLogoCandidates('anthropic', same, 'author')).toEqual([
+      'https://openrouter.ai/images/icons/Anthropic.svg',
+    ]);
+  });
+});
+
+describe('icon URL hardening', () => {
+  it('rejects http: external and first-party icon URLs', () => {
+    expect(
+      vendorLogoCandidates('new-lab', { newlab: 'http://example.com/icon.png' }, 'provider')
+    ).toEqual([]);
+    // Falls back to the static table instead of proxying plaintext.
+    expect(
+      vendorLogoCandidates('anthropic', { anthropic: 'http://example.com/icon.png' }, 'provider')
+    ).toEqual(['https://openrouter.ai/images/icons/Anthropic.svg']);
+    expect(
+      vendorLogoCandidates('new-lab', { newlab: 'http://openrouter.ai/images/icons/X.svg' })
+    ).toEqual([]);
+  });
+
+  it('rejects private/loopback/literal-IP and overlong URLs', () => {
+    for (const bad of [
+      'https://169.254.169.254/latest/meta-data',
+      'https://127.0.0.1:8443/icon.png',
+      'https://127.0.0.1/icon.png',
+      'https://localhost/icon.png',
+      'https://printer.local/icon.png',
+      'https://svc.internal/icon.png',
+      'https://[::1]/icon.png',
+      `https://example.com/${'a'.repeat(2100)}`,
+    ]) {
+      expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
+    }
+  });
+
+  it('rewrites the first-party faviconV2 size to 128', () => {
+    const icons = {
+      newlab: 'https://openrouter.ai/faviconV2?url=https://newlab.ai&size=256',
+    };
+    expect(vendorLogoCandidates('new-lab', icons)[0]).toContain('size=128');
+  });
+
+  it('validates the nested target of an image-proxy URL', () => {
+    const evilInner = encodeURIComponent('http://169.254.169.254/latest/meta-data');
+    expect(
+      vendorLogoCandidates('new-lab', {
+        newlab: `https://openrouter.ai/api/frontend/v1/image-proxy?url=${evilInner}`,
+      })
+    ).toEqual([]);
+    const gstaticInner = encodeURIComponent(
+      'https://t0.gstatic.com/faviconV2?url=https://newlab.ai&size=256'
+    );
+    const [candidate] = vendorLogoCandidates('new-lab', {
+      newlab: `https://openrouter.ai/api/frontend/v1/image-proxy?url=${gstaticInner}`,
+    });
+    expect(candidate).toContain('image-proxy?url=');
+    expect(decodeURIComponent(candidate!.split('url=')[1]!)).toContain('size=128');
+  });
+});
+
+describe('prototype-chain safety', () => {
+  it("returns no candidates for 'constructor' instead of throwing", () => {
+    expect(() => vendorLogoCandidates('constructor', {})).not.toThrow();
+    expect(vendorLogoCandidates('constructor', {})).toEqual([]);
+    expect(vendorLogoCandidates('__proto__', {})).toEqual([]);
+  });
+
+  it('records a provider whose slug is constructor', () => {
+    const map = buildProviderIconMap([
+      { slug: 'constructor', icon: { url: '/images/icons/C.svg' } },
+    ]);
+    expect(Object.hasOwn(map, 'constructor')).toBe(true);
+    expect(map['constructor']).toBe('/images/icons/C.svg');
+    expect(vendorLogoCandidates('constructor', map)).toEqual([
+      'https://openrouter.ai/images/icons/C.svg',
+    ]);
+  });
+
+  it('lets a slug win over a colliding display name from another provider', () => {
+    const map = buildProviderIconMap([
+      { slug: 'reseller-x', displayName: 'xAI', icon: { url: '/images/icons/Reseller.svg' } },
+      { slug: 'xai', displayName: 'xAI Inc', icon: { url: '/images/icons/XAI.svg' } },
+    ]);
+    expect(map['xai']).toBe('/images/icons/XAI.svg');
   });
 });

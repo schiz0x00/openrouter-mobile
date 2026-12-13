@@ -52,8 +52,23 @@ export interface ApiErrorOptions {
    * vague "wait a moment".
    */
   retryAfterMs?: number;
+  /**
+   * Epoch-ms deadline the server-named wait ends at. Derived from
+   * `retryAfterMs` at construction when not supplied, so a countdown in the UI
+   * measures *remaining* time from the deadline instead of restarting the full
+   * wait every time the error state remounts.
+   */
+  retryAfterUntil?: number;
   cause?: unknown;
 }
+
+/**
+ * The longest server-named `Retry-After` wait the client will sit through
+ * itself (in `client.ts`'s retry loop). Above it the request fails fast with
+ * the wait carried on the error, and {@link withRetryAfter} names the real
+ * wait in the remedy instead of the generic "wait a moment".
+ */
+export const MAX_HONOURED_RETRY_AFTER_MS = 5_000;
 
 const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string }> = {
   offline: { retryable: true, remedy: 'Check your connection and try again.' },
@@ -61,7 +76,10 @@ const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string 
   // No remedy: a cancellation is never user-facing — the user is the one who
   // caused it, and react-query discards the error rather than rendering it.
   cancelled: { retryable: false },
-  unauthorized: { retryable: false, remedy: 'Your API key is missing, invalid, or expired.' },
+  unauthorized: {
+    retryable: false,
+    remedy: 'Check the key, or create a new one at openrouter.ai/settings/keys.',
+  },
   forbidden_management_key: {
     retryable: false,
     remedy:
@@ -86,7 +104,7 @@ const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string 
   bad_request: { retryable: false },
   server: { retryable: true, remedy: 'OpenRouter had a problem. Try again shortly.' },
   parse: { retryable: false },
-  unknown: { retryable: true },
+  unknown: { retryable: true, remedy: 'Try again. If it keeps failing, pull to refresh.' },
 };
 
 export class ApiError extends Error {
@@ -96,6 +114,7 @@ export class ApiError extends Error {
   readonly remedy?: string;
   readonly retryable: boolean;
   readonly retryAfterMs?: number;
+  readonly retryAfterUntil?: number;
 
   constructor(options: ApiErrorOptions) {
     super(options.message);
@@ -106,6 +125,11 @@ export class ApiError extends Error {
     this.remedy = options.remedy ?? KIND_DEFAULTS[options.kind].remedy;
     this.retryable = options.retryable ?? KIND_DEFAULTS[options.kind].retryable;
     if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
+    if (options.retryAfterUntil !== undefined) {
+      this.retryAfterUntil = options.retryAfterUntil;
+    } else if (options.retryAfterMs !== undefined) {
+      this.retryAfterUntil = Date.now() + options.retryAfterMs;
+    }
     if (options.cause !== undefined) this.cause = options.cause;
   }
 
@@ -122,6 +146,57 @@ export class ApiError extends Error {
 
 export function isApiError(value: unknown): value is ApiError {
   return value instanceof ApiError;
+}
+
+/**
+ * Milliseconds left of a server-named `Retry-After` wait, measured against the
+ * deadline carried on the error — never a fresh restart of `retryAfterMs`, so
+ * a remounted error state counts down what is actually left. Zero when the
+ * wait has elapsed or the error carries no wait.
+ */
+export function retryAfterRemainingMs(error: ApiError, now: number = Date.now()): number {
+  if (error.retryAfterUntil === undefined) return 0;
+  return Math.max(0, error.retryAfterUntil - now);
+}
+
+/** The remedy that names a server-requested wait, pluralised: "Wait 1 second…" / "Wait 60 seconds…". */
+export function retryAfterWaitRemedy(waitMs: number): string {
+  const seconds = Math.max(1, Math.ceil(waitMs / 1000));
+  return `Wait ${seconds} second${seconds === 1 ? '' : 's'} before trying again.`;
+}
+
+/**
+ * Rebuilds `error` carrying a server-named `Retry-After` wait: the deadline is
+ * stamped (`now + waitMs`) and, when the wait exceeds the window the client
+ * will sit through ({@link MAX_HONOURED_RETRY_AFTER_MS}), the remedy names the
+ * real wait instead of the vague default. Short waits keep the error's own
+ * remedy. `retryable` is preserved explicitly — the kind default would lose
+ * the one exception the classifier sets by hand (a 408's `retryable: true` on
+ * kind `bad_request`).
+ *
+ * This is the one rebuild both transport paths share: the client's `attempt`
+ * (`client.ts`) and the connect probe (`probeKey` in `state/credential.ts`),
+ * which bypasses the client and previously dropped the header entirely.
+ */
+export function withRetryAfter(
+  error: ApiError,
+  retryAfterMs: number,
+  now: number = Date.now()
+): ApiError {
+  return new ApiError({
+    kind: error.kind,
+    status: error.status,
+    code: error.code,
+    message: error.message,
+    remedy:
+      retryAfterMs > MAX_HONOURED_RETRY_AFTER_MS
+        ? retryAfterWaitRemedy(retryAfterMs)
+        : error.remedy,
+    retryable: error.retryable,
+    retryAfterMs,
+    retryAfterUntil: now + retryAfterMs,
+    cause: error.cause,
+  });
 }
 
 /* --------------------------------------------------------- retry budget -- */
@@ -198,19 +273,25 @@ const CREDITS_HINT = /insufficient credits|not enough credits|add credits/i;
  * not every error path uses it, so the body is best-effort parsed and the
  * message is only ever used for *classification*, never for display — we build
  * our own display text so a hostile or malformed body cannot inject copy.
+ *
+ * `retryAfterMs` is the parsed `Retry-After` header when the caller read one
+ * (the client does; the connect probe must too — see {@link withRetryAfter});
+ * when supplied it is carried on the error with its deadline stamped.
  */
-export function errorFromResponse(status: number, body: unknown): ApiError {
+export function errorFromResponse(status: number, body: unknown, retryAfterMs?: number): ApiError {
+  const error = errorFromResponseInternal(status, body);
+  return retryAfterMs !== undefined ? withRetryAfter(error, retryAfterMs) : error;
+}
+
+function errorFromResponseInternal(status: number, body: unknown): ApiError {
   const envelope = extractEnvelope(body);
 
   if (status === 401) {
-    const msg = envelope?.message ?? '';
     return new ApiError({
       kind: 'unauthorized',
       status,
       code: envelope?.code,
-      message: /cookie/i.test(msg)
-        ? 'OpenRouter did not accept the stored key.'
-        : 'Your OpenRouter API key was rejected.',
+      message: 'OpenRouter did not accept this key.',
       cause: body,
     });
   }
@@ -265,7 +346,7 @@ export function errorFromResponse(status: number, body: unknown): ApiError {
       kind: 'not_found',
       status,
       code: envelope?.code,
-      message: 'That resource no longer exists or is not visible to this key.',
+      message: 'That resource no longer exists or is not available.',
       cause: body,
     });
   }
@@ -307,11 +388,17 @@ export function errorFromResponse(status: number, body: unknown): ApiError {
       message: CREDITS_HINT.test(msg)
         ? 'Your OpenRouter account is out of credits.'
         : 'OpenRouter rejected the request.',
+      remedy: CREDITS_HINT.test(msg) ? 'Add credits at openrouter.ai/settings/credits.' : undefined,
       cause: body,
     });
   }
 
-  return new ApiError({ kind: 'unknown', status, message: 'Something went wrong.', cause: body });
+  return new ApiError({
+    kind: 'unknown',
+    status,
+    message: 'This could not be loaded.',
+    cause: body,
+  });
 }
 
 interface ErrorEnvelope {
@@ -348,11 +435,11 @@ export function toApiError(err: unknown): ApiError {
     }
     return new ApiError({
       kind: 'unknown',
-      message: 'Something went wrong.',
+      message: 'This could not be loaded.',
       cause: err,
     });
   }
-  return new ApiError({ kind: 'unknown', message: 'Something went wrong.', cause: err });
+  return new ApiError({ kind: 'unknown', message: 'This could not be loaded.', cause: err });
 }
 
 /**

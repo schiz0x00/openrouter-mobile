@@ -15,7 +15,13 @@
  *     `fill="url(#id)"` reference resolves within one SVG document. The
  *     overlay is the *bottom* layer: the base `Svg` (gridlines, crosshair,
  *     handle) renders after it, so the scrub affordances are never painted
- *     under the reveal's gradient.
+ *     under the reveal's gradient. The overlay is *temporary*: when the
+ *     reveal settles it unmounts and the base Svg draws area+line itself, so
+ *     a mounted chart never stacks two full-size Svg surfaces (charts#12).
+ *   - Scrub re-renders only the readout: the static plot, reveal overlay and
+ *     tick axis are `React.memo` leaves keyed on geometry/theme primitives,
+ *     and the crosshair/handle animated props live inside the memoised plot
+ *     reading shared values on the UI thread (charts#0/#11).
  *   - The scrubber runs entirely on the UI thread. The pan gesture writes a
  *     shared value; the crosshair and handle read it through
  *     `useAnimatedProps` (SVG attributes, not `style`, which react-native-svg
@@ -39,6 +45,7 @@ import {
   Platform,
   StyleSheet,
   View,
+  type GestureResponderEvent,
   type LayoutChangeEvent,
   type ViewProps,
 } from 'react-native';
@@ -58,7 +65,7 @@ import Svg, {
 } from 'react-native-svg';
 import { scheduleOnRN } from 'react-native-worklets';
 
-import { formatBucketLabel } from '../../lib/format/dates';
+import { formatBucketLabel, formatBucketReadout } from '../../lib/format/dates';
 import {
   formatMoney,
   formatMoneyAxis,
@@ -66,9 +73,12 @@ import {
   formatTokens,
 } from '../../lib/format/numbers';
 import { easeOut } from '../../theme/motion';
+import { useTabFocused } from '../../hooks/useTabWarm';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Text } from '../ui/Text';
 import {
+  countDomainMaxFor,
+  countTicksFor,
   domainMaxFor,
   linearPath,
   linearScale,
@@ -76,6 +86,7 @@ import {
   niceTicks,
   selectTickIndices,
   timeScale,
+  type Scale,
 } from './geometry';
 
 const AnimatedRect = Animated.createAnimatedComponent(Rect);
@@ -138,14 +149,495 @@ export interface TimeSeriesChartProps {
   formatBucket?: (date: Date) => string;
   /** Overrides the generated screen-reader summary. */
   accessibilityLabel?: string;
+  /** Metric noun for the adjustable plot name, e.g. 'Latency'. */
+  metricLabel?: string;
 }
 
-export function TimeSeriesChart({
+/* --------------------------------------------------- pure chart helpers -- */
+
+/**
+ * Identity of the visible window for scrub purposes: bucket count plus the
+ * first/last timestamps. A same-window refetch keeps the tuple (a legitimate
+ * scrub survives it); a range/metric switch or bucket roll changes it (the
+ * scrub must not). Exported for tests.
+ */
+export function scrubTupleKey(
+  n: number,
+  first: number | undefined,
+  last: number | undefined
+): string {
+  return `${n}:${first ?? ''}:${last ?? ''}`;
+}
+
+/**
+ * The scrub index that may be *displayed* this render: clamped into the
+ * current series, or `null` when the window tuple changed (the state clear
+ * is scheduled during render, but the stale index must not commit even for
+ * that one frame) or nothing is selected. Exported for tests.
+ */
+export function resolveScrubIndex(
+  scrubIndex: number | null,
+  n: number,
+  tupleChanged: boolean
+): number | null {
+  if (tupleChanged || scrubIndex == null || n === 0) return null;
+  return Math.max(0, Math.min(n - 1, scrubIndex));
+}
+
+/**
+ * Domain ceiling for this chart only. An all-negative (all-refund) window has
+ * `maxValue` seeded at 0, so `domainMaxFor`'s fallback of 1 would invent a
+ * labelled $1 ceiling above zero and squash the data under it — zero is the
+ * top rule there, and the span stays positive via the negative domainMin.
+ * `domainMaxFor` itself is unchanged for its other callers. Exported for tests.
+ */
+export function chartDomainMax(args: {
+  maxValue: number;
+  minValue: number;
+  valueKind: 'money' | 'count';
+  hasFormatTick: boolean;
+}): number {
+  const { maxValue, minValue, valueKind, hasFormatTick } = args;
+  if (maxValue > 0) {
+    return valueKind === 'count' && !hasFormatTick
+      ? countDomainMaxFor(maxValue)
+      : domainMaxFor(maxValue);
+  }
+  return minValue < 0 ? 0 : domainMaxFor(maxValue);
+}
+
+/** `1 day` / `3 days` — the idle readout singularises with the a11y summary. */
+export function timeUnitWord(granularity: 'hour' | 'day' | 'week', n: number): string {
+  const base = granularity === 'hour' ? 'hour' : granularity === 'week' ? 'week' : 'day';
+  return n === 1 ? base : `${base}s`;
+}
+
+export interface TickLabelBox {
+  left: number;
+  align: 'left' | 'center' | 'right';
+}
+
+/**
+ * Placement of one x tick label: first tick left-aligned at its bucket, last
+ * tick right-aligned ending at its bucket, middles centred (clamped inside
+ * the container). Centring every label clamped the last bucket's label a
+ * fixed 16pt left of its point (last bucket at width−8, box clamped to
+ * width−48, centre width−24). Exported for tests.
+ */
+export function tickLabelBox(args: {
+  index: number;
+  tickIndices: readonly number[];
+  x: number;
+  width: number;
+  labelWidth: number;
+}): TickLabelBox {
+  const { index, tickIndices, x, width, labelWidth } = args;
+  if (index === tickIndices[0]) return { left: x, align: 'left' };
+  if (index === tickIndices[tickIndices.length - 1]) {
+    return { left: Math.max(0, x - labelWidth), align: 'right' };
+  }
+  return {
+    left: Math.max(0, Math.min(x - labelWidth / 2, Math.max(0, width - labelWidth))),
+    align: 'center',
+  };
+}
+
+/* ------------------------------------------- memoised chart sub-trees -- */
+
+/*
+ * Scrub performance contract (charts#0/#11): `scrubIndex` is state of the
+ * chart root, so every bucket-boundary crossing re-renders the root. The
+ * expensive subtrees therefore live in `React.memo` leaves whose props are
+ * all geometry/theme primitives that do NOT change on a scrub — the memo
+ * comparison bails before any Svg/Text node is touched. The crosshair and
+ * handle still move every frame: they read shared values through
+ * `useAnimatedProps` inside the memoised plot, entirely on the UI thread.
+ * A `React.memo` on the chart alone could never do this, because the state
+ * change happens *inside* the chart.
+ */
+
+interface StaticPlotProps {
+  width: number;
+  height: number;
+  accent: string;
+  gridlineColor: string;
+  baselineColor: string;
+  axisLabelColor: string;
+  crosshairColor: string;
+  crosshairOpacity: number;
+  handleStroke: string;
+  showAxis: boolean;
+  hasData: boolean;
+  gridTicks: readonly number[];
+  yScale: Scale;
+  paddingLeft: number;
+  plotWidth: number;
+  axisWidth: number;
+  axisFontSize: number;
+  formatTickLabel: (value: number) => string;
+  line: string;
+  area: string;
+  baseline: number;
+  singlePointX?: number;
+  singlePointY?: number;
+  interactive: boolean;
+  scrubX: { readonly value: number };
+  scrubActive: { readonly value: number };
+  xs: readonly number[];
+  ys: readonly number[];
+  peakIndex: number;
+  handleBaselineY: number;
+  plotHeight: number;
+  revealDone: boolean;
+}
+
+const StaticPlot = React.memo(function StaticPlot({
+  width,
+  height,
+  accent,
+  gridlineColor,
+  baselineColor,
+  axisLabelColor,
+  crosshairColor,
+  crosshairOpacity,
+  handleStroke,
+  showAxis,
+  hasData,
+  gridTicks,
+  yScale,
+  paddingLeft,
+  plotWidth,
+  axisWidth,
+  axisFontSize,
+  formatTickLabel,
+  line,
+  area,
+  baseline,
+  singlePointX,
+  singlePointY,
+  interactive,
+  scrubX,
+  scrubActive,
+  xs,
+  ys,
+  peakIndex,
+  handleBaselineY,
+  plotHeight,
+  revealDone,
+}: StaticPlotProps) {
+  // Both affordances snap to the data point, not the finger: at daily
+  // granularity the raw finger x sat visibly off the bucket it inspected
+  // (charts#4). The handle rests at HANDLE_REST_OPACITY parked on the peak
+  // and reaches full strength only while scrubbing — never invisible, which
+  // is what hid the feature from first-time users (overview-usage#6).
+  // Parked-at-rest position: `scrubX` starts at 0 (left of every bucket,
+  // whose x is always past the axis gutter), which is the sentinel for
+  // "never scrubbed". Before the first scrub the handle sits on the peak —
+  // the one bucket a reader can already name — instead of needing an effect
+  // to move a shared value the gesture also owns.
+  const crosshairProps = useAnimatedProps(() => {
+    const target = scrubX.value === 0 ? (xs[peakIndex] ?? scrubX.value) : scrubX.value;
+    const idx = nearestIndex(xs, target);
+    const snappedX = idx >= 0 ? (xs[idx] ?? target) : target;
+    return {
+      x: snappedX - 0.5,
+      opacity: scrubActive.value,
+    };
+  });
+
+  const handleProps = useAnimatedProps(() => {
+    const target = scrubX.value === 0 ? (xs[peakIndex] ?? scrubX.value) : scrubX.value;
+    const idx = nearestIndex(xs, target);
+    const snappedX = idx >= 0 ? (xs[idx] ?? target) : target;
+    const y = idx >= 0 ? (ys[idx] ?? handleBaselineY) : handleBaselineY;
+    return {
+      cx: snappedX,
+      cy: y,
+      opacity: HANDLE_REST_OPACITY + (1 - HANDLE_REST_OPACITY) * scrubActive.value,
+    };
+  });
+
+  return (
+    <Svg width={width} height={height}>
+      <Defs>
+        <LinearGradient id="tsFill" x1="0" y1="0" x2="0" y2="1">
+          <Stop offset="0" stopColor={accent} stopOpacity={0.28} />
+          <Stop offset="1" stopColor={accent} stopOpacity={0.02} />
+        </LinearGradient>
+      </Defs>
+
+      {/* Horizontal gridlines only — vertical ones on a dense time axis are
+          pure noise. Each is drawn *and* labelled: an unlabelled gridline
+          advertises a scale the reader cannot read a single value off,
+          which is the difference between a chart and decoration. Zero is
+          excluded — it gets the baseline rule below.
+          Gated on `hasData`, because the domain fallback is a
+          divide-by-zero guard, not a scale: an all-zero series must not
+          draw gridlines beside an empty plot, inventing a range the
+          account never spent in. */}
+      {showAxis && hasData
+        ? gridTicks.map((t) => (
+            <React.Fragment key={`grid-${t}`}>
+              <Line
+                x1={paddingLeft}
+                x2={paddingLeft + plotWidth}
+                y1={yScale(t)}
+                y2={yScale(t)}
+                stroke={gridlineColor}
+                strokeWidth={1}
+              />
+              <SvgText
+                x={axisWidth - 4}
+                y={yScale(t) + axisFontSize * 0.36}
+                fill={axisLabelColor}
+                fontSize={axisFontSize}
+                fontWeight={600}
+                letterSpacing={0.3}
+                textAnchor="end"
+              >
+                {formatTickLabel(t)}
+              </SvgText>
+            </React.Fragment>
+          ))
+        : null}
+
+      {/* The zero / baseline rule. Drawn whether or not there is data: with
+          data it is the floor every value is read against, and without data
+          it is the only thing in the plot. */}
+      <Line
+        x1={paddingLeft}
+        x2={paddingLeft + plotWidth}
+        y1={baseline}
+        y2={baseline}
+        stroke={baselineColor}
+        strokeWidth={1}
+      />
+
+      {/* A one-bucket series: the lone moveto path draws nothing, so the
+          point itself is the mark (charts#8). */}
+      {singlePointX !== undefined && singlePointY !== undefined && hasData ? (
+        <Circle cx={singlePointX} cy={singlePointY} r={3.5} fill={accent} />
+      ) : null}
+      {/* The settled series draws in this (base) Svg once the reveal overlay
+          has unmounted (charts#12) — its `tsFill` gradient above is the one
+          the area fill references. */}
+      {revealDone && hasData && line ? (
+        <>
+          {area ? <Path d={area} fill="url(#tsFill)" /> : null}
+          <Path
+            d={line}
+            stroke={accent}
+            strokeWidth={2}
+            fill="none"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+        </>
+      ) : null}
+
+      {interactive ? (
+        <>
+          {/* §6.4's crosshair: the text ink at 40 % (dark) / 24 % (light),
+                not at full strength. At full strength it reads as a data mark
+                and competes with the series it is measuring; the fade on
+                `opacity` is the scrub's own appear/disappear, and it is
+                separate from this alpha. */}
+          <AnimatedRect
+            y={PADDING_TOP}
+            width={1}
+            height={plotHeight}
+            fill={crosshairColor}
+            fillOpacity={crosshairOpacity}
+            animatedProps={crosshairProps}
+          />
+          <AnimatedCircle
+            r={5}
+            fill={accent}
+            stroke={handleStroke}
+            strokeWidth={1.5}
+            animatedProps={handleProps}
+          />
+        </>
+      ) : null}
+    </Svg>
+  );
+});
+
+interface RevealOverlayProps {
+  width: number;
+  height: number;
+  accent: string;
+  line: string;
+  area: string;
+  drawProgress: { readonly value: number };
+}
+
+/**
+ * The draw-on reveal only. Mounted for the 520ms entrance; unmounted the
+ * moment the reveal settles, when the base `StaticPlot` draws the series
+ * itself — the chart never permanently stacks two full-size Svg surfaces
+ * (charts#12).
+ */
+const RevealOverlay = React.memo(function RevealOverlay({
+  width,
+  height,
+  accent,
+  line,
+  area,
+  drawProgress,
+}: RevealOverlayProps) {
+  const revealClipProps = useAnimatedProps(() => ({
+    width: drawProgress.value * width,
+  }));
+
+  return (
+    <View
+      style={[StyleSheet.absoluteFill, styles.revealClip]}
+      pointerEvents="none"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+    >
+      <Svg width={width} height={height}>
+        <Defs>
+          <LinearGradient id="tsFill" x1="0" y1="0" x2="0" y2="1">
+            <Stop offset="0" stopColor={accent} stopOpacity={0.28} />
+            <Stop offset="1" stopColor={accent} stopOpacity={0.02} />
+          </LinearGradient>
+          <ClipPath id="tsReveal">
+            <AnimatedRect x={0} y={0} height={height} {...revealClipProps} />
+          </ClipPath>
+        </Defs>
+        <G clipPath="url(#tsReveal)">
+          {area ? <Path d={area} fill="url(#tsFill)" /> : null}
+          <Path
+            d={line}
+            stroke={accent}
+            strokeWidth={2}
+            fill="none"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+        </G>
+      </Svg>
+    </View>
+  );
+});
+
+interface TickAxisProps {
+  width: number;
+  tickIndices: readonly number[];
+  timestamps: readonly number[];
+  xs: readonly number[];
+  labelWidth: number;
+  bucketLabel: (ts: number) => string;
+}
+
+/**
+ * X tick labels, hidden from assistive tech as a container: every date is
+ * already carried by the summary sibling and the adjustable value, so
+ * per-tick stops would only make screen-reader users swipe through ~7
+ * contextless duplicates per chart (charts#15).
+ */
+const TickAxis = React.memo(function TickAxis({
+  width,
+  tickIndices,
+  timestamps,
+  xs,
+  labelWidth,
+  bucketLabel,
+}: TickAxisProps) {
+  return (
+    <View
+      style={[styles.axis, { height: PADDING_BOTTOM }]}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+    >
+      {tickIndices.map((i) => {
+        const t = timestamps[i];
+        if (t === undefined) return null;
+        const x = xs[i] ?? 0;
+        const box = tickLabelBox({ index: i, tickIndices, x, width, labelWidth });
+        return (
+          <Text
+            key={i}
+            variant="micro"
+            tone="tertiary"
+            numberOfLines={1}
+            maxFontSizeMultiplier={1.3}
+            // Absolute placement keeps each label under its own bucket, so a
+            // thinned tick set stays aligned to the data instead of being
+            // justified across the full width. `x` includes the axis gutter,
+            // so placement is against the *container* width — the old
+            // plot-width clamp parked the last tick (~44pt) left of its
+            // bucket (overview-usage#5).
+            style={[styles.tick, { left: box.left, width: labelWidth, textAlign: box.align }]}
+          >
+            {bucketLabel(t)}
+          </Text>
+        );
+      })}
+    </View>
+  );
+});
+
+interface ChartReadoutProps {
+  activeTimestamp?: number;
+  activeValue?: number;
+  valueFormatter: (value: number) => string;
+  readoutLabel: (ts: number) => string;
+  hasData: boolean;
+  n: number;
+  unitWord: string;
+  showDragHint: boolean;
+}
+
+/**
+ * The visible readout leaf — the one node that *should* re-render on a scrub
+ * boundary cross, and the only chart subtree that does. The peak stays in
+ * the screen-reader summary, not duplicated here beside the caller caption
+ * that also names it (charts#1).
+ */
+const ChartReadout = React.memo(function ChartReadout({
+  activeTimestamp,
+  activeValue,
+  valueFormatter,
+  readoutLabel,
+  hasData,
+  n,
+  unitWord,
+  showDragHint,
+}: ChartReadoutProps) {
+  return (
+    <View style={styles.readout}>
+      {activeTimestamp !== undefined && activeValue !== undefined ? (
+        <>
+          <Text variant="captionStrong" tone="primary" tabular>
+            {valueFormatter(activeValue)}
+          </Text>
+          <Text variant="caption" tone="tertiary">
+            {readoutLabel(activeTimestamp)}
+          </Text>
+        </>
+      ) : hasData ? (
+        <>
+          <Text variant="caption" tone="tertiary">{`${n} ${unitWord}`}</Text>
+          {showDragHint ? (
+            <Text variant="caption" tone="tertiary">
+              Drag to inspect
+            </Text>
+          ) : null}
+        </>
+      ) : null}
+    </View>
+  );
+});
+
+export function TimeSeriesChartInner({
   timestamps,
   values,
   granularity,
   valueKind = 'money',
-  height = 200,
+  height,
   color,
   showAxis = true,
   scrubbable = true,
@@ -153,6 +645,7 @@ export function TimeSeriesChart({
   formatTick,
   formatBucket,
   accessibilityLabel,
+  metricLabel,
 }: TimeSeriesChartProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
@@ -162,6 +655,8 @@ export function TimeSeriesChart({
   const onLayout = useCallback((e: LayoutChangeEvent) => {
     setWidth(e.nativeEvent.layout.width);
   }, []);
+  const chartHeight = height ?? Math.round(Math.min(260, Math.max(190, width * 0.55)));
+  const focusedTab = useTabFocused();
 
   /* ------------------------------------------------------ effective data -- */
 
@@ -206,7 +701,12 @@ export function TimeSeriesChart({
 
   // The domain ceiling is the top nice tick, not the raw max, so the peak
   // sits below the highest labelled gridline (charts#3).
-  const domainMax = domainMaxFor(maxValue);
+  const domainMax = chartDomainMax({
+    maxValue,
+    minValue,
+    valueKind,
+    hasFormatTick: formatTick !== undefined,
+  });
   const domainMin = minValue < 0 ? -domainMaxFor(-minValue) : 0;
 
   const formatTickLabel = useCallback(
@@ -223,11 +723,17 @@ export function TimeSeriesChart({
       formatBucket ? formatBucket(new Date(ts)) : formatBucketLabel(new Date(ts), granularity),
     [formatBucket, granularity]
   );
+  const readoutLabel = useCallback(
+    (ts: number): string =>
+      formatBucket ? formatBucket(new Date(ts)) : formatBucketReadout(new Date(ts), granularity),
+    [formatBucket, granularity]
+  );
 
   /* ------------------------------------------------------------ axis size -- */
 
   const fontScale = Math.min(PixelRatio.getFontScale(), MAX_FONT_SCALE);
   const axisFontSize = 11 * fontScale;
+  const tickLabelWidth = TICK_LABEL_WIDTH * fontScale;
 
   // The gutter is derived from the longest tick label actually in this
   // scale, so a label can never start left of the Svg viewport and clip
@@ -235,15 +741,22 @@ export function TimeSeriesChart({
   // circular.
   const axisWidth = useMemo(() => {
     if (!hasData) return MIN_AXIS_WIDTH;
-    const ticks = niceTicks(domainMin, domainMax);
+    // Count axes without a custom formatter take integral ticks (a max of 1
+    // must not label `0.5`); money/duration/custom-format axes keep the
+    // fractional `niceTicks` steps. Counts are non-negative, so
+    // `domainMin === 0` covers the real count axes.
+    const ticks =
+      valueKind === 'count' && !formatTick && domainMin === 0
+        ? countTicksFor(maxValue)
+        : niceTicks(domainMin, domainMax);
     const longest = ticks.reduce((m, t) => Math.max(m, formatTickLabel(t).length), 0);
     const needed = Math.ceil(longest * AXIS_CHAR_WIDTH * fontScale) + 4;
     return Math.min(MAX_AXIS_WIDTH, Math.max(MIN_AXIS_WIDTH, needed));
-  }, [hasData, domainMin, domainMax, formatTickLabel, fontScale]);
+  }, [hasData, domainMin, domainMax, formatTickLabel, fontScale, valueKind, formatTick, maxValue]);
 
   const paddingLeft = axisWidth + 4;
   const plotWidth = Math.max(0, width - paddingLeft - PADDING_RIGHT);
-  const plotHeight = Math.max(0, height - PADDING_TOP - (showAxis ? PADDING_BOTTOM : 0));
+  const plotHeight = Math.max(0, chartHeight - PADDING_TOP - (showAxis ? PADDING_BOTTOM : 0));
   const baselineY = PADDING_TOP + plotHeight;
 
   // One scale instance shared by the gridlines and the data path, so the
@@ -286,7 +799,19 @@ export function TimeSeriesChart({
     const area =
       hasData && points.length > 1 ? `${line} L ${lastX} ${zeroY} L ${firstX} ${zeroY} Z` : '';
 
-    return { line, area, xs, ys, baseline: zeroY, ticks: yScale.ticks };
+    return {
+      line,
+      area,
+      xs,
+      ys,
+      baseline: zeroY,
+      // Integral ticks for count axes without a custom formatter (see the
+      // axisWidth memo); fractional `niceTicks` otherwise.
+      ticks:
+        valueKind === 'count' && !formatTick && domainMin === 0
+          ? countTicksFor(maxValue)
+          : yScale.ticks,
+    };
   }, [
     width,
     n,
@@ -299,6 +824,10 @@ export function TimeSeriesChart({
     baselineY,
     minValue,
     zeroY,
+    valueKind,
+    formatTick,
+    domainMin,
+    maxValue,
   ]);
 
   /* -------------------------------------------------------------- scrub -- */
@@ -322,8 +851,21 @@ export function TimeSeriesChart({
   const bridgedIndex = useSharedValue(-1);
   const [scrubIndex, setScrubIndex] = useState<number | null>(null);
 
+  // Scrub reset contract (charts#13): when the visible window changes — a
+  // range/metric switch or a bucket roll, i.e. the (n, first, last) tuple —
+  // the selection is dropped. The state clear happens *during render* (the
+  // adjust-state pattern) so a stale index never commits against the new
+  // series, not even for one frame; the shared values are external state
+  // and are reset from the effect below. A same-window refetch keeps the
+  // tuple, so a legitimate scrub survives it.
+  const scrubTuple = scrubTupleKey(n, effTimestamps[0], effTimestamps[n - 1]);
+  const [prevScrubTuple, setPrevScrubTuple] = useState(scrubTuple);
+  if (prevScrubTuple !== scrubTuple) {
+    setPrevScrubTuple(scrubTuple);
+    setScrubIndex(null);
+  }
+
   const xsRef = geometry.xs;
-  const ysRef = geometry.ys;
 
   // Boundary-crossing haptics (charts#16): a light selection tick as the
   // inspected bucket changes, throttled on the UI thread (a shared
@@ -392,7 +934,11 @@ export function TimeSeriesChart({
             0,
             { duration: reduceMotion ? 0 : SCRUB_FADE_MS },
             (finished) => {
-              if (finished) scheduleOnRN(setScrubIndex, null);
+              if (finished) {
+                scrubX.value = 0;
+                bridgedIndex.value = -1;
+                scheduleOnRN(setScrubIndex, null);
+              }
             }
           );
         }),
@@ -406,37 +952,9 @@ export function TimeSeriesChart({
     [scrubbable, n, xsRef, reduceMotion]
   );
 
-  // Both affordances snap to the data point, not the finger: at daily
-  // granularity the raw finger x sat visibly off the bucket it inspected
-  // (charts#4). The handle rests at HANDLE_REST_OPACITY parked on the peak
-  // and reaches full strength only while scrubbing — never invisible, which
-  // is what hid the feature from first-time users (overview-usage#6).
-  // Parked-at-rest position: `scrubX` starts at 0 (left of every bucket,
-  // whose x is always past the axis gutter), which is the sentinel for
-  // "never scrubbed". Before the first scrub the handle sits on the peak —
-  // the one bucket a reader can already name — instead of needing an effect
-  // to move a shared value the gesture also owns.
-  const crosshairProps = useAnimatedProps(() => {
-    const target = scrubX.value === 0 ? (xsRef[peakIndex] ?? scrubX.value) : scrubX.value;
-    const idx = nearestIndex(xsRef, target);
-    const snappedX = idx >= 0 ? (xsRef[idx] ?? target) : target;
-    return {
-      x: snappedX - 0.5,
-      opacity: scrubActive.value,
-    };
-  });
-
-  const handleProps = useAnimatedProps(() => {
-    const target = scrubX.value === 0 ? (xsRef[peakIndex] ?? scrubX.value) : scrubX.value;
-    const idx = nearestIndex(xsRef, target);
-    const snappedX = idx >= 0 ? (xsRef[idx] ?? target) : target;
-    const y = idx >= 0 ? (ysRef[idx] ?? baselineY) : baselineY;
-    return {
-      cx: snappedX,
-      cy: y,
-      opacity: HANDLE_REST_OPACITY + (1 - HANDLE_REST_OPACITY) * scrubActive.value,
-    };
-  });
+  // The crosshair/handle animated props live in `StaticPlot` (below): the
+  // memoised leaf owns them so a scrub re-render bails out of the whole Svg
+  // subtree while the UI thread keeps driving the affordances (charts#0).
 
   /* ------------------------------------------------- adjustable (AT/key) -- */
 
@@ -459,23 +977,88 @@ export function TimeSeriesChart({
     const x = geometry.xs[clamped] ?? geometry.xs[peakIndex];
     // Shared values are mutable by design — the animated handle/crosshair
     // read them on the UI thread. These writes run only from the AT/key
-    // handlers below; the compiler cannot see through the named handler to
-    // that context (the inline handlers it can see lint clean), so the two
-    // writes carry the suppression the pan's writes never needed.
-    /* eslint-disable react-hooks/immutability */
+    // handlers below.
+
     if (x !== undefined) scrubX.value = x;
     scrubActive.value = withTiming(1, { duration: reduceMotion ? 0 : 120 });
-    /* eslint-enable react-hooks/immutability */
+
     setScrubIndex(clamped);
     const ts = effTimestamps[clamped];
     const v = effValues[clamped];
     if (ts !== undefined && v !== undefined) {
-      AccessibilityInfo.announceForAccessibility(`${bucketLabel(ts)}: ${valueFormatter(v)}`);
+      AccessibilityInfo.announceForAccessibility(`${readoutLabel(ts)}: ${valueFormatter(v)}`);
     }
   };
 
-  const clampedScrubIndex =
-    scrubIndex == null ? null : Math.max(0, Math.min(Math.max(0, n - 1), scrubIndex));
+  /**
+   * Tap path (charts#1/#13): a stationary tap never activates the pan (it
+   * needs an 8pt horizontal move), so the tap runs the same sync as
+   * `selectBucket` — snap `scrubX`, activate, bridge the index — and then
+   * the same fade-out as the pan's finalize: crosshair fades, `scrubX`
+   * resets to the 0 sentinel (handle returns to the peak), index clears.
+   * Readout, handle and value therefore always agree, whichever path
+   * delivered the selection.
+   */
+  const handlePlotTouchEnd = (event: GestureResponderEvent) => {
+    if (!scrubbable || n <= 1 || geometry.xs.length === 0) return;
+    const idx = nearestIndex(geometry.xs, event.nativeEvent.locationX);
+    if (idx < 0) return;
+    const x = geometry.xs[idx];
+    if (x === undefined) return;
+
+    bridgedIndex.value = idx;
+    scrubX.value = x;
+    scrubActive.value = withTiming(1, { duration: reduceMotion ? 0 : 120 }, (finished) => {
+      if (!finished) return;
+      scrubActive.value = withTiming(
+        0,
+        { duration: reduceMotion ? 0 : SCRUB_FADE_MS },
+        (fadeFinished) => {
+          if (fadeFinished) {
+            scrubX.value = 0;
+            bridgedIndex.value = -1;
+            scheduleOnRN(setScrubIndex, null);
+          }
+        }
+      );
+    });
+
+    setScrubIndex(idx);
+  };
+
+  const clampedScrubIndex = resolveScrubIndex(scrubIndex, n, prevScrubTuple !== scrubTuple);
+
+  // Shared-value half of the tuple reset above: the readout state clears
+  // during render, the UI-thread values (crosshair/handle position and the
+  // pan's de-dup) reset here, in the same commit.
+  const prevScrubTupleRef = useRef(scrubTuple);
+  useEffect(() => {
+    if (prevScrubTupleRef.current === scrubTuple) return;
+    prevScrubTupleRef.current = scrubTuple;
+
+    bridgedIndex.value = -1;
+    scrubX.value = 0;
+    scrubActive.value = 0;
+
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- shared values are stable for the component's life; naming them as deps makes the immutability rule treat them as frozen (see the pan gesture)
+  }, [scrubTuple]);
+
+  // Geometry-only change (e.g. rotation) with the same window: the readout
+  // index is still valid, but a parked `scrubX` in old pixels would snap the
+  // handle to the nearest *new* point — a different bucket than the readout
+  // describes. Re-snap it to the selected bucket's new x (charts#13).
+  const prevXsRef = useRef(geometry.xs);
+  useEffect(() => {
+    const prevXs = prevXsRef.current;
+    prevXsRef.current = geometry.xs;
+    if (prevXs === geometry.xs || clampedScrubIndex == null) return;
+    const x = geometry.xs[clampedScrubIndex];
+    if (x !== undefined) {
+      /* eslint-disable-next-line react-hooks/immutability -- shared values are mutable by design (see selectBucket) */
+      scrubX.value = x;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- scrubX is stable for the component's life (see the pan gesture)
+  }, [geometry.xs, clampedScrubIndex]);
   const stepBucket = (delta: number) => {
     if (n === 0) return;
     const current = clampedScrubIndex ?? peakIndex;
@@ -483,13 +1066,13 @@ export function TimeSeriesChart({
   };
 
   const onAccessibilityAction = (event: { nativeEvent: { actionName: string } }) => {
-    if (!scrubbable || n === 0) return;
+    if (!scrubbable || n <= 1) return;
     if (event.nativeEvent.actionName === 'increment') stepBucket(1);
     else if (event.nativeEvent.actionName === 'decrement') stepBucket(-1);
   };
 
   const onPlotKeyDown = (event: { key: string; preventDefault?: () => void }) => {
-    if (!scrubbable || n === 0) return;
+    if (!scrubbable || n <= 1) return;
     // The axis is *not* mirrored in RTL — bucket x positions are computed
     // LTR with no RTL transform — so the keys are not either: ArrowRight
     // steps to the next bucket, exactly like the AT increment action and
@@ -524,8 +1107,9 @@ export function TimeSeriesChart({
   // Cast through `ViewProps` so the extra handler rides along on web only;
   // native gets the standard adjustable actions above.
   const [plotFocused, setPlotFocused] = useState(false);
+  const adjustableEarly = scrubbable && n > 1;
   const webPlotProps: ViewProps | undefined =
-    Platform.OS === 'web'
+    Platform.OS === 'web' && adjustableEarly
       ? ({
           tabIndex: 0,
           focusable: true,
@@ -541,20 +1125,34 @@ export function TimeSeriesChart({
   /* ---------------------------------------------------------- animation -- */
 
   const drawProgress = useSharedValue(reduceMotion ? 1 : 0);
+  const [revealDone, setRevealDone] = useState<boolean>(reduceMotion);
   // The 520ms reveal plays on the first non-empty geometry only. Keying it
   // on every line change replayed the wipe on each in-memory metric/range
   // switch — blanking the chart's right edge for half a second precisely
   // while the user was comparing shapes (overview-usage#14).
   const revealPlayedRef = useRef(false);
 
+  // Blurred-tab mount or Reduce Motion: the reveal never plays (charts#10),
+  // so settle during render (the adjust-state pattern) and let the base Svg
+  // draw the series — no unseen 520ms UI-thread animation, and the overlay
+  // is never mounted. Latched: once settled it never re-opens.
+  if ((reduceMotion || !focusedTab) && !revealDone) {
+    setRevealDone(true);
+  }
+
   useEffect(() => {
-    if (reduceMotion) {
+    if (revealDone) {
       drawProgress.value = 1;
       revealPlayedRef.current = true;
       return;
     }
     if (revealPlayedRef.current) {
-      drawProgress.value = 1;
+      // Geometry changed under a finished-or-cancelled reveal: snap to
+      // settled without replaying the wipe, and settle the state from the
+      // animation callback so the overlay still unmounts (charts#12).
+      drawProgress.value = withTiming(1, { duration: 0 }, (finished) => {
+        if (finished) scheduleOnRN(setRevealDone, true);
+      });
       return;
     }
     if (!geometry.line) {
@@ -564,16 +1162,10 @@ export function TimeSeriesChart({
     }
     revealPlayedRef.current = true;
     drawProgress.value = 0;
-    drawProgress.value = withTiming(1, { duration: 520, easing: easeOut(theme) });
-  }, [geometry.line, reduceMotion, drawProgress, theme]);
-
-  // The reveal clip is a native SVG clip whose rect width is driven on the
-  // UI thread — a stationary left-to-right wipe with no Yoga layout pass per
-  // frame (animating the overlay container's width would relayout the chart
-  // subtree every frame; a translateX would slide the tail in first).
-  const revealClipProps = useAnimatedProps(() => ({
-    width: drawProgress.value * width,
-  }));
+    drawProgress.value = withTiming(1, { duration: 520, easing: easeOut(theme) }, (finished) => {
+      if (finished) scheduleOnRN(setRevealDone, true);
+    });
+  }, [geometry.line, revealDone, drawProgress, theme]);
 
   /* ------------------------------------------------------------- render -- */
 
@@ -583,11 +1175,11 @@ export function TimeSeriesChart({
   const nowIndex = Math.max(0, Math.min(Math.max(0, n - 1), activeIndex ?? peakIndex));
   const nowTimestamp = effTimestamps[nowIndex];
   const nowValue = effValues[nowIndex];
-  const adjustable = scrubbable && n > 0;
+  const adjustable = scrubbable && n > 1;
 
   const tickIndices = useMemo(
-    () => selectTickIndices(n, Math.max(2, Math.floor(plotWidth / (TICK_LABEL_WIDTH + 16)))),
-    [n, plotWidth]
+    () => selectTickIndices(n, Math.max(2, Math.floor(plotWidth / (tickLabelWidth + 16)))),
+    [n, plotWidth, tickLabelWidth]
   );
 
   /**
@@ -609,7 +1201,7 @@ export function TimeSeriesChart({
     const total = effValues.reduce((s, v) => s + (Number.isFinite(v) ? v : 0), 0);
     const peakTs = effTimestamps[peakIndex];
     return [
-      `${valueKind === 'money' ? 'Spend' : 'Activity'} over ${n} periods`,
+      `${metricLabel ?? (valueKind === 'money' ? 'Spend' : 'Activity')} over ${n === 1 ? '1 period' : `${n} periods`}`,
       `total ${valueFormatter(total)}`,
       `peak ${valueFormatter(displayPeak)}${peakTs !== undefined ? ` on ${bucketLabel(peakTs)}` : ''}`,
     ].join(', ');
@@ -624,9 +1216,10 @@ export function TimeSeriesChart({
     displayPeak,
     peakIndex,
     bucketLabel,
+    metricLabel,
   ]);
 
-  const unitWord = granularity === 'hour' ? 'hours' : granularity === 'week' ? 'weeks' : 'days';
+  const unitWord = timeUnitWord(granularity, n);
   const singlePointX = n === 1 ? geometry.xs[0] : undefined;
   const singlePointY = n === 1 ? geometry.ys[0] : undefined;
 
@@ -635,38 +1228,25 @@ export function TimeSeriesChart({
       {/* Static summary sibling: the chart's one-sentence description, kept
           separate from the adjustable plot so screen-reader users get both
           the summary and per-bucket control (a11y-platform#0). The readout
-          lives inside it so the node has a real frame, as before. */}
+          leaf lives inside it so the node has a real frame. Only the leaf
+          re-renders on a scrub boundary cross (charts#0). */}
       <View accessible accessibilityRole="image" accessibilityLabel={a11y}>
-        <View style={styles.readout}>
-          {activeTimestamp !== undefined && activeValue !== undefined ? (
-            <>
-              <Text variant="captionStrong" tone="primary" tabular>
-                {valueFormatter(activeValue)}
-              </Text>
-              <Text variant="caption" tone="tertiary">
-                {bucketLabel(activeTimestamp)}
-              </Text>
-            </>
-          ) : hasData ? (
-            <>
-              <Text variant="caption" tone="tertiary">{`${n} ${unitWord}`}</Text>
-              <Text variant="caption" tone="tertiary" tabular>
-                peak {valueFormatter(displayPeak)}
-              </Text>
-              {scrubbable && n > 1 ? (
-                <Text variant="caption" tone="tertiary">
-                  Drag to inspect
-                </Text>
-              ) : null}
-            </>
-          ) : null}
-        </View>
+        <ChartReadout
+          activeTimestamp={activeTimestamp}
+          activeValue={activeValue}
+          valueFormatter={valueFormatter}
+          readoutLabel={readoutLabel}
+          hasData={hasData}
+          n={n}
+          unitWord={unitWord}
+          showDragHint={scrubbable && n > 1}
+        />
       </View>
 
       <GestureDetector gesture={pan}>
         <View
           style={[
-            { height },
+            { height: chartHeight },
             plotFocused
               ? {
                   outlineColor: theme.colors.accent,
@@ -683,9 +1263,17 @@ export function TimeSeriesChart({
           // sibling's label, and repeating it here would announce it twice.
           // The adjustable value text below carries the current bucket.
           accessibilityLabel={
-            adjustable ? (valueKind === 'money' ? 'Spend chart' : 'Activity chart') : undefined
+            adjustable
+              ? `${metricLabel ?? (valueKind === 'money' ? 'Spend' : 'Activity')} chart`
+              : undefined
           }
-          accessibilityHint={adjustable ? 'Use the actions to step through each bucket' : undefined}
+          accessibilityHint={
+            adjustable
+              ? Platform.OS === 'web'
+                ? 'Use arrow keys, Home and End to step through each bucket'
+                : 'Use the actions to step through each bucket'
+              : undefined
+          }
           accessibilityValue={
             adjustable
               ? {
@@ -694,181 +1282,86 @@ export function TimeSeriesChart({
                   now: nowIndex,
                   text:
                     nowTimestamp !== undefined && nowValue !== undefined
-                      ? `${bucketLabel(nowTimestamp)}: ${valueFormatter(nowValue)}`
+                      ? `${readoutLabel(nowTimestamp)}: ${valueFormatter(nowValue)}`
                       : undefined,
                 }
               : undefined
           }
           onAccessibilityAction={adjustable ? onAccessibilityAction : undefined}
-          onTouchEnd={(e) => {
-            if (scrubbable && geometry.xs.length > 0) {
-              const idx = nearestIndex(geometry.xs, e.nativeEvent.locationX);
-              // Kept in step with the pan handler, so the invariant is simply
-              // "this is the last bucket JS was told about" no matter which
-              // path delivered it.
-              bridgedIndex.value = idx;
-              setScrubIndex(idx >= 0 ? idx : null);
-            }
-          }}
+          onTouchEnd={handlePlotTouchEnd}
         >
-          {/* The draw-on reveal, as a *sibling* of the outer Svg rather than a
+          {/* The draw-on reveal, as a *sibling* of the base Svg rather than a
               child of it. Inside the Svg it was an RN View in a structure
-              react-native-svg does not support, and with no `overflow: 'hidden'`
-              anywhere above it the inner Svg painted at full width on frame one —
-              so the 520ms animation cost a UI-thread frame per tick and changed
-              nothing. The clip lives on this static wrapper so the animated node
-              grows *inside* a fixed box, and the gradient is redefined here
-              because a `url(#tsFill)` reference resolves within one SVG
-              document. Rendered *before* the base Svg, so it is the bottom
-              layer: gridlines, crosshair and handle all paint above it
-              (charts#5). */}
-          {width > 0 && hasData && geometry.line ? (
-            <View
-              style={[StyleSheet.absoluteFill, styles.revealClip]}
-              pointerEvents="none"
-              accessibilityElementsHidden
-              importantForAccessibility="no-hide-descendants"
-            >
-              <Svg width={width} height={height}>
-                <Defs>
-                  <LinearGradient id="tsFill" x1="0" y1="0" x2="0" y2="1">
-                    <Stop offset="0" stopColor={accent} stopOpacity={0.28} />
-                    <Stop offset="1" stopColor={accent} stopOpacity={0.02} />
-                  </LinearGradient>
-                  <ClipPath id="tsReveal">
-                    <AnimatedRect x={0} y={0} height={height} {...revealClipProps} />
-                  </ClipPath>
-                </Defs>
-                <G clipPath="url(#tsReveal)">
-                  {geometry.area ? <Path d={geometry.area} fill="url(#tsFill)" /> : null}
-                  <Path
-                    d={geometry.line}
-                    stroke={accent}
-                    strokeWidth={2}
-                    fill="none"
-                    strokeLinejoin="round"
-                    strokeLinecap="round"
-                  />
-                </G>
-              </Svg>
-            </View>
+              react-native-svg does not support, and with no `overflow:
+              'hidden'` anywhere above it the inner Svg painted at full width
+              on frame one — so the 520ms animation cost a UI-thread frame per
+              tick and changed nothing. The clip lives on this static wrapper
+              so the animated node grows *inside* a fixed box, and the
+              gradient is defined in the overlay's own Svg because a
+              `url(#tsFill)` reference resolves within one SVG document.
+              Rendered *before* the base Svg, so it is the bottom layer:
+              gridlines, crosshair and handle all paint above it (charts#5).
+              It unmounts when the reveal settles and the base Svg draws the
+              series itself from then on (charts#12). */}
+          {width > 0 && hasData && geometry.line && !revealDone ? (
+            <RevealOverlay
+              width={width}
+              height={chartHeight}
+              accent={accent}
+              line={geometry.line}
+              area={geometry.area}
+              drawProgress={drawProgress}
+            />
           ) : null}
 
           {width > 0 ? (
-            <Svg width={width} height={height}>
-              <Defs>
-                <LinearGradient id="tsFill" x1="0" y1="0" x2="0" y2="1">
-                  <Stop offset="0" stopColor={accent} stopOpacity={0.28} />
-                  <Stop offset="1" stopColor={accent} stopOpacity={0.02} />
-                </LinearGradient>
-              </Defs>
-
-              {/* Horizontal gridlines only — vertical ones on a dense time
-                  axis are pure noise. Each is drawn *and* labelled: an
-                  unlabelled gridline advertises a scale the reader cannot read
-                  a single value off, which is the difference between a chart
-                  and decoration. Zero is excluded — it gets the baseline rule
-                  below.
-                  Gated on `hasData`, because the domain fallback is a
-                  divide-by-zero guard, not a scale: an all-zero series must
-                  not draw gridlines beside an empty plot, inventing a range
-                  the account never spent in. */}
-              {showAxis && hasData
-                ? gridTicks.map((t) => (
-                    <React.Fragment key={`grid-${t}`}>
-                      <Line
-                        x1={paddingLeft}
-                        x2={paddingLeft + plotWidth}
-                        y1={yScale(t)}
-                        y2={yScale(t)}
-                        stroke={theme.chart.gridline}
-                        strokeWidth={1}
-                      />
-                      <SvgText
-                        x={axisWidth - 4}
-                        y={yScale(t) + 4}
-                        fill={theme.chart.axisLabel}
-                        fontSize={axisFontSize}
-                        textAnchor="end"
-                      >
-                        {formatTickLabel(t)}
-                      </SvgText>
-                    </React.Fragment>
-                  ))
-                : null}
-
-              {/* The zero / baseline rule. Drawn whether or not there is data:
-                  with data it is the floor every value is read against, and
-                  without data it is the only thing in the plot. */}
-              <Line
-                x1={paddingLeft}
-                x2={paddingLeft + plotWidth}
-                y1={geometry.baseline}
-                y2={geometry.baseline}
-                stroke={theme.chart.baseline}
-                strokeWidth={1}
-              />
-
-              {/* A one-bucket series: the lone moveto path draws nothing, so
-                  the point itself is the mark (charts#8). */}
-              {singlePointX !== undefined && singlePointY !== undefined && hasData ? (
-                <Circle cx={singlePointX} cy={singlePointY} r={3.5} fill={accent} />
-              ) : null}
-
-              {scrubbable && n > 1 ? (
-                <>
-                  {/* §6.4's crosshair: the text ink at 40 % (dark) / 24 %
-                        (light), not at full strength. At full strength it reads
-                        as a data mark and competes with the series it is
-                        measuring; the fade on `opacity` is the scrub's own
-                        appear/disappear, and it is separate from this alpha. */}
-                  <AnimatedRect
-                    y={PADDING_TOP}
-                    width={1}
-                    height={plotHeight}
-                    fill={theme.chart.crosshair}
-                    fillOpacity={theme.chart.crosshairOpacity}
-                    animatedProps={crosshairProps}
-                  />
-                  <AnimatedCircle r={5} fill={accent} animatedProps={handleProps} />
-                </>
-              ) : null}
-            </Svg>
+            <StaticPlot
+              width={width}
+              height={chartHeight}
+              accent={accent}
+              gridlineColor={theme.chart.gridline}
+              baselineColor={theme.chart.baseline}
+              axisLabelColor={theme.chart.axisLabel}
+              crosshairColor={theme.chart.crosshair}
+              crosshairOpacity={theme.chart.crosshairOpacity}
+              handleStroke={theme.colors.background}
+              showAxis={showAxis}
+              hasData={hasData}
+              gridTicks={gridTicks}
+              yScale={yScale}
+              paddingLeft={paddingLeft}
+              plotWidth={plotWidth}
+              axisWidth={axisWidth}
+              axisFontSize={axisFontSize}
+              formatTickLabel={formatTickLabel}
+              line={geometry.line}
+              area={geometry.area}
+              baseline={geometry.baseline}
+              singlePointX={singlePointX}
+              singlePointY={singlePointY}
+              interactive={scrubbable && n > 1}
+              scrubX={scrubX}
+              scrubActive={scrubActive}
+              xs={geometry.xs}
+              ys={geometry.ys}
+              peakIndex={peakIndex}
+              handleBaselineY={baselineY}
+              plotHeight={plotHeight}
+              revealDone={revealDone}
+            />
           ) : null}
         </View>
       </GestureDetector>
 
       {showAxis && width > 0 ? (
-        <View style={[styles.axis, { height: PADDING_BOTTOM }]}>
-          {tickIndices.map((i) => {
-            const t = effTimestamps[i];
-            if (t === undefined) return null;
-            const x = geometry.xs[i] ?? 0;
-            return (
-              <Text
-                key={i}
-                variant="micro"
-                tone="tertiary"
-                numberOfLines={1}
-                maxFontSizeMultiplier={1.3}
-                // Absolute placement keeps each label under its own bucket, so
-                // a thinned tick set stays aligned to the data instead of
-                // being justified across the full width. `x` includes the
-                // axis gutter, so the clamp is against the *container*
-                // width — the old plot-width clamp parked the last tick
-                // (~44pt) left of its bucket (overview-usage#5).
-                style={[
-                  styles.tick,
-                  {
-                    left: Math.max(0, Math.min(x - TICK_LABEL_WIDTH / 2, width - TICK_LABEL_WIDTH)),
-                  },
-                ]}
-              >
-                {bucketLabel(t)}
-              </Text>
-            );
-          })}
-        </View>
+        <TickAxis
+          width={width}
+          tickIndices={tickIndices}
+          timestamps={effTimestamps}
+          xs={geometry.xs}
+          labelWidth={tickLabelWidth}
+          bucketLabel={bucketLabel}
+        />
       ) : null}
     </View>
   );
@@ -881,5 +1374,7 @@ const styles = StyleSheet.create({
   revealClip: { overflow: 'hidden' },
   readout: { flexDirection: 'row', alignItems: 'baseline', gap: 8, minHeight: 22 },
   axis: { position: 'relative' },
-  tick: { position: 'absolute', width: TICK_LABEL_WIDTH, textAlign: 'center' },
+  tick: { position: 'absolute', textAlign: 'center' },
 });
+
+export const TimeSeriesChart = React.memo(TimeSeriesChartInner);

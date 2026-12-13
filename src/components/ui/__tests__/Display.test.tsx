@@ -18,7 +18,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { SymbolView } from 'expo-symbols';
 import React from 'react';
-import { AccessibilityInfo, I18nManager, StyleSheet } from 'react-native';
+import { AccessibilityInfo, I18nManager, Platform, StyleSheet } from 'react-native';
 
 import * as Clipboard from 'expo-clipboard';
 
@@ -31,6 +31,7 @@ import {
   Stat,
   consumptionTone,
   MoneyDisplay,
+  CLIPBOARD_AUTO_CLEAR_CLAIM,
 } from '@/components/ui';
 import { Text } from '@/components/ui/Text';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
@@ -111,13 +112,15 @@ describe('ProgressMeter', () => {
     expect(screen.queryByTestId('progress-track')).toBeNull();
     expect(screen.getByText('Spend cap')).toBeTruthy();
     expect(screen.queryByText('No limit')).toBeNull();
+    expect(screen.queryByText('No spend cap')).toBeNull();
     expect(screen.getByText('—')).toBeTruthy();
   });
 
-  it('renders "No limit" only with noLimit', async () => {
+  it('renders the shared "No spend cap" only with noLimit', async () => {
     await renderInTheme(<ProgressMeter value={null} caption="Spend cap" noLimit />);
     expect(screen.queryByTestId('progress-track')).toBeNull();
-    expect(screen.getByText('No limit')).toBeTruthy();
+    expect(screen.getByText('No spend cap')).toBeTruthy();
+    expect(screen.queryByText('No limit')).toBeNull();
     expect(screen.queryByText('—')).toBeNull();
   });
 
@@ -126,24 +129,29 @@ describe('ProgressMeter', () => {
       <ProgressMeter value={null} unclampedRatio={1.024} caption="Credits used" tone="danger" />
     );
     expect(screen.getByTestId('progress-overflow')).toBeTruthy();
-    expect(screen.getByText('102%')).toBeTruthy();
+    expect(screen.getByText('102%', { includeHiddenElements: true })).toBeTruthy();
     // The progressbar value itself stays capped at 100 — the exact excess is
     // carried by the label, not by an impossible `now > max`.
     const track = screen.getByRole('progressbar');
-    expect(track.props.accessibilityValue).toEqual({ min: 0, max: 100, now: 100 });
+    expect(track.props.accessibilityValue).toEqual({
+      min: 0,
+      max: 100,
+      now: 100,
+      text: 'Credits used: 102% used, over the limit',
+    });
     expect(track.props.accessibilityLabel).toContain('102%');
   });
 
   it('also reads the overflow straight from a value above 1', async () => {
     await renderInTheme(<ProgressMeter value={1.5} caption="Credits used" />);
     expect(screen.getByTestId('progress-overflow')).toBeTruthy();
-    expect(screen.getByText('150%')).toBeTruthy();
+    expect(screen.getByText('150%', { includeHiddenElements: true })).toBeTruthy();
   });
 
   it('renders no overflow segment at or below the cap', async () => {
     await renderInTheme(<ProgressMeter value={0.38} caption="Credits used" />);
     expect(screen.queryByTestId('progress-overflow')).toBeNull();
-    expect(screen.getByText('38%')).toBeTruthy();
+    expect(screen.getByText('38%', { includeHiddenElements: true })).toBeTruthy();
   });
 
   it('seeds the fill at its true fraction on mount via scaleX, never a width', async () => {
@@ -169,7 +177,7 @@ describe('ProgressMeter', () => {
     // the settled shared value (the real runtime updates on the UI thread).
     await rerender(next);
     expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([{ scaleX: 0.75 }]);
-    expect(screen.getByText('75%')).toBeTruthy();
+    expect(screen.getByText('75%', { includeHiddenElements: true })).toBeTruthy();
   });
 
   it('keeps the fill/overflow geometry when animated past the cap', async () => {
@@ -224,8 +232,8 @@ describe('ProgressMeter', () => {
         expect(screen.queryByTestId('progress-track')).toBeNull();
         expect(screen.queryByTestId('progress-fill')).toBeNull();
       }
-      expect(screen.getByText('No limit')).toBeTruthy();
-      expect(screen.getByLabelText('Spend cap: No limit')).toBeTruthy();
+      expect(screen.getByText('No spend cap')).toBeTruthy();
+      expect(screen.getByLabelText('Spend cap: No spend cap')).toBeTruthy();
       expect(hooks.sharedSpy).not.toHaveBeenCalled();
       expect(hooks.animatedStyleSpy).not.toHaveBeenCalled();
       expect(hooks.timingSpy).not.toHaveBeenCalled();
@@ -247,6 +255,7 @@ describe('ProgressMeter', () => {
         min: 0,
         max: 100,
         now: 38,
+        text: 'Credits used, 38%',
       });
     } finally {
       hooks.restore();
@@ -261,8 +270,45 @@ describe('ProgressMeter', () => {
       min: 0,
       max: 100,
       now: 0,
+      text: 'Credits used, 0%',
     });
-    expect(screen.getByText('0%')).toBeTruthy();
+    expect(screen.getByText('0%', { includeHiddenElements: true })).toBeTruthy();
+  });
+
+  it('clamps a negative value to 0% in the caption as well as the fill and value', async () => {
+    await renderInTheme(<ProgressMeter value={-0.05} caption="Used" />);
+    // Visible percent, fill and spoken value must agree on the clamped
+    // domain: an empty track beside "-5%" (progressbar 0) is a contradiction.
+    expect(screen.queryByText('-5%', { includeHiddenElements: true })).toBeNull();
+    expect(screen.getByText('0%', { includeHiddenElements: true })).toBeTruthy();
+    expect(screen.getByRole('progressbar').props.accessibilityValue).toEqual({
+      min: 0,
+      max: 100,
+      now: 0,
+      text: 'Used, 0%',
+    });
+  });
+
+  it('is a single AT stop: the caption row is hidden and the progressbar carries both', async () => {
+    await renderInTheme(<ProgressMeter value={0.38} caption="Credits used" />);
+    // Default queries model AT traversal: neither caption nor percent is a
+    // stop of their own any more (they repeated the progressbar's label+value).
+    expect(screen.queryByText('Credits used')).toBeNull();
+    expect(screen.queryByText('38%')).toBeNull();
+    const captionRow = screen.getByText('Credits used', { includeHiddenElements: true })
+      .parent as unknown as { props: Record<string, unknown> };
+    expect(captionRow.props.accessibilityElementsHidden).toBe(true);
+    expect(captionRow.props.importantForAccessibility).toBe('no-hide-descendants');
+    const track = screen.getByRole('progressbar');
+    expect(track.props.accessibilityLabel).toBe('Credits used');
+    expect(track.props.accessibilityValue.text).toBe('Credits used, 38%');
+  });
+
+  it('never repeats the no-cap statement when the name already is it', async () => {
+    await renderInTheme(<ProgressMeter value={null} accessibilityLabel="No spend cap" noLimit />);
+    expect(screen.getByLabelText('No spend cap')).toBeTruthy();
+    expect(screen.queryByLabelText('No spend cap: No spend cap')).toBeNull();
+    expect(screen.getByText('No spend cap')).toBeTruthy();
   });
 
   it('crosses between the static statement and a measured meter, seeding each mount', async () => {
@@ -283,6 +329,7 @@ describe('ProgressMeter', () => {
       min: 0,
       max: 100,
       now: 50,
+      text: 'Spend cap, 50%',
     });
 
     await rerender(
@@ -297,7 +344,7 @@ describe('ProgressMeter', () => {
 
     await rerender(measured(0.75));
     expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([{ scaleX: 0.75 }]);
-    expect(screen.getByText('75%')).toBeTruthy();
+    expect(screen.getByText('75%', { includeHiddenElements: true })).toBeTruthy();
   });
 
   it('settles instantly to a new fraction under Reduce Motion instead of timing', async () => {
@@ -331,7 +378,7 @@ describe('ProgressMeter', () => {
       expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([
         { scaleX: 0.75 },
       ]);
-      expect(screen.getByText('75%')).toBeTruthy();
+      expect(screen.getByText('75%', { includeHiddenElements: true })).toBeTruthy();
     } finally {
       hooks.restore();
       AccessibilityInfo.isReduceMotionEnabled = originalIsReduceMotionEnabled;
@@ -366,6 +413,34 @@ describe('Stat', () => {
   it('opts into tabular figures per instance', async () => {
     await renderInTheme(<Stat label="Requests" value="34,288" tabular />);
     expect(flatStyleOf(screen.getByText('34,288')).fontVariant).toEqual(['tabular-nums']);
+  });
+
+  it('reserves a hidden caption-height delta slot only when asked', async () => {
+    const { rerender } = await renderInTheme(
+      <Stat label="Reasoning share" value="12%" detail="of 1K output" />
+    );
+    // Non-grid default: no slot, the detail sits under the value.
+    expect(screen.queryByText(' ', { includeHiddenElements: true })).toBeNull();
+
+    await rerender(
+      <ThemeProvider>
+        <Stat label="Reasoning share" value="12%" detail="of 1K output" reserveDeltaSlot />
+      </ThemeProvider>
+    );
+    const slot = screen.getByText(' ', { includeHiddenElements: true });
+    expect(slot.props.accessibilityElementsHidden).toBe(true);
+    // Same variant/margin as `Delta`, so the detail offset matches tiles
+    // that do render a delta.
+    expect(flatStyleOf(slot).marginTop).toBe(2);
+
+    // With a real delta the slot is replaced, not doubled.
+    await rerender(
+      <ThemeProvider>
+        <Stat label="Requests" value="100" detail="vs prior" delta={0.2} reserveDeltaSlot />
+      </ThemeProvider>
+    );
+    expect(screen.queryByText(' ', { includeHiddenElements: true })).toBeNull();
+    expect(screen.getByText(/20\.0%/)).toBeTruthy();
   });
 });
 
@@ -480,20 +555,90 @@ describe('Chip', () => {
     expect(onPress).not.toHaveBeenCalled();
   });
 
+  it('activates on Space on web, guarded against key-repeat and Enter double-fire', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const onPress = jest.fn();
+      await renderInTheme(<Chip label="US" tone="accent" selected={false} onPress={onPress} />);
+      const chip = screen.getByRole('checkbox', { name: 'US' });
+      // RNW renders the toggle chip as a div: Enter activates natively, but
+      // Space only scrolls unless wired by hand (finding #52) — the same
+      // handler `ToggleRow` carries for its switch.
+      expect(typeof chip.props.onKeyDown).toBe('function');
+      const preventDefault = jest.fn();
+      await fireEvent(chip as never, 'onKeyDown', { key: ' ', repeat: false, preventDefault });
+      expect(onPress).toHaveBeenCalledTimes(1);
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+
+      await fireEvent(chip as never, 'onKeyDown', {
+        key: ' ',
+        repeat: true,
+        preventDefault: jest.fn(),
+      });
+      expect(onPress).toHaveBeenCalledTimes(1);
+
+      // Enter already activates via the PressResponder; handling it here
+      // too would double-toggle.
+      await fireEvent(chip as never, 'onKeyDown', {
+        key: 'Enter',
+        repeat: false,
+        preventDefault: jest.fn(),
+      });
+      expect(onPress).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('does not activate on Space when disabled on web', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const onPress = jest.fn();
+      await renderInTheme(<Chip label="EU" selected={false} disabled onPress={onPress} />);
+      const chip = screen.getByRole('checkbox', { name: 'EU' });
+      await fireEvent(chip as never, 'onKeyDown', {
+        key: ' ',
+        repeat: false,
+        preventDefault: jest.fn(),
+      });
+      expect(onPress).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
   it('the management tone is neutral, never warning amber', async () => {
     await renderInTheme(<Chip label="MANAGEMENT" tone="management" />);
     const chipLabel = screen.getByText('MANAGEMENT');
     expect(flatStyleOf(chipLabel).color).toBe(capturedTheme?.colors.textSecondary);
     expect(flatStyleOf(chipLabel).color).not.toBe(capturedTheme?.colors.warning);
+    // Neutral wash too — not the info tone's blue fill under grey text,
+    // which read as an info chip with the wrong label colour.
+    const pill = flatStyleOf(chipLabel.parent as unknown as { props: { style?: unknown } });
+    expect(pill.backgroundColor).toBe(capturedTheme?.colors.surfacePressed);
+    expect(pill.backgroundColor).not.toBe(capturedTheme?.colors.infoSubtle);
   });
 });
 
 describe('SectionHeader', () => {
-  it('is a heading stop and carries the scope token on the right', async () => {
+  it('is a heading stop carrying the scope in its label, scope hidden as a stop', async () => {
     await renderInTheme(<SectionHeader title="Spend by model" scope="30D" />);
     const header = screen.getByRole('header');
-    expect(header).toBeTruthy();
-    expect(screen.getByText('30D')).toBeTruthy();
+    expect(header.props.accessibilityLabel).toBe('Spend by model, 30D');
+    // The visual scope token is still rendered, but heading navigation
+    // hears it once (in the label), not as a detached orphan stop.
+    expect(screen.queryByText('30D')).toBeNull();
+    const scope = screen.getByText('30D', { includeHiddenElements: true });
+    expect(scope.props.accessibilityElementsHidden).toBe(true);
+    expect(scope.props.importantForAccessibility).toBe('no-hide-descendants');
+    // The bottom margin stays owned here: several call sites render the
+    // header in an ungapped View/Surface where it is the only space before
+    // the content, so dropping it centrally would collapse those headers.
+    expect(
+      flatStyleOf(header.parent as unknown as { props: { style?: unknown } }).marginBottom
+    ).toBe(capturedTheme?.spacing.sm);
   });
 });
 
@@ -524,7 +669,7 @@ describe('MoneyDisplay exact copy', () => {
     const getString = jest.spyOn(Clipboard, 'getStringAsync').mockResolvedValue('$1,234.50');
     try {
       await renderInTheme(<MoneyDisplay amount={1234.5} />);
-      const target = screen.getByLabelText(/Long press to copy exact amount/);
+      const target = screen.getByLabelText('$1.23K');
       fireEvent(target, 'longPress');
       await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
       // Registered: a wipe-style clear removes it while the clipboard still holds it.
@@ -535,5 +680,81 @@ describe('MoneyDisplay exact copy', () => {
       getString.mockRestore();
       resetClipboardSecretRegistry();
     }
+  });
+
+  it('announces and shows the one honest clipboard claim, caveats included', async () => {
+    resetClipboardSecretRegistry();
+    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      await renderInTheme(<MoneyDisplay amount={1234.5} />);
+      fireEvent(screen.getByLabelText('$1.23K'), 'longPress');
+      await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
+
+      // The shared claim carries both caveats: the clear only happens while
+      // the app stays open to run its timer, and keyboard history may
+      // still retain a copy.
+      expect(CLIPBOARD_AUTO_CLEAR_CLAIM).toContain('if the app stays open');
+      expect(CLIPBOARD_AUTO_CLEAR_CLAIM).toContain('keyboard history may retain it');
+      const expected = `Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`;
+      // Visible text and the assistive announcement are the same string, so
+      // neither can quietly drop a caveat the other kept.
+      expect(screen.getByText(expected)).toBeTruthy();
+      expect(announceSpy).toHaveBeenCalledWith(expected);
+    } finally {
+      setString.mockRestore();
+      announceSpy.mockRestore();
+      resetClipboardSecretRegistry();
+    }
+  });
+
+  it('copies the exact amount via the custom accessibility action, not only long-press', async () => {
+    resetClipboardSecretRegistry();
+    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    try {
+      await renderInTheme(<MoneyDisplay amount={12.4} />);
+      const target = screen.getByLabelText('$12.40');
+      expect(target.props.accessibilityActions).toEqual([
+        { name: 'copyExact', label: 'Copy exact amount' },
+      ]);
+      await act(async () => {
+        await fireEvent(target, 'accessibilityAction', {
+          nativeEvent: { actionName: 'copyExact' },
+        });
+      });
+      // Flush the clipboard promise so its copied-state update lands in act.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(setString).toHaveBeenCalledWith('$12.40'));
+    } finally {
+      setString.mockRestore();
+      resetClipboardSecretRegistry();
+    }
+  });
+
+  it('makes no toggle promise when compact and exact render identically', async () => {
+    await renderInTheme(<MoneyDisplay amount={12.4} />);
+    const target = screen.getByLabelText('$12.40');
+    // Name is the displayed string (label-in-name), and the hint carries
+    // only the long-press copy instruction — no "activate to show exact"
+    // for a switch that would change nothing in this band.
+    expect(target.props.accessibilityHint).toBe('Long press to copy exact amount');
+    await fireEvent.press(target);
+    expect(screen.getByLabelText('$12.40')).toBeTruthy();
+    expect(screen.queryByLabelText('$12.4K')).toBeNull();
+  });
+
+  it('names itself by the displayed compact string and toggles when formats differ', async () => {
+    await renderInTheme(<MoneyDisplay amount={1234.5} />);
+    const target = screen.getByLabelText('$1.23K');
+    expect(target.props.accessibilityHint).toBe(
+      'Activate to show exact amount. Long press to copy exact amount'
+    );
+    await fireEvent.press(target);
+    expect(screen.getByLabelText('$1,234.50')).toBeTruthy();
+    expect(screen.getByText('$1,234.50')).toBeTruthy();
   });
 });

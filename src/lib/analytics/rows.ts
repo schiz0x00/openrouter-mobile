@@ -69,8 +69,13 @@ export function firstReported(
 export function readString(row: AnalyticsRow, column: string): string | null {
   const raw = row[column];
   if (raw === null || raw === undefined) return null;
-  const s = String(raw).trim();
-  return s === '' ? null : s;
+  // Strip C0/C1 + bidi controls that could spoof attribution, cap length.
+  const stripped = String(raw)
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim();
+  if (stripped === '') return null;
+  const cps = [...stripped];
+  return cps.length > 256 ? cps.slice(0, 256).join('') : stripped;
 }
 
 /** Reads a cell as a boolean, or `null` when it is absent or not boolean-ish. */

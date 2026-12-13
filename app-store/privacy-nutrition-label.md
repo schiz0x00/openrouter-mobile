@@ -69,8 +69,11 @@ answering "No" is:
    `src/lib/api/client.ts` is the only *authenticated account* network path in the app.
    Lab-logo images load through `expo-image` from `openrouter.ai` only — hosted icons
    directly, favicons through OpenRouter's `image-proxy` (which retrieves them from
-   Google's `t0.gstatic.com` faviconV2 using only the lab's public homepage URL) — with
-   no `Authorization` header, so no key or account data rides a logo request.
+   Google's `t0.gstatic.com` faviconV2 using only the lab's public homepage URL), and
+   public https lab/provider icon URLs from OpenRouter's provider list through the same
+   proxy (only public https URLs are proxied — literal-IP, localhost and private-network
+   targets are rejected before fetching) — with no `Authorization` header, so no key or
+   account data rides a logo request.
 3. **Apple's own data-type list has no "credential" or "API key" category.** The closest
    is "User ID", and the OpenRouter user id is exactly that — `GET /api/v1/key` returns
    `creator_user_id`, and the app stores it (see below).
@@ -113,14 +116,14 @@ collects nothing for anyone but the user.
 
 | Claim | Evidence in the repository |
 | --- | --- |
-| No backend of any kind | The device contacts one host: `openrouter.ai` — account requests to `https://openrouter.ai/api/v1` (`src/lib/api/client.ts`), the provider-icon list and logo image-proxy under `https://openrouter.ai/api/frontend/v1`, and hosted logos under `https://openrouter.ai/images/icons/` (`src/lib/catalog/vendorLogos.ts`). The image-proxy is OpenRouter's own route; it retrieves favicons upstream from Google's `t0.gstatic.com/faviconV2` using only the lab's public homepage URL. Logo requests carry no API key or account data. |
+| No backend of any kind | The device contacts one host: `openrouter.ai` — account requests to `https://openrouter.ai/api/v1` (`src/lib/api/client.ts`), the provider-icon list and logo image-proxy under `https://openrouter.ai/api/frontend/v1`, and hosted logos under `https://openrouter.ai/images/icons/` (`src/lib/catalog/vendorLogos.ts`). The image-proxy is OpenRouter's own route; it retrieves favicons upstream from Google's `t0.gstatic.com/faviconV2` using only the lab's public homepage URL, and it likewise proxies public https lab/provider icon URLs from OpenRouter's provider list through the same proxy — only public https URLs are proxied, and literal-IP, localhost and private-network targets are rejected before fetching. Logo requests carry no API key or account data. |
 | No analytics SDK | `package.json` dependencies contain no analytics or crash package. No `@react-native-firebase`, no `sentry`, no `segment`, no `posthog`, no `mixpanel`, no `amplitude`, no `expo-analytics`. |
 | No crash reporter | No crash SDK in dependencies; no unhandled-error reporting call in `src/`. Errors are surfaced in the UI as typed `ApiError` values (`src/lib/api/errors.ts`). |
 | No advertising | No ad SDK in dependencies; no ad surfaces in the UI. |
 | No tracking / no IDFA | No `expo-ads`, no `AdSupport`, no `ASIdentifierManager`, no `idfa` in `src/` or in any dependency's native source. `NSPrivacyTracking` is `false` in `assets/PrivacyInfo.xcprivacy` and `NSPrivacyTrackingDomains` is empty. |
 | No ATT prompt | `AppTrackingTransparency` is never requested; there is no `requestTrackingAuthorization` call site. Correct, because presenting the prompt without tracking is a guideline violation. |
 | No runtime permissions requested | The app prompts for no runtime permission, on either platform. On iOS: `ITSAppUsesNonExemptEncryption: false` is not a permission, and it is the **only** privacy-adjacent Info.plist key the build produces — `expo-secure-store`'s `NSFaceIDUsageDescription` is explicitly disabled (`"faceIDPermission": false`), because the app never requests a Face ID prompt. On Android, the **release merged manifest** (`android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml`, re-verified 2026-12-13) declares `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT`, and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` — all normal, install-time permissions that never prompt. `USE_BIOMETRIC`/`USE_FINGERPRINT` are declared by merged libraries; the app itself never invokes a biometric prompt. `app.json` blocks `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES` and `WRITE_EXTERNAL_STORAGE`, and none of them is in the release merged manifest. No location, contacts, photos, files, camera or microphone permission is declared. |
-| Nothing is logged | `grep -rn "console\." src/` returns zero matches outside tests; the ESLint config sets `no-console` to warn in app code. |
+| Nothing is logged | `grep -rn "console\." src/` returns zero matches outside tests; the ESLint config sets `no-console` to error in app code (warn/error calls allowed; the rule is off only in scripts and tests). |
 
 ### What is stored, and where
 
@@ -129,6 +132,7 @@ collects nothing for anyone but the user.
 | OpenRouter API key | iOS Keychain / Android Keystore, `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` | `src/lib/storage/vault.ts:345-351` |
 | Redacted key label + tier + user id | `AsyncStorage`, key `or.credentialProfile.v1` | `src/lib/storage/vault.ts:34` |
 | Theme preference | `AsyncStorage`, key `or.theme.v1` | `src/theme/ThemeProvider.tsx:18` |
+| Marketplace-visibility preference | `AsyncStorage`, key `or.appVisibility.v1` (literal `'hidden'` when on) | `src/lib/storage/preferences.ts` |
 
 The credential profile is the row that makes the "Identifiers → User ID" answer the
 honest one: `creator_user_id` comes back on `GET /api/v1/key` and is written to
@@ -136,11 +140,20 @@ honest one: `creator_user_id` comes back on `GET /api/v1/key` and is written to
 on every authenticated request is the API key itself (`Authorization: Bearer …`,
 `src/lib/api/client.ts:519`), from which OpenRouter derives the account server-side.
 
-The theme preference is not account data and is not declared. Account figures (balance,
-activity, analytics, generation detail) are held in the in-memory TanStack Query cache
-only. The one persisted slice is credential-free public data — the `models` catalog and
+The theme and marketplace-visibility preferences are not account data and are not
+declared — the visibility preference's only transmission is the literal `hidden` header
+value when on (see "What is transmitted" below). Account figures (balance, activity,
+analytics, generation detail) are held in the in-memory TanStack Query cache only. The
+one persisted slice is credential-free public data — the `models` catalog and
 `providers` (incl. provider icons) queries, allow-listed in
 `src/lib/storage/queryCache.ts`; nothing account-derived is ever written to disk.
+Disconnect leaves the theme preference, this marketplace-visibility preference and the
+public catalog/logo caches in place, and only the full wipe removes them: Settings →
+Disconnect resets the marketplace-visibility preference to off (so a `hidden` choice
+made under one account is not inherited by the next account connected on this device),
+and Settings → Privacy → Delete all local data sweeps every `or.*` key — theme and
+`or.appVisibility.v1` included — together with the public catalog files and the lab-logo
+image cache.
 
 ### What is transmitted
 
@@ -164,8 +177,13 @@ Logo requests are separate and carry none of the above: no `Authorization` heade
 attribution headers, only `User-Agent: OpenRouterMobile/1.0`. A favicon lookup sends the
 lab's public homepage URL — nothing about the user — as the `url` parameter to
 `openrouter.ai`'s image-proxy, which fetches the image from Google's `t0.gstatic.com`
-faviconV2 service. That is a favicon cache lookup, not a tracking domain: no identifier
-is sent to it, and it is not used to profile the user across apps or sites.
+faviconV2 service. A provider-list icon lookup likewise sends only that icon's public
+https URL — nothing about the user — as the `url` parameter to the same image-proxy:
+public https lab/provider icon URLs from OpenRouter's provider list are fetched through
+that proxy, and only public https URLs are proxied (literal-IP, localhost and
+private-network targets are rejected by the app before fetching). Neither lookup is a
+tracking domain: no identifier is sent to either, and neither is used to profile the
+user across apps or sites.
 
 ### Where OpenRouter's own data goes
 

@@ -32,6 +32,21 @@
 
 const USD = 'USD';
 
+/**
+ * The one standing wording for an uncapped key/meter. Every statement
+ * context (chip, meter caption/value, announcement) uses this string so the
+ * same state never arrives as "Uncapped" / "No limit" / "no ceiling" in
+ * adjacent lines. Short filter labels are the only place a shorter word
+ * may stand, and only where space demands it.
+ *
+ * This is the canonical definition: `components/keys/keyForm` and
+ * `components/ui/Display` both import it (keyForm also surfaces it as its
+ * `UNCAPPED_TERM` alias for existing importers) rather than each keeping a
+ * literal copy that can drift. It lives beside the other cap wording
+ * (`formatCap`) because it is cap copy, not key-form state.
+ */
+export const NO_SPEND_CAP_LABEL = 'No spend cap';
+
 /** Lazy cache of grouped formatters keyed by `min:max` fraction digits. Constructing an Intl.NumberFormat per call is the expensive part on hot list-row paths; the key set is bounded (fixed 0..10, percent 0..4, axis 0..12, plus (0,10)). */
 const formatterCache = new Map<string, Intl.NumberFormat>();
 function grouped(value: number, min: number, max: number): string {
@@ -145,6 +160,13 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
 
   if (compact && abs >= 1000) {
     return `${sign}${symbol}${compactNumber(abs)}${unit}`;
+  }
+  // Rounded-magnitude seam: 999.995 rounds to $1,000.00 at 2 dp, wider and
+  // differently formatted from the $1K one cent higher. Promote on the
+  // *rounded* value — and hand compactNumber that rounded value, since
+  // compactNumber(999.995) under 1000 renders the raw input ('$999.995').
+  if (compact && Math.round(abs * 100) / 100 >= 1000) {
+    return `${sign}${symbol}${compactNumber(Math.round(abs * 100) / 100)}${unit}`;
   }
 
   // Zero is not a sub-cent value; it is zero. Four places up to a dollar
@@ -280,7 +302,8 @@ export function compactNumber(value: number): string {
 /** `1,234,567` with grouping. */
 export function formatInteger(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  return grouped(Math.round(value), 0, 0);
+  const rounded = Math.round(value);
+  return grouped(rounded === 0 ? 0 : rounded, 0, 0);
 }
 
 /**
@@ -356,7 +379,15 @@ export function formatPercent(
   if (abs > 0 && abs < 0.01) return `${pct < 0 ? '-' : sign}<0.01%`;
   if (abs === 0) return `${sign}0%`;
   if (abs < 1) return `${sign}${pct.toFixed(2)}%`;
-  if (abs < 100) return `${sign}${pct.toFixed(1)}%`;
+  if (abs < 100) {
+    // Rounded-magnitude seam: 99.96% at 1 dp is "100.0%", a different width
+    // and precision from the "100%" one cent of percent higher. Decide on the
+    // rounded value, and keep the negative sign the `toFixed` branch carried.
+    if (Math.round(abs * 10) / 10 >= 100) {
+      return `${pct < 0 ? '-' : sign}${grouped(100, 0, 0)}%`;
+    }
+    return `${sign}${pct.toFixed(1)}%`;
+  }
   // Past 999% the compact answer takes over (`9294%` → `9.29K%`). The
   // rounded check matters at the seam: 999.6% would render "1000%" at 0 dp,
   // which is neither grouped nor compact — compacting the rounded magnitude
@@ -365,7 +396,9 @@ export function formatPercent(
   if (roundedAbs > 999) {
     return `${pct < 0 ? '-' : sign}${compactNumber(roundedAbs)}%`;
   }
-  return `${sign}${grouped(abs, 0, 0)}%`;
+  // Same sign discipline as the compact branch above: `grouped(abs)` is
+  // unsigned, so a −123% delta read as a 123% gain without the explicit `-`.
+  return `${pct < 0 ? '-' : sign}${grouped(abs, 0, 0)}%`;
 }
 
 /**
@@ -531,22 +564,27 @@ export function formatDurationAxis(ms: number | null | undefined): string {
 /** `1.2 s`, `840 ms`, `2 m 05 s`. Latency is stored in milliseconds. */
 export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-
-  // Round to whole seconds *first*, then decompose. Rounding the components
-  // independently let 59_999 ms decompose to "1 m 60 s", and made 9_999 ms
-  // print "10.0 s" while 10_000 ms printed "10 s".
-  const totalSeconds = Math.round(ms / 1000);
+  const sign = ms < 0 ? '-' : '';
+  const absMs = Math.abs(ms);
+  const roundedMs = Math.round(absMs);
+  if (roundedMs < 1000) return `${sign}${roundedMs} ms`;
+  const totalSeconds = Math.round(absMs / 1000);
   if (totalSeconds < 60) {
-    // A decimal only while the sub-second remainder is actually carrying
-    // information: "1.5 s" is a measurement, "42.0 s" is padding.
-    return totalSeconds < 10 && ms % 1000 !== 0
-      ? `${(ms / 1000).toFixed(1)} s`
-      : `${totalSeconds} s`;
+    // Trimmed: 999.5 ms rounds into this branch and `(0.9995).toFixed(1)` is
+    // "1.0" — padding, not a measurement, and a different rendering of the
+    // same second `formatDurationAxis` prints as `1s`.
+    return totalSeconds < 10 && absMs % 1000 !== 0
+      ? `${sign}${trimTrailingZeros((absMs / 1000).toFixed(1))} s`
+      : `${sign}${totalSeconds} s`;
   }
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes} m ${String(seconds).padStart(2, '0')} s`;
+  if (totalSeconds < 3600) {
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${sign}${minutes} m ${String(seconds).padStart(2, '0')} s`;
+  }
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  return `${sign}${hours} h ${String(minutes).padStart(2, '0')} m`;
 }
 
 /** Requests-per-second, from a count and a window in seconds. */
@@ -577,7 +615,7 @@ export function formatThroughput(count: number, windowSeconds: number): string {
 export function formatRate(value: number | null | undefined, unit: string): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
-  if (abs > 0 && abs < 0.05) return `<0.1 ${unit}`;
+  if (abs > 0 && abs < 0.05) return `${value < 0 ? '-' : ''}<0.1 ${unit}`;
   return `${value.toFixed(abs < 10 ? 1 : 0)} ${unit}`;
 }
 
@@ -603,28 +641,90 @@ export function formatCap(limitUsd: number | null | undefined): string {
 /**
  * Parses a money amount a human typed into a cap field.
  *
- * Strips everything that is not a digit or a decimal point, so `$`, a comma
- * group separator and a stray space are all tolerated rather than rejected.
+ * Tolerates `$`, spaces and grouping separators, and understands **both**
+ * decimal conventions a locale decimal pad can produce:
+ *
+ *   - `1,234.50` — commas are strict 3-digit thousands groups, dot is decimal
+ *   - `25,50` / `12,50` — a lone comma with 1–2 trailing digits is a decimal
+ *     comma (de-DE and friends)
+ *   - `1.234,50` — dots are strict thousands groups, trailing comma is decimal
+ *   - `1,234` — a lone comma with exactly 3 trailing digits is a thousands
+ *     group, as it was before decimal commas were understood
+ *
+ * Anything ambiguous is **refused** (`null`), never guessed: `12,50` read as
+ * the thousands form is $1,250 — a 100× weakening of the very control this
+ * field sets — and `1,2345` is neither a decimal comma nor a thousands
+ * group. This function has no locale of its own to consult (`Intl` under
+ * Hermes reports en-US regardless of device locale, and there is no
+ * localization dependency), so the separator is decided from the shape of
+ * what was typed, and shapes that fit neither convention are rejected for
+ * the caller to surface rather than silently concatenated into a bigger cap.
+ *
  * Returns `null` for an empty field, which each caller must treat as "no cap
  * entered" — never as zero.
  */
 export function parseAmountInput(raw: string): number | null {
-  const cleaned = raw.replace(/[^0-9.]/g, '');
-  if (cleaned === '') return null;
-  // **Refuse a malformed amount rather than concatenating its digits.** The
-  // strip above is deliberately permissive so a pasted `"$1,234.50"` still
-  // works, and the check has to run on the *raw* input rather than on
-  // `cleaned`: `"1e3"` becomes `"13"` there, which is a perfectly valid number
-  // thirteen times the amount that was typed, so a check on the cleaned string
-  // cannot see the problem at all.
-  //
-  // This feeds spend **cap** fields, so a mis-parse silently removes a
-  // containment control rather than merely looking odd. Only the characters
-  // that may legitimately appear in a typed amount are allowed through, and
-  // the result must still be a plain decimal: `Number` would otherwise accept
+  // **Refuse a malformed amount rather than concatenating its digits.** Only
+  // the characters that may legitimately appear in a typed amount are allowed
+  // through, checked on the *raw* input: `"1e3"` stripped to `"13"` is a
+  // perfectly valid number thirteen times the amount typed, so a check on
+  // the stripped string cannot see the problem at all. This feeds spend
+  // **cap** fields, so a mis-parse silently removes a containment control
+  // rather than merely looking odd — and `Number` would otherwise accept
   // `"0x10"`, `"1e3"` and `"  "` as amounts.
   if (!/^[0-9.,\s$]*$/.test(raw)) return null;
-  if (!/^\d*\.?\d*$/.test(cleaned) || cleaned === '.') return null;
-  const value = Number(cleaned);
+  const text = raw.trim().replace(/\$/g, '').replace(/\s+/g, '');
+  if (text === '') return null;
+
+  const hasComma = text.includes(',');
+  const hasDot = text.includes('.');
+  let normalized: string;
+  if (!hasComma) {
+    normalized = text;
+  } else if (hasDot && text.lastIndexOf('.') > text.lastIndexOf(',')) {
+    // en-US form (`1,234.50`, `1,234,567.89`): the dot is the decimal point,
+    // so every comma before it must sit in a strict thousands group. A
+    // second dot lands in the integer part and fails the group check.
+    const dotAt = text.lastIndexOf('.');
+    const intPart = text.slice(0, dotAt);
+    const fracPart = text.slice(dotAt + 1);
+    const intOk = intPart === '' || /^\d+$/.test(intPart) || /^\d{1,3}(,\d{3})*$/.test(intPart);
+    if (!intOk || !/^\d*$/.test(fracPart)) return null;
+    normalized = `${intPart.replace(/,/g, '')}.${fracPart}`;
+  } else if (hasDot) {
+    // EU form (`1.234,50`): the trailing comma is the decimal separator, so
+    // every dot before it must sit in a strict thousands group and the
+    // fraction is 1–2 digits, the precision a currency amount carries. A
+    // plain digit run needs no grouping (`1234,50`).
+    const commaAt = text.lastIndexOf(',');
+    const intPart = text.slice(0, commaAt);
+    const fracPart = text.slice(commaAt + 1);
+    const intOk = /^\d+$/.test(intPart) || /^\d{1,3}(\.\d{3})+$/.test(intPart);
+    if (!intOk || !/^\d{1,2}$/.test(fracPart)) return null;
+    normalized = `${intPart.replace(/\./g, '')}.${fracPart}`;
+  } else {
+    // Commas only. A lone comma is decided by its trailing run: 1–2 digits
+    // is a decimal comma (`25,50` → 25.5), exactly 3 in strict group shape
+    // is thousands (`1,234` → 1234). Multiple commas are only ever
+    // thousands groups. Anything else (`1,2345`, `1,23,456`, `25,`) fits
+    // neither reading and is refused rather than concatenated.
+    const parts = text.split(',');
+    if (parts.length === 2) {
+      const [intPart, fracPart] = parts;
+      if (intPart !== undefined && /^\d*$/.test(intPart) && /^\d{1,2}$/.test(fracPart ?? '')) {
+        normalized = `${intPart}.${fracPart}`;
+      } else if (/^\d{1,3},\d{3}$/.test(text)) {
+        normalized = text.replace(',', '');
+      } else {
+        return null;
+      }
+    } else {
+      if (!/^\d{1,3}(,\d{3})+$/.test(text)) return null;
+      normalized = text.replace(/,/g, '');
+    }
+  }
+
+  if (normalized === '' || normalized === '.' || !/^\d*\.?\d*$/.test(normalized)) return null;
+  const value = Number(normalized);
   return Number.isFinite(value) ? value : null;
 }

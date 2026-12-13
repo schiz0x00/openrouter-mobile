@@ -129,11 +129,8 @@ describe('motion, press and elevation tokens', () => {
     expect(lightTheme.elevation.sheet.shadowOpacity).toBeGreaterThan(
       lightTheme.elevation.card.shadowOpacity
     );
-    expect(lightTheme.shadow).toBe(lightTheme.elevation);
-
     expect(darkTheme.elevation.sheet.elevation).toBe(0);
     expect(darkTheme.elevation.sheet.shadowOpacity).toBe(0);
-    expect(darkTheme.shadow).toBe(darkTheme.elevation);
     // Dark separates by outline instead: the elevated border is the strong one,
     // and the lifted elevated fill sits further from the ground than `surface`.
     expect(darkTheme.colors.borderElevated).toBe(darkTheme.colors.borderStrong);

@@ -66,6 +66,13 @@ export interface RowGroupProps {
  * rule**: dividers go strictly between children. `overflow: 'hidden'` clips
  * a row's pressed fill to the card radius instead of painting over the
  * border corners.
+ *
+ * The card elevation lives on an outer wrapper, not on the clipping
+ * surface: a shadow spread on the same view as `overflow: 'hidden'` is
+ * clipped by that view's own bounds, so the light-theme card shadow would
+ * never paint. The outer view carries the caller's `style` and
+ * `theme.elevation.card`; the inner view keeps the surface/border/radius/
+ * clipping and the rows.
  */
 export function RowGroup({ children, density = 'comfortable', style, testID }: RowGroupProps) {
   const theme = useTheme();
@@ -73,30 +80,28 @@ export function RowGroup({ children, density = 'comfortable', style, testID }: R
 
   return (
     <GroupedDensityContext.Provider value={density}>
-      <View
-        testID={testID}
-        style={[
-          {
+      <View testID={testID} style={[theme.elevation.card, style]}>
+        <View
+          style={{
             backgroundColor: theme.colors.surface,
             borderColor: theme.colors.border,
             borderWidth: theme.hairline,
             borderRadius: theme.radius.md,
             overflow: 'hidden',
-          },
-          style,
-        ]}
-      >
-        {rows.map((child, index) => (
-          // Key by the child's own assigned key (preserved by
-          // `Children.toArray`), never the position: keying by index would
-          // re-associate stateful rows (Disclosure open state, ToggleRow
-          // shared values, TextField focus) with the wrong row on insert,
-          // remove or reorder.
-          <React.Fragment key={React.isValidElement(child) ? (child.key ?? index) : index}>
-            {child}
-            {index < rows.length - 1 ? <RowDivider /> : null}
-          </React.Fragment>
-        ))}
+          }}
+        >
+          {rows.map((child, index) => (
+            // Key by the child's own assigned key (preserved by
+            // `Children.toArray`), never the position: keying by index would
+            // re-associate stateful rows (Disclosure open state, ToggleRow
+            // shared values, TextField focus) with the wrong row on insert,
+            // remove or reorder.
+            <React.Fragment key={React.isValidElement(child) ? (child.key ?? index) : index}>
+              {child}
+              {index < rows.length - 1 ? <RowDivider /> : null}
+            </React.Fragment>
+          ))}
+        </View>
       </View>
     </GroupedDensityContext.Provider>
   );

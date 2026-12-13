@@ -415,6 +415,7 @@ export async function loadCredential(): Promise<string | null> {
  * trusted, forcing the caller back to a full re-verify.
  */
 export async function removeStoredProfileBestEffort(): Promise<void> {
+  memoryProfile = null;
   try {
     await AsyncStorage.removeItem(PROFILE_KEY);
   } catch {
@@ -477,10 +478,13 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
  * at all (web, where the vault never persisted one). `false` means the delete
  * call itself threw, so a secret may still be sitting in the OS keychain.
  *
- * Disconnect ignores the return value — it has nothing else to tell the user.
- * The "delete all local data" path does not: a compliance action that quietly
- * half-fails while reporting success is worse than no action at all, so it
- * surfaces this flag as an error.
+ * Both callers consume the return value. Disconnect retries a failed delete
+ * once; if the keychain entry survives that, it keeps describing the
+ * still-stored credential, surfaces a retryable error, and reports failure
+ * rather than a clean sign-out — reporting "disconnected" would silently
+ * reconnect the key at next launch. The "delete all local data" path likewise
+ * surfaces this flag as an error: a compliance action that quietly half-fails
+ * while reporting success is worse than no action at all.
  *
  * The mirror is dropped *synchronously*, before the queued delete, so no read
  * can be handed the secret between the request and the durable removal — and

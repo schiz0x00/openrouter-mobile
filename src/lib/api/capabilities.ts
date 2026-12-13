@@ -37,15 +37,38 @@ export const LOGS_URL = 'https://openrouter.ai/logs';
 /** Verified against the live site (docs link `openrouter.ai/workspaces`). */
 export const WORKSPACES_URL = 'https://openrouter.ai/workspaces';
 /**
+ * The strict model-id validity check, mirroring `isSafeIdentifier` in
+ * `./openrouter` exactly: a bounded plain identifier — never whitespace,
+ * control, BiDi, backslash, `%`, `#` or `?` — with no empty or dot segment.
+ * Mirrored rather than imported because this module is a leaf (UI and state
+ * primitives import its copy and constants, and its unit suite runs without
+ * the API-layer mock): the agreement is pinned by tests feeding both checks
+ * the same invalid corpus (`__tests__/capabilities.test.ts` here,
+ * `__tests__/openrouterModelId.test.ts` there).
+ */
+function isSafeModelId(modelId: string): boolean {
+  if (!modelId || modelId.length > 256) return false;
+  if (/[\s\u0000-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\\%#?]/.test(modelId))
+    return false;
+  return modelId
+    .split('/')
+    .every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+/**
  * The public model page for an `author/slug` id, segment-encoded (mirroring
  * `encodeModelId` in `lib/api/openrouter.ts`): the canonical frontend URL is
  * `openrouter.ai/{author}/{slug}`, verified live (301 from `/models/…`).
+ *
+ * Returns `null` — the caller disables the link — for any id the strict
+ * fetch encoders would refuse, rather than silently filtering empty/dot
+ * segments and rewriting it to a *different* model's path: `a//b` must not
+ * become `openrouter.ai/a/b`, and `../..` must not become a bare
+ * `openrouter.ai/` root link wearing a model link's label.
  */
-export function modelPageUrl(modelId: string): string {
-  const segments = modelId
-    .split('/')
-    .filter((part) => part !== '' && part !== '.' && part !== '..')
-    .map((part) => encodeURIComponent(part));
+export function modelPageUrl(modelId: string): string | null {
+  if (!isSafeModelId(modelId)) return null;
+  const segments = modelId.split('/').map((part) => encodeURIComponent(part));
   return `https://openrouter.ai/${segments.join('/')}`;
 }
 /** §7.2's Settings deep links: privacy posture and notification preferences. */
@@ -161,10 +184,11 @@ export type GatedCapability = Exclude<
  *     half of what they are looking at is missing too. A title reading only
  *     "Account balance needs a Management key" promises the balance and leaves
  *     the user waiting for history that will never arrive.
- *   - `analytics.query`'s headline is normalized to match its siblings
- *     (sentence case, no terminal punctuation); the §6.9 mandated sentence
- *     *"Usage analytics needs a management key."* is carried verbatim as the
- *     opening sentence of its body instead.
+ *   - `analytics.query`'s headline carries the §6.9 requirement ("Usage
+ *     analytics needs a Management key"); its body deliberately does not
+ *     repeat that sentence. The gate renders title then body together, so an
+ *     opening restatement would say the same thing twice in a row — the body
+ *     instead states concretely what a regular key cannot see.
  *
  * The rest are written here. §7.2 gives no per-screen unavailable-data copy for
  * the keys, BYOK, workspaces, members or guardrails screens, so there is
@@ -177,31 +201,31 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
   },
   'activity.rollup': {
     title: 'Activity needs a Management key',
-    body: 'The 30-day activity rollup is an analytics route, and analytics routes reject regular keys.',
+    body: 'Your last 30 days of requests by day, model and provider are only available to a Management key. A regular key cannot read them.',
   },
   'analytics.query': {
     title: 'Usage analytics needs a Management key',
-    body: 'Usage analytics needs a management key. The analytics query engine — the source for spend-over-time, per-model and per-key breakdowns — is restricted to Management API keys.',
+    body: 'Spend over time and the per-model and per-key breakdowns behind it are read with a Management key. A regular key can only see its own usage and limits.',
   },
   'keys.manage': {
     title: 'Key management needs a Management key',
-    body: 'Creating, editing and deleting API keys is the account-admin surface, which is exactly what a Management key is for.',
+    body: 'Creating, editing and deleting keys for the whole account needs a Management key. A regular key can only be used, not changed from here.',
   },
   'byok.manage': {
     title: 'Bring-your-own-key needs a Management key',
-    body: 'Upstream provider credentials are account-admin records: adding one tells OpenRouter to spend a key you already pay for somewhere else, and OpenRouter encrypts it at rest and never returns it again. That is the account-admin surface.',
+    body: 'Adding a provider credential tells OpenRouter to use a key you hold with another provider. OpenRouter encrypts it and never shows it again. Managing those credentials needs a Management key.',
   },
   workspaces: {
     title: 'Workspaces need a Management key',
-    body: 'A workspace is the scope an OpenRouter key spends in, and its budget is the cap that contains a runaway agent. Listing and setting those is account-admin data.',
+    body: 'Workspaces group keys and cap what each group can spend. Listing them and setting those caps needs a Management key.',
   },
   'organization.members': {
     title: 'Members need a Management key',
-    body: 'Organization membership is account-admin data.',
+    body: 'Seeing who belongs to your organization, and what role each person has, needs a Management key.',
   },
   'guardrails.manage': {
     title: 'Guardrails need a Management key',
-    body: 'A guardrail is the policy layer that restricts which models, providers and data regions a key may reach. Reading and changing it is account-admin configuration.',
+    body: 'Guardrails restrict which models, providers and data regions keys may use. Reading and changing them needs a Management key.',
   },
 };
 
@@ -215,9 +239,9 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
  * screen: a screen that offers only one of them leaves the other user with no
  * route out of a state they cannot leave on their own.
  *
- * The mandated *sentence* ("Usage analytics needs a management key.") lives
- * verbatim as the opening sentence of the analytics body in
- * `MANAGEMENT_REQUIRED_COPY['analytics.query']`.
+ * The analytics headline in `MANAGEMENT_REQUIRED_COPY['analytics.query']`
+ * carries the requirement; its body explains the concrete loss instead of
+ * repeating the headline, since the gate renders both together.
  *
  * Keyed by action rather than held in an array because the two are *not*
  * interchangeable: one opens OpenRouter's Management-key page and the other
@@ -227,7 +251,7 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
  */
 export const MANAGEMENT_REQUIRED_STATE = {
   actions: {
-    createManagementKey: 'Create a management key',
+    createManagementKey: 'Create a Management key',
     pasteDifferentKey: 'Paste a Management key',
   },
 } as const;

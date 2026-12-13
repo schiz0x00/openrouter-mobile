@@ -96,7 +96,8 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     if (row.reasoning_tokens != null) hasReasoning = true;
     reasoningTokens += row.reasoning_tokens ?? 0;
 
-    if (row.date) days.add(row.date);
+    const trimmedDate = row.date?.trim() ? row.date.trim() : null;
+    if (trimmedDate && trimmedDate !== 'unknown' && (row.requests ?? 0) > 0) days.add(trimmedDate);
 
     const rowTokens = (row.prompt_tokens ?? 0) + (row.completion_tokens ?? 0);
     const rowRequests = row.requests ?? 0;
@@ -172,8 +173,10 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     reasoningShare:
       hasReasoning && completionTokens > 0 ? reasoningTokens / completionTokens : null,
     activeDays: days.size,
-    distinctModels: modelTotals.size,
-    distinctProviders: providerTotals.size,
+    distinctModels: [...modelTotals.keys()].filter((k) => k !== 'unknown' && k.trim() !== '')
+      .length,
+    distinctProviders: [...providerTotals.keys()].filter((k) => k !== 'unknown' && k.trim() !== '')
+      .length,
     costPerRequest: requests > 0 ? totalCost / requests : null,
     tokensPerRequest: requests > 0 ? (promptTokens + completionTokens) / requests : null,
     topModels: toRanked(modelTotals, 8),
@@ -198,6 +201,8 @@ export interface RowSummary {
   isEmpty: boolean;
   /** Any row reported `reasoning_tokens` (measured 0 counts as reported). */
   hasReasoning: boolean;
+  /** Any row carried a request count column (measured 0 counts). */
+  requestsReported: boolean;
   /**
    * Requests happened and every one of them was free: `requests > 0` and
    * `totalCost === 0`. The state behind the honest "$0.00 — all requests
@@ -224,6 +229,7 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
   // "Reasoning share 0%" for a quantity nobody reported. Absent is
   // unavailable (null); a reported 0 is a measured 0%.
   let hasReasoning = false;
+  let requestsReported = false;
 
   for (const row of rows) {
     // The analytics engine's cost metric is `total_usage`. `usage` is the
@@ -237,6 +243,8 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     // `null` for absent, `0` for a reported zero — and the chain was throwing
     // the distinction away.
     totalCost += firstReported(row, 'total_usage', 'usage', 'cost');
+    if (readNumber(row, 'request_count') !== null || readNumber(row, 'requests') !== null)
+      requestsReported = true;
     requests += firstReported(row, 'request_count', 'requests');
     // `tokens_prompt` / `tokens_completion` are the names the API uses;
     // `prompt_tokens` / `completion_tokens` are what `adaptRows` normalises
@@ -265,6 +273,7 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     spendFree: requests > 0 && totalCost === 0,
     hasActivity: hasActivityFlag,
     hasReasoning,
+    requestsReported,
     spendIsZero: totalCost === 0,
   };
 }
@@ -489,8 +498,62 @@ export function summarizeKeyUsage(
     freeModelLimit: freeQuota ? freeQuota.limit : null,
     freeModelRemaining: freeQuota ? freeQuota.remaining : null,
     isFreeTier: key?.is_free_tier ?? false,
-    isUncapped: limit === null || limit === 0,
+    // `!(limit > 0)` spelled null-safely for strictNullChecks: null, 0, a
+    // negative server limit and NaN are all uncapped, matching isKeyCapped.
+    isUncapped: !(limit !== null && limit > 0),
   };
+}
+
+/**
+ * Aggregate headroom across a key list's capped keys, summed from the
+ * server's own `limit_remaining` figures only.
+ *
+ * Eligibility mirrors the keys screen's rule for what may contribute to the
+ * header figure: a key counts only when it is capped (`limit > 0` — the same
+ * `!(limit > 0)` uncapped test as `summarizeKeyUsage` above), not disabled,
+ * and not expired as of `asOfMs` (the data's own fetch timestamp, not a
+ * render-time clock read, so the figure describes the page as fetched).
+ * A key whose `expires_at` is absent or unparseable is not judged expired.
+ *
+ * Returns `null` — omitting the figure entirely — unless *every* eligible
+ * capped key reported a finite `limit_remaining`: a partial sum would
+ * understate the headroom while looking exact. It is also `null` when no
+ * key is eligible at all. Each reported remaining figure is clamped to
+ * `[0, limit]` for `limit > 0` (over-limit readings from figures read a
+ * moment apart, and negative in-flight overshoot, contribute at most the
+ * cap and at least nothing).
+ */
+export function summarizeKeyHeadroom(
+  keys: readonly {
+    limit?: number | null;
+    limit_remaining?: number | null;
+    disabled?: boolean | null;
+    expires_at?: string | null;
+  }[],
+  asOfMs: number
+): number | null {
+  const eligible = keys.filter((key) => {
+    if (!(key.limit !== null && key.limit !== undefined && key.limit > 0)) return false;
+    if (key.disabled === true) return false;
+    const exp = key.expires_at ? Date.parse(key.expires_at) : NaN;
+    return !(Number.isFinite(exp) && exp <= asOfMs);
+  });
+  if (eligible.length === 0) return null;
+  if (
+    !eligible.every(
+      (key) =>
+        key.limit_remaining !== null &&
+        key.limit_remaining !== undefined &&
+        Number.isFinite(key.limit_remaining)
+    )
+  ) {
+    return null;
+  }
+  return eligible.reduce((sum, key) => {
+    const limit = key.limit ?? 0;
+    const remaining = key.limit_remaining ?? 0;
+    return sum + Math.max(0, Math.min(limit, remaining));
+  }, 0);
 }
 
 /**

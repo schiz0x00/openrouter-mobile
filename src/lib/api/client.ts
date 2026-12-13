@@ -30,6 +30,7 @@ import { loadCredential, VaultReadUnavailable } from '../storage/vault';
 import {
   API_MAX_ATTEMPTS,
   ApiError,
+  MAX_HONOURED_RETRY_AFTER_MS,
   errorFromResponse,
   shouldRetryApiError,
   timedOutError,
@@ -110,16 +111,10 @@ const BASE_BACKOFF_MS = 400;
  * still bounds time). Overflow is a `parse` failure.
  */
 export const MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
+const SHARED_ENCODER: TextEncoder | null =
+  typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 /** Jitter so a burst of parallel queries does not retry in lockstep. */
 const jitter = (ms: number) => ms * (0.7 + Math.random() * 0.6);
-
-/**
- * The longest server-requested wait we will sit through before giving up
- * instead of replaying. A `Retry-After: 60` is an instruction, not a
- * suggestion: honouring it by *not* firing is correct on a phone, where
- * blocking a request for a minute is indistinguishable from a hang.
- */
-const MAX_HONOURED_RETRY_AFTER_MS = 5_000;
 
 /**
  * Methods that are safe to replay: the request has no effect beyond producing
@@ -215,6 +210,28 @@ function cancelled(): ApiError {
   return new ApiError({ kind: 'cancelled', message: 'The request was cancelled.' });
 }
 
+/**
+ * Structural leak guard: an authenticated request only ever targets the public
+ * v1 API. `attempt`/`request` accept a caller-supplied `baseUrl` (the one
+ * legitimate override — provider icons — passes `auth: false`), but nothing
+ * stopped a future call site pairing an override with the default `auth: true`
+ * and sending the full-scope Management key to a third-party host in one line.
+ * Throwing here, before any credential read, makes that a loud programming
+ * error instead of a silent exfiltration. Comparison is exact after stripping
+ * trailing slashes, so casing or scheme variants fail closed too.
+ */
+function assertAuthenticatedBaseUrl(options: RequestOptions): void {
+  if (!(options.auth ?? true)) return;
+  const baseUrl = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, '');
+  if (baseUrl !== API_BASE_URL) {
+    throw new ApiError({
+      kind: 'bad_request',
+      message: 'This request was not sent: authenticated requests only go to OpenRouter.',
+      retryable: false,
+    });
+  }
+}
+
 export function bodyTooLarge(): ApiError {
   return new ApiError({
     kind: 'parse',
@@ -242,7 +259,12 @@ export async function parseBody(response: Response): Promise<unknown> {
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;
-      const bytes = value instanceof Uint8Array ? value : new TextEncoder().encode(String(value));
+      const bytes =
+        value instanceof Uint8Array
+          ? value
+          : SHARED_ENCODER
+            ? SHARED_ENCODER.encode(String(value))
+            : new TextEncoder().encode(String(value));
       total += bytes.byteLength;
       if (total > MAX_RESPONSE_BODY_BYTES) {
         try {
@@ -263,9 +285,12 @@ export async function parseBody(response: Response): Promise<unknown> {
     text = new TextDecoder().decode(merged);
   } else {
     text = await response.text();
-    const byteLength =
-      typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(text).byteLength : text.length;
-    if (byteLength > MAX_RESPONSE_BODY_BYTES) throw bodyTooLarge();
+    // UTF-8 length <= 3x string length, so short bodies are provably under
+    // the cap without a full-size encode allocation (#431).
+    if (text.length > MAX_RESPONSE_BODY_BYTES / 3) {
+      const byteLength = SHARED_ENCODER ? SHARED_ENCODER.encode(text).byteLength : text.length;
+      if (byteLength > MAX_RESPONSE_BODY_BYTES) throw bodyTooLarge();
+    }
   }
   if (!text) return null;
   try {
@@ -344,10 +369,12 @@ function errorFromSuccessEnvelope(status: number, body: unknown): ApiError | nul
 
 /**
  * Reads the credential once for a whole logical request (all of `request`'s
- * attempts), raced against the caller's signal and the per-attempt deadline —
- * the same race `attempt` uses for its per-attempt read. Any failure (hang,
- * abort, vault error) rejects; the caller falls back to per-attempt reads,
- * which surface the failure through `attempt`'s own mapping.
+ * attempts), raced against the caller's signal and a short pin slice — the
+ * same race `attempt` uses for its per-attempt read. Any failure (hang,
+ * abort, vault error) rejects. `request` maps that rejection fail-closed for
+ * non-GET methods (no per-attempt re-read may re-authenticate a write as a
+ * swapped-in account) and falls back to per-attempt reads only for GETs,
+ * whose worst case is an epoch-orphaned cache entry.
  *
  * The pin exists because a retry loop that re-read the vault per attempt
  * could send attempt two under a *different* credential than attempt one when
@@ -406,6 +433,9 @@ export async function attempt(
   // Before the keychain round-trip, not after: there is no reason to unlock the
   // Keychain for a request that is already known to be dead.
   if (signal?.aborted) throw cancelled();
+  // Before the credential read below, so a foreign-authenticated target can
+  // never even unlock the Keychain (see `assertAuthenticatedBaseUrl`).
+  assertAuthenticatedBaseUrl(options);
 
   const url = `${baseUrl}${path}${buildQueryString(query)}`;
 
@@ -574,24 +604,17 @@ export async function attempt(
   }
 
   if (!response.ok) {
-    const err = errorFromResponse(response.status, parsed);
-    // `Retry-After` is an explicit instruction about *when* to come back. The
-    // old code used it only to flip a boolean and then retried in 400ms, which
-    // burned three requests against a limit the server had named. Carry the
-    // value so the retry loop can respect it — and so the UI can say so.
-    const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
-    if (retryAfterMs !== undefined) {
-      throw new ApiError({
-        kind: err.kind,
-        status: err.status,
-        code: err.code,
-        message: err.message,
-        remedy: err.remedy,
-        retryAfterMs,
-        cause: err.cause,
-      });
-    }
-    throw err;
+    // `Retry-After` is an explicit instruction about *when* to come back, so
+    // it is carried into `errorFromResponse` rather than flipped into a
+    // boolean and forgotten: the shared helper stamps `retryAfterUntil`,
+    // names the real wait past the honoured window, and preserves
+    // `retryable` (including the 408 exception). No header parses to
+    // `undefined`, which the helper treats as "no wait" — the old path.
+    throw errorFromResponse(
+      response.status,
+      parsed,
+      parseRetryAfter(response.headers.get('retry-after'))
+    );
   }
 
   // A 2xx can still be a refusal. Checked *after* the status, because this
@@ -615,17 +638,44 @@ export async function request(options: RequestOptions): Promise<unknown> {
   // The credential is pinned before the loop (see `readPinnedCredential`):
   // every attempt of this logical request authenticates as the account it
   // started with, even if the user swaps credentials while a retry is in
-  // flight. A failed pin falls back to per-attempt reads inside `attempt`,
-  // which keep their existing deadline/abort mapping.
+  // flight. A failed pin fails closed for non-GET: falling back to per-attempt
+  // reads there would let a swap landing between the failed pin and a retry
+  // send the old account's write payload under the new account's credential
+  // (the epoch guards stop the cache write, not the server-side write). GETs
+  // keep the per-attempt fallback inside `attempt`.
   let pinnedSecret: string | null | undefined;
   if (options.auth ?? true) {
     if (options.signal?.aborted) throw cancelled();
+    assertAuthenticatedBaseUrl(options);
     try {
+      // The pin slice is capped at 2s so a hung vault cannot burn a full
+      // per-attempt deadline here and then another inside `attempt`.
       pinnedSecret = await readPinnedCredential(
         options.signal,
-        options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+        Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 2_000)
       );
-    } catch {
+    } catch (pinErr) {
+      // The caller's abort is a lifecycle fact at any method — never a
+      // timeout, never a fallback that starts another vault read.
+      if (options.signal?.aborted || (pinErr instanceof ApiError && pinErr.kind === 'cancelled')) {
+        throw cancelled();
+      }
+      if ((options.method ?? 'GET').toUpperCase() !== 'GET') {
+        if (pinErr instanceof VaultReadUnavailable) {
+          throw new ApiError({
+            kind: 'unknown',
+            message: 'Secure store unavailable. Try again.',
+            retryable: true,
+            cause: pinErr,
+          });
+        }
+        if (pinErr instanceof Error && pinErr.name === 'AbortError') {
+          // The pin slice elapsed (the caller's signal is intact, checked
+          // above): one honest deadline, no second vault read, no fetch.
+          throw timedOutError(pinErr);
+        }
+        throw toApiError(pinErr);
+      }
       pinnedSecret = undefined;
     }
   }
@@ -655,7 +705,7 @@ export async function request(options: RequestOptions): Promise<unknown> {
     }
   }
 
-  throw lastError ?? new ApiError({ kind: 'unknown', message: 'Request failed.' });
+  throw lastError ?? new ApiError({ kind: 'unknown', message: 'This could not be loaded.' });
 }
 
 /**

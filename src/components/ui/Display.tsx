@@ -13,6 +13,7 @@
 import React, { useEffect } from 'react';
 import {
   I18nManager,
+  Platform,
   Pressable,
   StyleSheet,
   View,
@@ -25,12 +26,23 @@ import * as Clipboard from 'expo-clipboard';
 import { type Theme } from '../../theme/tokens';
 import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
-import { formatExact, formatMoney, formatPercent } from '../../lib/format/numbers';
+import {
+  formatExact,
+  formatMoney,
+  formatPercent,
+  NO_SPEND_CAP_LABEL,
+} from '../../lib/format/numbers';
 import { Icon } from './Icon';
-import { Surface } from './Surface';
 import { Text, type TextTone } from './Text';
 import { announce } from './States';
 import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
+
+/**
+ * Re-exported for existing importers of this module; the canonical
+ * definition lives in `lib/format/numbers` (`NO_SPEND_CAP_LABEL`) so the
+ * wording has exactly one home shared with `components/keys/keyForm`.
+ */
+export { NO_SPEND_CAP_LABEL };
 
 export interface StatProps {
   label: string;
@@ -52,6 +64,10 @@ export interface StatProps {
   deltaTone?: DeltaTone;
   align?: 'left' | 'center' | 'right';
   style?: StyleProp<ViewStyle>;
+  /** Reserve an empty delta slot so grid details align (#14). */
+  reserveDeltaSlot?: boolean;
+  /** Detail line cap (default 2; raise for long caveats). */
+  detailLines?: number;
 }
 
 export function Stat({
@@ -65,6 +81,8 @@ export function Stat({
   deltaTone,
   align = 'left',
   style,
+  reserveDeltaSlot = false,
+  detailLines = 2,
 }: StatProps) {
   return (
     <View
@@ -95,11 +113,31 @@ export function Stat({
       >
         {value}
       </Text>
-      {delta !== undefined && delta !== null && (
+      {delta !== undefined && delta !== null ? (
         <Delta ratio={delta} higherIsBetter={higherIsBetter} tone={deltaTone} />
-      )}
+      ) : reserveDeltaSlot ? (
+        // Same caption variant + top margin as `Delta`, so the detail line
+        // below lands at the identical offset whether or not a delta
+        // exists. Hidden from AT: it is layout, not content.
+        <Text
+          variant="caption"
+          tone="tertiary"
+          numberOfLines={1}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
+          style={{ marginTop: 2, opacity: 0 }}
+        >
+          {'\u00A0'}
+        </Text>
+      ) : null}
       {detail ? (
-        <Text variant="caption" tone="tertiary" numberOfLines={2} style={{ marginTop: 2 }}>
+        <Text
+          variant="caption"
+          tone="tertiary"
+          numberOfLines={detailLines}
+          style={{ marginTop: 2 }}
+        >
           {detail}
         </Text>
       ) : null}
@@ -188,8 +226,9 @@ export interface ProgressMeterProps {
   accessibilityLabel?: string;
   /**
    * Only meaningful when `value` is null/non-finite: asserts there genuinely
-   * is no cap ("No limit"). Without it, null renders as unavailable ("—"),
-   * never as a confident no-cap claim — null also means unmeasured/$0.
+   * is no cap (`NO_SPEND_CAP_LABEL`). Without it, null renders as
+   * unavailable ("—"), never as a confident no-cap claim — null also means
+   * unmeasured/$0.
    */
   noLimit?: boolean;
   style?: StyleProp<ViewStyle>;
@@ -251,8 +290,9 @@ export function ProgressMeter({
   // No cap, or a consumption nobody measured: **no track at all**. An empty
   // grey track beside a "—" reads as a broken or still-loading meter (the
   // uncapped-key card did exactly this), and the warning tone never showed
-  // because the fill was 0% wide. The label and "No limit" carry the whole
-  // statement. A NaN ratio is unmeasured too, never rendered as a width.
+  // because the fill was 0% wide. The label and `NO_SPEND_CAP_LABEL` carry
+  // the whole statement. A NaN ratio is unmeasured too, never rendered as
+  // a width.
   if (measuredValue === null) {
     return <StaticProgressMeter caption={caption} name={name} noLimit={noLimit} style={style} />;
   }
@@ -274,7 +314,7 @@ export function ProgressMeter({
       fillFraction={fillFraction}
       clamped={clamped}
       overflowShare={overflowShare}
-      percent={formatPercent(measuredValue, { decimals: 0 })}
+      percent={formatPercent(measuredValue <= 0 ? 0 : measuredValue, { decimals: 0 })}
       name={name}
       tone={tone}
       height={height}
@@ -289,8 +329,9 @@ export function ProgressMeter({
  *
  * Deliberately hook-free beyond what `Text` itself does — this is the
  * branch every uncapped Keys row renders, so it must cost a `View` and two
- * lines of text and nothing else. The accessible name and the "No limit" /
- * "—" line carry the whole statement (see `ProgressMeter`).
+ * lines of text and nothing else. The accessible name and the
+ * `NO_SPEND_CAP_LABEL` / "—" line carry the whole statement (see
+ * `ProgressMeter`).
  */
 function StaticProgressMeter({
   caption,
@@ -303,19 +344,28 @@ function StaticProgressMeter({
   noLimit: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
+  // One grouped announcement, wording converged on `NO_SPEND_CAP_LABEL`:
+  // when the name already *is* that phrase (a caller passing it as the
+  // meter's label with no caption), repeating it after a colon would
+  // announce "No spend cap: No spend cap".
+  const statementLabel = !noLimit
+    ? `${name}: unavailable`
+    : name === NO_SPEND_CAP_LABEL
+      ? name
+      : `${name}: ${NO_SPEND_CAP_LABEL}`;
   return (
     <View
       accessible
-      accessibilityLabel={noLimit ? `${name}: No limit` : `${name}: unavailable`}
+      accessibilityLabel={statementLabel}
       style={[caption ? styles.meterCaption : null, style]}
     >
       {caption ? (
-        <Text variant="caption" tone="tertiary" numberOfLines={1} style={styles.meterCaptionText}>
+        <Text variant="caption" tone="tertiary" numberOfLines={2} style={styles.meterCaptionText}>
           {caption}
         </Text>
       ) : null}
-      <Text variant="caption" tone="secondary" tabular numberOfLines={1}>
-        {noLimit ? 'No limit' : '—'}
+      <Text variant="caption" tone="secondary" tabular numberOfLines={2}>
+        {noLimit ? NO_SPEND_CAP_LABEL : '—'}
       </Text>
     </View>
   );
@@ -375,8 +425,12 @@ function AnimatedProgressMeter({
   // every frame of every meter in a list on every poll. Reduce Motion
   // settles instantly, as everywhere else.
   const fillProgress = useSharedValue(fillFraction);
+  const prevFillRef = React.useRef<number | null>(null);
   useEffect(() => {
-    if (reduceMotion) {
+    if (prevFillRef.current === fillFraction) return;
+    const first = prevFillRef.current === null;
+    prevFillRef.current = fillFraction;
+    if (first || reduceMotion) {
       fillProgress.value = fillFraction;
       return;
     }
@@ -393,11 +447,13 @@ function AnimatedProgressMeter({
   return (
     <View style={style}>
       {caption ? (
-        <View style={styles.meterCaption}>
-          {/* Captions carry two money figures ("$1,234.56 of $2,000"), which is
-              the widest text on a 320pt phone. It shrinks and ellipsizes
-              rather than pushing the percentage off the edge. */}
-          <Text variant="caption" tone="tertiary" numberOfLines={1} style={styles.meterCaptionText}>
+        <View
+          style={styles.meterCaption}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
+        >
+          <Text variant="caption" tone="tertiary" numberOfLines={2} style={styles.meterCaptionText}>
             {caption}
           </Text>
           <Text variant="caption" tone="secondary" tabular numberOfLines={1}>
@@ -414,7 +470,22 @@ function AnimatedProgressMeter({
         ]}
         accessibilityRole="progressbar"
         accessibilityLabel={over ? `${name}: ${percent} used, over the limit` : name}
-        accessibilityValue={{ min: 0, max: 100, now: Math.round(clamped * 100) }}
+        accessibilityValue={{
+          min: 0,
+          max: 100,
+          now: Math.round(clamped * 100),
+          text: over ? `${name}: ${percent} used, over the limit` : `${name}, ${percent}`,
+        }}
+        {...(Platform.OS === 'web'
+          ? ({
+              'aria-valuemin': 0,
+              'aria-valuemax': 100,
+              'aria-valuenow': Math.round(clamped * 100),
+              'aria-valuetext': over
+                ? `${name}: ${percent} used, over the limit`
+                : `${name}, ${percent}`,
+            } as Record<string, unknown>)
+          : null)}
       >
         <Animated.View
           testID="progress-fill"
@@ -506,7 +577,7 @@ export function Chip({
     warning: { bg: theme.colors.warningSubtle, fg: theme.colors.warning },
     danger: { bg: theme.colors.dangerSubtle, fg: theme.colors.danger },
     info: { bg: theme.colors.infoSubtle, fg: theme.colors.info },
-    management: { bg: theme.colors.infoSubtle, fg: theme.colors.textSecondary },
+    management: { bg: theme.colors.surfacePressed, fg: theme.colors.textSecondary },
   };
   const base = map[tone] ?? map.neutral!;
   const c = disabled ? { bg: theme.colors.surfacePressed, fg: theme.colors.textDisabled } : base;
@@ -558,12 +629,34 @@ export function Chip({
         disabled,
         ...(isToggle && selectionRole === 'checkbox' ? { checked: selected } : null),
       }}
+      {...(Platform.OS === 'web' && isToggle
+        ? ({
+            'aria-checked': !!selected,
+            // RNW renders the toggle chip as a div with a checkbox/radio
+            // role: Enter activates it natively, but Space scrolls the page
+            // instead of toggling (finding #52), so Space is wired by hand
+            // exactly as `ToggleRow` does for its switch. Key repeat is
+            // ignored so holding Space toggles once, not strobo-scopically.
+            onKeyDown: (e: { key: string; preventDefault?: () => void; repeat?: boolean }) => {
+              if (e.key === ' ' && !disabled && !e.repeat) {
+                e.preventDefault?.();
+                onPress();
+              }
+            },
+          } as Record<string, unknown>)
+        : null)}
       hitSlop={{ top: verticalSlop, bottom: verticalSlop, left: 0, right: 0 }}
-      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
-        // 44pt width floor for the shortest labels ('US' at ~31pt unselected):
-        // the height reaches 44 via hitSlop, the width must be declared.
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
         { minWidth: 44, alignItems: 'center' },
-        pressed && !disabled ? { opacity: theme.press.opacity } : null,
+        (pressed || hovered) && !disabled ? { opacity: theme.press.opacity } : null,
         focused && !disabled
           ? {
               outlineColor: theme.colors.accent,
@@ -631,6 +724,7 @@ export function PressableCard({
           backgroundColor: theme.colors.surface,
           borderWidth: theme.hairline,
           borderColor: theme.colors.border,
+          ...theme.elevation.card,
         },
         // Web parity, matching `Button`/`ListRow`: hover reads the press
         // wash, keyboard focus gets an accent outline that consumes no
@@ -650,6 +744,20 @@ export function PressableCard({
     </Pressable>
   );
 }
+
+/**
+ * The single honest wording for the clipboard auto-clear every copy claims.
+ *
+ * `rememberCopiedSecret` compare-then-clears the clipboard 60s after a copy,
+ * but only while the app stays open to run that timer (a foreground sweep
+ * clears an expired registration later), and a keyboard's own clipboard
+ * history may still retain a copy after the system clipboard is cleared.
+ * Every copied announcement — visible text and assistive-technology
+ * announcement alike — must carry both caveats from this one string, so the
+ * claim can never be shortened in one place and padded in another.
+ */
+export const CLIPBOARD_AUTO_CLEAR_CLAIM =
+  'the clipboard clears automatically in about a minute if the app stays open; keyboard history may retain it';
 
 /**
  * A headline money figure with its unit set apart.
@@ -675,57 +783,73 @@ export function MoneyDisplay({
     },
     []
   );
-  const exact = formatExact(amount, { bare: false, withUnit: true });
   const canInspect = amount !== null && Number.isFinite(amount);
+  const compactText = formatMoney(amount);
+  const exactText = formatExact(amount, { compact: false });
+  const toggleDiffers = canInspect && compactText !== exactText;
+  const displayedText = showExact ? exactText : compactText;
+  // One string for the visible caption and the announcement, built from the
+  // shared auto-clear claim: the two can never diverge again (the caption
+  // previously omitted both caveats the announcement is supposed to carry).
+  const copiedMessage = `Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`;
+  const copyExact = React.useCallback(() => {
+    if (amount === null) return;
+    const formatted = formatExact(amount, { compact: false });
+    void Clipboard.setStringAsync(formatted)
+      .then((ok) => {
+        if (ok === false) throw new Error('refused');
+        rememberCopiedSecret(formatted);
+        setCopied(true);
+        announce(copiedMessage);
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = setTimeout(() => setCopied(false), 2200);
+      })
+      .catch(() => announce('Copy failed'));
+  }, [amount, copiedMessage]);
   return (
     <View style={align === 'center' ? styles.centered : undefined}>
       <Pressable
         disabled={!canInspect}
-        style={({ focused }: { pressed: boolean; focused?: boolean }) =>
+        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+          pressed && canInspect ? { opacity: theme.press.opacity } : null,
           focused && canInspect
             ? {
                 outlineColor: theme.colors.accent,
                 outlineWidth: 2,
                 outlineStyle: 'solid' as const,
               }
-            : null
-        }
+            : null,
+        ]}
         accessibilityRole={canInspect ? 'button' : undefined}
-        accessibilityLabel={
-          canInspect
-            ? `${exact}. ${showExact ? 'Showing exact amount' : 'Compact amount'}. Activate to ${showExact ? 'show compact amount' : 'show exact amount'}. Long press to copy exact amount.`
-            : undefined
-        }
+        // The name is always the string actually on screen (label-in-name):
+        // naming the exact figure while compact is displayed made the
+        // visible "$12.4K" unmatchable by Voice Control, and naming it
+        // while the two formats are identical promised a switch that
+        // switches nothing.
+        accessibilityLabel={canInspect ? displayedText : undefined}
         accessibilityHint={
           canInspect
-            ? 'Tap to toggle between compact and exact amount; long press copies the exact amount'
+            ? toggleDiffers
+              ? `Activate to show ${showExact ? 'compact' : 'exact'} amount. Long press to copy exact amount`
+              : 'Long press to copy exact amount'
             : undefined
         }
-        onPress={() => setShowExact((v) => !v)}
-        onLongPress={() => {
-          if (amount === null) return;
-          const formatted = formatExact(amount, { compact: false });
-          void Clipboard.setStringAsync(formatted)
-            .then((ok) => {
-              if (ok === false) throw new Error('refused');
-              rememberCopiedSecret(formatted);
-              setCopied(true);
-              announce(
-                'Copied exact amount — the clipboard clears automatically in about a minute'
-              );
-              if (timer.current) clearTimeout(timer.current);
-              timer.current = setTimeout(() => setCopied(false), 2200);
-            })
-            .catch(() => announce('Copy failed'));
+        accessibilityActions={
+          canInspect ? [{ name: 'copyExact', label: 'Copy exact amount' }] : undefined
+        }
+        onAccessibilityAction={(event) => {
+          if (event.nativeEvent.actionName === 'copyExact') copyExact();
         }}
+        onPress={() => {
+          if (toggleDiffers) setShowExact((v) => !v);
+        }}
+        onLongPress={copyExact}
       >
-        <Text variant="display" accessibilityLabel={`${exact}`}>
-          {showExact ? formatExact(amount, { compact: false }) : formatMoney(amount)}
-        </Text>
+        <Text variant="display">{displayedText}</Text>
       </Pressable>
       {copied ? (
         <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-          Copied exact amount — the clipboard clears automatically in about a minute
+          {copiedMessage}
         </Text>
       ) : caption ? (
         <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
@@ -742,6 +866,16 @@ export function MoneyDisplay({
  * optional action. The range is stated once, here, instead of being repeated
  * in captions under every widget — and the title carries the `header` role,
  * so heading navigation lands on every section instead of nowhere.
+ *
+ * The `spacing.sm` bottom margin below is deliberately owned here, not left
+ * to callers: most call sites sit in a gapped `Section`, but several render
+ * the header in an ungapped `View`/`Surface` (the generation-detail sections,
+ * the activity rollup) where it is the only space before the content.
+ * Dropping it centrally would collapse those headers onto their content;
+ * letting a gapped parent own the space would need every ungapped call site
+ * changed in the same pass. Callers that also sit under a uniform list
+ * separator (the members roster) compensate locally with a top margin so
+ * proximity reads correctly there.
  */
 export function SectionHeader({
   title,
@@ -762,13 +896,23 @@ export function SectionHeader({
         variant="overline"
         tone="tertiary"
         accessibilityRole="header"
+        accessibilityLabel={scope ? `${title}, ${scope}` : title}
         style={styles.sectionTitle}
       >
         {title}
       </Text>
       <View style={styles.sectionHeaderRight}>
         {scope ? (
-          <Text variant="overline" tone="tertiary" tabular>
+          <Text
+            variant="overline"
+            tone="tertiary"
+            tabular
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            {...(Platform.OS === 'web'
+              ? ({ 'aria-hidden': true } as Record<string, unknown>)
+              : null)}
+          >
             {scope}
           </Text>
         ) : null}
@@ -791,8 +935,6 @@ export function Section({
   const theme = useTheme();
   return <View style={[{ gap: gap ?? theme.spacing.md }, style]}>{children}</View>;
 }
-
-export { Surface };
 
 const styles = StyleSheet.create({
   meterCaption: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
@@ -826,7 +968,7 @@ const styles = StyleSheet.create({
  * every surface a delta can land on, including `surfacePressed` (dark success
  * 9.21, danger 6.23; light success 4.68, danger 4.91).
  */
-export function deltaColor(theme: Theme, good: boolean | null): string {
+function deltaColor(theme: Theme, good: boolean | null): string {
   if (good === null) return theme.colors.textTertiary;
   return good ? theme.colors.success : theme.colors.danger;
 }

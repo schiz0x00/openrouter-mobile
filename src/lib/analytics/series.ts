@@ -116,18 +116,33 @@ export function buildTimeSeries(
   const step = granularityToMs(range.granularity);
 
   const collected: { bucketStart: Date; value: number; weight: number; reported: boolean }[] = [];
-  let bucketColumn: string | null = null;
   let hasValue = false;
 
   for (const row of rows) {
-    bucketColumn ??= findBucketColumn(row);
+    // Resolve the bucket column per row, not once from the first row: the
+    // endpoint's column shape is explicitly not guaranteed homogeneous, and
+    // locking onto row one's column silently dropped every later row that
+    // arrived under a different name (`date__day` then `created_at__day`).
+    const bucketColumn = findBucketColumn(row);
     const date = bucketColumn ? parseBucket(row[bucketColumn]) : null;
     // A row with no usable timestamp cannot be placed on the axis. Dropping it
     // is correct: guessing a bucket would put spend on the wrong day.
     if (!date) continue;
+    const tMs = date.getTime();
+    // A row more than one step before the start is not "the bucket containing
+    // the start" — it is a stray from an earlier window, and clamping it into
+    // the first bin (all `bucketKey` knows how to do) dumped its full value
+    // onto the first plotted point. Within one step is the legitimate case:
+    // a week bucket that begins before a mid-week start still contains it.
+    if (tMs < range.start.getTime() - step) continue;
+    // At/after the exclusive end the row belongs to a bucket the emit grid
+    // never produces. It must not set `hasValue` either: presence alone used
+    // to claim the metric was reported, so a window whose only row sat at
+    // `range.end` rendered a confident "$0.00" instead of unavailable.
+    if (tMs >= range.end.getTime()) continue;
     const value = readNumber(row, valueColumn);
-    // Presence is tracked *after* the date guard: a row we cannot place on the
-    // axis must not claim the metric was reported.
+    // Presence is tracked *after* the placement guards: a row we dropped or
+    // could not place on the axis must not claim the metric was reported.
     if (value !== null) hasValue = true;
     collected.push({
       bucketStart: date,
@@ -186,6 +201,12 @@ export function buildTimeSeries(
       // Skip unreported rows: their weight must not dilute the weighted mean
       // toward zero. A reported 0 still counts (reported=true).
       if (!row.reported) continue;
+      // A negative weight is a corrupt accounting correction, not an
+      // observation count: admitting it lets a (200 ms × −5) bucket cancel a
+      // (100 ms × 10) one into a confident "0 ms" mean, or shrink the
+      // denominator toward zero. Skip it for the mean only — the value still
+      // plots and sums above. No positive weight left → `null` below.
+      if (row.weight < 0) continue;
       const t = bucketKey(range.start, range.granularity, row.bucketStart);
       const existing = byBucket.get(t);
       if (existing) {
@@ -259,7 +280,7 @@ export function buildRanked(
     const label = readDimensionLabel(row, dimension);
     const existing = totals.get(key);
     const value = readNumberOrZero(row, valueColumn);
-    const requestCount = readNumberOrZero(row, 'request_count');
+    const requestCount = firstReported(row, 'request_count', 'requests');
     // Both the API's `tokens_*` names and the ones `adaptRows` normalises to,
     // so the token total is right whether or not the caller adapted first.
     // `firstReported`, not `||`: a reported `tokens_prompt: 0` is a
@@ -269,6 +290,14 @@ export function buildRanked(
       firstReported(row, 'tokens_prompt', 'prompt_tokens') +
       firstReported(row, 'tokens_completion', 'completion_tokens');
     if (existing) {
+      // Repair a fallback label: if the first row for this key carried no
+      // label column ('Unknown') or only the raw id, a later sibling row that
+      // names the entity upgrades it. A real first label still wins, and a
+      // later raw id never downgrades it.
+      const isFallback = existing.label === 'Unknown' || existing.label === key;
+      if (isFallback && label !== 'Unknown' && label !== existing.label) {
+        existing.label = label;
+      }
       existing.value += value;
       existing.requestCount += requestCount;
       existing.tokens += tokens;
@@ -431,10 +460,45 @@ export function describeShape(series: Series): string {
   const nonZero = series.points.filter((p) => p.v !== 0);
   if (nonZero.length === 0) return 'No activity';
   if (series.points.length === 1) return 'Single point';
-  if (series.peakShare > 0.6) return 'One dominant spike';
-  if (series.peakShare > 0.35) return 'Peaky';
-  if (nonZero.length === series.points.length) return 'Steady';
-  return 'Intermittent';
+  // Every judgement below is made on magnitudes, so an all-negative window
+  // (a credit-adjustment period) is described exactly as its positive mirror
+  // would be — `series.peakShare` is 0 by construction there, which used to
+  // read as "perfectly steady" whatever the swings.
+  const magnitudes = series.points.map((p) => Math.abs(p.v));
+  const sumAbs = magnitudes.reduce((s, m) => s + m, 0);
+  const peakAbs = magnitudes.reduce((max, m) => (m > max ? m : max), 0);
+  const peakShare = sumAbs > 0 ? peakAbs / sumAbs : 0;
+  const length = series.points.length;
+  const activeShare = nonZero.length / length;
+
+  // Perfectly even — including the two-bucket [10, 10] whose peakShare of 0.5
+  // used to be called "Peaky" because the peak test ran first.
+  if (series.points.every((p) => p.v === series.points[0]?.v)) return 'Steady';
+
+  // Near-even: mostly active, a sane peak against the median, and a low
+  // coefficient of variation over the non-zero magnitudes. The CV is what
+  // separates [100 ×23, 0] (steady, one quiet hour) from 1↔1000 alternation
+  // (peakShare ~0.02, every bucket non-zero — "Steady" under the old binary
+  // test, and plainly not). Shape judgements need a minimum bucket count.
+  if (length >= 4 && activeShare >= 0.8) {
+    const nz = magnitudes.filter((m) => m > 0);
+    const mean = nz.reduce((s, m) => s + m, 0) / nz.length;
+    const variance = nz.reduce((s, m) => s + (m - mean) ** 2, 0) / nz.length;
+    const cv = mean > 0 ? Math.sqrt(variance) / mean : 0;
+    const sorted = [...magnitudes].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    const median =
+      sorted.length % 2 === 1
+        ? (sorted[mid] ?? 0)
+        : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+    const sanePeak = median > 0 && peakAbs <= median * 5;
+    if (cv <= 0.5 && sanePeak) return 'Steady';
+  }
+
+  if (length >= 4 && peakShare > 0.6) return 'One dominant spike';
+  if (activeShare <= 0.5) return 'Intermittent';
+  if (length >= 4 && peakShare > 0.35) return 'Peaky';
+  return 'Mixed';
 }
 
 /** Peak bucket, for a "busiest moment" caption. */
@@ -453,7 +517,7 @@ export function trendDirection(series: Series): 'up' | 'down' | 'flat' {
   const first = series.points.slice(0, half).reduce((s, p) => s + p.v, 0);
   const second = series.points.slice(half).reduce((s, p) => s + p.v, 0);
   if (first === 0 && second === 0) return 'flat';
-  if (first === 0) return 'up';
+  if (first === 0) return second > 0 ? 'up' : 'down';
   // Divide by |first|, exactly as `percentChange` divides by |previous|: a
   // signed denominator inverts the verdict whenever the first half is
   // negative — a rise from a credit-adjustment bucket into positive
@@ -463,6 +527,16 @@ export function trendDirection(series: Series): 'up' | 'down' | 'flat' {
   if (ratio > 0.1) return 'up';
   if (ratio < -0.1) return 'down';
   return 'flat';
+}
+
+/**
+ * The spoken form of a {@link trendDirection} verdict, shared by every screen
+ * that announces one. Interpolating the raw enum produced "Trending flat." on
+ * Overview while Usage correctly said "Level" — one mapping, here, so the
+ * tabs cannot drift apart again.
+ */
+export function trendWord(direction: 'up' | 'down' | 'flat'): string {
+  return direction === 'up' ? 'Trending up' : direction === 'down' ? 'Trending down' : 'Level';
 }
 
 /** Reads a value column off a row for a single-number stat. */

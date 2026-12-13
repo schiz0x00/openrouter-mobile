@@ -19,7 +19,7 @@
  *     ungrouped stream of fragments with nothing saying what is being compared.
  */
 
-import React, { useMemo, useRef, type ReactNode } from 'react';
+import React, { memo, useCallback, useMemo, useRef, type ReactNode } from 'react';
 import { I18nManager, PixelRatio, Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   useAnimatedStyle,
@@ -50,14 +50,18 @@ export interface RankedBarsProps {
    * entity a caller can navigate to, so it must never render as a button
    * with a press state and no effect (charts#7). A caller with stricter
    * rules (model rows only, say) passes its own predicate; non-pressable
-   * rows render as plain, individually readable content.
+   * rows inside an interactive list render as one grouped accessible node
+   * (never a hinted pseudo-button), so they are a single screen-reader stop
+   * like every pressable sibling.
    */
   isItemPressable?: (item: RankedItem) => boolean;
   /**
    * A leading slot rendered inside the row (inside the `Pressable` when the
    * row is pressable), e.g. a 20–24px `VendorLogo`. Sized by the caller;
    * this component only reserves the slot so label truncation is identical
-   * with and without it.
+   * with and without it. Keep the callback identity stable (`useCallback`):
+   * it is part of the rows' memo equality, so a fresh arrow per render
+   * reconciles every logo on every poll.
    */
   leading?: (item: RankedItem) => ReactNode;
   /**
@@ -83,6 +87,8 @@ export interface RankedBarsProps {
    * the entire label.
    */
   accessibilityLabel?: string;
+  /** Hint announced on pressable rows. */
+  accessibilityHint?: string;
   /**
    * Compat shim, deliberately **ignored**: categorical colour by rank is the
    * failure §6.4 forbids ("colour follows the entity, not its rank"), and
@@ -139,7 +145,56 @@ function visibleDetail(
   return kept.length > 0 ? kept.join(' · ') : undefined;
 }
 
-export function RankedBars({
+/** Every `RankedItem` field is a string/number/boolean, so rows compare by value. */
+function rankedItemEqual(a: RankedItem, b: RankedItem): boolean {
+  return (
+    Object.is(a.key, b.key) &&
+    Object.is(a.label, b.label) &&
+    Object.is(a.value, b.value) &&
+    Object.is(a.share, b.share) &&
+    Object.is(a.hasShare, b.hasShare) &&
+    Object.is(a.requestCount, b.requestCount) &&
+    Object.is(a.tokens, b.tokens)
+  );
+}
+
+/**
+ * Memo equality keyed on primitives, not container identities.
+ *
+ * A poll hands back a fresh `items` array of fresh item objects carrying the
+ * same numbers; the default shallow compare would reconcile every row (and
+ * every `VendorLogo`) to discover nothing changed. Comparing item fields by
+ * value — and the formatter/leading/handler callbacks by identity, which
+ * callers keep stable with `useCallback` keyed on the metric they format —
+ * lets an unchanged poll (or a re-render for an unrelated sibling) bail out
+ * of the whole list. Context reads inside the component (theme, reduced
+ * motion, tab focus) are unaffected: a changed subscription still re-renders
+ * a memoised component. `colors` is deliberately absent — it is accepted
+ * and ignored (see the prop doc), so it must not force renders either.
+ */
+function rankedBarsPropsEqual(prev: RankedBarsProps, next: RankedBarsProps): boolean {
+  if (prev.items !== next.items) {
+    if (prev.items.length !== next.items.length) return false;
+    for (let index = 0; index < prev.items.length; index += 1) {
+      const a = prev.items[index];
+      const b = next.items[index];
+      if (!a || !b || !rankedItemEqual(a, b)) return false;
+    }
+  }
+  return (
+    prev.formatValue === next.formatValue &&
+    prev.formatDetail === next.formatDetail &&
+    prev.onPressItem === next.onPressItem &&
+    prev.isItemPressable === next.isItemPressable &&
+    prev.leading === next.leading &&
+    (prev.maxRows ?? 8) === (next.maxRows ?? 8) &&
+    prev.accessibilityLabel === next.accessibilityLabel &&
+    prev.accessibilityHint === next.accessibilityHint &&
+    prev.color === next.color
+  );
+}
+
+export const RankedBars = memo(function RankedBars({
   items,
   formatValue,
   formatDetail,
@@ -148,6 +203,7 @@ export function RankedBars({
   leading,
   maxRows = 8,
   accessibilityLabel,
+  accessibilityHint,
   // `colors` is intentionally not destructured: accepted for compat and
   // ignored (see the prop comment). Destructuring it only to drop it would
   // leave a dead binding behind.
@@ -158,7 +214,11 @@ export function RankedBars({
   const focused = useTabFocused();
 
   const rows = useMemo(() => items.slice(0, maxRows), [items, maxRows]);
-  const max = useMemo(() => rows.reduce((m, item) => (item.value > m ? item.value : m), 0), [rows]);
+  const max = useMemo(
+    () =>
+      rows.reduce((m, item) => (Number.isFinite(item.value) && item.value > m ? item.value : m), 0),
+    [rows]
+  );
 
   /**
    * Built from the *rendered* rows and the caller's own formatters, so the
@@ -169,19 +229,37 @@ export function RankedBars({
    * it says, the summary below is appended so the node still announces what is
    * being compared and by how much.
    */
+  const lastPressRef = useRef(0);
+  const handlePressItem = useCallback(
+    (item: RankedItem) => {
+      const now = Date.now();
+      if (now - lastPressRef.current < 600) return;
+      lastPressRef.current = now;
+      onPressItem?.(item);
+    },
+    [onPressItem]
+  );
+  // Each row's visible detail is computed exactly once here and shared by
+  // the summary, the reserve-detail flag and the row itself — it used to be
+  // recomputed (split + regex) up to three times per row per render.
+  const details = useMemo(
+    () => rows.map((item) => visibleDetail(item, formatDetail)),
+    [rows, formatDetail]
+  );
   const summary = useMemo(() => {
+    if (onPressItem) return '';
     if (rows.length === 0) {
       return accessibilityLabel ? `${accessibilityLabel}: no data to rank` : 'No data to rank';
     }
-    const head = rows.map((item) => {
-      const detail = visibleDetail(item, formatDetail);
+    const head = rows.map((item, index) => {
+      const detail = details[index];
       return `${item.label} ${formatValue(item.value)}${detail ? ` (${detail})` : ''}`;
     });
     const data = `Ranked chart, ${rows.length} ${
       rows.length === 1 ? 'entry' : 'entries'
     } by value: ${head.join(', ')}`;
     return accessibilityLabel ? `${accessibilityLabel}. ${data}` : data;
-  }, [accessibilityLabel, rows, formatValue, formatDetail]);
+  }, [accessibilityLabel, rows, details, formatValue, onPressItem]);
 
   /**
    * One colour for the whole list, not one per row.
@@ -200,6 +278,20 @@ export function RankedBars({
   const seriesColor = color ?? theme.series[0] ?? theme.colors.accent;
   const pressablePredicate = isItemPressable ?? ((item: RankedItem) => item.key !== OTHER_KEY);
 
+  // Probe only: whether *any* row renders a leading slot decides the spacer
+  // rows without one reserve. The element itself is created inside the row
+  // (via `renderLeading`), so a memo-bailed row never recreates — let alone
+  // reconciles — a logo; only this throwaway null-check touches it here.
+  const hasLeading = useMemo(
+    () =>
+      leading !== undefined &&
+      rows.some((item) => {
+        const node = leading(item);
+        return node !== null && node !== undefined;
+      }),
+    [rows, leading]
+  );
+  const reserveDetail = details.some((detail) => detail !== undefined);
   const body = (
     <>
       {rows.map((item, index) => {
@@ -212,10 +304,15 @@ export function RankedBars({
             index={index}
             color={isOther ? theme.colors.textTertiary : seriesColor}
             formatValue={formatValue}
-            formatDetail={formatDetail}
-            leading={leading?.(item)}
+            detail={details[index]}
+            renderLeading={leading}
+            reserveLeading={hasLeading}
+            reserveChevron={onPressItem !== undefined}
+            reserveDetail={reserveDetail}
+            interactive={onPressItem !== undefined}
+            accessibilityHint={accessibilityHint}
             pressable={onPressItem !== undefined && pressablePredicate(item)}
-            onPress={onPressItem ? () => onPressItem(item) : undefined}
+            onPressItem={handlePressItem}
             animate={!reduceMotion && focused}
           />
         );
@@ -235,32 +332,79 @@ export function RankedBars({
       {body}
     </View>
   );
-}
+}, rankedBarsPropsEqual);
 
-function RankedBar({
-  item,
-  max,
-  index,
-  color,
-  formatValue,
-  formatDetail,
-  leading,
-  pressable,
-  onPress,
-  animate,
-}: {
+interface RankedBarOwnProps {
   item: RankedItem;
   max: number;
   index: number;
   color: string;
   formatValue: (value: number) => string;
-  formatDetail?: (item: RankedItem) => string | undefined;
-  leading?: ReactNode;
-  /** This row is an actual press target (predicate + handler both present). */
+  /** Precomputed by the parent (shared with the a11y summary) — see `details`. */
+  detail?: string;
+  /**
+   * The caller's leading renderer, by identity. Invoked here, inside the
+   * memoised row, rather than in the parent: a parent-created element is a
+   * fresh object on every render and would defeat this leaf's memo (and
+   * reconcile every logo) even when nothing it depends on changed.
+   */
+  renderLeading?: (item: RankedItem) => ReactNode;
+  reserveLeading?: boolean;
+  reserveChevron?: boolean;
+  reserveDetail?: boolean;
+  interactive?: boolean;
+  accessibilityHint?: string;
   pressable: boolean;
-  onPress?: () => void;
+  /** The parent's single stable, press-locked handler — no per-row closure. */
+  onPressItem?: (item: RankedItem) => void;
   animate: boolean;
-}) {
+}
+
+/**
+ * Leaf equality on primitives (see `rankedBarsPropsEqual`): the `item`
+ * object and everything derived from it may be re-created by a poll, so
+ * rows compare field-by-field and the leading slot by its renderer's
+ * identity. A `true` here means the visible row — label, value, detail,
+ * bar ratio inputs, leading logo — is identical, so skipping the render
+ * cannot stale anything.
+ */
+function rankedBarPropsEqual(prev: RankedBarOwnProps, next: RankedBarOwnProps): boolean {
+  return (
+    rankedItemEqual(prev.item, next.item) &&
+    Object.is(prev.max, next.max) &&
+    prev.index === next.index &&
+    prev.color === next.color &&
+    prev.formatValue === next.formatValue &&
+    prev.detail === next.detail &&
+    prev.renderLeading === next.renderLeading &&
+    prev.reserveLeading === next.reserveLeading &&
+    prev.reserveChevron === next.reserveChevron &&
+    prev.reserveDetail === next.reserveDetail &&
+    prev.interactive === next.interactive &&
+    prev.accessibilityHint === next.accessibilityHint &&
+    prev.pressable === next.pressable &&
+    prev.onPressItem === next.onPressItem &&
+    prev.animate === next.animate
+  );
+}
+
+const RankedBar = memo(function RankedBar({
+  item,
+  max,
+  index,
+  color,
+  formatValue,
+  detail,
+  renderLeading,
+  reserveLeading,
+  reserveChevron,
+  reserveDetail,
+  interactive,
+  accessibilityHint,
+  pressable,
+  onPressItem,
+  animate,
+}: RankedBarOwnProps) {
   const theme = useTheme();
   const isOther = item.key === OTHER_KEY;
   // A zero max means every item is zero. There is no magnitude to encode, so
@@ -269,7 +413,10 @@ function RankedBar({
   // times over (visual#2/#18/#35). The detail (tokens/requests) is the
   // surviving signal and stays.
   const showTrack = max > 0;
-  const ratio = showTrack ? Math.max(0, Math.min(1, item.value / max)) : 0;
+  const ratio =
+    showTrack && Number.isFinite(item.value) && Number.isFinite(max) && max > 0
+      ? Math.max(0, Math.min(1, item.value / max))
+      : 0;
   const progress = useSharedValue(animate ? 0 : ratio);
   // The index stagger is a first-mount entrance only: replaying it on every
   // ratio change (range/metric switch) made in-memory switches wipe in for
@@ -304,25 +451,50 @@ function RankedBar({
     transform: [{ scaleX: progress.value }],
   }));
 
-  const detail = visibleDetail(item, formatDetail);
-  // Column scales with Dynamic Type (clamped 1..2) so values never ellipsize.
+  // The value column scales with Dynamic Type only up to ~1.3 (the same cap
+  // the chart axes use). Scaling it the full 2x grew it to 168pt and starved
+  // the label to a few characters on a 360pt phone. The label instead always
+  // gets two lines (middle-ellipsised only after that), so a long slug such
+  // as `anthropic/claude-…` shows its author and its tail at any Dynamic
+  // Type size instead of being permanently ellipsised into the single line
+  // a 360dp row and the scaled value column left it. Short labels still
+  // occupy one line — `numberOfLines` is a cap, not a height.
   const fontScaleRaw = PixelRatio.getFontScale();
   const fontScale = Number.isFinite(fontScaleRaw) ? Math.min(2, Math.max(1, fontScaleRaw)) : 1;
-  const valueColumnWidth = VALUE_COLUMN_WIDTH * fontScale;
+  const valueColumnWidth = VALUE_COLUMN_WIDTH * Math.min(1.3, fontScale);
+  const leadingNode = renderLeading?.(item);
 
   const content = (
-    <>
+    <View style={styles.rowContent}>
       <View style={styles.header}>
-        {leading ? <View style={styles.leading}>{leading}</View> : null}
+        {leadingNode ? (
+          <View style={styles.leading}>{leadingNode}</View>
+        ) : reserveLeading ? (
+          <View style={styles.leadingSpacer} />
+        ) : null}
         <Text
           variant="caption"
           tone={isOther ? 'tertiary' : 'secondary'}
-          numberOfLines={1}
+          numberOfLines={2}
+          ellipsizeMode="middle"
           style={styles.label}
         >
           {item.label}
         </Text>
-        <View style={[styles.values, { width: valueColumnWidth, flexShrink: 1 }]}>
+        <View
+          style={[
+            styles.values,
+            {
+              width: valueColumnWidth,
+              flexShrink: 1,
+              // Reserve one detail line (value 18pt + detail 14pt at 1x,
+              // scaled with Dynamic Type) on every row when any row shows a
+              // detail, so bar tracks share one vertical rhythm grid instead
+              // of staggering by whichever rows happen to carry a detail.
+              minHeight: reserveDetail ? Math.round(32 * fontScale) : undefined,
+            },
+          ]}
+        >
           <Text
             variant="captionStrong"
             tone={isOther ? 'tertiary' : 'primary'}
@@ -333,7 +505,14 @@ function RankedBar({
             {formatValue(item.value)}
           </Text>
           {detail ? (
-            <Text variant="micro" tone="tertiary" tabular numberOfLines={2} style={styles.detail}>
+            <Text
+              variant="micro"
+              tone="tertiary"
+              tabular
+              numberOfLines={1}
+              ellipsizeMode="middle"
+              style={styles.detail}
+            >
               {detail}
             </Text>
           ) : null}
@@ -342,6 +521,8 @@ function RankedBar({
           <View style={styles.chevronSlot}>
             <Icon name="chevron" size={16} tone="tertiary" />
           </View>
+        ) : reserveChevron ? (
+          <View style={styles.chevronSlot} />
         ) : null}
       </View>
       {showTrack ? (
@@ -366,22 +547,39 @@ function RankedBar({
           ) : null}
         </View>
       ) : null}
-    </>
+    </View>
   );
 
-  if (!pressable || !onPress) return content;
+  if (!pressable || !onPressItem) {
+    if (interactive) {
+      // One grouped stop with the same composed label a pressable row uses —
+      // never a hinted pseudo-button: this row activates nothing.
+      return (
+        <View
+          accessible
+          accessibilityLabel={`${item.label}, ${formatValue(item.value)}${detail ? `, ${detail}` : ''}`}
+        >
+          {content}
+        </View>
+      );
+    }
+    return content;
+  }
 
   return (
     <Pressable
-      onPress={onPress}
+      onPress={() => onPressItem(item)}
       accessibilityRole="button"
+      accessibilityHint={accessibilityHint ?? 'Opens details'}
       // The share is part of the row's meaning, so it belongs in the label —
       // otherwise a screen-reader user hears the value with no context for
       // what it is a share of.
       accessibilityLabel={`${item.label}, ${formatValue(item.value)}${detail ? `, ${detail}` : ''}`}
-      // 32pt of content padded to the 44pt touch/accessibility minimum the
-      // house rules set. Padding rather than `hitSlop` because hitSlop enlarges
-      // the touch area but not the frame a screen reader announces.
+      // The shared row content carries the vertical padding (so pressable
+      // and inert rows keep one rhythm); `minHeight: 44` backstops the house
+      // touch floor for the trackless all-zero case where the content alone
+      // is only ~36pt. Min-height rather than `hitSlop`, because hitSlop
+      // enlarges the touch area but not the frame a screen reader announces.
       style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
         styles.tappable,
         pressed ? styles.pressed : null,
@@ -393,7 +591,7 @@ function RankedBar({
       {content}
     </Pressable>
   );
-}
+}, rankedBarPropsEqual);
 
 const styles = StyleSheet.create({
   list: { gap: 8 },
@@ -410,8 +608,11 @@ const styles = StyleSheet.create({
   chevronSlot: { marginStart: 4, height: 18, justifyContent: 'center', flexShrink: 0 },
   track: { height: BAR_HEIGHT, width: '100%', overflow: 'hidden' },
   fill: { height: BAR_HEIGHT, width: '100%' },
-  // 32pt of content (18pt caption line + 6pt margin + 8pt bar) plus 6pt above
-  // and below is exactly the 44pt floor.
-  tappable: { paddingVertical: 6, justifyContent: 'center' },
+  // Shared by pressable and inert rows alike: 32pt of content (18pt caption
+  // line + 6pt margin + 8pt bar) plus 6pt above and below is exactly the 44pt
+  // floor, and row pitch no longer depends on whether a row is navigable.
+  rowContent: { paddingVertical: 6 },
+  leadingSpacer: { width: 20, marginEnd: 8 },
+  tappable: { justifyContent: 'center', minHeight: 44 },
   pressed: { opacity: 0.6 },
 });

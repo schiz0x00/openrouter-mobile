@@ -235,7 +235,7 @@ describe('randomBytes', () => {
 
 describe('parseAuthorizationCallback', () => {
   it('reads the code from a full redirect URL', () => {
-    const result = parseAuthorizationCallback('openrouter://auth?code=abc123&state=s1');
+    const result = parseAuthorizationCallback('ai.openrouter.mobile://auth?code=abc123&state=s1');
     expect(result).toEqual({ ok: true, code: 'abc123', state: 's1' });
   });
 
@@ -249,14 +249,14 @@ describe('parseAuthorizationCallback', () => {
 
   it('surfaces an OAuth error rather than pretending there is no code', () => {
     const result = parseAuthorizationCallback(
-      'openrouter://auth?error=access_denied&error_description=User%20said%20no&state=s1'
+      'ai.openrouter.mobile://auth?error=access_denied&error_description=User%20said%20no&state=s1'
     );
     expect(result).toEqual({ ok: false, error: 'User said no', state: 's1' });
   });
 
   it('returns null for a link that carries neither code nor error', () => {
     expect(parseAuthorizationCallback('')).toBeNull();
-    expect(parseAuthorizationCallback('openrouter://auth')).toBeNull();
+    expect(parseAuthorizationCallback('ai.openrouter.mobile://auth')).toBeNull();
     expect(parseAuthorizationCallback('https://openrouter.ai/')).toBeNull();
   });
 });
@@ -264,7 +264,7 @@ describe('parseAuthorizationCallback', () => {
 describe('isUsableCallbackUrl', () => {
   it('accepts an https universal link and rejects everything else', () => {
     expect(isUsableCallbackUrl('https://app.example.com/auth')).toBe(true);
-    expect(isUsableCallbackUrl('openrouter://auth')).toBe(false);
+    expect(isUsableCallbackUrl('ai.openrouter.mobile://auth')).toBe(false);
     expect(isUsableCallbackUrl('http://localhost:8081/auth')).toBe(false);
     expect(isUsableCallbackUrl('')).toBe(false);
     expect(isUsableCallbackUrl(null)).toBe(false);

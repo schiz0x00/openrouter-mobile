@@ -12,10 +12,12 @@
  *     ScrollView it now precedes.
  */
 
+import { act } from '@testing-library/react-native';
 import React from 'react';
 import { Platform, StyleSheet } from 'react-native';
 
 import { Screen, ScreenChromeProvider, ScreenTitle } from '@/components/ui';
+import { useCredentialStore } from '@/state/credential';
 import { renderScreen } from '@/testing/screen';
 
 function flatStyleOf(node: { props: Record<string, unknown> }): Record<string, unknown> {
@@ -155,6 +157,68 @@ describe('Screen scroll chrome', () => {
     );
     expect(result.queryByTestId('screen-web-refresh')).toBeNull();
   });
+
+  it('reserves the 44pt web refresh row even without onRefresh, so the title never jumps', async () => {
+    // Screens pass `onRefresh` only in their data branches; a conditional
+    // row pushed the title down ~52pt the moment data warmed. The row is
+    // now always reserved on web (empty when there is no pill).
+    setPlatformOS('web');
+    const result = await renderScreen(
+      <Screen testID="the-screen">
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    expect(result.queryByTestId('screen-web-refresh')).toBeNull();
+    const row = flatStyleOf(result.getByTestId('screen-web-refresh-row'));
+    expect(row.minHeight).toBe(44);
+    // And the scroll content spends the same single breathing step as it
+    // does when the pill is present — the reserve above already paid the
+    // top clearance.
+    const scroller = result.getByTestId('the-screen');
+    const container = StyleSheet.flatten(scroller.props.contentContainerStyle as never) as Record<
+      string,
+      unknown
+    >;
+    expect(container.paddingTop).toBe(8);
+  });
+
+  it('reserves the web refresh row in the scroll={false} branch too', async () => {
+    setPlatformOS('web');
+    const result = await renderScreen(
+      <Screen scroll={false}>
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    expect(result.queryByTestId('screen-web-refresh')).toBeNull();
+    expect(flatStyleOf(result.getByTestId('screen-web-refresh-row')).minHeight).toBe(44);
+    expect(result.getByText('Overview')).toBeTruthy();
+  });
+
+  it('shows the busy state and the data age on the web Refresh while refreshing', async () => {
+    setPlatformOS('web');
+    const result = await renderScreen(
+      <Screen onRefresh={() => {}} refreshing refreshTitle="Updated 3m ago">
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const button = result.getByTestId('screen-web-refresh');
+    expect(button.props.accessibilityLabel).toBe('Refreshing, Updated 3m ago');
+    expect(button.props.accessibilityState).toEqual({ disabled: true, busy: true });
+    expect(result.getByText('Refreshing…')).toBeTruthy();
+    expect(result.queryByText('Refresh', { exact: true })).toBeNull();
+  });
+
+  it('folds the data age into the web Refresh label when idle', async () => {
+    setPlatformOS('web');
+    const result = await renderScreen(
+      <Screen onRefresh={() => {}} refreshing={false} refreshTitle="Updated 3m ago">
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const button = result.getByTestId('screen-web-refresh');
+    expect(button.props.accessibilityLabel).toBe('Refresh, Updated 3m ago');
+    expect(result.getByText('Refresh')).toBeTruthy();
+  });
 });
 
 describe('Screen RefreshLine order', () => {
@@ -220,5 +284,108 @@ describe('Screen RefreshLine order', () => {
       </Screen>
     );
     expect(result.queryByTestId('refresh-line')).toBeNull();
+  });
+
+  it('sits below the opaque status-bar band on Android native tabs, not under the clock', async () => {
+    // Regression: the line's top was `edgeTop - opaqueTop`, which is 0 on
+    // Android native tabs (both are the status-bar inset) — the accent
+    // rule crossed the clock/icons. It must sit at the band's bottom edge.
+    setPlatformOS('android');
+    const result = await renderScreen(
+      <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
+        <Screen testID="the-screen" onRefresh={() => {}} refreshing>
+          <ScreenTitle title="Overview" />
+        </Screen>
+      </ScreenChromeProvider>
+    );
+    const style = flatStyleOf(result.getByTestId('refresh-line'));
+    expect(style.top).toBe(47);
+    expect(style.zIndex).toBe(1);
+  });
+
+  it('renders the refresh line in the scroll={false} branch, before its content', async () => {
+    // List-owning screens (Members/Models/Keys/…) pass `refreshing` with
+    // `scroll={false}`; without the line they had no progressbar stop and
+    // no busy styling at all while their lists refreshed underneath.
+    const result = await renderScreen(
+      <Screen scroll={false} onRefresh={() => {}} refreshing>
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const line = result.getByTestId('refresh-line');
+    expect(line.props.accessibilityRole).toBe('progressbar');
+    expect(line.props.accessibilityLabel).toBe('Refreshing');
+    const order = instancesInOrder(result.root);
+    expect(order.indexOf(line)).toBeLessThan(order.indexOf(result.getByRole('header')));
+  });
+
+  it('pins the scroll={false} refresh line below the Android status-bar band', async () => {
+    setPlatformOS('android');
+    const result = await renderScreen(
+      <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
+        <Screen scroll={false} onRefresh={() => {}} refreshing>
+          <ScreenTitle title="Overview" />
+        </Screen>
+      </ScreenChromeProvider>
+    );
+    expect(flatStyleOf(result.getByTestId('refresh-line')).top).toBe(47);
+  });
+
+  it('renders no refresh line in the scroll={false} branch when idle', async () => {
+    const result = await renderScreen(
+      <Screen scroll={false} onRefresh={() => {}} refreshing={false}>
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    expect(result.queryByTestId('refresh-line')).toBeNull();
+  });
+});
+
+describe('Screen blurred-tab epoch gate', () => {
+  it('holds a blurred tab on an ordinary update, then releases it on a credential-epoch change', async () => {
+    // The gate's contract, with the epoch bypass: while blurred the held
+    // element tree wins (theme-only freeze), but a wipe/disconnect bumps
+    // the credential epoch and must release pre-wipe account data held in
+    // blurred tabs — the wipe deliberately does not navigate away.
+    const router = jest.requireMock('expo-router') as { useIsFocused: () => boolean };
+    const originalUseIsFocused = router.useIsFocused;
+    router.useIsFocused = () => false;
+    const labelSetter: { current: (label: string) => void } = { current: () => {} };
+    function EpochProbe() {
+      const [label, setLabel] = React.useState('before wipe');
+      React.useEffect(() => {
+        labelSetter.current = setLabel;
+      }, []);
+      return (
+        <Screen>
+          <ScreenTitle title={label} />
+        </Screen>
+      );
+    }
+    try {
+      const result = await renderScreen(
+        <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
+          <EpochProbe />
+        </ScreenChromeProvider>
+      );
+      expect(result.getByText('before wipe')).toBeTruthy();
+
+      // An ordinary (non-epoch) update while blurred stays held.
+      await act(async () => {
+        labelSetter.current('after wipe');
+      });
+      expect(result.getByText('before wipe')).toBeTruthy();
+      expect(result.queryByText('after wipe')).toBeNull();
+
+      // The credential epoch moving (wipe / disconnect / auth-invalid)
+      // releases the held tree onto the current children.
+      await act(async () => {
+        useCredentialStore.setState({ epoch: 99 });
+      });
+      expect(result.getByText('after wipe')).toBeTruthy();
+      expect(result.queryByText('before wipe')).toBeNull();
+    } finally {
+      router.useIsFocused = originalUseIsFocused;
+    }
   });
 });

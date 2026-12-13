@@ -116,6 +116,18 @@ describe('a catalog that was never read', () => {
     expect(result.queryByText('0 models in the catalog')).toBeNull();
     expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy();
   });
+
+  it('shows no column header above the loading rows', async () => {
+    // While no read has answered (`countLine === null`) the In/Out column
+    // header must not label empty space above the skeletons — it appears
+    // only once there are real rows for it to label (#4 models half).
+    (mockedOpenrouter.fetchModels as jest.Mock).mockImplementation(() => new Promise(() => {}));
+    const result = await renderScreen(<ModelsScreen />);
+
+    expect(result.getByText('Loading the public catalog')).toBeTruthy();
+    expect(result.queryByText(/Per 1M tokens/)).toBeNull();
+    expect(result.getByLabelText('Loading the public catalog')).toBeTruthy();
+  });
 });
 
 describe('a catalog that answered with nothing', () => {
@@ -178,7 +190,7 @@ describe('catalog search', () => {
 
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
     expect(result.queryByText('Vision Pro')).toBeNull();
-    expect(result.getByText(/1 of 4 models match/)).toBeTruthy();
+    expect(result.getByText(/1 of 4 models matches/)).toBeTruthy();
   });
 });
 
@@ -193,7 +205,7 @@ describe('free only', () => {
     await waitFor(() => expect(result.getByText('Vision One Free')).toBeTruthy());
     expect(result.queryByText('GPT-4o')).toBeNull();
     expect(result.queryByText('Vision Pro')).toBeNull();
-    expect(result.getByText(/1 of 4 models match/)).toBeTruthy();
+    expect(result.getByText(/1 of 4 models matches/)).toBeTruthy();
 
     await fireEvent.press(result.getByLabelText('Free only'));
 
@@ -285,7 +297,8 @@ describe('rows', () => {
     expect(result.getAllByText(/per 1M tokens/i)).toHaveLength(1);
     // Rates are trimmed (`$2.5 / $10`), not banded account money
     // (`$2.50 / $10.00`) — visual#45.
-    expect(result.getByText('$2.5 / $10')).toBeTruthy();
+    expect(result.getByText('In $2.5')).toBeTruthy();
+    expect(result.getByText('Out $10')).toBeTruthy();
   });
 
   it('shows a vendor-only subtitle when the context window is unknown', async () => {
@@ -298,6 +311,178 @@ describe('rows', () => {
     expect(result.getByText('acme')).toBeTruthy();
     // A known window still earns its place beside the vendor.
     expect(result.getByText(/128K context/)).toBeTruthy();
+  });
+
+  it('shows the real pair for a :free id that is actually priced', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          ...TEXT_ONLY,
+          id: 'acme/priced-free:free',
+          canonical_slug: 'acme/priced-free:free',
+          name: 'Priced Free',
+          pricing: { prompt: 0.000001, completion: 0.000002 },
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('Priced Free')).toBeTruthy());
+
+    // The suffix alone never makes a row "Free" — only a blended price of
+    // exactly zero does.
+    expect(result.getByText('In $1')).toBeTruthy();
+    expect(result.getByText('Out $2')).toBeTruthy();
+    expect(result.queryByText('Free')).toBeNull();
+  });
+
+  it('shows Not priced, not Free, for a :free id with no published price', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          ...TEXT_ONLY,
+          id: 'acme/unpriced-free:free',
+          canonical_slug: 'acme/unpriced-free:free',
+          name: 'Unpriced Free',
+          pricing: { prompt: null, completion: null },
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('Unpriced Free')).toBeTruthy());
+
+    expect(result.getByText('Not priced')).toBeTruthy();
+    expect(result.queryByText('Free')).toBeNull();
+  });
+
+  it('labels a zero-token row with a paid surcharge as free per token', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          ...TEXT_ONLY,
+          id: 'acme/surcharged:free',
+          canonical_slug: 'acme/surcharged:free',
+          name: 'Surcharged',
+          pricing: { prompt: 0, completion: 0, web_search: 0.01 },
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('Surcharged')).toBeTruthy());
+
+    expect(result.getByText(/Free per token/)).toBeTruthy();
+  });
+
+  it('names the missing side of a half-published price instead of a dash pair', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          ...TEXT_ONLY,
+          pricing: { prompt: 0.0000025, completion: null },
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('Text One')).toBeTruthy());
+
+    expect(result.getByText('Incomplete price')).toBeTruthy();
+    expect(result.getByText('output not priced')).toBeTruthy();
+    // The detail screen's wording is the list's too (#25): never a
+    // dash-priced pair like "In —" for the missing side.
+    expect(result.queryByText('In —')).toBeNull();
+    expect(result.queryByText('Out —')).toBeNull();
+  });
+
+  it('names a missing input side the same way, when only output is priced', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          ...TEXT_ONLY,
+          pricing: { prompt: null, completion: 0.000002 },
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('Text One')).toBeTruthy());
+
+    expect(result.getByText('Incomplete price')).toBeTruthy();
+    expect(result.getByText('input not priced')).toBeTruthy();
+    expect(result.queryByText('In —')).toBeNull();
+  });
+
+  it('drops rows whose id cannot be navigated to, and falls back to the id for blank names', async () => {
+    givenApi({
+      fetchModels: [
+        MODEL,
+        { ...MODEL, id: '', canonical_slug: '', name: 'Empty Id Row' },
+        { ...MODEL, id: '   ', canonical_slug: 'blank', name: 'Blank Id Row' },
+        { ...MODEL, id: 'acme//gap', canonical_slug: 'acme//gap', name: 'Gap Row' },
+        { ...MODEL, id: 'acme/../x', canonical_slug: 'acme/../x', name: 'Traversal Row' },
+        { ...MODEL, id: 'acme/./x', canonical_slug: 'acme/./x', name: 'Dot Row' },
+        {
+          ...MODEL,
+          id: 'acme/blank-name',
+          canonical_slug: 'acme/blank-name',
+          name: '',
+        },
+        {
+          ...MODEL,
+          id: 'acme/spaces-name',
+          canonical_slug: 'acme/spaces-name',
+          name: '   ',
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+
+    // Only the three usable rows count — the header never claims the six
+    // dropped ones (#16 list half).
+    await waitFor(() => expect(result.getByText(/3 models in the catalog/)).toBeTruthy());
+    expect(result.getByText('GPT-4o')).toBeTruthy();
+    for (const dropped of ['Empty Id Row', 'Blank Id Row', 'Gap Row', 'Traversal Row', 'Dot Row']) {
+      expect(result.queryByText(dropped)).toBeNull();
+    }
+    // A blank published name falls back to the id instead of rendering an
+    // empty row title.
+    expect(result.getByText('acme/blank-name')).toBeTruthy();
+    expect(result.getByText('acme/spaces-name')).toBeTruthy();
+  });
+});
+
+describe('filtered-empty copy with both filters active', () => {
+  it('names Free only alongside the search term', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    await fireEvent.press(result.getByLabelText('Free only'));
+    await userEvent.type(await result.findByTestId('models-search'), 'gpt');
+
+    await waitFor(() => expect(result.getByText('No free models match “gpt”')).toBeTruthy());
+    expect(result.getByText(/Turning Free only off/)).toBeTruthy();
+  });
+});
+
+describe('clear-search focus restoration', () => {
+  it('returns focus to the search field when the clear button unmounts itself', async () => {
+    const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
+    try {
+      givenApi({ fetchModels: CATALOG });
+      const result = await renderScreen(<ModelsScreen />);
+      await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+      expect(result.getByPlaceholderText('Search name, id, vendor or capability')).toBeTruthy();
+
+      await userEvent.type(await result.findByTestId('models-search'), 'gpt');
+      await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+
+      await fireEvent.press(result.getByLabelText('Clear search'));
+
+      await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+      if (Platform.OS === 'ios') {
+        expect(spy).toHaveBeenCalled();
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -432,5 +617,142 @@ describe('web refresh on the scroll={false} branch (item 18)', () => {
     await fireEvent.press(result.getByTestId('screen-web-refresh'));
 
     await waitFor(() => expect(mockedOpenrouter.fetchModels).toHaveBeenCalled());
+  });
+});
+
+describe('sort comparators (#176)', () => {
+  const { compareModels } = jest.requireActual('../models') as typeof import('../models');
+  const base = { canonical_slug: 'x/y', created: 0, context_length: null } as unknown as Record<
+    string,
+    unknown
+  >;
+  const m = (over: Record<string, unknown>) => ({ ...base, ...over }) as never;
+  it('context largest first, null last', () => {
+    const big = m({ id: 'a/big', name: 'Big', context_length: 200_000 });
+    const small = m({ id: 'a/small', name: 'Small', context_length: 8_000 });
+    const none = m({ id: 'a/none', name: 'None', context_length: null });
+    expect(
+      [none, small, big]
+        .sort((a, b) => compareModels(a, b, 'context'))
+        .map((x: never) => (x as { id: string }).id)
+    ).toEqual(['a/big', 'a/small', 'a/none']);
+  });
+  it('price cheapest first, unpriced last, name tiebreak', () => {
+    // Numeric per-token rates, as the schema's price transform delivers them
+    // (string rates would be `null` to `pricePerMillion` and every row would
+    // tie at Infinity, passing the order for the wrong reason).
+    const cheap = m({
+      id: 'a/cheap',
+      name: 'Cheap',
+      pricing: { prompt: 0.000001, completion: 0.000001 },
+    });
+    const pricey = m({
+      id: 'a/pricey',
+      name: 'Pricey',
+      pricing: { prompt: 0.00001, completion: 0.00001 },
+    });
+    const unpriced = m({
+      id: 'a/unpriced',
+      name: 'Unpriced',
+      pricing: { prompt: null, completion: null },
+    });
+    expect(
+      [unpriced, pricey, cheap]
+        .sort((a, b) => compareModels(a, b, 'price'))
+        .map((x: never) => (x as { id: string }).id)
+    ).toEqual(['a/cheap', 'a/pricey', 'a/unpriced']);
+  });
+  it('price ties break by name, and half-priced rows sort last with the unpriced', () => {
+    const beta = m({
+      id: 'a/beta',
+      name: 'Beta',
+      pricing: { prompt: 0.000001, completion: 0.000001 },
+    });
+    const alpha = m({
+      id: 'a/alpha',
+      name: 'Alpha',
+      pricing: { prompt: 0.000001, completion: 0.000001 },
+    });
+    const half = m({
+      id: 'a/half',
+      name: 'Half',
+      pricing: { prompt: 0.0000001, completion: null },
+    });
+    expect(
+      [beta, half, alpha]
+        .sort((a, b) => compareModels(a, b, 'price'))
+        .map((x: never) => (x as { id: string }).id)
+    ).toEqual(['a/alpha', 'a/beta', 'a/half']);
+  });
+  it('overflowing per-million prices are null, never Infinity', () => {
+    const { pricePerMillion, blendedPerMillion } = jest.requireActual(
+      '../models'
+    ) as typeof import('../models');
+    expect(pricePerMillion(1e303)).toBeNull();
+    expect(
+      blendedPerMillion(m({ pricing: { prompt: 1e302, completion: 1e302 } }) as never)
+    ).toBeNull();
+  });
+  it('name A-Z and newest first', () => {
+    const b = m({ id: 'a/b', name: 'Beta', created: 10 });
+    const a = m({ id: 'a/a', name: 'Alpha', created: 20 });
+    expect(compareModels(a, b, 'name')).toBeLessThan(0);
+    expect(compareModels(a, b, 'newest')).toBeLessThan(0);
+  });
+});
+
+describe('catalog row usability (#16 list half)', () => {
+  const { isCatalogModelId, modelDisplayName, usableCatalogModels } = jest.requireActual(
+    '../models'
+  ) as typeof import('../models');
+  const row = (over: Record<string, unknown>) =>
+    ({ canonical_slug: 'x/y', created: 0, context_length: null, ...over }) as never;
+
+  it('accepts ordinary author/slug ids, dotted slugs and :free variants', () => {
+    expect(isCatalogModelId('openai/gpt-4o')).toBe(true);
+    expect(isCatalogModelId('amazon/nova-lite-1.0')).toBe(true);
+    expect(isCatalogModelId('acme/model-1:free')).toBe(true);
+    expect(isCatalogModelId('bare-id')).toBe(true);
+  });
+
+  it('rejects empty, whitespace, and empty/dot-segment ids like encodeModelId', () => {
+    for (const bad of [
+      '',
+      '   ',
+      ' openai/gpt-4o',
+      'openai/gpt 4o',
+      '/gpt-4o',
+      'openai/',
+      'openai//gpt-4o',
+      'openai/./gpt-4o',
+      'openai/../gpt-4o',
+      '.',
+      '..',
+      'openai/gpt%204o',
+      'openai\\gpt',
+      'x'.repeat(257),
+    ]) {
+      expect(isCatalogModelId(bad)).toBe(false);
+    }
+  });
+
+  it('filters unusable rows and keeps the usable ones in order', () => {
+    const kept = usableCatalogModels([
+      row({ id: 'a/one' }),
+      row({ id: '' }),
+      row({ id: 'a/../two' }),
+      row({ id: 'a/three' }),
+    ]);
+    expect(kept.map((x: { id: string }) => x.id)).toEqual(['a/one', 'a/three']);
+    expect(usableCatalogModels(undefined)).toEqual([]);
+    expect(usableCatalogModels(null)).toEqual([]);
+  });
+
+  it('shows the trimmed name, or the id when the name is missing or blank', () => {
+    expect(modelDisplayName(row({ id: 'a/one', name: ' One ' }))).toBe('One');
+    expect(modelDisplayName(row({ id: 'a/one', name: '' }))).toBe('a/one');
+    expect(modelDisplayName(row({ id: 'a/one', name: '   ' }))).toBe('a/one');
+    expect(modelDisplayName(row({ id: 'a/one', name: null }))).toBe('a/one');
+    expect(modelDisplayName(row({ id: 'a/one' }))).toBe('a/one');
   });
 });

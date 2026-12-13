@@ -32,7 +32,12 @@
  *     falls back to `selected`: Material widens the active item, so the
  *     selected name is legible and the rest go icon-only rather than truncated.
  *     iOS keeps `labeled` (the prop is Android-only there and its fixed 11pt
- *     labels do not scale, so nothing truncates).
+ *     labels do not scale, so nothing truncates). The scale is subscribed
+ *     (`Dimensions` change, whose payload carries `fontScale`, seeded with a
+ *     render-time `PixelRatio` read) rather than read once at mount: iOS
+ *     users change Dynamic Type in Settings while backgrounded and return
+ *     without a relaunch, and the fallback must apply to exactly those users
+ *     mid-session, not only after a theme change or restart.
  *
  * Icons are SF Symbols on iOS and Material Symbols on Android, so each platform
  * reads as itself. Every glyph name below was verified against the shipped
@@ -48,7 +53,8 @@
  */
 
 import { NativeTabs } from 'expo-router/unstable-native-tabs';
-import { PixelRatio, Platform } from 'react-native';
+import React from 'react';
+import { Dimensions, PixelRatio, Platform } from 'react-native';
 
 import { ScreenChromeProvider, type ScreenChrome } from '../../components/ui';
 import { useTheme } from '../../theme/ThemeProvider';
@@ -63,19 +69,24 @@ const CHROME: ScreenChrome = { kind: 'native-tabs' };
 export default function TabsLayout() {
   const theme = useTheme();
   const isDark = theme.name === 'dark';
+  const [fontScale, setFontScale] = React.useState(() => PixelRatio.getFontScale());
+  React.useEffect(() => {
+    const sub = Dimensions.addEventListener('change', ({ window }) => {
+      setFontScale(window.fontScale);
+    });
+    return () => sub.remove();
+  }, []);
 
   return (
     <ScreenChromeProvider chrome={CHROME}>
       <NativeTabs
-        backgroundColor={theme.colors.background}
+        backgroundColor={theme.colors.surface}
         tintColor={theme.colors.accent}
         // All five labels on Android (see the header note); iOS shows every
         // title regardless, so this only pins the platform that defaults to
         // selected-only. Above the charts' 1.3x font-scale cap, Android drops
         // to selected-only so the enlarged labels fit instead of ellipsizing.
-        labelVisibilityMode={
-          Platform.OS === 'android' && PixelRatio.getFontScale() > 1.3 ? 'selected' : 'labeled'
-        }
+        labelVisibilityMode={Platform.OS === 'android' && fontScale > 1.3 ? 'selected' : 'labeled'}
         // Inactive icon and label share the `tabIconInactive` step (the
         // `textSecondary` value, named for the tab bar) so the pair reads as
         // one quieter neighbour to the accent-tinted selected tab, instead of

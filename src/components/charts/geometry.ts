@@ -61,14 +61,57 @@ export function niceTicks(min: number, max: number, targetCount = 4): number[] {
     return [min || 0];
   }
   const step = niceStep(max - min, targetCount);
-
+  if (!Number.isFinite(step) || step <= 0) return [min, max];
   const first = Math.ceil(min / step) * step;
   const ticks: number[] = [];
-  for (let v = first; v <= max + step * 1e-9; v += step) {
+  let v = first;
+  let guard = 0;
+  while (v <= max + step * 1e-9 && guard++ < 10000) {
     // Re-round to kill floating point dust like 0.30000000000000004.
     ticks.push(Number(v.toPrecision(12)));
+    const next = v + step;
+    if (next === v) break;
+    v = next;
   }
   return ticks.length ? ticks : [max];
+}
+
+/**
+ * How many intervals a count axis may spread a small max over: no more
+ * intervals than whole units in the data. `domainMaxFor`'s 1/2/5 step from
+ * the raw max turns a busiest-bucket of 1–2 requests into half-request
+ * ticks (`0, 0.5, 1`) — a day-one account should never see a fractional
+ * request on its axis. Clamping the target count from `floor(max)` (and
+ * the step to at least 1) keeps every tick integral; money and duration
+ * axes keep fractional steps via `niceTicks`/`domainMaxFor`.
+ */
+function countTargetCount(max: number, targetCount: number): number {
+  return Math.min(Math.max(1, targetCount), Math.max(1, Math.floor(max)));
+}
+
+/**
+ * Integral domain ceiling for count axes: step at least 1, over at most
+ * `countTargetCount(max, targetCount)` intervals. An integral ceiling
+ * alone is not enough — `niceTicks(0, 1)` still steps by 0.5 — so count
+ * axes must take their ticks from `countTicksFor`, which shares this step.
+ */
+export function countDomainMaxFor(max: number, targetCount = 4): number {
+  if (!Number.isFinite(max) || max <= 0) return 1;
+  const step = Math.max(1, niceStep(max, countTargetCount(max, targetCount)));
+  if (!Number.isFinite(step) || step <= 0) return Math.ceil(max);
+  return Number((Math.ceil(max / step) * step).toPrecision(12));
+}
+
+/** Integral ticks for a count axis: `0` up to `countDomainMaxFor(max)`. */
+export function countTicksFor(max: number, targetCount = 4): number[] {
+  if (!Number.isFinite(max) || max <= 0) return [0, 1];
+  const step = Math.max(1, niceStep(max, countTargetCount(max, targetCount)));
+  if (!Number.isFinite(step) || step <= 0) return [0, Math.ceil(max)];
+  const domain = Number((Math.ceil(max / step) * step).toPrecision(12));
+  const intervals = Math.round(domain / step);
+  const ticks: number[] = [];
+  for (let i = 0; i <= intervals; i++) ticks.push(Number((i * step).toPrecision(12)));
+  return ticks;
 }
 
 /** Linear scale mapping `domain` onto `range`. */

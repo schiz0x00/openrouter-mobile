@@ -49,6 +49,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { useCredentialEpoch } from '../../state/credential';
 import { ThemeGate, useTheme } from '../../theme/ThemeProvider';
 import { RefreshLine } from './States';
 import { Text } from './Text';
@@ -200,8 +201,27 @@ export function Screen(props: ScreenProps) {
 }
 
 function GatedWhenBlurred({ children }: { children: React.ReactNode }) {
-  const focused = useIsFocused();
-  return <ThemeGate focused={focused}>{children}</ThemeGate>;
+  const focused = useIsFocused() ?? true;
+  const epoch = useCredentialEpoch();
+  // The epoch this tab last rendered *focused* at, tracked as state (the
+  // render-phase adjust below) rather than a ref read during render. It only
+  // advances while focused, so a credential change that lands while blurred
+  // reads as `epochChanged` until the tab is next focused.
+  const [epochAtFocus, setEpochAtFocus] = React.useState(epoch);
+  if (focused && epochAtFocus !== epoch) setEpochAtFocus(epoch);
+  const epochChanged = epoch !== epochAtFocus;
+  // The epoch bypass: `ThemeGate` otherwise holds a blurred tab's last
+  // element tree until focus or a theme change — never on a credential
+  // change. Disconnect navigates away (unmounting the tabs), but the
+  // "Delete all local data" wipe deliberately stays on Settings and the
+  // auth-invalid path bumps the epoch in place, so without this every
+  // blurred tab keeps account-derived props (key names, balances, spend
+  // figures) alive in the heap after the wipe reported success. Treating
+  // the gate as focused releases the held tree onto the post-change
+  // children; the theme-only freeze is preserved for every other update,
+  // and a tab mounted blurred *after* the change seeds `epochAtFocus`
+  // from the current epoch, so it holds current-epoch data, not stale.
+  return <ThemeGate focused={focused || epochChanged}>{children}</ThemeGate>;
 }
 
 function ScreenBody({
@@ -234,6 +254,13 @@ function ScreenBody({
   // detached from the column on wide viewports; in flow, the row above the
   // scroll content reserves exactly its own height, and on web-tabs its
   // top margin clears the floating pill bar's band first.
+  //
+  // The row is reserved on web *unconditionally* (empty when there is no
+  // `onRefresh`), in both the scroll and `scroll={false}` branches: screens
+  // pass `onRefresh` only in their data branches, so a conditional row made
+  // the title jump ~52pt when data warmed and anchored never-refreshing
+  // screens higher than refreshable ones. An empty 44pt row costs a blank
+  // band; a jumping title costs every web screen its spatial stability.
   const webRefresh =
     onRefresh && Platform.OS === 'web' ? (
       <Pressable
@@ -241,7 +268,11 @@ function ScreenBody({
         onPress={onRefresh}
         disabled={refreshing}
         accessibilityRole="button"
-        accessibilityLabel="Refresh"
+        accessibilityLabel={
+          refreshing
+            ? `Refreshing${refreshTitle ? `, ${refreshTitle}` : ''}`
+            : `Refresh${refreshTitle ? `, ${refreshTitle}` : ''}`
+        }
         accessibilityState={{ disabled: refreshing, busy: refreshing }}
         style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
           styles.webRefresh,
@@ -263,25 +294,31 @@ function ScreenBody({
             : null,
         ]}
       >
-        <Text variant="captionStrong" tone="accent">
-          Refresh
+        <Text variant="captionStrong" tone={refreshing ? 'disabled' : 'accent'}>
+          {refreshing ? 'Refreshing…' : 'Refresh'}
         </Text>
       </Pressable>
     ) : null;
-  const webRefreshRow = webRefresh ? (
-    <View
-      testID="screen-web-refresh-row"
-      style={[
-        styles.webRefreshRow,
-        {
-          paddingHorizontal: theme.spacing.lg,
-          marginTop: scroll ? insets.top - insets.opaqueTop + theme.spacing.sm : theme.spacing.sm,
-        },
-      ]}
-    >
-      {webRefresh}
-    </View>
-  ) : null;
+  const webRefreshRow =
+    Platform.OS === 'web' ? (
+      <View
+        testID="screen-web-refresh-row"
+        style={[
+          styles.webRefreshRow,
+          {
+            paddingHorizontal: theme.spacing.lg,
+            marginTop: scroll ? insets.top - insets.opaqueTop + theme.spacing.sm : theme.spacing.sm,
+          },
+        ]}
+      >
+        {webRefresh}
+      </View>
+    ) : null;
+  // Where the refresh rule sits: below Android's opaque status-bar band
+  // when there is one (`edgeTop - opaqueTop` pinned it under the clock
+  // there, since the two are equal on Android native tabs), else below the
+  // status-bar edge. Byte-identical on iOS and stack screens.
+  const refreshLineTop = insets.opaqueTop > 0 ? insets.opaqueTop : insets.edgeTop;
 
   if (!scroll) {
     return (
@@ -290,6 +327,7 @@ function ScreenBody({
         style={[styles.flex, ground, { paddingTop: insets.top, paddingBottom: insets.bottom }]}
       >
         {webRefreshRow}
+        {refreshing ? <RefreshLine style={{ top: refreshLineTop, zIndex: 1 }} /> : null}
         {children}
       </View>
     );
@@ -306,7 +344,8 @@ function ScreenBody({
         reaches the "Refreshing" progressbar first, instead of after every
         line of content it visually sits above. Being first costs a paint
         hazard: later siblings paint on top, and where the rule's top
-        (`edgeTop - opaqueTop`) overlaps the ScrollView's bounds (iOS native
+        (`refreshLineTop`: the opaque band's height on Android, else the
+        status-bar edge) overlaps the ScrollView's bounds (iOS native
         tabs, and web without the refresh row) the ScrollView's opaque
         ground would bury it. `zIndex: 1` lifts it back above — RN maps
         `zIndex` to elevation on Android and to CSS z-index on web — without
@@ -320,9 +359,7 @@ function ScreenBody({
         "Refreshing" for each would interrupt a read the rule exists not to
         block; first-in-traversal is the non-interrupting signal.
       */}
-      {refreshing ? (
-        <RefreshLine style={{ top: insets.edgeTop - insets.opaqueTop, zIndex: 1 }} />
-      ) : null}
+      {refreshing ? <RefreshLine style={{ top: refreshLineTop, zIndex: 1 }} /> : null}
       <ScrollView
         testID={testID}
         style={[styles.flex, ground]}

@@ -47,13 +47,14 @@ installation IDs), which this app never touches.
 | Fact | Evidence |
 |---|---|
 | Account requests go to `https://openrouter.ai/api/v1` | `src/lib/api/client.ts` — `API_BASE_URL` is a hard-coded constant; no base-URL setting exists anywhere in `src/` |
-| Lab logos load from `openrouter.ai` only (device-side): hosted icons at `/images/icons/…`, favicons through `https://openrouter.ai/api/frontend/v1/image-proxy`, which retrieves them upstream from Google's `t0.gstatic.com/faviconV2` using only the lab's public homepage URL | `src/lib/catalog/vendorLogos.ts` + `src/components/VendorLogo.tsx` (`expo-image`, `User-Agent: OpenRouterMobile/1.0`, no `Authorization` header). No API key or account data is sent on a logo request, and the homepage URL is public catalog data, not user data — so logos add **no** data type to this form |
+| Lab logos load from `openrouter.ai` only (device-side): hosted icons at `/images/icons/…`, favicons and provider logo/favicon URLs through `https://openrouter.ai/api/frontend/v1/image-proxy`, which retrieves them upstream from Google's `t0.gstatic.com/faviconV2` or proxies the public source directly — in every case using only a lab's public logo/favicon URL (https only) | `src/lib/catalog/vendorLogos.ts` + `src/components/VendorLogo.tsx` (`expo-image`, `User-Agent: OpenRouterMobile/1.0`, no `Authorization` header). No API key or account data is sent on a logo request, and the logo/favicon URL is public catalog data, not user data — so logos add **no** data type to this form |
 | Release merged-manifest permissions are `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT` and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` | `android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml` (re-verified 2026-12-13). All normal/install-time; none prompts at runtime. `USE_BIOMETRIC`/`USE_FINGERPRINT` are declared by merged libraries — the app never invokes a biometric prompt. `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES`, `WRITE_EXTERNAL_STORAGE` are blocked in `app.json` and absent from the release merged manifest |
 | Only credential-free public data is persisted to disk: the `models` catalog and `providers` (incl. provider icons) queries, plus the logo image cache | `src/lib/storage/queryCache.ts` — an allow-list predicate on query keys; balances, spend and the key list are never written |
 | The user's OpenRouter API key is sent there as a bearer token | `src/lib/api/client.ts:519`, `headers.Authorization = \`Bearer ${secret}\`` |
 | The key is stored in the Android Keystore | `src/lib/storage/vault.ts:345-351` — `expo-secure-store` `setItemAsync`, with `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` |
 | The Keystore entry is excluded from backup | `app.json` sets `configureAndroidBackup: true`; the plugin writes `secure_store_backup_rules.xml` / `secure_store_data_extraction_rules.xml`, both of which contain `<exclude domain="sharedpref" path="SecureStore"/>` |
 | Theme preference goes to AsyncStorage and stays on the device | `src/theme/ThemeProvider.tsx:18` — key `or.theme.v1`. Never transmitted. |
+| Marketplace-visibility preference goes to AsyncStorage and is sent to OpenRouter only as the `X-OpenRouter-App-Visibility: hidden` header | `src/lib/storage/preferences.ts` — key `or.appVisibility.v1` (the stored value is the literal `'hidden'`; absent means visible). Transmitted only as that header, and it never identifies the user: it carries no account id, key or device identifier, so it declares no additional data type below |
 | The credential *profile* (redacted label, tier, user id) goes to AsyncStorage | `src/lib/storage/vault.ts:34`, key `or.credentialProfile.v1`. Contains the **masked** key (`sk-or-v1-0e6f…1c96`) via `maskSecret`, never the raw secret, plus `creator_user_id` from `GET /api/v1/key`. That identifier is the "User ID" declared below. |
 | The raw key also lives in a module-level in-memory variable | `src/lib/storage/vault.ts` `memorySecret` — never serialised, cleared on disconnect and on credential change |
 | Nothing is logged | `grep -rn "console\." src/` returns **zero** matches outside tests; `no-console` is an ESLint error-grade guard across `src/` |
@@ -69,13 +70,16 @@ installation IDs), which this app never touches.
 - **On-device data is out of scope**: Play states *"User data accessed by your app that is only
   processed locally on the user's device and not sent off device does not need to be disclosed."*
   The theme preference and the credential profile therefore need no declaration at all. Do **not**
-  declare them.
+  declare them. The one nearby exception to "on-device only" is the marketplace-visibility
+  preference: when set, the literal value `hidden` leaves the device as the
+  `X-OpenRouter-App-Visibility: hidden` header — but that value identifies no one (no account id,
+  key or device identifier), so it likewise declares no data type.
 - **Data fetched *from* OpenRouter is not collection.** The analytics payload is read, not
   transmitted. Nothing you render is sent anywhere.
-- **Logo requests send no user data.** The only value a favicon lookup carries off the
-  device is a lab's public homepage URL (to OpenRouter's image-proxy, which fetches the
-  favicon from `t0.gstatic.com`); there is no key, account id or identifier in it, so it
-  declares no additional data type below.
+- **Logo requests send no user data.** The only value a logo/favicon lookup carries off the
+  device is a lab's public logo/favicon URL (https only) (to OpenRouter's image-proxy, which
+  fetches the favicon from `t0.gstatic.com` upstream or proxies the public https URL); there
+  is no key, account id or identifier in it, so it declares no additional data type below.
 
 ---
 
@@ -142,11 +146,15 @@ honest answer.
 #### Note on the deletion question
 
 The app has two in-app controls that delete local data. **Settings → Privacy → Delete all
-local data** is the complete wipe — keychain entry, every `or.*` app-storage key, and the
-query and mutation caches (`clearAllLocalData()` in `src/lib/storage/clearAll.ts`), reporting
-per-surface success. **Settings → Disconnect** is the narrower one: the keychain entry and the
-cached profile (`clearCredential()` in `src/lib/storage/vault.ts`). Neither is in the DATA
-section of the Settings screen; DATA holds "Refresh account data".
+local data** is the complete wipe — keychain entry, every `or.*` app-storage key (theme,
+credential profile and `or.appVisibility.v1` included), the query and mutation caches, the
+on-disk public catalog and logo caches, and any clipboard copy of the key
+(`clearAllLocalData()` in `src/lib/storage/clearAll.ts`), reporting per-surface success.
+**Settings → Disconnect** is the narrower one: it removes the keychain entry and the stored
+profile (`clearCredential()` in `src/lib/storage/vault.ts`), any clipboard copy of the key, and
+the in-memory account cache — but it leaves the theme preference, `or.appVisibility.v1`, and
+the on-disk public catalog/logo caches in place; the full wipe above removes those too.
+Neither is in the DATA section of the Settings screen; DATA holds "Refresh account data".
 
 Both are *deleting local data*, not a *deletion request mechanism*, and neither can reach the
 copy OpenRouter holds — the app has no account with the developer to delete.
@@ -163,10 +171,10 @@ Play's User Data policy requires a prominent in-app disclosure *before* the data
 where "prominent" means it is in normal app usage and not buried in a menu or a privacy policy.
 
 The app satisfies this: `src/app/connect.tsx` is a dedicated, first-run screen that states, before
-the key is entered, exactly what the key is, where it will be sent, and what it can do (including
-an explicit warning that a Management key can create and delete every key on the account). The
-pasting of the key is the affirmative action. Keep that screen text intact — it is a policy
-artifact, not decoration.
+the key is entered, exactly what the key is, where it will be sent, and what it can do. Above the
+paste field it always shows, verbatim: "The key is sent only to openrouter.ai to verify it, then stored only on this device." (`DESTINATION_DISCLOSURE` in `connect.tsx`.) And whenever the
+on-screen guidance is the Management tier, it additionally shows above the field, verbatim: "A Management key can create and delete every key. Add a spend limit and expiry before pasting it." (`MANAGEMENT_CONSEQUENCE` in `connect.tsx`.) The pasting of the key is the affirmative action.
+Keep that screen text intact — it is a policy artifact, not decoration.
 
 **This form and the Apple App Privacy label now agree.** An earlier draft of this file answered
 "Collected: Yes, Shared: Yes" while `privacy-nutrition-label.md` answered "No data collected".
@@ -203,11 +211,13 @@ permissions (see the manifest row in §1), but Play still requires the URL regar
 - [ ] `Personal info → User IDs` is the **only** data type ticked.
 - [ ] **Collected: Yes**, **Shared: Yes**, **Purpose: App functionality**, **Required**.
 - [ ] Third party named under sharing: **OpenRouter**.
-- [ ] Theme preference and credential profile are **not** declared (on-device only).
+- [ ] Theme preference, credential profile and marketplace-visibility preference are **not**
+      declared (on-device only; `or.appVisibility.v1` is transmitted only as the non-identifying
+      `X-OpenRouter-App-Visibility: hidden` header).
 - [ ] No `Device or other IDs` — no advertising ID, no installation ID, no IMEI is read anywhere.
 - [ ] No `App activity` — the app reads analytics *from* OpenRouter; it does not send usage anywhere.
-- [ ] Logo requests declare nothing: a favicon lookup sends only a lab's public homepage URL
-      to OpenRouter's image-proxy (`t0.gstatic.com` upstream), with no key or account data.
+- [ ] Logo requests declare nothing: a logo/favicon lookup sends only a lab's public logo/favicon URL (https only)
+      to OpenRouter's image-proxy (`t0.gstatic.com` upstream for favicons), with no key or account data.
 - [ ] Permission answers still match the release merged manifest in §1 (no runtime/sensitive
       permissions; `USE_BIOMETRIC`/`USE_FINGERPRINT` are library-declared and never prompted).
 - [ ] **Encryption in transit: Yes.**

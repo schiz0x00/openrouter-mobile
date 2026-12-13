@@ -350,6 +350,11 @@ jest.mock('@/lib/api/openrouter', () => {
   const mocked =
     jest.createMockFromModule<typeof import('@/lib/api/openrouter')>('@/lib/api/openrouter');
   mocked.analyticsRows = actual.analyticsRows;
+  // Likewise the pure id-validity helpers: the model screen imports
+  // `isSafeIdentifier` (and `encodeModelId` is its sibling encoder) rather
+  // than stubbing the network boundary, so both are restored by reference.
+  mocked.isSafeIdentifier = actual.isSafeIdentifier;
+  mocked.encodeModelId = actual.encodeModelId;
   return mocked;
 });
 

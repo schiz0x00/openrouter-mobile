@@ -12,9 +12,10 @@
  * never silently drops spend.
  */
 
-import React, { useMemo, useRef } from 'react';
+import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
 import { PixelRatio, Pressable, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
 import Svg, { Circle, Path } from 'react-native-svg';
 
 import type { RankedItem } from '../../lib/analytics/series';
@@ -23,11 +24,14 @@ import { easeOut } from '../../theme/motion';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { useTabFocused } from '../../hooks/useTabWarm';
 import { Text } from '../ui/Text';
+import { Icon } from '../ui/Icon';
 import { arcPath } from './geometry';
 
 // react-native-svg elements do not accept an animated `style` prop, so the
 // entrance animates a plain View wrapper instead — same UI-thread animation,
-// and it type-checks.
+// and it type-checks. The wrapper is *temporary* (charts#12): it exists only
+// while the entrance plays, and the slices settle into the base track `Svg`
+// when it unmounts, so a mounted donut never stacks two Svg surfaces.
 const AnimatedView = Animated.createAnimatedComponent(View);
 
 /**
@@ -83,9 +87,10 @@ export interface DonutChartProps {
    * same way the ranked bars below it do.
    */
   onPressItem?: (key: string) => void;
+  accessibilityHint?: string;
 }
 
-export function DonutChart({
+export const DonutChart = memo(function DonutChart({
   items,
   size = 168,
   thickness = 22,
@@ -96,6 +101,7 @@ export function DonutChart({
   maxSlices = 6,
   legend = false,
   onPressItem,
+  accessibilityHint,
 }: DonutChartProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
@@ -129,39 +135,52 @@ export function DonutChart({
   // on every data change, including the instant in-memory ones a range
   // switch makes (overview-usage#14).
   const entrancePlayedRef = useRef(false);
+  /**
+   * Settled once the entrance completes (charts#12, mirroring
+   * `TimeSeriesChart`'s `revealDone`): the temporary slices overlay unmounts
+   * and the base track `Svg` draws the slices itself, so a mounted donut
+   * retains one Svg surface, not two. Latched — once settled it never
+   * re-opens.
+   */
+  const [entranceDone, setEntranceDone] = useState<boolean>(reduceMotion);
+  // Blurred-tab mount or Reduce Motion: the entrance never plays, so settle
+  // during render (the adjust-state pattern `TimeSeriesChart` uses) and let
+  // the base Svg draw the slices — no unseen 560ms UI-thread animation, and
+  // the overlay is never mounted.
+  if ((reduceMotion || !focused) && !entranceDone) {
+    setEntranceDone(true);
+  }
   React.useEffect(() => {
-    if (!focused) {
-      // Blurred-tab mount: settle instantly, no unseen entrance animation.
-      progress.value = 1;
-      entrancePlayedRef.current = true;
-      return;
-    }
-    if (reduceMotion) {
+    if (entranceDone) {
       progress.value = 1;
       entrancePlayedRef.current = true;
       return;
     }
     if (entrancePlayedRef.current) {
-      progress.value = 1;
+      // Theme/focus changed under a finished-or-cancelled entrance: snap to
+      // settled without replaying the fade, and settle the state from the
+      // animation callback so the overlay still unmounts (charts#12).
+      progress.value = withTiming(1, { duration: 0 }, (finished) => {
+        if (finished) scheduleOnRN(setEntranceDone, true);
+      });
       return;
     }
     entrancePlayedRef.current = true;
     progress.value = 0;
-    progress.value = withTiming(1, { duration: 560, easing: easeOut(theme) });
-  }, [progress, reduceMotion, theme, focused]);
+    progress.value = withTiming(1, { duration: 560, easing: easeOut(theme) }, (finished) => {
+      if (finished) scheduleOnRN(setEntranceDone, true);
+    });
+  }, [progress, theme, entranceDone]);
 
   const entranceStyle = useAnimatedStyle(() => {
-    // A scale-in, not a rotation.
-    //
-    // This used to be `rotate(progress * 360deg)` under a comment claiming it
-    // scaled the arc group. Nothing scaled: at progress 0 the ring was already
-    // fully drawn, so the animation was a full revolution that revealed
-    // nothing and, mid-spin, parked every coloured segment at an angular
-    // position that misattributes its share — the largest model sweeping past
-    // the 12 o'clock start of the ring. A scale about the centre is a real
-    // entrance, and unlike a per-slice `strokeDashoffset` reveal it needs no
-    // geometry rewrite and still works for the single-slice full-ring case.
-    return { transform: [{ scale: progress.value }] };
+    // Opacity only — deliberately not a scale-in. The track ring and the
+    // centre overlay sit outside this animated layer, so scaling the slices
+    // showed a smaller coloured ring floating inside a full-size static
+    // track (a concentric double-ring at the wrong radii) while the centre
+    // total was already legible at full size. Fading the slices in keeps
+    // every radius in agreement for the whole 560ms entrance, needs no
+    // geometry rewrite, and still works for the single-slice full-ring case.
+    return { opacity: progress.value };
   });
 
   const centreText = centerValue ?? (total > 0 ? formatValue(total) : undefined);
@@ -171,6 +190,20 @@ export function DonutChart({
   // `allowFontScaling={false}` so RN does not multiply this already-scaled
   // size by the full system scale a second time.
   const centreScale = cappedCentreFontScale(PixelRatio.getFontScale());
+  const rawFontScale = PixelRatio.getFontScale();
+  const legendFontScale = Number.isFinite(rawFontScale)
+    ? Math.min(2, Math.max(1, rawFontScale))
+    : 1;
+  const lastPressRef = useRef(0);
+  const handleLegendPress = useCallback(
+    (key: string) => {
+      const now = Date.now();
+      if (now - lastPressRef.current < 600) return;
+      lastPressRef.current = now;
+      onPressItem?.(key);
+    },
+    [onPressItem]
+  );
   const centreFontSize = theme.type.title2.fontSize * centreScale;
   const centreLineHeight = theme.type.title2.lineHeight * centreScale;
 
@@ -204,6 +237,34 @@ export function DonutChart({
   // A single non-zero slice is a full ring: drawing a 2π arc degenerates.
   const single = slices.length === 1;
 
+  // One slice description, two homes over the component's life (charts#12):
+  // while the entrance plays it lives in the temporary AnimatedView overlay
+  // below; once the entrance settles (`entranceDone`) the overlay unmounts
+  // and these same elements render directly in the base track Svg, so a
+  // mounted donut retains one Svg surface, not two. The slices are solid
+  // fills/strokes (no gradient to relocate into the base Svg's `Defs`).
+  const sliceElements = single ? (
+    <Circle
+      cx={cx}
+      cy={cy}
+      r={(outer + inner) / 2}
+      stroke={slices[0]?.color ?? colors?.[0] ?? theme.colors.accent}
+      strokeWidth={thickness}
+      // Butt, not round: a round cap on a closed ring draws a
+      // semicircular knob at the seam point (charts#9).
+      strokeLinecap="butt"
+      fill="none"
+    />
+  ) : (
+    slices.map((slice) => (
+      <Path
+        key={slice.key}
+        d={arcPath(cx, cy, outer, inner, slice.startAngle, slice.endAngle, SLICE_INSET_POINTS)}
+        fill={slice.color ?? theme.colors.accent}
+      />
+    ))
+  );
+
   return (
     <>
       <View
@@ -212,12 +273,14 @@ export function DonutChart({
         accessibilityRole="image"
         accessibilityLabel={a11y}
       >
-        {/* The outer Svg holds only the track. The slices live in a sibling
-            AnimatedView overlay with its own Svg: an RN View nested inside
-            an <Svg> is a structure react-native-svg does not support, and
-            on Fabric/Android the nested layer could be ignored or
-            flattened differently, degrading the chart to a plain track ring
-            (charts#1). */}
+        {/* The base Svg holds the track always, and the slices once the
+            entrance has settled. While the entrance plays the slices live
+            in a sibling AnimatedView overlay with its own Svg: an RN View
+            nested inside an <Svg> is a structure react-native-svg does not
+            support, and on Fabric/Android the nested layer could be
+            ignored or flattened differently, degrading the chart to a
+            plain track ring (charts#1). The overlay only ever fades the
+            slices in, so the hand-off at opacity 1 is invisible. */}
         <Svg width={size} height={size}>
           {/* Track, so a partially-spending month still reads as a ring. It
               reuses the chart baseline ink — the one chart rule pinned at the
@@ -232,55 +295,39 @@ export function DonutChart({
             strokeWidth={thickness}
             fill="none"
           />
+          {entranceDone ? sliceElements : null}
         </Svg>
-        <AnimatedView style={[StyleSheet.absoluteFill, entranceStyle]} pointerEvents="none">
-          <Svg width={size} height={size}>
-            {single ? (
-              <Circle
-                cx={cx}
-                cy={cy}
-                r={(outer + inner) / 2}
-                stroke={slices[0]?.color ?? colors?.[0] ?? theme.colors.accent}
-                strokeWidth={thickness}
-                // Butt, not round: a round cap on a closed ring draws a
-                // semicircular knob at the seam point (charts#9).
-                strokeLinecap="butt"
-                fill="none"
-              />
-            ) : (
-              slices.map((slice) => (
-                <Path
-                  key={slice.key}
-                  d={arcPath(
-                    cx,
-                    cy,
-                    outer,
-                    inner,
-                    slice.startAngle,
-                    slice.endAngle,
-                    SLICE_INSET_POINTS
-                  )}
-                  fill={slice.color ?? theme.colors.accent}
-                />
-              ))
-            )}
-          </Svg>
-        </AnimatedView>
+        {!entranceDone ? (
+          <AnimatedView style={[StyleSheet.absoluteFill, entranceStyle]} pointerEvents="none">
+            <Svg width={size} height={size}>
+              {sliceElements}
+            </Svg>
+          </AnimatedView>
+        ) : null}
 
         {centreText ? (
           <View style={styles.overlay} pointerEvents="none">
             <Text
               variant="title2"
               tone="primary"
-              numberOfLines={1}
-              adjustsFontSizeToFit
+              numberOfLines={2}
               allowFontScaling={false}
-              style={{ fontSize: centreFontSize, lineHeight: centreLineHeight }}
+              style={{
+                fontSize: centreFontSize,
+                lineHeight: centreLineHeight,
+                textAlign: 'center',
+              }}
             >
               {centreText}
             </Text>
             {centerLabel ? (
-              <Text variant="micro" tone="tertiary" numberOfLines={1}>
+              <Text
+                variant="micro"
+                tone="tertiary"
+                numberOfLines={2}
+                maxFontSizeMultiplier={1.3}
+                style={{ textAlign: 'center' }}
+              >
                 {centerLabel}
               </Text>
             ) : null}
@@ -305,7 +352,7 @@ export function DonutChart({
                 <Text
                   variant="caption"
                   tone={isRest ? 'tertiary' : 'secondary'}
-                  numberOfLines={1}
+                  numberOfLines={legendFontScale > 1.3 ? 2 : 1}
                   style={styles.legendLabel}
                 >
                   {slice.label}
@@ -320,13 +367,30 @@ export function DonutChart({
                   tone={isRest ? 'tertiary' : 'primary'}
                   tabular
                   numberOfLines={1}
-                  style={styles.legendValue}
+                  style={[styles.legendValue, { minWidth: 72 * legendFontScale }]}
                 >
                   {exact}
                 </Text>
+                {onPressItem ? (
+                  <View style={styles.legendChevronSlot}>
+                    {!isRest ? <Icon name="chevron" size={16} tone="tertiary" /> : null}
+                  </View>
+                ) : null}
               </>
             );
             if (isRest || !onPressItem) {
+              if (onPressItem) {
+                return (
+                  <View
+                    key={slice.key}
+                    accessible
+                    accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
+                    style={[styles.legendRow, styles.legendRowPressable]}
+                  >
+                    {row}
+                  </View>
+                );
+              }
               return (
                 <View key={slice.key} style={styles.legendRow}>
                   {row}
@@ -336,8 +400,9 @@ export function DonutChart({
             return (
               <Pressable
                 key={slice.key}
-                onPress={() => onPressItem(slice.key)}
+                onPress={() => handleLegendPress(slice.key)}
                 accessibilityRole="button"
+                accessibilityHint={accessibilityHint ?? 'Opens details'}
                 accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
                 style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
                   styles.legendRow,
@@ -360,7 +425,7 @@ export function DonutChart({
       ) : null}
     </>
   );
-}
+});
 
 interface Slice extends RankedItem {
   startAngle: number;
@@ -411,7 +476,7 @@ function prepareSlices(
   otherColor: string,
   palette: readonly string[]
 ): Slice[] {
-  const withValue = items.filter((i) => i.value > 0);
+  const withValue = items.filter((i) => Number.isFinite(i.value) && i.value > 0);
   if (withValue.length === 0) return [];
 
   const head = withValue.slice(0, maxSlices);
@@ -506,7 +571,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 28,
   },
-  legend: { gap: 6, marginTop: 12 },
+  legend: { gap: 6, marginTop: 12, alignSelf: 'stretch' },
+  legendChevronSlot: { width: 20, alignItems: 'flex-end', flexShrink: 0 },
   legendRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 24 },
   legendRowPressable: { minHeight: 44 },
   legendPressed: { opacity: 0.6 },

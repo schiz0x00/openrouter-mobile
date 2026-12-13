@@ -11,7 +11,7 @@
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { StyleSheet } from 'react-native';
+import { Platform, StyleSheet } from 'react-native';
 
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
@@ -59,6 +59,83 @@ describe('Button sizing', () => {
       <Button label="A long destructive action label" testID="btn" onPress={jest.fn()} />
     );
     expect(screen.getByText('A long destructive action label').props.numberOfLines).toBeUndefined();
+  });
+});
+
+/** True when the rendered tree contains an ActivityIndicator (host or composite). */
+function treeHasActivityIndicator(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const current = node as { type?: unknown; children?: unknown[] };
+  const type = current.type;
+  if (
+    type === 'ActivityIndicator' ||
+    (typeof type === 'function' && (type as { name?: string }).name === 'ActivityIndicator')
+  ) {
+    return true;
+  }
+  return (Array.isArray(current.children) ? current.children : []).some(treeHasActivityIndicator);
+}
+
+describe('Button loading state', () => {
+  it('retains the label alongside the spinner instead of a spinner-only box (#11)', async () => {
+    const { root } = await renderInTheme(<Button label="Re-verify key" loading testID="btn" />);
+    // The label — and with it, its reserved width — survives the loading
+    // flip, so a shrink-wrapped button cannot collapse to spinner width.
+    expect(screen.getByText('Re-verify key')).toBeTruthy();
+    expect(screen.getByTestId('btn').props.accessibilityState).toEqual(
+      expect.objectContaining({ busy: true, disabled: true })
+    );
+    expect(treeHasActivityIndicator(root)).toBe(true);
+  });
+
+  it('keeps the label when loading flips on', async () => {
+    const { rerender } = await renderInTheme(<Button label="Try again" testID="btn" />);
+    expect(screen.getByText('Try again')).toBeTruthy();
+    await rerender(
+      <ThemeProvider>
+        <Button label="Try again" loading testID="btn" />
+      </ThemeProvider>
+    );
+    expect(screen.getByText('Try again')).toBeTruthy();
+  });
+});
+
+describe('web 44pt targets (no hitSlop expansion on web)', () => {
+  const platform = Platform as unknown as { OS: string };
+  let originalOS = '';
+
+  beforeEach(() => {
+    originalOS = platform.OS;
+    platform.OS = 'web';
+  });
+
+  afterEach(() => {
+    platform.OS = originalOS;
+  });
+
+  it('renders the sm Button at a real 44pt minHeight with hitSlop 0', async () => {
+    await renderInTheme(<Button label="Go" size="sm" testID="btn" onPress={jest.fn()} />);
+    const button = screen.getByTestId('btn');
+    expect(flatten(button).minHeight).toBe(44);
+    expect(button.props.hitSlop).toBe(0);
+  });
+
+  it('keeps larger sizes at their own minHeight on web', async () => {
+    await renderInTheme(<Button label="Go" size="lg" testID="btn" onPress={jest.fn()} />);
+    expect(flatten(screen.getByTestId('btn')).minHeight).toBe(52);
+  });
+
+  it('renders a size-36 IconButton (members search-clear) at a real 44pt box', async () => {
+    await renderInTheme(
+      <IconButton label="Clear search" size={36} testID="icon-btn" onPress={jest.fn()}>
+        <Icon name="close" size={18} />
+      </IconButton>
+    );
+    const button = screen.getByTestId('icon-btn');
+    const style = flatten(button);
+    expect(style.width).toBe(44);
+    expect(style.height).toBe(44);
+    expect(button.props.hitSlop).toBe(0);
   });
 });
 
@@ -184,6 +261,19 @@ describe('Button press feedback', () => {
 });
 
 describe('IconButton disabled', () => {
+  it('keeps the requested native box and reaches 44pt via hitSlop', async () => {
+    await renderInTheme(
+      <IconButton label="Clear search" size={36} testID="icon-btn" onPress={jest.fn()}>
+        <Icon name="close" size={18} />
+      </IconButton>
+    );
+    const button = screen.getByTestId('icon-btn');
+    const style = flatten(button);
+    expect(style.width).toBe(36);
+    expect(style.height).toBe(36);
+    expect(button.props.hitSlop).toBe(4);
+  });
+
   it('re-tones the glyph to textDisabled with no blanket opacity dim', async () => {
     const { root } = await renderInTheme(
       <IconButton label="Close" disabled testID="icon-btn" onPress={jest.fn()}>

@@ -15,6 +15,7 @@
  * granularity, or it has no time axis at all.
  */
 
+import { onlineManager } from '@tanstack/react-query';
 import { act, fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
 import { AccessibilityInfo } from 'react-native';
@@ -23,6 +24,7 @@ import UsageScreen from '@/app/(tabs)/usage';
 import { ApiError } from '@/lib/api/errors';
 import { buildTimeRange, formatBucketLabel } from '@/lib/format/dates';
 import { useAnalyticsRangeStore } from '@/state/analyticsRange';
+import { useCredentialStore } from '@/state/credential';
 import {
   givenApi,
   mockedOpenrouter,
@@ -75,6 +77,44 @@ const emptyResponse = () => ({
   data: { data: [], metadata: { query_time_ms: 1, row_count: 0, truncated: false } },
 });
 
+interface AnalyticsBodyShape {
+  dimensions?: string[];
+  metrics?: string[];
+  timeRange?: { start: string };
+}
+
+/**
+ * Projects a fixture row onto the wire shape the screen actually asked for:
+ * only the requested metrics, the requested dimension (and its `<dim>_label`
+ * companion), and the bucket column survive. The real engine never returns a
+ * column nobody requested — a metric the account's meta does not advertise is
+ * filtered out of the request by the screen, so it reads back as absent
+ * (zeros), exactly as on device. Returning rows verbatim instead made the
+ * mock more generous than the wire: a regression that dropped
+ * `tokens_prompt` from the ranking request still "passed" the zero-spend
+ * ordering test because the mock handed the column back anyway.
+ */
+function projectRow(
+  row: Record<string, unknown>,
+  body: AnalyticsBodyShape
+): Record<string, unknown> {
+  const dimensions = body.dimensions ?? [];
+  const keep = new Set<string>([...(body.metrics ?? []), ...dimensions]);
+  const projected: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    const isDimensionLabel = dimensions.some((dimension) => key === `${dimension}_label`);
+    if (
+      keep.has(key) ||
+      isDimensionLabel ||
+      key.startsWith('date__') ||
+      key.startsWith('created_at__')
+    ) {
+      projected[key] = value;
+    }
+  }
+  return projected;
+}
+
 /**
  * Answers each analytics query by the dimension it was asked for, so a test
  * can stage a trend, a model ranking, a provider ranking and a per-key
@@ -86,11 +126,13 @@ function givenRowsByDimension(
   options: { truncatedModel?: boolean } = {}
 ) {
   (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
-    async (body: { dimensions?: string[]; timeRange?: { start: string } }) => {
+    async (body: AnalyticsBodyShape) => {
       if (!body.dimensions) {
         return {
           data: {
-            data: trendRows.map((row) => ({ date__day: body.timeRange!.start, ...row })),
+            data: trendRows.map((row) =>
+              projectRow({ date__day: body.timeRange!.start, ...row }, body)
+            ),
             metadata: { query_time_ms: 1, row_count: trendRows.length, truncated: false },
           },
         };
@@ -99,7 +141,7 @@ function givenRowsByDimension(
       const rows = rowsByDimension[dimension] ?? [];
       return {
         data: {
-          data: rows,
+          data: rows.map((row) => projectRow(row, body)),
           metadata: {
             query_time_ms: 1,
             row_count: rows.length,
@@ -109,6 +151,16 @@ function givenRowsByDimension(
       };
     }
   );
+}
+
+/** The `RefreshControl` the screen's ScrollView is actually wired with. */
+function refreshControlOf() {
+  const root = screen.getByTestId('usage-screen');
+  return (
+    root.props as {
+      refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+    }
+  ).refreshControl;
 }
 
 /** The visible text of every rendered node matching `pattern`, in tree order. */
@@ -127,10 +179,18 @@ beforeEach(() => {
   givenApi({
     queryAnalytics: emptyResponse(),
     fetchAnalyticsMeta: {
+      // `tokens_prompt` / `tokens_completion` / `reasoning_tokens` are listed
+      // because the screen is *expected* to rely on them (zero-spend ranking
+      // tie-breaks, the per-request card): with the projecting mock, a column
+      // absent from meta is never requested and reads back as zero, so the
+      // fixture has to advertise what the relied-upon tests actually need.
       metrics: [
         { name: 'total_usage' },
         { name: 'request_count' },
         { name: 'tokens_total' },
+        { name: 'tokens_prompt' },
+        { name: 'tokens_completion' },
+        { name: 'reasoning_tokens' },
         { name: 'avg_latency' },
       ],
       dimensions: [{ name: 'model' }, { name: 'provider' }, { name: 'api_key_id' }],
@@ -186,17 +246,39 @@ describe('a connected management key', () => {
     expect(byModel.groupLimit).toBeUndefined();
     expect(byModel.limit).toBe(200);
   });
+
+  it('asks for the provider and per-key rankings without a granularity, ordered by spend', async () => {
+    // The model assertions above pin only one of the three rankings. The
+    // provider and per-key breakdowns are period rankings too, so they carry
+    // the same contract — no `granularity` (one row per dimension value
+    // across the window, not per bucket), no `groupLimit`, `limit: 100`, and
+    // `orderBy` on the spend column the screen resolved from meta
+    // (`total_usage` here, the first candidate `columns.spend` picks).
+    // Without the `orderBy` the engine's default ordering is the only thing
+    // standing between the bars and an arbitrary order.
+    await renderScreen(<UsageScreen />);
+    const byProvider = await givenQueryFor('provider');
+    const byKey = await givenQueryFor('api_key_id');
+    for (const body of [byProvider, byKey]) {
+      expect(body.granularity).toBeUndefined();
+      expect(body.groupLimit).toBeUndefined();
+      expect(body.limit).toBe(100);
+      expect(body.orderBy).toEqual({ field: 'total_usage', direction: 'desc' });
+    }
+  });
 });
 
 describe('the empty verdict is a claim about the data, not about the request', () => {
   /** Answers only the trend query, so one branch at a time is reachable. */
   function givenTrendRows(rows: Record<string, unknown>[]) {
     (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
-      async (body: { dimensions?: string[]; timeRange?: { start: string } }) => {
+      async (body: AnalyticsBodyShape) => {
         if (!body.dimensions) {
           return {
             data: {
-              data: rows.map((row) => ({ date__day: body.timeRange!.start, ...row })),
+              data: rows.map((row) =>
+                projectRow({ date__day: body.timeRange!.start, ...row }, body)
+              ),
               metadata: { query_time_ms: 1, row_count: rows.length, truncated: false },
             },
           };
@@ -226,6 +308,36 @@ describe('the empty verdict is a claim about the data, not about the request', (
     const showRequests = screen.getByText('Show requests');
     await fireEvent.press(showRequests);
     await waitFor(() => expect(screen.queryByText('All requests free in this window')).toBeNull());
+  });
+
+  it('moves focus to the chart and announces when Show requests remedies the metric', async () => {
+    // The remedy button unmounts itself on press, which drops screen-reader
+    // focus to the top of the screen. The pending-focus flag must move focus
+    // to the chart section (iOS) and announce the new metric on every
+    // platform once the requests commit lands.
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenTrendRows([{ total_usage: 0, request_count: 5 }]);
+      await renderScreen(<UsageScreen />);
+      await waitFor(() =>
+        expect(screen.getByText('All requests free in this window')).toBeTruthy()
+      );
+
+      await fireEvent.press(screen.getByText('Show requests'));
+      await waitFor(() =>
+        expect(screen.queryByText('All requests free in this window')).toBeNull()
+      );
+      await waitFor(() => expect(focusSpy).toHaveBeenCalled());
+      expect(announceSpy).toHaveBeenCalledWith('Now showing requests');
+    } finally {
+      focusSpy.mockRestore();
+      announceSpy.mockRestore();
+    }
   });
 
   it('reports a failed read as a failure, not as a measurement of nothing', async () => {
@@ -274,6 +386,40 @@ describe('the empty verdict is a claim about the data, not about the request', (
 
     await waitFor(() => expect(screen.getByLabelText(/^Latency: —,/)).toBeTruthy());
     expect(screen.getByText(/No request counts reported/)).toBeTruthy();
+  });
+
+  it('keeps the latency caveat in the accessibility tree when latency is unavailable', async () => {
+    // The spend explainer duplicates the headline's label, so it is hidden
+    // from AT. Over 90 days the caption is replaced by the latency caveat —
+    // a different sentence the headline label does not carry — so hiding it
+    // would leave screen-reader users never hearing why latency is missing.
+    givenTrendRows([{ total_usage: 5, request_count: 10, avg_latency: 1200 }]);
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+    const explain = screen.getByText(
+      'Credits charged across every model and provider in this range, in USD.',
+      { includeHiddenElements: true }
+    );
+    expect(explain.props.accessibilityElementsHidden).toBe(true);
+
+    await fireEvent.press(screen.getByText('90D'));
+    await fireEvent.press(await screen.findByText('Latency'));
+    const caveat = await screen.findByText(/only reports latency for windows of 31 days or less/);
+    expect(caveat.props.accessibilityElementsHidden).not.toBe(true);
+  });
+
+  it('labels each loading region distinctly instead of five identical Loading stops', async () => {
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      () => new Promise<never>(() => undefined)
+    );
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByLabelText('Loading spend over time')).toBeTruthy());
+    expect(screen.getByLabelText('Loading spend split')).toBeTruthy();
+    expect(screen.getByLabelText('Loading top models')).toBeTruthy();
+    expect(screen.getByLabelText('Loading providers')).toBeTruthy();
+    expect(screen.getByLabelText('Loading top keys')).toBeTruthy();
+    expect(screen.queryAllByLabelText('Loading')).toHaveLength(0);
   });
 });
 
@@ -330,14 +476,15 @@ describe('zero-spend rankings', () => {
 
     await renderScreen(<UsageScreen />);
 
-    await waitFor(() =>
-      expect(screen.getByText('Spend by model — all $0, ranked by tokens')).toBeTruthy()
-    );
-    expect(screen.getByText('Spend by provider — all $0, ranked by tokens')).toBeTruthy();
-    expect(screen.getByText('Spend by API key — all $0, ranked by requests')).toBeTruthy();
-    // The donut heading is retitled honestly for a free-traffic window.
-    expect(screen.queryByText('Cost share by model')).toBeNull();
-    expect(screen.getByText('Cost share by model — all $0')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByText('Spend by model')).toBeTruthy();
+      expect(screen.getAllByText('All $0 · ranked by tokens').length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.getByText('Spend by provider')).toBeTruthy();
+    expect(screen.getByText('Spend by API key')).toBeTruthy();
+    expect(screen.getByText('All $0 · ranked by requests')).toBeTruthy();
+    expect(screen.getByText('Cost share by model')).toBeTruthy();
+    expect(screen.queryByText('Cost share by model — all $0')).toBeNull();
 
     const modelOrder = textsOf(/\/model-[\df]+\b/);
     expect(modelOrder[0]).toContain('model-9');
@@ -356,7 +503,9 @@ describe('zero-spend rankings', () => {
     expect(screen.queryByText('total')).toBeNull();
     expect(screen.getAllByText(/All usage free in this window/).length).toBeGreaterThan(0);
     expect(screen.getByText('2 more')).toBeTruthy();
-    expect(screen.queryByLabelText(/2 more/)).toBeNull();
+    // Inert row is one grouped label, not a button (#30).
+    const grouped = screen.getByLabelText(/2 more/);
+    expect(grouped.props.accessibilityRole).not.toBe('button');
 
     // Below the breakdowns, the per-request card reads the zero honestly.
     expect(screen.getByText('Free in this window.')).toBeTruthy();
@@ -498,6 +647,13 @@ describe('switching ranges', () => {
     // The switch is announced outright: a container `busy` state is never
     // exposed by assistive technology, so the screen speaks the transition.
     expect(announceSpy).toHaveBeenCalledWith('Showing previous window while the new range loads');
+
+    // Headed sections carry the state in their scope token ("Previous
+    // window"); the note sentence itself now lives only in the two
+    // unheaded slots (hero + per-request card), always mounted so the
+    // toggle never shifts layout.
+    expect(screen.getAllByLabelText(/, Previous window/)).toHaveLength(4);
+    expect(screen.getAllByText('Showing previous window')).toHaveLength(2);
   });
 });
 
@@ -697,8 +853,428 @@ describe('a regular key', () => {
     // by the time the assertion ran on a slow machine and not on a fast one.
     // Once the gate is on screen and a tick has passed, the call count is a
     // fact rather than a race.
-    await waitFor(() => expect(screen.getByText('Create a management key')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Create a Management key')).toBeTruthy());
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mockedOpenrouter.queryAnalytics).not.toHaveBeenCalled();
+  });
+});
+
+describe('the credential-checking gate', () => {
+  it('shows a retryable error, not an endless skeleton, when the first check fails', async () => {
+    // A first probe transport failure leaves `checking` + no profile + an
+    // error. Gating on `credentialPending` alone stranded this state on a
+    // bare skeleton with no way to retry; the gate must read the error.
+    await renderScreen(<UsageScreen />, { tier: null });
+    expect(screen.getByText('No account connected')).toBeTruthy();
+
+    const failure = new ApiError({ kind: 'offline', message: 'You are offline.' });
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: null,
+        hydrated: true,
+        error: failure,
+      });
+    });
+
+    await waitFor(() => expect(screen.getByText('You are offline.')).toBeTruthy());
+    expect(screen.queryByText('No account connected')).toBeNull();
+    expect(screen.getByText('Try again')).toBeTruthy();
+  });
+
+  it('does not claim no account is connected while a check is in flight with a stored profile', async () => {
+    // Checking *with* a profile (vault failure / reconnect): `connected` is
+    // false, so the old pending gate fell through to the NoKeyState and told
+    // a connected user they had no account. The honest states are the
+    // skeleton (no error) or the error — never the disconnected copy.
+    await renderScreen(<UsageScreen />, { tier: null });
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: { label: 'sk-or-v1-test…test', tier: 'management', userId: 'user_1' },
+        hydrated: true,
+        error: null,
+      });
+    });
+
+    await waitFor(() => expect(screen.getByText('Usage')).toBeTruthy());
+    expect(screen.queryByText('No account connected')).toBeNull();
+    expect(screen.queryByText('That key was rejected')).toBeNull();
+    expect(screen.queryByText('Connect a key')).toBeNull();
+  });
+});
+
+describe('pull-to-refresh', () => {
+  it('releases the latch while offline instead of spinning forever', async () => {
+    givenRowsByDimension({}, [
+      { total_usage: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 50 },
+    ]);
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+
+    // Offline, TanStack pauses the observer refetches and their promises
+    // never settle until reconnect. The refresh latch must release anyway
+    // (`settleOrPaused`), or the spinner and every retry hang for the whole
+    // airplane-mode session.
+    onlineManager.setOnline(false);
+    try {
+      refreshControlOf()?.props.onRefresh?.();
+      await waitFor(() => expect(refreshControlOf()?.props.refreshing).toBe(false));
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await act(async () => {});
+  });
+
+  it('refetches analytics meta on pull, so a transient meta failure can recover', async () => {
+    // Meta drives which columns are requested; a pull that never refetched
+    // it pinned the fallback columns for the whole visit.
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('Usage')).toBeTruthy());
+    await act(async () => {});
+    (mockedOpenrouter.fetchAnalyticsMeta as jest.Mock).mockClear();
+
+    refreshControlOf()?.props.onRefresh?.();
+    await waitFor(() => expect(mockedOpenrouter.fetchAnalyticsMeta).toHaveBeenCalled());
+  });
+});
+
+describe('refund (negative) windows', () => {
+  it('does not label an all-negative window all-$0/free, and reads negative cost per request as a net credit', async () => {
+    givenRowsByDimension(
+      {
+        model: [
+          { model: 'vendor/a', total_usage: -5, request_count: 10, tokens_prompt: 1_000 },
+          { model: 'vendor/b', total_usage: -1, request_count: 1, tokens_prompt: 10 },
+        ],
+      },
+      [{ total_usage: -6, request_count: 11, tokens_prompt: 1_010, tokens_completion: 10 }]
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          'No positive spend to split by model — negative values are excluded from the ring.'
+        )
+      ).toBeTruthy()
+    );
+    // True-zero copy gates on every value being exactly 0.
+    expect(screen.queryByText(/All \$0 · ranked by/)).toBeNull();
+    expect(
+      screen.queryByText('All usage free in this window — no spend to split by model.')
+    ).toBeNull();
+    expect(screen.queryByText(/all \$0/i)).toBeNull();
+    // The per-request reading names the credit, not a "fraction of a cent".
+    expect(screen.getByText('Net credit in this window — refunds outweigh charges.')).toBeTruthy();
+  });
+
+  it('discloses donut exclusions visibly when negatives sit beside positive spend', async () => {
+    givenRowsByDimension(
+      {
+        model: [
+          { model: 'vendor/a', total_usage: 10, request_count: 10, tokens_prompt: 1_000 },
+          { model: 'vendor/b', total_usage: -5, request_count: 1, tokens_prompt: 10 },
+        ],
+      },
+      [{ total_usage: 5, request_count: 11, tokens_prompt: 1_010, tokens_completion: 10 }]
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText('Negative values are excluded from the ring and centre total.')
+      ).toBeTruthy()
+    );
+    expect(screen.getByText('total')).toBeTruthy();
+  });
+});
+
+describe('per-request insight readings name the cause the data supports', () => {
+  it('says reasoning was not reported when completion tokens exist but the column is absent', async () => {
+    givenRowsByDimension({}, [
+      { total_usage: 1, request_count: 10, tokens_prompt: 100, tokens_completion: 50 },
+    ]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Per-request shape')).toBeTruthy());
+    expect(screen.getByText('Reasoning tokens were not reported for this range.')).toBeTruthy();
+    expect(screen.queryByText(/No completion tokens, so there is no reasoning/)).toBeNull();
+  });
+
+  it('says no request count was reported when the request column is absent, not that there were no requests', async () => {
+    givenRowsByDimension({}, [{ total_usage: 1, tokens_prompt: 100, tokens_completion: 50 }]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Per-request shape')).toBeTruthy());
+    expect(
+      screen.getByText(
+        'No request count was reported for this range, so there is no average to divide.'
+      )
+    ).toBeTruthy();
+    expect(screen.getByText('No request count was reported for this range.')).toBeTruthy();
+  });
+});
+
+describe('the per-key breakdown never exposes a raw key hash', () => {
+  it('masks a 64-hex analytics id in the label and its accessibility text', async () => {
+    const hash = '0123456789abcdef'.repeat(4);
+    givenRowsByDimension(
+      {
+        api_key_id: [{ api_key_id: hash, total_usage: 3, request_count: 7 }],
+      },
+      [{ total_usage: 3, request_count: 7, tokens_prompt: 100, tokens_completion: 10 }]
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText(`Key ••••${hash.slice(-4)}`)).toBeTruthy());
+    // The full hash appears in no visible text and no accessibility label —
+    // the strings a hierarchy dump or a screen reader would speak. (React
+    // element keys and the query cache also hold the id internally; neither
+    // is rendered or announced, so the walk follows only host `children`
+    // and `accessibilityLabel`s.)
+    const visible: string[] = [];
+    const collect = (node: unknown): void => {
+      if (typeof node === 'string') {
+        visible.push(node);
+        return;
+      }
+      if (Array.isArray(node)) {
+        node.forEach(collect);
+        return;
+      }
+      if (node !== null && typeof node === 'object') {
+        const record = node as { props?: { accessibilityLabel?: unknown }; children?: unknown };
+        if (typeof record.props?.accessibilityLabel === 'string') {
+          visible.push(record.props.accessibilityLabel);
+        }
+        collect(record.children);
+      }
+    };
+    collect(screen.toJSON());
+    expect(visible.join('\n')).not.toContain(hash);
+    expect(visible.join('\n')).toContain(`Key ••••${hash.slice(-4)}`);
+    expect(screen.queryByText(hash)).toBeNull();
+    expect(screen.getByText(/Shown by the label OpenRouter reports for analytics/)).toBeTruthy();
+  });
+});
+
+describe('a failed model read renders one error, not two', () => {
+  it('shows exactly one Try again for models when only the model query fails', async () => {
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (!body.dimensions) {
+          return {
+            data: {
+              data: [
+                projectRow(
+                  {
+                    date__day: body.timeRange!.start,
+                    total_usage: 5,
+                    request_count: 10,
+                    tokens_prompt: 100,
+                    tokens_completion: 50,
+                  },
+                  body
+                ),
+              ],
+              metadata: { query_time_ms: 1, row_count: 1, truncated: false },
+            },
+          };
+        }
+        if (body.dimensions[0] === 'model') throw failure;
+        return emptyResponse();
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(screen.getAllByText('OpenRouter returned a server error.')).toHaveLength(1)
+    );
+    expect(screen.getAllByText('Try again')).toHaveLength(1);
+    // The provider empty state uses consequence language, not API jargon.
+    expect(screen.queryByText(/per-generation dimension/)).toBeNull();
+  });
+});
+
+describe('the insight card survives a failed background refresh', () => {
+  it('keeps retained per-request figures when a refetch fails', async () => {
+    givenRowsByDimension({}, [
+      {
+        total_usage: 10,
+        request_count: 100,
+        tokens_prompt: 1_000,
+        tokens_completion: 500,
+        reasoning_tokens: 10,
+      },
+    ]);
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('Per-request shape')).toBeTruthy());
+
+    // Background refetch fails: TanStack retains the cached rows and sets
+    // `error` — the state FreshnessNote already explains. The card must not
+    // unmount with them.
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(async () => {
+      throw failure;
+    });
+    refreshControlOf()?.props.onRefresh?.();
+
+    await waitFor(() =>
+      expect(screen.getByText(/Couldn't refresh · showing data from/)).toBeTruthy()
+    );
+    expect(screen.getByText('Per-request shape')).toBeTruthy();
+  });
+});
+
+describe('the mock projects onto requested metrics', () => {
+  it('falls through to requests when tokens_prompt was never advertised or requested', async () => {
+    // Meta does not advertise the token columns, so the screen cannot ask
+    // for them and the ranking read returns no token figures at all. With a
+    // wire-faithful mock the order is decided by requests; a generous mock
+    // would have kept ordering by the unrequested tokens_prompt values.
+    givenApi({
+      fetchAnalyticsMeta: {
+        metrics: [{ name: 'total_usage' }, { name: 'request_count' }, { name: 'tokens_total' }],
+        dimensions: [{ name: 'model' }, { name: 'provider' }, { name: 'api_key_id' }],
+        granularities: [{ name: 'day' }],
+        operators: [],
+      },
+    });
+    givenRowsByDimension(
+      {
+        model: [
+          { model: 'vendor/heavy-tokens', total_usage: 0, request_count: 1, tokens_prompt: 90_000 },
+          { model: 'vendor/many-requests', total_usage: 0, request_count: 99, tokens_prompt: 1 },
+        ],
+      },
+      [{ total_usage: 0, request_count: 100, tokens_total: 10 }]
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Spend by model')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('All $0 · ranked by requests')).toBeTruthy());
+    const modelOrder = textsOf(/vendor\/(heavy-tokens|many-requests)/);
+    expect(modelOrder[0]).toContain('many-requests');
+  });
+});
+
+describe('metric switching and explainers', () => {
+  it('announces the new metric figure and drops the billed/bucket jargon', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenRowsByDimension({}, [
+        { total_usage: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 50 },
+      ]);
+      await renderScreen(<UsageScreen />);
+      await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+      announceSpy.mockClear();
+
+      await fireEvent.press(screen.getByText('Requests'));
+      await waitFor(() => expect(announceSpy).toHaveBeenCalledWith('Requests: 10'));
+      // The explainer caption is hidden from the a11y traversal (the headline
+      // carries it in its label), so it is asserted through that label.
+      expect(
+        screen.getByLabelText(/Every request OpenRouter routed for this account in this range\./)
+      ).toBeTruthy();
+      expect(screen.queryByText(/and billed for/)).toBeNull();
+
+      await fireEvent.press(screen.getByText('Latency'));
+      expect(
+        screen.getByLabelText(
+          /Average time to a result, weighted by requests in each day or hour\. An average, not a total\./
+        )
+      ).toBeTruthy();
+      expect(screen.queryByText(/bucket held/)).toBeNull();
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+});
+
+describe('partial-offline sections', () => {
+  it('shows an offline retry for a paused section even when a sibling has data', async () => {
+    // One query has answered, another is still pending when connectivity
+    // drops. The pending section must say "offline" with a retry instead of
+    // pulsing a skeleton until reconnect — the screen-level offline state
+    // only covers the nothing-loaded case.
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (!body.dimensions) {
+          return {
+            data: {
+              data: [
+                projectRow(
+                  {
+                    date__day: body.timeRange!.start,
+                    total_usage: 5,
+                    request_count: 10,
+                    tokens_prompt: 100,
+                    tokens_completion: 50,
+                  },
+                  body
+                ),
+              ],
+              metadata: { query_time_ms: 1, row_count: 1, truncated: false },
+            },
+          };
+        }
+        if (body.dimensions[0] === 'provider') return new Promise<never>(() => undefined);
+        return emptyResponse();
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+    await act(async () => {});
+
+    onlineManager.setOnline(false);
+    try {
+      await waitFor(() => expect(screen.getByText('You are offline.')).toBeTruthy());
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await act(async () => {});
+  });
+});
+
+describe('the truncation notice', () => {
+  it('omits shorten/split advice at 24H, where no shorter range exists', async () => {
+    useAnalyticsRangeStore.setState({ usageRange: '24h' });
+    givenRowsByDimension(
+      {
+        model: [
+          { model: 'openai/gpt-5', total_usage: 6, request_count: 60, tokens_prompt: 600 },
+          { model: 'anthropic/claude', total_usage: 4, request_count: 40, tokens_prompt: 400 },
+        ],
+      },
+      [{ total_usage: 10, request_count: 100, tokens_prompt: 1_000, tokens_completion: 500 }],
+      { truncatedModel: true }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Results were capped')).toBeTruthy());
+    expect(
+      screen.getByText(/Every total on this screen excludes whatever was cut off/)
+    ).toBeTruthy();
+    expect(screen.queryByText(/Shorten the range or split it/)).toBeNull();
+    expect(screen.queryByText(/Every total above and below/)).toBeNull();
   });
 });

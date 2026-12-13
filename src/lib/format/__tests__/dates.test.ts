@@ -2,8 +2,7 @@
  * Date labels.
  *
  * The device timezone cannot be changed reliably from inside a running
- * process (formatters are built at module load, before any test body runs),
- * so hermeticity comes from pinning the zone at process level instead:
+ * process, so hermeticity comes from pinning the zone at process level instead:
  * every script in `package.json` that runs the suite (`test`, `test:watch`,
  * `test:coverage`, and the dedicated `test:dates-tz` chained into
  * `validate`) launches Jest under `TZ=Pacific/Midway` — a fixed UTC-11,
@@ -26,13 +25,19 @@
  */
 
 import {
+  RANGE_OPTIONS,
   buildTimeRange,
   expiryState,
   formatBucketLabel,
+  formatBucketReadout,
   formatCountdown,
+  fillTimeBuckets,
   formatDayLabel,
+  formatLastUpdated,
   formatPointRangeLabel,
   formatRangeLabel,
+  formatRelative,
+  formatTimestamp,
   granularityToMs,
   nextLimitReset,
   startOfUtcDay,
@@ -134,6 +139,18 @@ describe('formatDayLabel', () => {
     expect(formatDayLabel('2024-03-04', now)).toBe('Mar 4, 2024');
   });
 
+  it('refuses an impossible calendar date instead of rolling it over', () => {
+    // `2026-02-31` leniently parses to Mar 3; labelling that "Today" against
+    // a Mar 3 `now` would fabricate a day the server never reported.
+    expect(formatDayLabel('2026-02-31', new Date('2026-03-03T12:00:00.000Z'))).toBe('—');
+    expect(formatDayLabel('2026-13-01', now)).toBe('—');
+  });
+
+  it('accepts a non-padded calendar date on the same terms as a padded one', () => {
+    expect(formatDayLabel('2026-9-27', now)).toBe('Yesterday');
+    expect(formatDayLabel('2026-9-28', now)).toBe('Today');
+  });
+
   it('renders an unavailable or unparseable date as a dash', () => {
     expect(formatDayLabel('unknown', now)).toBe('—');
     expect(formatDayLabel('not-a-date', now)).toBe('—');
@@ -180,6 +197,12 @@ describe('formatRangeLabel', () => {
     );
     expect(label).toContain('2027');
   });
+
+  it('renders a dash for an invalid bound instead of throwing', () => {
+    const valid = new Date('2026-09-28T00:00:00.000Z');
+    expect(formatRangeLabel(new Date(Number.NaN), valid)).toBe('—');
+    expect(formatRangeLabel(valid, new Date(Number.NaN))).toBe('—');
+  });
 });
 
 describe('formatPointRangeLabel', () => {
@@ -215,6 +238,18 @@ describe('formatPointRangeLabel', () => {
   it('renders a dash for an unusable bound', () => {
     expect(formatPointRangeLabel(Number.NaN, 0)).toBe('—');
     expect(formatPointRangeLabel(0, Number.POSITIVE_INFINITY)).toBe('—');
+  });
+
+  it('labels a week range through the last day of the final week', () => {
+    // A week bucket starting Nov 26 covers through Dec 2; labelling from
+    // bucket starts alone understates the plotted span by six days.
+    const first = Date.parse('2026-09-03T00:00:00.000Z');
+    const last = Date.parse('2026-11-26T00:00:00.000Z');
+    expect(formatPointRangeLabel(first, last, 'week')).toBe('Sep 3 – Dec 2');
+    // A single-week series still names the whole week, not just its start.
+    expect(formatPointRangeLabel(first, first, 'week')).toBe('Sep 3 – Sep 9');
+    // Day buckets are unchanged: the last start *is* the last plotted day.
+    expect(formatPointRangeLabel(first, last, 'day')).toBe('Sep 3 – Nov 26');
   });
 
   it('renders hourly bounds in the local zone and collapses a same-local-day range', () => {
@@ -325,6 +360,25 @@ describe('buildTimeRange', () => {
       expect(Number.isInteger(buckets)).toBe(true);
       expect(buckets).toBe(key === '7d' ? 7 : 30);
     }
+  });
+
+  it('labels the day ranges as the completed days they actually fetch', () => {
+    // 7d/30d end at today's UTC midnight: today's spend is not in the
+    // window, so "Last 7 days" would claim a day that was never queried.
+    expect(buildTimeRange('7d', now).label).toBe('Previous 7 completed days');
+    expect(buildTimeRange('30d', now).label).toBe('Previous 30 completed days');
+    expect(RANGE_OPTIONS.find((o) => o.key === '7d')?.label).toBe('Previous 7 completed days');
+    expect(RANGE_OPTIONS.find((o) => o.key === '30d')?.label).toBe('Previous 30 completed days');
+  });
+
+  it('labels 90d with the span actually queried, 90–96 days by weekday', () => {
+    // The start is floored to the epoch week grid, so the window is wider
+    // than 90 days; the freshness suffix must state the real span.
+    const range = buildTimeRange('90d', now);
+    const spanDays = Math.round((range.end.getTime() - range.start.getTime()) / DAY_MS);
+    expect(spanDays).toBeGreaterThanOrEqual(90);
+    expect(spanDays).toBeLessThanOrEqual(96);
+    expect(range.label).toBe(`Last ${spanDays} days`);
   });
 
   it('keeps the 90d window on the week grid, allowing a partial final week', () => {
@@ -446,5 +500,180 @@ describe('formatCountdown', () => {
     expect(formatCountdown(0)).toBe('now');
     expect(formatCountdown(-1000)).toBe('now');
     expect(formatCountdown(Number.NaN)).toBe('now');
+  });
+});
+
+/**
+ * Round-then-promote boundaries for `formatRelative`, on the native
+ * `Intl.RelativeTimeFormat` engine (the Hermes fallback pins the same
+ * expectations in `dates.relative.test.ts`). Each value sits one second
+ * below a unit boundary, where rounding inside the smaller unit used to
+ * print "60 minutes ago" / "24 hours ago" / "30 days ago".
+ */
+describe('formatRelative boundaries', () => {
+  const now = Date.parse('2026-09-29T12:00:00.000Z');
+
+  it('promotes at the minute/hour, hour/day and day/month boundaries', () => {
+    expect(formatRelative(now - 3599_000, now)).toBe('1 hour ago');
+    expect(formatRelative(now - 86_399_000, now)).toBe('yesterday');
+    expect(formatRelative(now - 2_591_999_000, now)).toBe('last month');
+  });
+
+  it('promotes in the future direction too', () => {
+    expect(formatRelative(now + 3599_000, now)).toBe('in 1 hour');
+    expect(formatRelative(now + 86_399_000, now)).toBe('tomorrow');
+    expect(formatRelative(now + 2_591_999_000, now)).toBe('next month');
+  });
+
+  it('keeps whole units whole just below the promotion point', () => {
+    expect(formatRelative(now - 59 * 60_000, now)).toBe('59 minutes ago');
+    expect(formatRelative(now - 23 * HOUR_MS, now)).toBe('23 hours ago');
+    expect(formatRelative(now - 29 * DAY_MS, now)).toBe('29 days ago');
+  });
+
+  it('promotes to years past twelve months instead of printing 13 months', () => {
+    expect(formatRelative(now - 400 * DAY_MS, now)).toBe('last year');
+    expect(formatRelative(now + 400 * DAY_MS, now)).toBe('next year');
+    expect(formatRelative(now - 800 * DAY_MS, now)).toBe('2 years ago');
+  });
+});
+
+describe('fillTimeBuckets: stray rows before the window', () => {
+  const start = new Date('2026-09-28T00:00:00.000Z');
+  const end = new Date(start.getTime() + 3 * DAY_MS);
+
+  it('drops a row more than one step before the start instead of clamping it into the first bucket', () => {
+    // `bucketKey` clamps any pre-start row to the first bin; without the
+    // one-step guard a stray from an earlier window dumps its full value
+    // onto the first plotted point. `buildTimeSeries` guards upstream, so
+    // this pins the same defence for direct callers.
+    const filled = fillTimeBuckets(start, end, 'day', [
+      { bucketStart: new Date(start.getTime() - 10 * DAY_MS), value: 100 },
+      { bucketStart: start, value: 1 },
+    ]);
+    expect(filled).toHaveLength(3);
+    expect(filled[0]?.value).toBe(1);
+    expect(filled.reduce((sum, b) => sum + b.value, 0)).toBe(1);
+  });
+
+  it('keeps a row exactly one step before the start, and one within a step of it', () => {
+    // Exactly one step before is the boundary the series layer keeps
+    // (`< start - step` skips, equality lands in the first bucket): a week
+    // bucket may legitimately begin before a mid-week start.
+    const atStep = fillTimeBuckets(start, end, 'day', [
+      { bucketStart: new Date(start.getTime() - DAY_MS), value: 5 },
+    ]);
+    expect(atStep[0]?.value).toBe(5);
+    const withinStep = fillTimeBuckets(start, end, 'day', [
+      { bucketStart: new Date(start.getTime() - HOUR_MS), value: 7 },
+    ]);
+    expect(withinStep[0]?.value).toBe(7);
+  });
+
+  it('applies the same one-step guard at week granularity', () => {
+    const weekEnd = new Date(start.getTime() + 2 * 7 * DAY_MS);
+    const filled = fillTimeBuckets(start, weekEnd, 'week', [
+      { bucketStart: new Date(start.getTime() - 8 * DAY_MS), value: 100 },
+      { bucketStart: new Date(start.getTime() - 7 * DAY_MS), value: 5 },
+    ]);
+    expect(filled[0]?.value).toBe(5);
+    expect(filled.reduce((sum, b) => sum + b.value, 0)).toBe(5);
+  });
+});
+
+describe('formatLastUpdated', () => {
+  const now = Date.parse('2026-09-29T12:00:00.000Z');
+
+  it('clamps a future timestamp to now instead of announcing a future update', () => {
+    // Clock skew (or a server clock ahead of the device) must not render
+    // "Updated in 2 hours": the label's tense is always past. The clamp is
+    // here only — `formatRelative` keeps its future direction (pinned above).
+    expect(formatLastUpdated(now + 2 * HOUR_MS, now)).toBe('Updated just now');
+    expect(formatLastUpdated(now + 3599_000, now)).toBe('Updated just now');
+    expect(formatRelative(now + 2 * HOUR_MS, now)).toBe('in 2 hours');
+  });
+
+  it('renders past timestamps as before, and nothing-loaded for an empty one', () => {
+    expect(formatLastUpdated(now - 3599_000, now)).toBe('Updated 1 hour ago');
+    expect(formatLastUpdated(null, now)).toBe('Not loaded yet');
+    expect(formatLastUpdated(0, now)).toBe('Not loaded yet');
+    expect(formatLastUpdated(undefined, now)).toBe('Not loaded yet');
+  });
+});
+
+describe('formatTimestamp', () => {
+  it('omits the year inside the current year and adds it outside', () => {
+    const year = new Date().getFullYear();
+    // Local components, so the rendered month/day are zone-independent.
+    const sameYear = formatTimestamp(new Date(year, 2, 4, 15, 22));
+    expect(sameYear).toContain('Mar 4');
+    expect(sameYear).not.toContain(String(year));
+
+    const nextYear = formatTimestamp(new Date(year + 1, 2, 4, 15, 22));
+    expect(nextYear).toContain('Mar 4');
+    expect(nextYear).toContain(String(year + 1));
+
+    const lastYear = formatTimestamp(new Date(year - 1, 2, 4, 15, 22));
+    expect(lastYear).toContain(String(year - 1));
+  });
+
+  it('renders an unusable value as a dash', () => {
+    expect(formatTimestamp(null)).toBe('—');
+    expect(formatTimestamp(undefined)).toBe('—');
+    expect(formatTimestamp('not-a-date')).toBe('—');
+  });
+});
+
+describe('invalid dates in bucket labels', () => {
+  it('renders a dash instead of throwing RangeError', () => {
+    const invalid = new Date(Number.NaN);
+    expect(formatBucketLabel(invalid, 'hour')).toBe('—');
+    expect(formatBucketLabel(invalid, 'day')).toBe('—');
+    expect(formatBucketLabel(invalid, 'week')).toBe('—');
+    expect(formatBucketReadout(invalid, 'hour')).toBe('—');
+  });
+});
+
+describe('formatBucketReadout', () => {
+  it('distinguishes the two days of a 24h window at the same clock time', () => {
+    // Axis ticks stay time-only for width, but the inspected-bucket readout
+    // must not announce yesterday 3 PM and today 3 PM identically.
+    const yesterday = new Date(2026, 8, 28, 15, 0);
+    const today = new Date(2026, 8, 29, 15, 0);
+    const a = formatBucketReadout(yesterday, 'hour');
+    const b = formatBucketReadout(today, 'hour');
+    expect(formatBucketLabel(yesterday, 'hour')).toBe(formatBucketLabel(today, 'hour'));
+    expect(a).not.toBe(b);
+    expect(a).toContain('Sep 28');
+    expect(b).toContain('Sep 29');
+    // Day/week readouts keep the UTC bucket label.
+    expect(formatBucketReadout(new Date('2026-09-28T00:00:00.000Z'), 'day')).toBe('Sep 28');
+  });
+});
+
+/**
+ * The formatters are constructed lazily, so loading the module must not
+ * construct any `Intl.DateTimeFormat` — on a Hermes device that ICU work
+ * otherwise lands on every cold start. Deleting the constructor makes an
+ * eager module throw at import; a lazy one loads cleanly and the first
+ * formatted call (after the global is restored) still renders.
+ */
+describe('lazy Intl construction', () => {
+  it('loads without Intl.DateTimeFormat present', () => {
+    const intl = Intl as unknown as { DateTimeFormat?: unknown };
+    const original = intl.DateTimeFormat;
+    const holder: { module?: typeof import('../dates') } = {};
+    try {
+      delete intl.DateTimeFormat;
+      jest.isolateModules(() => {
+        holder.module = require('../dates') as typeof import('../dates');
+      });
+    } finally {
+      intl.DateTimeFormat = original;
+    }
+    if (!holder.module) throw new Error('the dates module did not load');
+    expect(holder.module.formatBucketLabel(new Date('2026-09-28T00:00:00.000Z'), 'day')).toBe(
+      'Sep 28'
+    );
   });
 });

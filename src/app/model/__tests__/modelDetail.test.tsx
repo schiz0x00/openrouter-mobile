@@ -16,14 +16,16 @@
  */
 
 import * as Clipboard from 'expo-clipboard';
-import { fireEvent } from '@testing-library/react-native';
+import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
-import { Linking } from 'react-native';
+import { AccessibilityInfo, Linking } from 'react-native';
 import React from 'react';
 
 import ModelDetailScreen from '../[id]';
+import { ApiError } from '../../../lib/api/errors';
 import {
   givenApi,
+  givenApiFailure,
   mockedOpenrouter,
   renderScreen,
   setSearchParams,
@@ -164,14 +166,14 @@ describe('model detail pricing and uptime', () => {
         uptime_last_1d: 87,
       }),
     ]);
-    await waitFor(() => expect(result.getByText(/1.0% up · 30m/)).toBeTruthy());
+    await waitFor(() => expect(result.getByText(/1.0% up · last 30 min/)).toBeTruthy());
     expect(result.queryByText('99% up · 30m')).toBeNull();
   });
 
   it('never renders a double percent, and states uptime with its window', async () => {
     const result = await renderModel();
 
-    await waitFor(() => expect(result.getByText('91.7% up · 30m')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('91.7% up · last 30 min')).toBeTruthy());
     expect(result.queryByText(/%%/)).toBeNull();
   });
 
@@ -431,8 +433,8 @@ describe('pricing overrides and free pricing', () => {
         { prompt: 0.00000008, completion: 0.00000016, min_prompt_tokens: 128000 },
       ])
     );
-    await waitFor(() => expect(result.getByText(/under 128K prompt tokens/)).toBeTruthy());
-    expect(result.queryByText(/under 272K/)).toBeNull();
+    await waitFor(() => expect(result.getByText(/at or below 128K prompt tokens/)).toBeTruthy());
+    expect(result.queryByText(/at or below 272K/)).toBeNull();
   });
 
   it('shows a single Free stat for a zero-priced variant, not three $0 stats', async () => {
@@ -480,6 +482,406 @@ describe('model page deep links (item 4)', () => {
   });
 });
 
+describe('provider variants: half-priced, unpriced, windows, meta', () => {
+  it('sorts a prompt-only endpoint last as Incomplete price, never Cheapest', async () => {
+    const priced = endpoint('Priced Provider', 'priced', 0.00000006, 0.00000024);
+    const half = endpoint('Half Provider', 'half', 0, 0, {
+      pricing: { prompt: 0.00000006, completion: null },
+    });
+    const result = await renderModel(MODEL, [half, priced]);
+
+    await waitFor(() => expect(result.getByText('Incomplete price')).toBeTruthy());
+    expect(result.getAllByText('Cheapest')).toHaveLength(1);
+    expect(result.getByText(/Input \$0\.06 · Output not published/)).toBeTruthy();
+    const texts: string[] = [];
+    const collect = (node: unknown): void => {
+      if (typeof node === 'string') texts.push(node);
+      else if (Array.isArray(node)) node.forEach(collect);
+      else if (node && typeof node === 'object') collect((node as { children?: unknown }).children);
+    };
+    collect(result.toJSON());
+    expect(texts.indexOf('Priced Provider')).toBeLessThan(texts.indexOf('Half Provider'));
+    const summary = result.getByLabelText(/Half Provider, route half/);
+    expect(summary.props.accessibilityLabel).toContain('input $0.06,');
+    // The spoken label must not claim no price was published when the input
+    // fragment that follows announces one: the missing piece is the
+    // *combined* price only.
+    expect(summary.props.accessibilityLabel).toContain('combined price not published');
+    expect(summary.props.accessibilityLabel).not.toContain(', price not published,');
+  });
+
+  it('renders a both-null (-1 sentinel) endpoint as Not priced with no Cheapest', async () => {
+    const unpriced = endpoint('Unpriced Provider', 'unpriced', 0, 0, {
+      pricing: { prompt: '-1', completion: '-1' },
+    });
+    const result = await renderModel(MODEL, [unpriced]);
+
+    await waitFor(() => expect(result.getByText('Not priced')).toBeTruthy());
+    expect(result.getByText('This endpoint publishes no per-token price.')).toBeTruthy();
+    expect(result.queryByText('Cheapest')).toBeNull();
+    const summary = result.getByLabelText(/Unpriced Provider, route unpriced/);
+    expect(summary.props.accessibilityLabel).toContain('price not published');
+    expect(summary.props.accessibilityLabel).not.toContain('combined price not published');
+  });
+
+  it('falls back to the 1-day uptime window, spelled out, and clamps over 100', async () => {
+    const result = await renderModel(MODEL, [
+      endpoint('Daily Only', 'daily', 0.00000006, 0.00000024, {
+        uptime_last_30m: null,
+        uptime_last_1d: 99.1,
+      }),
+      endpoint('Over Hundred', 'over', 0.00000007, 0.00000025, { uptime_last_30m: 150 }),
+    ]);
+
+    await waitFor(() => expect(result.getByText('99.1% up · last day')).toBeTruthy());
+    expect(result.getByText('100.0% up · last 30 min')).toBeTruthy();
+    expect(result.queryByText(/30m$/)).toBeNull();
+    const daily = result.getByLabelText(/Daily Only, route daily/);
+    expect(daily.props.accessibilityLabel).toContain('over the last day');
+    expect(daily.props.accessibilityLabel).not.toContain('up · 1d');
+  });
+
+  it('shows latency, throughput and quantization sighted and spoken', async () => {
+    const result = await renderModel(MODEL, [
+      endpoint('Meta Provider', 'meta', 0.00000006, 0.00000024, {
+        latency_last_30m: 850,
+        throughput_last_30m: 42.5,
+        quantization: 'FP8',
+      }),
+    ]);
+
+    await waitFor(() => expect(result.getByText('850 ms · 43 tok/s · FP8')).toBeTruthy());
+    const summary = result.getByLabelText(/Meta Provider, route meta/);
+    expect(summary.props.accessibilityLabel).toContain('latency 850 ms');
+    expect(summary.props.accessibilityLabel).toContain('throughput 43 tok/s');
+    expect(summary.props.accessibilityLabel).toContain('FP8');
+  });
+
+  it('calls out limited context/output, implicit caching and degraded/offline status', async () => {
+    const result = await renderModel(MODEL, [
+      endpoint('Small Provider', 'small', 0.00000006, 0.00000024, {
+        context_length: 32000,
+        max_completion_tokens: 2048,
+        supports_implicit_caching: true,
+        status: 'degraded',
+      }),
+      endpoint('Down Provider', 'downprov', 0.00000007, 0.00000025, { status: 'offline' }),
+    ]);
+
+    await waitFor(() => expect(result.getByText('Limited to 32K context')).toBeTruthy());
+    expect(result.getByText('Limited to 2.05K output')).toBeTruthy();
+    expect(result.getByText('Implicit caching')).toBeTruthy();
+    expect(result.getByText('Degraded')).toBeTruthy();
+    expect(result.getByText('Offline')).toBeTruthy();
+  });
+
+  it('asserts override direction from effective prices, including same-rate', async () => {
+    const withOverride = (overrides: object[]) =>
+      endpoint('Override Provider', 'override', 0.00000006, 0.00000024, {
+        pricing: { prompt: 0.00000006, completion: 0.00000024, overrides },
+      });
+
+    const higher = await renderModel(MODEL, [
+      withOverride([{ prompt: 0.00000012, completion: 0.00000048, min_prompt_tokens: 128000 }]),
+    ]);
+    await waitFor(() => expect(higher.getByText('Higher rate above 128K tokens')).toBeTruthy());
+    expect(higher.queryByText('Conditional pricing')).toBeNull();
+
+    const lower = await renderModel(MODEL, [
+      withOverride([{ prompt: 0.00000003, completion: 0.00000012, min_prompt_tokens: 128000 }]),
+    ]);
+    await waitFor(() => expect(lower.getByText('Lower rate above 128K tokens')).toBeTruthy());
+
+    const timed = await renderModel(MODEL, [
+      withOverride([{ prompt: 0.00000012, completion: 0.00000048, utc_start: 0, utc_end: 1600 }]),
+    ]);
+    await waitFor(() => expect(timed.getByText('Higher rate at certain times')).toBeTruthy());
+
+    const same = await renderModel(MODEL, [
+      withOverride([{ prompt: 0.00000006, completion: 0.00000024, min_prompt_tokens: 128000 }]),
+    ]);
+    await waitFor(() => expect(same.getByText('Same rate above 128K tokens')).toBeTruthy());
+    expect(same.queryByText(/Higher rate/)).toBeNull();
+  });
+
+  it('captions a cheaper threshold override as lower, and notes a one-sided override', async () => {
+    const cheaper = await renderModel({
+      ...MODEL,
+      pricing: {
+        prompt: 0.00000006,
+        completion: 0.00000024,
+        overrides: [{ prompt: 0.00000008, completion: 0.00000016, min_prompt_tokens: 128000 }],
+      },
+    });
+    await waitFor(() => expect(cheaper.getByText(/a lower rate applies above it/)).toBeTruthy());
+    expect(cheaper.queryByText(/a higher rate applies above it/)).toBeNull();
+
+    const oneSided = await renderModel({
+      ...MODEL,
+      pricing: {
+        prompt: 0.00000006,
+        completion: 0.00000024,
+        overrides: [{ prompt: 0.00000003, completion: null, min_prompt_tokens: 128000 }],
+      },
+    });
+    await waitFor(() => expect(oneSided.getByText('in $0.03 · out at base rate')).toBeTruthy());
+  });
+
+  it('falls back to Unnamed provider for blank names/tags and dedupes params', async () => {
+    const blank = (tag: string) =>
+      endpoint('', tag, 0.00000006, 0.00000024, { provider_name: '  ', name: '' });
+    const result = await renderModel(
+      { ...MODEL, supported_parameters: ['temperature', 'temperature', 'top_p'] },
+      [blank(''), blank('  ')]
+    );
+
+    await waitFor(() => expect(result.getAllByText('Unnamed provider')).toHaveLength(2));
+    expect(result.queryByLabelText(/Copy provider tag/)).toBeNull();
+    expect(result.getAllByText('temperature')).toHaveLength(1);
+  });
+
+  it('singularises Show 1 more provider', async () => {
+    const many = Array.from({ length: 13 }, (_, i) =>
+      endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
+    );
+    const result = await renderModel(MODEL, many);
+
+    await waitFor(() => expect(result.getByText('Show 1 more provider')).toBeTruthy());
+    await fireEvent.press(result.getByText('Show 1 more provider'));
+    await waitFor(() => expect(result.getByText('Provider 13')).toBeTruthy());
+  });
+
+  it('shows a providers freshness line of its own', async () => {
+    const result = await renderModel();
+    await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
+    // Header model freshness + providers-section freshness.
+    expect(result.getAllByLabelText(/Show absolute time/).length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('public 404s are not key-blaming errors', () => {
+  it('renders the not-in-catalog empty state for a model 404', async () => {
+    givenApi({ fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
+    givenApiFailure(
+      'fetchModel',
+      new ApiError({ kind: 'not_found', message: 'model not found for this key' })
+    );
+    setSearchParams({ id: MODEL.id });
+    const result = await renderScreen(<ModelDetailScreen />);
+
+    await waitFor(() => expect(result.getByText('This model is not in the catalog')).toBeTruthy());
+    expect(result.getByText(new RegExp(MODEL.id.replace('/', '\\/')))).toBeTruthy();
+    expect(result.queryByText('Try again')).toBeNull();
+  });
+
+  it('renders the no-providers surface (with link) for an endpoints 404', async () => {
+    givenApi({ fetchModel: MODEL, fetchProviderIcons: [] });
+    givenApiFailure(
+      'fetchModelEndpoints',
+      new ApiError({ kind: 'not_found', message: 'endpoints not found for this key' })
+    );
+    setSearchParams({ id: MODEL.id });
+    const result = await renderScreen(<ModelDetailScreen />);
+
+    await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
+    expect(result.getByText('View this model on openrouter.ai')).toBeTruthy();
+  });
+});
+
+describe('capability rows with present values', () => {
+  const RICH = {
+    ...MODEL,
+    knowledge_cutoff: '2026-02-16',
+    expiration_date: '2999-01-01',
+    architecture: {
+      modality: 'text->text',
+      input_modalities: ['text'],
+      output_modalities: ['text'],
+      tokenizer: 'cl100k',
+      instruct_type: 'chat',
+    },
+    top_provider: { context_length: 128000, max_completion_tokens: 4096, is_moderated: true },
+    reasoning: { mandatory: true, default_effort: 'medium', supported_efforts: ['low', 'high'] },
+  };
+
+  it('renders cutoff, expiration, tokenizer, moderation, reasoning and efforts', async () => {
+    const result = await renderModel(RICH);
+
+    await waitFor(() => expect(result.getByText('Feb 16, 2026')).toBeTruthy());
+    expect(result.getByText('May be removed after Jan 1, 2999')).toBeTruthy();
+    expect(result.queryByText(/Retiring/)).toBeNull();
+    expect(result.getByText('Knowledge cutoff')).toBeTruthy();
+    expect(result.getByText('cl100k')).toBeTruthy();
+    expect(result.getByText('chat')).toBeTruthy();
+    expect(result.getByText('Yes')).toBeTruthy();
+    expect(result.getByText('Always on — cannot be turned off')).toBeTruthy();
+    expect(result.getByText('medium')).toBeTruthy();
+    expect(result.getByText('reasoning:high')).toBeTruthy();
+    expect(result.getByText('reasoning:low')).toBeTruthy();
+  });
+
+  it('renders Moderated No, a passed removal date, and omits garbage dates', async () => {
+    const unmoderated = await renderModel({
+      ...RICH,
+      top_provider: { context_length: 128000, max_completion_tokens: 4096, is_moderated: false },
+    });
+    await waitFor(() => expect(unmoderated.getByText('No')).toBeTruthy());
+
+    const past = await renderModel({ ...RICH, expiration_date: '2000-01-01' });
+    await waitFor(() => expect(past.getByText('Removal date Jan 1, 2000 has passed')).toBeTruthy());
+
+    const garbage = await renderModel({
+      ...RICH,
+      knowledge_cutoff: 'unknown',
+      expiration_date: 'unknown',
+      created: 99999999999999,
+    });
+    await waitFor(() => expect(garbage.getByText('Providers')).toBeTruthy());
+    expect(garbage.queryByText('Knowledge cutoff')).toBeNull();
+    expect(garbage.queryByText(/May be removed/)).toBeNull();
+    expect(garbage.queryByText(/Added/)).toBeNull();
+  });
+});
+
+describe('benchmark parsing guards', () => {
+  it('skips whitespace, non-decimal and out-of-range AA values instead of fabricating 0/100', async () => {
+    const result = await renderModel({
+      ...MODEL,
+      benchmarks: {
+        artificial_analysis: {
+          coding_index: ' ',
+          intelligence_index: 150,
+          math_index: '0x10',
+          agentic_index: '72',
+          mmlu_pro: 'abc',
+        },
+      },
+    });
+
+    await waitFor(() => expect(result.getByText('72/100')).toBeTruthy());
+    expect(result.queryByText('Coding index')).toBeNull();
+    expect(result.queryByText('Intelligence index')).toBeNull();
+    expect(result.queryByText('Math index')).toBeNull();
+    expect(result.queryByText(/150\/100/)).toBeNull();
+    expect(result.queryByText('0/100')).toBeNull();
+  });
+
+  it('maps Design Arena array groups to ELO rows and words overflow as results', async () => {
+    const result = await renderModel({
+      ...MODEL,
+      benchmarks: {
+        design_arena: [
+          { arena: 'website', category: 'web', elo: 1150 },
+          { arena: 'poster', elo: '1200' },
+        ],
+      },
+    });
+
+    await waitFor(() => expect(result.getByText('Design Arena · website ELO')).toBeTruthy());
+    expect(result.getByText('1,150')).toBeTruthy();
+    expect(result.getByText('Design Arena · poster ELO')).toBeTruthy();
+    expect(result.getByText('1,200')).toBeTruthy();
+
+    const overflow = await renderModel({
+      ...MODEL,
+      benchmarks: {
+        artificial_analysis: Object.fromEntries(
+          Array.from({ length: 13 }, (_, i) => [`index_${i}`, 50 - i])
+        ),
+      },
+    });
+    await waitFor(() => expect(overflow.getByText(/1 further result not shown/)).toBeTruthy());
+    expect(overflow.queryByText(/further indices/)).toBeNull();
+  });
+});
+
+describe('copy failure and timer paths', () => {
+  it('announces failure and never swaps to Copied when the write resolves false', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      mockedClipboard.setStringAsync.mockResolvedValueOnce(false);
+      const result = await renderModel();
+      await fireEvent.press(result.getByLabelText(`Copy model ID ${MODEL.id}`));
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith('Copy failed — the clipboard refused the copy')
+      );
+      expect(result.queryByText('Copied')).toBeNull();
+    } finally {
+      spy.mockRestore();
+      mockedClipboard.setStringAsync.mockResolvedValue(true);
+    }
+  });
+
+  it('announces failure and never swaps to Copied when the write rejects', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      mockedClipboard.setStringAsync.mockRejectedValueOnce(new Error('denied'));
+      const result = await renderModel();
+      await fireEvent.press(result.getByLabelText(`Copy model ID ${MODEL.id}`));
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith('Copy failed — the clipboard refused the copy')
+      );
+      expect(result.queryByText('Copied')).toBeNull();
+    } finally {
+      spy.mockRestore();
+      mockedClipboard.setStringAsync.mockResolvedValue(true);
+    }
+  });
+
+  it('clears the Copied swap after 2s with exactly one clipboard write', async () => {
+    const result = await renderModel();
+    mockedClipboard.setStringAsync.mockClear();
+    jest.useFakeTimers();
+    try {
+      await fireEvent.press(result.getByLabelText(`Copy model ID ${MODEL.id}`));
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(result.getByText('Copied')).toBeTruthy();
+      await act(async () => {
+        jest.advanceTimersByTime(2001);
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(result.queryByText('Copied')).toBeNull();
+      expect(result.getByText(MODEL.id)).toBeTruthy();
+      expect(mockedClipboard.setStringAsync).toHaveBeenCalledTimes(1);
+      expect(mockedClipboard.setStringAsync).toHaveBeenCalledWith(MODEL.id);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('deep-linked model id validation and decoding', () => {
+  it('decodes a still-encoded id once before fetching', async () => {
+    givenApi({ fetchModel: MODEL, fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
+    setSearchParams({ id: 'amazon%2Fnova-lite-1.0' });
+    const result = await renderScreen(<ModelDetailScreen />);
+    await waitFor(() => expect(result.getByText('Providers')).toBeTruthy());
+
+    const fetchModel = mockedOpenrouter.fetchModel as unknown as jest.Mock;
+    const args = fetchModel.mock.calls.map((call) => call[0]);
+    expect(args).toContain('amazon/nova-lite-1.0');
+    expect(args).not.toContain('amazon%2Fnova-lite-1.0');
+  });
+
+  it('rejects a malformed id generically: no fetch with it, no raw echo', async () => {
+    givenApi({ fetchModel: MODEL, fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
+    setSearchParams({ id: 'bad id\twith control' });
+    const result = await renderScreen(<ModelDetailScreen />);
+
+    await waitFor(() => expect(result.getByText('This model is not in the catalog')).toBeTruthy());
+    expect(result.queryByText(/bad id/)).toBeNull();
+    const fetchModel = mockedOpenrouter.fetchModel as unknown as jest.Mock;
+    expect(fetchModel.mock.calls.map((call) => call[0])).not.toContain('bad id\twith control');
+    expect(result.queryByText('Try again')).toBeNull();
+  });
+});
+
 describe('offline first load', () => {
   it('shows the offline error instead of a skeleton when the read is paused', async () => {
     givenApi({ fetchModel: MODEL, fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
@@ -489,6 +891,10 @@ describe('offline first load', () => {
       const result = await renderScreen(<ModelDetailScreen />);
       await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
       expect(result.queryAllByLabelText('Loading')).toHaveLength(0);
+      // A paused (offline) refetch is not fetching, but it is still pending:
+      // the retry must read as busy/disabled rather than a live no-op tap.
+      const retry = result.getByLabelText('Try again');
+      expect(retry.props.accessibilityState).toMatchObject({ disabled: true, busy: true });
     } finally {
       onlineManager.setOnline(true);
     }

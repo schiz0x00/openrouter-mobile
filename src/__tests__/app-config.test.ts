@@ -44,3 +44,16 @@ test('does not block DETECT_SCREEN_CAPTURE', () => {
 test('blockedPermissions has no duplicates', () => {
   expect(new Set(blockedPermissions).size).toBe(blockedPermissions.length);
 });
+
+// The custom scheme is bundle-scoped (`ai.openrouter.mobile`, the same string
+// as the bundle/package ids), not the bare brand name — any app could claim
+// `openrouter://`, and iOS hands a contested scheme to one claimant with no
+// chooser. A bundle-scoped string only lowers the collision odds; it does
+// not prove ownership (any string scheme remains claimable). The durable
+// fix is universal links on a controlled domain; until that exists this pin
+// keeps the weak-but-free pre-release rename from quietly reverting.
+test('deep-link scheme is the bundle-scoped id, not the bare brand name', () => {
+  expect(appConfig.expo.scheme).toBe('ai.openrouter.mobile');
+  expect(appConfig.expo.scheme).toBe(appConfig.expo.ios.bundleIdentifier);
+  expect(appConfig.expo.scheme).toBe(appConfig.expo.android.package);
+});

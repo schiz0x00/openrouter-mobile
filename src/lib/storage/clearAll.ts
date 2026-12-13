@@ -123,6 +123,54 @@ export interface QueryCacheLike {
  */
 let wipeGeneration = 0;
 
+/**
+ * A listener invoked synchronously with the new generation the moment a wipe
+ * claims it — before `clearAllLocalData` awaits anything. Synchrony is the
+ * contract: `budgetWriteGuard` in `hooks/queries.ts` aborts its pinned-secret
+ * write signal from this callback, and the abort has to land before the API
+ * client's retry loop can fire another attempt (it checks the signal before
+ * every attempt and rejects its backoff sleep the moment it fires). A
+ * deferred notification would reopen exactly the retry-after-wipe window the
+ * guard exists to close, which is why this replaces the guard's old 50ms poll
+ * of the counter rather than merely supplementing it.
+ */
+export type WipeGenerationListener = (generation: number) => void;
+
+const wipeGenerationListeners = new Set<WipeGenerationListener>();
+
+/**
+ * Subscribes to wipe-generation bumps. Returns an idempotent unsubscribe.
+ * The listener is *not* called with the current generation on subscribe —
+ * capture `currentWipeGeneration()` for that, as the existing guards do.
+ */
+export function subscribeWipeGeneration(listener: WipeGenerationListener): () => void {
+  wipeGenerationListeners.add(listener);
+  let subscribed = true;
+  return () => {
+    if (!subscribed) return;
+    subscribed = false;
+    wipeGenerationListeners.delete(listener);
+  };
+}
+
+/**
+ * Notifies subscribers of the generation that was just claimed. A snapshot is
+ * iterated (and membership re-checked) so a listener may safely unsubscribe
+ * itself or another listener mid-notification, and a throwing listener can
+ * neither abort the wipe nor starve the remaining listeners — the wipe is a
+ * compliance action and must complete regardless of its observers.
+ */
+function notifyWipeGenerationChanged(generation: number): void {
+  for (const listener of [...wipeGenerationListeners]) {
+    if (!wipeGenerationListeners.has(listener)) continue;
+    try {
+      listener(generation);
+    } catch {
+      // Observation only; never let an observer break the wipe.
+    }
+  }
+}
+
 /** The current wipe generation. Capture in a mutation's `onMutate`. */
 export function currentWipeGeneration(): number {
   return wipeGeneration;
@@ -211,7 +259,10 @@ export async function clearAllLocalData(
 
   // 0a. Claim the wipe generation before anything settles: a mutation
   // handler that fires from this line on can tell it has been superseded.
+  // Subscribers are notified synchronously, still before the first await, so
+  // an in-flight pinned-secret write is aborted before any retry can fire.
   wipeGeneration += 1;
+  notifyWipeGenerationChanged(wipeGeneration);
 
   // 0. Inventory AsyncStorage *before* anything is deleted.
   //
@@ -239,11 +290,11 @@ export async function clearAllLocalData(
   try {
     keychainCleared = await clearCredential();
     if (!keychainCleared) {
-      errors.push('The keychain refused the delete. The key may still be on this device.');
+      errors.push('The secure store refused the delete. The key may still be on this device.');
     }
   } catch (err) {
     keychainCleared = false;
-    errors.push(describe('Could not reach the keychain', err));
+    errors.push(describe('Could not reach the secure store', err));
   }
 
   // 2b. Let in-flight mutations settle before the cache goes. The credential
@@ -371,8 +422,17 @@ async function removeAppStorage(errors: string[], baseline: Set<string>): Promis
   return [...removed].sort();
 }
 
-/** A failure the user can act on, with the underlying reason kept for a log. */
+/**
+ * A failure the user can act on, as one complete sentence.
+ *
+ * The underlying reason is deliberately *not* included: `errors` is rendered
+ * verbatim in Settings, and native failures from AsyncStorage / expo-file-
+ * system / expo-image / the secure store carry developer-facing messages —
+ * file URIs, internal paths, or `[object Object]` for a non-Error rejection.
+ * The specific "what failed" prefix is the actionable part; the reason would
+ * only embarrass the sentence it was appended to.
+ */
 function describe(what: string, err: unknown): string {
-  const reason = err instanceof Error ? err.message : String(err);
-  return `${what}: ${reason}`;
+  void err;
+  return what.endsWith('.') ? what : `${what}.`;
 }

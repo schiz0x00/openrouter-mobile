@@ -2,7 +2,7 @@
   "expo": {
     "name": "OpenRouter Mobile",
     "slug": "openrouter-mobile",
-    "scheme": "openrouter",
+    "scheme": "ai.openrouter.mobile",
     "version": "1.0.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
@@ -11,7 +11,7 @@
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#03080A"
+      "backgroundColor": "#FCFCFE"
     },
     "ios": {
       "supportsTablet": true,
@@ -52,10 +52,11 @@
       ],
       "expo-web-browser",
       "./plugins/withPrivacyManifest",
+      "./plugins/withClipboardSensitive",
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#03080A",
+          "backgroundColor": "#FCFCFE",
           "image": "./assets/splash-icon.png",
           "imageWidth": 96,
           "dark": {

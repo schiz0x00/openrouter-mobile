@@ -62,18 +62,22 @@ export function Surface({
           borderRadius,
           padding,
         },
-        // An elevated surface separates with the elevated outline (the
-        // strong border on the lifted fill — in dark, where shadow is a
-        // no-op, this is the separation) plus its elevation level; a base
-        // surface keeps the plain border. Dark elevation is all zeros, so
-        // spreading it costs nothing there.
+        // Elevated separates with the elevated outline plus the elevated
+        // shadow; base separates with the plain border plus the card shadow
+        // (in light, where white cards on the near-white ground would
+        // otherwise read as a hairline alone). Dark elevation is all zeros,
+        // so spreading it costs nothing there.
         shouldBorder
           ? {
               borderWidth: theme.hairline,
               borderColor: level === 'elevated' ? theme.colors.borderElevated : theme.colors.border,
             }
           : null,
-        level === 'elevated' ? theme.elevation.elevated : null,
+        level === 'elevated'
+          ? theme.elevation.elevated
+          : level === 'base'
+            ? theme.elevation.card
+            : null,
         style,
       ]}
     >

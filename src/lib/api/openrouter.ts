@@ -69,6 +69,7 @@ import {
   type Credits,
   creditsSchema,
   deleteBudgetResponseSchema,
+  deleteByokResponseSchema,
   deleteGuardrailResponseSchema,
   deleteKeyResponseSchema,
   type FrontendProvider,
@@ -285,17 +286,44 @@ export async function fetchModelEndpoints(
   return res.data.endpoints ?? [];
 }
 
-/** Model ids are `author/slug`; the author segment may carry a colon variant. */
-function encodeModelId(modelId: string): string {
-  const parts = modelId.split('/');
-  for (const part of parts) {
-    // Reject empty/dot segments: `..` would traverse out of /model (WHATWG
-    // parsers treat %2E%2E as a dot segment too, so escaping does not help).
-    if (part === '' || part === '.' || part === '..') {
-      throw new ApiError({ kind: 'bad_request', message: 'That model id is not valid.' });
-    }
+/**
+ * Whether a model id (or a provider routing tag, which has the same
+ * `author/slug`-plus-dots shape) is safe to fetch with, echo, copy, and build
+ * URLs from: a bounded plain identifier — never whitespace/control/BiDi/
+ * backslash/`%`/`#`/`?`, and no empty or dot segments. This is the one shared
+ * validity check: `encodeModelId` (hence `fetchModel`/`fetchModelEndpoints`)
+ * enforces it before any request is built, and the model screen's decode and
+ * provider-tag sanitising, plus `modelPageUrl` in `capabilities.ts`, are
+ * expected to agree with it rather than re-derive their own notion of a safe
+ * id. A rejected id here never reaches a query key, a clipboard write, or an
+ * echoed error string.
+ */
+export function isSafeIdentifier(value: string): boolean {
+  if (!value || value.length > 256) return false;
+  if (/[\s\u0000-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\\%#?]/.test(value))
+    return false;
+  return value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+/**
+ * Encodes a model id segment-wise for a path: ids are `author/slug`, the
+ * author segment may carry a colon variant, and each segment is escaped on
+ * its own so the `/` separators survive. Validity is {@link isSafeIdentifier}
+ * — the same check the decode, fetch, page-URL and provider-tag paths share —
+ * so an id one surface accepts is accepted by every other. Rejecting
+ * empty/dot segments matters beyond tidiness: `..` would traverse out of
+ * `/model` (WHATWG parsers treat `%2E%2E` as a dot segment too, so escaping
+ * would not have helped), and `%` itself is refused rather than decoded a
+ * second time into a traversal.
+ */
+export function encodeModelId(modelId: string): string {
+  if (!isSafeIdentifier(modelId)) {
+    throw new ApiError({ kind: 'bad_request', message: 'That model id is not valid.' });
   }
-  return parts.map((part) => encodeURIComponent(part)).join('/');
+  return modelId
+    .split('/')
+    .map((part) => encodeURIComponent(part))
+    .join('/');
 }
 
 /* ------------------------------------------------------------ generation -- */
@@ -352,45 +380,39 @@ export async function fetchApiKeys(
 }
 
 /**
- * Every API key on the account, walking `offset` to an empty page (deduped
- * by hash, no-progress guarded). Picker-scoped for guardrail assignment:
- * `/keys` reports no total and takes no limit, so an empty page is the only
- * honest terminator. Throws on no-progress/runaway so a first page is never
- * presented as the whole roster.
+ * Every API key on the account, walking `offset` to an empty or short page
+ * (deduped by hash, no-progress guarded). Picker-scoped for guardrail
+ * assignment: `/keys` reports no total and takes no limit, so the server
+ * chooses the page size and an empty/short page is the honest terminator.
+ * Pages after the first are speculated four-wide (see `collectAllPages`),
+ * and one terminator fetch past the 100th data page is allowed, so a roster
+ * of exactly 100 pages is complete rather than an overflow. Throws on
+ * no-progress/runaway so a first page is never presented as the whole roster.
  */
 export async function fetchAllApiKeys(signal?: AbortSignal): Promise<ApiKey[]> {
-  const MAX_PAGES = 100;
-  const data: ApiKey[] = [];
-  const seen = new Set<string>();
-  let offset = 0;
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const res = await fetchApiKeys({ offset, includeDisabled: true }, signal);
-    if (res.length === 0) break;
-    let added = 0;
-    for (const row of res) {
-      const identity = row.hash ?? `__nohash_${offset + added}`;
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-      data.push(row);
-      added += 1;
-    }
-    offset += res.length;
-    if (added === 0) {
-      throw new ApiError({
-        kind: 'server',
-        message: 'The key list did not page consistently, so every key could not be read.',
-        remedy: 'Try again.',
-      });
-    }
-    if (page === MAX_PAGES - 1) {
-      throw new ApiError({
-        kind: 'server',
-        message: 'The key list has more entries than one read can page through.',
-        remedy: 'Try again.',
-      });
-    }
-  }
-  return data;
+  const res = await collectAllPages<ApiKey>({
+    // No `limit` on this route: the page size is whatever the server sends,
+    // observed from page one. `0` marks "unknown" — the collector steps by
+    // the observed size instead of a requested one.
+    pageSize: 0,
+    maxPages: 100,
+    speculateWithoutTotal: true,
+    // Hashless rows are page-relative: the same row repeated by a server
+    // that ignores `offset` lands at the same within-page index with the
+    // same content, so it dedupes to a prompt no-progress rejection instead
+    // of minting fresh identities until the page bound. Distinct hashless
+    // rows keep distinct content, so they are not collapsed with each other.
+    identityOf: (row, indexInPage) =>
+      row.hash ??
+      `__nohash_${indexInPage}:${row.name ?? ''}|${row.label ?? ''}|${row.created_at ?? ''}|${row.creator_user_id ?? ''}`,
+    fetchPage: async (offset) => ({
+      data: await fetchApiKeys({ offset, includeDisabled: true }, signal),
+      totalCount: null,
+    }),
+    noProgressMessage: 'The key list did not page consistently, so every key could not be read.',
+    overflowMessage: 'The key list has more entries than one read can page through.',
+  });
+  return res.data;
 }
 
 /**
@@ -625,6 +647,23 @@ export async function fetchZdrEndpoints(signal?: AbortSignal): Promise<ZdrEndpoi
 }
 
 /**
+ * A server total is only usable as a walk target when it is a non-negative
+ * integer. The numeric schema admits any finite number, so a negative or
+ * fractional `total_count` would otherwise make `data.length >= total`
+ * trivially true on page one and declare a truncated roster complete;
+ * anything unusable degrades to "unknown total" (`null`) and the walk
+ * terminates on page shape (empty/short) instead.
+ */
+function sanitizeTotalCount(value: number | null | undefined): number | null {
+  return typeof value === 'number' &&
+    Number.isFinite(value) &&
+    Number.isInteger(value) &&
+    value >= 0
+    ? value
+    : null;
+}
+
+/**
  * `GET /api/v1/organization/members` — **Management key required.**
  *
  * Returns `{ data, totalCount }` (`totalCount` null when the route does not
@@ -644,51 +683,123 @@ export async function fetchOrganizationMembers(
     },
     organizationMemberListSchema
   );
-  return { data: res.data, totalCount: res.total_count };
+  return { data: res.data, totalCount: sanitizeTotalCount(res.total_count) };
 }
 
-/** Bounded-parallel page collector: speculates offsets from a full first page's totalCount (batches of 4), falling back to the sequential walk on any anomaly. */
+/**
+ * Bounded-parallel page collector.
+ *
+ * Three walks share the honesty rules that a truncated or duplicated roster
+ * must never be declared complete:
+ *
+ *  - **Known total.** Speculates the remaining offsets four-wide, then
+ *    requires the deduped rows to number *exactly* the server total (and the
+ *    raw rows fetched to number exactly it too). Fewer means a page repeated
+ *    or vanished; more means duplicates under a stale/shrinking total. Either
+ *    way the sequential walk re-reads and rejects rather than returning a
+ *    miscounted roster. A negative or fractional total is sanitised to
+ *    "unknown" before any of this, so it cannot make the first page pass.
+ *  - **Unknown total, sequential.** Stepping is by *rows received*, and with
+ *    no total a page shorter than the full pages before it (or an empty
+ *    page) terminates. The first page sets the observed page size, so a
+ *    server capping pages below the requested `limit` does not end the walk
+ *    after page one. With a total, short pages do not terminate: the walk
+ *    continues by offset until the total is met exactly (or an empty page /
+ *    overshoot rejects it).
+ *  - **Unknown total, speculated** (`speculateWithoutTotal`, for routes with
+ *    no `limit` at all such as `/keys`). After page one the observed page
+ *    size steps offsets four-wide; an empty or short page ends the walk and
+ *    anything fetched past it in the same batch is ignored. One terminator
+ *    fetch is allowed past the `maxPages`-th data page, so a roster of
+ *    exactly `maxPages` pages (followed by an empty page) is complete, not
+ *    an overflow. Any anomaly falls back to the sequential walk, which
+ *    rejects a repeated page as no-progress instead of inflating the roster.
+ *
+ * `identityOf` receives the row's index *within its page*. Content-based
+ * identities (assignments, id-less members, hash-less keys) therefore see
+ * the same value for the same row when a server ignoring `offset` repeats
+ * page one, and dedupe fires; position-only identities minted from a running
+ * global offset never would.
+ */
 async function collectAllPages<T>(opts: {
+  /** Requested page size, or `0` when the route takes no `limit` and the server chooses. */
   pageSize: number;
   maxPages: number;
-  identityOf: (row: T, fallbackIndex: number) => string;
+  identityOf: (row: T, indexInPage: number) => string;
   fetchPage: (offset: number) => Promise<{ data: T[]; totalCount: number | null }>;
+  /** Speculate four-wide even without a server total (stepping by the observed page size). */
+  speculateWithoutTotal?: boolean;
   noProgressMessage: string;
   overflowMessage: string;
 }): Promise<{ data: T[]; totalCount: number | null }> {
-  const { pageSize, maxPages, identityOf, fetchPage } = opts;
+  const { pageSize, maxPages, identityOf } = opts;
   const noProgress = () =>
     new ApiError({ kind: 'server', message: opts.noProgressMessage, remedy: 'Try again.' });
   const overflow = () =>
     new ApiError({ kind: 'server', message: opts.overflowMessage, remedy: 'Try again.' });
 
-  const sequentialFrom = async (first?: {
-    data: T[];
-    totalCount: number | null;
-  }): Promise<{ data: T[]; totalCount: number | null }> => {
+  type Page = { data: T[]; totalCount: number | null };
+  const fetchAnchoredPage = async (offset: number): Promise<Page> => {
+    const res = await opts.fetchPage(offset);
+    return { data: res.data, totalCount: sanitizeTotalCount(res.totalCount) };
+  };
+  const dedupeInto = (page: Page, data: T[], seen: Set<string>): number => {
+    let added = 0;
+    page.data.forEach((row, indexInPage) => {
+      const identity = identityOf(row, indexInPage);
+      if (seen.has(identity)) return;
+      seen.add(identity);
+      data.push(row);
+      added += 1;
+    });
+    return added;
+  };
+
+  const sequentialFrom = async (first?: Page): Promise<Page> => {
     const data: T[] = [];
     const seen = new Set<string>();
     let totalCount: number | null = null;
+    let offset = 0;
+    let observedPageSize: number | null = null;
     let complete = false;
-    let pendingFirst = first;
-    for (let page = 0; page < maxPages; page++) {
-      const res = pendingFirst ?? (await fetchPage(data.length));
+    let pendingFirst: Page | undefined = first
+      ? { data: first.data, totalCount: sanitizeTotalCount(first.totalCount) }
+      : undefined;
+    // `page === maxPages` is the terminator-only iteration: exactly
+    // `maxPages` data pages may still prove complete with one empty fetch,
+    // while a further data page there is a genuine overflow.
+    for (let page = 0; page <= maxPages && !complete; page++) {
+      const res = pendingFirst ?? (await fetchAnchoredPage(offset));
       pendingFirst = undefined;
-      totalCount = res.totalCount;
-      let added = 0;
-      for (const row of res.data) {
-        const identity = identityOf(row, data.length);
-        if (seen.has(identity)) continue;
-        seen.add(identity);
-        data.push(row);
-        added += 1;
-      }
-      if (res.data.length > 0 && added === 0) throw noProgress();
+      if (res.totalCount !== null) totalCount = res.totalCount;
       if (res.data.length === 0) {
+        // An empty page before the server total is met is a truncated
+        // roster, not a terminator — declaring it complete would present a
+        // partial list as the whole one.
+        if (totalCount !== null && data.length !== totalCount) throw noProgress();
         complete = true;
         break;
       }
-      if (totalCount !== null ? data.length >= totalCount : res.data.length < pageSize) {
+      const added = dedupeInto(res, data, seen);
+      if (added === 0) throw noProgress();
+      offset += res.data.length;
+      const previousObserved = observedPageSize;
+      if (previousObserved === null || res.data.length > previousObserved) {
+        observedPageSize = res.data.length;
+      }
+      if (page === maxPages) throw overflow();
+      if (totalCount !== null) {
+        if (data.length > totalCount) throw noProgress();
+        if (data.length === totalCount) {
+          complete = true;
+          break;
+        }
+        continue;
+      }
+      // No total to aim at: a page short against the full pages before it is
+      // the last one. The first page only *sets* the observed size, so a
+      // server capping below the requested limit keeps paging by offset.
+      if (previousObserved !== null && res.data.length < previousObserved) {
         complete = true;
         break;
       }
@@ -697,50 +808,100 @@ async function collectAllPages<T>(opts: {
     return { data, totalCount };
   };
 
-  const first = await fetchPage(0);
-  // Only speculate when the server proved it honours `limit` (full page) and reported a total.
-  if (first.totalCount === null || first.data.length < pageSize) {
+  const first = await fetchAnchoredPage(0);
+
+  // No server total: speculate by observed page size only where the caller
+  // opted in (routes with no `limit`); otherwise walk sequentially, which
+  // now tracks the observed size and so survives a capped page size.
+  if (first.totalCount === null) {
+    if (!opts.speculateWithoutTotal || first.data.length === 0) {
+      return sequentialFrom(first);
+    }
+    const data: T[] = [];
+    const seen = new Set<string>();
+    dedupeInto(first, data, seen);
+    const observed = first.data.length;
+    let dataPages = 1;
+    let nextOffset = observed;
+    for (;;) {
+      if (dataPages >= maxPages) {
+        const terminator = await fetchAnchoredPage(nextOffset);
+        if (terminator.data.length === 0) return { data, totalCount: null };
+        const probe: T[] = [];
+        const probeSeen = new Set(seen);
+        if (dedupeInto(terminator, probe, probeSeen) === 0) return sequentialFrom();
+        throw overflow();
+      }
+      const batchCount = Math.min(4, maxPages - dataPages);
+      const batchOffsets = Array.from({ length: batchCount }, (_, i) => nextOffset + i * observed);
+      const results = await Promise.all(batchOffsets.map((offset) => fetchAnchoredPage(offset)));
+      let terminated = false;
+      for (const res of results) {
+        if (res.totalCount !== null) return sequentialFrom();
+        if (res.data.length === 0) {
+          terminated = true;
+          break;
+        }
+        if (res.data.length > observed) return sequentialFrom();
+        if (dedupeInto(res, data, seen) === 0) return sequentialFrom();
+        dataPages += 1;
+        nextOffset += res.data.length;
+        if (res.data.length < observed) {
+          terminated = true;
+          break;
+        }
+      }
+      if (terminated) return { data, totalCount: null };
+    }
+  }
+
+  // Known total. Only speculate when the server proved it honours `limit`
+  // (a full first page); a short first page goes sequential, where the
+  // total (not the page shape) decides completion.
+  if (first.data.length < pageSize) {
     return sequentialFrom(first);
   }
-  const total = first.totalCount;
+  // Non-null: the no-total branch above returns on every path.
+  const total = first.totalCount!;
   const pageCount = Math.ceil(total / pageSize);
   if (pageCount > maxPages) throw overflow();
   if (pageCount <= 1) return sequentialFrom(first);
-  const pages: { data: T[]; totalCount: number | null }[] = [first];
+  const pages: Page[] = [first];
   const offsets: number[] = [];
   for (let i = 1; i < pageCount; i++) offsets.push(i * pageSize);
   for (let start = 0; start < offsets.length; start += 4) {
     const batch = offsets.slice(start, start + 4);
-    const results = await Promise.all(batch.map((offset) => fetchPage(offset)));
+    const results = await Promise.all(batch.map((offset) => fetchAnchoredPage(offset)));
     for (const res of results) pages.push(res);
   }
   let anomaly = false;
+  let rawRows = 0;
   for (let i = 0; i < pages.length; i++) {
     const pg = pages[i]!;
+    rawRows += pg.data.length;
     if (pg.totalCount !== total) anomaly = true;
     if (i < pages.length - 1 && pg.data.length !== pageSize) anomaly = true;
   }
-  if (anomaly) return sequentialFrom();
+  if (anomaly || rawRows !== total) return sequentialFrom();
   const data: T[] = [];
   const seen = new Set<string>();
-  for (const pg of pages) {
-    for (const row of pg.data) {
-      const identity = identityOf(row, data.length);
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-      data.push(row);
-    }
-  }
-  if (data.length < total) return sequentialFrom();
+  for (const pg of pages) dedupeInto(pg, data, seen);
+  // Exactly the total, never "at least": more deduped rows than the total
+  // (duplicates under a stale total) is as much an anomaly as fewer.
+  if (data.length !== total) return sequentialFrom();
   return { data, totalCount: total };
 }
 
 /**
  * Every organization member, paging to completion (deduped by member id).
  * Used picker-scoped by the guardrail assignment picker, where a first-page
- * cut would silently make members beyond page one unassignable. Terminates
- * at `totalCount` or a short page; throws on no-progress / runaway paging so
- * callers surface a load failure instead of presenting page one as complete.
+ * cut would silently make members beyond page one unassignable. Id-less rows
+ * dedupe on content (email/name/role at their within-page index) rather than
+ * a running position, so a server repeating page one cannot mint a fresh
+ * identity per row and walk past the no-progress guard as a "complete"
+ * duplicated roster. Terminates at `totalCount` or a short/empty page;
+ * throws on no-progress / runaway paging so callers surface a load failure
+ * instead of presenting page one as complete.
  */
 export async function fetchAllOrganizationMembers(
   signal?: AbortSignal
@@ -748,7 +909,9 @@ export async function fetchAllOrganizationMembers(
   return collectAllPages<OrganizationMember>({
     pageSize: 100,
     maxPages: 100,
-    identityOf: (row, i) => row.id ?? `__noid_${i}`,
+    identityOf: (row, indexInPage) =>
+      row.id ??
+      `__noid_${indexInPage}:${(row.email ?? '').toLowerCase()}|${row.first_name ?? ''}|${row.last_name ?? ''}|${row.role ?? ''}`,
     fetchPage: (offset) => fetchOrganizationMembers({ offset, limit: 100 }, signal),
     noProgressMessage:
       'The member list did not page consistently, so the full roster is unavailable.',
@@ -781,7 +944,7 @@ export async function fetchByokCredentials(
     },
     byokCredentialListSchema
   );
-  return { data: res.data ?? [], totalCount: res.total_count };
+  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
 }
 
 export interface CreateByokInput {
@@ -853,9 +1016,33 @@ export async function updateByokCredential(
   return res.data;
 }
 
-/** Soft-deletes and wipes the key material. Irreversible. */
+/**
+ * `DELETE /api/v1/byok/{id}` — **Management key required.** Soft-deletes and
+ * wipes the key material. Irreversible.
+ *
+ * Asserted *positively* like the key/budget/guardrail deletes: the route's
+ * documented success is `200 { "deleted": true }` (`DeleteBYOKKeyResponse`,
+ * `deleted` required and constrained to `true`), and only that shape counts
+ * as a confirmed deletion. A bare 2xx — a 204 with no body, an empty object,
+ * a refusal-shaped body — must not be reported as a successful irreversible
+ * deletion and close the sheet as "deleted" before the refetch brings the
+ * row back. Validated through `deleteByokResponseSchema`, exactly like its
+ * key/budget/guardrail siblings.
+ */
 export async function deleteByokCredential(id: string, signal?: AbortSignal): Promise<void> {
-  await request({ method: 'DELETE', path: `/byok/${encodeURIComponent(id)}`, signal });
+  const res = await request({
+    method: 'DELETE',
+    path: `/byok/${encodeURIComponent(id)}`,
+    signal,
+  });
+  const parsed = deleteByokResponseSchema.safeParse(res);
+  if (!parsed.success || parsed.data.deleted !== true) {
+    throw new ApiError({
+      kind: 'bad_request',
+      message: 'OpenRouter did not confirm that the BYOK credential was deleted.',
+      remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/integrations.',
+    });
+  }
 }
 
 /* ------------------------------------------------------------ workspaces -- */
@@ -879,7 +1066,7 @@ export async function fetchWorkspaces(
     { path: '/workspaces', query: { offset: query.offset, limit: query.limit }, signal: sig },
     workspaceListSchema
   );
-  return { data: res.data ?? [], totalCount: res.total_count };
+  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
 }
 
 /**
@@ -1002,7 +1189,7 @@ export async function fetchGuardrails(
     },
     guardrailListSchema
   );
-  return { data: res.data ?? [], totalCount: res.total_count };
+  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
 }
 
 /** `GET /api/v1/guardrails/{id}` — **Management key required.** */
@@ -1201,7 +1388,7 @@ export async function fetchAllKeyAssignments(
         signal,
       },
       keyAssignmentListSchema
-    ).then((res) => ({ data: res.data ?? [], totalCount: res.total_count }));
+    ).then((res) => ({ data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) }));
   if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
   return collectAssignmentPages(
     params.limit ?? ASSIGNMENT_PAGE_SIZE,
@@ -1226,7 +1413,7 @@ export async function fetchAllMemberAssignments(
         signal,
       },
       memberAssignmentListSchema
-    ).then((res) => ({ data: res.data ?? [], totalCount: res.total_count }));
+    ).then((res) => ({ data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) }));
   if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
   return collectAssignmentPages(
     params.limit ?? ASSIGNMENT_PAGE_SIZE,
@@ -1248,7 +1435,7 @@ export async function fetchGuardrailKeyAssignments(
     },
     keyAssignmentListSchema
   );
-  return { data: res.data ?? [], totalCount: res.total_count };
+  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
 }
 
 export async function fetchGuardrailMemberAssignments(
@@ -1264,7 +1451,48 @@ export async function fetchGuardrailMemberAssignments(
     },
     memberAssignmentListSchema
   );
-  return { data: res.data ?? [], totalCount: res.total_count };
+  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
+}
+
+/**
+ * Every key assignment of one guardrail, across all pages.
+ *
+ * The per-guardrail detail read is what the assign picker subtracts from the
+ * roster, so one page would present keys beyond page 1 as unassigned and
+ * offer them for assignment again. Walking this route (100 a page, bounded
+ * by `collectAssignmentPages`) is still far cheaper than fetching the whole
+ * account's assignments per expansion; `totalCount` stays the server's word.
+ * An explicit `offset` keeps the single-page read, as in `fetchAll*`.
+ */
+export async function fetchAllGuardrailKeyAssignments(
+  guardrailId: string,
+  params: { offset?: number; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<{ data: KeyAssignment[]; totalCount: number | null }> {
+  const fetchPage = (offset: number, limit?: number) =>
+    fetchGuardrailKeyAssignments(guardrailId, { offset, limit }, signal);
+  if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
+  return collectAssignmentPages(
+    params.limit ?? ASSIGNMENT_PAGE_SIZE,
+    (row) => row.id ?? row.key_hash,
+    (offset) => fetchPage(offset, params.limit ?? ASSIGNMENT_PAGE_SIZE)
+  );
+}
+
+/** Every member assignment of one guardrail, across all pages. */
+export async function fetchAllGuardrailMemberAssignments(
+  guardrailId: string,
+  params: { offset?: number; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<{ data: MemberAssignment[]; totalCount: number | null }> {
+  const fetchPage = (offset: number, limit?: number) =>
+    fetchGuardrailMemberAssignments(guardrailId, { offset, limit }, signal);
+  if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
+  return collectAssignmentPages(
+    params.limit ?? ASSIGNMENT_PAGE_SIZE,
+    (row) => row.id ?? `${row.user_id}:${row.organization_id ?? ''}`,
+    (offset) => fetchPage(offset, params.limit ?? ASSIGNMENT_PAGE_SIZE)
+  );
 }
 
 /**

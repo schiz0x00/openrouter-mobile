@@ -32,14 +32,16 @@
  */
 
 import * as Clipboard from 'expo-clipboard';
-import { Link, useRouter } from 'expo-router';
+import { Link, useIsFocused, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { View } from 'react-native';
+import { TextInput, View } from 'react-native';
 
 import { RankedBars } from '../components/charts';
+import { VendorLogo } from '../components/VendorLogo';
 import { FreshnessNote } from '../components/FreshnessNote';
 import { ManagementGate } from '../components/ManagementGate';
 import {
+  announce,
   Button,
   Disclosure,
   EmptyState,
@@ -48,17 +50,20 @@ import {
   IconButton,
   ListRow,
   MoneyDisplay,
+  RowGroup,
+  Skeleton,
   PartialNotice,
   Screen,
   Section,
   SectionHeader,
   SkeletonList,
-  SkeletonStats,
+  SkeletonPulse,
   Stat,
   Surface,
   Text,
   TextField,
 } from '../components/ui';
+import { NO_KEY_HEADLINES } from '../components/ui/States';
 import { Icon } from '../components/ui/Icon';
 import { ApiError, toApiError } from '../lib/api/errors';
 import type { ActivityItem } from '../lib/api/schemas';
@@ -66,7 +71,7 @@ import type { RankedItem } from '../lib/analytics/series';
 import { summarizeActivity } from '../lib/analytics/summary';
 import { formatDayLabel, formatLastUpdated } from '../lib/format/dates';
 import { formatInteger, formatMoney, formatPercent, formatTokens } from '../lib/format/numbers';
-import { useActivity, useGeneration } from '../hooks/queries';
+import { useActivity, useGeneration, useProviderIcons } from '../hooks/queries';
 import { useIsOnline } from '../hooks/useTabWarm';
 import { LOGS_URL as LOGS } from '../lib/api/capabilities';
 import {
@@ -88,6 +93,9 @@ export default function ActivityScreen() {
   const connected = useIsConnected();
   const credentialPending = useCredentialPending();
   const credentialStatus = useCredentialStore((s) => s.status);
+  const credentialError = useCredentialStore((s) => s.error);
+  const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
+  const verifyCredential = useCredentialStore((s) => s.verify);
   const tier = useCredentialTier();
   const canReadGeneration = useCan('generation.detail');
   const canReadActivity = useCan('activity.rollup');
@@ -105,7 +113,7 @@ export default function ActivityScreen() {
     <Screen
       testID="activity-screen"
       onRefresh={canRefresh ? () => void activityQuery.refetch() : undefined}
-      refreshing={canRefresh && activityQuery.isFetching && activityQuery.data !== undefined}
+      refreshing={canRefresh && activityQuery.isFetching && !activityQuery.isPending}
       // `0` is "never loaded", and `formatLastUpdated` would title that
       // "Not loaded yet" over a pull the skeleton is already answering.
       refreshTitle={
@@ -120,7 +128,13 @@ export default function ActivityScreen() {
         </Text>
       ) : null}
 
-      {!connected && credentialPending ? (
+      {!connected && credentialPending && credentialError ? (
+        <ErrorState
+          error={credentialError}
+          onRetry={() => void verifyCredential()}
+          busy={credentialVerifying}
+        />
+      ) : !connected && credentialPending ? (
         <SkeletonList rows={4} />
       ) : connected ? (
         // Management keys lead with the rollup; a regular key cannot read it,
@@ -139,7 +153,11 @@ export default function ActivityScreen() {
         )
       ) : (
         <EmptyState
-          title={credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'}
+          title={
+            credentialStatus === 'invalid'
+              ? NO_KEY_HEADLINES.invalid
+              : NO_KEY_HEADLINES.disconnected
+          }
           body={
             credentialStatus === 'invalid'
               ? 'OpenRouter did not accept the stored key. Connect a different key to look up a request; the 30-day rollup needs a Management key.'
@@ -151,8 +169,9 @@ export default function ActivityScreen() {
 
       <Text variant="micro" tone="tertiary">
         Sources: GET /api/v1/activity (30 completed UTC days, one row per day × model × endpoint)
-        and GET /api/v1/generation?id= (one record; there is no list endpoint). Nothing is cached
-        locally and nothing is inferred.
+        and GET /api/v1/generation?id= (one record; there is no list endpoint). Account responses
+        are held in memory for this session only, not saved to device; totals are summed from the
+        responses.
       </Text>
     </Screen>
   );
@@ -193,9 +212,13 @@ function extractGenerationId(input: string): string | null {
   }
   // Extend the raw match only across whitespace runs that contain a line
   // break (the wrapped-paste case), joining id-shaped segments. A space
-  // after a complete id in prose never joins — and if words follow the
-  // joined continuation, the paste is prose with a complete id in it, so
-  // the raw anchored match wins over a glued guess.
+  // after a complete id in prose never joins. But once a newline
+  // continuation HAS been consumed, the joined candidate wins even if
+  // prose follows on a later line: a wrapped id in prose is
+  // indistinguishable from a complete id followed by a wrapped prose line,
+  // and fetching the fragment (`gen-ab`) is the worse failure. Accepted
+  // tradeoff, pinned in activity.test ("was copied" after a wrapped id
+  // glues onto it).
   let candidate = raw;
   let end = (match?.index ?? 0) + (match?.[0].length ?? raw.length);
   for (;;) {
@@ -208,11 +231,11 @@ function extractGenerationId(input: string): string | null {
     end = segStart + seg.length;
   }
   if (candidate === raw) return raw;
-  const after = input.slice(end);
-  if (after === '' || /^\s*$/.test(after) || /^[/?#'"\])}>.,;:]/.test(after)) {
-    return candidate;
-  }
-  return raw;
+  // A newline continuation is stronger wrap evidence than same-line prose:
+  // the candidate wins even when prose follows on a later line (accepted
+  // tradeoff, pinned in activity.test).
+  void end;
+  return candidate;
 }
 
 /**
@@ -227,6 +250,12 @@ function LookupSection({ enabled }: { enabled: boolean }) {
   const theme = useTheme();
   const router = useRouter();
   const online = useIsOnline();
+  const isFocused = useIsFocused();
+  const isFocusedRef = useRef(isFocused);
+  const inputRef = useRef<TextInput>(null);
+  useEffect(() => {
+    isFocusedRef.current = isFocused;
+  }, [isFocused]);
 
   const [input, setInput] = useState('');
   const [lookup, setLookup] = useState<string | null>(null);
@@ -251,6 +280,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
 
   const open = useCallback(
     (id: string, data: { id?: string | null } | undefined) => {
+      if (!isFocusedRef.current) return;
       router.push({ pathname: '/generation/[id]', params: { id: data?.id ?? id } });
     },
     [router]
@@ -278,16 +308,32 @@ function LookupSection({ enabled }: { enabled: boolean }) {
     setFormatError(null);
     setLookup(null);
     navigated.current = null;
+    inputRef.current?.focus();
   }, []);
 
   const pasteFromClipboard = useCallback(() => {
+    const tokenAtStart = submitTokenRef.current;
     void (async () => {
       try {
         const text = await Clipboard.getStringAsync();
-        if (text) handleChange(text);
+        if (submitTokenRef.current !== tokenAtStart) return;
+        const slice = (text ?? '').slice(0, 4096);
+        if (!slice) {
+          announce('Clipboard empty or unavailable — type the id manually.');
+          return;
+        }
+        const extracted = extractGenerationId(slice);
+        if (!extracted) {
+          setFormatError(
+            'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
+          );
+          announce('Clipboard does not contain a generation id.');
+          return;
+        }
+        handleChange(extracted);
       } catch {
-        // Clipboard reads can be denied or unavailable; the field stays
-        // editable by hand, which is the fallback that needs no permission.
+        if (submitTokenRef.current !== tokenAtStart) return;
+        announce('Clipboard empty or unavailable — type the id manually.');
       }
     })();
   }, [handleChange]);
@@ -303,7 +349,9 @@ function LookupSection({ enabled }: { enabled: boolean }) {
       // placeholder. Say so locally instead of spending a round-trip to be
       // told the same thing generically ("not found, or this key cannot see
       // it" is a server answer, and this is not a server question).
-      setFormatError('That is not a gen-… id — remove any spaces and paste only the id.');
+      setFormatError(
+        'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
+      );
       return;
     }
     setFormatError(null);
@@ -326,7 +374,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
     submitTokenRef.current += 1;
     const token = submitTokenRef.current;
     if (extracted === lookup) {
-      if (isFetching) return;
+      if (isFetching || query.fetchStatus === 'paused') return;
       const id = extracted;
       void refetch().then((result) => {
         if (!mountedRef.current || submitTokenRef.current !== token || lookupRef.current !== id)
@@ -336,14 +384,15 @@ function LookupSection({ enabled }: { enabled: boolean }) {
       return;
     }
     setLookup(extracted);
-  }, [input, isFetching, lookup, open, refetch]);
+  }, [input, isFetching, lookup, open, refetch, query.fetchStatus]);
 
   useEffect(() => {
     if (!lookup || !query.isSuccess) return;
     if (navigated.current === lookup) return;
     navigated.current = lookup;
+    if (!isFocused) return;
     open(lookup, query.data);
-  }, [lookup, open, query.isSuccess, query.data]);
+  }, [lookup, open, query.isSuccess, query.data, isFocused]);
 
   if (!enabled) {
     // Not a Management-key gate: `GET /generation` is available to every
@@ -374,6 +423,8 @@ function LookupSection({ enabled }: { enabled: boolean }) {
       <TextField
         accessibilityLabel="Generation ID"
         mono
+        inputRef={inputRef}
+        maxLength={4096}
         inputFontSize={16}
         value={input}
         onChangeText={handleChange}
@@ -384,12 +435,11 @@ function LookupSection({ enabled }: { enabled: boolean }) {
         autoComplete="off"
         returnKeyType="go"
         trailing={
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: theme.spacing.xs }}>
-            {input.length > 0 ? (
-              <IconButton label="Clear generation ID" size={36} onPress={clearInput}>
-                <Icon name="close" size={16} tone="tertiary" />
-              </IconButton>
-            ) : null}
+          input.length > 0 ? (
+            <IconButton label="Clear generation ID" size={36} onPress={clearInput}>
+              <Icon name="close" size={16} tone="tertiary" />
+            </IconButton>
+          ) : (
             <Button
               label="Paste"
               variant="ghost"
@@ -397,7 +447,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
               onPress={pasteFromClipboard}
               accessibilityHint="Paste a generation id from the clipboard"
             />
-          </View>
+          )
         }
         style={{ marginTop: theme.spacing.md }}
       />
@@ -407,7 +457,7 @@ function LookupSection({ enabled }: { enabled: boolean }) {
           label="Open request"
           block
           disabled={input.trim().length === 0}
-          loading={query.isFetching}
+          loading={query.isFetching || query.fetchStatus === 'paused'}
           onPress={submit}
           accessibilityHint="Fetches the request from OpenRouter, then opens its detail page"
         />
@@ -419,10 +469,18 @@ function LookupSection({ enabled }: { enabled: boolean }) {
             compact
             error={toApiError(query.error)}
             onRetry={() => void query.refetch()}
-            busy={query.isFetching}
+            busy={query.isFetching || query.fetchStatus === 'paused'}
           />
           <Text variant="micro" tone="tertiary" center style={{ marginTop: theme.spacing.sm }}>
-            Nothing was opened. The id was not found, or this key cannot see it.
+            {[
+              'not_found',
+              'forbidden',
+              'forbidden_management_key',
+              'unauthorized',
+              'bad_request',
+            ].includes(toApiError(query.error).kind)
+              ? 'Nothing was opened. The id was not found, or this key cannot see it.'
+              : 'Nothing was opened.'}
           </Text>
         </View>
       ) : null}
@@ -430,8 +488,16 @@ function LookupSection({ enabled }: { enabled: boolean }) {
       {/* Submitted while offline: the query is paused, not failed, and
           will run on reconnect (TanStack resumes paused queries). Say so
           instead of leaving a pressed button that appears to do nothing. */}
-      {lookup && isOfflinePending(query.isPending, query.fetchStatus, online) ? (
-        <Text variant="caption" tone="secondary" center style={{ marginTop: theme.spacing.lg }}>
+      {lookup &&
+      (isOfflinePending(query.isPending, query.fetchStatus, online) ||
+        query.fetchStatus === 'paused') ? (
+        <Text
+          variant="caption"
+          tone="secondary"
+          center
+          accessibilityLiveRegion="polite"
+          style={{ marginTop: theme.spacing.lg }}
+        >
           Waiting for connection — the lookup runs when you are back online.
         </Text>
       ) : null}
@@ -489,6 +555,7 @@ function revalueActivityBars(bars: readonly RankedItem[]): {
   metric: 'tokens' | 'requests' | null;
 } {
   if (bars.length === 0 || bars[0]?.hasShare !== false) return { items: [...bars], metric: null };
+  if (!bars.every((i) => i.value === 0)) return { items: [...bars], metric: null };
   const tokenTotal = bars.reduce((sum, i) => sum + i.tokens, 0);
   const metric = tokenTotal > 0 ? 'tokens' : 'requests';
   return {
@@ -515,6 +582,7 @@ function RollupSection({
   const theme = useTheme();
   const router = useRouter();
   const online = useIsOnline();
+  const providerIcons = useProviderIcons(enabled);
 
   const rows = useMemo<ActivityItem[]>(() => query.data ?? [], [query.data]);
   const summary = useMemo(() => summarizeActivity(rows), [rows]);
@@ -532,7 +600,7 @@ function RollupSection({
   const days = useMemo<DayBucket[]>(() => {
     const byDate = new Map<string, DayBucket>();
     for (const row of rows) {
-      const date = row.date ?? 'unknown';
+      const date = row.date?.trim() ? row.date.trim() : 'unknown';
       const bucket = byDate.get(date) ?? { date, cost: 0, requests: 0, tokens: 0 };
       bucket.cost += row.usage ?? 0;
       bucket.requests += row.requests ?? 0;
@@ -578,6 +646,68 @@ function RollupSection({
     [router]
   );
 
+  // Stable `RankedBars` callbacks (#5): the component is memoized and keys
+  // its summary/detail/leading memos on these props' identity, so inline
+  // arrows at the callsites rebuilt them on every render. Each callback
+  // depends only on the metric it formats for (and the provider icons for
+  // the model leading logo), mirroring Overview's top-models callbacks.
+  const modelFormatValue = useCallback(
+    (value: number) => {
+      if (modelDisplay.metric === 'tokens') return formatTokens(value);
+      if (modelDisplay.metric === 'requests') return formatInteger(value);
+      return formatMoney(value);
+    },
+    [modelDisplay.metric]
+  );
+  const modelFormatDetail = useCallback(
+    (item: RankedItem) => {
+      if (!modelDisplay.metric) {
+        return item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined;
+      }
+      if (modelDisplay.metric === 'requests') return undefined;
+      return item.requestCount > 0 ? `${formatInteger(item.requestCount)} req` : undefined;
+    },
+    [modelDisplay.metric]
+  );
+  const renderModelLeading = useCallback(
+    (item: RankedItem) => {
+      if (item.key === '__other__' || !item.key.includes('/')) {
+        return <View style={{ width: 20, height: 20 }} />;
+      }
+      return (
+        <VendorLogo
+          vendor={item.key.split('/')[0] ?? item.key}
+          size={20}
+          icons={providerIcons}
+          transitionMs={0}
+        />
+      );
+    },
+    [providerIcons]
+  );
+  const isModelPressable = useCallback(
+    (item: RankedItem) => item.key !== '__other__' && item.key.includes('/'),
+    []
+  );
+  const providerFormatValue = useCallback(
+    (value: number) => {
+      if (providerDisplay.metric === 'tokens') return formatTokens(value);
+      if (providerDisplay.metric === 'requests') return formatInteger(value);
+      return formatMoney(value);
+    },
+    [providerDisplay.metric]
+  );
+  const providerFormatDetail = useCallback(
+    (item: RankedItem) => {
+      if (!providerDisplay.metric) {
+        return item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined;
+      }
+      if (providerDisplay.metric === 'requests') return undefined;
+      return item.requestCount > 0 ? `${formatInteger(item.requestCount)} req` : undefined;
+    },
+    [providerDisplay.metric]
+  );
+
   if (!enabled) {
     return <ManagementGate capability="activity.rollup" />;
   }
@@ -590,17 +720,103 @@ function RollupSection({
       <ErrorState
         error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
         onRetry={() => void query.refetch()}
-        busy={query.isFetching}
+        busy={query.isFetching || query.fetchStatus === 'paused'}
       />
     );
   }
 
   if (query.isPending) {
+    // Mirrors the settled geometry box for box, at real line-box heights, so
+    // nothing jumps when the rollup lands: the section header, then the
+    // hero Surface (Spend hero over the 2x2 stat grid, footnote beneath),
+    // then the By-day header over plain day rows. The day rows carry no
+    // avatar square — settled `ListRow`s here have no leading slot — and
+    // the grid is 2x2, never the 3-across `SkeletonStats` default. Heights
+    // are the tokens the settled text uses: hero `display` 44 + caption 18,
+    // stat `overline` 14 / `title2` 30 (+6) / caption detail 18 (+2), and a
+    // day row's body 22 + caption 18 (+2) inside `paddingVertical: sm`.
     return (
-      <Section>
-        <SkeletonStats count={3} />
-        <SkeletonList rows={6} />
-      </Section>
+      <SkeletonPulse>
+        <Section gap={theme.spacing.xl}>
+          <Skeleton width="44%" height={theme.type.overline.lineHeight} />
+          <Surface level="base" padding={theme.spacing.lg}>
+            <Skeleton width={56} height={theme.type.overline.lineHeight} />
+            <Skeleton width="38%" height={theme.type.display.lineHeight} />
+            <Skeleton
+              width="52%"
+              height={theme.type.caption.lineHeight}
+              style={{ marginTop: theme.spacing.xxs }}
+            />
+            <View
+              style={{
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                marginTop: theme.spacing.lg,
+              }}
+            >
+              {[0, 1, 2, 3].map((i) => (
+                <View
+                  key={i}
+                  style={{
+                    width: '50%',
+                    paddingRight: i % 2 === 0 ? theme.spacing.sm : 0,
+                    paddingBottom: i < 2 ? theme.spacing.lg : 0,
+                  }}
+                >
+                  <Skeleton width={56} height={theme.type.overline.lineHeight} />
+                  <Skeleton
+                    width={84}
+                    height={theme.type.title2.lineHeight}
+                    style={{ marginTop: 6 }}
+                  />
+                  <Skeleton
+                    width="72%"
+                    height={theme.type.caption.lineHeight}
+                    style={{ marginTop: theme.spacing.xxs }}
+                  />
+                </View>
+              ))}
+            </View>
+            <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.xxs }}>
+              <Skeleton width="100%" height={theme.type.micro.lineHeight} />
+              <Skeleton width="86%" height={theme.type.micro.lineHeight} />
+              <Skeleton width="58%" height={theme.type.micro.lineHeight} />
+            </View>
+          </Surface>
+          <View>
+            <Skeleton
+              width="20%"
+              height={theme.type.overline.lineHeight}
+              style={{ marginBottom: theme.spacing.sm }}
+            />
+            <RowGroup density="comfortable">
+              {[0, 1, 2, 3].map((i) => (
+                <View
+                  key={i}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: theme.spacing.md,
+                    paddingHorizontal: theme.spacing.lg,
+                    paddingVertical: theme.spacing.sm,
+                    minHeight: 44,
+                  }}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Skeleton width="36%" height={theme.type.body.lineHeight} />
+                    <Skeleton
+                      width="48%"
+                      height={theme.type.caption.lineHeight}
+                      style={{ marginTop: theme.spacing.xxs }}
+                    />
+                  </View>
+                  <Skeleton width={56} height={theme.type.body.lineHeight} />
+                </View>
+              ))}
+            </RowGroup>
+          </View>
+        </Section>
+      </SkeletonPulse>
     );
   }
 
@@ -609,7 +825,7 @@ function RollupSection({
       <ErrorState
         error={toApiError(query.error)}
         onRetry={() => void query.refetch()}
-        busy={query.isFetching}
+        busy={query.isFetching || query.fetchStatus === 'paused'}
       />
     );
   }
@@ -618,24 +834,50 @@ function RollupSection({
   // that somehow reaches here has measured nothing.
   if (summary.isEmpty && query.data !== undefined) {
     return (
-      <EmptyState
-        title="No activity in the last 30 days"
-        body="Covers the last 30 completed UTC days — today's requests show up tomorrow."
-        action={
-          <Button label="Check again" variant="secondary" onPress={() => void query.refetch()} />
-        }
-      />
+      <View>
+        <FreshnessNote
+          timestamp={query.dataUpdatedAt || null}
+          suffix=""
+          error={query.isError ? toApiError(query.error) : null}
+        />
+        {query.isError ? (
+          <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
+        ) : query.fetchStatus === 'paused' ? (
+          <Text variant="caption" tone="secondary">
+            Offline — showing the last loaded result.
+          </Text>
+        ) : null}
+        <EmptyState
+          title="No activity in the last 30 days"
+          body={
+            query.isError || query.fetchStatus === 'paused'
+              ? "This is the last loaded result, and it may be out of date. Covers the last 30 completed UTC days — today's requests show up tomorrow."
+              : "Covers the last 30 completed UTC days — today's requests show up tomorrow."
+          }
+          action={
+            <Button
+              label="Check again"
+              variant="secondary"
+              loading={query.isFetching}
+              disabled={query.fetchStatus === 'paused'}
+              onPress={() => void query.refetch()}
+            />
+          }
+        />
+      </View>
     );
   }
 
-  const cellStyle = {
+  const cellStyleTopLeft = {
     width: '50%' as const,
     paddingBottom: theme.spacing.lg,
     paddingRight: theme.spacing.sm,
   };
+  const cellStyleTopRight = { width: '50%' as const, paddingBottom: theme.spacing.lg };
+  const cellStyleBottomLeft = { width: '50%' as const, paddingRight: theme.spacing.sm };
 
   return (
-    <Section>
+    <Section gap={theme.spacing.xl}>
       {query.isError && query.data !== undefined ? (
         <PartialNotice failedCount={1} noun="refresh" onRetry={() => void query.refetch()} />
       ) : null}
@@ -672,7 +914,7 @@ function RollupSection({
                 </Text>
                 <Text
                   variant="display"
-                  accessibilityLabel={`${formatInteger(summary.promptTokens + summary.completionTokens)} tokens`}
+                  accessibilityLabel={`${formatInteger(summary.promptTokens + summary.completionTokens)} ${summary.promptTokens + summary.completionTokens === 1 ? 'token' : 'tokens'}`}
                 >
                   {formatTokens(summary.promptTokens + summary.completionTokens)}
                 </Text>
@@ -684,7 +926,7 @@ function RollupSection({
                 </Text>
                 <Text
                   variant="display"
-                  accessibilityLabel={`${formatInteger(summary.requests)} requests`}
+                  accessibilityLabel={`${formatInteger(summary.requests)} ${summary.requests === 1 ? 'request' : 'requests'}`}
                 >
                   {formatInteger(summary.requests)}
                 </Text>
@@ -694,7 +936,7 @@ function RollupSection({
               All requests free in this window
             </Text>
             <Text variant="caption" tone="tertiary">
-              {`${formatInteger(summary.requests)} requests · ${formatMoney(0)} spend`}
+              {`${formatInteger(summary.requests)} ${summary.requests === 1 ? 'request' : 'requests'} · ${formatMoney(0)} spend`}
             </Text>
           </View>
         ) : (
@@ -715,35 +957,35 @@ function RollupSection({
           }}
         >
           <StatGridItem
-            style={cellStyle}
+            style={cellStyleTopLeft}
             label="Requests"
             value={formatInteger(summary.requests)}
             detail="All endpoints"
           />
           <StatGridItem
-            style={cellStyle}
+            style={cellStyleTopRight}
             label="Tokens"
             value={formatTokens(summary.promptTokens + summary.completionTokens)}
             detail={
               summary.hasReasoning
-                ? `${formatTokens(summary.reasoningTokens)} reasoning`
+                ? `${formatTokens(summary.reasoningTokens)} reasoning token${summary.reasoningTokens === 1 ? '' : 's'}`
                 : 'Reasoning not reported'
             }
           />
           <StatGridItem
-            style={cellStyle}
+            style={cellStyleBottomLeft}
             label="Active days"
             value={`${summary.activeDays}/30`}
             detail="Days with at least one request"
           />
           <StatGridItem
-            style={cellStyle}
+            style={{ width: '50%' as const }}
             label="Cost per request"
             value={formatMoney(summary.costPerRequest)}
             detail={
               summary.tokensPerRequest === null
                 ? 'No requests to average over'
-                : `with ${formatTokens(summary.tokensPerRequest)} tokens`
+                : `with ${formatTokens(summary.tokensPerRequest)} token${summary.tokensPerRequest === 1 ? '' : 's'}`
             }
           />
         </View>
@@ -757,7 +999,11 @@ function RollupSection({
          * metric does, so this row is the only place the app can show the
          * combined figure without pretending it came from one of them. It is
          * a divided row inside the same card — full width, below the grid —
-         * never another grid cell.
+         * never another grid cell. Its `detailLines={4}` is raised only on
+         * this Stat (the default is 2): the long caveat wraps past two lines
+         * on a narrow phone / at larger type, and the tail a 2-line cap drops
+         * is exactly the "estimated at market rates" qualifier that keeps the
+         * figure honest.
          */}
         {summary.byokCost > 0 ? (
           <View
@@ -765,13 +1011,14 @@ function RollupSection({
               borderTopWidth: theme.hairline,
               borderColor: theme.colors.separator,
               paddingTop: theme.spacing.md,
-              marginTop: theme.spacing.xs,
+              marginTop: theme.spacing.lg,
             }}
           >
             <Stat
               label="BYOK spend"
               value={formatMoney(summary.byokCost)}
               detail="Billed to your provider, not OpenRouter · estimated at market rates"
+              detailLines={4}
             />
           </View>
         ) : null}
@@ -784,16 +1031,25 @@ function RollupSection({
           {[
             'Reasoning tokens are already counted inside completion tokens.',
             summary.byokCost > 0
-              ? `Spend above is OpenRouter credit only. True total spend across both ledgers is ${formatMoney(summary.totalCost + summary.byokCost)}.`
+              ? `Spend above is OpenRouter credit only. Combined across both ledgers (BYOK estimated at market rates) it is ${formatMoney(summary.totalCost + summary.byokCost)}.`
               : null,
-            `${summary.distinctModels} models across ${summary.distinctProviders} providers ran in the window.`,
+            // A zero here means "unreported" (the 'unknown' sentinel is
+            // excluded from the distinct counts), not "zero ran" — omit
+            // that half of the clause rather than stating a phantom count.
+            summary.distinctModels > 0 && summary.distinctProviders > 0
+              ? `${summary.distinctModels} ${summary.distinctModels === 1 ? 'model' : 'models'} across ${summary.distinctProviders} ${summary.distinctProviders === 1 ? 'provider' : 'providers'} ran in the window.`
+              : summary.distinctModels > 0
+                ? `${summary.distinctModels} ${summary.distinctModels === 1 ? 'model' : 'models'} ran in the window.`
+                : summary.distinctProviders > 0
+                  ? `${summary.distinctProviders} ${summary.distinctProviders === 1 ? 'provider' : 'providers'} served the window.`
+                  : null,
           ]
             .filter(Boolean)
             .join(' ')}
         </Text>
       </Surface>
 
-      <Section>
+      <View>
         <SectionHeader
           title="By day"
           action={
@@ -804,91 +1060,92 @@ function RollupSection({
             </Text>
           }
         />
-        <Surface level="base" bordered style={{ overflow: 'hidden' }}>
-          {days.map((day) => (
-            <ListRow
-              key={day.date}
-              title={formatDayLabel(day.date)}
-              subtitle={
-                day.date === 'unknown'
-                  ? 'Row without a date'
-                  : freeDayMetric === 'tokens'
-                    ? `${formatInteger(day.requests)} req`
+        <RowGroup density="comfortable">
+          {days.map((day) => {
+            const dayLabel =
+              day.date === 'unknown' ? 'Date not reported' : formatDayLabel(day.date);
+            const requestsLabel = `${formatInteger(day.requests)} ${day.requests === 1 ? 'request' : 'requests'}`;
+            const tokensLabel = `${formatInteger(day.tokens)} ${day.tokens === 1 ? 'token' : 'tokens'}`;
+            // One accessibility stop for date + figures, spelled out in full
+            // (the visible row abbreviates to "3 req · 150 tok" / "$1.50"),
+            // and matched to the metric branch on screen: a free window's
+            // rows carry no cost column, so the label does not announce a
+            // wall of "$0.00" the visual row deliberately dropped — and the
+            // requests branch, where tokens are unreported for every day,
+            // does not announce "0 tokens" either.
+            const dayAccessibilityLabel =
+              freeDayMetric === 'requests'
+                ? `${dayLabel}, ${requestsLabel}`
+                : freeDayMetric === 'tokens'
+                  ? `${dayLabel}, ${requestsLabel}, ${tokensLabel}`
+                  : `${dayLabel}, ${requestsLabel}, ${tokensLabel}, ${formatMoney(day.cost)}`;
+            return (
+              <ListRow
+                key={day.date}
+                title={dayLabel}
+                accessibilityLabel={dayAccessibilityLabel}
+                subtitle={
+                  day.date === 'unknown'
+                    ? 'Row without a date'
+                    : freeDayMetric === 'tokens'
+                      ? `${formatInteger(day.requests)} req`
+                      : freeDayMetric === 'requests'
+                        ? undefined
+                        : `${formatInteger(day.requests)} req · ${formatTokens(day.tokens)} tok`
+                }
+                value={
+                  freeDayMetric === 'tokens'
+                    ? formatTokens(day.tokens)
                     : freeDayMetric === 'requests'
-                      ? undefined
-                      : `${formatInteger(day.requests)} req · ${formatTokens(day.tokens)} tok`
-              }
-              value={
-                freeDayMetric === 'tokens'
-                  ? formatTokens(day.tokens)
-                  : freeDayMetric === 'requests'
-                    ? formatInteger(day.requests)
-                    : formatMoney(day.cost)
-              }
-              style={{ paddingVertical: theme.spacing.sm, minHeight: 44 }}
-            />
-          ))}
-        </Surface>
-      </Section>
+                      ? formatInteger(day.requests)
+                      : formatMoney(day.cost)
+                }
+                style={{ paddingVertical: theme.spacing.sm, minHeight: 44 }}
+              />
+            );
+          })}
+        </RowGroup>
+      </View>
 
-      <Section>
-        <SectionHeader
-          title={
-            modelDisplay.metric
-              ? `Spend by model — all $0, ranked by ${modelDisplay.metric}`
-              : 'Spend by model'
-          }
-          scope="30D"
-        />
+      <View>
+        <SectionHeader title="Spend by model" scope="30D" />
+        {modelDisplay.metric ? (
+          <Text variant="caption" tone="tertiary" style={{ marginBottom: theme.spacing.xs }}>
+            {summary.totalCost === 0 && summary.byokCost === 0
+              ? `All $0 · ranked by ${modelDisplay.metric}`
+              : `Ranked by ${modelDisplay.metric}`}
+          </Text>
+        ) : null}
         <RankedBars
           items={modelDisplay.items}
           maxRows={ROLLUP_BAR_LIMIT + 1}
-          accessibilityLabel={`Spend by model, ${ROLLUP_WINDOW}${modelDisplay.metric ? `, all $0, ranked by ${modelDisplay.metric}` : ''}`}
-          formatValue={
-            modelDisplay.metric === 'tokens'
-              ? (v) => formatTokens(v)
-              : modelDisplay.metric === 'requests'
-                ? (v) => formatInteger(v)
-                : (v) => formatMoney(v)
-          }
-          formatDetail={
-            modelDisplay.metric
-              ? (item) =>
-                  item.requestCount > 0 ? `${formatInteger(item.requestCount)} req` : undefined
-              : (item) => (item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined)
-          }
+          accessibilityLabel={`Spend by model, ${ROLLUP_WINDOW}${modelDisplay.metric ? `, ${summary.totalCost === 0 && summary.byokCost === 0 ? 'all $0, ' : ''}ranked by ${modelDisplay.metric}` : ''}`}
+          accessibilityHint="Opens the model detail page"
+          formatValue={modelFormatValue}
+          formatDetail={modelFormatDetail}
+          leading={renderModelLeading}
           onPressItem={openModel}
+          isItemPressable={isModelPressable}
         />
-      </Section>
+      </View>
 
-      <Section>
-        <SectionHeader
-          title={
-            providerDisplay.metric
-              ? `Spend by provider — all $0, ranked by ${providerDisplay.metric}`
-              : 'Spend by provider'
-          }
-          scope="30D"
-        />
+      <View>
+        <SectionHeader title="Spend by provider" scope="30D" />
+        {providerDisplay.metric ? (
+          <Text variant="caption" tone="tertiary" style={{ marginBottom: theme.spacing.xs }}>
+            {summary.totalCost === 0 && summary.byokCost === 0
+              ? `All $0 · ranked by ${providerDisplay.metric}`
+              : `Ranked by ${providerDisplay.metric}`}
+          </Text>
+        ) : null}
         <RankedBars
           items={providerDisplay.items}
           maxRows={ROLLUP_BAR_LIMIT + 1}
-          accessibilityLabel={`Spend by provider, ${ROLLUP_WINDOW}${providerDisplay.metric ? `, all $0, ranked by ${providerDisplay.metric}` : ''}`}
-          formatValue={
-            providerDisplay.metric === 'tokens'
-              ? (v) => formatTokens(v)
-              : providerDisplay.metric === 'requests'
-                ? (v) => formatInteger(v)
-                : (v) => formatMoney(v)
-          }
-          formatDetail={
-            providerDisplay.metric
-              ? (item) =>
-                  item.requestCount > 0 ? `${formatInteger(item.requestCount)} req` : undefined
-              : (item) => (item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined)
-          }
+          accessibilityLabel={`Spend by provider, ${ROLLUP_WINDOW}${providerDisplay.metric ? `, ${summary.totalCost === 0 && summary.byokCost === 0 ? 'all $0, ' : ''}ranked by ${providerDisplay.metric}` : ''}`}
+          formatValue={providerFormatValue}
+          formatDetail={providerFormatDetail}
         />
-      </Section>
+      </View>
     </Section>
   );
 }

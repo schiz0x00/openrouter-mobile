@@ -23,6 +23,7 @@ import {
   currentWipeGeneration,
   isWipeGenerationCurrent,
   PERSISTED_STORAGE_KEYS,
+  subscribeWipeGeneration,
 } from '../clearAll';
 import { loadCredential, loadProfile, peekCredential, saveCredential } from '../vault';
 
@@ -271,6 +272,53 @@ describe('clearAllLocalData', () => {
     expect(isWipeGenerationCurrent(currentWipeGeneration())).toBe(true);
   });
 
+  it('notifies wipe subscribers synchronously with the new generation, before any await', async () => {
+    // Synchrony is what lets `budgetWriteGuard` drop its 50ms poll: the
+    // listener aborts the pinned-secret write signal, and the abort must land
+    // before the client's retry loop can fire again. If notification were
+    // deferred past an await, this assertion — made without awaiting the
+    // wipe — would still see no call.
+    const seen: number[] = [];
+    const unsubscribe = subscribeWipeGeneration((generation) => {
+      seen.push(generation);
+    });
+    const before = currentWipeGeneration();
+
+    const wiping = clearAllLocalData(makeClient());
+    expect(seen).toEqual([before + 1]);
+    const result = await wiping;
+    expect(result.ok).toBe(true);
+    expect(seen).toEqual([currentWipeGeneration()]);
+    unsubscribe();
+  });
+
+  it('stops notifying after unsubscribe, and unsubscribe is idempotent', async () => {
+    const listener = jest.fn();
+    const unsubscribe = subscribeWipeGeneration(listener);
+    unsubscribe();
+    unsubscribe();
+
+    const result = await clearAllLocalData(makeClient());
+
+    expect(result.ok).toBe(true);
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('a throwing subscriber neither aborts the wipe nor starves later subscribers', async () => {
+    const later = jest.fn();
+    const unsubscribeThrowing = subscribeWipeGeneration(() => {
+      throw new Error('observer fault');
+    });
+    const unsubscribeLater = subscribeWipeGeneration(later);
+
+    const result = await clearAllLocalData(makeClient());
+
+    expect(result.ok).toBe(true);
+    expect(later).toHaveBeenCalledWith(currentWipeGeneration());
+    unsubscribeThrowing();
+    unsubscribeLater();
+  });
+
   it('works with nothing stored — the control must not require a key', async () => {
     // A user who has already disconnected must still be able to run this.
     const client = makeClient();
@@ -319,13 +367,30 @@ describe('clearAllLocalData', () => {
 
     expect(result.ok).toBe(false);
     expect(result.keychainCleared).toBe(false);
-    expect(result.errors.join(' ')).toMatch(/keychain/i);
+    expect(result.errors.join(' ')).toMatch(/secure store/i);
     // The other surfaces are still wiped, even though one of them failed.
     expect(result.cacheCleared).toBe(true);
     // Nothing was ever stored here, so the honest count is zero. Asserting a
     // non-zero one is how a wipe that removed nothing could report that it had
     // removed something.
     expect(result.storageKeysRemoved).toEqual([]);
+  });
+
+  it('keeps native failure reasons out of the user-facing errors', async () => {
+    // errors[] is rendered verbatim in Settings. A native secure-store
+    // failure carries a developer-facing message (here a file URI); it must
+    // not leak into the sentence the user reads, and every line must stand
+    // alone as a sentence when the lines are joined for display.
+    secureStoreMock.deleteItemAsync.mockRejectedValueOnce(
+      new Error('ENOENT file:///data/data/ai.openrouter/files/or.credential.v1')
+    );
+
+    const result = await clearAllLocalData(makeClient());
+
+    expect(result.ok).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/secure store/i);
+    expect(result.errors.join(' ')).not.toMatch(/file:\/\/|ENOENT|keychain/i);
+    expect(result.errors.every((line) => line.endsWith('.'))).toBe(true);
   });
 
   it('flags a missing query cache rather than silently passing', async () => {

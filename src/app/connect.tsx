@@ -35,11 +35,12 @@
  * comment.
  */
 
-import { openExternal } from '../lib/external';
+import { openExternalOrSay } from '../lib/external';
+import { clearCopiedSecretNow, rememberCopiedSecret } from '../lib/storage/clipboardSecret';
 import * as Clipboard from 'expo-clipboard';
 import * as ScreenCapture from 'expo-screen-capture';
 import { router, useLocalSearchParams, useNavigation } from 'expo-router';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   findNodeHandle,
@@ -87,13 +88,13 @@ interface TierCopy {
 const TIER_COPY: Record<CredentialTier, TierCopy> = {
   regular: {
     title: 'Regular inference key',
-    verdict: 'Recommended: an inference key for completions and this key’s usage.',
+    verdict: 'An inference key for completions and this key’s usage.',
     summary: 'Runs completions; reads this key’s usage, limits and the catalog.',
     unlocks:
-      'Runs completions, and reads your own key usage and limits, the model catalog, and the detail of a single generation when you look one up by id.',
+      'On OpenRouter it runs completions; here it reads your own key usage and limits, the model catalog, and one generation by id.',
     cannot:
       'Cannot read the account balance, the 30-day activity rollup, analytics, or the list of keys on the account. Those are Management-key surfaces.',
-    nextWhenNoBack: 'Next: browse the model catalog to run your first completion.',
+    nextWhenNoBack: 'Next: browse the model catalog.',
   },
   management: {
     title: 'Management key',
@@ -107,6 +108,15 @@ const TIER_COPY: Record<CredentialTier, TierCopy> = {
 };
 
 const NEXT_WHEN_BACK = 'Head back to pick up where you left off.';
+
+/** Pre-submission Management consequence, shown above the field whenever the
+ *  management guidance is on screen so the warning precedes entry for every
+ *  arrival type (prominent-disclosure requirement), not only in GET A KEY. */
+const MANAGEMENT_CONSEQUENCE =
+  'A Management key can create and delete every key. Add a spend limit and expiry before pasting it.';
+const DESTINATION_DISCLOSURE =
+  'The key is sent only to openrouter.ai to verify it, then stored only on this device.';
+const SECRET_MAX_LENGTH = 512;
 
 const TIER_ORDER: CredentialTier[] = ['regular', 'management'];
 
@@ -145,6 +155,13 @@ export default function ConnectScreen() {
   const pendingRemoveActionRef = useRef<unknown>(null);
   const discardAllowedRef = useRef(false);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const pasteSeqRef = useRef(0);
+  const [liveMessage, setLiveMessage] = useState('');
+  const say = useCallback((msg: string) => {
+    setLiveMessage(msg);
+    announce(msg);
+  }, []);
   // Arrival intent: management-gated screens navigate here with
   // `intent: 'management'` (plain no-key prompts may pass 'regular' or
   // nothing), so the screen opens on the guidance — and the RECOMMENDED
@@ -164,15 +181,20 @@ export default function ConnectScreen() {
   // user touches anything. This state only ever changes explanatory copy —
   // `onConnect` submits the pasted key and the server decides the tier.
   const [guidanceTier, setGuidanceTier] = useState<CredentialTier>(arrivalTier);
-  // Seeded from the store only when it is *invalid*. `connect()` deliberately
+  // Seeded from the store regardless of status. `connect()` deliberately
   // does not write a rejected candidate's error into the store when a working
-  // credential is still live, so this cannot resurface a stale rejection — but
-  // a store error on a `connected` profile would still be the wrong thing to
-  // show, so the status is checked rather than trusted.
-  const [error, setError] = useState<ApiError | null>(() => {
-    const s = useCredentialStore.getState();
-    return s.status === 'invalid' ? s.error : null;
-  });
+  // credential is still live, so a store error at mount is never that stale
+  // rejection — but store errors are not only `invalid` verdicts: a
+  // disconnect that clears the keychain yet fails the clipboard sweep lands
+  // `disconnected` + error, and a failed keychain delete keeps its error
+  // alongside the still-stored credential. Gating the seed on `invalid`
+  // hid both. The seeded error is shown once, then cleared from the store
+  // (effect below) so a remount does not reseed and re-show it.
+  const [error, setError] = useState<ApiError | null>(() => useCredentialStore.getState().error);
+  const seededErrorRef = useRef(error);
+  useEffect(() => {
+    if (seededErrorRef.current) clearError();
+  }, [clearError]);
   const [connectedTier, setConnectedTier] = useState<CredentialTier | null>(null);
   // autoFocus only on a genuine first run. `profile === null` alone cannot
   // say that: it is also true just after a disconnect, after the stored key
@@ -199,6 +221,8 @@ export default function ConnectScreen() {
       const target = node ?? successRef.current;
       if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
     } else {
+      // Native announce only: the web live-region message is set at the
+      // success site in onConnect (setting state here would cascade).
       announce(`Connected — ${TIER_COPY[connectedTier].title}`);
     }
   }, [connectedTier]);
@@ -220,20 +244,29 @@ export default function ConnectScreen() {
     };
   }, [revealed]);
 
+  const revealInFlightRef = useRef(false);
   const toggleReveal = useCallback(async () => {
-    if (!revealed) {
-      try {
-        await ScreenCapture.preventScreenCaptureAsync();
+    if (revealInFlightRef.current) return;
+    const next = !revealed;
+    revealInFlightRef.current = true;
+    try {
+      if (next) {
+        try {
+          await ScreenCapture.preventScreenCaptureAsync();
+          setCaptureBlocked(false);
+        } catch {
+          setCaptureBlocked(true);
+          say('Screen-capture protection is unavailable, so this key can be captured while shown.');
+        }
+      } else {
         setCaptureBlocked(false);
-      } catch {
-        // Still flip: unavailable protection must not hide the user's own key.
-        setCaptureBlocked(true);
       }
-    } else {
-      setCaptureBlocked(false);
+      setRevealed(next);
+      say(next ? 'Key shown' : 'Key hidden');
+    } finally {
+      revealInFlightRef.current = false;
     }
-    setRevealed((v) => !v);
-  }, [revealed]);
+  }, [revealed, say]);
 
   // ONE normalization, used by the looks-valid check, the submit gate and the
   // probe itself: strip every whitespace character. A key copied out of an
@@ -257,14 +290,14 @@ export default function ConnectScreen() {
     previousFormatStateRef.current = formatState;
     if (formatState === 'empty') return;
     const timer = setTimeout(() => {
-      announce(
+      say(
         formatState === 'warning'
           ? 'This does not look like an OpenRouter key. You can still try — OpenRouter has the final say.'
           : 'Looks like an OpenRouter key. It will be verified before it is stored.'
       );
     }, 350);
     return () => clearTimeout(timer);
-  }, [formatState]);
+  }, [formatState, say]);
 
   // Back/swipe guard for a half-entered secret or an in-flight connect
   // (item 40). Armed while there is something to lose; on success the secret
@@ -288,33 +321,36 @@ export default function ConnectScreen() {
   // The single change path every entry route funnels through — typing, the
   // system paste menu, and the explicit Paste button below — so validation
   // and error clearing can never disagree between them.
-  const handleSecretChange = useCallback(
-    (next: string) => {
-      setSecret(next);
-      if (error) setError(null);
-    },
-    [error]
-  );
+  const handleSecretChange = useCallback((next: string) => {
+    pasteSeqRef.current += 1;
+    setSecret(next.slice(0, SECRET_MAX_LENGTH));
+    setError(null);
+  }, []);
 
   const onPaste = useCallback(async () => {
-    if (busy) return;
+    if (busy || busyRef.current) return;
+    const seq = ++pasteSeqRef.current;
     try {
       // Reading the clipboard on an explicit tap is the consent case on both
       // platforms — no permission prompt, no polling. An empty or refused
       // read (web prompt denied, nothing copied yet) leaves the field exactly
       // as it was: a dead Paste press must never clear what is already typed.
       const pasted = await Clipboard.getStringAsync();
-      if (!pasted) return;
-      handleSecretChange(pasted.trim());
+      if (pasteSeqRef.current !== seq || busyRef.current) return;
+      if (!pasted) {
+        say('Clipboard is empty — nothing pasted. Type or use your system paste menu.');
+        return;
+      }
+      handleSecretChange(pasted.trim().slice(0, SECRET_MAX_LENGTH));
     } catch {
-      // Nothing to surface: the field keeps its current contents and the
-      // system paste menu remains available as the fallback path.
+      if (pasteSeqRef.current !== seq) return;
+      say('Clipboard unavailable — type the key or use your system paste menu.');
     }
-  }, [busy, handleSecretChange]);
+  }, [busy, handleSecretChange, say]);
 
   const onConnect = useCallback(async () => {
-    // Dismiss before the probe: the button that triggered verification should
-    // not stay hidden under the keyboard behind a spinner.
+    if (busyRef.current) return;
+    pasteSeqRef.current += 1;
     Keyboard.dismiss();
     if (!trimmed) {
       setError(
@@ -326,21 +362,31 @@ export default function ConnectScreen() {
       );
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     clearError();
     try {
-      // Validates against GET /api/v1/key before persisting; throws ApiError.
       await connect(trimmed);
+      const after = useCredentialStore.getState();
+      if (after.status !== 'connected' || !after.profile) return;
+      rememberCopiedSecret(trimmed);
+      void clearCopiedSecretNow();
       void haptics.success();
       setSecret('');
       setRevealed(false);
-      setConnectedTier(useCredentialStore.getState().profile?.tier ?? null);
+      setLiveMessage(`Connected — ${TIER_COPY[after.profile.tier].title}`);
+      setConnectedTier(after.profile.tier);
     } catch (err) {
+      const apiErr = toApiError(err);
+      if (apiErr.kind === 'cancelled') return;
       void haptics.error();
-      setError(toApiError(err));
+      setError(apiErr);
     } finally {
+      busyRef.current = false;
       setBusy(false);
+      setConfirmingBusy(false);
+      setConfirmingDiscard(false);
     }
   }, [clearError, connect, trimmed]);
 
@@ -362,12 +408,25 @@ export default function ConnectScreen() {
     if (router.canGoBack()) router.back();
   }, []);
 
+  const onOpenRegularKeyPage = useCallback(() => {
+    void openExternalOrSay(KEYS_URL, say, 'openrouter.ai/settings/keys');
+  }, [say]);
+  const onOpenManagementKeyPage = useCallback(() => {
+    void openExternalOrSay(MANAGEMENT_KEYS_URL, say, 'openrouter.ai/settings/management-keys');
+  }, [say]);
+
   if (connectedTier) {
     const canGoBack = router.canGoBack();
     const primaryDestination = connectedTier === 'management' ? '/' : '/(tabs)/models';
     return (
       <Screen testID="connect-success">
-        <View ref={successRef}>
+        <LiveRegion message={liveMessage} />
+        <View
+          ref={successRef}
+          accessible
+          accessibilityRole="header"
+          accessibilityLabel={`Connected — ${TIER_COPY[connectedTier].title}`}
+        >
           <ResultNotice tier={connectedTier} canGoBack={canGoBack} />
         </View>
         {canGoBack ? (
@@ -402,39 +461,11 @@ export default function ConnectScreen() {
     );
   }
 
-  const getKeySection = (
-    <Section gap={theme.spacing.xxs}>
-      <SectionHeader title="GET A KEY" />
-      <Surface bordered={false}>
-        <ListRow
-          title="Create a regular key"
-          subtitle="openrouter.ai/settings/keys"
-          onPress={() => {
-            openExternal(KEYS_URL);
-          }}
-          accessibilityHint="Opens openrouter.ai in your browser"
-        />
-        <View style={{ height: theme.hairline, backgroundColor: theme.colors.separator }} />
-        <ListRow
-          title="Create a Management key"
-          subtitle="openrouter.ai/settings/management-keys"
-          onPress={() => {
-            openExternal(MANAGEMENT_KEYS_URL);
-          }}
-          accessibilityHint="Opens openrouter.ai in your browser"
-        />
-      </Surface>
-      <Text variant="caption" tone="tertiary" numberOfLines={2}>
-        A Management key can create and delete every key. Add a spend limit and expiry before
-        pasting it.
-      </Text>
-    </Section>
-  );
-
   const guidanceCopy = TIER_COPY[guidanceTier];
 
   return (
     <Screen testID="connect">
+      <LiveRegion message={liveMessage} />
       <Section gap={theme.spacing.sm}>
         <Text variant="title2" accessibilityRole="header">
           Connect an OpenRouter account
@@ -447,16 +478,28 @@ export default function ConnectScreen() {
           changes this guidance.
         </Text>
         {profile ? (
-          <Text variant="caption" tone="warning">
-            A key is already stored on this device — connecting another replaces it.
-          </Text>
+          <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
+            <Icon name="warning" size={16} color={theme.colors.warning} />
+            <Text variant="caption" tone="warning" style={styles.hintText}>
+              A key is already stored on this device — connecting another replaces it.
+            </Text>
+          </View>
         ) : null}
       </Section>
 
-      {isFirstRun ? getKeySection : null}
-
       <Section gap={theme.spacing.md}>
         <SectionHeader title="PASTE A KEY" />
+        <Text variant="caption" tone="tertiary">
+          {DESTINATION_DISCLOSURE}
+        </Text>
+        {guidanceTier === 'management' ? (
+          <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
+            <Icon name="warning" size={16} color={theme.colors.warning} />
+            <Text variant="caption" tone="warning" style={styles.hintText}>
+              {MANAGEMENT_CONSEQUENCE}
+            </Text>
+          </View>
+        ) : null}
         <TextField
           accessibilityLabel="OpenRouter API key"
           mono
@@ -482,54 +525,18 @@ export default function ConnectScreen() {
           onSubmitEditing={() => {
             if (canSubmit) void onConnect();
           }}
+          maxLength={SECRET_MAX_LENGTH}
           placeholder="sk-or-v1-…"
           footer={
-            <View style={{ gap: theme.spacing.xs }}>
-              {showWarning ? (
-                <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
-                  <Icon name="warning" size={16} color={theme.colors.warning} />
-                  <Text variant="caption" tone="warning" style={styles.hintText}>
-                    This does not look like an OpenRouter key. You can still try — OpenRouter has
-                    the final say.
-                  </Text>
-                </View>
-              ) : (
-                <Text variant="caption" tone="tertiary">
-                  {trimmed.length === 0
-                    ? 'The key is checked against OpenRouter before it is saved.'
-                    : 'Looks like an OpenRouter key. It will be verified before it is stored.'}
-                </Text>
-              )}
-              {captureBlocked && revealed ? (
-                <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
-                  <Icon name="warning" size={16} color={theme.colors.warning} />
-                  <Text variant="caption" tone="warning" style={styles.hintText}>
-                    Screen-capture protection is unavailable on this device, so this key can be
-                    captured while it is shown.
-                  </Text>
-                </View>
-              ) : null}
-              <View style={[styles.footerActions, { gap: theme.spacing.sm }]}>
-                <Button
-                  label="Paste"
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy}
-                  onPress={() => {
-                    void onPaste();
-                  }}
-                  accessibilityHint="Fills the field from the clipboard"
-                />
-                <Button
-                  label={revealed ? 'Hide' : 'Show'}
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy}
-                  onPress={() => void toggleReveal()}
-                  accessibilityHint="Toggles whether the pasted key is visible on screen"
-                />
-              </View>
-            </View>
+            <SecretFooter
+              showWarning={showWarning}
+              isEmpty={trimmed.length === 0}
+              captureBlocked={captureBlocked}
+              revealed={revealed}
+              busy={busy}
+              onPaste={onPaste}
+              onToggleReveal={toggleReveal}
+            />
           }
         />
 
@@ -582,6 +589,7 @@ export default function ConnectScreen() {
               active={guidanceTier === tier}
               disabled={busy}
               onSelect={setGuidanceTier}
+              onAnnounce={say}
             />
           ))}
         </View>
@@ -631,12 +639,136 @@ export default function ConnectScreen() {
         </View>
       </Sheet>
 
-      {!isFirstRun ? getKeySection : null}
+      <GetKeySection
+        onOpenRegular={onOpenRegularKeyPage}
+        onOpenManagement={onOpenManagementKeyPage}
+      />
     </Screen>
   );
 }
 
 /* ------------------------------------------------------------ fragments -- */
+
+function LiveRegion({ message }: { message: string }) {
+  if (Platform.OS !== 'web') return null;
+  return (
+    <Text accessibilityLiveRegion="polite" style={styles.srOnly} testID="connect-live-region">
+      {message}
+    </Text>
+  );
+}
+
+/** GET A KEY reference, rendered below the paste action for every arrival so
+ *  field + Connect sit directly under the verdict. Memoized: rebuilt from
+ *  stable callbacks only, so per-keystroke renders skip it entirely. */
+const GetKeySection = memo(function GetKeySection({
+  onOpenRegular,
+  onOpenManagement,
+}: {
+  onOpenRegular: () => void;
+  onOpenManagement: () => void;
+}) {
+  const theme = useTheme();
+  return (
+    <Section gap={theme.spacing.xxs}>
+      <SectionHeader title="GET A KEY" />
+      <Surface bordered={false}>
+        <ListRow
+          external
+          title="Create a regular key"
+          subtitle="openrouter.ai/settings/keys"
+          onPress={onOpenRegular}
+          accessibilityHint="Opens openrouter.ai in your browser"
+        />
+        <View style={{ height: theme.hairline, backgroundColor: theme.colors.separator }} />
+        <ListRow
+          external
+          title="Create a Management key"
+          subtitle="openrouter.ai/settings/management-keys"
+          onPress={onOpenManagement}
+          accessibilityHint="Opens openrouter.ai in your browser"
+        />
+      </Surface>
+      <Text variant="caption" tone="tertiary">
+        {MANAGEMENT_CONSEQUENCE}
+      </Text>
+    </Section>
+  );
+});
+
+/** TextField footer: format hint, capture warning, Paste/Show actions.
+ *  Memoized on primitives + stable callbacks so a keystroke that changes
+ *  none of them skips the footer subtree (and its Button allocations). */
+const SecretFooter = memo(function SecretFooter({
+  showWarning,
+  isEmpty,
+  captureBlocked,
+  revealed,
+  busy,
+  onPaste,
+  onToggleReveal,
+}: {
+  showWarning: boolean;
+  isEmpty: boolean;
+  captureBlocked: boolean;
+  revealed: boolean;
+  busy: boolean;
+  onPaste: () => void;
+  onToggleReveal: () => void;
+}) {
+  const theme = useTheme();
+  return (
+    <View style={{ gap: theme.spacing.xs }}>
+      {showWarning ? (
+        <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
+          <Icon name="warning" size={16} color={theme.colors.warning} />
+          <Text variant="caption" tone="warning" style={styles.hintText}>
+            This does not look like an OpenRouter key. You can still try — OpenRouter has the final
+            say.
+          </Text>
+        </View>
+      ) : (
+        <Text variant="caption" tone="tertiary">
+          {isEmpty
+            ? 'The key is checked against OpenRouter before it is saved.'
+            : 'Looks like an OpenRouter key. It will be verified before it is stored.'}
+        </Text>
+      )}
+      {captureBlocked && revealed ? (
+        <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
+          <Icon name="warning" size={16} color={theme.colors.warning} />
+          <Text variant="caption" tone="warning" style={styles.hintText}>
+            Screen-capture protection is unavailable on this device, so this key can be captured
+            while it is shown.
+          </Text>
+        </View>
+      ) : null}
+      <View style={[styles.footerActions, { gap: theme.spacing.sm }]}>
+        <Button
+          label="Paste"
+          variant="ghost"
+          size="sm"
+          disabled={busy}
+          onPress={() => {
+            onPaste();
+          }}
+          accessibilityHint="Fills the field from the clipboard"
+        />
+        <Button
+          label={revealed ? 'Hide' : 'Show'}
+          variant="ghost"
+          size="sm"
+          disabled={busy}
+          expanded={revealed}
+          onPress={() => {
+            void onToggleReveal();
+          }}
+          accessibilityHint="Toggles whether the pasted key is visible on screen"
+        />
+      </View>
+    </View>
+  );
+});
 
 /**
  * One key type as a plain guidance button — deliberately NOT a radio. The
@@ -653,13 +785,14 @@ export default function ConnectScreen() {
  * and `currently showing this guidance`, so the persistent state is spoken
  * even after the activation-time verdict announcement has passed.
  */
-function KeyTypeRow({
+const KeyTypeRow = memo(function KeyTypeRow({
   tier,
   copy,
   recommended = false,
   active,
   disabled,
   onSelect,
+  onAnnounce,
 }: {
   tier: CredentialTier;
   copy: TierCopy;
@@ -667,6 +800,7 @@ function KeyTypeRow({
   active: boolean;
   disabled: boolean;
   onSelect: (tier: CredentialTier) => void;
+  onAnnounce?: (msg: string) => void;
 }) {
   const theme = useTheme();
   return (
@@ -674,7 +808,7 @@ function KeyTypeRow({
       testID={`key-tier-${tier}`}
       onPress={() => {
         void haptics.selection();
-        if (!active) announce(copy.verdict);
+        if (!active) (onAnnounce ?? announce)(copy.verdict);
         onSelect(tier);
       }}
       disabled={disabled}
@@ -682,14 +816,22 @@ function KeyTypeRow({
       accessibilityState={{ disabled, selected: active }}
       accessibilityLabel={`I have a ${copy.title} — show what it unlocks${recommended ? ', recommended' : ''}${active ? ', currently showing this guidance' : ''}`}
       accessibilityHint="Changes only the guidance above. OpenRouter decides the key type from the key you paste."
-      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
         {
           backgroundColor: theme.colors.surface,
           borderRadius: theme.radius.md,
           borderWidth: theme.hairline,
           borderColor: active ? theme.colors.accent : theme.colors.border,
         },
-        pressed && !disabled ? { backgroundColor: theme.colors.surfacePressed } : null,
+        (pressed || hovered) && !disabled ? { backgroundColor: theme.colors.surfacePressed } : null,
         focused && !disabled
           ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
           : null,
@@ -700,9 +842,13 @@ function KeyTypeRow({
           <Icon
             name={tier === 'management' ? 'keys' : 'key'}
             size={20}
-            tone={recommended ? 'accent' : 'secondary'}
+            tone={disabled ? 'disabled' : recommended ? 'accent' : 'secondary'}
           />
-          <Text variant="bodyStrong" style={{ marginStart: theme.spacing.sm, flex: 1 }}>
+          <Text
+            variant="bodyStrong"
+            tone={disabled ? 'disabled' : 'primary'}
+            style={{ marginStart: theme.spacing.sm, flex: 1 }}
+          >
             {copy.title}
           </Text>
           {recommended ? (
@@ -714,19 +860,19 @@ function KeyTypeRow({
                 borderRadius: theme.radius.pill,
               }}
             >
-              <Text variant="captionStrong" tone="accent">
+              <Text variant="captionStrong" tone={disabled ? 'disabled' : 'accent'}>
                 RECOMMENDED
               </Text>
             </View>
           ) : null}
         </View>
-        <Text variant="caption" tone="secondary" numberOfLines={2}>
+        <Text variant="caption" tone={disabled ? 'disabled' : 'secondary'}>
           {copy.summary}
         </Text>
       </View>
     </Pressable>
   );
-}
+});
 
 /** A can/cannot line. The glyph carries the meaning, not just colour. */
 function Bullet({
@@ -754,7 +900,12 @@ function ResultNotice({ tier, canGoBack }: { tier: CredentialTier; canGoBack: bo
   const theme = useTheme();
   const copy = TIER_COPY[tier];
   return (
-    <Surface level="sunken" padding={theme.spacing.xl} style={{ marginTop: theme.spacing.xxl }}>
+    <Surface
+      level="sunken"
+      bordered
+      padding={theme.spacing.xl}
+      style={{ marginTop: theme.spacing.xxl }}
+    >
       <View style={styles.resultIcon}>
         <Icon name="lock" size={26} tone="success" />
       </View>
@@ -788,6 +939,17 @@ const styles = StyleSheet.create({
   bulletIcon: { width: 18, paddingTop: 2 },
   bulletText: { flex: 1 },
   retryRow: { alignItems: 'center' },
+  // Visually hidden but kept in the accessibility tree (never display:none):
+  // the web live region mirroring ui/TextField's srOnly treatment.
+  srOnly: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    left: -9999,
+    top: 0,
+    opacity: 0,
+    overflow: 'hidden',
+  },
   resultIcon: { alignItems: 'center' },
   resultChip: { alignItems: 'center', marginTop: 12 },
 });

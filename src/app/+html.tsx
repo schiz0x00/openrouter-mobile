@@ -28,7 +28,11 @@ export default function Root({ children }: PropsWithChildren) {
           name="viewport"
           content="width=device-width, initial-scale=1, shrink-to-fit=no, viewport-fit=cover"
         />
+        <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FCFCFE" />
+        <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#03080A" />
+        <meta name="color-scheme" content="light dark" />
         <ScrollViewStyleReset />
+        <style>{`@media (prefers-color-scheme: dark){html,body{background:#03080A}}@media (prefers-color-scheme: light){html,body{background:#FCFCFE}}`}</style>
       </head>
       <body>{children}</body>
     </html>

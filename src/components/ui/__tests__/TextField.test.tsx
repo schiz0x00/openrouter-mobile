@@ -338,6 +338,47 @@ describe('TextField variants', () => {
     expect(onSecureToggle).toHaveBeenCalledTimes(1);
   });
 
+  it('hides the secure toggle entirely while the field is disabled', async () => {
+    const onSecureToggle = jest.fn();
+    await renderInTheme(
+      <TextField
+        label="Provider key"
+        secure
+        disabled
+        onSecureToggle={onSecureToggle}
+        value="secret"
+        onChangeText={jest.fn()}
+        placeholder="Paste key"
+        testID="secret"
+      />
+    );
+    // A disabled credential field (pending verify/create, locked form) must
+    // not offer a live reveal that flips the parent's secure state and
+    // repaints the secret — and must not announce an enabled button beside
+    // a disabled input.
+    expect(screen.queryByLabelText('Show text')).toBeNull();
+    expect(screen.queryByLabelText('Hide text')).toBeNull();
+    expect(onSecureToggle).not.toHaveBeenCalled();
+  });
+
+  it('hides the secure toggle when the field is not editable', async () => {
+    const onSecureToggle = jest.fn();
+    await renderInTheme(
+      <TextField
+        label="Provider key"
+        secure
+        editable={false}
+        onSecureToggle={onSecureToggle}
+        value="secret"
+        onChangeText={jest.fn()}
+        placeholder="Paste key"
+        testID="secret"
+      />
+    );
+    expect(screen.queryByLabelText('Show text')).toBeNull();
+    expect(onSecureToggle).not.toHaveBeenCalled();
+  });
+
   it('multiline grows from the 48 floor instead of a fixed height', async () => {
     await renderInTheme(
       <TextField

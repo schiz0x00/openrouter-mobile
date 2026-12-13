@@ -9,7 +9,12 @@
  * A can repopulate the account card after the user signed out of A.
  */
 
-import { useCredentialStore, setQueryClient } from '../credential';
+import { renderHook } from '@testing-library/react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+import { useCredentialPending, useCredentialStore, setQueryClient } from '../credential';
+import { queryKeys } from '../../hooks/queryKeys';
+import { setAppVisibility } from '../../lib/api/client';
 import type { ApiError } from '../../lib/api/errors';
 import * as SecureStore from 'expo-secure-store';
 import {
@@ -189,7 +194,10 @@ describe('epoch: a slow connect cannot overwrite a faster one', () => {
   it('keeps the last connect that actually completed', async () => {
     const route = stubKeyRoute();
 
-    const slow = useCredentialStore.getState().connect(KEY_A);
+    const slow = useCredentialStore
+      .getState()
+      .connect(KEY_A)
+      .catch((e: unknown) => e);
     await route.settle();
     const fast = useCredentialStore.getState().connect(KEY_B);
     await route.settle();
@@ -202,12 +210,58 @@ describe('epoch: a slow connect cannot overwrite a faster one', () => {
     route.peek()[0]?.succeed({
       data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
     });
-    await slow;
+    // Superseded: the loser must reject as cancelled, not resolve as if its
+    // (discarded) probe had connected — otherwise any caller other than the
+    // Connect screen reads a no-op as success.
+    expect(((await slow) as ApiError).kind).toBe('cancelled');
 
     const state = useCredentialStore.getState();
     expect(state.status).toBe('connected');
     expect(state.profile?.userId).toBe('user-b');
     expect(await loadCredential()).toBe(KEY_B);
+  });
+
+  it('rejects cancelled when a disconnect lands during the cache teardown', async () => {
+    // The post-probe checkpoints matter as much as the first one: teardown
+    // awaits, so a sign-out can land after a successful probe. Resolving
+    // there would report a disconnected-away connect as success to callers
+    // other than the Connect screen (and, at the save checkpoint, would
+    // write the key back after sign-out).
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, epoch: 1 });
+    const gate = defer<void>();
+    let cancelCalls = 0;
+    setQueryClient({
+      cancelQueries: async () => {
+        cancelCalls += 1;
+        if (cancelCalls === 1) await gate.promise;
+        return 0;
+      },
+      clear: () => undefined,
+    });
+
+    const connecting = useCredentialStore
+      .getState()
+      .connect(KEY_B)
+      .catch((e: unknown) => e);
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: PROFILE_B.label, is_management_key: true, creator_user_id: 'user-b' },
+      })
+    );
+    // Let the probe land so connect is parked in dropAccountCache's cancel.
+    await route.settle();
+
+    await useCredentialStore.getState().disconnect();
+    gate.resolve();
+
+    expect(((await connecting) as ApiError).kind).toBe('cancelled');
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('disconnected');
+    expect(state.profile).toBeNull();
+    expect(await loadCredential()).toBeNull();
   });
 });
 
@@ -570,6 +624,36 @@ describe('the key probe has a deadline', () => {
       );
     await connecting;
   });
+
+  it('carries a 429 Retry-After from the probe instead of dropping the header', async () => {
+    // The probe bypasses lib/api/client, so it must read the header itself:
+    // otherwise a rate-limited connect loses the server-named wait (deadline
+    // + remedy naming the real wait) the client path would have carried.
+    (globalThis as { fetch: unknown }).fetch = jest.fn(async () => ({
+      ok: false,
+      status: 429,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'retry-after' ? '60' : null),
+      },
+      body: null,
+      text: async () => JSON.stringify({ error: { message: 'Too many requests' } }),
+      json: async () => ({ error: { message: 'Too many requests' } }),
+    }));
+
+    const before = Date.now();
+    const error = (await useCredentialStore
+      .getState()
+      .connect(KEY_A)
+      .catch((e: unknown) => e)) as ApiError;
+    const after = Date.now();
+
+    expect(error.kind).toBe('rate_limited');
+    expect(error.retryAfterMs).toBe(60_000);
+    expect(error.retryAfterUntil).toBeGreaterThanOrEqual(before + 60_000);
+    expect(error.retryAfterUntil).toBeLessThanOrEqual(after + 60_000);
+    expect(error.remedy).toContain('60 seconds');
+    expect(await loadCredential()).toBeNull();
+  });
 });
 
 describe('verify: the foreground recency guard', () => {
@@ -753,5 +837,305 @@ describe('vault read unavailable: hydrate/verify stay retryable, never disconnec
     expect(state.status).toBe('invalid');
     expect(state.profile).toBeNull();
     expect(state.hydrated).toBe(true);
+  });
+});
+
+describe('verify: a settled checking error is not pending, and keeps its message', () => {
+  it('maps a vault-read failure to a retryable Secure store error, not generic unknown copy', async () => {
+    useCredentialStore.setState({ status: 'checking', profile: null, hydrated: true });
+    (SecureStore.getItemAsync as jest.Mock).mockImplementationOnce(() =>
+      Promise.reject(new Error('keystore locked native detail'))
+    );
+
+    await useCredentialStore.getState().verify();
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('checking');
+    expect(state.error?.message).toBe('Secure store unavailable. Try again.');
+    expect(state.error?.retryable).toBe(true);
+  });
+
+  it('useCredentialPending is false for settled checking+error, true for bare checking', async () => {
+    useCredentialStore.setState({ status: 'checking', profile: null, hydrated: true, error: null });
+    const bare = await renderHook(() => useCredentialPending());
+    expect(bare.result.current).toBe(true);
+    bare.unmount();
+
+    useCredentialStore.setState({
+      status: 'checking',
+      profile: null,
+      hydrated: true,
+      error: { message: 'offline', retryable: true } as unknown as ApiError,
+    });
+    const settled = await renderHook(() => useCredentialPending());
+    expect(settled.result.current).toBe(false);
+    settled.unmount();
+  });
+
+  it('vault-unavailable hydrate with a stored profile settles connected+error, not stranded checking', async () => {
+    // Profile in storage, secret only in the keychain: with empty in-memory
+    // mirrors the cold secret read really reaches SecureStore (a
+    // saveCredential here would short-circuit it from memory and leave the
+    // one-shot rejection queued to poison later tests).
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    secure.__store.set('or.credential.v1', KEY_A);
+    await AsyncStorage.setItem(
+      'or.credentialProfile.v1',
+      JSON.stringify({ ...PROFILE_A, verifiedAt: 4242 })
+    );
+    (SecureStore.getItemAsync as jest.Mock).mockImplementationOnce(() =>
+      Promise.reject(new Error('keystore busy'))
+    );
+
+    await useCredentialStore.getState().hydrate();
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('connected');
+    expect(state.profile?.userId).toBe('user-a');
+    expect(state.error?.message).toBe('Secure store unavailable. Try again.');
+    expect(state.lastVerifiedAt).toBe(4242);
+  });
+});
+
+describe('verify: invalid is not degraded to disconnected on the next foreground', () => {
+  it('restores invalid + the rejection error when no secret remains', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A });
+
+    const first = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((probe) => probe.rejectWith401());
+    await first;
+    expect(useCredentialStore.getState().status).toBe('invalid');
+    const rejection = useCredentialStore.getState().error;
+    expect(rejection).not.toBeNull();
+
+    await useCredentialStore.getState().verify({ source: 'foreground' });
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('invalid');
+    expect(state.error).toBe(rejection);
+  });
+});
+
+describe('verify: the probe joins the key-info cache fetch when the tier is known', () => {
+  it('routes through fetchQuery under the hook key with staleTime 0 (client 5xx retries accepted)', async () => {
+    // fetchKeyInfo (via the client) retries transient 5xx where the bare
+    // probeKey attempted once; joining the cache fetch is worth that.
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, epoch: 2 });
+    const fetchQuery = jest.fn(
+      async (_options: {
+        queryKey: readonly unknown[];
+        queryFn: (context: { signal?: AbortSignal }) => Promise<unknown>;
+        staleTime?: number;
+      }) => ({
+        label: PROFILE_A.label,
+        is_management_key: false,
+        creator_user_id: 'user-a',
+      })
+    );
+    setQueryClient({
+      cancelQueries: async () => 0,
+      clear: () => undefined,
+      setQueryData: (_key: readonly unknown[], data: unknown) => data,
+      fetchQuery,
+    } as never);
+
+    const outcome = await useCredentialStore.getState().verify();
+
+    expect(outcome).toBe('verified');
+    expect(fetchQuery).toHaveBeenCalledTimes(1);
+    expect(fetchQuery.mock.calls[0]?.[0]).toMatchObject({
+      queryKey: queryKeys.keyInfo('regular', 2),
+      staleTime: 0,
+    });
+    // No bare probe was issued: the cache fetch is the deduplication point.
+    expect(route.peek()).toHaveLength(0);
+    expect(useCredentialStore.getState().status).toBe('connected');
+  });
+});
+
+describe('verify: profile persistence is not on the critical path', () => {
+  it('skips the storage write entirely when unchanged and stored verifiedAt is fresh', async () => {
+    const route = stubKeyRoute();
+    const fresh = { ...PROFILE_A, verifiedAt: Date.now() };
+    await saveCredential(KEY_A, fresh);
+    useCredentialStore.setState({ status: 'connected', profile: fresh });
+    (AsyncStorage.setItem as jest.Mock).mockClear();
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((p) =>
+      p.succeed({
+        data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await verifying;
+    await route.settle();
+
+    expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('re-persists (without blocking the store write) once stored verifiedAt is stale', async () => {
+    const route = stubKeyRoute();
+    const stale = { ...PROFILE_A, verifiedAt: Date.now() - 2 * 60 * 60 * 1000 };
+    await saveCredential(KEY_A, stale);
+    useCredentialStore.setState({ status: 'connected', profile: stale });
+    const before = Date.now();
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((p) =>
+      p.succeed({
+        data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await verifying;
+
+    expect(useCredentialStore.getState().lastVerifiedAt).toBeGreaterThanOrEqual(before);
+    // loadProfile awaits applied vault mutations, so the fire-and-forget
+    // persist has landed by the time it answers.
+    const stored = await loadProfile();
+    expect(stored?.verifiedAt).toBeGreaterThanOrEqual(before);
+  });
+});
+
+describe('dropAccountCache: public queries survive a credential swap', () => {
+  it('cancels/removes only account queries and clears the mutation cache explicitly', async () => {
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A });
+    const seen: {
+      cancel?: (q: { queryKey: readonly unknown[] }) => boolean;
+      remove?: (q: { queryKey: readonly unknown[] }) => boolean;
+    } = {};
+    const mutationClear = jest.fn();
+    setQueryClient({
+      cancelQueries: async (filters?: {
+        predicate?: (q: { queryKey: readonly unknown[] }) => boolean;
+      }) => {
+        seen.cancel = filters?.predicate;
+        return 0;
+      },
+      clear: jest.fn(),
+      removeQueries: (filters?: {
+        predicate?: (q: { queryKey: readonly unknown[] }) => boolean;
+      }) => {
+        seen.remove = filters?.predicate;
+      },
+      getMutationCache: () => ({ getAll: () => [], clear: mutationClear }),
+    } as never);
+
+    await useCredentialStore.getState().disconnect();
+
+    expect(mutationClear).toHaveBeenCalledTimes(1);
+    const predicate = seen.remove ?? seen.cancel;
+    expect(predicate).toBeDefined();
+    // Preserved (public, epoch-free):
+    expect(predicate?.({ queryKey: ['models', 'public'] })).toBe(false);
+    expect(predicate?.({ queryKey: ['model', 'openai/gpt-5'] })).toBe(false);
+    expect(predicate?.({ queryKey: ['model', 'x', 'endpoints'] })).toBe(false);
+    expect(predicate?.({ queryKey: ['providers', 'icons'] })).toBe(false);
+    // Removed (account-scoped):
+    expect(predicate?.({ queryKey: ['models', 'user', 'regular', 3] })).toBe(true);
+    expect(predicate?.({ queryKey: ['credits', 'management', 3] })).toBe(true);
+    expect(predicate?.({ queryKey: ['keys', 'list', 'regular', 3] })).toBe(true);
+  });
+});
+
+describe('disconnect: a failed keychain delete is not a clean disconnect', () => {
+  it('retries once, keeps the session described, sets a retryable error and returns false', async () => {
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A });
+    (SecureStore.deleteItemAsync as jest.Mock).mockRejectedValue(new Error('keystore locked'));
+
+    const cleared = await useCredentialStore.getState().disconnect();
+
+    expect(cleared).toBe(false);
+    // Two attempts: the initial delete plus the one retry.
+    expect(SecureStore.deleteItemAsync).toHaveBeenCalledTimes(2);
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('connected');
+    expect(state.profile?.userId).toBe('user-a');
+    expect(state.error?.message).toMatch(/could not be removed from this device/);
+    expect(state.error?.remedy).toMatch(/Delete all local data/);
+    expect(state.error?.retryable).toBe(true);
+  });
+
+  it('aborts when a connect claimed after disconnect started (cache-teardown window)', async () => {
+    // Restore the setup delete behaviour (the previous test rejected it
+    // persistently, and clearAllMocks does not drop implementations).
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    (SecureStore.deleteItemAsync as jest.Mock).mockImplementation(async (k: string) => {
+      secure.__store.delete(k);
+    });
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, epoch: 1 });
+    const gate = defer<void>();
+    let cancelCalls = 0;
+    setQueryClient({
+      cancelQueries: async () => {
+        cancelCalls += 1;
+        if (cancelCalls === 1) await gate.promise;
+        return 0;
+      },
+      clear: () => undefined,
+    });
+
+    const disconnecting = useCredentialStore.getState().disconnect();
+    await route.settle();
+
+    const connectingB = useCredentialStore.getState().connect(KEY_B);
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: PROFILE_B.label, is_management_key: true, creator_user_id: 'user-b' },
+      })
+    );
+    await connectingB;
+    expect(useCredentialStore.getState().profile?.userId).toBe('user-b');
+
+    gate.resolve();
+    await expect(disconnecting).resolves.toBe(false);
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('connected');
+    expect(state.profile?.userId).toBe('user-b');
+    expect(await loadCredential()).toBe(KEY_B);
+  });
+});
+
+describe('the probe sends the same attribution headers as every other request', () => {
+  it('includes attribution always, and visibility only when the app is hidden', async () => {
+    const seen: Record<string, string>[] = [];
+    (globalThis as { fetch: unknown }).fetch = jest.fn(
+      async (_url: string, init: RequestInit = {}) => {
+        seen.push((init.headers ?? {}) as Record<string, string>);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          body: null,
+          text: async () => JSON.stringify({ data: { label: 'x', is_management_key: false } }),
+          json: async () => ({ data: { label: 'x', is_management_key: false } }),
+        };
+      }
+    );
+
+    try {
+      await useCredentialStore.getState().connect(KEY_A);
+      expect(seen[0]?.['HTTP-Referer']).toBeDefined();
+      expect(seen[0]?.['X-OpenRouter-Title']).toBe('OpenRouter Mobile');
+      expect(seen[0]?.['X-OpenRouter-App-Visibility']).toBeUndefined();
+
+      setAppVisibility(true);
+      await useCredentialStore.getState().connect(KEY_B);
+      expect(seen[1]?.['X-OpenRouter-App-Visibility']).toBe('hidden');
+    } finally {
+      setAppVisibility(false);
+    }
   });
 });

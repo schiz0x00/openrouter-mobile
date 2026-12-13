@@ -15,6 +15,9 @@ import { themes, type Theme, type ThemeName } from './tokens';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
+/** Bounded first-frame wait for the stored preference (shared with root layout). */
+export const BOOT_DEADLINE_MS = 1_500;
+
 const THEME_STORAGE_KEY = 'or.theme.v1';
 
 interface ThemeContextValue {
@@ -115,32 +118,67 @@ let storedPreference: ThemePreference | null = null;
 
 /** True once the import-time read has answered, with or without a value. */
 let preferenceSettled = Platform.OS === 'web';
-export const themePreferenceReady: Promise<void> =
-  Platform.OS === 'web'
-    ? Promise.resolve()
-    : AsyncStorage.getItem(THEME_STORAGE_KEY)
-        .then((stored) => {
-          if (isThemePreference(stored)) storedPreference = stored;
-        })
-        .catch(() => {
-          // A missing or unreadable preference simply falls back to `system`.
-        })
-        .finally(() => {
-          preferenceSettled = true;
-        });
 
 /**
- * Test seam: clear the module-level cache between mounts. The settled flag
- * goes with it — clearing only the value would leave the mount effect on its
- * settled branch, resolving the just-cleared `null` instead of re-reading
+ * Starts the one storage read of the stored preference and resolves when it
+ * has answered (with or without a value). The provider's mount effect awaits
+ * this promise instead of issuing a second concurrent `getItem` for the same
+ * key — on slow cold storage a duplicate read delayed the first frame past
+ * the root boot gate that had already awaited this read.
+ */
+function startThemePreferenceRead(): Promise<void> {
+  if (Platform.OS === 'web') return Promise.resolve();
+  return AsyncStorage.getItem(THEME_STORAGE_KEY)
+    .then((stored) => {
+      if (isThemePreference(stored)) storedPreference = stored;
+    })
+    .catch(() => {
+      // A missing or unreadable preference simply falls back to `system`.
+    })
+    .finally(() => {
+      preferenceSettled = true;
+    });
+}
+
+export let themePreferenceReady: Promise<void> = startThemePreferenceRead();
+
+/**
+ * A promise that starts its storage read on first await/then, not at reset.
+ * The test seam's contract is reset → seed storage → mount: an eager read at
+ * reset would capture the pre-seed value (the storage mock reads its map
+ * synchronously at call time), and the mount would consume that stale answer
+ * exactly as the old already-resolved import promise did. Lazy, the first
+ * consumer — the mount effect that hydrates from it — starts the one read.
+ * Production never resets, so the import-time read above still starts eager.
+ */
+function lazyThemePreferenceRead(): Promise<void> {
+  let started: Promise<void> | null = null;
+  const start = (): Promise<void> => {
+    started ??= startThemePreferenceRead();
+    return started;
+  };
+  const lazy: PromiseLike<void> = {
+    then: (onFulfilled, onRejected) => start().then(onFulfilled, onRejected),
+  };
+  return lazy as Promise<void>;
+}
+
+/**
+ * Test seam: clear the module-level cache between mounts and arm a fresh
+ * read. The settled flag goes with it — clearing only the value would leave
+ * the mount effect resolving the just-cleared `null` instead of re-reading
  * storage, so a test could never seed a stored preference and observe
- * hydration. The mount effect re-settles the flag when its fresh read
- * answers, so only the first mount after a reset re-reads; later mounts use
- * the cache exactly as production mounts do.
+ * hydration. Reassigning `themePreferenceReady` matters for the same reason:
+ * the mount effect consumes that promise, so a reset that left the old,
+ * already-resolved import-time promise in place would resolve `null` from
+ * the cleared cache and never look at storage again. The fresh read
+ * re-settles the flag when it answers, so only the first mount after a reset
+ * re-reads; later mounts use the cache exactly as production mounts do.
  */
 export function resetStoredThemePreferenceForTests(): void {
   storedPreference = null;
   preferenceSettled = false;
+  themePreferenceReady = lazyThemePreferenceRead();
 }
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
@@ -165,15 +203,17 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
-    // On native the import-time read has normally answered already and this
-    // resolves at once from memory. A fresh read happens only when it has not
-    // (a test, or a store that was slow) — and always on web.
+    const deadlineTimer = setTimeout(() => {
+      if (!cancelled) setHydrated(true);
+    }, BOOT_DEADLINE_MS);
+    // Consume the import-time read on native instead of issuing a second
+    // concurrent getItem; web does its post-hydration fresh read.
     const read: Promise<ThemePreference | null> =
-      preferenceSettled && Platform.OS !== 'web'
-        ? Promise.resolve(storedPreference)
-        : AsyncStorage.getItem(THEME_STORAGE_KEY).then((stored) =>
+      Platform.OS === 'web'
+        ? AsyncStorage.getItem(THEME_STORAGE_KEY).then((stored) =>
             isThemePreference(stored) ? stored : null
-          );
+          )
+        : themePreferenceReady.then(() => storedPreference);
     read
       .then((stored) => {
         // Cache before the cancellation check: the `finally` below settles
@@ -190,21 +230,19 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         if (!cancelled) setHydrated(true);
       })
       .finally(() => {
-        // A fresh read re-settles the flag, as the import-time read does, so
-        // only the first mount after a reset (or before the import read
-        // answered) touches storage again; later mounts resolve from memory
-        // and cannot pick up a value a prior mount's press left in storage.
+        clearTimeout(deadlineTimer);
         preferenceSettled = true;
       });
     return () => {
       cancelled = true;
+      clearTimeout(deadlineTimer);
     };
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    void AccessibilityInfo.isReduceMotionEnabled().then((enabled) => {
-      if (!cancelled) setReduceMotion(enabled);
+    void reduceMotionReady.then(() => {
+      if (!cancelled) setReduceMotion(storedReduceMotion ?? false);
     });
     const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', (enabled) => {
       setReduceMotion(enabled);

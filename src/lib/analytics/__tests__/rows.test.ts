@@ -175,6 +175,24 @@ describe('readString', () => {
     expect(readString({ model: null }, 'model')).toBeNull();
     expect(readString({ model: 'x/y' }, 'model')).toBe('x/y');
   });
+
+  it('strips C0/C1 and bidi controls that could spoof attribution', () => {
+    // U+202E (RLO) and U+2066 (LRI) reorder adjacent text visually; C0/C1
+    // controls can smuggle terminal/log escape sequences into labels.
+    const hostile = 'openai/‮gpt⁦\u0007\u0085‏﻿-5';
+    expect(readString({ model: hostile }, 'model')).toBe('openai/gpt-5');
+    expect(readString({ model: '‮\u0000' }, 'model')).toBeNull();
+  });
+
+  it('caps a cell at 256 code points without splitting a surrogate pair', () => {
+    const long = 'a'.repeat(300);
+    const capped = readString({ model: long }, 'model');
+    expect(capped).toHaveLength(256);
+    const emoji = '\u{1F600}'.repeat(300);
+    const cappedEmoji = readString({ model: emoji }, 'model');
+    expect([...cappedEmoji!]).toHaveLength(256);
+    expect(cappedEmoji).toHaveLength(512);
+  });
 });
 
 /**

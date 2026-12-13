@@ -39,10 +39,11 @@
 
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
-import { Platform } from 'react-native';
+import { AccessibilityInfo, Platform } from 'react-native';
 
 import WorkspacesScreen from '../workspaces';
 import { ApiError } from '../../lib/api/errors';
+import { useCredentialStore } from '../../state/credential';
 import { clearAllLocalData } from '../../lib/storage/clearAll';
 import {
   givenApi,
@@ -54,6 +55,43 @@ import {
   routerMock,
   waitFor,
 } from '../../testing/screen';
+
+/**
+ * Render-count probe for the w2 card, used by the hoisted-editor isolation
+ * test below. `RowGroup` is the outermost element of every `WorkspaceCard`
+ * (`testID={`workspace-${id}`}`), so wrapping that one instance in a
+ * `React.Profiler` scopes `onRender` to the w2 subtree: the callback fires
+ * iff the card actually re-renders and commits. Unlike the previous
+ * onPress-identity pin — the toggle is a `useCallback` in the card, stable
+ * across re-renders by construction — this fails if `memo()` is removed
+ * from `WorkspaceCard`. The wrapper is transparent for every other
+ * `RowGroup` in every other test in this file.
+ */
+const mockW2CardRenders = { count: 0 };
+
+jest.mock('../../components/ui', () => {
+  const React = jest.requireActual('react') as typeof import('react');
+  const actual = jest.requireActual('../../components/ui') as typeof import('../../components/ui');
+  const ActualRowGroup = actual.RowGroup;
+
+  function RowGroup(props: React.ComponentProps<typeof ActualRowGroup>) {
+    if (props.testID !== 'workspace-w2') {
+      return React.createElement(ActualRowGroup, props);
+    }
+    return React.createElement(
+      React.Profiler,
+      {
+        id: 'workspace-w2-card',
+        onRender: () => {
+          mockW2CardRenders.count += 1;
+        },
+      },
+      React.createElement(ActualRowGroup, props)
+    );
+  }
+
+  return { ...actual, RowGroup };
+});
 
 const WORKSPACE = {
   id: 'w1',
@@ -168,6 +206,7 @@ describe('a workspace with only a lifetime cap', () => {
     expect(result.queryByText(/No cap is set on this workspace/)).toBeNull();
     expect(result.getByText(/reports the cap, not the spend against it/)).toBeTruthy();
     expect(result.getByText('$5K')).toBeTruthy();
+    expect(result.getByText(/One total\. It never refills/)).toBeTruthy();
   });
 });
 
@@ -184,7 +223,11 @@ describe('clearing a cap', () => {
     await fireEvent.press(result.getByTestId('budget-clear-monthly'));
 
     await waitFor(() => {
-      expect(mockedOpenrouter.deleteWorkspaceBudget).toHaveBeenCalledWith('w1', 'monthly');
+      expect(mockedOpenrouter.deleteWorkspaceBudget).toHaveBeenCalledWith(
+        'w1',
+        'monthly',
+        expect.anything()
+      );
     });
     expect(mockedOpenrouter.upsertWorkspaceBudget).not.toHaveBeenCalled();
   });
@@ -222,7 +265,12 @@ describe('setting a cap', () => {
     await fireEvent.press(result.getByTestId('budget-save-monthly'));
 
     await waitFor(() => {
-      expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalledWith('w1', 'monthly', 250);
+      expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalledWith(
+        'w1',
+        'monthly',
+        250,
+        expect.anything()
+      );
     });
   });
 
@@ -358,7 +406,12 @@ describe('a wipe landing while a budget save is in flight', () => {
     await userEvent.type(field, '250');
     await fireEvent.press(result.getByTestId('budget-save-monthly'));
     await waitFor(() =>
-      expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalledWith('w1', 'monthly', 250)
+      expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalledWith(
+        'w1',
+        'monthly',
+        250,
+        expect.anything()
+      )
     );
 
     await clearAllLocalData();
@@ -367,11 +420,11 @@ describe('a wipe landing while a budget save is in flight', () => {
       expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
     );
 
-    // No discard prompt here, unlike the un-wiped failed-save flow: the
-    // editor seeds its "original" amount from the cached row, and the
-    // guarded rollback never restored that row — so the typed $250 now
-    // matches the seed and Cancel simply closes.
+    // The seed is frozen at open ($500), so the typed $250 is still dirty even
+    // though the wipe superseded the rollback: Cancel asks before discarding.
     await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.getByText(/Discard changes\?/)).toBeTruthy());
+    await fireEvent.press(result.getByTestId('budget-discard-monthly'));
     await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
 
     // The rollback was superseded by the wipe, so the cache was NOT restored
@@ -536,7 +589,7 @@ describe('a regular key', () => {
 });
 
 describe('an unknown future reset cadence', () => {
-  it('renders it read-only, verbatim, and counts it as a cap', async () => {
+  it('renders it read-only, humanised, and counts it as a cap', async () => {
     // The schema parses `reset_interval` as an open enum, so a cadence this
     // app does not know ('yearly') arrives intact. It used to render no row
     // at all and the card reported "No caps" about a set containment control.
@@ -546,15 +599,15 @@ describe('an unknown future reset cadence', () => {
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result);
 
-    await waitFor(() => expect(result.getByText('yearly')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Yearly')).toBeTruthy());
     expect(result.getByText('$900.00')).toBeTruthy();
-    expect(result.getByText(/cannot be changed here/)).toBeTruthy();
-    // Counted in the header, and the card carries the Capped chip.
+    expect(result.getByText(/does not accept an edit for it/)).toBeTruthy();
+    // Counted in the header; no Capped/Open chip states it again on the row.
     expect(result.getByText('1 capped')).toBeTruthy();
     expect(result.queryByText('No caps')).toBeNull();
 
     // Read-only: tapping the row opens no editor (the PUT cannot address it).
-    await fireEvent.press(result.getByText('yearly'));
+    await fireEvent.press(result.getByText('Yearly'));
     expect(result.queryByTestId('budget-input-daily')).toBeNull();
   });
 
@@ -565,10 +618,11 @@ describe('an unknown future reset cadence', () => {
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result);
 
-    await waitFor(() => expect(result.getByText('yearly')).toBeTruthy());
-    // The known intervals are Open too; the yearly row joins them as Open
-    // and, being uncapped, does not count toward the header.
-    expect(result.getAllByText('Open').length).toBeGreaterThan(0);
+    await waitFor(() => expect(result.getByText('Yearly')).toBeTruthy());
+    // Every uncapped interval (the three known plus yearly) reads "No limit"
+    // with no Open chip, and yearly does not count toward the header.
+    expect(result.getAllByText('No limit')).toHaveLength(4);
+    expect(result.queryByText('Open')).toBeNull();
     expect(result.getByText('No caps')).toBeTruthy();
   });
 });
@@ -644,10 +698,16 @@ describe('the screen-level budget editor', () => {
     await userEvent.type(field, '250');
     await fireEvent.press(result.getByTestId('budget-save-monthly'));
     await waitFor(() => {
-      expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalledWith('w2', 'monthly', 250);
+      expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalledWith(
+        'w2',
+        'monthly',
+        250,
+        expect.anything()
+      );
     });
     expect(mockedOpenrouter.upsertWorkspaceBudget).not.toHaveBeenCalledWith(
       'w1',
+      expect.anything(),
       expect.anything(),
       expect.anything()
     );
@@ -758,17 +818,437 @@ describe('the hoisted budget editor', () => {
   it('does not re-render other cards when the editor opens or its budgets settle', async () => {
     // Opening the editor flips screen state (editingTarget) and subscribes
     // the screen to the edited workspace's budgets; neither may re-render
-    // the other visible cards. The pin is w2's expand-toggle host press
-    // closure: recreated iff that card's Pressable re-renders.
+    // the other visible cards. The probe is a React Profiler scoped to the
+    // w2 card subtree (see the RowGroup mock at the top of this file): it
+    // counts actual w2 commits, so removing `memo()` from WorkspaceCard —
+    // or destabilising renderItem — fails here. (The previous pin compared
+    // the expand Pressable's onPress identity, which is a useCallback in
+    // the card and therefore stable across re-renders even unmemoized: it
+    // could only ever detect a remount.)
     givenApi({ fetchWorkspaces: [WORKSPACE, STAGING] });
     const result = await renderScreen(<WorkspacesScreen />);
     await waitFor(() => expect(result.getByTestId('workspace-expand-w2')).toBeTruthy());
-    const expandBefore = result.getByTestId('workspace-expand-w2').props.onPress;
+    await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+
+    // Discard mount commits; count only what happens from here on.
+    mockW2CardRenders.count = 0;
 
     await expandCard(result, 'w1');
+    expect(mockW2CardRenders.count).toBe(0);
+
     await fireEvent.press(await waitFor(() => result.getByTestId('budget-daily')));
     await waitFor(() => expect(result.getByTestId('budget-input-daily')).toBeTruthy());
+    expect(mockW2CardRenders.count).toBe(0);
 
-    expect(result.getByTestId('workspace-expand-w2').props.onPress).toBe(expandBefore);
+    // Positive control: the probe is live — expanding w2 itself (its own
+    // `expanded` prop flips, so memo correctly does not bail) re-renders
+    // its subtree and must be counted.
+    await expandCard(result, 'w2');
+    await waitFor(() => expect(mockW2CardRenders.count).toBeGreaterThan(0));
+  });
+});
+
+describe('round-5 corrections', () => {
+  it('states the amount hint per period, not "per refills day"', async () => {
+    const result = await openEditor('Monthly');
+    expect(
+      result.getByText('What Production can spend per month before requests are refused')
+    ).toBeTruthy();
+    expect(result.queryByText(/per refills/)).toBeNull();
+  });
+
+  it('qualifies the editor intro when BYOK spend is not counted against caps', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, include_byok_in_budgets: false }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await openEditor('Monthly');
+    expect(
+      result.getByText(/not charged against this cap, so the cap will not stop them/)
+    ).toBeTruthy();
+  });
+
+  it('does not state capped/open chips on budget rows or the header', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('1 capped')).toBeTruthy());
+    expect(result.queryByText('Capped')).toBeNull();
+    expect(result.queryByText('Open')).toBeNull();
+  });
+
+  it('qualifies logging storage by a 0% sample rate', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, io_logging_sampling_rate: 0 }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText(/sample rate is 0%/)).toBeTruthy());
+    expect(
+      result.getByText(/At a 0% sample rate, no prompt or completion text is stored/)
+    ).toBeTruthy();
+  });
+
+  it('renders an image-model default instead of claiming no defaults are set', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, default_image_model: 'openai/gpt-image-1' }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('openai/gpt-image-1')).toBeTruthy());
+    expect(result.getByText('Default image model')).toBeTruthy();
+    expect(result.queryByText('Not set')).toBeNull();
+  });
+
+  it('closes the editor on a converged (404) removal instead of rolling the cap back', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    givenApiFailure(
+      'deleteWorkspaceBudget',
+      new ApiError({ kind: 'not_found', message: 'That budget was not found.' })
+    );
+    const result = await openEditor('Monthly');
+    await fireEvent.press(result.getByTestId('budget-request-clear-monthly'));
+    await waitFor(() => expect(result.getByTestId('budget-clear-monthly')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('budget-clear-monthly'));
+    await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
+    expect(result.queryByText('That budget was not found.')).toBeNull();
+    expect(mockedOpenrouter.deleteWorkspaceBudget).toHaveBeenCalledWith(
+      'w1',
+      'monthly',
+      expect.anything()
+    );
+  });
+
+  it('shows a failed save error only in the form and a failed removal only in the clear panel', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    givenApiFailure(
+      'upsertWorkspaceBudget',
+      new ApiError({ kind: 'server', message: 'Save failed badly.' })
+    );
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, '250');
+    await fireEvent.press(result.getByTestId('budget-save-monthly'));
+    await waitFor(() => expect(result.getByText('Save failed badly.')).toBeTruthy());
+
+    givenApiFailure(
+      'deleteWorkspaceBudget',
+      new ApiError({ kind: 'server', message: 'Removal failed badly.' })
+    );
+    await fireEvent.press(result.getByTestId('budget-request-clear-monthly'));
+    await waitFor(() => expect(result.getByTestId('budget-clear-monthly')).toBeTruthy());
+    // The stale save failure must not be attributed to the removal panel.
+    expect(result.queryByText('Save failed badly.')).toBeNull();
+
+    await fireEvent.press(result.getByTestId('budget-clear-monthly'));
+    await waitFor(() => expect(result.getByText('Removal failed badly.')).toBeTruthy());
+    expect(result.queryByText('Save failed badly.')).toBeNull();
+  });
+
+  it('keeps the amount field disabled while a save is in flight', async () => {
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.upsertWorkspaceBudget as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        })
+    );
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, '250');
+    await fireEvent.press(result.getByTestId('budget-save-monthly'));
+
+    await waitFor(() =>
+      expect(result.getByTestId('budget-input-monthly').props.editable).toBe(false)
+    );
+    deferred.resolve?.({ ...MONTHLY_CAP, limit_usd: 250 });
+  });
+
+  it('freezes the editor seed at open so a refetch cannot remove Remove cap or dirty the form', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await openEditor('Monthly');
+    expect(result.getByTestId('budget-input-monthly').props.value).toBe('500');
+
+    // Another client removes the cap; a refetch now answers with none.
+    (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockResolvedValue([]);
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      list.props.refreshControl.props.onRefresh();
+    });
+    await waitFor(() => expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(2));
+
+    // Frozen seed: the field, Remove cap and the clean (non-dirty) state hold.
+    expect(result.getByTestId('budget-input-monthly').props.value).toBe('500');
+    expect(result.getByTestId('budget-request-clear-monthly')).toBeTruthy();
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
+  });
+
+  it('announces a successful save so it is distinguishable from Cancel', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await openEditor('Monthly');
+      const field = result.getByTestId('budget-input-monthly');
+      await userEvent.type(field, '250');
+      await fireEvent.press(result.getByTestId('budget-save-monthly'));
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('Monthly cap saved.'));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('moves focus when the discard confirmation replaces the form', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await openEditor('Monthly');
+      const field = result.getByTestId('budget-input-monthly');
+      await userEvent.type(field, '250');
+      await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+      await waitFor(() => expect(result.getByText(/Discard changes\?/)).toBeTruthy());
+      await waitFor(() => expect(spy).toHaveBeenCalled());
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('returns focus to the invoking budget row when the editor dismisses', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await openEditor('Monthly');
+      // Capture the Modal's onDismiss while the sheet is presented (a closed
+      // Modal renders no host to find). Walk the test-renderer tree to the
+      // Modal composite — the Sheet.test pattern.
+      type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
+      const holder: { node: TreeNode | null } = { node: null };
+      const walk = (node: unknown): void => {
+        if (!node || typeof node !== 'object' || holder.node) return;
+        const current = node as TreeNode;
+        if (
+          current.props?.testID === 'budget-editor-monthly' &&
+          typeof current.props?.onDismiss === 'function' &&
+          'visible' in (current.props ?? {})
+        ) {
+          holder.node = current;
+          return;
+        }
+        (Array.isArray(current.children) ? current.children : []).forEach(walk);
+      };
+      walk(result.root);
+      expect(holder.node).toBeTruthy();
+      const fireDismiss = holder.node!.props!.onDismiss as () => void;
+
+      const field = result.getByTestId('budget-input-monthly');
+      await userEvent.type(field, '250');
+      await fireEvent.press(result.getByTestId('budget-save-monthly'));
+      await waitFor(() => expect(result.queryByTestId('budget-save-monthly')).toBeNull());
+
+      // The sheet has closed; focus returns only once the Modal reports
+      // dismissal complete (Sheet's onDismiss), not from the close handler.
+      spy.mockClear();
+      await act(async () => {
+        fireDismiss();
+      });
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('marks caps stale on the collapsed header when a budgets refetch fails', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('1 capped')).toBeTruthy());
+    expect(result.queryByText('Caps stale')).toBeNull();
+
+    // Collapse, then fail the refetch a pull-to-refresh triggers: the cached
+    // count stays, but the collapsed header must say it is stale.
+    await expandCard(result);
+    await waitFor(() => expect(result.queryByTestId('budget-monthly')).toBeNull());
+    givenApiFailure(
+      'fetchWorkspaceBudgets',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      list.props.refreshControl.props.onRefresh();
+    });
+    await waitFor(() => expect(result.getByText('Caps stale')).toBeTruthy());
+    expect(result.getByText('1 capped')).toBeTruthy();
+  });
+
+  it('advances the raw offset past a duplicate-only page instead of exhausting', async () => {
+    const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (params?.offset === 1) return { data: [WORKSPACE], totalCount: 3 };
+        if (params?.offset === 2) return { data: [second], totalCount: 2 };
+        return { data: [WORKSPACE], totalCount: 3 };
+      }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+
+    // Offset 1 returns only a duplicate of page 1: not exhausted, cursor moves.
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    expect(result.queryByText(/no further workspaces/)).toBeNull();
+
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+    const offsets = (mockedOpenrouter.fetchWorkspaces as jest.Mock).mock.calls.map(
+      (call) => (call[0] as { offset?: number } | undefined)?.offset
+    );
+    expect(offsets).toContain(2);
+  });
+});
+
+/* --------------------------- spillover: parsed echo, a11y, gates (#3/#5/#6/#11/#14) -- */
+
+describe('the parsed cap amount echo', () => {
+  it('echoes a decimal-comma entry at its true value before save', async () => {
+    // `25,50` parses as $25.50, not $2,550: the field must show the amount
+    // that will actually be saved, under the field, before the user commits.
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.type(field, '12,50');
+    await waitFor(() => expect(result.getByText('$12.50')).toBeTruthy());
+  });
+});
+
+describe('flag and row accessibility labels', () => {
+  it('groups each flag into one label naming its state and consequence, and labels unset defaults', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('BYOK spend in budgets')).toBeTruthy());
+    expect(
+      result.getByLabelText(
+        'BYOK spend in budgets, Counted: Requests served with your own provider key are charged against these caps, so a capped workspace stops your own-key traffic too.'
+      )
+    ).toBeTruthy();
+    expect(result.getByLabelText('Defaults, not set')).toBeTruthy();
+  });
+
+  it('announces an unknown-cadence row as disabled', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, reset_interval: 'yearly', limit_usd: 900 }],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('Yearly')).toBeTruthy());
+    expect(result.getByLabelText('Yearly, $900.00, Spend not shown, disabled')).toBeTruthy();
+  });
+});
+
+describe('credential checking states (#11)', () => {
+  it('shows a retryable error for a settled checking failure, and the skeleton while checking without one', async () => {
+    const result = await renderScreen(<WorkspacesScreen />, { tier: null });
+
+    // Settled `checking` + retained error: `useCredentialPending` is false
+    // here, so a pending-gated error branch is dead — this must render the
+    // retryable error, never a perpetual skeleton or the no-account copy.
+    const failure = new ApiError({ kind: 'offline', message: 'You are offline.' });
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: null,
+        hydrated: true,
+        error: failure,
+      });
+    });
+    await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+    expect(result.getByText('Try again')).toBeTruthy();
+    expect(result.queryByText('No account connected')).toBeNull();
+
+    // Checking with no retained error: no verdict yet, so the skeleton.
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: { label: 'sk-or-v1-test…test', tier: 'management', userId: 'user_1' },
+        hydrated: true,
+        error: null,
+      });
+    });
+    await waitFor(() => expect(result.getByLabelText(/Loading/)).toBeTruthy());
+    expect(result.queryByText('No account connected')).toBeNull();
+    expect(result.queryByText('Connect a key')).toBeNull();
+  });
+});
+
+describe('the no-account Connect press (#3)', () => {
+  it('pushes Connect only once on a double press', async () => {
+    const result = await renderScreen(<WorkspacesScreen />, { tier: null });
+    await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+    await fireEvent.press(result.getByText('Connect a key'));
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
+  });
+});
+
+describe('load-more credential and wipe guards (#14)', () => {
+  it('forces a credential verify when load-more is rejected as unauthorized', async () => {
+    const originalVerify = useCredentialStore.getState().verify;
+    const verifyMock = jest.fn(async () => 'failed' as const);
+    useCredentialStore.setState({ verify: verifyMock });
+    try {
+      (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+        async (params: { offset?: number }) => {
+          if (params?.offset === 1) {
+            throw new ApiError({ kind: 'unauthorized', message: 'OpenRouter rejected this key.' });
+          }
+          return { data: [WORKSPACE], totalCount: 2 };
+        }
+      );
+      const result = await renderScreen(<WorkspacesScreen />);
+      await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+
+      await fireEvent.press(result.getByText('Load more workspaces'));
+      await waitFor(() => expect(verifyMock).toHaveBeenCalled());
+      await waitFor(() => expect(result.getByText('OpenRouter rejected this key.')).toBeTruthy());
+    } finally {
+      useCredentialStore.setState({ verify: originalVerify });
+    }
+  });
+
+  it('discards a load-more page that lands after a wipe', async () => {
+    // This fetch is direct, outside React Query, so the wipe's
+    // `cancelQueries` cannot reach it: only the captured wipe generation
+    // can discard the late page instead of writing its rows back.
+    const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+    let resolvePage: ((value: unknown) => void) | undefined;
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      (params: { offset?: number }) => {
+        if (params?.offset === 1) {
+          return new Promise((resolve) => {
+            resolvePage = resolve;
+          });
+        }
+        return Promise.resolve({ data: [WORKSPACE], totalCount: 2 });
+      }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await clearAllLocalData();
+    resolvePage?.({ data: [second], totalCount: 2 });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(result.queryByText('Staging')).toBeNull();
   });
 });

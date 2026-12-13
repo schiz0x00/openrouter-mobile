@@ -586,4 +586,178 @@ describe('restorePublicQueryCache', () => {
     await expect(qc.restorePublicQueryCache(target)).resolves.toBe(false);
     expect(target.getQueryData(queryKeys.models())).toBeUndefined();
   });
+
+  /** Lets pending `readAsStringAsync` continuations run so a restore reaches its deferral point. */
+  async function flushMicrotasks(times = 20): Promise<void> {
+    for (let i = 0; i < times; i += 1) await Promise.resolve();
+  }
+
+  it('does not hydrate credential-shaped keys crafted into a stored file', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([
+      { key: queryKeys.models(), data: [{ id: 'openai/gpt' }] },
+      { key: queryKeys.credits('management', 1), data: { total_credits: 20 } },
+      { key: queryKeys.userModels('management', 1), data: [{ id: 'mine/gpt' }] },
+      { key: queryKeys.providerIcons(), data: [{ slug: 'openai' }] },
+      { key: ['providers', 'public'], data: [{ slug: 'openai' }] },
+      { key: ['providers', 'management', 1], data: { secret: true } },
+    ]);
+    // One hostile payload in both bucket files: the write allow-list would
+    // never have produced it, so restore must filter it again on the way in.
+    const hostile = storedPayload(source, () => true);
+    fs.__store.set(MODELS_URI, hostile);
+    fs.__store.set(PROVIDERS_URI, hostile);
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
+    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+    expect(target.getQueryData(queryKeys.providerIcons())).toEqual([{ slug: 'openai' }]);
+    expect(target.getQueryData(['providers', 'public'])).toEqual([{ slug: 'openai' }]);
+    expect(target.getQueryData(queryKeys.credits('management', 1))).toBeUndefined();
+    expect(target.getQueryData(queryKeys.userModels('management', 1))).toBeUndefined();
+    expect(target.getQueryData(['providers', 'management', 1])).toBeUndefined();
+  });
+
+  it('rejects a bucket file whose savedAt is far in the future', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([{ key: queryKeys.models(), data: [{ id: 'openai/gpt' }] }]);
+    fs.__store.set(
+      MODELS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'models', Date.now() + 60 * 60_000)
+    );
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(false);
+    expect(target.getQueryData(queryKeys.models())).toBeUndefined();
+  });
+
+  it('drops a query whose dataUpdatedAt is far in the future instead of pinning it fresh', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([{ key: queryKeys.models(), data: [{ id: 'openai/gpt' }] }]);
+    const payload = JSON.parse(storedPayload(source, (q) => q.queryKey[0] === 'models')) as {
+      state: { queries: { state: { dataUpdatedAt: number } }[] };
+    };
+    const firstQuery = payload.state.queries[0];
+    if (!firstQuery) throw new Error('expected one stored query');
+    firstQuery.state.dataUpdatedAt = Date.now() + 60 * 60_000;
+    fs.__store.set(MODELS_URI, JSON.stringify(payload));
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(false);
+    expect(target.getQueryData(queryKeys.models())).toBeUndefined();
+  });
+
+  it('deletes a leftover legacy file once a bucket file has restored', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([{ key: queryKeys.models(), data: [{ id: 'openai/gpt' }] }]);
+    const payload = storedPayload(source, (q) => q.queryKey[0] === 'models');
+    fs.__store.set(MODELS_URI, payload);
+    fs.__store.set(LEGACY_URI, payload);
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
+    expect(fs.__store.has(LEGACY_URI)).toBe(false);
+    expect(fs.deleteAsync).toHaveBeenCalledWith(LEGACY_URI, { idempotent: true });
+  });
+
+  it('writes the migrated bucket files before deleting the legacy file', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([
+      { key: queryKeys.models(), data: [{ id: 'openai/gpt' }] },
+      { key: queryKeys.providerIcons(), data: [{ slug: 'openai' }] },
+    ]);
+    fs.__store.set(LEGACY_URI, storedPayload(source, isPersistedPublicQuery));
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
+    expect(fs.__store.has(MODELS_URI)).toBe(true);
+    expect(fs.__store.has(PROVIDERS_URI)).toBe(true);
+    expect(fs.__store.has(LEGACY_URI)).toBe(false);
+    const firstWrite = fs.writeAsStringAsync.mock.invocationCallOrder[0] ?? Number.MAX_SAFE_INTEGER;
+    const legacyDelete = fs.deleteAsync.mock.invocationCallOrder[0] ?? -1;
+    expect(firstWrite).toBeLessThan(legacyDelete);
+  });
+
+  it('keeps the legacy file when the migration bucket write fails', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([{ key: queryKeys.models(), data: [{ id: 'openai/gpt' }] }]);
+    fs.__store.set(LEGACY_URI, storedPayload(source, isPersistedPublicQuery));
+    fs.writeAsStringAsync.mockRejectedValue(new Error('disk full'));
+
+    const target = clientWith([]);
+    // The catalog still hydrates in memory for this launch…
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
+    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+    // …but the fallback survives, so the next launch can retry the migration
+    // instead of cold-downloading a catalog that was right there.
+    expect(fs.__store.has(LEGACY_URI)).toBe(true);
+    expect(fs.__store.has(MODELS_URI)).toBe(false);
+  });
+
+  it('defers parse + hydrate behind running interactions', async () => {
+    const { qc, fs } = freshQueryCache();
+    const held = holdInteractions();
+    const source = clientWith([{ key: queryKeys.models(), data: [{ id: 'openai/gpt' }] }]);
+    fs.__store.set(
+      MODELS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'models')
+    );
+
+    const target = clientWith([]);
+    const restoring = qc.restorePublicQueryCache(target);
+    await flushMicrotasks();
+    expect(held.spy).toHaveBeenCalled();
+    expect(target.getQueryData(queryKeys.models())).toBeUndefined();
+
+    held.release();
+    await expect(restoring).resolves.toBe(true);
+    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+  });
+
+  it('hydrates at the bounded deferral when interactions never finish', async () => {
+    jest.useFakeTimers();
+    try {
+      const { qc, fs } = freshQueryCache();
+      const held = holdInteractions();
+      const source = clientWith([{ key: queryKeys.models(), data: [{ id: 'openai/gpt' }] }]);
+      fs.__store.set(
+        MODELS_URI,
+        storedPayload(source, (q) => q.queryKey[0] === 'models')
+      );
+
+      const target = persistClient();
+      const restoring = qc.restorePublicQueryCache(target);
+      await flushMicrotasks();
+      expect(target.getQueryData(queryKeys.models())).toBeUndefined();
+
+      await jest.advanceTimersByTimeAsync(PERSIST_MAX_DEFERRAL_MS);
+      await expect(restoring).resolves.toBe(true);
+      expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+      expect(held.cancels[0]).toHaveBeenCalled();
+    } finally {
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  it('a wipe landing while the restore read is in flight wins over the hydrate', async () => {
+    const { qc, fs } = freshQueryCache();
+    const held = holdInteractions();
+    const source = clientWith([{ key: queryKeys.models(), data: [{ id: 'openai/gpt' }] }]);
+    fs.__store.set(
+      MODELS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'models')
+    );
+
+    const target = clientWith([]);
+    const restoring = qc.restorePublicQueryCache(target);
+    await flushMicrotasks();
+    expect(held.spy).toHaveBeenCalled();
+
+    await qc.clearPublicQueryCache();
+    held.release();
+    await expect(restoring).resolves.toBe(false);
+    expect(target.getQueryData(queryKeys.models())).toBeUndefined();
+    expect(fs.__store.has(MODELS_URI)).toBe(false);
+  });
 });

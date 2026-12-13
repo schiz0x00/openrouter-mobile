@@ -12,6 +12,7 @@
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { renderHook } from '@testing-library/react-native';
 
 import {
   APP_VISIBILITY_KEY,
@@ -19,7 +20,7 @@ import {
   saveAppVisibility,
 } from '../../lib/storage/preferences';
 import { setAppVisibility } from '../../lib/api/client';
-import { useAppVisibilityStore } from '../appVisibility';
+import { useAppVisibility, useAppVisibilityStore } from '../appVisibility';
 
 const storageMock = AsyncStorage as unknown as {
   __store: Map<string, string>;
@@ -38,9 +39,16 @@ beforeEach(() => {
   storageMock.removeItem.mockImplementation(async (k: string) => {
     storageMock.__store.delete(k);
   });
-  useAppVisibilityStore.setState({ hidden: false, hydrated: false });
+  useAppVisibilityStore.setState({ hidden: false, hydrated: false, saveFailed: false });
   setAppVisibility(false);
 });
+
+/** Lets the serialised save chain and the store's read-back verification settle. */
+async function flushSave(): Promise<void> {
+  for (let i = 0; i < 3; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
 
 describe('loadAppVisibility', () => {
   it('returns null (unknown) when the read fails, never a false default', async () => {
@@ -113,5 +121,73 @@ describe('appVisibility store hydration', () => {
     await hydrating;
 
     expect(useAppVisibilityStore.getState()).toMatchObject({ hidden: true, hydrated: true });
+  });
+});
+
+describe('useAppVisibility exposes unknown, not a false default', () => {
+  it('reports hydrated=false before hydration and after a failed read', async () => {
+    const { result } = await renderHook(() => useAppVisibility());
+    expect(result.current[0]).toBe(false);
+    expect(result.current[2]).toBe(false);
+    expect(result.current[3]).toBe(false);
+
+    storageMock.getItem.mockRejectedValueOnce(new Error('storage unavailable'));
+    await useAppVisibilityStore.getState().hydrate();
+
+    // Still unknown: a UI gating on the third element renders "unknown"
+    // and disables the toggle instead of asserting OFF / "not sent".
+    expect(result.current[2]).toBe(false);
+
+    storageMock.__store.set(APP_VISIBILITY_KEY, 'hidden');
+    await useAppVisibilityStore.getState().hydrate();
+    expect(result.current[0]).toBe(true);
+    expect(result.current[2]).toBe(true);
+  });
+});
+
+describe('appVisibility save failures are surfaced, not swallowed', () => {
+  it('keeps the in-session value but flags saveFailed when the write never lands', async () => {
+    // `saveAppVisibility` swallows this rejection; the store's read-back is
+    // what detects that disk never took the toggle.
+    storageMock.setItem.mockRejectedValueOnce(new Error('disk full'));
+
+    useAppVisibilityStore.getState().setHidden(true);
+    // Applied synchronously for this session, before any confirmation.
+    expect(useAppVisibilityStore.getState()).toMatchObject({
+      hidden: true,
+      hydrated: true,
+      saveFailed: false,
+    });
+
+    await flushSave();
+    expect(useAppVisibilityStore.getState()).toMatchObject({
+      hidden: true,
+      hydrated: true,
+      saveFailed: true,
+    });
+    expect(storageMock.__store.has(APP_VISIBILITY_KEY)).toBe(false);
+  });
+
+  it('confirms a landed write: saveFailed stays false', async () => {
+    useAppVisibilityStore.getState().setHidden(true);
+    await flushSave();
+
+    expect(useAppVisibilityStore.getState()).toMatchObject({
+      hidden: true,
+      hydrated: true,
+      saveFailed: false,
+    });
+    expect(storageMock.__store.get(APP_VISIBILITY_KEY)).toBe('hidden');
+  });
+
+  it('a later successful toggle clears an earlier save failure', async () => {
+    storageMock.setItem.mockRejectedValueOnce(new Error('disk full'));
+    useAppVisibilityStore.getState().setHidden(true);
+    await flushSave();
+    expect(useAppVisibilityStore.getState().saveFailed).toBe(true);
+
+    useAppVisibilityStore.getState().setHidden(false);
+    await flushSave();
+    expect(useAppVisibilityStore.getState()).toMatchObject({ hidden: false, saveFailed: false });
   });
 });

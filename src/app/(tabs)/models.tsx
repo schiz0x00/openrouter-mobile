@@ -29,11 +29,21 @@
  * column header still scroll with the list.
  */
 
-import { useRouter } from 'expo-router';
+import { useIsFocused, useRouter } from 'expo-router';
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  FlatList,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  TextInput,
+  View,
+} from 'react-native';
 
-import { Icon } from '../../components/ui/Icon';
 import { VendorLogo } from '../../components/VendorLogo';
 import {
   Button,
@@ -41,7 +51,8 @@ import {
   ErrorState,
   Screen,
   ScreenTitle,
-  SkeletonList,
+  Skeleton,
+  SkeletonPulse,
   Text,
   TextField,
   announce,
@@ -53,12 +64,7 @@ import { ApiError, toApiError } from '../../lib/api/errors';
 import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import type { ProviderIconMap } from '../../lib/catalog/vendorLogos';
 import type { Model } from '../../lib/api/schemas';
-import {
-  formatInteger,
-  formatMoney,
-  formatPricePer1M,
-  formatTokens,
-} from '../../lib/format/numbers';
+import { formatInteger, formatPricePer1M, formatTokens } from '../../lib/format/numbers';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
 import { Spacing, type Theme } from '../../theme/tokens';
 
@@ -85,15 +91,19 @@ const SORT_OPTIONS: readonly { key: SortKey; label: string; hint: string }[] = [
 const ANNOUNCE_DEBOUNCE_MS = 500;
 
 /**
- * The fixed width of the right-aligned price column (three `huge` steps).
- * Fixed — rather than content-sized — so the in/out figures line up in one
- * tabular column down the catalog, and so the name column takes whatever
- * space remains and wraps to two lines instead of the price pushing it out.
- * The widest trimmed pair the catalog carries (`$0.6375 / $1.99`) fits inside
- * it at callout size; a longer rate would ellipsise rather than steal the
- * name's room, which is the right sacrifice order at phone widths.
+ * The fixed width of the right-aligned price column. Fixed — rather than
+ * content-sized — so the in/out figures line up in one tabular column down
+ * the catalog, and so the name column takes whatever space remains. The pair
+ * is stacked (`In $x` over `Out $y`), so each line is short enough to fit
+ * ~92dp even at large Dynamic Type sizes, where neither line ellipsises:
+ * the name wraps instead of the digits being truncated. (The previous
+ * single-line `$x / $y` needed a 144dp column that crushed the name to
+ * ~96dp on a 360dp phone.)
  */
-const PRICE_COLUMN_WIDTH = Spacing.huge * 3;
+const PRICE_COLUMN_WIDTH = 92;
+
+/** Shared empty haystack index, used until the first search builds a real one. */
+const EMPTY_SEARCH_INDEX: ReadonlyMap<string, string> = new Map();
 
 /**
  * The vendor tile's size, token-derived (32 + 4) so the separator inset below
@@ -124,6 +134,63 @@ export function isFreeVariant(id: string): boolean {
 }
 
 /**
+ * Whether a catalog row's id is one the rest of the app can actually use:
+ * the same validation `encodeModelId` enforces in `lib/api/openrouter`
+ * (`isSafeIdentifier`) — non-empty and whitespace-free, bounded in length,
+ * and no empty or dot (`'.'`/`'..'`) slash segments. Mirrored here, as
+ * `model/[id].tsx` mirrors it, so the list drops exactly the rows the
+ * fetch/navigation path would reject rather than rendering a tappable row
+ * whose detail can never load. A persisted catalog written before the
+ * schema isolated such rows is the other way in, and this filter is the
+ * last line for those too.
+ */
+export function isCatalogModelId(id: string): boolean {
+  if (!id || id.length > 256) return false;
+  if (/[\s\u0000-\u001F\u007F؜‎‏‪-‮⁦-⁩\\%#?]/.test(id)) return false;
+  return id.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+/** The rows this list may render: usable ids only (see `isCatalogModelId`). */
+export function usableCatalogModels(models: readonly Model[] | null | undefined): Model[] {
+  if (!models) return [];
+  return models.filter((model) => isCatalogModelId(model.id));
+}
+
+/**
+ * The name a row shows (and sorts/announces by): the published name trimmed,
+ * or the id when the name is missing *or blank*. `??` alone let `''`/`'  '`
+ * through as an empty tappable row — the schema now normalises blank names
+ * to absent, but a cached or fixture row can still carry one.
+ */
+export function modelDisplayName(model: Model): string {
+  const name = model.name?.trim();
+  return name ? name : model.id;
+}
+
+const NAME_COLLATOR = new Intl.Collator(undefined);
+export function compareModels(
+  a: Model,
+  b: Model,
+  key: 'name' | 'context' | 'price' | 'newest'
+): number {
+  const nameOf = modelDisplayName;
+  switch (key) {
+    case 'name':
+      return NAME_COLLATOR.compare(nameOf(a), nameOf(b));
+    case 'context':
+      return (b.context_length || 0) - (a.context_length || 0);
+    case 'price': {
+      const pa = blendedPerMillion(a) ?? Number.POSITIVE_INFINITY;
+      const pb = blendedPerMillion(b) ?? Number.POSITIVE_INFINITY;
+      if (pa === pb) return NAME_COLLATOR.compare(nameOf(a), nameOf(b));
+      return pa < pb ? -1 : 1;
+    }
+    case 'newest':
+      return (b.created ?? 0) - (a.created ?? 0);
+  }
+}
+
+/**
  * Per-million-token price from a per-token USD decimal.
  *
  * `-1` is OpenRouter's "not priced" sentinel and the schema normalises it to
@@ -133,14 +200,8 @@ export function isFreeVariant(id: string): boolean {
  */
 export function pricePerMillion(perToken: number | null | undefined): number | null {
   if (perToken === null || perToken === undefined || !Number.isFinite(perToken)) return null;
-  return perToken * 1_000_000;
-}
-
-/** A per-million-token amount as money, or the honest "Not priced". */
-export function formatPerMillion(perToken: number | null | undefined): string {
-  const amount = pricePerMillion(perToken);
-  if (amount === null) return 'Not priced';
-  return formatMoney(amount);
+  const result = perToken * 1_000_000;
+  return Number.isFinite(result) ? result : null;
 }
 
 /**
@@ -155,7 +216,8 @@ export function blendedPerMillion(model: Model): number | null {
   const input = pricePerMillion(model.pricing?.prompt);
   const output = pricePerMillion(model.pricing?.completion);
   if (input === null || output === null) return null;
-  return input + output;
+  const sum = input + output;
+  return Number.isFinite(sum) ? sum : null;
 }
 
 /** `128K`, `1M` — the context window, or an explicit "unknown". */
@@ -180,7 +242,7 @@ function searchHaystack(model: Model): string {
     ...(model.architecture?.output_modalities ?? []),
   ];
   return [
-    model.name ?? '',
+    model.name?.trim() ?? '',
     model.id,
     vendorOf(model.id),
     ...modalities,
@@ -211,15 +273,24 @@ export default function ModelsScreen() {
   // The catalog is the largest read the app makes. Restored from disk at
   // launch when there is a stored copy; otherwise read once this tab is
   // warm, so it does not contend with the Overview's first requests.
-  const query = useModels(useTabWarm(10_000));
+  const modelsWarm = useTabWarm(10_000);
+  const query = useModels(modelsWarm);
   const online = useIsOnline();
   const models = query.data;
+
+  // Rows whose id the app cannot navigate to are dropped before anything
+  // counts, searches, sorts or renders them (#16 list half): an empty,
+  // whitespace or empty/dot-segment id would key-collide, fail the detail
+  // screen's own guard, and throw in `encodeModelId` if it were ever
+  // fetched. The count line below reports this filtered total, so the
+  // header never claims models the list cannot show.
+  const catalogModels = useMemo(() => usableCatalogModels(models), [models]);
 
   // One provider-icon map for the whole list (performance#6): hoisted to the
   // screen and handed to every row, so a hundred mounted logos share one
   // query observer and one map build instead of each subscribing — and each
   // rebuilding the same map on the same tick — for themselves.
-  const icons = useProviderIcons();
+  const icons = useProviderIcons(modelsWarm);
 
   const listRef = useRef<FlatList<Model>>(null);
   const scrollToTop = useCallback(() => {
@@ -240,66 +311,101 @@ export default function ModelsScreen() {
   // fresh array identity per render.
   const needle = deferredSearch.trim().toLowerCase().split(/\s+/).filter(Boolean).join(' ');
 
-  // The per-model haystack index, built once per catalog answer — never per
-  // keystroke. Keyed by id; ids are the catalog's keys everywhere else too.
-  const searchIndex = useMemo(() => {
-    const index = new Map<string, string>();
-    for (const model of models ?? []) index.set(model.id, searchHaystack(model));
-    return index;
-  }, [models]);
+  // The per-model haystack index, built lazily on the first non-empty search
+  // term (never at launch in this possibly-blurred tab, and never per
+  // keystroke) and cached per catalog answer. Held in state — adjusted
+  // during render when the catalog identity moves on — rather than in a ref
+  // read during render.
+  const [searchIndexCache, setSearchIndexCache] = useState<{
+    models: Model[];
+    index: Map<string, string>;
+  } | null>(null);
+  let searchIndex: ReadonlyMap<string, string>;
+  if (needle.length > 0 && searchIndexCache?.models !== catalogModels) {
+    const built = new Map<string, string>();
+    for (const model of catalogModels) built.set(model.id, searchHaystack(model));
+    searchIndex = built;
+    setSearchIndexCache({ models: catalogModels, index: built });
+  } else {
+    searchIndex = searchIndexCache?.index ?? EMPTY_SEARCH_INDEX;
+  }
 
   // Pre-sorted catalog orders, built once per catalog answer — never per
   // keystroke. Each row is decorated once with its blended price (unpriced
   // sorts last via Infinity), and each sort order is computed lazily on
   // first selection and cached, so catalog load pays no sorts the user never
-  // asked for. The name comparator keeps exact `localeCompare` collation.
+  // asked for. Name collation goes through one module-scope `Intl.Collator`
+  // (`compareModels`) instead of a fresh collator per `localeCompare` call.
   const catalog = useMemo(() => {
-    const decorated = (models ?? []).map((model) => ({
+    const decorated = catalogModels.map((model) => ({
       model,
       price: blendedPerMillion(model) ?? Number.POSITIVE_INFINITY,
     }));
     const cache = new Map<SortKey, Model[]>();
-    const nameOf = (m: Model) => m.name ?? m.id;
     const sortedFor = (key: SortKey): Model[] => {
       const hit = cache.get(key);
       if (hit) return hit;
-      const sorted = [...decorated]
-        .sort((a, b) => {
-          switch (key) {
-            case 'name':
-              return nameOf(a.model).localeCompare(nameOf(b.model));
-            case 'context':
-              return (b.model.context_length || 0) - (a.model.context_length || 0);
-            case 'price': {
-              if (a.price === b.price) return nameOf(a.model).localeCompare(nameOf(b.model));
-              return a.price < b.price ? -1 : 1;
-            }
-            case 'newest':
-              return (b.model.created ?? 0) - (a.model.created ?? 0);
-          }
-        })
-        .map((d) => d.model);
+      // Price sorts on the precomputed decoration (no per-comparison
+      // recompute); every other key delegates to `compareModels`. The price
+      // tiebreak is the same collator ordering `compareModels` uses.
+      const sorted =
+        key === 'price'
+          ? [...decorated]
+              .sort((a, b) => {
+                if (a.price === b.price) {
+                  return compareModels(a.model, b.model, 'name');
+                }
+                return a.price < b.price ? -1 : 1;
+              })
+              .map((d) => d.model)
+          : [...decorated].sort((a, b) => compareModels(a.model, b.model, key)).map((d) => d.model);
       cache.set(key, sorted);
       return sorted;
     };
     return { sortedFor };
-  }, [models]);
+  }, [catalogModels]);
 
   // Filtering preserves order, so the visible list is a pure filter over the
   // pre-sorted array — no sort on any keystroke.
   const visible = useMemo(() => {
     const tokens = needle ? needle.split(' ') : [];
     const sorted = catalog.sortedFor(sortKey);
+    if (tokens.length === 0) {
+      return freeOnly ? sorted.filter((m) => isFreeVariant(m.id)) : sorted;
+    }
     return sorted.filter((model) => {
       if (freeOnly && !isFreeVariant(model.id)) return false;
-      if (tokens.length === 0) return true;
       const haystack = searchIndex.get(model.id) ?? '';
       return tokens.every((token) => haystack.includes(token));
     });
   }, [catalog, needle, searchIndex, sortKey, freeOnly]);
 
+  // Double-tap guard: on a slow device the first tap's transition can lag
+  // enough that a second tap reads as "that missed" and pushes the same
+  // detail screen twice. The lock is set synchronously before the push,
+  // cleared when this tab regains focus (the user has come back from the
+  // detail screen, so a new tap is deliberate again), and failsafes on a
+  // timeout in case the push never navigates.
+  const openLockRef = useRef(false);
+  const openLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isFocused = useIsFocused();
+  useEffect(() => {
+    if (!isFocused) return;
+    openLockRef.current = false;
+    if (openLockTimerRef.current) {
+      clearTimeout(openLockTimerRef.current);
+      openLockTimerRef.current = null;
+    }
+  }, [isFocused]);
   const openModel = useCallback(
     (id: string) => {
+      if (openLockRef.current) return;
+      openLockRef.current = true;
+      if (openLockTimerRef.current) clearTimeout(openLockTimerRef.current);
+      openLockTimerRef.current = setTimeout(() => {
+        openLockRef.current = false;
+        openLockTimerRef.current = null;
+      }, 1500);
       router.push({ pathname: '/model/[id]', params: { id } });
     },
     [router]
@@ -327,23 +433,34 @@ export default function ModelsScreen() {
     [scrollToTop]
   );
 
+  const searchInputRef = useRef<TextInput>(null);
+  const focusSearchInput = useCallback(() => {
+    searchInputRef.current?.focus();
+    if (Platform.OS === 'ios') {
+      const node = searchInputRef.current ? findNodeHandle(searchInputRef.current) : null;
+      if ((node ?? searchInputRef.current) != null)
+        AccessibilityInfo.setAccessibilityFocus((node ?? searchInputRef.current) as never);
+    }
+  }, []);
   const clearSearch = useCallback(() => {
     setSearch('');
     scrollToTop();
-  }, [scrollToTop]);
+    focusSearchInput();
+  }, [scrollToTop, focusSearchInput]);
 
   const clearFilters = useCallback(() => {
     setSearch('');
     setFreeOnly(false);
     scrollToTop();
-  }, [scrollToTop]);
+    focusSearchInput();
+  }, [scrollToTop, focusSearchInput]);
 
   const renderItem = useCallback(
     ({ item }: { item: Model }) => <ModelRow model={item} icons={icons} onPress={openModel} />,
     [icons, openModel]
   );
 
-  const totalCount = models?.length ?? 0;
+  const totalCount = catalogModels.length;
   const modelNoun = totalCount === 1 ? 'model' : 'models';
   const filtering = needle.length > 0 || freeOnly;
   /**
@@ -362,7 +479,9 @@ export default function ModelsScreen() {
     models === undefined
       ? null
       : filtering && totalCount > 0
-        ? `${visible.length} of ${totalCount} ${modelNoun} match`
+        ? `${formatInteger(visible.length)} of ${formatInteger(totalCount)} ${modelNoun} ${
+            visible.length === 1 ? 'matches' : 'match'
+          }`
         : `${formatInteger(totalCount)} ${modelNoun} in the catalog`;
 
   // The title's caption is the count line alone. The age used to be folded
@@ -443,7 +562,9 @@ export default function ModelsScreen() {
             suffix=""
             error={query.data !== undefined && query.isError ? toApiError(query.error) : null}
           />
-        ) : null}
+        ) : (
+          <View style={{ minHeight: theme.type.footnote.lineHeight }} />
+        )}
         <TextField
           variant="search"
           accessibilityLabel="Search models by name, id, vendor, modality or supported parameter"
@@ -452,12 +573,15 @@ export default function ModelsScreen() {
           onClear={clearSearch}
           clearAccessibilityLabel="Clear search"
           onSubmitEditing={scrollToTop}
-          placeholder="Search name, vendor or capability"
+          inputRef={searchInputRef}
+          placeholder="Search name, id, vendor or capability"
           returnKeyType="search"
           testID="models-search"
         />
         <View style={styles.controlsRow}>
-          <SortControl value={sortKey} onChange={handleSortChange} />
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.sortScroll}>
+            <SortControl value={sortKey} onChange={handleSortChange} />
+          </ScrollView>
           <FreeOnlyPill active={freeOnly} onChange={handleFreeOnlyChange} />
         </View>
       </View>
@@ -478,9 +602,9 @@ export default function ModelsScreen() {
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
-        initialNumToRender={10}
+        initialNumToRender={12}
         maxToRenderPerBatch={10}
-        windowSize={7}
+        windowSize={5}
         removeClippedSubviews
         contentContainerStyle={styles.listContent}
         refreshControl={
@@ -502,16 +626,23 @@ export default function ModelsScreen() {
             {/* The one place the unit is stated (visual#44): the column
                 header over the fixed-width price column, instead of the
                 same "per 1M tokens" repeated under every price. */}
-            <View style={styles.columnHeader}>
-              <Text variant="overline" tone="tertiary">
-                Model
-              </Text>
-              <View style={styles.columnHeaderPrice}>
-                <Text variant="overline" tone="tertiary" tabular>
-                  In / Out · Per 1M tokens
+            {countLine !== null ? (
+              <View style={styles.columnHeader}>
+                <Text variant="overline" tone="tertiary" style={styles.columnHeaderModel}>
+                  Model
                 </Text>
+                {/* Two stacked lines mirroring the rows' stacked In/Out pair;
+                    the unit is stated once, on the first line. */}
+                <View style={styles.columnHeaderPrice}>
+                  <Text variant="overline" tone="tertiary" tabular>
+                    In · Per 1M tokens
+                  </Text>
+                  <Text variant="overline" tone="tertiary" tabular>
+                    Out
+                  </Text>
+                </View>
               </View>
-            </View>
+            ) : null}
           </View>
         }
         ListEmptyComponent={
@@ -521,19 +652,17 @@ export default function ModelsScreen() {
                 compact
                 error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                 onRetry={() => void query.refetch()}
-                busy={query.isFetching}
+                busy={query.isFetching || query.fetchStatus === 'paused'}
               />
             ) : query.isError && query.error ? (
               <ErrorState
                 compact
                 error={query.error}
                 onRetry={() => void query.refetch()}
-                busy={query.isFetching}
+                busy={query.isFetching || query.fetchStatus === 'paused'}
               />
             ) : (
-              <View style={styles.stateBlock}>
-                <SkeletonList rows={8} />
-              </View>
+              <CatalogSkeletonList />
             )
           ) : filtering ? (
             // The filter that produced this emptiness, named: `needle` is the
@@ -542,14 +671,18 @@ export default function ModelsScreen() {
             <EmptyState
               compact
               title={
-                needle.length > 0
-                  ? `No models match “${deferredSearch.trim()}”`
-                  : 'No free models in the catalog'
+                needle.length > 0 && freeOnly
+                  ? `No free models match “${deferredSearch.trim()}”`
+                  : needle.length > 0
+                    ? `No models match “${deferredSearch.trim()}”`
+                    : 'No free models in the catalog'
               }
               body={
-                needle.length > 0
-                  ? 'Search checks the name, id, vendor, modalities and supported parameters — try fewer words, or a capability like “vision” or “tools”.'
-                  : 'No model in the catalog carries a “:free” variant right now. Turning the filter off shows the full catalog again.'
+                needle.length > 0 && freeOnly
+                  ? 'Search checks the name, id, vendor, modalities and supported parameters. Turning Free only off or clearing search shows matches again.'
+                  : needle.length > 0
+                    ? 'Search checks the name, id, vendor, modalities and supported parameters — try fewer words, or a capability like “vision” or “tools”.'
+                    : 'No model in the catalog carries a “:free” variant right now. Turning the filter off shows the full catalog again.'
               }
               action={
                 <Button
@@ -570,7 +703,7 @@ export default function ModelsScreen() {
             <EmptyState
               compact
               title="The catalog came back empty"
-              body="OpenRouter answered GET /api/v1/models with no rows. That is the server's answer, not a filter — reopening the tab or pulling to refresh asks it again."
+              body="OpenRouter returned no models. That is the server's answer, not a filter — tap Try again or pull to refresh to ask again."
               action={
                 <Button
                   label="Try again"
@@ -586,12 +719,49 @@ export default function ModelsScreen() {
             <Text variant="caption" tone="tertiary" style={styles.footer}>
               {visible.length === totalCount
                 ? `End of the catalog · ${formatInteger(totalCount)} ${modelNoun}`
-                : `End of results · ${visible.length} of ${formatInteger(totalCount)}`}
+                : `End of results · ${formatInteger(visible.length)} of ${formatInteger(totalCount)}`}
             </Text>
           ) : null
         }
       />
     </Screen>
+  );
+}
+
+/* ------------------------------------------------------------- skeleton -- */
+
+/**
+ * The catalog-shaped loading rows (#4 models half).
+ *
+ * The generic `SkeletonList` rows are `ListRow`-shaped — a 36pt leading slot
+ * and one short value block — which is not this list: a real row is a 36dp
+ * vendor tile (`LOGO_SIZE`), a two-line name/subtitle column, and a wide
+ * fixed price column carrying the stacked In/Out pair. These rows mirror
+ * `ModelRow` box for box (same 56dp floor, same `md` vertical padding, same
+ * `lg` gutter, same price-column width, text at the real line heights), so
+ * the loaded catalog replaces them without shifting the list — and the
+ * column header stays hidden until `countLine` exists to label real rows,
+ * rather than floating over skeleton space. One `SkeletonPulse` owns the
+ * single loading animation for the group, as bare `Skeleton`s require.
+ */
+function CatalogSkeletonList() {
+  const theme = useTheme();
+  return (
+    <SkeletonPulse accessibilityLabel="Loading the public catalog">
+      {[0, 1, 2, 3, 4, 5].map((i) => (
+        <View key={i} style={styles.skeletonRow}>
+          <Skeleton width={LOGO_SIZE} height={LOGO_SIZE} radius={theme.radius.sm} />
+          <View style={{ flex: 1, gap: Spacing.xs }}>
+            <Skeleton width="70%" height={theme.type.body.lineHeight} />
+            <Skeleton width="45%" height={theme.type.caption.lineHeight} />
+          </View>
+          <View style={styles.skeletonPrice}>
+            <Skeleton width="100%" height={theme.type.callout.lineHeight} />
+            <Skeleton width="70%" height={theme.type.callout.lineHeight} />
+          </View>
+        </View>
+      ))}
+    </SkeletonPulse>
   );
 }
 
@@ -617,33 +787,42 @@ function ModelRow({
   onPress: (id: string) => void;
 }) {
   const theme = useTheme();
+  const displayName = modelDisplayName(model);
   const vendor = vendorOf(model.id);
-  const free = isFreeVariant(model.id);
   const input = pricePerMillion(model.pricing?.prompt);
   const output = pricePerMillion(model.pricing?.completion);
+  const blended = blendedPerMillion(model);
   const unknownPrice = input === null && output === null;
-
+  const incomplete = !unknownPrice && (input === null || output === null);
+  const freePerToken = blended === 0;
+  const pricingRecord = (model.pricing ?? {}) as unknown as Record<string, unknown>;
+  const hasSurcharge = Object.entries(pricingRecord).some(
+    ([key, v]) => key !== 'prompt' && key !== 'completion' && typeof v === 'number' && v > 0
+  );
   const context = formatContextLength(model.context_length);
-  // "context unknown" is a dead end under a vendor name the reader is scanning
-  // for (visual#44): those rows degrade to the vendor alone rather than
-  // spending the subtitle on a non-answer. A known window still earns its
-  // place beside the vendor.
-  const subtitle = [vendor, free ? 'Free' : null, context === 'context unknown' ? null : context]
+  const freeLabel = freePerToken ? (hasSurcharge ? 'Free per token' : 'Free') : null;
+  const subtitle = [vendor, freeLabel, context === 'context unknown' ? null : context]
     .filter(Boolean)
     .join(' · ');
-
-  // Value + both sides, not a single figure: "input $0.25 / output $0.60" is
-  // what a comparison is actually made on. Rates go through
-  // `formatPricePer1M` (visual#45) — the digits the rate actually carries,
-  // trailing zeros trimmed — and the unit is stated once, in the column
-  // header, not under every price.
-  const value = free
-    ? 'Free'
-    : unknownPrice
-      ? 'Not priced'
-      : `${formatPricePer1M(input)} / ${formatPricePer1M(output)}`;
-  const valueTone = free ? 'success' : unknownPrice ? 'tertiary' : 'primary';
-
+  // Spoken price, spelled out separately from the visual pair. A free-per-
+  // token row carries "Free" / "Free per token" in its subtitle already, so
+  // the spoken phrase stays empty there rather than repeating it.
+  const spokenPrice = unknownPrice
+    ? 'price not published'
+    : incomplete
+      ? input === null
+        ? `input not priced, output ${formatPricePer1M(output)} per 1M tokens`
+        : `input ${formatPricePer1M(input)}, output not priced, per 1M tokens`
+      : freePerToken
+        ? null
+        : `input ${formatPricePer1M(input)}, output ${formatPricePer1M(output)}, per 1M tokens`;
+  const valueTone = incomplete
+    ? 'tertiary'
+    : freePerToken
+      ? 'success'
+      : unknownPrice
+        ? 'tertiary'
+        : 'primary';
   return (
     <Pressable
       onPress={() => {
@@ -651,17 +830,28 @@ function ModelRow({
         onPress(model.id);
       }}
       accessibilityRole="button"
-      accessibilityLabel={[model.name ?? model.id, subtitle, value].filter(Boolean).join(', ')}
+      accessibilityLabel={[displayName, subtitle, spokenPrice].filter(Boolean).join(', ')}
       accessibilityHint="Opens pricing, capabilities and providers for this model"
-      style={({ pressed, hovered }) => [
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
         pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
+        focused
+          ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
+          : null,
       ]}
     >
       <View style={styles.row}>
-        <VendorLogo vendor={vendor} size={LOGO_SIZE} icons={icons} />
+        <VendorLogo vendor={vendor} size={LOGO_SIZE} icons={icons} transitionMs={0} />
         <View style={styles.rowMain}>
           <Text variant="body" numberOfLines={2}>
-            {model.name ?? model.id}
+            {displayName}
           </Text>
           <Text
             variant="caption"
@@ -673,11 +863,30 @@ function ModelRow({
           </Text>
         </View>
         <View style={styles.priceColumn}>
-          <Text variant="callout" tone={valueTone} tabular numberOfLines={1}>
-            {value}
-          </Text>
+          {unknownPrice ? (
+            <Text variant="callout" tone="tertiary" tabular>
+              Not priced
+            </Text>
+          ) : incomplete ? (
+            <>
+              <Text variant="callout" tone="tertiary" tabular>
+                Incomplete price
+              </Text>
+              <Text variant="caption" tone="tertiary" tabular>
+                {input === null ? 'input not priced' : 'output not priced'}
+              </Text>
+            </>
+          ) : (
+            <>
+              <Text variant="callout" tone={valueTone} tabular>
+                {`In ${formatPricePer1M(input)}`}
+              </Text>
+              <Text variant="callout" tone={valueTone} tabular>
+                {`Out ${formatPricePer1M(output)}`}
+              </Text>
+            </>
+          )}
         </View>
-        <Icon name="chevron" size={16} tone="tertiary" />
       </View>
     </Pressable>
   );
@@ -727,7 +936,10 @@ function pillStyle(theme: Theme, selected: boolean, pressed: boolean, focused?: 
 /**
  * Four options with two-word labels do not fit a `Segmented`, and a full-screen
  * picker is far too much ceremony for a list that is otherwise one tap deep.
- * A wrapping row of pills is the compact control that actually fits.
+ * A non-wrapping horizontal scroll row of pills (inside the screen's controls
+ * row, with Free-only pinned trailing outside the scroll) is the compact
+ * control that actually fits at phone widths without orphaning a pill onto
+ * a second pinned row.
  */
 function SortControl({ value, onChange }: { value: SortKey; onChange: (key: SortKey) => void }) {
   const theme = useTheme();
@@ -830,7 +1042,7 @@ const styles = StyleSheet.create({
     paddingBottom: Spacing.md,
     gap: Spacing.md,
   },
-  controlsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, alignItems: 'center' },
+  controlsRow: { flexDirection: 'row', gap: Spacing.sm, alignItems: 'center' },
   header: {
     paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.sm,
@@ -842,20 +1054,40 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  // Aligns the header's price label over the rows' fixed price column: the
-  // column's own width, pulled back over the chevron slot and its gap (the
-  // chevron is one `lg` step wide) so the two right edges coincide.
+  // The header's two-line price label is right-aligned to the same right
+  // edge as the rows' price column (both sit inside the same `lg` gutter),
+  // so no fixed width is needed here — the label sizes to its longest line
+  // and its right edge coincides with the column's.
   columnHeaderPrice: {
+    alignItems: 'flex-end',
+  },
+  // The header row already carries the `lg` gutter, so the offset to the
+  // name column is just the tile plus the row gap — `TEXT_COLUMN_INSET`
+  // includes the gutter and would overshoot by it here.
+  columnHeaderModel: { marginStart: LOGO_SIZE + Spacing.md },
+  sortScroll: { flexShrink: 1 },
+  // Box-for-box with `row` below (56dp floor, `md` vertical padding, `lg`
+  // gutter, `md` gap), so a skeleton row and the real row occupying its
+  // place have the same height and the list does not jump on data.
+  skeletonRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 56,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.md,
+    gap: Spacing.md,
+  },
+  // The stacked In/Out pair's placeholder: the real fixed price-column
+  // width, right-aligned like the figures it stands in for.
+  skeletonPrice: {
     width: PRICE_COLUMN_WIDTH,
     alignItems: 'flex-end',
-    // Logical, not physical: in RTL the price column sits at the inline-end
-    // edge, so the pull-back must follow the writing direction.
-    marginEnd: Spacing.lg + Spacing.md,
+    flexShrink: 0,
+    gap: Spacing.xxs,
   },
-  sortRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm },
-  sortPill: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 14 },
+  sortRow: { flexDirection: 'row', gap: Spacing.sm },
+  sortPill: { minHeight: 44, justifyContent: 'center', paddingHorizontal: Spacing.md },
   sortPillSelected: { fontWeight: '700' },
-  stateBlock: { paddingHorizontal: Spacing.lg, paddingVertical: Spacing.xxl },
   footer: {
     paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.lg,
@@ -873,7 +1105,12 @@ const styles = StyleSheet.create({
     gap: Spacing.md,
   },
   rowMain: { flex: 1, minWidth: 0 },
-  priceColumn: { width: PRICE_COLUMN_WIDTH, alignItems: 'flex-end', flexShrink: 0 },
+  priceColumn: {
+    width: PRICE_COLUMN_WIDTH,
+    alignItems: 'flex-end',
+    flexShrink: 0,
+    gap: Spacing.xxs,
+  },
   // Logical insets: the separator aligns under the row text in both
   // writing directions.
   separator: { marginStart: TEXT_COLUMN_INSET, marginEnd: Spacing.lg },

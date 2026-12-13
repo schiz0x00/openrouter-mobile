@@ -14,13 +14,24 @@
 
 import { AccessibilityInfo, I18nManager, Platform } from 'react-native';
 
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { RenderResult } from '@testing-library/react-native';
 import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { formatDurationAxis } from '../../../lib/format/numbers';
+import { ThemeProvider } from '../../../theme/ThemeProvider';
 import { renderScreen } from '../../../testing/screen';
-import { TimeSeriesChart, type TimeSeriesChartProps } from '../TimeSeriesChart';
+import {
+  chartDomainMax,
+  resolveScrubIndex,
+  scrubTupleKey,
+  tickLabelBox,
+  timeUnitWord,
+  TimeSeriesChart,
+  type TimeSeriesChartProps,
+} from '../TimeSeriesChart';
 
 const DAY = 24 * 60 * 60 * 1000;
 /** A fixed Monday, so the bucket labels are stable across runs. */
@@ -114,8 +125,9 @@ describe('the y-axis', () => {
     // Every gridline is drawn *and* labelled: an unlabelled rule advertises a
     // scale nobody can read a value off.
     expect(hosts(result, 'RNSVGLine')).toHaveLength(labels.length + 1);
-    // The readout reports the data's own peak, not the axis ceiling.
-    expect(result.getByText('peak $1.20')).toBeTruthy();
+    // Peak lives in the a11y summary, not duplicated in the visible readout (#19).
+    expect(result.getByLabelText(/peak \$1\.20/)).toBeTruthy();
+    expect(result.queryByText('peak $1.20')).toBeNull();
   });
 
   it('draws the zero line in the baseline ink, never the gridline ink', async () => {
@@ -156,6 +168,19 @@ describe('the y-axis', () => {
     const labels = hosts(result, 'RNSVGText').map(textOf);
     expect(labels).toContain('2s');
     expect(labels).not.toContain('2K');
+  });
+
+  it('uses integral ticks for a count axis: a max of 1 shows no `0.5` tick', async () => {
+    const result = await renderChart([0, 1, 0, 1], { valueKind: 'count' });
+
+    const labels = hosts(result, 'RNSVGText').map(textOf);
+    expect(labels.length).toBeGreaterThan(0);
+    // `niceTicks(0, 1)` steps by 0.5 — half a request on the axis of a
+    // day-one account. Count axes take `countTicksFor`, so every label is a
+    // whole number and the top gridline is the `1` itself.
+    expect(labels).not.toContain('0.5');
+    expect(labels.some((label) => label.includes('0.5'))).toBe(false);
+    expect(labels).toContain('1');
   });
 
   it('reaches the top gridline: the peak domain extends past the data max (charts#3)', async () => {
@@ -341,6 +366,216 @@ describe('series hardening', () => {
       expect(announce).toHaveBeenCalledWith('Jan 6: -$2.00');
     } finally {
       announce.mockRestore();
+    }
+  });
+});
+
+describe('pure scrub/domain helpers (charts#5/#8/#13/#16/#17)', () => {
+  it('singularises the unit and the period at n=1', () => {
+    expect(timeUnitWord('day', 1)).toBe('day');
+    expect(timeUnitWord('day', 3)).toBe('days');
+    expect(timeUnitWord('hour', 1)).toBe('hour');
+    expect(timeUnitWord('week', 2)).toBe('weeks');
+  });
+
+  it('keys the scrub reset on the (n, first, last) tuple only', () => {
+    const a = scrubTupleKey(4, 100, 400);
+    // Same-window refetch: identical tuple, scrub survives.
+    expect(scrubTupleKey(4, 100, 400)).toBe(a);
+    // Range switch / bucket roll: new tuple, scrub clears.
+    expect(scrubTupleKey(7, 100, 700)).not.toBe(a);
+    expect(scrubTupleKey(4, 200, 500)).not.toBe(a);
+    expect(resolveScrubIndex(3, 4, false)).toBe(3);
+    expect(resolveScrubIndex(3, 4, true)).toBeNull();
+    expect(resolveScrubIndex(29, 7, false)).toBe(6);
+    expect(resolveScrubIndex(null, 4, false)).toBeNull();
+  });
+
+  it('keeps zero as the domain top for an all-negative window', () => {
+    expect(
+      chartDomainMax({ maxValue: 0, minValue: -3, valueKind: 'money', hasFormatTick: false })
+    ).toBe(0);
+    // Positive windows keep the nice-tick ceiling behaviour.
+    expect(
+      chartDomainMax({ maxValue: 1.2, minValue: 0, valueKind: 'money', hasFormatTick: false })
+    ).toBe(1.5);
+  });
+
+  it('anchors edge tick labels at their bucket, middles centred', () => {
+    const tickIndices = [0, 5, 9];
+    const xs = [52, 80, 108, 136, 164, 192, 220, 248, 280, 312];
+    // First: left-aligned at its bucket.
+    expect(
+      tickLabelBox({ index: 0, tickIndices, x: xs[0] ?? 0, width: 320, labelWidth: 48 })
+    ).toEqual({
+      left: 52,
+      align: 'left',
+    });
+    // Last: right-aligned ending exactly at its bucket (width-8) — not the
+    // old clamped centre 16pt to its left.
+    expect(
+      tickLabelBox({ index: 9, tickIndices, x: xs[9] ?? 0, width: 320, labelWidth: 48 })
+    ).toEqual({
+      left: 264,
+      align: 'right',
+    });
+    // Middle centred on its bucket.
+    expect(
+      tickLabelBox({ index: 5, tickIndices, x: xs[5] ?? 0, width: 320, labelWidth: 48 })
+    ).toEqual({
+      left: 168,
+      align: 'center',
+    });
+    // Font-scaled label width (1.3x) moves the last box with the scale.
+    expect(
+      tickLabelBox({ index: 9, tickIndices, x: 312, width: 320, labelWidth: 48 * 1.3 })
+    ).toEqual({ left: 312 - 48 * 1.3, align: 'right' });
+  });
+});
+
+describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () => {
+  it('renders one bucket in the singular and exposes no adjustable trap', async () => {
+    const result = await renderChart([0.75]);
+    expect(result.getByText('1 day')).toBeTruthy();
+    expect(result.getByLabelText(/over 1 period/)).toBeTruthy();
+    expect(result.queryByText('1 days')).toBeNull();
+    // min=max adjustable would be a focusable control that cannot move.
+    expect(result.queryByRole('adjustable')).toBeNull();
+  });
+
+  it('exposes no adjustable plot when scrubbing is off or the series is empty', async () => {
+    const off = await renderChart([0.4, 1.2, 0.6], { scrubbable: false });
+    expect(off.queryByRole('adjustable')).toBeNull();
+    const empty = await renderChart([]);
+    expect(empty.queryByRole('adjustable')).toBeNull();
+  });
+
+  it('names the adjustable plot from metricLabel and matches the y-axis type style', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6], {
+      valueKind: 'count',
+      metricLabel: 'Latency',
+      formatValue: (v) => `${v}s`,
+    });
+    const plot = result.getByRole('adjustable');
+    expect(plot.props.accessibilityLabel).toBe('Latency chart');
+    expect(result.getByLabelText(/Latency over 4 periods/)).toBeTruthy();
+    // Native hint names the actions; the web hint names the keys (below).
+    expect(plot.props.accessibilityHint).toMatch(/actions/);
+
+    const yLabels = hosts(result, 'RNSVGText');
+    expect(yLabels.length).toBeGreaterThan(0);
+    // Same visual weight as the micro x labels. react-native-svg folds the
+    // presentation attributes into the host's `font` object, so assert there.
+    for (const label of yLabels) {
+      expect(label.props.font?.fontWeight).toBe(600);
+      expect(label.props.font?.letterSpacing).toBeCloseTo(0.3);
+      expect(Number(label.props.font?.fontSize)).toBeGreaterThan(0);
+    }
+  });
+
+  it('gives the scrub handle a halo stroke so it separates from the line', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6]);
+    const handle = hosts(result, 'RNSVGCircle').find((c) => c.props.r === 5);
+    expect(handle).toBeTruthy();
+    expect(handle?.props.strokeWidth).toBe(1.5);
+    expect(handle?.props.stroke).toBeTruthy();
+  });
+
+  it('hides the x tick labels from assistive tech as one container', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6]);
+    const hidden =
+      result.root?.queryAll((n) => n.props?.accessibilityElementsHidden === true) ?? [];
+    // The tick axis container is hidden and carries the tick dates; the
+    // reveal overlay may be the other hidden node.
+    expect(hidden.some((node) => textOf(node).includes('Jan 5'))).toBe(true);
+  });
+
+  it('prints no fabricated positive tick for an all-refund window', async () => {
+    const result = await renderChart([-1, -2, -0.5]);
+    const labels = hosts(result, 'RNSVGText').map(textOf);
+    expect(labels.length).toBeGreaterThan(0);
+    for (const label of labels) {
+      expect(label.startsWith('-')).toBe(true);
+    }
+    expect(labels).not.toContain('$1.00');
+    expect(labels).not.toContain('$1');
+  });
+
+  it('selects the tapped bucket through the same sync as AT stepping', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6]);
+    const plot = result.getByRole('adjustable');
+    // Tap at the far right: the readout and the adjustable value must both
+    // move to the last bucket (previously only the readout moved, with the
+    // handle parked on the peak).
+    await act(async () => {
+      await fireEvent(plot, 'touchEnd', { nativeEvent: { locationX: 319 } });
+    });
+    expect(result.getByText('$0.6000')).toBeTruthy();
+    expect(result.getByRole('adjustable').props.accessibilityValue).toMatchObject({ now: 3 });
+    // The handle's scrubX snap is not observable in the Reanimated mock
+    // (the memoised plot correctly bails out of the tap re-render; the
+    // handle follows scrubX on the UI thread in production).
+  });
+
+  it('clears a stale scrub when the window tuple changes, keeps it on same-window refetch', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6]);
+    await act(async () => {
+      await fireEvent(result.getByRole('adjustable'), 'accessibilityAction', {
+        nativeEvent: { actionName: 'increment' },
+      });
+    });
+    expect(result.getByText('$0.6000')).toBeTruthy();
+
+    const shifted = timestamps(4).map((t) => t + 30 * DAY);
+    await act(async () => {
+      // Replicate renderScreen's provider nesting exactly: a bare element
+      // would unmount the tree (fresh state) and the assertion below would
+      // pass against a remount that never held the stale scrub at all.
+      result.rerender(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 47, left: 0, right: 0, bottom: 34 },
+          }}
+        >
+          <QueryClientProvider client={new QueryClient()}>
+            <ThemeProvider>
+              <TimeSeriesChart timestamps={shifted} values={[0.4, 0, 1.2, 0.6]} granularity="day" />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>
+      );
+    });
+    // Back to the idle readout parked on the peak (index 2), never the
+    // stale -$0.60 bucket clamped into the new series.
+    expect(result.queryByText('$0.6000')).toBeNull();
+    expect(result.getByText('4 days')).toBeTruthy();
+    expect(result.getByRole('adjustable').props.accessibilityValue).toMatchObject({ now: 2 });
+  });
+
+  it('derives chart height from measured width on large screens (charts#3)', async () => {
+    const result = await renderScreen(
+      <TimeSeriesChart timestamps={timestamps(4)} values={[0.4, 0, 1.2, 0.6]} granularity="day" />
+    );
+    await act(async () => {
+      await fireEvent(result.getByTestId('time-series-chart'), 'layout', {
+        nativeEvent: { layout: { x: 0, y: 0, width: 600, height: 180 } },
+      });
+    });
+    const plot = result.getByRole('adjustable');
+    const style = plot.props.style as [{ height: number }?, unknown?];
+    // clamp(600 * 0.55, 190, 260) = 260 — not a flat 190pt ribbon.
+    expect(style[0]?.height).toBe(260);
+  });
+
+  it('mentions arrow keys in the web hint', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      expect(result.getByRole('adjustable').props.accessibilityHint).toMatch(/arrow keys/i);
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
     }
   });
 });

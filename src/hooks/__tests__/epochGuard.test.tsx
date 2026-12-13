@@ -29,6 +29,7 @@ jest.mock('expo-router', () => ({
 import * as openrouter from '../../lib/api/openrouter';
 import { useCredentialStore } from '../../state/credential';
 import {
+  guardrailMemberAssignmentsKey,
   queryKeys,
   settleOrPaused,
   useAssignKeys,
@@ -283,22 +284,45 @@ describe('assignment counts invalidation', () => {
     );
   }
 
-  it('an assignment write invalidates the bulk counts query', async () => {
+  it('an assignment write folds the returned delta into the cached bulk counts, invalidating neither counts nor the guardrail list', async () => {
     const client = makeClient();
-    const invalidateSpy = jest.spyOn(client, 'invalidateQueries');
-    mockedOpenrouter.assignKeysToGuardrail.mockResolvedValue({} as never);
+    jest.spyOn(client, 'invalidateQueries');
+    mockedOpenrouter.assignKeysToGuardrail.mockResolvedValue(2 as never);
+    const countsKey = queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE);
+    client.setQueryData(countsKey, {
+      byGuardrailId: { gr_1: { keyCount: 1, memberCount: 2 } },
+      keyCount: 5,
+      memberCount: 7,
+    });
 
     const { result } = await renderHook(() => useAssignKeys('management'), {
       wrapper: wrapper(client),
     });
     await act(async () => {
-      await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['hash_1'] });
+      await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['hash_1', 'hash_2'] });
     });
 
+    expect(client.getQueryData(countsKey)).toEqual({
+      byGuardrailId: { gr_1: { keyCount: 3, memberCount: 2 } },
+      keyCount: 7,
+      memberCount: 7,
+    });
+    // Neither the two full collection walks nor the (count-free) guardrail
+    // list refetch on a tap any more; only this guardrail's assignment
+    // lists are invalidated on settle.
+    expect(invalidateCallsWith(client, countsKey)).toHaveLength(0);
     expect(
-      invalidateCallsWith(client, queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE))
+      invalidateCallsWith(client, queryKeys.guardrails('management', EPOCH_BEFORE))
+    ).toHaveLength(0);
+    expect(
+      invalidateCallsWith(
+        client,
+        queryKeys.guardrailAssignments('management', 'gr_1', EPOCH_BEFORE)
+      )
     ).toHaveLength(1);
-    expect(invalidateSpy).toHaveBeenCalled();
+    expect(
+      invalidateCallsWith(client, guardrailMemberAssignmentsKey('management', 'gr_1', EPOCH_BEFORE))
+    ).toHaveLength(1);
   });
 
   it('a guardrail deletion invalidates the bulk counts query beside the list', async () => {
@@ -339,7 +363,7 @@ describe('assignment counts invalidation', () => {
     await flush();
 
     await swapEpoch();
-    pending.resolve({} as never);
+    pending.resolve(1 as never);
     await act(async () => {
       await mutating;
     });
@@ -358,8 +382,7 @@ describe('assignment counts invalidation', () => {
 });
 
 describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', () => {
-  const membersKey = (epoch: number) =>
-    [...queryKeys.guardrailAssignments('management', 'gr_1', epoch), 'members'] as const;
+  const membersKey = (epoch: number) => guardrailMemberAssignmentsKey('management', 'gr_1', epoch);
   const seedRow = {
     id: 'as_1',
     guardrail_id: 'gr_1',
@@ -406,7 +429,7 @@ describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', (
       totalCount: 2,
     });
 
-    pending.resolve({} as never);
+    pending.resolve(1 as never);
     await act(async () => {
       await mutating;
     });
@@ -414,7 +437,7 @@ describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', (
 
   it('keeps a null total null', async () => {
     const client = makeClient();
-    mockedOpenrouter.assignMembersToGuardrail.mockResolvedValue({} as never);
+    mockedOpenrouter.assignMembersToGuardrail.mockResolvedValue(1 as never);
     client.setQueryData(membersKey(EPOCH_BEFORE), { data: [], totalCount: null });
     const { result } = await renderHook(() => useAssignMembers('management'), {
       wrapper: wrapper(client),
@@ -445,7 +468,7 @@ describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', (
   it('unassign removes by user_id and shifts the total down, invalidating on settle', async () => {
     const client = makeClient();
     const invalidateSpy = jest.spyOn(client, 'invalidateQueries');
-    mockedOpenrouter.unassignMembersFromGuardrail.mockResolvedValue({} as never);
+    mockedOpenrouter.unassignMembersFromGuardrail.mockResolvedValue(1 as never);
     client.setQueryData(membersKey(EPOCH_BEFORE), { data: [seedRow], totalCount: 3 });
     const { result } = await renderHook(() => useUnassignMembers('management'), {
       wrapper: wrapper(client),
@@ -459,11 +482,15 @@ describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', (
       invalidateSpy.mock.calls.filter(
         (c) => JSON.stringify(c[0]?.queryKey) === JSON.stringify(key)
       );
-    expect(calls(queryKeys.guardrails('management', EPOCH_BEFORE))).toHaveLength(1);
+    // No guardrail-list or counts refetch on settle any more: the returned
+    // delta folds into the cached counts in `onSuccess` (absent here, so a
+    // no-op), and only this guardrail's assignment lists invalidate.
+    expect(calls(queryKeys.guardrails('management', EPOCH_BEFORE))).toHaveLength(0);
     expect(calls(queryKeys.guardrailAssignments('management', 'gr_1', EPOCH_BEFORE))).toHaveLength(
       1
     );
-    expect(calls(queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE))).toHaveLength(1);
+    expect(calls(membersKey(EPOCH_BEFORE))).toHaveLength(1);
+    expect(calls(queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE))).toHaveLength(0);
     expect(
       invalidateSpy.mock.calls.some((c) =>
         JSON.stringify(c[0]?.queryKey).includes(String(EPOCH_AFTER))

@@ -95,6 +95,7 @@ interface TextFieldBaseProps {
   maxLength?: number;
   style?: StyleProp<ViewStyle>;
   testID?: string;
+  inputRef?: React.Ref<TextInput>;
 }
 
 /**
@@ -148,6 +149,7 @@ export function TextField(props: TextFieldProps) {
     maxLength,
     style,
     testID,
+    inputRef,
   } = props;
   // Label-in-name: a visible label is the announced name, always. A
   // divergent `accessibilityLabel` passed beside it is ignored (see the
@@ -178,7 +180,9 @@ export function TextField(props: TextFieldProps) {
       ? theme.colors.warning
       : focused
         ? theme.colors.accent
-        : theme.colors.border;
+        : isSearch
+          ? theme.colors.borderStrong
+          : theme.colors.border;
   // The search variant rests borderless, but focus (or an error/warning
   // state) must still be *visible* — the models search field is the primary
   // web search control, and a borderless field with no focus indication is
@@ -187,7 +191,8 @@ export function TextField(props: TextFieldProps) {
   const searchBorderShown = isSearch && (focused || Boolean(error) || warning);
 
   const showClear = isSearch && !trailing && Boolean(onClear) && value.length > 0 && !disabled;
-  const showSecureToggle = !trailing && Boolean(onSecureToggle) && !isSearch;
+  const showSecureToggle =
+    !trailing && Boolean(onSecureToggle) && !isSearch && !disabled && editable !== false;
   const revealIcon: RevealIconName = secure ? 'eye' : 'eye-off';
 
   const inputTextStyle = {
@@ -228,6 +233,7 @@ export function TextField(props: TextFieldProps) {
         {leading ?? (isSearch ? <Icon name="search" size={18} tone="tertiary" /> : null)}
 
         <TextInput
+          ref={inputRef}
           testID={testID}
           value={value}
           onChangeText={onChangeText}
@@ -266,6 +272,7 @@ export function TextField(props: TextFieldProps) {
             <IconButton
               label={secureToggleLabel ?? (secure ? 'Show text' : 'Hide text')}
               size={36}
+              disabled={disabled}
               onPress={() => onSecureToggle?.()}
             >
               <Icon name={revealIcon} size={18} tone="tertiary" />

@@ -24,6 +24,9 @@ import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
 import { AccessibilityInfo, Modal, Platform } from 'react-native';
 import * as ScreenCapture from 'expo-screen-capture';
+import * as Clipboard from 'expo-clipboard';
+
+import { useCredentialStore } from '../../state/credential';
 
 import ByokScreen from '../byok';
 import { ApiError } from '../../lib/api/errors';
@@ -40,7 +43,20 @@ import {
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
   allowScreenCaptureAsync: jest.fn(async () => undefined),
+  // The create `Sheet`'s `secure` primitive engages app-switcher protection
+  // alongside capture prevention while the provider key is revealed.
+  enableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
+  disableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
 }));
+
+jest.mock('expo-clipboard', () => ({
+  getStringAsync: jest.fn(async () => ''),
+  setStringAsync: jest.fn(async () => true),
+}));
+const clipboardMock = Clipboard as unknown as {
+  getStringAsync: jest.Mock<Promise<string>, []>;
+  setStringAsync: jest.Mock<Promise<boolean>, [string]>;
+};
 
 /** An unremarkable credential: no allowlists, so it is unrestricted. */
 const OPENAI = {
@@ -83,7 +99,13 @@ const PROVIDER_CATALOGUE = [
   { slug: 'anthropic', name: 'Anthropic' },
 ];
 
+const WORKSPACE = { id: 'ws_1', name: 'Alpha workspace', slug: 'alpha' };
+
 beforeEach(() => {
+  clipboardMock.getStringAsync.mockReset();
+  clipboardMock.getStringAsync.mockImplementation(async () => '');
+  clipboardMock.setStringAsync.mockReset();
+  clipboardMock.setStringAsync.mockImplementation(async () => true);
   resetApi();
   givenApi({
     fetchByokCredentials: { data: [], totalCount: 0 },
@@ -193,7 +215,11 @@ describe('a credential with no allowlist', () => {
     await waitFor(() => expect(result.getByText('No restrictions')).toBeTruthy());
     // The caption spells out what that means in terms of who can use it; the
     // chip alone would be a label with no consequence attached.
-    expect(result.getByText('No restrictions — usable by any key, on any model')).toBeTruthy();
+    expect(
+      result.getByText(
+        'No restrictions — usable by any key that can reach this scope, any user, on any model'
+      )
+    ).toBeTruthy();
   });
 });
 
@@ -210,7 +236,13 @@ describe('a delete the server refuses', () => {
     // The rows are sorted by `sort_order`, so the first Delete belongs to the
     // openai credential and the second to the anthropic one.
     await pressDelete(result, 0);
-    await waitFor(() => expect(result.getByText('Delete Work laptop?')).toBeTruthy());
+    await waitFor(() =>
+      expect(result.getByText('Delete Work laptop · openai · sk-…9f2 · Global?')).toBeTruthy()
+    );
+    // An ordinary credential (no Required / BYOK-only flag) falls back to
+    // OpenRouter credit on removal — it must not claim failures (#4).
+    expect(result.getByText('Requests will route via OpenRouter credit')).toBeTruthy();
+    expect(result.queryByText('Requests will start failing, not switching')).toBeNull();
     await fireEvent.press(result.getByText('Delete permanently'));
 
     // The sheet is the only place `remove.error` is rendered, and it stays
@@ -221,11 +253,15 @@ describe('a delete the server refuses', () => {
 
     // Give up on this one. The sheet closes, the mutation record does not.
     await fireEvent.press(result.getByText('Keep it'));
-    await waitFor(() => expect(result.queryByText('Delete Work laptop?')).toBeNull());
+    await waitFor(() =>
+      expect(result.queryByText('Delete Work laptop · openai · sk-…9f2 · Global?')).toBeNull()
+    );
 
     // The rows are sorted by `sort_order`, so index 1 is the anthropic one.
     await pressDelete(result, 1);
-    await waitFor(() => expect(result.getByText('Delete CI runner?')).toBeTruthy());
+    await waitFor(() =>
+      expect(result.getByText('Delete CI runner · anthropic · sk-ant-…77c · Global?')).toBeTruthy()
+    );
     // An error about the *previous* credential, above this one's confirmation,
     // is read as this one's — and this one is a different key.
     expect(result.queryByText('OpenRouter returned a server error.')).toBeNull();
@@ -263,7 +299,9 @@ describe('a toggle the server refuses', () => {
     // key reads as a dead tap.
     await waitFor(() => expect(result.getByText("Couldn't change this credential")).toBeTruthy());
     expect(
-      result.getByText(/OpenRouter returned a server error\. The credential was restored/)
+      result.getByText(
+        /OpenRouter returned a server error\. This screen still shows the previous state, but the change could not be confirmed\./
+      )
     ).toBeTruthy();
     expect(result.getByText('Disable')).toBeTruthy();
     expect(result.queryByText('Enable')).toBeNull();
@@ -281,7 +319,7 @@ describe('a toggle the server refuses', () => {
     await waitFor(() => expect(result.queryByText("Couldn't change this credential")).toBeNull());
   });
 
-  it('scopes the busy state to the credential being toggled', async () => {
+  it('disables every row toggle while one toggle is in flight', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
     let resolveUpdate: (value: unknown) => void = () => {};
     (mockedOpenrouter.updateByokCredential as jest.Mock).mockImplementation(
@@ -298,11 +336,14 @@ describe('a toggle the server refuses', () => {
     const stateOf = (label: RegExp) =>
       (result.getByLabelText(label).props as { accessibilityState?: { disabled?: boolean } })
         .accessibilityState?.disabled;
-    // While the first toggle is in flight its row has flipped optimistically
-    // to "Enable" and is the busy one; the second row stays enabled. Labels
-    // are per-credential now, so match by prefix.
+    // Single flight (#16): while the first toggle runs, EVERY row's toggle
+    // is disabled — a second mutate() on the shared observer would detach
+    // the first and swallow its rollback. Labels are per-credential now,
+    // so match by prefix.
     await waitFor(() => expect(stateOf(/^Enable /)).toBe(true));
-    expect(stateOf(/^Disable /)).toBe(false);
+    expect(stateOf(/^Disable /)).toBe(true);
+    await fireEvent.press(result.getByLabelText(/^Disable CI runner/));
+    expect((mockedOpenrouter.updateByokCredential as jest.Mock).mock.calls).toHaveLength(1);
 
     await act(async () => {
       resolveUpdate({ ...OPENAI, disabled: true });
@@ -372,7 +413,7 @@ describe('creating a credential', () => {
     expect(result.getByText('No allowlists on this credential')).toBeTruthy();
     expect(
       result.getByText(
-        /created with no allowlists — any key on this account can use it for any model/
+        /created with no allowlists — any key on this account can use it, for any user, on any model/
       )
     ).toBeTruthy();
     expect(result.getByText('Set allowlists at openrouter.ai/settings/integrations')).toBeTruthy();
@@ -387,7 +428,7 @@ describe('creating a credential', () => {
     });
   });
 
-  it('never claims "no workspaces" while workspaces are still loading', async () => {
+  it('keeps the global scope submittable while workspaces are still loading', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -401,10 +442,18 @@ describe('creating a credential', () => {
 
     expect(result.getByText('Reading workspaces…')).toBeTruthy();
     expect(result.queryByText(/This account has no workspaces/)).toBeNull();
-    expect(submitDisabled(result)).toBe(true);
+    // Global needs no roster (#18): the submit stays enabled, and the
+    // Workspace segment renders disabled-with-reason until the roster lands.
+    expect(submitDisabled(result)).toBe(false);
+    const workspaceOption = result.getByLabelText('Workspace');
+    expect(workspaceOption.props.accessibilityState).toMatchObject({ disabled: true });
+    expect(workspaceOption.props.accessibilityHint).toBe('Workspaces have not loaded yet');
+    await fireEvent.press(workspaceOption);
+    expect(submitDisabled(result)).toBe(false);
+    expect(result.queryByText(/Choose the workspace/)).toBeNull();
   });
 
-  it('blocks submit with a retry when workspaces fail to load', async () => {
+  it('allows a global submit with a retry when workspaces fail to load', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -423,7 +472,18 @@ describe('creating a credential', () => {
       expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
     );
     expect(result.queryByText(/This account has no workspaces/)).toBeNull();
-    expect(submitDisabled(result)).toBe(true);
+    // The roster failure blocks only a workspace-scoped submit (#18): the
+    // default global credential sends no workspace_id and goes through.
+    expect(submitDisabled(result)).toBe(false);
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+    expect((mockedOpenrouter.createByokCredential as jest.Mock).mock.calls[0][0]).toMatchObject({
+      provider: 'openai',
+      key: 'sk-proj-test',
+    });
+    expect(
+      (mockedOpenrouter.createByokCredential as jest.Mock).mock.calls[0][0].workspace_id
+    ).toBeUndefined();
   });
 
   it('confirms discarding a typed key, and hardware back steps back first', async () => {
@@ -531,12 +591,16 @@ describe('a delete that already converged server-side', () => {
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
 
     await pressDelete(result, 0);
-    await waitFor(() => expect(result.getByText('Delete Work laptop?')).toBeTruthy());
+    await waitFor(() =>
+      expect(result.getByText('Delete Work laptop · openai · sk-…9f2 · Global?')).toBeTruthy()
+    );
     await fireEvent.press(result.getByText('Delete permanently'));
 
     // Same cleanup as success: sheet closed, no error for a deletion that
     // happened.
-    await waitFor(() => expect(result.queryByText('Delete Work laptop?')).toBeNull());
+    await waitFor(() =>
+      expect(result.queryByText('Delete Work laptop · openai · sk-…9f2 · Global?')).toBeNull()
+    );
     expect(result.queryByText('The credential was not found.')).toBeNull();
   });
 
@@ -553,7 +617,9 @@ describe('a delete that already converged server-side', () => {
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
 
     await pressDelete(result, 0);
-    await waitFor(() => expect(result.getByText('Delete Work laptop?')).toBeTruthy());
+    await waitFor(() =>
+      expect(result.getByText('Delete Work laptop · openai · sk-…9f2 · Global?')).toBeTruthy()
+    );
     await fireEvent.press(result.getByText('Delete permanently'));
 
     await waitFor(() =>
@@ -562,7 +628,7 @@ describe('a delete that already converged server-side', () => {
       })
     );
     await fireEvent.press(result.getByLabelText('Keep it'));
-    expect(result.getByText('Delete Work laptop?')).toBeTruthy();
+    expect(result.getByText('Delete Work laptop · openai · sk-…9f2 · Global?')).toBeTruthy();
 
     await act(async () => {
       rejectDelete(
@@ -596,7 +662,9 @@ describe('pagination state after a mutation', () => {
     await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
 
     await pressDelete(result, 1);
-    await waitFor(() => expect(result.getByText('Delete CI runner?')).toBeTruthy());
+    await waitFor(() =>
+      expect(result.getByText('Delete CI runner · anthropic · sk-ant-…77c · Global?')).toBeTruthy()
+    );
     await fireEvent.press(result.getByText('Delete permanently'));
 
     // The refetched first page (total 1) is sole authority: no phantom
@@ -692,8 +760,8 @@ describe('provider filter pills are radios with counts (item 33)', () => {
       const radios = result.getAllByRole('radio');
       const labels = radios.map((r) => r.props.accessibilityLabel);
       expect(labels).toContain('All providers, 2 credentials');
-      expect(labels).toContain('OpenAI, 1 credentials');
-      expect(labels).toContain('Anthropic, 1 credentials');
+      expect(labels).toContain('OpenAI, 1 credential');
+      expect(labels).toContain('Anthropic, 1 credential');
       expect(result.getByText('OpenAI · 1')).toBeTruthy();
 
       await fireEvent.press(result.getByText('Anthropic · 1'));
@@ -729,6 +797,95 @@ describe('capture protection unavailable', () => {
       expect(result.getByText(/Screen-capture protection is unavailable/)).toBeTruthy()
     );
     expect(result.getByLabelText('Hide the provider key')).toBeTruthy();
+  });
+
+  it('marks the create sheet secure while the provider key is revealed', async () => {
+    // `secure={form.reveal}` on the create Sheet: the primitive remounts the
+    // Android dialog `FLAG_SECURE` and engages app-switcher protection, so
+    // the already-open dialog window is protected — not only the activity
+    // window `toggleReveal`'s own prevent sets a flag on.
+    const enable = ScreenCapture.enableAppSwitcherProtectionAsync as unknown as jest.Mock;
+    enable.mockClear();
+    givenApi({ fetchProviders: PROVIDER_CATALOGUE });
+    const result = await renderScreen(<ByokScreen />);
+    await openCreateForm(result);
+    await typeSecret(result);
+    expect(enable).not.toHaveBeenCalled();
+
+    await fireEvent.press(result.getByLabelText('Show the provider key'));
+    await waitFor(() => expect(result.getByLabelText('Hide the provider key')).toBeTruthy());
+    await waitFor(() => expect(enable).toHaveBeenCalled());
+  });
+});
+
+describe('the workspace-scope error waits for a submit attempt (#4)', () => {
+  it('stays quiet on scope selection, then appears as an alert by the heading and is announced', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({
+        fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+        fetchProviders: PROVIDER_CATALOGUE,
+        fetchWorkspaces: [WORKSPACE],
+      });
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      await openCreateForm(result);
+      await typeSecret(result);
+      // Wait for the roster: only then is the Workspace scope selectable.
+      await waitFor(() =>
+        expect(
+          result.getByText('Global means every workspace on the account can use this key.')
+        ).toBeTruthy()
+      );
+
+      await fireEvent.press(result.getByLabelText('Workspace'));
+      await waitFor(() => expect(result.getByText('Alpha workspace')).toBeTruthy());
+      // Picking the scope is not yet an error — the picker is right there.
+      expect(result.queryByText(/Choose the workspace/)).toBeNull();
+
+      await fireEvent.press(result.getByLabelText('Add credential'));
+      await waitFor(() => expect(result.getByText(/Choose the workspace/)).toBeTruthy());
+      expect(result.getByText(/Choose the workspace/).props.accessibilityRole).toBe('alert');
+      expect(spy).toHaveBeenCalledWith('Choose the workspace this credential is scoped to.');
+      expect(mockedOpenrouter.createByokCredential).not.toHaveBeenCalled();
+
+      // Picking a workspace clears the deferred error.
+      await fireEvent.press(result.getByText('Alpha workspace'));
+      await waitFor(() => expect(result.queryByText(/Choose the workspace/)).toBeNull());
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('the delete sheet restates the credential scope (#38)', () => {
+  it('states the global blast radius in the sheet body', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await pressDelete(result, 0);
+    await waitFor(() =>
+      expect(result.getByText('Global — every workspace can currently use it')).toBeTruthy()
+    );
+  });
+
+  it('names the single workspace for a workspace-scoped credential', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [{ ...OPENAI, workspace_id: 'ws_1' }], totalCount: 1 },
+      fetchWorkspaces: [WORKSPACE],
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await pressDelete(result, 0);
+    await waitFor(() =>
+      expect(
+        result.getByText('Alpha workspace — only this workspace can currently use it')
+      ).toBeTruthy()
+    );
   });
 });
 
@@ -874,5 +1031,209 @@ describe('row memoization', () => {
     await waitFor(() => expect(result.getAllByLabelText(/^Disable /)).toHaveLength(2));
 
     expect(result.getByLabelText(/Disable CI runner, Anthropic/).props.onPress).toBe(disableBefore);
+  });
+});
+
+describe('a required credential delete warns about failures (#4/#8)', () => {
+  it('keeps the failing warning for a Required credential', async () => {
+    givenApi({
+      fetchByokCredentials: {
+        data: [{ ...OPENAI, is_required: true }],
+        totalCount: 1,
+      },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await pressDelete(result, 0);
+    await waitFor(() =>
+      expect(result.getByText('Requests will start failing, not switching')).toBeTruthy()
+    );
+    expect(result.getByText(/will error rather than quietly falling back/)).toBeTruthy();
+  });
+
+  it('disambiguates two unnamed same-provider credentials by mask', async () => {
+    givenApi({
+      fetchByokCredentials: {
+        data: [
+          { ...OPENAI, name: null, label: 'sk-…1111' },
+          { ...OPENAI, id: 'bk_3', name: null, label: 'sk-…2222', sort_order: 2 },
+        ],
+        totalCount: 2,
+      },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getAllByText('Delete')).toHaveLength(2));
+    await pressDelete(result, 1);
+    await waitFor(() =>
+      expect(result.getByText('Delete openai · sk-…2222 · Global?')).toBeTruthy()
+    );
+  });
+});
+
+describe('provider change drops the typed secret (#19)', () => {
+  it('clears the secret when a different provider is picked', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await typeSecret(result, 'sk-openai-secret');
+    await fireEvent.press(result.getByLabelText(/Tap to change/));
+    await waitFor(() => expect(result.getByText('Anthropic')).toBeTruthy());
+    await fireEvent.press(result.getByText('Anthropic'));
+    await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
+    expect((result.getByTestId('byok-secret').props as { value?: string }).value).toBe('');
+  });
+});
+
+describe('a pasted secret leaves the clipboard on submit (#30)', () => {
+  it('clears the clipboard copy when it still equals the submitted secret', async () => {
+    clipboardMock.getStringAsync.mockImplementation(async () => 'sk-proj-test');
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      createByokCredential: OPENAI,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await typeSecret(result);
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(clipboardMock.setStringAsync).toHaveBeenCalledWith(''));
+  });
+});
+
+describe('epoch remount isolation (#31)', () => {
+  it('drops loaded-extra pages when the credential epoch changes', async () => {
+    // Ported from the guardrails twin: pages appended by Load more live in
+    // screen state, which the in-flight epoch guard cannot reach — only
+    // the epoch-keyed remount drops them. Without it, account A's pages
+    // render under account B.
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) =>
+        params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockResolvedValue({
+      data: [{ ...OPENAI, id: 'bk_9', name: 'Other account credential' }],
+      totalCount: 1,
+    });
+    await act(async () => {
+      useCredentialStore.setState({ epoch: 2 });
+    });
+
+    await waitFor(() => expect(result.getByText('Other account credential')).toBeTruthy());
+    expect(result.queryByText('CI runner')).toBeNull();
+    expect(result.queryByText('Work laptop')).toBeNull();
+  });
+
+  it('does not append an in-flight Load-more page that lands after an epoch swap', async () => {
+    let resolvePageTwo: (value: unknown) => void = () => {};
+    const pageTwo = new Promise((resolve) => {
+      resolvePageTwo = resolve as (value: unknown) => void;
+    });
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) => {
+        if (params?.offset) return pageTwo;
+        return { data: [OPENAI], totalCount: 2 };
+      }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more credentials'));
+
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockResolvedValue({
+      data: [{ ...OPENAI, id: 'bk_9', name: 'Other account credential' }],
+      totalCount: 1,
+    });
+    await act(async () => {
+      useCredentialStore.setState({ epoch: 3 });
+    });
+    await waitFor(() => expect(result.getByText('Other account credential')).toBeTruthy());
+
+    await act(async () => {
+      resolvePageTwo({ data: [ANTHROPIC], totalCount: 2 });
+    });
+    expect(result.queryByText('CI runner')).toBeNull();
+  });
+});
+
+describe('a fully-duplicate Load-more page stalls honestly (#7)', () => {
+  it('does not claim "no further" rows while the total says more exist', async () => {
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) =>
+        params?.offset ? { data: [OPENAI], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await waitFor(() =>
+      expect(
+        result.getByText('Load more returned rows already shown — refresh to reconcile.')
+      ).toBeTruthy()
+    );
+    expect(result.queryByText('OpenRouter returned no further credentials.')).toBeNull();
+    expect(result.getByText('Load more credentials')).toBeTruthy();
+  });
+});
+
+describe('a failed pull-to-refresh keeps loaded pages (#23)', () => {
+  it('restores Load-more extras when the refetch does not land', async () => {
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) =>
+        params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+
+    givenApiFailure(
+      'fetchByokCredentials',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const list = result.getByTestId('byok-list');
+    const refreshControl = list.props.refreshControl as {
+      props: { onRefresh: () => void };
+    };
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+
+    // The refetch failed, so the already-loaded second page survives
+    // instead of collapsing back to a lone first page.
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+    expect(result.getByText('Work laptop')).toBeTruthy();
+  });
+});
+
+describe('an extra-page toggle failure reconciles instead of asserting (#6)', () => {
+  it('drops the extras and softens the copy when the row cannot be reconciled locally', async () => {
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) =>
+        params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+
+    givenApiFailure(
+      'updateByokCredential',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    await fireEvent.press(result.getAllByText('Disable')[1] as never);
+
+    await waitFor(() => expect(result.getByText(/could not be confirmed/)).toBeTruthy());
+    // The extra row is dropped so it converges via refetch/Load more,
+    // rather than holding a locally-rolled-back state as truth.
+    await waitFor(() => expect(result.queryByText('CI runner')).toBeNull());
+    expect(result.getByLabelText('Retry')).toBeTruthy();
   });
 });

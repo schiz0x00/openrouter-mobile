@@ -24,22 +24,28 @@
  *     epoch 0) — never after a disconnect.
  */
 
-import { fireEvent } from '@testing-library/react-native';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, fireEvent } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as ScreenCapture from 'expo-screen-capture';
 import React from 'react';
-import { AccessibilityInfo, Keyboard, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Keyboard, Platform, StyleSheet } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import ConnectScreen from '../connect';
+import { ApiError } from '../../lib/api/errors';
+import { clearCopiedSecretNow, rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
 import { useCredentialStore } from '../../state/credential';
 import {
   givenCredential,
+  render,
   renderScreen,
   resetApi,
   routerMock,
   setSearchParams,
   waitFor,
 } from '../../testing/screen';
+import { ThemeProvider } from '../../theme/ThemeProvider';
 
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
@@ -49,6 +55,11 @@ jest.mock('expo-screen-capture', () => ({
 jest.mock('expo-clipboard', () => ({
   setStringAsync: jest.fn(async () => true),
   getStringAsync: jest.fn(async () => ''),
+}));
+
+jest.mock('../../lib/storage/clipboardSecret', () => ({
+  rememberCopiedSecret: jest.fn(),
+  clearCopiedSecretNow: jest.fn(async () => true),
 }));
 
 const clipboard = Clipboard as unknown as {
@@ -73,6 +84,23 @@ function givenConnect(tier: 'regular' | 'management') {
       profile: { label: 'sk-or-v1-test…test', tier, userId: 'user_1' },
       error: null,
     });
+  });
+  useCredentialStore.setState({
+    connect: mockConnect as unknown as (secret: string) => Promise<void>,
+  });
+  return mockConnect;
+}
+
+/**
+ * Replaces the store's `connect` with a stub that always rejects with
+ * `error` — what a failed probe looks like to the screen. The store's own
+ * rejection handling stays tested in credential.test.ts; this suite pins
+ * what the *screen* does with the rejection (the first-run failure a user
+ * actually sees).
+ */
+function givenRejectingConnect(error: ApiError) {
+  const mockConnect = jest.fn(async (_secret: string) => {
+    throw error;
   });
   useCredentialStore.setState({
     connect: mockConnect as unknown as (secret: string) => Promise<void>,
@@ -156,9 +184,7 @@ describe('key-type rows', () => {
     expect(regular.props.accessibilityState?.selected).toBe(true);
     expect(management.props.accessibilityState?.selected).toBe(false);
     expect(result.queryByRole('radio')).toBeNull();
-    expect(
-      result.getByText('Recommended: an inference key for completions and this key’s usage.')
-    ).toBeTruthy();
+    expect(result.getByText('An inference key for completions and this key’s usage.')).toBeTruthy();
 
     await fireEvent.press(result.getByTestId('key-tier-management'));
     expect(
@@ -205,9 +231,7 @@ describe('arrival intent', () => {
     expect(
       result.getByText('Management: balance, analytics and key control — no completions.')
     ).toBeTruthy();
-    expect(
-      result.queryByText('Recommended: an inference key for completions and this key’s usage.')
-    ).toBeNull();
+    expect(result.queryByText('An inference key for completions and this key’s usage.')).toBeNull();
     const management = result.getByLabelText(
       'I have a Management key — show what it unlocks, recommended, currently showing this guidance'
     );
@@ -226,9 +250,7 @@ describe('arrival intent', () => {
 
   it('keeps regular guidance and recommendation with no intent param', async () => {
     const result = await renderScreen(<ConnectScreen />, { tier: null });
-    expect(
-      result.getByText('Recommended: an inference key for completions and this key’s usage.')
-    ).toBeTruthy();
+    expect(result.getByText('An inference key for completions and this key’s usage.')).toBeTruthy();
     expect(
       result.getByLabelText(
         'I have a Regular inference key — show what it unlocks, recommended, currently showing this guidance'
@@ -240,9 +262,7 @@ describe('arrival intent', () => {
   it('treats intent=regular like the default', async () => {
     setSearchParams({ intent: 'regular' });
     const result = await renderScreen(<ConnectScreen />, { tier: null });
-    expect(
-      result.getByText('Recommended: an inference key for completions and this key’s usage.')
-    ).toBeTruthy();
+    expect(result.getByText('An inference key for completions and this key’s usage.')).toBeTruthy();
     expect(result.getByLabelText(/Regular inference key.*recommended/)).toBeTruthy();
     expect(result.queryByLabelText(/Management key.*recommended/)).toBeNull();
   });
@@ -250,9 +270,7 @@ describe('arrival intent', () => {
   it('ignores an unknown intent value and falls back to regular', async () => {
     setSearchParams({ intent: 'bogus' });
     const result = await renderScreen(<ConnectScreen />, { tier: null });
-    expect(
-      result.getByText('Recommended: an inference key for completions and this key’s usage.')
-    ).toBeTruthy();
+    expect(result.getByText('An inference key for completions and this key’s usage.')).toBeTruthy();
     expect(result.getByLabelText(/Regular inference key.*recommended/)).toBeTruthy();
     expect(result.queryByLabelText(/Management key.*recommended/)).toBeNull();
   });
@@ -432,11 +450,11 @@ describe('success routing', () => {
 });
 
 describe('first-run layout and success announcement (items 37/38)', () => {
-  it('puts GET A KEY above PASTE A KEY on a genuine first run', async () => {
+  it('puts GET A KEY below PASTE A KEY on a genuine first run (#204)', async () => {
     const result = await renderScreen(<ConnectScreen />, { tier: null });
     const tree = JSON.stringify(result.toJSON());
     expect(tree.indexOf('GET A KEY')).toBeGreaterThan(-1);
-    expect(tree.indexOf('GET A KEY')).toBeLessThan(tree.indexOf('PASTE A KEY'));
+    expect(tree.indexOf('GET A KEY')).toBeGreaterThan(tree.indexOf('PASTE A KEY'));
     expect(tree.indexOf('PASTE A KEY')).toBeLessThan(tree.indexOf('WHICH KEY DO YOU HAVE?'));
   });
 
@@ -491,5 +509,366 @@ describe('capture protection unavailable', () => {
     );
     // The user's own key is not hidden from them by a protection failure.
     expect(result.getByLabelText('Hide')).toBeTruthy();
+  });
+});
+
+describe('prominent pre-entry disclosure', () => {
+  const DESTINATION = 'sent only to openrouter.ai to verify it';
+  it('states destination/storage above the field on a first run', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const tree = JSON.stringify(result.toJSON());
+    expect(tree.indexOf('PASTE A KEY')).toBeLessThan(tree.indexOf(DESTINATION));
+    expect(tree.indexOf(DESTINATION)).toBeLessThan(tree.indexOf('sk-or-v1-'));
+  });
+
+  it('states destination/storage above the field for a returning user', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: 'regular' });
+    const tree = JSON.stringify(result.toJSON());
+    expect(tree.indexOf('PASTE A KEY')).toBeLessThan(tree.indexOf(DESTINATION));
+    expect(tree.indexOf(DESTINATION)).toBeLessThan(tree.indexOf('sk-or-v1-'));
+  });
+
+  it('puts the Management consequence above the field for a management arrival', async () => {
+    setSearchParams({ intent: 'management' });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const tree = JSON.stringify(result.toJSON());
+    expect(tree.indexOf('PASTE A KEY')).toBeLessThan(
+      tree.indexOf('can create and delete every key')
+    );
+    expect(tree.indexOf('can create and delete every key')).toBeLessThan(tree.indexOf('sk-or-v1-'));
+  });
+
+  it('surfaces the Management consequence above the field once that row is tapped', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.press(result.getByTestId('key-tier-management'));
+    const tree = JSON.stringify(result.toJSON());
+    expect(tree.indexOf('can create and delete every key')).toBeLessThan(tree.indexOf('sk-or-v1-'));
+  });
+});
+
+describe('submit guards and clipboard hygiene', () => {
+  beforeEach(() => {
+    (rememberCopiedSecret as jest.Mock).mockClear();
+    (clearCopiedSecretNow as jest.Mock).mockClear();
+  });
+
+  it('ignores a second synchronous submit while one is in flight', async () => {
+    let finish: () => void = () => {};
+    const pending = new Promise<void>((resolve) => {
+      finish = () => {
+        useCredentialStore.setState({
+          status: 'connected',
+          profile: { label: 'sk-or-v1-test…test', tier: 'regular', userId: 'user_1' },
+          error: null,
+        });
+        resolve();
+      };
+    });
+    const mockConnect = jest.fn(() => pending);
+    useCredentialStore.setState({
+      connect: mockConnect as unknown as (secret: string) => Promise<void>,
+    });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+    await fireEvent.press(result.getByLabelText('Connect'));
+    expect(mockConnect).toHaveBeenCalledTimes(1);
+    finish();
+    await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
+  });
+
+  it('silently ignores a cancelled (superseded) connect result', async () => {
+    useCredentialStore.setState({
+      connect: jest.fn(async () => {
+        throw new ApiError({ kind: 'cancelled', message: 'cancelled' });
+      }) as unknown as (secret: string) => Promise<void>,
+    });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+    await waitFor(() =>
+      expect(result.getByLabelText('Connect').props.accessibilityState).toMatchObject({
+        disabled: false,
+      })
+    );
+    // No false success, no error, and the typed secret is not erased.
+    expect(result.queryByText('Connected')).toBeNull();
+    expect(result.getByLabelText('OpenRouter API key').props.value).toBe(VALID_KEY);
+  });
+
+  it('clears the submitted secret from the clipboard after a successful connect', async () => {
+    givenConnect('regular');
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+    await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
+    expect(rememberCopiedSecret).toHaveBeenCalledWith(VALID_KEY);
+    expect(clearCopiedSecretNow).toHaveBeenCalled();
+  });
+
+  it('does not touch the clipboard when the probe fails', async () => {
+    useCredentialStore.setState({
+      connect: jest.fn(async () => {
+        throw new ApiError({ kind: 'bad_request', message: 'Nope.' });
+      }) as unknown as (secret: string) => Promise<void>,
+    });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+    await waitFor(() => expect(result.queryByText('Nope.')).not.toBeNull());
+    expect(rememberCopiedSecret).not.toHaveBeenCalled();
+  });
+});
+
+describe('paste races, caps and reveal state', () => {
+  it('does not let a late clipboard read overwrite in-progress typing', async () => {
+    let resolvePaste: (v: string) => void = () => {};
+    clipboard.getStringAsync.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolvePaste = resolve;
+        })
+    );
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.press(result.getByLabelText('Paste'));
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    resolvePaste('sk-or-v1-pastedpastedpasted');
+    await waitFor(() =>
+      expect(result.getByLabelText('OpenRouter API key').props.value).toBe(VALID_KEY)
+    );
+  });
+
+  it('caps an unbounded paste/typing at 512 characters', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), 'x'.repeat(600));
+    expect(result.getByLabelText('OpenRouter API key').props.value).toHaveLength(512);
+    expect(result.getByLabelText('OpenRouter API key').props.maxLength).toBe(512);
+  });
+
+  it('exposes expanded state on Show/Hide', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    expect(result.getByLabelText('Show').props.accessibilityState).toMatchObject({
+      expanded: false,
+    });
+    await fireEvent.press(result.getByLabelText('Show'));
+    await waitFor(() =>
+      expect(result.getByLabelText('Hide').props.accessibilityState).toMatchObject({
+        expanded: true,
+      })
+    );
+  });
+
+  it('routes announcements through the web live region', async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(Platform, 'OS');
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const result = await renderScreen(<ConnectScreen />, { tier: null });
+      await fireEvent.press(result.getByTestId('key-tier-management'));
+      await waitFor(() => {
+        const region = result.getByTestId('connect-live-region');
+        expect(JSON.stringify(region.props.children)).toContain(
+          'balance, analytics and key control'
+        );
+      });
+    } finally {
+      if (descriptor) Object.defineProperty(Platform, 'OS', descriptor);
+      else Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+    }
+  });
+});
+
+describe('rejection path — a typo costs only a retry', () => {
+  const UNAUTHORIZED = new ApiError({
+    kind: 'unauthorized',
+    message: 'OpenRouter rejected that key.',
+  });
+
+  it('shows the rejection, keeps the typed secret, and resets busy', async () => {
+    givenRejectingConnect(UNAUTHORIZED);
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+    await fireEvent.changeText(field, VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+
+    await waitFor(() => expect(result.getByText('OpenRouter rejected that key.')).toBeTruthy());
+    expect(result.getByText(/create a new one/)).toBeTruthy();
+    // The secret survives for correction: a typo is fixed, not retyped.
+    expect(field.props.value).toBe(VALID_KEY);
+    // Busy reset: Connect is enabled again for the retry/correction.
+    await waitFor(() =>
+      expect(result.getByLabelText('Connect').props.accessibilityState).toMatchObject({
+        disabled: false,
+      })
+    );
+    // Non-retryable: no Retry affordance — the way out is clearing the key.
+    expect(result.queryByLabelText('Try again')).toBeNull();
+    expect(result.getByLabelText('Clear the key and try another')).toBeTruthy();
+    // A failed probe must never touch the clipboard registry.
+    expect(rememberCopiedSecret).not.toHaveBeenCalled();
+  });
+
+  it('clears the error when the user starts correcting the key', async () => {
+    givenRejectingConnect(UNAUTHORIZED);
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+    await fireEvent.changeText(field, VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+    await waitFor(() => expect(result.getByText('OpenRouter rejected that key.')).toBeTruthy());
+
+    await fireEvent.changeText(field, VALID_KEY + 'x');
+    await waitFor(() => expect(result.queryByText('OpenRouter rejected that key.')).toBeNull());
+  });
+
+  it('Clear the key and try another empties the field and clears the store error', async () => {
+    const clearErrorSpy = jest.fn(() => {
+      useCredentialStore.setState({ error: null });
+    });
+    useCredentialStore.setState({
+      clearError: clearErrorSpy as unknown as () => void,
+    });
+    givenRejectingConnect(UNAUTHORIZED);
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+    await fireEvent.changeText(field, VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Connect'));
+    await waitFor(() => expect(result.getByText('OpenRouter rejected that key.')).toBeTruthy());
+
+    // Submit itself calls clearError at flight start; isolate the Clear press.
+    clearErrorSpy.mockClear();
+    await fireEvent.press(result.getByLabelText('Clear the key and try another'));
+
+    expect(clearErrorSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(result.queryByText('OpenRouter rejected that key.')).toBeNull());
+    expect(field.props.value).toBe('');
+  });
+
+  it('retryable rejection offers Try again, which resubmits the same trimmed key', async () => {
+    const mockConnect = givenRejectingConnect(
+      new ApiError({ kind: 'offline', message: 'You appear to be offline.' })
+    );
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+    // Wrapped as if copied from an email: the retry must resubmit stripped.
+    await fireEvent.changeText(field, `  ${VALID_KEY}\n`);
+    await fireEvent.press(result.getByLabelText('Connect'));
+
+    await waitFor(() => expect(result.getByText('You appear to be offline.')).toBeTruthy());
+    expect(mockConnect).toHaveBeenCalledWith(VALID_KEY);
+    expect(result.queryByLabelText('Clear the key and try another')).toBeNull();
+
+    await fireEvent.press(result.getByLabelText('Try again'));
+    await waitFor(() => expect(mockConnect).toHaveBeenCalledTimes(2));
+    expect(mockConnect).toHaveBeenLastCalledWith(VALID_KEY);
+    // The field keeps what the user typed, and busy reset after the retry too.
+    expect(field.props.value).toBe(`  ${VALID_KEY}\n`);
+    await waitFor(() =>
+      expect(result.getByLabelText('Connect').props.accessibilityState).toMatchObject({
+        disabled: false,
+      })
+    );
+  });
+
+  it('renders the mount-seeded invalid-store error on arrival', async () => {
+    // Manual mount, not renderScreen: renderScreen reseeds the store via
+    // givenCredential, which would erase the invalid state the screen's
+    // mount initializer reads. The provider stack mirrors renderScreen's.
+    useCredentialStore.setState({
+      status: 'invalid',
+      profile: null,
+      hydrated: true,
+      epoch: 1,
+      error: new ApiError({ kind: 'unauthorized', message: 'The stored key was rejected.' }),
+      connect: REAL_CONNECT,
+    });
+    const result = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>
+            <ConnectScreen />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>
+    );
+
+    expect(result.getByText('The stored key was rejected.')).toBeTruthy();
+    expect(result.getByLabelText('Clear the key and try another')).toBeTruthy();
+    expect(result.getByLabelText('OpenRouter API key').props.value).toBe('');
+  });
+
+  it('renders a mount-seeded disconnected-store error once, then clears it so a remount does not reseed', async () => {
+    // A disconnect whose clipboard sweep failed lands `disconnected` + error
+    // (never `invalid`): gating the seed on `invalid` hid that error here.
+    // Manual mount, as above: renderScreen would reseed the store first.
+    const seededError = new ApiError({
+      kind: 'unknown',
+      message: 'The copied key could not be cleared from the clipboard.',
+      retryable: true,
+    });
+    useCredentialStore.setState({
+      status: 'disconnected',
+      profile: null,
+      hydrated: true,
+      epoch: 1,
+      error: seededError,
+      connect: REAL_CONNECT,
+    });
+    const tree = (element: React.ReactElement) => (
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>{element}</ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>
+    );
+
+    const first = await render(tree(<ConnectScreen />));
+    expect(first.getByText('The copied key could not be cleared from the clipboard.')).toBeTruthy();
+    // Shown, then cleared from the store: the local copy stays on screen,
+    // but nothing is left for a later mount to seed from.
+    await waitFor(() => expect(useCredentialStore.getState().error).toBeNull());
+
+    await act(async () => {
+      first.unmount();
+    });
+    const second = await render(tree(<ConnectScreen />));
+    expect(
+      second.queryByText('The copied key could not be cleared from the clipboard.')
+    ).toBeNull();
+  });
+
+  it('an empty clipboard read leaves typed contents untouched', async () => {
+    clipboard.getStringAsync.mockResolvedValue('');
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+    await fireEvent.changeText(field, VALID_KEY);
+
+    await fireEvent.press(result.getByLabelText('Paste'));
+    await waitFor(() => {
+      expect(clipboard.getStringAsync).toHaveBeenCalledTimes(1);
+      expect(field.props.value).toBe(VALID_KEY);
+    });
+  });
+
+  it('a refused clipboard read leaves typed contents untouched', async () => {
+    clipboard.getStringAsync.mockRejectedValueOnce(new Error('Clipboard unavailable.'));
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+    await fireEvent.changeText(field, VALID_KEY);
+
+    await fireEvent.press(result.getByLabelText('Paste'));
+    await waitFor(() => {
+      expect(clipboard.getStringAsync).toHaveBeenCalledTimes(1);
+      expect(field.props.value).toBe(VALID_KEY);
+    });
   });
 });

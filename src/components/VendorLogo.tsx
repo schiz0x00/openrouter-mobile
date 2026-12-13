@@ -24,10 +24,11 @@
  */
 
 import { Image } from 'expo-image';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { useProviderIcons } from '../hooks/queries';
+import { useIsOnline, useTabFocused } from '../hooks/useTabWarm';
 import {
   LOGO_REQUEST_HEADERS,
   vendorLogoCandidates,
@@ -48,6 +49,29 @@ const REQUEST_HEADERS = Platform.OS === 'web' ? undefined : LOGO_REQUEST_HEADERS
 const PLATE_COLOR = '#FFFFFF';
 const PLATE_INK = '#09090B';
 
+/**
+ * URIs whose mark finished loading once, across every instance. A cached
+ * mark renders with the initials already down (see `showInitials`), so a
+ * recycled/remounted cell does not replay the initials → onLoad flip and
+ * crossfade. Bounded FIFO (oldest evicted past the cap; a re-load refreshes
+ * recency), and a URI that later errors is evicted so a dead candidate is
+ * never served from memory as if it were on screen.
+ */
+const LOADED_URIS = new Set<string>();
+const LOADED_URI_LIMIT = 200;
+function markLoaded(uri: string) {
+  LOADED_URIS.delete(uri);
+  LOADED_URIS.add(uri);
+  while (LOADED_URIS.size > LOADED_URI_LIMIT) {
+    const first = LOADED_URIS.values().next().value;
+    if (!first) break;
+    LOADED_URIS.delete(first);
+  }
+}
+function evictLoaded(uri: string) {
+  LOADED_URIS.delete(uri);
+}
+
 export interface VendorLogoProps {
   /** Author slug (`aion-labs`), provider name (`AionLabs`) or either with `~`. */
   vendor: string;
@@ -63,6 +87,8 @@ export interface VendorLogoProps {
    * the internal subscribing fallback serves non-list uses.
    */
   icons?: ProviderIconMap;
+  /** Crossfade ms for the mark (0 in list rows). Defaults to 120. */
+  transitionMs?: number;
 }
 
 export function VendorLogo(props: VendorLogoProps) {
@@ -89,31 +115,42 @@ function VendorLogoWithIcons({
   size = 36,
   style,
   icons,
+  transitionMs,
 }: ResolvedVendorLogoProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
-  // Index into the candidate list; advanced on each load failure. Keyed by
-  // vendor so a recycled list row starts over for its new lab.
-  const [failures, setFailures] = useState<{ vendor: string; count: number }>({
-    vendor,
-    count: 0,
+  const focused = useTabFocused();
+  const online = useIsOnline();
+  const candidateKey = `${kind}:${vendor}`;
+  const [failedState, setFailedState] = useState<{ key: string; uris: ReadonlySet<string> }>({
+    key: candidateKey,
+    uris: new Set(),
   });
-  const failed = failures.vendor === vendor ? failures.count : 0;
-  const uri = vendorLogoCandidates(vendor, icons, kind)[failed];
-  // The candidate that finished loading, if any. Initials stay up while the
-  // current candidate is loading (or after it failed and the next is tried)
-  // and come down once a mark is actually on screen — behind a loaded
-  // transparent mark they would otherwise ghost through around the glyphs.
+  const failedUris = failedState.key === candidateKey ? failedState.uris : EMPTY_SET;
+  // Memoised inside `vendorLogos` by (icons-map identity, kind, normalised
+  // vendor), so a remounted/scrolled cell does not re-run the URL parsing
+  // and proxy encoding for the same map.
+  const candidates = vendorLogoCandidates(vendor, icons, kind);
+  const uri = candidates.find((c) => !failedUris.has(c));
   const [loadedUri, setLoadedUri] = useState<string | null>(null);
-  const showInitials = uri === undefined || loadedUri !== uri;
+  const wasOnlineRef = useRef(online);
+  useEffect(() => {
+    if (!wasOnlineRef.current && online) {
+      setFailedState({ key: candidateKey, uris: new Set() });
+      setLoadedUri(null);
+    }
+    wasOnlineRef.current = online;
+  }, [online, candidateKey]);
+  const showInitials = uri === undefined || (loadedUri !== uri && !LOADED_URIS.has(uri));
 
   // The mark is inset by a sixth of the tile on each side, which is roughly
   // where a favicon's own padding puts it and keeps a square logo from
-  // touching the rounded corners. The white plate behind it is half an
-  // inset wider on each side, so the glyph reads as sitting *on* a plate
-  // inside the dark tile rather than bleeding to its edge.
+  // touching the rounded corners. The white plate is exactly the glyph box
+  // (`size − 2·inset`), not a wider tile: the plate exists only to give
+  // black-on-transparent marks a light ground, and a plate wider than the
+  // glyph read as a dotted field of white squircles down a dark list.
   const inset = Math.round(size / 6);
-  const plateSize = size - inset;
+  const plateSize = size - inset * 2;
 
   return (
     <View
@@ -137,8 +174,8 @@ function VendorLogoWithIcons({
       <View
         style={{
           position: 'absolute',
-          top: inset / 2,
-          left: inset / 2,
+          top: inset,
+          left: inset,
           width: plateSize,
           height: plateSize,
           borderRadius: plateSize / 3,
@@ -154,14 +191,15 @@ function VendorLogoWithIcons({
         <View style={[styles.initials, { borderRadius: size / 3 }]}>
           <Text
             variant={initialVariantForSize(size)}
-            style={{ color: PLATE_INK }}
+            style={{ color: PLATE_INK, fontWeight: '700' }}
             numberOfLines={1}
+            allowFontScaling={false}
           >
             {initialsFor(vendor)}
           </Text>
         </View>
       ) : null}
-      {uri ? (
+      {uri && focused ? (
         <Image
           source={{ uri, headers: REQUEST_HEADERS }}
           style={{ width: size - inset * 2, height: size - inset * 2 }}
@@ -169,12 +207,26 @@ function VendorLogoWithIcons({
           cachePolicy="memory-disk"
           // A short crossfade from the initials, unless Reduce Motion asks
           // for no movement at all (design-system#15).
-          transition={reduceMotion ? 0 : 120}
+          transition={reduceMotion ? 0 : (transitionMs ?? 120)}
           // Cell-reuse identity: without it a recycled list tile can briefly
           // show the previous vendor's mark (performance#8).
           recyclingKey={uri}
-          onLoad={() => setLoadedUri(uri)}
-          onError={() => setFailures({ vendor, count: failed + 1 })}
+          onLoad={() => {
+            markLoaded(uri);
+            setLoadedUri(uri);
+          }}
+          onError={() => {
+            // A URI that errors must not stay in the cross-instance loaded
+            // set, or the next mount would skip its initials for a mark
+            // that is not actually on screen.
+            evictLoaded(uri);
+            setFailedState((prev) => {
+              const base = prev.key === candidateKey ? prev.uris : EMPTY_SET;
+              const next = new Set(base);
+              next.add(uri);
+              return { key: candidateKey, uris: next };
+            });
+          }}
         />
       ) : null}
     </View>
@@ -182,12 +234,14 @@ function VendorLogoWithIcons({
 }
 
 /** Two-letter monogram for a vendor slug/name, mirroring `Avatar`'s split. */
+const EMPTY_SET: ReadonlySet<string> = new Set();
 function initialsFor(label: string): string {
-  const initials = label
-    .split(/[\s/:.-]+/)
+  const clean = label.trim().replace(/^~/, '');
+  const initials = clean
+    .split(/[^A-Za-z0-9]+/)
     .filter(Boolean)
     .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? '')
+    .map((part) => (Array.from(part)[0] ?? '').toUpperCase())
     .join('');
   return initials || '?';
 }

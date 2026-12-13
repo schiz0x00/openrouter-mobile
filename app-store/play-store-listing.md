@@ -101,34 +101,33 @@ Alternates, all within 80:
 |---|---|
 | `Track OpenRouter spend, credits and API keys. Unofficial, open-source client.` | 77 |
 | `Your OpenRouter credits, spend and keys, on your phone. Not by OpenRouter.` | 74 |
-| `OpenRouter usage and key dashboard. Brings your own key. Not by OpenRouter.` | 75 |
+| `OpenRouter usage and key dashboard. Bring your own key. Not by OpenRouter.` | 74 |
 
 ---
 
 ## Full description
 
-Copy this verbatim (within the 4,000 character limit; re-count after any edit —
-Google counts full- and half-width characters alike, and this copy is plain
-ASCII so the count is exact):
+Copy this verbatim (verified: 3,870 characters joined with newlines, within
+the 4,000 character limit; re-count after any edit — Google counts full- and
+half-width characters alike, and this copy is plain ASCII so the count is
+exact):
 
 ```
 An unofficial, open-source Android client for OpenRouter. Not affiliated with,
 endorsed by, or supported by OpenRouter. Your account, your keys, your data.
 
 Bring your own OpenRouter API key and see your balance, spend and per-model
-analytics on your phone. The app talks directly to OpenRouter's public API —
+analytics on your phone. The app talks directly to OpenRouter's public API -
 no server, no account, no analytics of its own. Nothing about you ever reaches
 the developer.
 
 CONNECT A KEY
 Paste the API key you created at openrouter.ai/settings/keys. It is stored in
-the Android Keystore, encrypted, readable only while your device is unlocked,
-and excluded from Android backup so it never rides to another phone. It is
-read at request time and never written to logs or a database.
+the Android Keystore, encrypted, readable only while unlocked and excluded
+from backup. It is read at request time and never written to logs or a database.
 
-Revoke it at any time: Settings > Delete all local data erases the app's copy,
-but deleting the app is not the same as revoking a key. To be certain a key is
-dead, revoke it at openrouter.ai.
+Revoke it any time at openrouter.ai. Settings > Delete all local data erases
+only the app's copy; deleting the app does not revoke a key.
 
 TWO CREDENTIAL CLASSES, NOT ONE
 OpenRouter has two kinds of key, and a regular key cannot do everything:
@@ -143,36 +142,36 @@ OpenRouter has two kinds of key, and a regular key cannot do everything:
   - Can create, edit, and delete every key on the account
   - Cannot run completions
 
-The app detects which one you supplied and unlocks only the screens it actually
-supports, so you never see an empty dashboard wondering what you did wrong.
+The app detects which kind you supplied and unlocks only the screens it
+supports, so no empty dashboard leaves you guessing.
 
 WHAT YOU GET
-  Balance and credits      Live credit balance and spend, for management keys
+  Balance and credits      Credit balance and spend, refreshed when you
+                           open or pull; for management keys
   Analytics                Credits, spend, token counts and latency, broken
                            down by model, by provider and by key
   Per-model breakdown      Which models you actually use, and what they cost
   30-day activity rollup   Spend, requests and tokens per completed UTC day,
                            grouped by model and provider
-  Request lookup           One request in full — cost, tokens, timings and the
-                           provider fallback chain — given its gen- id
+  Request lookup           One request in full: cost, tokens, timings and the
+                           provider fallback chain, given its gen- id
   Key inventory            The keys on your account, their limits and their spend
   Model catalog            The full model list with pricing, per-provider
                            endpoints and context windows, browsable with no key
 
 WHAT THIS APP CANNOT DO
-  OpenRouter has no endpoint that lists requests, so there is no request log
-  and this app does not fake one. The activity view is a daily aggregate; a
-  single request is readable only if you already have its gen- id.
+  OpenRouter offers no endpoint listing requests, so there is no request log
+  and none is faked. The activity view is a daily aggregate; one request is
+  readable only given its gen- id.
 
 DESIGNED TO BE HONEST
-A regular key cannot see your balance. Rather than showing zeros and calling it
-a bug, the app says which key class you connected and why the rest is empty.
-Any number the API does not report is a dash, never a zero, and a capped
-analytics query says so on screen instead of understating your spend. Settings
-tells you plainly what the app cannot protect you from: it raises the bar
-against casual extraction, but anyone with your unlocked device can still read
-the Keystore. Set a spend cap and an expiry, and the app links straight to where
-you do that.
+A regular key cannot see your balance. Rather than showing zeros the app says
+which key class you connected and why the rest is empty. Any number the API
+does not report is a dash, never a zero, and a capped analytics query says so
+instead of understating spend. Settings is plain about its limits: it raises
+the bar against casual extraction, but anyone with your unlocked device can
+still read the Keystore. Set a spend cap and expiry with a Management key in
+the app, or at openrouter.ai for a regular key.
 
 PRIVACY
   - Your API key is stored only on your device, in the Android Keystore.
@@ -235,12 +234,12 @@ with them:
 | "The developer collects nothing" | Zero `console.*` in `src/`; no analytics or crash SDK in `package.json`; only 23 Expo first-party modules autolink |
 | "asks for no runtime permissions at all" | `app.json` blocks `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES` and `WRITE_EXTERNAL_STORAGE`. The release merged manifest (`android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml`, re-verified 2026-12-13) declares `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT` and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`. **Confirm on the real artifact** with `aapt2 dump permissions app-release.apk` against that list. |
 | "no runtime permissions" | Every permission in the release merged manifest is a normal, install-time permission, granted at install and never prompted for; the app never invokes a biometric prompt despite the library-declared `USE_BIOMETRIC`/`USE_FINGERPRINT` |
-| "stored in the Android Keystore… excluded from Android backup" | `src/lib/storage/vault.ts`; `secure_store_backup_rules.xml` excludes the `SecureStore` prefs domain |
+| "stored in the Android Keystore… excluded from backup" | `src/lib/storage/vault.ts`; `secure_store_backup_rules.xml` excludes the `SecureStore` prefs domain |
 | "read at request time and never written to logs or a database" | `loadCredential()` at call time; `memorySecret` is module-local and cleared on disconnect |
 | "Settings > Delete all local data erases the app's copy" | `src/app/(tabs)/settings.tsx`, **PRIVACY** section → `clearAllLocalData()` in `src/lib/storage/clearAll.ts` |
-| "The app detects which one you supplied" | `src/lib/api/capabilities.ts`, driven by `GET /api/v1/key` |
+| "The app detects which kind you supplied" | `src/lib/api/capabilities.ts`, driven by `GET /api/v1/key` |
 | "browsable with no key" | The model catalogue is fetched with `auth: false` |
-| "no request log and this app does not fake one" | `src/app/activity.tsx` states this in the UI; Settings → ABOUT repeats it. **A previous draft of this listing advertised an "Activity log — individual requests, with cost and status per call". OpenRouter has no list endpoint for generations, so that feature does not exist. It was removed. Do not reintroduce it.** |
+| "no request log and none is faked" | `src/app/activity.tsx` states this in the UI; Settings → ABOUT repeats it. **A previous draft of this listing advertised an "Activity log — individual requests, with cost and status per call". OpenRouter has no list endpoint for generations, so that feature does not exist. It was removed. Do not reintroduce it.** |
 | "any number the API does not report is a dash, never a zero" | `src/lib/format/numbers.ts` returns `'—'` for every null/undefined; `summarizeBalance` and `summarizeKeyUsage` carry `null` rather than coercing |
 | "a capped analytics query says so on screen" | `metadata.truncated` is surfaced in `src/app/(tabs)/usage.tsx` and `src/app/(tabs)/index.tsx` |
 | "Not affiliated with, endorsed by, or supported by OpenRouter" | Not true by default — this is the publisher's assertion. Do not print it unless it is. |

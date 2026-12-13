@@ -193,6 +193,22 @@ export async function renderScreen(
 }
 
 /**
+ * List fetchers whose real return shape is `{data, totalCount}`. A bare-array
+ * stub for one of these is a *complete fixture list*, so `givenApi` wraps it
+ * as `{data, totalCount: data.length}` (below): passed through bare, the
+ * production `normalizeListResponse` honestly reports `totalCount: null` for
+ * an array — correct for a wire response that carries no total, wrong for a
+ * fixture whose length *is* the total the test set up. Object-form stubs
+ * pass through untouched, totals and all.
+ */
+const LIST_FETCHER_NAMES: ReadonlySet<string> = new Set([
+  'fetchOrganizationMembers',
+  'fetchWorkspaces',
+  'fetchByokCredentials',
+  'fetchAllOrganizationMembers',
+]);
+
+/**
  * Makes every API function resolve to a caller-supplied value.
  *
  * Only the routes named here are touched, so a call layers onto whatever the
@@ -211,7 +227,12 @@ export function givenApi(responses: Partial<Record<keyof typeof openrouter, unkn
     // than "that route does not exist". `resetApi` already guards this; the two
     // helpers have to agree about what is mockable.
     if (typeof fn !== 'function') continue;
-    (fn as jest.Mock).mockResolvedValue(responses[name]);
+    const value = responses[name];
+    const resolved =
+      LIST_FETCHER_NAMES.has(name) && Array.isArray(value)
+        ? { data: value, totalCount: value.length }
+        : value;
+    (fn as jest.Mock).mockResolvedValue(resolved);
   }
 }
 
@@ -254,6 +275,17 @@ export function resetApi(): void {
     if (Array.isArray(res)) return { data: res, totalCount: res.length };
     return res ?? { data: [], totalCount: null };
   });
+  // Same delegation for the per-guardrail assignment walks: suites stub the
+  // single-page fetchers, and `useGuardrailAssignments` reads through the
+  // fetch-all wrappers (a rejection from a page fetcher propagates).
+  mockedOpenrouter.fetchAllGuardrailKeyAssignments.mockImplementation(
+    (guardrailId, params, signal) =>
+      mockedOpenrouter.fetchGuardrailKeyAssignments(guardrailId, params, signal)
+  );
+  mockedOpenrouter.fetchAllGuardrailMemberAssignments.mockImplementation(
+    (guardrailId, params, signal) =>
+      mockedOpenrouter.fetchGuardrailMemberAssignments(guardrailId, params, signal)
+  );
 }
 
 /**

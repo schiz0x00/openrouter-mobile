@@ -7,7 +7,7 @@
 
 import { Easing } from 'react-native-reanimated';
 
-import { easeInOut, easeOut, easeStandard } from '../motion';
+import { easeInOut, easeOut } from '../motion';
 import { Motion, lightTheme } from '../tokens';
 
 describe('motion easing helper', () => {
@@ -20,7 +20,6 @@ describe('motion easing helper', () => {
   it.each([
     ['easeOut', easeOut, Motion.easing.easeOut],
     ['easeInOut', easeInOut, Motion.easing.easeInOut],
-    ['easeStandard', easeStandard, Motion.easing.standard],
   ] as const)('%s builds Easing.bezier from the token control points', (_name, build, points) => {
     const bezier = jest.fn(() => 'easing');
     (Easing as { bezier?: unknown }).bezier = bezier;

@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   StyleSheet,
   View,
@@ -162,7 +163,13 @@ export function Button({
     lg: { minHeight: 52, px: theme.spacing.xl },
   };
   const sizeStyle = dimensions[size];
-  const hitSlop = Math.max(0, Math.round((44 - sizeStyle.minHeight) / 2));
+  // Web gets a real 44pt box instead of the native hitSlop trick: web has no
+  // reliable hitSlop expansion, so an `sm` button must actually render at
+  // 44pt tall there (and needs no hitSlop once it does). Native keeps the
+  // compact visual box plus hitSlop to the effective 44pt target.
+  const isWeb = Platform.OS === 'web';
+  const effectiveMinHeight = isWeb ? Math.max(44, sizeStyle.minHeight) : sizeStyle.minHeight;
+  const hitSlop = isWeb ? 0 : Math.max(0, Math.round((44 - sizeStyle.minHeight) / 2));
 
   const pressedFill =
     filledDanger && !isDisabled
@@ -193,10 +200,17 @@ export function Button({
           selected,
           ...(expanded !== undefined ? { expanded } : {}),
         }}
+        {...(Platform.OS === 'web'
+          ? ({
+              'aria-busy': loading || undefined,
+              ...(selected ? { 'aria-pressed': true } : null),
+              ...(expanded !== undefined ? { 'aria-expanded': expanded } : null),
+            } as Record<string, unknown>)
+          : null)}
         style={({ pressed, hovered, focused }: ButtonPressState) => [
           styles.base,
           {
-            minHeight: sizeStyle.minHeight,
+            minHeight: effectiveMinHeight,
             paddingHorizontal: sizeStyle.px,
             borderRadius: theme.radius.md,
             backgroundColor: colors.bg,
@@ -222,20 +236,28 @@ export function Button({
           pressed && !isDisabled ? { backgroundColor: pressedFill } : null,
         ]}
       >
-        {loading ? (
-          <ActivityIndicator size="small" color={colors.fg} />
-        ) : (
-          <View style={styles.content}>
-            {leading}
-            <Text
-              variant={size === 'sm' ? 'caption' : 'bodyStrong'}
-              style={[styles.label, { color: colors.fg }]}
-              numberOfLines={undefined}
-            >
-              {label}
-            </Text>
-          </View>
-        )}
+        <View style={styles.content}>
+          {/* Loading renders the spinner *alongside* the retained label in
+              the fixed leading slot, never as a spinner-only box replacing
+              label+leading (#11): the label's width stays reserved, so a
+              shrink-wrapped button (Settings 'Re-verify key', Connect
+              'Try again') cannot collapse to spinner width when loading
+              flips, and the leading→spinner swap keeps the same slot. */}
+          {loading ? (
+            <View style={styles.leadingSlot}>
+              <ActivityIndicator size="small" color={colors.fg} />
+            </View>
+          ) : leading ? (
+            <View style={styles.leadingSlot}>{leading}</View>
+          ) : null}
+          <Text
+            variant={size === 'sm' ? 'caption' : 'bodyStrong'}
+            style={[styles.label, { color: colors.fg }]}
+            numberOfLines={undefined}
+          >
+            {label}
+          </Text>
+        </View>
       </Pressable>
     </Animated.View>
   );
@@ -252,6 +274,16 @@ const styles = StyleSheet.create({
   },
   block: { alignSelf: 'stretch' },
   content: { flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1, minWidth: 0 },
+  // Fixed 20pt slot (the `small` ActivityIndicator's size) shared by the
+  // leading glyph and the loading spinner, so swapping one for the other
+  // does not resize the button. `minWidth`, so a wider custom leading still
+  // lays out instead of clipping.
+  leadingSlot: {
+    minWidth: 20,
+    height: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   // A long label ("Delete permanently" in a half-width sheet row) wraps and
   // grows the minHeight box rather than ellipsizing — a 320pt phone has
   // about 138pt for each half of a two-button row, and `bodyStrong` needs
@@ -300,6 +332,9 @@ export function IconButton({
         return child;
       })
     : children;
+  // Web gets a real 44pt box (no hitSlop expansion to rely on); native keeps
+  // the requested visual size and reaches 44pt via hitSlop derived from it.
+  const box = Platform.OS === 'web' ? Math.max(44, size) : size;
   return (
     <Pressable
       testID={testID}
@@ -312,11 +347,11 @@ export function IconButton({
       accessibilityLabel={label}
       accessibilityHint={accessibilityHint}
       accessibilityState={{ disabled }}
-      hitSlop={Math.max(0, Math.round((44 - size) / 2))}
+      hitSlop={Math.max(0, Math.round((44 - box) / 2))}
       style={({ pressed, hovered, focused }: ButtonPressState) => [
         {
-          width: size,
-          height: size,
+          width: box,
+          height: box,
           alignItems: 'center',
           justifyContent: 'center',
           borderRadius: theme.radius.sm,

@@ -38,7 +38,7 @@
 
 import { useIsFocused } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
-import { Pressable } from 'react-native';
+import { Platform, Pressable } from 'react-native';
 
 import { announce, FreshnessLine, Text, type FreshnessLineState, type TextTone } from './ui';
 import { useTheme } from '../theme/ThemeProvider';
@@ -137,7 +137,7 @@ export function FreshnessNote({
     if (timestamp === null) return;
     const prefix =
       kind === 'offline' ? 'Offline · showing data from' : "Couldn't refresh · showing data from";
-    announce(`${prefix} ${formatRelative(timestamp, now)}${suffix}`);
+    announce(`${prefix} ${formatRelative(Math.min(timestamp, now), now)}${suffix}`);
   }, [kind, now, suffix, timestamp]);
 
   // Nothing has ever loaded. `formatRelative` has no meaningful value for that,
@@ -145,7 +145,7 @@ export function FreshnessNote({
   // There is also no instant to absolutise, so the line is not a toggle.
   if (state === null) {
     return (
-      <Text variant="caption" tone="tertiary">
+      <Text variant="footnote" tone="tertiary">
         {online ? `Not loaded yet${suffix}` : `Offline · not loaded yet${suffix}`}
       </Text>
     );
@@ -169,34 +169,40 @@ export function FreshnessNote({
         : state.kind === 'stale' && now - state.updatedAt > STALE_WARNING_MS
           ? 'warning'
           : 'tertiary';
+  const shownAt = Math.min(state.updatedAt, now);
   const absoluteText = `${prefix} ${formatTimestamp(state.updatedAt)}${suffix}`;
   const relativeText =
     state.kind === 'offline' || state.kind === 'refreshFailed'
-      ? `${prefix} ${formatRelative(state.updatedAt, now)}${suffix}`
-      : `${formatLastUpdated(state.updatedAt, now)}${suffix}`;
+      ? `${prefix} ${formatRelative(shownAt, now)}${suffix}`
+      : `${formatLastUpdated(shownAt, now)}${suffix}`;
 
   return (
     <Pressable
-      style={({ focused: isFocused }: { pressed: boolean; focused?: boolean }) =>
+      style={({ pressed, focused: isFocused }: { pressed: boolean; focused?: boolean }) => [
+        pressed ? { opacity: theme.press.opacity } : null,
         isFocused
           ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
-          : null
-      }
+          : null,
+        Platform.OS === 'web' ? { minHeight: 44, justifyContent: 'center' as const } : null,
+      ]}
       onPress={() => setShowAbsolute((value) => !value)}
       accessibilityRole="button"
       accessibilityLabel={`${showAbsolute ? relativeText : absoluteText}. ${
         showAbsolute ? 'Show relative time' : 'Show absolute time'
       }`}
-      // The 13pt hitSlop lifts the 18pt line box to the 44pt house minimum,
-      // the same arithmetic as `InlineLink` — a toggle nobody can reliably tap.
-      hitSlop={13}
+      // On native the 13pt hitSlop lifts the 18pt line box to the 44pt house
+      // minimum, the same arithmetic as `InlineLink` — a toggle nobody can
+      // reliably tap otherwise. On web `hitSlop` does not expand the DOM hit
+      // area the way it expands a native responder, so the toggle takes a
+      // real 44pt box there instead (see the `minHeight` in the style above).
+      hitSlop={Platform.OS === 'web' ? 0 : 13}
     >
       {showAbsolute ? (
-        <Text variant="caption" tone={tone}>
+        <Text variant="footnote" tone={tone}>
           {absoluteText}
         </Text>
       ) : (
-        <FreshnessLine state={state} now={now} suffix={suffix} />
+        <FreshnessLine state={state} now={now} suffix={suffix} alertRole={false} />
       )}
     </Pressable>
   );

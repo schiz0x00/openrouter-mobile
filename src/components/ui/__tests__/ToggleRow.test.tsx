@@ -9,7 +9,7 @@
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { I18nManager, StyleSheet } from 'react-native';
+import { I18nManager, Platform, StyleSheet } from 'react-native';
 import * as Haptics from 'expo-haptics';
 
 import { themes } from '@/theme/tokens';
@@ -46,10 +46,36 @@ describe('ToggleRow', () => {
     );
     expect(screen.getAllByRole('switch')).toHaveLength(1);
     const row = screen.getByRole('switch');
+    // Native gets no web-only spread (no DOM keyboard handler rides along).
+    expect(row.props.onKeyDown).toBeUndefined();
     expect(row.props.accessibilityState).toEqual({ checked: true, disabled: false });
     expect(row.props.accessibilityLabel).toBe(
       'Unlisted, Only people with the link can open new apps'
     );
+  });
+
+  it('uses a caller-supplied accessibilityLabel instead of the merged label and detail', async () => {
+    // Guardrails' ZDR rows: the visible label is a bare provider name under one
+    // shared heading, so the announcement needs the context the row does not
+    // show — without repeating it as a visible caption on every row.
+    await renderInTheme(
+      <ToggleRow
+        label="OpenAI"
+        detail="visible detail stays visible"
+        accessibilityLabel="Zero data retention for OpenAI where supported"
+        value={false}
+        onToggle={jest.fn()}
+        testID="toggle"
+      />
+    );
+    const row = screen.getByRole('switch');
+    expect(row.props.accessibilityLabel).toBe('Zero data retention for OpenAI where supported');
+    // The visible texts are unchanged by the override (they are hidden from
+    // AT by design, hence the include-hidden query).
+    expect(screen.getByText('OpenAI', { includeHiddenElements: true })).toBeTruthy();
+    expect(
+      screen.getByText('visible detail stays visible', { includeHiddenElements: true })
+    ).toBeTruthy();
   });
 
   it('hides the visible label/detail texts from assistive technology', async () => {
@@ -148,6 +174,122 @@ describe('ToggleRow', () => {
       expect(thumbTranslateX(rtl.root)).toBe(-19);
     } finally {
       I18nManager.isRTL = original;
+    }
+  });
+
+  /**
+   * Counts `withTiming` calls through the Reanimated mock (the codebase's
+   * chart-test pattern): the imported binding resolves through the module
+   * object under Jest's CommonJS interop, so swapping the export counts
+   * calls without changing behaviour. Restored in `finally` by the caller.
+   */
+  function countTiming() {
+    const mock = jest.requireMock('react-native-reanimated') as {
+      withTiming: (...args: unknown[]) => unknown;
+    };
+    const original = mock.withTiming;
+    const timingSpy = jest.fn((...args: unknown[]) => original(...args));
+    mock.withTiming = timingSpy;
+    return {
+      timingSpy,
+      restore() {
+        mock.withTiming = original;
+      },
+    };
+  }
+
+  it('does not schedule a no-op animation on mount or an unchanged rerender, only on a flip', async () => {
+    const { timingSpy, restore } = countTiming();
+    try {
+      const tree = (value: boolean) => (
+        <ThemeProvider>
+          <ToggleRow label="Flag" value={value} onToggle={jest.fn()} />
+        </ThemeProvider>
+      );
+      const { rerender } = await renderInTheme(
+        <ToggleRow label="Flag" value onToggle={jest.fn()} />
+      );
+      // Mount seeds the shared value at the current state: animating to that
+      // same target is a full-duration no-op per instance (and per recycled
+      // row in a list), so it must never be scheduled.
+      expect(timingSpy).not.toHaveBeenCalled();
+
+      await rerender(tree(true));
+      expect(timingSpy).not.toHaveBeenCalled();
+
+      await rerender(tree(false));
+      expect(timingSpy).toHaveBeenCalledTimes(1);
+      expect(timingSpy).toHaveBeenCalledWith(0, expect.objectContaining({}));
+    } finally {
+      restore();
+    }
+  });
+
+  it('applies the web-only prop spread on web and not on native (RNW drops accessibilityState)', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      await renderInTheme(
+        <ToggleRow label="Unlisted" detail="detail text" value onToggle={jest.fn()} />
+      );
+      // react-native-web forwards neither `accessibilityState` nor
+      // `accessibilityElementsHidden` to the DOM, so without the web-only
+      // mirrors the shipped switch is stateless and its label leaks into
+      // the accessibility tree as separate stops. The mirrors ride the
+      // same platform spread as the Space handler below: the native test
+      // renderer drops hyphenated props from host nodes (RNW forwards
+      // them), so here we pin the spread's observable host effect — the
+      // handler reaches the switch host on web and is absent on native.
+      const row = screen.getByRole('switch');
+      expect(typeof row.props.onKeyDown).toBe('function');
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('activates on Space on web, guarded against key-repeat, disabled, and Enter double-fire', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const onToggle = jest.fn();
+      await renderInTheme(<ToggleRow label="Flag" value={false} onToggle={onToggle} />);
+      const row = screen.getByRole('switch');
+      const keyDown = (key: string, repeat = false) =>
+        fireEvent(row as never, 'onKeyDown', { key, repeat, preventDefault: jest.fn() });
+
+      // RNW's PressResponder treats Space as activation only for native
+      // buttons / role=button, so a role=switch div needs its own handler.
+      await keyDown(' ');
+      expect(onToggle).toHaveBeenCalledTimes(1);
+      expect(onToggle).toHaveBeenCalledWith(true);
+
+      // Held-key repeats must not toggle back and forth.
+      await keyDown(' ', true);
+      expect(onToggle).toHaveBeenCalledTimes(1);
+
+      // Enter already activates via the PressResponder; handling it here
+      // too would double-toggle.
+      await keyDown('Enter');
+      expect(onToggle).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('does not activate on Space when disabled on web', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const onToggle = jest.fn();
+      await renderInTheme(<ToggleRow label="Flag" value={false} disabled onToggle={onToggle} />);
+      await fireEvent(screen.getByRole('switch') as never, 'onKeyDown', {
+        key: ' ',
+        repeat: false,
+        preventDefault: jest.fn(),
+      });
+      expect(onToggle).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
     }
   });
 

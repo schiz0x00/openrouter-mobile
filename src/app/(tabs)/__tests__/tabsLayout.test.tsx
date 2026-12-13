@@ -16,7 +16,18 @@
  * pressed branch is simulated with the responder grant `Button.test.tsx`
  * uses; hover shares the same wash variable on web (react-native-web
  * supplies `hovered`, the native renderer never does), so pinning the
- * pressed wash pins the hover wash choice too. Focus remains typecheck-only.
+ * pressed wash pins the hover wash choice too. Below a 480px viewport the
+ * pills tighten to `Spacing.md` padding so all five fit a 360px phone.
+ *
+ * The web mock below is deliberately faithful where the layout's DOM
+ * contract lives: `TabList`'s `role`/`accessibilityLabel` are captured (the
+ * scroll-active-pill effect finds the bar by `[role="navigation"]
+ * [aria-label="Main"]`), and `TabTrigger`'s focused tab follows the
+ * per-test pathname (a `/settings` deep link is the effect's stated case —
+ * a mock that always focuses Overview cannot catch a broken active pill
+ * anywhere else). The reveal arithmetic itself is pinned against a fake DOM
+ * in `webTabBarScroll.test.ts`; the effect that calls it no-ops here
+ * because RNTL has no `document`.
  *
  * Both native modules (`unstable-native-tabs`, `expo-router/ui`) are mocked
  * as passthroughs that capture the props the layouts hand them — the real
@@ -24,23 +35,29 @@
  * contract under test is exactly those props plus the pill styles.
  */
 
-import { fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
-import { PixelRatio, Platform, StyleSheet } from 'react-native';
+import { Dimensions, PixelRatio, Platform, StyleSheet } from 'react-native';
 
 /* eslint-disable import/no-duplicates -- native and web are platform variants of one route file */
 import TabsLayout from '../_layout';
 import WebTabsLayout from '../_layout.web';
 /* eslint-enable import/no-duplicates */
 import { useTheme } from '@/theme/ThemeProvider';
-import type { Theme } from '@/theme/tokens';
+import { Spacing, type Theme } from '@/theme/tokens';
 import { renderScreen } from '@/testing/screen';
 
 interface CapturedNativeTabsProps {
   labelVisibilityMode?: string;
+  backgroundColor?: string;
   indicatorColor?: string;
   tintColor?: string;
   iconColor?: { default?: string; selected?: string } | string;
+}
+
+interface CapturedTabListProps {
+  role?: string;
+  accessibilityLabel?: string;
 }
 
 interface CapturedIconProps {
@@ -51,11 +68,13 @@ interface CapturedIconProps {
 const capture = (): {
   nativeTabsProps?: CapturedNativeTabsProps;
   nativeIcons: CapturedIconProps[];
+  tabListProps?: CapturedTabListProps;
 } => {
   const store = globalThis as unknown as {
     __tabsLayoutCapture?: {
       nativeTabsProps?: CapturedNativeTabsProps;
       nativeIcons: CapturedIconProps[];
+      tabListProps?: CapturedTabListProps;
     };
   };
   store.__tabsLayoutCapture ??= { nativeIcons: [] };
@@ -103,6 +122,19 @@ jest.mock('expo-router/ui', () => {
   const ReactMock = require('react') as typeof React;
   const { View } = require('react-native') as typeof import('react-native');
 
+  // The focused tab follows the pathname the test pins (see
+  // `setWebPathname`), exactly as the real `TabTrigger` knows the navigator's
+  // focused route — including deep links like `/settings`, which the
+  // scroll-active-pill effect exists to reveal. A mock that always focuses
+  // Overview would make a broken active pill on every other route invisible.
+  const PATHNAME_TO_TAB_NAME: Record<string, string> = {
+    '/': 'index',
+    '/usage': 'usage',
+    '/models': 'models',
+    '/keys': 'keys',
+    '/settings': 'settings',
+  };
+
   return {
     Tabs: (props: { children?: React.ReactNode; style?: unknown }) =>
       ReactMock.createElement(
@@ -110,17 +142,44 @@ jest.mock('expo-router/ui', () => {
         { style: props.style as React.ComponentProps<typeof View>['style'] },
         props.children
       ),
-    TabList: (props: { children?: React.ReactNode; style?: unknown }) =>
-      ReactMock.createElement(
+    TabList: (props: {
+      children?: React.ReactNode;
+      style?: unknown;
+      role?: string;
+      accessibilityLabel?: string;
+    }) => {
+      // Capture the landmark contract the production effect selects on
+      // (`[role="navigation"][aria-label="Main"]` in `webTabBarScroll`), and
+      // forward the label to the host so `getByLabelText('Main')` resolves.
+      const store = globalThis as unknown as {
+        __tabsLayoutCapture?: {
+          nativeIcons: unknown[];
+          tabListProps?: { role?: string; accessibilityLabel?: string };
+        };
+      };
+      store.__tabsLayoutCapture ??= { nativeIcons: [] };
+      store.__tabsLayoutCapture.tabListProps = {
+        role: props.role,
+        accessibilityLabel: props.accessibilityLabel,
+      };
+      return ReactMock.createElement(
         View,
-        { style: props.style as React.ComponentProps<typeof View>['style'] },
+        {
+          style: props.style as React.ComponentProps<typeof View>['style'],
+          accessibilityLabel: props.accessibilityLabel,
+        },
         props.children
-      ),
+      );
+    },
     TabSlot: () => null,
     TabTrigger: (props: { children?: React.ReactNode; name?: string; href?: string }) => {
+      const store = globalThis as unknown as {
+        __tabsLayoutPathname?: string;
+      };
+      const focusedName = PATHNAME_TO_TAB_NAME[store.__tabsLayoutPathname ?? '/'];
       const child = ReactMock.Children.only(props.children) as React.ReactElement;
       return ReactMock.cloneElement(child, {
-        isFocused: props.name === 'index',
+        isFocused: props.name === focusedName,
         href: props.href,
       } as Record<string, unknown>);
     },
@@ -175,6 +234,19 @@ function mockFontScale(scale: number) {
   return jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(scale);
 }
 
+/**
+ * Pins the route the web layout believes it is on: both the `usePathname`
+ * the layout itself reads and the pathname the `expo-router/ui` mock's
+ * `TabTrigger` derives focus from, so the two halves of the production
+ * contract cannot drift apart inside one test.
+ */
+function setWebPathname(pathname: string) {
+  const routerModule = jest.requireMock('expo-router') as Record<string, unknown>;
+  routerModule.usePathname = () => pathname;
+  const store = globalThis as unknown as { __tabsLayoutPathname?: string };
+  store.__tabsLayoutPathname = pathname;
+}
+
 describe('native tab layout', () => {
   beforeEach(() => {
     capture().nativeIcons.length = 0;
@@ -208,6 +280,11 @@ describe('native tab layout', () => {
     const theme = capturedTheme;
     if (!theme || !props) throw new Error('tab layout did not render under a theme');
     expect(props.labelVisibilityMode).toBe('labeled');
+    // The bar ground is `surface`, one step lifted from the page background
+    // both themes share with the screen ground: on Android (no blur, a
+    // transparent shadow) a background-coloured bar has no visible top edge
+    // against content scrolling flush into it.
+    expect(props.backgroundColor).toBe(theme.colors.surface);
     expect(props.indicatorColor).toBe(theme.colors.tabIndicatorActive);
     expect(props.tintColor).toBe(theme.colors.accent);
     expect(props.iconColor).toEqual({
@@ -259,6 +336,49 @@ describe('native tab layout', () => {
     expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('labeled');
   });
 
+  it('applies a mid-session font-scale change without a relaunch', async () => {
+    // Dynamic Type is changed in Settings while the app is backgrounded; the
+    // user returns to the same mount. The layout subscribes to Dimensions
+    // `change` (whose payload carries `fontScale`) so the selected-only
+    // fallback engages then, not only on the next cold start.
+    setPlatformOS('android');
+    const scaleSpy = mockFontScale(1);
+    const changeHandlers: ((event: {
+      window: { width: number; height: number; scale: number; fontScale: number };
+      screen: { width: number; height: number; scale: number; fontScale: number };
+    }) => void)[] = [];
+    const remove = jest.fn();
+    const dimensionsSpy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: never
+    ) => {
+      if (type === 'change') changeHandlers.push(handler);
+      return { remove };
+    }) as never);
+    try {
+      await renderScreen(<TabsLayout />);
+      expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('labeled');
+      expect(changeHandlers.length).toBeGreaterThan(0);
+
+      const frame = { width: 360, height: 740, scale: 2, fontScale: 2 };
+      await act(async () => {
+        for (const handler of changeHandlers) handler({ window: frame, screen: frame });
+      });
+      expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('selected');
+
+      // And back down again: the subscription is live for the whole mount,
+      // not a one-shot re-read.
+      await act(async () => {
+        for (const handler of changeHandlers)
+          handler({ window: { ...frame, fontScale: 1 }, screen: { ...frame, fontScale: 1 } });
+      });
+      expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('labeled');
+    } finally {
+      scaleSpy.mockRestore();
+      dimensionsSpy.mockRestore();
+    }
+  });
+
   it('uses a verified cube glyph for Models on both platforms', async () => {
     await renderScreen(<TabsLayout />);
 
@@ -280,10 +400,10 @@ describe('native tab layout', () => {
 describe('web tab layout', () => {
   beforeEach(() => {
     capturedTheme = null;
+    capture().tabListProps = undefined;
     // The shared expo-router stub has no usePathname; this layout is its only
     // reader here, so answer the current route directly.
-    const routerModule = jest.requireMock('expo-router') as Record<string, unknown>;
-    routerModule.usePathname = () => '/';
+    setWebPathname('/');
   });
 
   it('renders all five pill labels', async () => {
@@ -373,5 +493,99 @@ describe('web tab layout', () => {
     await fireEvent(inactivePill, 'responderGrant', touchEvent);
 
     expect(flatStyleOf(inactivePill.props.style).backgroundColor).toBe(theme.colors.surfacePressed);
+  });
+
+  it('renders the navigation landmark the scroll-active-pill effect selects on', async () => {
+    await renderScreen(<WebTabsLayout />);
+
+    // `webTabBarScroll` finds the bar via
+    // `[role="navigation"][aria-label="Main"]` and the active pill via
+    // `[aria-current="page"]`. The mock captures the TabList props and the
+    // trigger clones below carry the attribute, so a rename on either side
+    // of that contract fails here instead of stranding a deep link.
+    expect(capture().tabListProps).toEqual({
+      role: 'navigation',
+      accessibilityLabel: 'Main',
+    });
+    expect(screen.getByLabelText('Main')).toBeTruthy();
+  });
+
+  it('grounds the floating bar on surface with a borderElevated hairline', async () => {
+    await renderScreen(
+      <>
+        <ThemeProbe />
+        <WebTabsLayout />
+      </>
+    );
+    const theme = capturedTheme;
+    if (!theme) throw new Error('web layout did not render under a theme');
+
+    // On the page-ground colour with no border the pill bar's edge was
+    // invisible in light; the lifted surface plus the elevated hairline is
+    // what separates the floating chrome from content scrolling under it.
+    const barStyle = flatStyleOf(screen.getByLabelText('Main').props.style);
+    expect(barStyle.backgroundColor).toBe(theme.colors.surface);
+    expect(barStyle.borderColor).toBe(theme.colors.borderElevated);
+    expect(barStyle.borderWidth).toBe(theme.hairline);
+  });
+
+  it('marks the Settings pill current on a /settings deep link', async () => {
+    // The effect's stated case: a direct load on the last tab, whose pill
+    // starts scrolled out of view. Focus must follow the pathname — the
+    // previous mock hardcoded Overview, so this route never rendered its
+    // active state under test at all.
+    setWebPathname('/settings');
+    await renderScreen(
+      <>
+        <ThemeProbe />
+        <WebTabsLayout />
+      </>
+    );
+    const theme = capturedTheme;
+    if (!theme) throw new Error('web layout did not render under a theme');
+
+    const pills = screen.getAllByRole('link');
+    expect(pills).toHaveLength(5);
+    const settingsPill = pills[4];
+    const overviewPill = pills[0];
+    if (!settingsPill || !overviewPill) throw new Error('web pills did not render');
+    expect(settingsPill.props['aria-current']).toBe('page');
+    expect(overviewPill.props['aria-current']).toBeUndefined();
+    expect(flatStyleOf(settingsPill.props.style).backgroundColor).toBe(theme.colors.accentSubtle);
+    expect(flatStyleOf(overviewPill.props.style).backgroundColor).toBeUndefined();
+  });
+
+  it('tightens pill padding below a 480px viewport so all five tabs fit a phone', async () => {
+    const dimensionsSpy = jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 360,
+      height: 740,
+      scale: 2,
+      fontScale: 1,
+    });
+    try {
+      await renderScreen(<WebTabsLayout />);
+      for (const pill of screen.getAllByRole('link')) {
+        expect(flatStyleOf(pill.props.style).paddingHorizontal).toBe(Spacing.md);
+      }
+    } finally {
+      dimensionsSpy.mockRestore();
+    }
+  });
+
+  it('keeps the wider pill padding on a wide viewport', async () => {
+    const dimensionsSpy = jest.spyOn(Dimensions, 'get').mockReturnValue({
+      width: 1024,
+      height: 768,
+      scale: 1,
+      fontScale: 1,
+    });
+    try {
+      await renderScreen(<WebTabsLayout />);
+      for (const pill of screen.getAllByRole('link')) {
+        expect(flatStyleOf(pill.props.style).paddingHorizontal).toBe(Spacing.xl);
+      }
+    } finally {
+      dimensionsSpy.mockRestore();
+    }
   });
 });

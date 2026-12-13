@@ -15,6 +15,7 @@ import {
   projectDailySpend,
   summarizeActivity,
   summarizeBalance,
+  summarizeKeyHeadroom,
   summarizeKeyUsage,
   summarizeLatency,
   summarizeRows,
@@ -58,6 +59,106 @@ describe('summarizeKeyUsage: the cap meter measures the reset window', () => {
     const summary = summarizeKeyUsage({ usage: 12, limit: null, limit_remaining: null });
     expect(summary.limitUsed).toBeNull();
     expect(summary.isUncapped).toBe(true);
+  });
+
+  it('classifies a negative server limit as uncapped, like a null or zero one', () => {
+    // A negative limit is off-contract, but if it arrives it must agree with
+    // `isKeyCapped` (limit > 0): capped in the summary while limitUsed is
+    // null would show "No spend cap" beside a meter state that says capped.
+    for (const limit of [null, 0, -5]) {
+      const summary = summarizeKeyUsage({ usage: 12, limit, limit_remaining: null });
+      expect(summary.isUncapped).toBe(true);
+      expect(summary.limitUsed).toBeNull();
+      expect(summary.windowedSpend).toBeNull();
+    }
+    expect(summarizeKeyUsage({ usage: 1, limit: 10, limit_remaining: 9 }).isUncapped).toBe(false);
+  });
+});
+
+describe('summarizeKeyHeadroom: aggregate remaining across capped keys', () => {
+  const asOf = Date.parse('2026-06-01T00:00:00Z');
+
+  it('sums the server-reported remaining figures of eligible capped keys', () => {
+    expect(
+      summarizeKeyHeadroom(
+        [
+          { limit: 50, limit_remaining: 40 },
+          { limit: 10, limit_remaining: 9.5 },
+          { limit: null, limit_remaining: null },
+        ],
+        asOf
+      )
+    ).toBeCloseTo(49.5, 10);
+  });
+
+  it('clamps each remaining figure to [0, limit]', () => {
+    expect(
+      summarizeKeyHeadroom(
+        [
+          { limit: 50, limit_remaining: 999 },
+          { limit: 50, limit_remaining: -5 },
+        ],
+        asOf
+      )
+    ).toBe(50);
+  });
+
+  it('excludes disabled and expired keys, judged as of asOfMs', () => {
+    expect(
+      summarizeKeyHeadroom(
+        [
+          { limit: 50, limit_remaining: 40, disabled: true },
+          { limit: 50, limit_remaining: 40, expires_at: '2026-05-01T00:00:00Z' },
+          // Expires after the as-of instant: still eligible.
+          { limit: 50, limit_remaining: 30, expires_at: '2026-07-01T00:00:00Z' },
+          // Exactly at the as-of instant counts as expired (exp <= asOfMs).
+          { limit: 50, limit_remaining: 40, expires_at: '2026-06-01T00:00:00Z' },
+          // Unparseable expiry is not judged expired.
+          { limit: 10, limit_remaining: 5, expires_at: 'not-a-date' },
+        ],
+        asOf
+      )
+    ).toBe(35);
+  });
+
+  it('returns null unless every eligible capped key reported a remaining figure', () => {
+    expect(summarizeKeyHeadroom([{ limit: 50, limit_remaining: null }], asOf)).toBeNull();
+    expect(summarizeKeyHeadroom([{ limit: 50 }], asOf)).toBeNull();
+    expect(
+      summarizeKeyHeadroom(
+        [
+          { limit: 50, limit_remaining: 40 },
+          { limit: 50, limit_remaining: null },
+        ],
+        asOf
+      )
+    ).toBeNull();
+    // A missing figure on an ineligible key does not poison the sum.
+    expect(
+      summarizeKeyHeadroom(
+        [
+          { limit: 50, limit_remaining: 40 },
+          { limit: 50, limit_remaining: null, disabled: true },
+          { limit: null, limit_remaining: null },
+        ],
+        asOf
+      )
+    ).toBe(40);
+  });
+
+  it('returns null when no key is eligible', () => {
+    expect(summarizeKeyHeadroom([], asOf)).toBeNull();
+    expect(
+      summarizeKeyHeadroom(
+        [
+          { limit: null, limit_remaining: null },
+          { limit: 0, limit_remaining: 0 },
+          { limit: -5, limit_remaining: 10 },
+          { limit: 50, limit_remaining: 40, disabled: true },
+        ],
+        asOf
+      )
+    ).toBeNull();
   });
 });
 
@@ -291,6 +392,38 @@ describe('summarizeActivity zero-spend ranking (item 6)', () => {
     expect(summary.topModels[0]?.requestCount).toBe(5);
     expect(summary.topModels[0]?.hasShare).toBe(false);
     expect(summary.spendFree).toBe(true);
+  });
+});
+
+describe('summarizeActivity active days and distinct counts', () => {
+  it('counts only days with at least one request as active', () => {
+    const summary = summarizeActivity([
+      { date: '2026-09-25', model: 'a/model', provider_name: 'P1', usage: 1, requests: 0 },
+      { date: '2026-09-26', model: 'a/model', provider_name: 'P1', usage: 1, requests: 5 },
+      { date: '2026-09-26', model: 'a/model', provider_name: 'P1', usage: 1, requests: 1 },
+      { date: '2026-09-27', model: 'a/model', provider_name: 'P1', usage: 1 },
+    ] as never[]);
+    expect(summary.activeDays).toBe(1);
+  });
+
+  it('excludes the unknown sentinel (and blank keys) from distinct model/provider counts', () => {
+    const summary = summarizeActivity([
+      { date: '2026-09-26', model: 'a/model', provider_name: 'P1', usage: 1, requests: 1 },
+      { date: '2026-09-26', usage: 2, requests: 1 },
+      { date: '2026-09-26', model: '', provider_name: '   ', usage: 3, requests: 1 },
+    ] as never[]);
+    expect(summary.distinctModels).toBe(1);
+    expect(summary.distinctProviders).toBe(1);
+    // The sentinel rows still contribute to totals and rankings.
+    expect(summary.totalCost).toBe(6);
+    expect(summary.topModels.find((m) => m.key === 'unknown')?.value).toBe(2);
+  });
+
+  it('reports zero distinct models/providers when every row lacks them', () => {
+    const summary = summarizeActivity([{ usage: 1, requests: 1 }] as never[]);
+    expect(summary.distinctModels).toBe(0);
+    expect(summary.distinctProviders).toBe(0);
+    expect(summary.activeDays).toBe(0);
   });
 });
 

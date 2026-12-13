@@ -55,12 +55,15 @@ import { Icon } from '../../components/ui/Icon';
 import { FreshnessNote } from '../../components/FreshnessNote';
 import { ManagementGate } from '../../components/ManagementGate';
 import {
+  CAP_MODE_OPTIONS,
   capMeterCaption,
+  decimalSeed,
   displayName,
   isKeyCapped,
   asResetChoice,
   RESET_OPTIONS,
   RESET_TO_API,
+  resetCaption,
 } from '../../components/keys/keyForm';
 import {
   announce,
@@ -78,13 +81,16 @@ import {
   SectionHeader,
   Segmented,
   Sheet,
-  SkeletonList,
+  Skeleton,
+  SkeletonPulse,
   Text,
   TextField,
   ToggleRow,
 } from '../../components/ui';
+import { NO_KEY_HEADLINES } from '../../components/ui/States';
 import {
   deleteIsConverged,
+  settleOrPaused,
   useApiKey,
   useApiKeys,
   useDeleteApiKey,
@@ -99,17 +105,17 @@ import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/n
 import { openRouterKeyUrl } from '../../lib/legal';
 import type { CredentialProfile } from '../../lib/storage/vault';
 import { useIsOnline } from '../../hooks/useTabWarm';
-import { useCan, useCredentialStore, useCredentialTier } from '../../state/credential';
+import {
+  useCan,
+  useCredentialPending,
+  useCredentialStore,
+  useCredentialTier,
+} from '../../state/credential';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
 
 /* --------------------------------------------------------------- helpers -- */
 
 type ResetChoice = (typeof RESET_OPTIONS)[number]['value'];
-
-const CAP_MODE_OPTIONS = [
-  { value: 'uncapped', label: 'No limit' },
-  { value: 'capped', label: 'Set a cap' },
-] as const;
 
 /**
  * The reported cadence, when it is one the selector cannot express.
@@ -155,7 +161,7 @@ function keyTypeLabel(key: ApiKey): string {
  * all, so it always read as absent and always said "Off".
  */
 function onOff(value: boolean | null | undefined): string {
-  if (value === null || value === undefined) return '—';
+  if (value === null || value === undefined) return 'Not reported';
   return value ? 'On' : 'Off';
 }
 
@@ -192,11 +198,26 @@ export default function KeyDetailScreen() {
   const canManage = useCan('keys.manage');
   const profile = useCredentialStore((s) => s.profile);
   const disconnect = useCredentialStore((s) => s.disconnect);
+  const credentialPending = useCredentialPending();
+  const credentialStatus = useCredentialStore((s) => s.status);
+  const credentialError = useCredentialStore((s) => s.error);
+  const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
+  const verifyCredential = useCredentialStore((s) => s.verify);
   const isFocused = useIsFocused();
   const isFocusedRef = React.useRef(isFocused);
+  const mountedRef = React.useRef(true);
   React.useEffect(() => {
     isFocusedRef.current = isFocused;
+    return () => {
+      isFocusedRef.current = false;
+    };
   }, [isFocused]);
+  React.useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    []
+  );
   const navigation = useNavigation() as unknown as NavigationLike | null | undefined;
 
   const params = useLocalSearchParams<{ hash?: string | string[] }>();
@@ -219,8 +240,10 @@ export default function KeyDetailScreen() {
    * therefore visible here immediately, from the cache the mutation already
    * invalidated, instead of after a second round trip.
    */
-  const detail = useApiKey(hash, tier, canManage && listed === null);
-  const apiKey = listed ?? detail.data ?? null;
+  const detail = useApiKey(hash, tier, canManage && listed === null && !query.isPending);
+  const detailNotFoundEarly = detail.error?.kind === 'not_found';
+  const apiKey =
+    listed ?? (detailNotFoundEarly && query.data !== undefined ? null : (detail.data ?? null));
   const queryClient = useQueryClient();
   const online = useIsOnline();
 
@@ -237,12 +260,15 @@ export default function KeyDetailScreen() {
   const [capText, setCapText] = useState('');
   const [reset, setReset] = useState<ResetChoice>('never');
   const [keyDisabled, setKeyDisabled] = useState(false);
+  const [capTouched, setCapTouched] = useState(false);
+  const [resetTouched, setResetTouched] = useState(false);
+  const [disabledTouched, setDisabledTouched] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastHashRef = useRef<string | null>(null);
   // Dirty-guard bookkeeping: the removal action we prevented, and the
   // allow-once flag that lets the confirmed dispatch through the same listener.
   const pendingRemoveActionRef = useRef<unknown>(null);
@@ -260,12 +286,13 @@ export default function KeyDetailScreen() {
 
   const syncForm = useCallback((key: ApiKey) => {
     setName(key.name ?? '');
-    // A fresh sync (mount, a different key, a landed save) is server state,
-    // not an edit — the untouched error suppression starts over with it.
     setNameTouched(false);
-    const seededUncapped = key.limit == null || key.limit === 0;
+    setCapTouched(false);
+    setResetTouched(false);
+    setDisabledTouched(false);
+    const seededUncapped = !(key.limit !== null && key.limit !== undefined && key.limit > 0);
     setCapMode(seededUncapped ? 'uncapped' : 'capped');
-    setCapText(seededUncapped ? '' : String(key.limit));
+    setCapText(seededUncapped ? '' : decimalSeed(key.limit as number));
     setReset(asResetChoice(key.limit_reset));
     setKeyDisabled(key.disabled === true);
   }, []);
@@ -280,8 +307,12 @@ export default function KeyDetailScreen() {
   const nextLimit = capMode === 'uncapped' ? null : parsedCap;
   const nextReset = capMode === 'uncapped' ? 'never' : reset;
 
-  const baselineUncapped = apiKey !== null && (apiKey.limit == null || apiKey.limit === 0);
-  const baselineLimit = apiKey !== null && apiKey.limit === 0 ? null : (apiKey?.limit ?? null);
+  const baselineUncapped =
+    apiKey !== null && !(apiKey.limit !== null && apiKey.limit !== undefined && apiKey.limit > 0);
+  const baselineLimit =
+    apiKey !== null && apiKey.limit !== null && apiKey.limit !== undefined && apiKey.limit > 0
+      ? apiKey.limit
+      : null;
   const baselineReset = baselineUncapped
     ? 'never'
     : apiKey !== null
@@ -289,25 +320,44 @@ export default function KeyDetailScreen() {
       : 'never';
   const dirty =
     apiKey !== null &&
-    (name !== (apiKey.name ?? '') ||
+    (name.trim() !== (apiKey.name ?? '').trim() ||
       capMode !== (baselineUncapped ? 'uncapped' : 'capped') ||
       nextLimit !== baselineLimit ||
       nextReset !== baselineReset ||
       keyDisabled !== (apiKey.disabled ?? false));
 
-  // Reset the form when the key under us changes, and after a save lands — but
-  // never over edits the user is in the middle of making. `dirty` is computed
-  // during render, so by the time this effect runs it already reflects the new
-  // server state: a successful save makes the form match the key again, so the
-  // sync happens exactly when it should.
-  useEffect(() => {
-    if (!apiKey) return;
-    const hashChanged = lastHashRef.current !== (apiKey.hash ?? null);
-    lastHashRef.current = apiKey.hash ?? null;
-    if (hashChanged || !dirty) {
+  // Reset the form when the key under us changes, and follow server changes
+  // in the fields the user has not touched — but never over edits in flight.
+  // This is the render-phase adjustment pattern (cf. `useNowBucket`): the
+  // previous record identity is state, so a new server record re-seeds the
+  // untouched fields before commit instead of in an effect (which would
+  // flash the stale field and trip set-state-in-effect), and the guard
+  // makes the re-render it schedules a no-op.
+  //
+  // Full re-seed only for a different key (route hash change, incl. first
+  // arrival). A merely-clean form must NOT re-seed: syncForm clears the
+  // per-field touched flags, and a user who tapped the reset picker back to
+  // its mapped baseline (e.g. Never over a server "yearly") is
+  // clean-by-comparison yet has still made the choice the save diff has to
+  // honour. Post-save re-seeding is explicit, in handleSave's onSuccess.
+  const [prevApiKey, setPrevApiKey] = useState<ApiKey | null>(null);
+  const [prevRouteHash, setPrevRouteHash] = useState<string | null>(null);
+  if (apiKey && apiKey !== prevApiKey) {
+    setPrevApiKey(apiKey);
+    if (prevRouteHash !== hash) {
+      setPrevRouteHash(hash);
       syncForm(apiKey);
+    } else {
+      if (!nameTouched) setName(apiKey.name ?? '');
+      if (!capTouched) {
+        const unc = !(apiKey.limit !== null && apiKey.limit !== undefined && apiKey.limit > 0);
+        setCapMode(unc ? 'uncapped' : 'capped');
+        setCapText(unc ? '' : decimalSeed(apiKey.limit as number));
+      }
+      if (!resetTouched) setReset(asResetChoice(apiKey.limit_reset));
+      if (!disabledTouched) setKeyDisabled(apiKey.disabled === true);
     }
-  }, [apiKey, dirty, syncForm]);
+  }
 
   // Dirty guard (keys-models#15): while the form is dirty, intercept the
   // removal (header back, swipe back, hardware back) and confirm the discard
@@ -334,14 +384,23 @@ export default function KeyDetailScreen() {
     setConfirmingDiscard(false);
   }, []);
 
+  const discardHandledRef = useRef(false);
+  useEffect(() => {
+    if (confirmingDiscard) discardHandledRef.current = false;
+  }, [confirmingDiscard]);
   const handleDiscardConfirmed = useCallback(() => {
+    if (discardHandledRef.current) return;
+    discardHandledRef.current = true;
     const action = pendingRemoveActionRef.current;
     pendingRemoveActionRef.current = null;
     discardAllowedRef.current = true;
     setConfirmingDiscard(false);
     if (action && navigation?.dispatch) {
       navigation.dispatch(action as never);
-    } else {
+    } else if (isFocusedRef.current) {
+      // No stored action (the listener always stores one before opening this
+      // sheet, so this is a defensive path only): never pop blindly — if the
+      // user has already left, `router.back()` would pop whatever is on top.
       router.back();
     }
   }, [navigation]);
@@ -361,19 +420,35 @@ export default function KeyDetailScreen() {
   const keyHash = apiKey?.hash ?? hash;
 
   const handleSave = useCallback(() => {
-    if (!apiKey?.hash || !canSave) return;
+    const effectiveHash = apiKey?.hash ?? (hash || null);
+    if (!apiKey || !effectiveHash || !canSave) return;
+    const input: {
+      name?: string;
+      limit?: number | null;
+      limit_reset?: 'daily' | 'weekly' | 'monthly' | null;
+      disabled?: boolean;
+    } = {};
+    if (nameTouched && name.trim() !== (apiKey.name ?? '').trim()) input.name = name.trim();
+    // Per-field diffs against the just-read record (not a full-body rewrite):
+    // a rename must never restate the cap, because restating `limit_reset`
+    // through the selector would collapse a server cadence the picker cannot
+    // express ("yearly" reads as Never) into `null` — silently stripping a
+    // policy the user never touched. `limit_reset` is sent only when the
+    // user actually changed the reset picker, and only when the mapped
+    // value differs from the raw server cadence.
+    if (capTouched && nextLimit !== baselineLimit) input.limit = nextLimit;
+    if (resetTouched && RESET_TO_API[nextReset] !== (apiKey.limit_reset ?? null)) {
+      input.limit_reset = RESET_TO_API[nextReset];
+    }
+    if (disabledTouched && keyDisabled !== (apiKey.disabled ?? false)) input.disabled = keyDisabled;
     updateKey.mutate(
       {
-        hash: apiKey.hash,
-        input: {
-          name: name.trim(),
-          limit: nextLimit,
-          limit_reset: RESET_TO_API[nextReset],
-          disabled: keyDisabled,
-        },
+        hash: effectiveHash,
+        input,
       },
       {
-        onSuccess: () => {
+        onSuccess: (updated) => {
+          if (updated) syncForm(updated as ApiKey);
           void haptics.success();
           announce('Saved. OpenRouter applied the change to this key.');
           setSavedAt(Date.now());
@@ -382,7 +457,22 @@ export default function KeyDetailScreen() {
         },
       }
     );
-  }, [apiKey, canSave, name, nextLimit, nextReset, keyDisabled, updateKey]);
+  }, [
+    apiKey,
+    canSave,
+    name,
+    nameTouched,
+    capTouched,
+    resetTouched,
+    disabledTouched,
+    nextLimit,
+    baselineLimit,
+    nextReset,
+    keyDisabled,
+    updateKey,
+    hash,
+    syncForm,
+  ]);
 
   /* ------------------------------------------------------------ delete -- */
 
@@ -434,8 +524,23 @@ export default function KeyDetailScreen() {
           (now.profile?.label ?? null) === captured.label &&
           (now.profile?.tier ?? null) === captured.tier &&
           (now.profile?.userId ?? null) === captured.userId);
+      announce(
+        connected && stillSameCredential ? 'Key deleted. You have been signed out.' : 'Key deleted.'
+      );
       if (connected && stillSameCredential) {
         await disconnect();
+        // Mirror Settings' onDisconnect: a disconnect that left a store
+        // error (e.g. the copied key could not be cleared from the
+        // clipboard) is announced here, before navigating back — the Keys
+        // tab's disconnected branch does not surface it. Stay put only
+        // when the credential is still stored (the keychain clear failed
+        // and the app is still connected), exactly as Settings stays.
+        const after = useCredentialStore.getState();
+        if (after.error) {
+          announce(after.error.message);
+          void haptics.warning();
+          if (after.status !== 'disconnected') return;
+        }
         queryClient.clear();
       }
       // The delete has landed; any unsaved edits die with the key, so the dirty
@@ -445,22 +550,23 @@ export default function KeyDetailScreen() {
       // sheet if the user backed out of it (the sheet now prevents that while
       // pending, but focus is still the authority — never pop whatever screen
       // the user has since navigated to).
-      if (isFocusedRef.current) router.back();
+      if (mountedRef.current && isFocusedRef.current) router.back();
     },
     [connected, disconnect, queryClient]
   );
 
   const handleConfirmDelete = useCallback(() => {
-    if (!apiKey?.hash || deleteKey.isPending) return;
+    const effectiveHash = apiKey?.hash ?? (hash || null);
+    if (!apiKey || !effectiveHash || deleteKey.isPending) return;
     const storeNow = useCredentialStore.getState();
     const captured = {
       epoch: storeNow.epoch,
       label: storeNow.profile?.label ?? null,
       tier: storeNow.profile?.tier ?? null,
       userId: storeNow.profile?.userId ?? null,
-      hash: apiKey.hash,
+      hash: effectiveHash,
     };
-    deleteKey.mutate(apiKey.hash, {
+    deleteKey.mutate(effectiveHash, {
       onSuccess: () => {
         void afterDelete(captured);
       },
@@ -473,10 +579,57 @@ export default function KeyDetailScreen() {
         if (deleteIsConverged(error)) void afterDelete(captured);
       },
     });
-  }, [apiKey, afterDelete, deleteKey]);
+  }, [apiKey, afterDelete, deleteKey, hash]);
 
   /* ------------------------------------------------------------- render -- */
 
+  if (credentialPending && credentialError) {
+    return (
+      <Screen
+        testID="key-detail-screen"
+        onRefresh={() => void verifyCredential()}
+        refreshing={credentialVerifying}
+      >
+        <ErrorState
+          error={credentialError}
+          onRetry={() => void verifyCredential()}
+          busy={credentialVerifying}
+        />
+      </Screen>
+    );
+  }
+  if (credentialPending) {
+    return (
+      <Screen testID="key-detail-screen">
+        <SkeletonPulse style={{ gap: theme.spacing.md }}>
+          <Skeleton width="55%" height={18} />
+          <Skeleton width="100%" height={64} radius={theme.radius.md} />
+          <Skeleton width="100%" height={44} />
+          <Skeleton width="100%" height={44} />
+          <Skeleton width="80%" height={18} />
+        </SkeletonPulse>
+      </Screen>
+    );
+  }
+  if (credentialStatus === 'invalid' || credentialStatus === 'disconnected') {
+    return (
+      <Screen testID="key-detail-screen">
+        <EmptyState
+          title={
+            credentialStatus === 'invalid'
+              ? NO_KEY_HEADLINES.invalid
+              : NO_KEY_HEADLINES.disconnected
+          }
+          body={
+            credentialStatus === 'invalid'
+              ? 'OpenRouter did not accept the stored key, so this key cannot be shown. Connect a different Management key to continue.'
+              : 'Connect a Management key to view and edit API keys.'
+          }
+          action={<Button label="Back to keys" variant="secondary" onPress={() => router.back()} />}
+        />
+      </Screen>
+    );
+  }
   if (!canManage) {
     return (
       <Screen testID="key-detail-screen">
@@ -503,8 +656,41 @@ export default function KeyDetailScreen() {
   const detailFailed = detail.isError && !detailNotFound;
   const listLoading = query.isPending && query.fetchStatus !== 'idle';
   const detailLoading = detail.isPending && detail.fetchStatus !== 'idle';
+  const listSettled = query.data !== undefined || query.isError;
 
-  if (!apiKey && detailNotFound) {
+  if (
+    !apiKey &&
+    (listLoading || detailLoading) &&
+    (query.fetchStatus === 'paused' || detail.fetchStatus === 'paused' || !online)
+  ) {
+    return (
+      <Screen testID="key-detail-screen">
+        <ErrorState
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={() => {
+            void detail.refetch();
+            void query.refetch();
+          }}
+          busy={manualRefreshing}
+        />
+      </Screen>
+    );
+  }
+
+  if (!apiKey && (detailLoading || listLoading)) {
+    return (
+      <Screen testID="key-detail-screen">
+        <SkeletonPulse style={{ gap: theme.spacing.md }}>
+          <Skeleton width="55%" height={18} />
+          <Skeleton width="100%" height={64} radius={theme.radius.md} />
+          <Skeleton width="100%" height={44} />
+          <Skeleton width="100%" height={44} />
+        </SkeletonPulse>
+      </Screen>
+    );
+  }
+
+  if (!apiKey && detailNotFound && listSettled) {
     return (
       <Screen testID="key-detail-screen">
         <EmptyState
@@ -525,35 +711,8 @@ export default function KeyDetailScreen() {
             void detail.refetch();
             void query.refetch();
           }}
-          busy={query.isFetching || detail.isFetching}
+          busy={manualRefreshing}
         />
-      </Screen>
-    );
-  }
-
-  if (
-    !apiKey &&
-    (listLoading || detailLoading) &&
-    (query.fetchStatus === 'paused' || detail.fetchStatus === 'paused' || !online)
-  ) {
-    return (
-      <Screen testID="key-detail-screen">
-        <ErrorState
-          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-          onRetry={() => {
-            void detail.refetch();
-            void query.refetch();
-          }}
-          busy={query.isFetching || detail.isFetching}
-        />
-      </Screen>
-    );
-  }
-
-  if (!apiKey && (detailLoading || listLoading)) {
-    return (
-      <Screen testID="key-detail-screen">
-        <SkeletonList rows={5} />
       </Screen>
     );
   }
@@ -564,7 +723,7 @@ export default function KeyDetailScreen() {
         <ErrorState
           error={query.error as ApiError}
           onRetry={() => void query.refetch()}
-          busy={query.isFetching}
+          busy={manualRefreshing}
         />
       </Screen>
     );
@@ -609,40 +768,45 @@ export default function KeyDetailScreen() {
   const byokWindows = [
     { title: 'BYOK total', subtitle: 'Since the key was created', value: apiKey.byok_usage },
     { title: 'BYOK today', subtitle: 'Current UTC day', value: apiKey.byok_usage_daily },
-    { title: 'BYOK this week', subtitle: 'Current week', value: apiKey.byok_usage_weekly },
-    { title: 'BYOK this month', subtitle: 'Current month', value: apiKey.byok_usage_monthly },
+    { title: 'BYOK this week', subtitle: 'Current UTC week', value: apiKey.byok_usage_weekly },
+    { title: 'BYOK this month', subtitle: 'Current UTC month', value: apiKey.byok_usage_monthly },
   ].filter((row) => (row.value ?? 0) > 0);
 
   return (
     <Screen
       testID="key-detail-screen"
       onRefresh={() => {
-        // Refresh everything this screen renders from (keys-models#7): the
-        // list, plus the per-hash detail when the record came from there. A
-        // refresh that skips the query actually on screen spins and changes
-        // nothing.
+        if (manualRefreshing) return;
+        setManualRefreshing(true);
         const tasks: Promise<unknown>[] = [query.refetch()];
         if (listed === null) tasks.push(detail.refetch());
-        void Promise.all(tasks);
+        void settleOrPaused(queryClient, tasks).finally(() => setManualRefreshing(false));
       }}
-      refreshing={query.isRefetching || detail.isRefetching}
+      refreshing={manualRefreshing || query.isRefetching || detail.isRefetching}
     >
       <Stack.Screen options={{ title: displayName(apiKey) }} />
 
       {/* ------------------------------------------------------ status strip */}
       <View style={{ gap: theme.spacing.sm }}>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: theme.spacing.sm }}>
-          {isDisabledKey ? (
-            <Chip label="Disabled" tone="danger" />
-          ) : (
+          {/* Disabled and expiry are independent facts: a disabled key that
+              has also expired carries both chips, and neither state ever
+              reads as the green "Active" an expired-but-enabled key used to
+              wear at the top of the screen. */}
+          {isDisabledKey ? <Chip label="Disabled" tone="danger" /> : null}
+          {expiry === 'expired' ? (
+            <Chip label="Expired" tone="danger" />
+          ) : expiry === 'soon' ? (
+            <Chip label="Expiring soon" tone="warning" />
+          ) : null}
+          {!isDisabledKey && expiry !== 'expired' && expiry !== 'soon' ? (
             <Chip label="Active" tone="success" />
-          )}
-          {uncapped ? (
-            <Chip label="No spend cap" tone="neutral" />
-          ) : (
-            <Chip label={`${formatMoney(apiKey.limit)} cap`} tone="neutral" />
-          )}
-          {apiKey.is_management_key === true ? <Chip label="Management" tone="info" /> : null}
+          ) : null}
+          {/* No "No spend cap" chip: the meter below already states it
+              ("No spend cap" over the spent figure), and two identical
+              statements side by side read as a glitch, not emphasis. */}
+          {uncapped ? null : <Chip label={`${formatMoney(apiKey.limit)} cap`} tone="neutral" />}
+          {apiKey.is_management_key === true ? <Chip label="Management" tone="management" /> : null}
         </View>
 
         <Text variant="caption" tone="tertiary" tabular numberOfLines={1}>
@@ -653,14 +817,19 @@ export default function KeyDetailScreen() {
           <ProgressMeter
             value={used}
             tone={consumptionTone(used)}
-            caption={capMeterCaption(keySummary)}
+            caption={uncapped ? undefined : capMeterCaption(keySummary)}
+            accessibilityLabel={uncapped ? 'No spend cap' : undefined}
             height={8}
             noLimit={uncapped}
           />
           <Text variant="caption" tone="tertiary" tabular>
             {uncapped
-              ? `${formatMoney(apiKey.usage)} spent, no ceiling`
-              : `${formatPercent(used)} of the cap used · ${formatMoney(apiKey.limit_remaining)} remaining`}
+              ? apiKey.usage === null || apiKey.usage === undefined
+                ? 'Spend unreported'
+                : `${formatMoney(apiKey.usage)} spent`
+              : apiKey.limit_remaining !== null && apiKey.limit_remaining !== undefined
+                ? `${formatMoney(apiKey.limit_remaining)} remaining`
+                : `${formatPercent(used)} of the cap used`}
           </Text>
         </View>
 
@@ -736,6 +905,7 @@ export default function KeyDetailScreen() {
             value={capMode}
             onChange={(next) => {
               setCapMode(next);
+              setCapTouched(true);
               if (next === 'uncapped') announce('Warning: This key can spend the entire balance');
             }}
             accessibilityLabel="Spend cap"
@@ -749,7 +919,7 @@ export default function KeyDetailScreen() {
 
         {capMode === 'capped' ? (
           <TextField
-            label="Cap amount"
+            label="Cap amount (USD)"
             leading={
               <Text
                 variant="bodyStrong"
@@ -761,11 +931,21 @@ export default function KeyDetailScreen() {
               </Text>
             }
             value={capText}
-            onChangeText={setCapText}
+            onChangeText={(text) => {
+              setCapText(text);
+              setCapTouched(true);
+            }}
             placeholder="e.g. 25"
             keyboardType="decimal-pad"
             error={capError}
-            hint="OpenRouter rejects requests once the cap is reached, until the reset period refills it."
+            hint={`OpenRouter rejects requests once the cap is reached. ${resetCaption(reset)}`}
+            footer={
+              parsedCap !== null ? (
+                <Text variant="caption" tone="tertiary">
+                  {'= ' + formatMoney(parsedCap)}
+                </Text>
+              ) : null
+            }
           />
         ) : null}
 
@@ -777,13 +957,16 @@ export default function KeyDetailScreen() {
             <Segmented
               options={RESET_OPTIONS}
               value={reset}
-              onChange={setReset}
+              onChange={(next) => {
+                setReset(next);
+                setResetTouched(true);
+              }}
               accessibilityLabel="Cap reset period"
             />
             <Text variant="caption" tone="tertiary">
-              How often the cap refills to its full amount.
+              {resetCaption(reset)}
             </Text>
-            {reportedReset ? (
+            {reportedReset && resetTouched && reset === 'never' ? (
               // The server reports a cadence the picker cannot express. Say so
               // rather than letting the selector's "Never" stand in for it.
               <Text variant="caption" tone="warning">
@@ -793,14 +976,19 @@ export default function KeyDetailScreen() {
           </View>
         ) : null}
 
-        <ToggleRow
-          label="Disabled"
-          detail="Rejects every request made with this key, without deleting it. Reversible."
-          value={keyDisabled}
-          onToggle={setKeyDisabled}
-          tone="danger"
-          inset
-        />
+        <View style={{ borderRadius: theme.radius.md, overflow: 'hidden' }}>
+          <ToggleRow
+            label="Disabled"
+            detail="Rejects every request made with this key, without deleting it. Reversible."
+            value={keyDisabled}
+            onToggle={(v) => {
+              setKeyDisabled(v);
+              setDisabledTouched(true);
+            }}
+            tone="danger"
+            inset
+          />
+        </View>
 
         {saveError ? <ErrorState error={saveError} compact /> : null}
 
@@ -810,7 +998,15 @@ export default function KeyDetailScreen() {
           onPress={handleSave}
           disabled={!canSave}
           loading={updateKey.isPending}
-          accessibilityHint="Applies the name, spend cap, reset period and disabled state to this key"
+          accessibilityHint={
+            !dirty
+              ? 'No changes to save'
+              : nameError
+                ? 'Enter a name to save'
+                : capError
+                  ? 'Fix the cap amount to save'
+                  : 'Applies the name, spend cap, reset period and disabled state to this key'
+          }
         />
 
         {savedAt ? (
@@ -836,12 +1032,12 @@ export default function KeyDetailScreen() {
           />
           <ListRow
             title="This week"
-            subtitle="Current week"
+            subtitle="Current UTC week"
             value={formatMoney(apiKey.usage_weekly)}
           />
           <ListRow
             title="This month"
-            subtitle="Current month"
+            subtitle="Current UTC month"
             value={formatMoney(apiKey.usage_monthly)}
           />
           {byokWindows.map((row) => (
@@ -871,12 +1067,18 @@ export default function KeyDetailScreen() {
               expiry === 'expired' ? 'Expired' : expiry === 'soon' ? 'Expiring soon' : undefined
             }
           />
-          <ListRow
-            title="Include BYOK spend in this cap"
-            subtitle="include_byok_in_limit, as OpenRouter reports it"
-            value={onOff(apiKey.include_byok_in_limit)}
-            valueTone={apiKey.include_byok_in_limit === null ? 'tertiary' : 'secondary'}
-          />
+          {uncapped ? null : (
+            <ListRow
+              title="Include BYOK spend in this cap"
+              subtitle="Counts BYOK spend toward this cap"
+              value={onOff(apiKey.include_byok_in_limit)}
+              valueTone={
+                apiKey.include_byok_in_limit === null || apiKey.include_byok_in_limit === undefined
+                  ? 'tertiary'
+                  : 'secondary'
+              }
+            />
+          )}
           <ListRow title="Created" value={formatTimestamp(apiKey.created_at)} />
           <ListRow title="Last updated" value={formatTimestamp(apiKey.updated_at)} />
           {/* §7.2 (Keys) and §4.2 (sign out): the app cannot revoke a key, so
@@ -884,6 +1086,7 @@ export default function KeyDetailScreen() {
               list, which for an account with a page of keys is a hunt. */}
           {keyHash ? (
             <ListRow
+              external
               title="Open this key on openrouter.ai"
               subtitle="Revoke it, or see it in the account's key list"
               navigates
@@ -933,6 +1136,9 @@ export default function KeyDetailScreen() {
         testID="delete-key-sheet"
         onRequestClose={handleCloseDelete}
         onBackRequest={handleCloseDelete}
+        onBlockedBack={() =>
+          announce('Deletion in progress — please wait. Use “Keep the key” once it settles.')
+        }
         dismissible={!deleteKey.isPending}
         title={`Delete ${displayName(apiKey)}?`}
         subtitle="This cannot be undone"
@@ -951,19 +1157,25 @@ export default function KeyDetailScreen() {
             />
             {/* Scaled friction for the sign-out case (keys-models#6): the
                 acknowledgement must be switched on before Delete enables. */}
-            <ToggleRow
-              label="I understand deleting this key signs the app out"
-              value={deleteAcknowledged}
-              onToggle={setDeleteAcknowledged}
-              tone="danger"
-              inset
-            />
+            <View style={{ borderRadius: theme.radius.md, overflow: 'hidden' }}>
+              <ToggleRow
+                label="I understand deleting this key signs the app out"
+                value={deleteAcknowledged}
+                onToggle={setDeleteAcknowledged}
+                tone="danger"
+                inset
+              />
+            </View>
           </>
         ) : null}
         <Text variant="caption" tone="secondary">
-          This key has spent {formatMoney(apiKey.usage)} since it was created on{' '}
-          {formatTimestamp(apiKey.created_at)}. Usage history stays on the account; only the key
-          itself is removed.
+          {apiKey.usage === null || apiKey.usage === undefined
+            ? 'Spend for this key was not reported.'
+            : `This key has spent ${formatMoney(apiKey.usage)}`}{' '}
+          {formatTimestamp(apiKey.created_at) === '—'
+            ? ''
+            : `since it was created on ${formatTimestamp(apiKey.created_at)}. `}
+          Usage history stays on the account; only the key itself is removed.
         </Text>
         {/* The failure has to be readable *while the sheet is open* — a message
             rendered behind the modal was invisible, so a failed delete looked
@@ -990,7 +1202,11 @@ export default function KeyDetailScreen() {
             disabled={connected && !deleteAcknowledged}
             onPress={handleConfirmDelete}
             loading={deleteKey.isPending}
-            accessibilityHint="Permanently deletes this key. This cannot be undone."
+            accessibilityHint={
+              connected && !deleteAcknowledged
+                ? 'Turn on the switch above to enable deletion. Permanently deletes this key and signs you out.'
+                : 'Permanently deletes this key. This cannot be undone.'
+            }
           />
         </View>
       </Sheet>

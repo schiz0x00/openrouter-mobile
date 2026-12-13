@@ -49,7 +49,7 @@ export function useTabFocused(): boolean {
 export const WARM_MAX_DEFERRAL_MS = 3_000;
 
 /**
- * Whether the app itself is in the foreground.
+ * Whether the app itself is in the foreground (`useIsAppActive`, below).
  *
  * Navigation focus (`useTabFocused`) is unchanged by backgrounding the app,
  * so a focused-but-backgrounded screen would keep ticking its clocks and
@@ -59,24 +59,64 @@ export const WARM_MAX_DEFERRAL_MS = 3_000;
  * Lives here, beside `useIsOnline`, because it is the same class of signal —
  * an external store read through `useSyncExternalStore` — not a freshness
  * concern of any one component.
+ *
+ * One native subscription behind every `useIsAppActive` consumer:
+ *
+ * The per-instance form registered a fresh `AppState` listener for every
+ * mounted `SkeletonPulse`, `RefreshLine`, `FreshnessNote` and per-key-row
+ * `ResetCountdown` — dozens of JS listeners for one native event, fanned out
+ * precisely during the foreground verify+refetch burst. This module-level
+ * store mirrors `onlineManager.subscribe`: a single underlying listener
+ * (AppState on native, `visibilitychange` on web) created by the first
+ * subscriber, torn down when the last one leaves, notifying a listener set.
+ * The subscribe/getSnapshot functions are stable module identities, so React
+ * subscribes once per mount instead of re-subscribing on every render.
  */
+const appActiveListeners = new Set<() => void>();
+let appActiveNativeSub: { remove: () => void } | undefined;
+let appActiveWebListening = false;
+
+function notifyAppActiveListeners(): void {
+  // Iterate a copy: a listener may unsubscribe (unmount) inside its callback.
+  for (const listener of [...appActiveListeners]) listener();
+}
+
+function subscribeAppActive(onChange: () => void): () => void {
+  appActiveListeners.add(onChange);
+  if (Platform.OS === 'web') {
+    if (!appActiveWebListening && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', notifyAppActiveListeners);
+      appActiveWebListening = true;
+    }
+  } else if (!appActiveNativeSub) {
+    appActiveNativeSub = AppState.addEventListener('change', notifyAppActiveListeners);
+  }
+  return () => {
+    appActiveListeners.delete(onChange);
+    if (appActiveListeners.size > 0) return;
+    // Handle both arms regardless of the platform at teardown time: a test
+    // (or an HMR swap) can flip `Platform.OS` between subscribe and cleanup.
+    if (appActiveWebListening && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', notifyAppActiveListeners);
+    }
+    appActiveWebListening = false;
+    appActiveNativeSub?.remove();
+    appActiveNativeSub = undefined;
+  };
+}
+
+function getAppActiveSnapshot(): boolean {
+  return Platform.OS === 'web'
+    ? typeof document === 'undefined' || !document.hidden
+    : AppState.currentState !== 'background' && AppState.currentState !== 'inactive';
+}
+
+function getServerAppActiveSnapshot(): boolean {
+  return true;
+}
+
 export function useIsAppActive(): boolean {
-  return useSyncExternalStore(
-    (onChange) => {
-      if (Platform.OS === 'web') {
-        if (typeof document === 'undefined') return () => {};
-        document.addEventListener('visibilitychange', onChange);
-        return () => document.removeEventListener('visibilitychange', onChange);
-      }
-      const sub = AppState.addEventListener('change', onChange);
-      return () => sub.remove();
-    },
-    () =>
-      Platform.OS === 'web'
-        ? typeof document === 'undefined' || !document.hidden
-        : AppState.currentState !== 'background' && AppState.currentState !== 'inactive',
-    () => true
-  );
+  return useSyncExternalStore(subscribeAppActive, getAppActiveSnapshot, getServerAppActiveSnapshot);
 }
 
 /** Online signal from React Query's onlineManager (NetInfo-wired in _layout). */
@@ -101,18 +141,9 @@ export function useTabWarm(delayMs: number = WARM_AFTER_MS): boolean {
     if (everFocused) return;
     let delivered = false;
     let pending = false;
+    let cleanedUp = false;
     let maxTimer: ReturnType<typeof setTimeout> | undefined;
     let handle: { cancel: () => void } | undefined;
-    const deliver = () => {
-      if (delivered) return;
-      delivered = true;
-      if (maxTimer) clearTimeout(maxTimer);
-      setSettled(true);
-    };
-    const scheduleDeliver = () => {
-      handle = InteractionManager.runAfterInteractions(deliver);
-      maxTimer = setTimeout(deliver, WARM_MAX_DEFERRAL_MS);
-    };
     const timer = setTimeout(() => {
       // Defer-not-drop: if backgrounded at the deadline, hold pending and
       // flush on the next 'active' transition (a plain return would
@@ -124,12 +155,32 @@ export function useTabWarm(delayMs: number = WARM_AFTER_MS): boolean {
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active' && pending && !delivered) scheduleDeliver();
     });
-    return () => {
+    // One idempotent teardown shared by `deliver` and the effect cleanup.
+    // Settling a never-focused tab used to leave its AppState subscription
+    // registered for the whole session (the effect deps never changed, so
+    // cleanup never ran), checking dead flags on every transition; delivery
+    // now tears down immediately, and the later effect cleanup is a no-op.
+    // Function declarations so the timer/subscription above can reference
+    // `scheduleDeliver`/`deliver` before their textual definitions.
+    function cleanup() {
+      if (cleanedUp) return;
+      cleanedUp = true;
       clearTimeout(timer);
       if (maxTimer) clearTimeout(maxTimer);
       handle?.cancel();
-      sub?.remove?.();
-    };
+      sub.remove();
+    }
+    function deliver() {
+      if (delivered) return;
+      delivered = true;
+      cleanup();
+      setSettled(true);
+    }
+    function scheduleDeliver() {
+      handle = InteractionManager.runAfterInteractions(deliver);
+      maxTimer = setTimeout(deliver, WARM_MAX_DEFERRAL_MS);
+    }
+    return cleanup;
   }, [everFocused, delayMs]);
 
   return focused || everFocused || settled;

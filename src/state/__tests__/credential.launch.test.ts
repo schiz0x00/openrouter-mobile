@@ -123,6 +123,22 @@ describe('hydrate starts from the stored profile', () => {
     expect((SecureStore.deleteItemAsync as jest.Mock).mock.calls.length).toBeGreaterThan(0);
   });
 
+  it('seeds lastVerifiedAt from the persisted profile.verifiedAt at cold start', async () => {
+    await saveCredential(KEY, { ...PROFILE, verifiedAt: 123_456 });
+    const route = stubKeyRoute();
+
+    const hydrating = useCredentialStore.getState().hydrate();
+    await route.settle();
+
+    // Before the probe answers, Settings' "Last verified" must show the
+    // persisted verification time, not 'Not loaded yet' for the whole probe.
+    expect(useCredentialStore.getState().lastVerifiedAt).toBe(123_456);
+
+    route.drain().forEach((probe) => probe.succeed({ data: { label: PROFILE.label } }));
+    await hydrating;
+    expect(useCredentialStore.getState().lastVerifiedAt).toBeGreaterThan(123_456);
+  });
+
   it('still reports checking when there is a key but no stored profile', async () => {
     // A key in the keychain with no profile beside it: one that failed to
     // persist, or one written by a build that stored none. `clearCredential`

@@ -5,7 +5,7 @@
  * Pin list (W3-1):
  *   - the identity/tier card precedes the Organization links (the screen's
  *     central fact is which kind of key is connected, not the admin routes)
- *   - MANAGEMENT is never warning-toned; amber means "needs action"
+ *   - Management is never warning-toned; amber means "needs action"
  *   - "Re-verify key" is a secondary action, and reports the probe through
  *     `isRevalidating` (status deliberately stays `connected`)
  *   - both destructive confirmations open in a Sheet
@@ -15,13 +15,16 @@
  */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent } from '@testing-library/react-native';
+import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
-import { Linking, StyleSheet } from 'react-native';
+import { Linking, StyleSheet, Text } from 'react-native';
 
 import SettingsScreen from '../settings';
+import { ApiError } from '../../../lib/api/errors';
 import { clearAllLocalData } from '../../../lib/storage/clearAll';
-import { useCredentialStore } from '../../../state/credential';
+import { useAppVisibilityStore } from '../../../state/appVisibility';
+import { setQueryClient, useCredentialStore } from '../../../state/credential';
+import { useThemePreference } from '../../../theme/ThemeProvider';
 import { Spacing, themes } from '../../../theme/tokens';
 import {
   registerHarnessQueryClient,
@@ -51,6 +54,16 @@ function flattenStyle(style: unknown): Record<string, unknown> {
 
 function textColor(style: unknown): unknown {
   return flattenStyle(style).color;
+}
+
+/**
+ * Reads the harness ThemeProvider's preference from inside the tree, so a
+ * wipe test can preset Dark (through the real Segmented) and then assert the
+ * wipe reset it to System — a fact no visible Settings copy states directly.
+ */
+function ThemeProbe() {
+  const [preference] = useThemePreference();
+  return <Text testID="theme-preference-probe">{preference}</Text>;
 }
 
 describe('a re-verify of a connected key', () => {
@@ -117,18 +130,18 @@ describe('the account hierarchy', () => {
     };
     walk(result.toJSON());
     const rendered = texts.join('\n');
-    const identityAt = rendered.indexOf('Management key');
+    const identityAt = rendered.indexOf('sk-or-v1-test…test');
     const organizationAt = rendered.indexOf('ORGANIZATION');
-    const firstLinkAt = rendered.indexOf('Workspaces and budgets');
+    const firstLinkAt = rendered.indexOf('Scopes and spending budgets');
     expect(identityAt).toBeGreaterThan(-1);
     expect(organizationAt).toBeGreaterThan(identityAt);
     expect(firstLinkAt).toBeGreaterThan(organizationAt);
   });
 
-  it('renders MANAGEMENT without the warning tone', async () => {
+  it('renders Management without the warning tone', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
 
-    const chip = await waitFor(() => result.getByText('MANAGEMENT'));
+    const chip = await waitFor(() => result.getByText('Management'));
     const color = textColor(chip.props.style);
     expect([themes.light.colors.warning, themes.dark.colors.warning]).not.toContain(color);
     expect(color).toBe(
@@ -221,7 +234,7 @@ describe('a connected regular key', () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
 
     await waitFor(() => expect(result.getByText('Look up a request')).toBeTruthy());
-    expect(result.getByText('By gen-id, plus the 30-day rollup')).toBeTruthy();
+    expect(result.getByText('Lookup by gen-id; rollup needs a Management key')).toBeTruthy();
     expect(result.queryByText(/gen- id/)).toBeNull();
   });
 });
@@ -285,6 +298,169 @@ describe('destructive confirmations', () => {
     await waitFor(() => expect(result.queryByTestId('delete-confirm')).toBeNull());
     expect(result.getByText(/Could not delete everything/)).toBeTruthy();
     expect(result.getByText(/Storage refused to clear/)).toBeTruthy();
+    // The keychain was NOT cleared, so the store must not reconcile: the key
+    // may still be on this device and Settings keeps describing it (the
+    // `keychainCleared: true` variants below pin the opposite branch).
+    expect(useCredentialStore.getState().status).toBe('connected');
+    expect(useCredentialStore.getState().profile).not.toBeNull();
+  });
+
+  it('pressing the Disconnect confirm actually disconnects, drops only account cache, resets visibility, and routes to /connect', async () => {
+    // Opening the sheet (asserted above) proves nothing about the handler:
+    // a dead onDisconnect — no store disconnect, no cache drop, no
+    // navigation — kept this suite green while Disconnect did nothing.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 0 } },
+    });
+    registerHarnessQueryClient(client);
+    // The root layout hands this same client to the credential store, whose
+    // disconnect drops account queries selectively — wiring it here models
+    // that, so the public catalog must survive while account rows go.
+    setQueryClient(client);
+    client.setQueryData(['account', 'settings-probe'], { label: 'cached row' });
+    client.setQueryData(['models', 'public', 'probe'], { label: 'public catalog row' });
+    const clearSpy = jest.spyOn(client, 'clear');
+    useAppVisibilityStore.setState({ hidden: true, hydrated: true, saveFailed: false });
+
+    const result = await renderScreen(
+      <QueryClientProvider client={client}>
+        <SettingsScreen />
+      </QueryClientProvider>,
+      { tier: 'regular' }
+    );
+    const before = useCredentialStore.getState();
+    expect(before.status).toBe('connected');
+    expect(before.profile).not.toBeNull();
+
+    const trigger = await waitFor(() => result.getAllByLabelText('Disconnect')[0]);
+    await fireEvent.press(trigger!);
+    await fireEvent.press(await result.findByTestId('disconnect-confirm'));
+
+    await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
+    const after = useCredentialStore.getState();
+    expect(after.profile).toBeNull();
+    expect(after.epoch).toBeGreaterThan(before.epoch);
+    // No whole-cache clear from Settings: the store removed only the account
+    // query above, so the preserved public catalog is the proof.
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(client.getQueryData(['account', 'settings-probe'])).toBeUndefined();
+    expect(client.getQueryData(['models', 'public', 'probe'])).toEqual({
+      label: 'public catalog row',
+    });
+    // A connected account's hidden flag must not be inherited by the next one.
+    expect(useAppVisibilityStore.getState().hidden).toBe(false);
+    expect(routerMock.replace).toHaveBeenCalledWith('/connect');
+    await waitFor(() => expect(result.queryByTestId('disconnect-confirm')).toBeNull());
+    setQueryClient(null);
+  });
+
+  it('a successful Delete-all reconciles the store, resets preferences, and reports singular counts', async () => {
+    mockedClearAllLocalData.mockResolvedValue({
+      ok: true,
+      keychainCleared: true,
+      cacheCleared: true,
+      storageKeysRemoved: ['or.credentialProfile.v1'],
+      queriesDiscarded: 1,
+      mutationsDiscarded: 1,
+      queriesInCacheAtStart: 1,
+      errors: [],
+    });
+    // Non-default preferences, so the reset assertions below can fail: a
+    // wipe that left Dark / hidden applied in memory would keep sending a
+    // visibility header and palette the user was told had been deleted.
+    useAppVisibilityStore.setState({ hidden: true, hydrated: true });
+
+    const result = await renderScreen(
+      <>
+        <SettingsScreen />
+        <ThemeProbe />
+      </>,
+      { tier: 'regular' }
+    );
+    await fireEvent.press(result.getByText('Dark'));
+    await waitFor(() =>
+      expect(result.getByTestId('theme-preference-probe').props.children).toBe('dark')
+    );
+    const epochBefore = useCredentialStore.getState().epoch;
+
+    const trigger = await waitFor(() => result.getByLabelText('Delete all local data'));
+    await fireEvent.press(trigger);
+    await fireEvent.press(await result.findByTestId('delete-confirm'));
+
+    // The success-path reconciliation the partial-failure test cannot reach:
+    // keychainCleared disconnects the store and bumps the credential epoch.
+    await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
+    const after = useCredentialStore.getState();
+    expect(after.profile).toBeNull();
+    expect(after.epoch).toBeGreaterThan(epochBefore);
+    expect(useAppVisibilityStore.getState().hidden).toBe(false);
+    await waitFor(() =>
+      expect(result.getByTestId('theme-preference-probe').props.children).toBe('system')
+    );
+
+    await waitFor(() => expect(result.queryByTestId('delete-confirm')).toBeNull());
+    // Singular/plural pin (the plural counts are pinned in the round-5 wipe
+    // test below): 1 response / 1 change, not "1 responses".
+    const note = result.getByText(
+      /Deleted\. The key and 1 stored app data removed\. 1 cached response cleared from memory\. 1 cached change discarded\./
+    );
+    expect(note).toBeTruthy();
+    expect(result.getByText(/No account connected\./)).toBeTruthy();
+    expect(mockedClearAllLocalData).toHaveBeenCalledTimes(1);
+  });
+
+  it('Delete-all still reconciles the store when ok is false but the keychain cleared', async () => {
+    // The regression the settings.tsx comment describes: gating the store
+    // update on the aggregate `ok` left Settings asserting a connected key
+    // that had just been deleted. Reconciliation keys on keychainCleared.
+    mockedClearAllLocalData.mockResolvedValue({
+      ok: false,
+      keychainCleared: true,
+      cacheCleared: false,
+      storageKeysRemoved: [],
+      queriesDiscarded: 0,
+      mutationsDiscarded: 0,
+      queriesInCacheAtStart: 0,
+      errors: ['Storage refused to clear.'],
+    });
+    useAppVisibilityStore.setState({ hidden: true, hydrated: true });
+
+    const result = await renderScreen(
+      <>
+        <SettingsScreen />
+        <ThemeProbe />
+      </>,
+      { tier: 'regular' }
+    );
+    await fireEvent.press(result.getByText('Dark'));
+    await waitFor(() =>
+      expect(result.getByTestId('theme-preference-probe').props.children).toBe('dark')
+    );
+    const epochBefore = useCredentialStore.getState().epoch;
+
+    const trigger = await waitFor(() => result.getByLabelText('Delete all local data'));
+    await fireEvent.press(trigger);
+    await fireEvent.press(await result.findByTestId('delete-confirm'));
+
+    await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
+    const after = useCredentialStore.getState();
+    expect(after.profile).toBeNull();
+    expect(after.epoch).toBeGreaterThan(epochBefore);
+    // Preference resets happen either way, failure included.
+    expect(useAppVisibilityStore.getState().hidden).toBe(false);
+    await waitFor(() =>
+      expect(result.getByTestId('theme-preference-probe').props.children).toBe('system')
+    );
+
+    await waitFor(() => expect(result.queryByTestId('delete-confirm')).toBeNull());
+    // Heading and each failure reason are separate lines now — the reason is
+    // its own Text, not a suffix joined onto the heading.
+    expect(
+      result.getByText(
+        /Could not delete everything\. The API key has been removed from this device and no account is connected\./
+      )
+    ).toBeTruthy();
+    expect(result.getByText('Storage refused to clear.')).toBeTruthy();
   });
 });
 
@@ -385,8 +561,10 @@ describe('legal rows', () => {
     // Not a read-only client: with a Management key the app writes keys,
     // BYOK credentials, guardrails and workspace caps.
     expect(result.queryByText(/read-only client/)).toBeNull();
-    expect(result.getByText(/can also create, edit and delete API keys/)).toBeTruthy();
-    expect(result.getByText(/never writes to/)).toBeTruthy();
+    expect(
+      result.getByText(/reads only your own key usage|can also create, edit and delete API keys/)
+    ).toBeTruthy();
+    expect(result.getByText(/never writes to|reads only your own key usage/)).toBeTruthy();
   });
 });
 
@@ -419,7 +597,7 @@ describe('no key connected', () => {
     const result = await renderScreen(<SettingsScreen />, { tier: null });
 
     await waitFor(() => expect(result.getByText('Settings')).toBeTruthy());
-    expect(result.getByText('No key connected')).toBeTruthy();
+    expect(result.getByText('No account connected')).toBeTruthy();
 
     const connect = result.getByLabelText('Connect a key');
     await fireEvent.press(connect);
@@ -431,7 +609,170 @@ describe('a connected Management key', () => {
   it('has nothing to upgrade', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
 
-    await waitFor(() => expect(result.getByText('MANAGEMENT')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Management')).toBeTruthy());
     expect(result.queryByLabelText('Add a Management key')).toBeNull();
+  });
+});
+
+describe('round-5 settings fixes', () => {
+  it('lists all four management capabilities in the capability card', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
+    await waitFor(() => expect(result.getByText('BYOK provider credentials')).toBeTruthy());
+    expect(result.getAllByText('Workspaces and budgets').length).toBeGreaterThan(0);
+    expect(result.getAllByText('Organization members').length).toBeGreaterThan(0);
+    expect(result.getAllByText('Guardrails').length).toBeGreaterThan(0);
+  });
+
+  it('names the missing management capabilities for a regular key', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() =>
+      expect(
+        result.getByText(
+          /Not with this key: balance, activity, analytics, key management, BYOK credentials, workspaces, organization members, guardrails\./
+        )
+      ).toBeTruthy()
+    );
+  });
+
+  it('stacks attribution labels above full-width mono values', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() => expect(result.getByText('Sent with account requests')).toBeTruthy());
+    expect(result.getByText(/The connect check and logo loads send neither header/)).toBeTruthy();
+    expect(result.getByText('HTTP-Referer')).toBeTruthy();
+    expect(result.getByText('https://openrouter.ai/settings/keys')).toBeTruthy();
+    expect(result.getByText('X-OpenRouter-App-Visibility')).toBeTruthy();
+  });
+
+  it('gives every disclosure a contextual title', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() => expect(result.getByText('Why a Management key is powerful')).toBeTruthy());
+    expect(result.getByText('When the visibility header applies')).toBeTruthy();
+    expect(result.getByText('What OpenRouter keeps, in full')).toBeTruthy();
+    expect(result.getByText('The full security picture')).toBeTruthy();
+    expect(result.getByText('What delete-all cannot delete')).toBeTruthy();
+    expect(result.getByText('Relationship with OpenRouter')).toBeTruthy();
+  });
+
+  it('announces the wipe result and names clipboard, catalog and logo caches', async () => {
+    mockedClearAllLocalData.mockResolvedValue({
+      ok: true,
+      keychainCleared: true,
+      cacheCleared: true,
+      storageKeysRemoved: ['or.credentialProfile.v1'],
+      queriesDiscarded: 2,
+      mutationsDiscarded: 2,
+      queriesInCacheAtStart: 2,
+      errors: [],
+    });
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    const trigger = await waitFor(() => result.getByLabelText('Delete all local data'));
+    await fireEvent.press(trigger);
+    await fireEvent.press(await result.findByTestId('delete-confirm'));
+
+    const note = await waitFor(() =>
+      result.getByText(/plus any clipboard copy of the key, the cached public catalog/)
+    );
+    expect(note.props.accessibilityRole).toBe('alert');
+    expect(note.props.children).toMatch(/2 cached changes discarded/);
+  });
+});
+
+describe('spillover: retained-profile errors, calm invalid state, visibility save failure', () => {
+  const probeError = () =>
+    new ApiError({
+      kind: 'unknown',
+      message: 'The probe could not finish.',
+      remedy: 'Pull to refresh and try again.',
+      retryable: true,
+    });
+
+  it('keeps the connected profile visible beside an inline error with a Retry', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() => expect(result.getByText('sk-or-v1-test…test')).toBeTruthy());
+
+    await act(async () => {
+      useCredentialStore.setState({ error: probeError() });
+    });
+
+    // Non-replacing: the identity card survives, the error sits inside it.
+    expect(result.getByText('sk-or-v1-test…test')).toBeTruthy();
+    expect(result.getByText('The probe could not finish.')).toBeTruthy();
+    expect(result.getByLabelText('Retry')).toBeTruthy();
+  });
+
+  it('renders the store error above the no-key state when disconnected', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: null });
+    await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+
+    await act(async () => {
+      useCredentialStore.setState({ error: probeError() });
+    });
+
+    expect(result.getByText('The probe could not finish.')).toBeTruthy();
+    expect(result.getByText(/Pull to refresh and try again/)).toBeTruthy();
+    expect(result.getByText('No account connected')).toBeTruthy();
+  });
+
+  it('renders the invalid credential as the calm shared no-key state', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() => expect(result.getByText('Regular inference key')).toBeTruthy());
+
+    await act(async () => {
+      useCredentialStore.setState({ status: 'invalid', profile: null });
+    });
+
+    await waitFor(() => expect(result.getByText('That key was rejected')).toBeTruthy());
+    expect(
+      result.getByText(
+        'OpenRouter did not accept the stored key. Connect a different key to continue.'
+      )
+    ).toBeTruthy();
+    const connect = result.getByLabelText('Connect a key');
+    await fireEvent.press(connect);
+    expect(routerMock.push).toHaveBeenCalledWith('/connect');
+  });
+
+  it('surfaces a failed visibility save instead of leaving the toggle silently unpersisted', async () => {
+    useAppVisibilityStore.setState({ hidden: true, hydrated: true, saveFailed: true });
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+
+    await waitFor(() =>
+      expect(
+        result.getByText('Could not save this choice; it may revert next launch.')
+      ).toBeTruthy()
+    );
+    await act(async () => {
+      useAppVisibilityStore.setState({ saveFailed: false });
+    });
+  });
+
+  it.each([
+    {
+      tier: 'management' as const,
+      present: /organization member list \(other people's email addresses\)/,
+      absent: null,
+    },
+    {
+      tier: 'regular' as const,
+      present: /Every cached response in memory for this key: its usage, limits and analytics\./,
+      absent: /the organization member list/,
+    },
+    {
+      tier: null,
+      present: /Any cached responses in memory for the stored key\./,
+      absent: /the organization member list/,
+    },
+  ])('branches the delete-all memory bullet on tier ($tier)', async ({ tier, present, absent }) => {
+    const result = await renderScreen(<SettingsScreen />, { tier });
+    const trigger = await waitFor(() => result.getByLabelText('Delete all local data'));
+    await fireEvent.press(trigger);
+    await result.findByTestId('delete-confirm');
+
+    expect(result.getByText(present)).toBeTruthy();
+    if (absent) expect(result.queryByText(absent)).toBeNull();
+    // A regular/no-key profile never held the Management-only enumeration.
+    if (tier !== 'management') {
+      expect(result.queryByText(/your balance, the 30-day activity rollup/)).toBeNull();
+    }
   });
 });

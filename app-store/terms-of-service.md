@@ -1,6 +1,6 @@
 # Terms of Service — OpenRouter Mobile
 
-**Last updated:** 28 September 2026
+**Last updated:** 13 December 2026
 **Applies to:** OpenRouter Mobile for iOS and Android (bundle id / package `ai.openrouter.mobile`)
 **Contact:** makan.midyaty@gmail.com
 
@@ -31,8 +31,9 @@ the service. They are not an assertion of connection to or endorsement by OpenRo
 paste in an OpenRouter API key that **you** create and own on your own OpenRouter account.
 The Developer has no account, no key, and no access to your OpenRouter account.
 
-2.2 You are solely responsible for the security of your API key. Treat it as you would
-treat a password for your entire OpenRouter account.
+2.2 You are solely responsible for the security of your API key. Treat a Management
+key as you would a password for your entire OpenRouter account, and treat a
+regular inference key as a password for its own spend and usage.
 
 2.3 **Understand the difference between OpenRouter key types.** OpenRouter issues at least
 two classes of credential, and they are not a subset relationship:
@@ -84,12 +85,18 @@ of the App and of OpenRouter in your jurisdiction.
 OpenRouter account.** This is the most important limitation in these Terms.
 
 4.2 OpenRouter API keys are, by default, unlimited in spend and do not expire on their own.
-The App reminds you of this and links to the OpenRouter page where limits are set, but the
-App cannot set, enforce, or raise a limit on your behalf.
+What the App can do about that depends on the kind of key you connected. With a regular
+inference key, limits and expiry are set only at OpenRouter
+(<https://openrouter.ai/settings/keys>); the App cannot set, enforce, or raise a limit on
+your behalf, and links you there instead. With a Management key, the App can set a spend
+cap (including its reset interval) and an expiry when you create or edit a key — the
+choices in those screens, including any prefilled default cap, are yours to review and
+change before you save.
 
 4.3 You are solely responsible for setting spend limits and expiry on any key you connect
-to the App, and for monitoring the usage of that key. If a key is compromised and is used
-to incur charges, those charges are yours.
+to the App — at openrouter.ai for a regular key, or in the App's create/edit screens for
+a Management key — and for monitoring the usage of that key. If a key is compromised and
+is used to incur charges, those charges are yours.
 
 4.4 If you submit a support request about spend, the Developer will make a reasonable
 effort to help you locate the relevant OpenRouter control, but the Developer has no
@@ -144,10 +151,13 @@ figures in memory only. See the [Privacy Policy](privacy-policy.md). Your OpenRo
 account data itself is held by OpenRouter, under their privacy policy.
 
 **Settings → Privacy → Delete all local data** removes the stored key, the stored key
-profile, every cached account figure, and your theme preference, and reports exactly
-what it could and could not remove. Use it before deleting the App, particularly on iOS.
-**Settings → Disconnect** does the same for the key and the cached data, leaving the
-theme preference.
+profile, every cached account figure, any copies of the key on the clipboard, your
+marketplace-visibility preference, the cached public catalog and cached logos, and
+your theme preference (which resets to System), and reports exactly what it could and
+could not remove. Use it before deleting the App, particularly on iOS.
+**Settings → Disconnect** does the same for the key and the cached data, leaving your
+theme and marketplace-visibility preferences and the credential-free public
+catalog/logo caches; use the full wipe to remove those too.
 
 ## 8. Third-party services and links
 
@@ -157,9 +167,10 @@ Developer is not responsible for third-party content, availability, or conduct.
 
 ## 9. Termination
 
-9.1 You may stop using the App at any time. Uninstalling it removes it; on iOS, follow it
-with **Settings → Privacy → Delete all local data** or revoke the key at OpenRouter if
-you want the credential to be certainly gone.
+9.1 You may stop using the App at any time. On iOS, run **Settings → Privacy → Delete all
+local data** in the App before uninstalling it, or revoke the key at OpenRouter, if you
+want the credential to be certainly gone. Uninstalling alone may leave the Keychain
+entry behind (see 2.6).
 
 9.2 These Terms terminate automatically if you materially breach them. On termination you
 must stop using the App and disconnect any connected key.
@@ -187,9 +198,6 @@ to any mandatory consumer protections available to you where you live.
 consumer protections of your country of residence apply to you in addition to these Terms
 and are not excluded by clause 11.3. Nothing here limits a statutory right you have under
 the Consumer Rights Act 2015 (UK) or the Consumer Rights Directive (EU).
-
-11.5 If you are a resident of California, you waive your right to a class-action waiver
-under California's Consumer Privacy Act to the extent permitted by law.
 
 ## 12. Contact
 

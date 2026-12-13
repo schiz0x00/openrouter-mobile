@@ -17,7 +17,6 @@ import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
 
 import { useProviderIcons } from '../../hooks/queries';
-import { vendorLogoCandidates } from '../../lib/catalog/vendorLogos';
 import { themes } from '../../theme/tokens';
 import { renderScreen } from '../../testing/screen';
 import { VendorLogo } from '../VendorLogo';
@@ -83,15 +82,26 @@ describe('VendorLogo with a hoisted icons map', () => {
   });
 
   it('resolves the mark from the provided map and stamps recyclingKey (performance#8)', async () => {
-    const uri = 'https://openrouter.ai/images/icons/OpenAI.svg';
+    // `new-lab` exists ONLY in the supplied map: the static author table has
+    // no `newlab` entry, so a component that ignored `icons` and fell back
+    // to that table (or the throwing subscribing hook) could not produce
+    // this URL. The literal is pinned outright — computing the expectation
+    // via `vendorLogoCandidates` (the unit under test) would pass even if
+    // VendorLogo never consulted the map, because the static OpenAI entry
+    // resolves to the same OpenAI.svg.
     const result = await renderScreen(
-      <VendorLogo vendor="openai" icons={{ openai: 'OpenAI.svg' }} />
+      <VendorLogo vendor="new-lab" kind="provider" icons={{ newlab: '/images/icons/NewLab.svg' }} />
     );
 
-    const expected = vendorLogoCandidates('openai', { openai: 'OpenAI.svg' }, 'author')[0];
-    expect(expected).toContain('OpenAI.svg');
-    expect(nodesWithProp(result, 'recyclingKey', expected)).toHaveLength(1);
-    expect(uri).toContain('OpenAI.svg');
+    const image = nodesWithProp(
+      result,
+      'recyclingKey',
+      'https://openrouter.ai/images/icons/NewLab.svg'
+    );
+    expect(image).toHaveLength(1);
+    // expo-image normalises `source` to an array of resolved sources.
+    const sources = image[0]?.props.source as { uri?: string }[] | undefined;
+    expect(sources?.[0]?.uri).toBe('https://openrouter.ai/images/icons/NewLab.svg');
   });
 
   it('shows initials behind the image while it loads, on a dark muted tile', async () => {
@@ -122,17 +132,21 @@ describe('VendorLogo with a hoisted icons map', () => {
   it('puts a fixed white plate behind the glyph in both themes, with dark-ink initials on it', async () => {
     const result = await renderScreen(<VendorLogo vendor="openai" size={48} icons={{}} />);
 
-    // The white inner plate: 48 − inset(8) = 40pt, centred inside the dark
-    // tile chrome, present behind the (transparent, black) mark.
+    // The white inner plate is exactly the glyph box: 48 − 2·inset(8) = 32pt,
+    // centred inside the dark tile chrome, present behind the
+    // (transparent, black) mark. A plate wider than the glyph read as a
+    // dotted field of white squircles down a dark list.
     const plate = allHosts(result)
       .map((node) => flattenStyle(node.props.style))
       .find(
         (style) =>
-          style.backgroundColor === '#FFFFFF' && style.position === 'absolute' && style.width === 40
+          style.backgroundColor === '#FFFFFF' && style.position === 'absolute' && style.width === 32
       );
     expect(plate).toBeTruthy();
-    expect(plate?.width).toBe(40);
-    expect(plate?.height).toBe(40);
+    expect(plate?.width).toBe(32);
+    expect(plate?.height).toBe(32);
+    expect(plate?.top).toBe(8);
+    expect(plate?.left).toBe(8);
 
     // Initials on the plate are set in the plate's fixed dark ink, readable
     // on white in both themes (never the theme secondary tone).
@@ -150,6 +164,72 @@ describe('VendorLogo with a hoisted icons map', () => {
     const largeText = large.getByText('O', { includeHiddenElements: true });
     const largeStyle = flattenStyle(largeText.props.style);
     expect(largeStyle.fontSize).toBe(24);
+  });
+
+  it('strips the `~` variant prefix when deriving initials', async () => {
+    const openrouter = await renderScreen(<VendorLogo vendor="~openrouter" icons={{}} />);
+    expect(openrouter.getByText('O', { includeHiddenElements: true })).toBeTruthy();
+
+    const aion = await renderScreen(<VendorLogo vendor="~aion-labs" icons={{}} />);
+    expect(aion.getByText('AL', { includeHiddenElements: true })).toBeTruthy();
+
+    const anthropic = await renderScreen(<VendorLogo vendor="~anthropic" icons={{}} />);
+    expect(anthropic.getByText('A', { includeHiddenElements: true })).toBeTruthy();
+  });
+
+  it('sets initials bold and unscaled by Dynamic Type inside the fixed tile', async () => {
+    const result = await renderScreen(<VendorLogo vendor="aion-labs" icons={{}} />);
+    const initials = result.getByText('AL', { includeHiddenElements: true });
+    const style = flattenStyle(initials.props.style);
+    // 700 matches the house Avatar: at caption weight a single letter in a
+    // 36pt tile was near-invisible (the only content on screen offline).
+    expect(style.fontWeight).toBe('700');
+    // The size ladder already sizes type to the tile; system scaling at 2x
+    // would clip the monogram inside the overflow-hidden plate.
+    expect(initials.props.allowFontScaling).toBe(false);
+  });
+
+  it('crossfades by default and not at all when transitionMs is 0 (list rows)', async () => {
+    // expo-image normalises a numeric transition to `{ duration }`.
+    const durationOf = (node: { props: Record<string, unknown> } | undefined) => {
+      const transition = node?.props.transition as { duration?: number } | number | undefined;
+      return typeof transition === 'number' ? transition : transition?.duration;
+    };
+    const withDefault = await renderScreen(<VendorLogo vendor="openai" icons={{}} />);
+    const defaultImage = allHosts(withDefault).find(
+      (node) => typeof node.props.recyclingKey === 'string'
+    );
+    expect(durationOf(defaultImage)).toBe(120);
+
+    const inList = await renderScreen(<VendorLogo vendor="openai" icons={{}} transitionMs={0} />);
+    const listImage = allHosts(inList).find((node) => typeof node.props.recyclingKey === 'string');
+    expect(durationOf(listImage)).toBe(0);
+  });
+
+  it('skips the initials beat on remount once the mark has loaded once', async () => {
+    // Map keys are normalised vendor spellings (`cachetestvendor`), as the
+    // live provider-icon build produces them.
+    const icons = { cachetestvendor: '/images/icons/CacheTestVendor.svg' };
+    const first = await renderScreen(<VendorLogo vendor="cachetest-vendor" icons={icons} />);
+    expect(first.getByText('CV', { includeHiddenElements: true })).toBeTruthy();
+
+    const image = allHosts(first).find((node) => typeof node.props.recyclingKey === 'string');
+    expect(image).toBeTruthy();
+    await act(async () => {
+      await fireEvent(image as never, 'load', {
+        nativeEvent: { source: { width: 24, height: 24 } },
+      });
+    });
+    expect(first.queryByText('CV', { includeHiddenElements: true })).toBeNull();
+    await first.unmount();
+
+    // Same icons identity, same URI: the cross-instance loaded set means the
+    // remounted tile shows the mark without replaying initials → onLoad.
+    const remounted = await renderScreen(<VendorLogo vendor="cachetest-vendor" icons={icons} />);
+    expect(remounted.queryByText('CV', { includeHiddenElements: true })).toBeNull();
+    expect(allHosts(remounted).some((node) => typeof node.props.recyclingKey === 'string')).toBe(
+      true
+    );
   });
 
   it('drops the initials once the image loads', async () => {

@@ -24,6 +24,11 @@ function flatten(node: { props: { style?: unknown } }): Record<string, unknown> 
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
 }
 
+/** The inner clipping surface's children (rows/dividers), past the outer wrapper. */
+function innerChildren(outer: { children: unknown[] }): unknown[] {
+  return (outer.children[0] as { children: unknown[] }).children;
+}
+
 const eitherSeparator = [themes.light.colors.separator, themes.dark.colors.separator];
 const eitherSurface = [themes.light.colors.surface, themes.dark.colors.surface];
 const eitherBorder = [themes.light.colors.border, themes.dark.colors.border];
@@ -36,11 +41,45 @@ describe('RowGroup', () => {
         <RNText>Two</RNText>
       </RowGroup>
     );
-    const style = flatten(screen.getByTestId('group'));
+    // testID rides the outer (elevation) wrapper; the surface/border/radius/
+    // clipping style is its single inner child.
+    const outer = screen.getByTestId('group');
+    expect(outer.children).toHaveLength(1);
+    const style = flatten(outer.children[0] as never);
     expect(eitherSurface).toContain(style.backgroundColor);
     expect(eitherBorder).toContain(style.borderColor);
     expect(style.borderWidth).toBe(themes.light.hairline);
     expect(style.borderRadius).toBe(themes.light.radius.md);
+    expect(style.overflow).toBe('hidden');
+  });
+
+  it('carries card elevation and the caller style on the outer wrapper, unclipped', async () => {
+    await renderInTheme(
+      <RowGroup testID="group" style={{ marginTop: 7 }}>
+        <RNText>One</RNText>
+      </RowGroup>
+    );
+    const outerStyle = flatten(screen.getByTestId('group'));
+    // Either theme's card elevation (light shadow / dark no-op zeros) rides
+    // the outer view, and the caller's style lands there too…
+    expect([themes.light.elevation.card.elevation, themes.dark.elevation.card.elevation]).toContain(
+      outerStyle.elevation
+    );
+    expect([
+      themes.light.elevation.card.shadowOpacity,
+      themes.dark.elevation.card.shadowOpacity,
+    ]).toContain(outerStyle.shadowOpacity);
+    expect([
+      themes.light.elevation.card.shadowRadius,
+      themes.dark.elevation.card.shadowRadius,
+    ]).toContain(outerStyle.shadowRadius);
+    expect(outerStyle.marginTop).toBe(7);
+    // …while the overflow that would clip that shadow stays on the inner
+    // surface, never on the elevation-carrying outer view.
+    expect(outerStyle.overflow).not.toBe('hidden');
+    const innerStyle = flatten(screen.getByTestId('group').children[0] as never);
+    expect(innerStyle.overflow).toBe('hidden');
+    expect(innerStyle.marginTop).toBeUndefined();
   });
 
   it('puts dividers between children only — never after the last', async () => {
@@ -52,8 +91,9 @@ describe('RowGroup', () => {
       </RowGroup>
     );
     const group = screen.getByTestId('group');
-    // Children of the container alternate row/divider; the last must be a row.
-    const kinds = group.children.map((child) => {
+    // Children of the inner clipping surface alternate row/divider; the
+    // last must be a row.
+    const kinds = innerChildren(group).map((child) => {
       const style = flatten(child as never);
       return style.height === themes.light.hairline ? 'divider' : 'row';
     });
@@ -66,7 +106,9 @@ describe('RowGroup', () => {
         <RNText>Only</RNText>
       </RowGroup>
     );
+    // Outer wrapper holds exactly the inner surface, which holds the one row.
     expect(screen.getByTestId('group').children).toHaveLength(1);
+    expect(innerChildren(screen.getByTestId('group'))).toHaveLength(1);
   });
 
   it('preserves child keys so stateful rows keep their state on reorder', async () => {
@@ -115,7 +157,7 @@ describe('RowDivider', () => {
         <RNText>Two</RNText>
       </RowGroup>
     );
-    const divider = screen.getByTestId('group').children[1] as never;
+    const divider = innerChildren(screen.getByTestId('group'))[1] as never;
     expect(flatten(divider).marginStart).toBe(themes.light.spacing.md);
   });
 

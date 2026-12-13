@@ -93,14 +93,63 @@ function bucketUri(bucket: PersistBucket): string | null {
 
 /**
  * Which persisted bucket a query belongs to, or `null` when it is not
- * persisted at all. The catalog keys in isolation; every `providers`-headed
- * query (icons, BYOK's public list) shares the small providers file.
+ * persisted at all. Exact keys only — `['models', 'public']` alone in the
+ * catalog bucket, `['providers', 'icons']` and `['providers', 'public']`
+ * (BYOK's public list) in the providers bucket — so a credential-scoped
+ * `providers`- or `models`-headed key can never enter a bucket file, and
+ * (see `filterRestorableState`) a stored file naming one is not trusted
+ * either.
  */
+const CLOCK_SKEW_MS = 5 * 60_000;
+const ALLOWED_PUBLIC_KEYS: Record<PersistBucket, readonly (readonly unknown[])[]> = {
+  models: [['models', 'public']],
+  providers: [
+    ['providers', 'icons'],
+    ['providers', 'public'],
+  ],
+};
 function bucketForQuery(query: Pick<Query, 'queryKey'>): PersistBucket | null {
   const [head, second] = query.queryKey;
   if (head === 'models' && second === 'public') return 'models';
-  if (head === 'providers') return 'providers';
+  if (head === 'providers' && (second === 'icons' || second === 'public')) return 'providers';
   return null;
+}
+export function isPublicQueryKey(key: readonly unknown[]): boolean {
+  if (key[0] === 'models' && key[1] === 'public') return true;
+  if (key[0] === 'providers' && (key[1] === 'icons' || key[1] === 'public')) return true;
+  if (key[0] === 'model') return true;
+  return false;
+}
+/**
+ * The restore-side counterpart of the write allow-list: keep only the exact
+ * public keys for this bucket (or, for the legacy single file, either
+ * bucket's keys), drop queries stamped in the future beyond a small clock
+ * skew (TanStack would otherwise treat them as fresh indefinitely), and
+ * drop any stored mutations — `hydrate()` would happily restore those too,
+ * and nothing this app persists ever has one. `null` means the stored
+ * shape is not a dehydrated cache at all.
+ */
+function filterRestorableState(state: unknown, bucket: PersistBucket | 'legacy'): unknown {
+  if (typeof state !== 'object' || state === null) return null;
+  const s = state as { queries?: unknown };
+  if (!Array.isArray(s.queries)) return null;
+  const allowed =
+    bucket === 'legacy'
+      ? [...ALLOWED_PUBLIC_KEYS.models, ...ALLOWED_PUBLIC_KEYS.providers]
+      : ALLOWED_PUBLIC_KEYS[bucket];
+  const matches = (key: unknown) =>
+    allowed.some(
+      (a) => Array.isArray(key) && key.length === a.length && a.every((v, i) => key[i] === v)
+    );
+  const now = Date.now();
+  const queries = s.queries.filter((q) => {
+    const query = q as { queryKey?: unknown; state?: { dataUpdatedAt?: unknown } };
+    if (!matches(query.queryKey)) return false;
+    const updated = query.state?.dataUpdatedAt;
+    if (typeof updated === 'number' && updated > now + CLOCK_SKEW_MS) return false;
+    return true;
+  });
+  return { ...s, mutations: [], queries };
 }
 
 /**
@@ -119,20 +168,125 @@ interface StoredCache {
   state: ReturnType<typeof dehydrate>;
 }
 
-/** Reads and hydrates one stored file. Never rejects; see the caller. */
-async function restoreFile(client: QueryClient, uri: string | null): Promise<boolean> {
-  if (!uri) return false;
+/**
+ * Runs one restore's parse + filter + hydrate after the current interactions
+ * finish, bounded by `PERSIST_MAX_DEFERRAL_MS` exactly like a deferred
+ * persist — the megabyte-scale `JSON.parse` must not land synchronously
+ * underneath the first frames just because the disk read won the launch
+ * race. Never rejects; resolves `false` when the task cannot run.
+ */
+function deferRestoreHydrate(task: () => boolean): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let handle: ReturnType<typeof InteractionManager.runAfterInteractions> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+    const run = (): boolean => {
+      if (settled) return false;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try {
+        return task();
+      } catch {
+        return false;
+      }
+    };
+    try {
+      timer = setTimeout(() => {
+        handle?.cancel();
+        resolve(run());
+      }, PERSIST_MAX_DEFERRAL_MS);
+      handle = InteractionManager.runAfterInteractions(() => {
+        resolve(run());
+      });
+    } catch {
+      resolve(run());
+    }
+  });
+}
+
+/**
+ * Parses and hydrates one already-read stored file, synchronously. The
+ * suppression re-check sits immediately before `hydrate()`: a wipe that
+ * landed while the read (or the interaction deferral) was in flight must
+ * win, even though the bytes are already in memory.
+ */
+function parseAndHydrate(
+  client: QueryClient,
+  raw: string,
+  bucket: PersistBucket | 'legacy'
+): boolean {
   try {
-    const raw = await readAsStringAsync(uri);
     const stored = JSON.parse(raw) as Partial<StoredCache>;
     if (stored.version !== VERSION || typeof stored.savedAt !== 'number' || !stored.state) {
       return false;
     }
-    if (Date.now() - stored.savedAt > MAX_AGE_MS) return false;
-    hydrate(client, stored.state);
+    const now = Date.now();
+    if (now - stored.savedAt > MAX_AGE_MS || stored.savedAt > now + CLOCK_SKEW_MS) return false;
+    if (persistSuppressed) return false;
+    const filtered = filterRestorableState(stored.state, bucket);
+    if (!filtered) return false;
+    if ((filtered as { queries: unknown[] }).queries.length === 0) return false;
+    hydrate(client, filtered as typeof stored.state);
     return true;
   } catch {
-    // No file yet, or one this build cannot read. Either way: cold catalog.
+    return false;
+  }
+}
+
+/** Reads one stored file (in parallel with its sibling bucket) and hydrates it after interactions. Never rejects. */
+async function restoreFile(
+  client: QueryClient,
+  uri: string | null,
+  bucket: PersistBucket | 'legacy' = 'legacy'
+): Promise<boolean> {
+  if (!uri) return false;
+  let raw: string;
+  try {
+    raw = await readAsStringAsync(uri);
+  } catch {
+    return false;
+  }
+  if (persistSuppressed) return false;
+  return deferRestoreHydrate(() => parseAndHydrate(client, raw, bucket));
+}
+
+/** Best-effort legacy cleanup; an undeletable legacy file is inert once bucket files exist. */
+async function deleteLegacyFileBestEffort(): Promise<void> {
+  const uri = fileUri(PUBLIC_QUERY_CACHE_FILE);
+  if (!uri) return;
+  try {
+    await deleteAsync(uri, { idempotent: true });
+  } catch {
+    // The bucket files take precedence on every later launch, so a legacy
+    // file that refuses to die is inert, not wrong.
+  }
+}
+
+/**
+ * Makes a legacy migration durable: flushes every bucket the legacy restore
+ * just hydrated and waits for those writes to land. Resolves `true` only
+ * when each flushed bucket's fingerprint was recorded (or already matched),
+ * i.e. the bucket file on disk now holds what the legacy file held. The
+ * caller deletes the legacy file only on `true` — deleting it first would
+ * lose the one-time migration whenever the process died before the catalog
+ * next went stale and re-fetched (hydrate emits no `success` event for the
+ * persister to react to).
+ */
+async function flushMigratedBuckets(client: QueryClient): Promise<boolean> {
+  try {
+    if (persistSuppressed) return false;
+    const buckets = PERSIST_BUCKETS.filter(
+      (bucket) => collectBucketQueries(client, bucket).length > 0
+    );
+    if (buckets.length === 0) return true;
+    for (const bucket of buckets) flushBucket(client, bucket);
+    await persistWriting;
+    if (persistSuppressed) return false;
+    return buckets.every((bucket) =>
+      fingerprintMatches(bucket, collectBucketQueries(client, bucket))
+    );
+  } catch {
+    // A serialisation failure keeps the legacy fallback; restore never rejects.
     return false;
   }
 }
@@ -142,28 +296,29 @@ async function restoreFile(client: QueryClient, uri: string | null): Promise<boo
  * is either hydrated or known to be unusable; it never rejects, because a
  * missing or corrupt file is simply a launch without a warm catalog.
  *
- * The per-bucket files win. Only when neither exists — a first launch after
- * the file split — does the legacy single file hydrate, and it is deleted
- * right after so it can never shadow a newer bucket file on a later launch.
+ * Both bucket files are read in parallel and their parse + hydrate deferred
+ * behind running interactions (see `deferRestoreHydrate`). The per-bucket
+ * files win; a leftover legacy file is then deleted so it can never shadow
+ * them. Only when neither bucket restores — a first launch after the file
+ * split — does the legacy single file hydrate, and it is deleted only once
+ * the migrated bucket writes have landed (see `flushMigratedBuckets`).
  */
 export async function restorePublicQueryCache(client: QueryClient): Promise<boolean> {
-  let restored = false;
-  for (const bucket of PERSIST_BUCKETS) {
-    if (await restoreFile(client, bucketUri(bucket))) restored = true;
+  const results = await Promise.all(
+    PERSIST_BUCKETS.map((bucket) => restoreFile(client, bucketUri(bucket), bucket))
+  );
+  if (results.some(Boolean)) {
+    await deleteLegacyFileBestEffort();
+    return true;
   }
-  if (restored) return true;
 
   const legacyUri = fileUri(PUBLIC_QUERY_CACHE_FILE);
   const legacyRestored = await restoreFile(client, legacyUri);
-  if (legacyRestored && legacyUri) {
-    try {
-      await deleteAsync(legacyUri, { idempotent: true });
-    } catch {
-      // Best-effort migration cleanup: the bucket files take precedence on
-      // every later launch, so an undeletable legacy file is inert, not wrong.
-    }
+  if (!legacyRestored) return false;
+  if (await flushMigratedBuckets(client)) {
+    await deleteLegacyFileBestEffort();
   }
-  return legacyRestored;
+  return true;
 }
 
 /**

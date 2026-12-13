@@ -4,6 +4,8 @@ export { DonutChart, type DonutChartProps } from './DonutChart';
 export {
   niceTicks,
   domainMaxFor,
+  countDomainMaxFor,
+  countTicksFor,
   linearScale,
   timeScale,
   selectTickIndices,

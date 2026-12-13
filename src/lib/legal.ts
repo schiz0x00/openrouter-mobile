@@ -20,17 +20,20 @@
  * dead link, so the app is honest about the gap instead of hiding it.
  */
 
+import { Platform } from 'react-native';
+
 const LEGAL_DOMAIN = '';
 
 /** `true` once a developer has hosted the policies and set LEGAL_DOMAIN. */
 export const isLegalConfigured = LEGAL_DOMAIN.length > 0;
 
-function url(path: string): string {
-  return `https://${LEGAL_DOMAIN}/${path}`;
+export function legalUrls(domain: string): { privacy: string; terms: string } {
+  if (!domain) return { privacy: '', terms: '' };
+  return { privacy: `https://${domain}/privacy`, terms: `https://${domain}/terms` };
 }
 
-export const PRIVACY_POLICY_URL = isLegalConfigured ? url('privacy') : '';
-export const TERMS_OF_SERVICE_URL = isLegalConfigured ? url('terms') : '';
+export const PRIVACY_POLICY_URL = legalUrls(LEGAL_DOMAIN).privacy;
+export const TERMS_OF_SERVICE_URL = legalUrls(LEGAL_DOMAIN).terms;
 
 /**
  * The deep link to **one** key's page, `https://openrouter.ai/keys/<hash>` —
@@ -68,10 +71,32 @@ export const AFFILIATION_NOTICE =
  * What this app does with the credential, in the user's own terms. Shown on
  * the About screen so it travels with the app rather than living only in a
  * document the user has to find.
+ *
+ * Keep in sync with `app-store/privacy-policy.md` §4 (including the
+ * `or.appVisibility.v1` marketplace-visibility row and the web paragraph).
+ *
+ * Platform- and tier-aware, like Settings' StorageFacts: on web the vault is
+ * memory-only (`vault.secureStore()` is null there), so claiming Keychain /
+ * Android Keystore storage would contradict the disclosure directly above
+ * this panel; and balance/activity are Management-key reads only, so the
+ * sentence names the tier each half applies to instead of asserting both
+ * for every reader, including the no-key user who sees the same panel.
+ *
+ * Exported as a builder so both platform branches are testable — the
+ * module-level constant below can only ever take one of them in a given
+ * build.
  */
-export const DATA_SUMMARY = [
-  'Your API key is stored in this device’s secure keystore (iOS Keychain / Android Keystore). It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.',
-  'Lab logos are fetched from openrouter.ai: hosted icons directly, and favicons through its image-proxy, which retrieves them from Google’s t0.gstatic.com faviconV2 service using only a lab’s public homepage URL. No account data or API key is sent to a logo host.',
-  'The app embeds no analytics, no crash reporting, no advertising, and no third-party tracking.',
-  'Your OpenRouter account, usage and billing are governed by OpenRouter’s own terms and privacy policy, not this app’s.',
-].join('\n');
+export function buildDataSummary(ephemeralStorage: boolean): string {
+  return [
+    ephemeralStorage
+      ? 'Your API key is held in memory for this browsing session only — the web build has no secure store. It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.'
+      : 'Your API key is stored in this device’s secure keystore (iOS Keychain / Android Keystore). It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.',
+    'The key’s label, type and account id are stored in this app’s storage on this device; your theme and marketplace-visibility choices are stored alongside them. The public model catalog and provider logos are cached on this device — no account data.',
+    'With a Management key the app reads your balance, usage and activity; with a regular key it reads only that key’s usage and limits, plus the public catalog.',
+    'Lab logos are fetched from openrouter.ai: hosted icons directly, favicons through its image-proxy (which retrieves them from Google’s t0.gstatic.com faviconV2 service using only a lab’s public homepage URL), and public https lab/provider icon URLs from OpenRouter’s provider list through the same proxy. Only public https icon URLs are proxied — literal-IP, localhost and private-network targets are rejected by the app before fetching. No account data or API key is sent to a logo host.',
+    'The app embeds no analytics, no crash reporting, no advertising, and no third-party tracking.',
+    'Your OpenRouter account, usage and billing are governed by OpenRouter’s own terms and privacy policy, not this app’s.',
+  ].join('\n');
+}
+
+export const DATA_SUMMARY = buildDataSummary(Platform.OS === 'web');

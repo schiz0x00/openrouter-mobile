@@ -98,10 +98,11 @@ information about you:
 | `X-OpenRouter-Title` | `OpenRouter Mobile` | The app's display name. |
 
 One further header is conditional, never constant: if — and only if — you turn on the
-marketplace-visibility toggle in Settings, account requests also send
-`X-OpenRouter-App-Visibility: hidden`, which keeps a newly created app unlisted in
-OpenRouter's marketplace. The connect/verify probe is the one account request that
-sends neither attribution header: it carries only `Accept` and `Authorization`.
+marketplace-visibility toggle in Settings, account requests and public API requests
+alike also send `X-OpenRouter-App-Visibility: hidden`, which keeps a newly created app
+unlisted in OpenRouter's marketplace. The connect/verify probe sends the same two
+attribution headers — and the same conditional visibility header when the toggle is on —
+alongside `Accept` and `Authorization`.
 
 Nothing else about you is transmitted. The app does not send your device model, your
 IP-derived location, your contacts, or any identifier of its own. Your OpenRouter
@@ -119,13 +120,14 @@ device, and the developer is not a party to that exchange.
 
 ## 4. What the app stores on your device
 
-All local, and all account-derived items stay in the first three rows:
+All local. Account-derived items are the first two rows; the preferences below them are yours, not account data:
 
 | What | Where | Notes |
 | --- | --- | --- |
 | Your OpenRouter API key | iOS Keychain / Android Keystore, via the system secure store | The only secret. Marked *this device only*, so it is readable only while your device is unlocked and is not carried over by a backup to another device. |
 | A redacted key label, key type, and your OpenRouter account id | On-device app storage (`AsyncStorage`) | For example `sk-or-v1-au7…890`, whether it is a regular or a Management key, and the account id OpenRouter reports. No secret material. This is the account identifier the app's store listing declares. |
-| Your light / dark / system theme choice | On-device app storage (`AsyncStorage`) | Not account data, and not declared. |
+| Your light / dark / system theme choice | On-device app storage (`AsyncStorage`, key `or.theme.v1`) | Not account data, and not declared. |
+| Your marketplace-visibility choice (whether newly created apps are hidden from OpenRouter's marketplace) | On-device app storage (`AsyncStorage`, key `or.appVisibility.v1`, storing the literal `hidden` when on) | Not account data. This is the one preference that is ever transmitted: when on, account and public API requests send `X-OpenRouter-App-Visibility: hidden` (see section 3). It is not declared as collected data because the value itself never identifies you, and no third party receives it. |
 | The public model catalog and provider-icon list | On-device app files, plus the image cache for lab logos | Credential-free public data (`GET /api/v1/models` needs no key), kept so the catalog opens instantly on the next launch. Nothing account-derived is written there, and the in-app wipe removes it. |
 
 Account figures you see — balance, spend, activity — are **not** stored to disk. They
@@ -158,14 +160,19 @@ no user data is sent to it.
 
 **Delete everything the app holds on this device (recommended):**
 Open the app, go to **Settings → Privacy → Delete all local data**, and confirm. This is
-the complete wipe. It removes the key from your device's keychain, removes the stored
-key label and account id, clears every cached account figure from memory, resets your
-theme preference, and then tells you exactly what it removed. If any part of that fails,
-the app says so rather than reporting a clean sweep.
+the complete wipe. It removes the key from your device's keychain and any copies of the
+key on the clipboard, removes the stored key label, key type and account id, clears
+every cached account figure from memory, resets your theme preference and your
+marketplace-visibility preference, removes the credential-free public catalog files held
+on disk and the lab-logo disk cache (expo-image), and then tells you exactly what it
+removed. If any part of that fails, the app says so rather than reporting a clean sweep.
 
 **Delete just the key from this app:**
-**Settings → Disconnect** does the same thing to the key and the cached account data,
-but leaves your theme preference alone.
+**Settings → Disconnect** removes the key from your device's keychain, the stored key
+label and account id, anything copied from the clipboard, and every cached account
+figure from memory, and resets your marketplace-visibility preference to off — but it
+is not the complete wipe. It leaves your theme preference and the public caches
+described below in place.
 
 **Revoke the key entirely:**
 Neither of the above cancels the key at OpenRouter. To make it genuinely dead, delete
@@ -175,10 +182,17 @@ or revoke it at <https://openrouter.ai/settings/keys>.
 That is an OpenRouter action, not an app action. See
 <https://openrouter.ai/settings>.
 
-**What stays behind:** after Disconnect, the only thing left on the device is your theme
-preference (light / dark / system). It is not account data, it is not linked to you, and
-you can change or clear it at any time in **Settings → Appearance**. The full wipe in
-Settings → Privacy resets it too.
+**What stays behind after Disconnect:** two things, none of them the key or any
+account figure. (1) Your theme preference (light / dark / system), changeable at any time
+in **Settings → Appearance**. (2) The credential-free
+public catalog files and lab-logo image cache (see section 4): public model/provider data
+and logos only, kept so the catalog opens instantly, with nothing account-derived in
+them. None of these is account data and none is linked to you. Your
+marketplace-visibility preference (`or.appVisibility.v1`) does not stay behind:
+Disconnect resets it to off, so a hidden choice made under one account is not inherited
+by the next account you connect on this device. The full wipe in
+Settings → Privacy removes both of the items above as well as the key, and resets
+your theme and marketplace-visibility preferences.
 
 **On iOS specifically:** the Keychain can survive deleting and reinstalling the app
 under the same bundle identifier, because the keychain entry belongs to the bundle

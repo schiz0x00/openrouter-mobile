@@ -53,11 +53,15 @@ that fails validation. The key is held in the iOS Keychain / Android Keystore, m
 *this device only*, and is never written to app storage, a log line, or a URL.
 
 Because the app is fully browsable and useful **without** any credential, this is the
-"let people use it without a login" case in 5.1.1(v): the public model catalog and every
-model's per-provider endpoint list, pricing and uptime are readable with no key
-connected. Those are the two unauthenticated surfaces the app actually renders. The
-`/providers` and `/endpoints/zdr` routes exist as typed wrappers in `lib/api/openrouter.ts`
-and are called by no screen, so they are not part of what a reviewer can see.
+"let people use it without a login" case in 5.1.1(v): the public model catalog, every
+model's per-provider endpoint list, pricing and uptime, and the provider/lab logo icons
+rendered in Models are all readable with no key connected. Those are the three
+unauthenticated surfaces the app actually renders. `GET /providers` is called by the
+BYOK screen (a Management-gated screen, under `lib/api/openrouter.ts`'s
+`fetchProviders`), so its data is only fetched and shown in that gated context; the
+provider-icon list it also feeds is what renders unauthenticated in Models.
+`GET /endpoints/zdr` exists as a typed-but-uncalled wrapper (`fetchZdrEndpoints`) and is
+not part of what a reviewer can see.
 
 ### 2.2 How to test the app without spending the developer's money
 
@@ -101,7 +105,9 @@ Endpoint-level detail, in case App Review needs it:
 | Endpoint | Regular | Management |
 | --- | --- | --- |
 | `GET /models`, `GET /models/{id}/endpoints` | Works (unauthenticated) — **both rendered by the app** | Works (unauthenticated) |
-| `GET /providers`, `GET /endpoints/zdr` | Works (unauthenticated) — **typed in the client, called by no screen** | Same |
+| `GET /api/frontend/v1/all-providers` (provider icons) | Works (unauthenticated) — **rendered by the app** (lab/provider logos in Models and model detail, with no key) | Works (unauthenticated) |
+| `GET /providers` | Works (unauthenticated) at the API level, but the app only calls it from the Management-gated BYOK screen | Same; rendered there |
+| `GET /endpoints/zdr` | Works (unauthenticated) — **typed in the client, called by no screen** | Same |
 | `GET /key` | Yes — own usage and limits | Yes |
 | `GET /generation`, `GET /generation/content` | Yes | Yes |
 | `GET /credits` | **403** — this is the single most important constraint | Yes |
@@ -172,8 +178,9 @@ Two in-app mechanisms exist, and the first is the one to point a reviewer at.
 
 **Settings → Privacy → Delete all local data** is the complete wipe. It removes the key
 from the Keychain / Keystore, removes every `or.*` app-storage key, clears the in-memory
-query and mutation caches holding every account-derived figure, resets the theme
-preference, and then reports exactly what it removed and what it could not. A partial
+query and mutation caches holding every account-derived figure, resets the theme and
+marketplace-visibility preferences, clears the on-disk public model catalog and logo
+caches, and then reports exactly what it removed and what it could not. A partial
 failure is reported as a failure, with the specific surface named — the app does not
 report a clean sweep it did not achieve. The section also states, above the confirmation
 and below it, that it cannot delete the OpenRouter account or the key itself, and links
@@ -181,15 +188,21 @@ to `https://openrouter.ai/settings/keys` to do that.
 
 **Settings → Disconnect** is the narrower control. It removes the key from the Keychain /
 Keystore, removes the stored key profile, and clears the in-memory query cache. It is a
-dedicated section on the Settings screen that renders whether or not a key is connected
-(the button is disabled until one is), sits above the PRIVACY section, and is labelled
-with an explicit warning that it removes the key **from this device** and does not revoke
-it at OpenRouter.
+dedicated section on the Settings screen that is shown whenever a key is connected (with
+no key connected there is nothing to disconnect, so the section does not render), sits
+above the PRIVACY section, and is labelled with an explicit warning that it removes the
+key **from this device** and does not revoke it at OpenRouter. **Delete all local data**
+below it is always available, connected or not, and does the wider wipe.
 
-The only thing that survives a Disconnect is the light/dark/system theme preference, which
-is not account data, is not linked to the user, and is changeable in Settings → Appearance.
-The full wipe resets it. On iOS, the app states in both sections that the Keychain survives
-reinstall under the same bundle id, so "delete the app" is not a revoke.
+What survives a Disconnect is the light/dark/system theme preference, the
+marketplace-visibility preference (`or.appVisibility.v1`), and the credential-free public
+caches — the on-disk public model catalog and the cached lab/provider logo images. None of
+that is account data: the theme and visibility preferences are not linked to the user and
+are changeable in Settings, and the catalog/logo caches hold only public, unauthenticated
+content. The full wipe removes all of them: it resets the theme **and** visibility
+preferences, removes every `or.*` key, and clears the catalog and logo caches. On iOS, the
+app states in both sections that the Keychain survives reinstall under the same bundle id,
+so "delete the app" is not a revoke.
 
 ---
 
@@ -209,7 +222,8 @@ reinstall under the same bundle id, so "delete the app" is not a revoke.
   The connect/verify probe sends no attribution headers at all (only `Accept` and
   `Authorization`).
 - The app logs nothing: there is no log statement anywhere in it, and ESLint's `no-console`
-  rule is an error-grade guard on the whole of `src/`.
+  rule is an error in app code (`warn`/`error` calls allowed; the rule is off only in
+  scripts and tests).
 - `ITSAppUsesNonExemptEncryption` is set to `false` in the app config: the app uses only
   standard HTTPS and OS cryptography and declares no custom encryption, so no export
   compliance document is required.
@@ -435,8 +449,9 @@ a connected key that was already deleted from the device.
 > and favicons through its image-proxy from Google's t0.gstatic.com faviconV2) with no
 > key or account data sent.
 >
-> The app is fully usable with no credential at all — the public model catalog, and each
-> model's per-provider endpoints, pricing and uptime, all work unauthenticated. To
+> The app is fully usable with no credential at all — the public model catalog (including
+> the provider/lab logo icons shown in Models), and each model's per-provider endpoints,
+> pricing and uptime, all work unauthenticated. To
 > exercise the account features, a reviewer should create a free OpenRouter account and
 > paste their own key into the Connect screen: regular key at
 > https://openrouter.ai/settings/keys, Management key at
@@ -472,17 +487,21 @@ a connected key that was already deleted from the device.
 > account data leaving the device is that key, plus two fixed attribution headers
 > (HTTP-Referer, X-OpenRouter-Title) sent to openrouter.ai, and — only when the user
 > enables it in Settings — X-OpenRouter-App-Visibility: hidden; logo requests send
-> only a lab's public homepage URL to its image-proxy.
+> only a lab's public logo/favicon URL (https only) to its image-proxy.
 > Account figures are held in memory only and are never written to disk (only the public
 > model catalog and provider icons are persisted). The
 > app ships a valid PrivacyInfo.xcprivacy. Full policy: <PRIVACY_POLICY_URL>
 >
 > ACCOUNT DELETION / DATA REMOVAL: Settings > Privacy > Delete all local data is the
 > complete in-app wipe. It removes the stored key from the keychain, removes the stored key
-> profile, clears every cached account response from memory, resets the theme preference,
-> and then reports exactly what it removed and what it could not — a partial failure is
-> reported as a failure. Settings > Disconnect is the narrower control and does the same for
-> the key and the cache. Both are present whether or not a key is connected. Both state
+> profile, clears every cached account response from memory, resets the theme and
+> marketplace-visibility preferences, and clears the credential-free public model catalog
+> and logo caches, and then reports exactly what it removed and what it could not — a
+> partial failure is reported as a failure. Settings > Disconnect is the narrower control
+> and does the same for the key and the cache, but leaves the theme preference, the
+> marketplace-visibility preference (`or.appVisibility.v1`), and the public catalog/logo
+> caches in place; it is shown whenever a key is connected, while Delete all local data is
+> always available. Both state
 > that this removes the key from the device but does not revoke it at OpenRouter, link to
 > https://openrouter.ai/settings/keys to do that, and note that on iOS the Keychain
 > survives reinstall under the same bundle id. The app does not create accounts, so the

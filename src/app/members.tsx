@@ -28,6 +28,12 @@
  *     When the page held is short of that total the header says so and labels
  *     its counts as counts of those shown; when the route reports no total
  *     (`null`) the screen never asserts one.
+ *   - **Search is pinned, like Models/Keys.** The search field lives above
+ *     the list, not in its scrolling header, so it stays reachable however
+ *     deep the reader has scrolled a large roster; a settled search returns
+ *     the list to its top and announces how many loaded members match. The
+ *     stats tiles follow the filter while a search is applied, so the header
+ *     never asserts unfiltered totals over a filtered list.
  *
  * The roster is a virtualized `FlatList` under `Screen scroll={false}` (the
  * Models/Keys precedent): a large organization roster is hundreds of rows,
@@ -37,8 +43,16 @@
  * single-role roster stays one flat list with no heading over itself.
  */
 
-import { Stack, useRouter } from 'expo-router';
-import React, { useCallback, useDeferredValue, useMemo, useState } from 'react';
+import { Stack, useIsFocused, useRouter } from 'expo-router';
+import React, {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { FlatList, RefreshControl, StyleSheet, View, type ListRenderItem } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
@@ -49,6 +63,7 @@ import {
   Button,
   EmptyState,
   ErrorState,
+  announce,
   isOfflinePending,
   ListRow,
   Notice,
@@ -60,12 +75,15 @@ import {
   Surface,
   Text,
   TextField,
+  useScreenInsets,
 } from '../components/ui';
+import { NO_KEY_HEADLINES } from '../components/ui/States';
 import { ApiError, toApiError } from '../lib/api/errors';
 import type { OrganizationMember } from '../lib/api/schemas';
 import { formatInteger } from '../lib/format/numbers';
 import { useOrganizationMembers } from '../hooks/queries';
 import { fetchOrganizationMembers } from '../lib/api/openrouter';
+import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
 import { useIsOnline } from '../hooks/useTabWarm';
 import {
   useCan,
@@ -86,6 +104,12 @@ const UNNAMED = 'Member';
 const NO_EMAIL = 'Email not reported';
 /** A member the API returned with no role on the record. */
 const NO_ROLE = 'Role not reported';
+
+/** Pause after the last keystroke before the result count is announced. */
+const ANNOUNCE_DEBOUNCE_MS = 500;
+
+/** Stable navigation options: one object identity for every render. */
+const MEMBERS_SCREEN_OPTIONS = { title: 'Members' } as const;
 
 /**
  * `first_name` and `last_name` are both nullable and are null more often than
@@ -121,6 +145,111 @@ function memberEmail(member: OrganizationMember): string {
 function roleLabel(role: string): string {
   return role.charAt(0).toUpperCase() + role.slice(1);
 }
+
+/* ------------------------------------------------------- member identity -- */
+
+/**
+ * The index-free identity used to recognise the *same* member across pages.
+ *
+ * With an API id that is the whole story. Without one, the identity is
+ * `name:email:role` — role included, because the same name + email with two
+ * different roles are two members the old email:name scheme collapsed into
+ * one (the second never rendered, and a whole page of them read as an
+ * exhausted roster). The schema has no `name` field (first/last only), so
+ * the display name from `memberName` is the name this identity uses; the
+ * phantom `member.name` the old positional keys read is gone.
+ *
+ * Exact duplicates (same name, email and role, no id) are indistinguishable
+ * in the data, so this key alone cannot tell two of them apart — callers
+ * count occurrences per identity (see `mergeMemberPages`) and use that
+ * counter only for React-key uniqueness, never to invent a distinction.
+ */
+export function memberIdentityKey(member: OrganizationMember): string {
+  if (member.id) return `id:${member.id}`;
+  const email = member.email?.trim().toLowerCase() ?? '';
+  const role = member.role?.trim().toLowerCase() ?? '';
+  return `${memberName(member).toLowerCase()}:${email}:${role}`;
+}
+
+function countIdentities(members: OrganizationMember[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const member of members) {
+    const key = memberIdentityKey(member);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * Page 1 plus any load-more extras, deduped across the join.
+ *
+ * Ids dedupe outright, including duplicates *within* page 1 (which used to
+ * render as duplicate FlatList keys). Id-less rows dedupe by occurrence:
+ * the n-th extra with a given identity is a new member only once page 1's
+ * occurrences of that identity are accounted for. That is what stops a
+ * refetch that promotes a page-2 id-less member into page 1 from rendering
+ * them twice (the old index-based key never matched across pages), while
+ * still keeping genuinely distinct rows that merely share an identity —
+ * including the all-null rows the old scheme collapsed into one.
+ */
+export function mergeMemberPages(
+  page: OrganizationMember[],
+  extras: OrganizationMember[]
+): OrganizationMember[] {
+  const seenIds = new Set<string>();
+  const pageCounts = new Map<string, number>();
+  const rows: OrganizationMember[] = [];
+  for (const member of page) {
+    if (member.id) {
+      if (seenIds.has(member.id)) continue;
+      seenIds.add(member.id);
+    }
+    const key = memberIdentityKey(member);
+    pageCounts.set(key, (pageCounts.get(key) ?? 0) + 1);
+    rows.push(member);
+  }
+
+  const extraCounts = new Map<string, number>();
+  for (const member of extras) {
+    if (member.id) {
+      if (seenIds.has(member.id)) continue;
+      seenIds.add(member.id);
+    }
+    const key = memberIdentityKey(member);
+    const occurrence = extraCounts.get(key) ?? 0;
+    extraCounts.set(key, occurrence + 1);
+    if (occurrence < (pageCounts.get(key) ?? 0)) continue;
+    rows.push(member);
+  }
+  return rows;
+}
+
+/**
+ * The incoming page rows that are not already held, by the same identity +
+ * occurrence rule as `mergeMemberPages`: a second id-less row sharing an
+ * identity already held once is fresh, a first copy of it is not.
+ */
+export function freshMembersAfter(
+  known: OrganizationMember[],
+  incoming: OrganizationMember[]
+): OrganizationMember[] {
+  const knownCounts = countIdentities(known);
+  const seenIds = new Set(known.flatMap((member) => (member.id ? [member.id] : [])));
+  const incomingCounts = new Map<string, number>();
+  return incoming.filter((member) => {
+    if (member.id) {
+      if (seenIds.has(member.id)) return false;
+      seenIds.add(member.id);
+      return true;
+    }
+    const key = memberIdentityKey(member);
+    const occurrence = incomingCounts.get(key) ?? 0;
+    incomingCounts.set(key, occurrence + 1);
+    return occurrence >= (knownCounts.get(key) ?? 0);
+  });
+}
+
+/* -------------------------------------------------------------- grouping -- */
 
 interface RoleGroup {
   /** Empty string for a member the API reported no role for. */
@@ -168,6 +297,10 @@ type RosterItem =
 
 function buildRosterItems(groups: RoleGroup[], grouped: boolean): RosterItem[] {
   const items: RosterItem[] = [];
+  // Occurrence counter per identity: id-less duplicates get unique React
+  // keys (`identity#n`) without the counter ever pretending to distinguish
+  // them as members — `mergeMemberPages` already decided which rows render.
+  const occurrences = new Map<string, number>();
   for (const group of groups) {
     const groupKey = group.key || 'unreported';
     if (grouped) {
@@ -178,50 +311,73 @@ function buildRosterItems(groups: RoleGroup[], grouped: boolean): RosterItem[] {
         count: group.members.length,
       });
     }
-    group.members.forEach((member, index) => {
+    for (const member of group.members) {
+      const identity = memberIdentityKey(member);
+      const occurrence = occurrences.get(identity) ?? 0;
+      occurrences.set(identity, occurrence + 1);
       items.push({
         type: 'member',
-        // The API id when there is one; group + position otherwise, so two
-        // nameless, id-less rows can never collide on a key.
-        key: member.id ?? `member-${groupKey}-${index}`,
+        key: member.id ?? `${identity}#${occurrence}`,
         member,
       });
-    });
+    }
   }
   return items;
 }
 
 /* ------------------------------------------------------------------ row -- */
 
-function MemberRow({ member }: { member: OrganizationMember }) {
+const MemberRow = memo(function MemberRow({ member }: { member: OrganizationMember }) {
+  const theme = useTheme();
   const name = memberName(member);
   const role = member.role?.trim();
+  const email = memberEmail(member);
+  const roleText = role ? roleLabel(role) : NO_ROLE;
 
   return (
     <ListRow
       title={name}
-      subtitle={memberEmail(member)}
-      value={role ? roleLabel(role) : NO_ROLE}
+      subtitle={email}
+      // Two lines, so "Role not reported" wraps instead of ellipsizing to
+      // "Role not re…" at large Dynamic Type sizes.
+      value={roleText}
+      valueLines={2}
       valueTone={role ? 'secondary' : 'tertiary'}
-      leading={<Avatar label={name} />}
+      // One composed stop for the whole row: without a label `ListRow`
+      // returns its body bare and every text becomes its own screen-reader
+      // stop — three stops per person over a roster of hundreds.
+      accessibilityLabel={`${name}, ${email}, ${roleText}`}
+      leading={
+        <Avatar
+          label={name}
+          style={{ borderWidth: theme.hairline, borderColor: theme.colors.borderStrong }}
+        />
+      }
     />
   );
-}
+});
 
 function ItemSeparator() {
   return <View style={styles.separator} />;
 }
+
+// Module-level and identity-stable, like the workspaces/guardrails lists:
+// inline props recreated per render defeat cell bailouts on every keystroke.
+const rosterKeyExtractor = (item: RosterItem) => item.key;
 
 const renderRosterItem: ListRenderItem<RosterItem> = ({ item }) => {
   if (item.type === 'header') {
     return (
       <SectionHeader
         title={item.label}
-        action={
-          <Text variant="micro" tone="tertiary" tabular>
-            {formatInteger(item.count)}
-          </Text>
-        }
+        // The count rides as the header's scope token, so it is announced as
+        // part of the heading ("Admin, 2") instead of a bare "2" stop.
+        scope={formatInteger(item.count)}
+        // Proximity fix: separator (8) + this top margin (12) = 20 above the
+        // header, against its 8 bottom margin + separator (8) = 16 below —
+        // the header now attaches to the group that follows it, not the one
+        // scrolled past.
+        style={styles.roleHeader}
       />
     );
   }
@@ -249,44 +405,83 @@ export default function MembersScreen() {
 function MembersScreenInner() {
   const theme = useTheme();
   const router = useRouter();
+  const isFocused = useIsFocused();
+  // Single-entry Connect: the first press arms the ref, further presses are
+  // dropped until the screen regains focus (the user came back from /connect,
+  // so a press now is a fresh intent). Resetting on the focus *transition*
+  // rather than a fixed timestamp means a legitimately fast round-trip —
+  // push, back, press again — is never blocked (the ManagementGate pattern).
+  const connectPushedRef = useRef(false);
+  const wasFocusedRef = useRef(isFocused);
+  useEffect(() => {
+    if (isFocused && !wasFocusedRef.current) {
+      connectPushedRef.current = false;
+    }
+    wasFocusedRef.current = isFocused;
+  }, [isFocused]);
+  const handleConnectKey = useCallback(() => {
+    if (connectPushedRef.current) return;
+    connectPushedRef.current = true;
+    router.push({ pathname: '/connect', params: { intent: 'management' } });
+  }, [router]);
+  const screenInsets = useScreenInsets();
+  // Members is a stack route, so `Screen` spends no top inset of its own and
+  // this is 0; the formula mirrors Models/Keys so a chrome change cannot
+  // strand the pinned block under the status bar.
+  const pinnedTopPadding = Math.max(0, screenInsets.edgeTop - screenInsets.top);
 
   const connected = useIsConnected();
   const canReadMembers = useCan('organization.members');
   const tier = useCredentialTier();
   const query = useOrganizationMembers(tier, canReadMembers);
   const online = useIsOnline();
-  const [search, setSearch] = useState('');
 
+  const credentialPending = useCredentialPending();
+  const credentialStatus = useCredentialStore((s) => s.status);
+  const credentialError = useCredentialStore((s) => s.error);
+  const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
+  const verifyCredential = useCredentialStore((s) => s.verify);
+
+  const [search, setSearch] = useState('');
   const [extraMembers, setExtraMembers] = useState<OrganizationMember[]>([]);
   const [fetchedTotal, setFetchedTotal] = useState<number | null>(null);
   const [loadMoreExhausted, setLoadMoreExhausted] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<ApiError | null>(null);
-  const members = useMemo<OrganizationMember[]>(() => {
-    const page = query.data ?? [];
-    const keyOf = (m: OrganizationMember, i: number) =>
-      m.id ?? `${m.email ?? ''}:${m.name ?? ''}:${i}`;
-    const seen = new Set(page.map((m, i) => keyOf(m, i)));
-    return [...page, ...extraMembers.filter((m, i) => !seen.has(keyOf(m, page.length + i)))];
-  }, [query.data, extraMembers]);
+  // Raw rows fetched through load-more (duplicates counted): the next offset.
+  // The deduped shown length drifts whenever page 1 refetches under us.
+  const [fetchedOffset, setFetchedOffset] = useState<number | null>(null);
+  const loadMoreGenRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const members = useMemo<OrganizationMember[]>(
+    () => mergeMemberPages(query.data ?? [], extraMembers),
+    [query.data, extraMembers]
+  );
   // The server-reported roster total, or `null` when the route did not report
   // one. `null` is not zero and not the page length: it means "no total was
   // reported", so no copy on this screen may assert a total from it.
-  const totalCount: number | null =
-    fetchedTotal !== null
-      ? Math.max(fetchedTotal, query.totalCount ?? 0)
-      : (query.totalCount ?? null);
+  // The freshest page-1 total wins when the route reports one; keeping a
+  // `Math.max` with an older load-more total invented a phantom shortfall
+  // after the server total shrank.
+  const totalCount: number | null = query.totalCount ?? fetchedTotal;
 
   const deferredSearch = useDeferredValue(search);
   const needle = deferredSearch.trim().toLowerCase();
-  // Parallel haystack by position (ids are nullable, so never keyed by id).
+  const filtering = needle.length > 0;
+  // Search haystacks are built lazily: only while a search is actually
+  // entered (keyed on the boolean, not the needle string, so each keystroke
+  // does not rebuild them), keyed to the current `members` identity by the
+  // memo, and released again when the search clears instead of being held
+  // for the screen's lifetime over a roster nobody is searching.
   const indexedMembers = useMemo(
     () =>
-      members.map((member) => ({
-        member,
-        haystack: `${memberName(member).toLowerCase()}\n${member.email?.trim().toLowerCase() ?? ''}`,
-      })),
-    [members]
+      filtering
+        ? members.map((member) => ({
+            member,
+            haystack: `${memberName(member).toLowerCase()}\n${member.email?.trim().toLowerCase() ?? ''}`,
+          }))
+        : [],
+    [filtering, members]
   );
   const visibleMembers = useMemo(
     () =>
@@ -298,15 +493,6 @@ function MembersScreenInner() {
   const groups = useMemo(() => groupByRole(visibleMembers), [visibleMembers]);
   const grouped = groups.length > 1;
   const rosterItems = useMemo(() => buildRosterItems(groups, grouped), [groups, grouped]);
-
-  // "Three members, one of whom has no role on the record" is a different
-  // fact from "three members, all the same role", so the unreported ones are
-  // counted rather than dropped.
-  const rolesReported = useMemo(
-    () => members.filter((member) => Boolean(member.role?.trim())).length,
-    [members]
-  );
-  const rolesMissing = members.length - rolesReported;
 
   /**
    * The personal-account case, in both of its shapes: a successful response
@@ -329,54 +515,444 @@ function MembersScreenInner() {
     totalCount !== null && totalCount > members.length ? totalCount - members.length : 0;
   const hasShortfall = shortfall > 0;
 
-  const membersStatLabel = hasShortfall ? 'Members shown' : 'Members';
-  const membersStatDetail =
-    hasShortfall && totalCount !== null
+  // While a search is applied the stats tiles count the *matches*, not the
+  // loaded roster — asserting unfiltered totals over a filtered list read
+  // exactly like a broken filter. The match line under the pinned search
+  // (and its debounced announcement) states the same figures in words:
+  // "3 of 47 members match", qualified to the loaded pages when the roster
+  // is short of the reported total.
+  const statsSource = filtering ? visibleMembers : members;
+  const statsRolesReported = useMemo(
+    () => statsSource.filter((member) => Boolean(member.role?.trim())).length,
+    [statsSource]
+  );
+  const statsRolesMissing = statsSource.length - statsRolesReported;
+
+  const matchLine = filtering
+    ? `${formatInteger(visibleMembers.length)} of ${formatInteger(members.length)} member${
+        members.length === 1 ? '' : 's'
+      } ${visibleMembers.length === 1 ? 'matches' : 'match'}${
+        hasShortfall ? ' among those shown' : ''
+      }`
+    : null;
+  const zeroMatch = filtering && visibleMembers.length === 0;
+
+  const membersStatLabel = filtering ? 'Matches' : hasShortfall ? 'Members shown' : 'Members';
+  const membersStatValue = formatInteger(statsSource.length);
+  const membersStatDetail = filtering
+    ? hasShortfall && totalCount !== null
+      ? `of ${formatInteger(members.length)} loaded · ${formatInteger(totalCount)} total`
+      : `of ${formatInteger(members.length)} loaded`
+    : hasShortfall && totalCount !== null
       ? `of ${formatInteger(totalCount)} total`
       : 'In the response OpenRouter returned';
-  const roleStatDetail = hasShortfall
-    ? rolesReported === members.length
-      ? 'Every member shown carries one'
-      : `${formatInteger(rolesMissing)} with no role on the record · of those shown`
-    : rolesReported === members.length
-      ? 'Every member carries one'
-      : `${formatInteger(rolesMissing)} with no role on the record`;
+  const roleStatValue = formatInteger(statsRolesReported);
+  const roleStatDetail = filtering
+    ? statsSource.length === 0
+      ? 'No matching members'
+      : statsRolesReported === statsSource.length
+        ? 'Every matching member carries one'
+        : `${formatInteger(statsRolesMissing)} with no role on the record · of those matching`
+    : hasShortfall
+      ? statsRolesReported === statsSource.length
+        ? 'Every member shown carries one'
+        : `${formatInteger(statsRolesMissing)} with no role on the record · of those shown`
+      : statsRolesReported === statsSource.length
+        ? 'Every member carries one'
+        : `${formatInteger(statsRolesMissing)} with no role on the record`;
+
+  // Stable primitives for the memoized list slots below (the workspaces
+  // precedent): the whole query object is a fresh identity every render, and
+  // depending on it would rebuild the header/footer/empty elements — and
+  // re-render the list — on every keystroke, fetch toggle and online flap.
+  const queryIsPending = query.isPending;
+  const queryIsFetching = query.isFetching;
+  const queryIsRefetching = query.isRefetching;
+  const queryHasData = query.data !== undefined;
+  const queryFetchStatus = query.fetchStatus;
+  const queryDataUpdatedAt = query.dataUpdatedAt;
+  const refetchQuery = query.refetch;
+  const freshnessError = apiError && members.length > 0 ? apiError : null;
+  // A refresh attempted while offline/paused produces no `apiError` — the
+  // request never ran — so retained-data states must key off the paused
+  // fetch status (or being offline) directly, as the personal-account
+  // empty state does below.
+  const isPausedOfflineRefresh = queryHasData && (queryFetchStatus === 'paused' || !online);
 
   const refreshMembers = useCallback(() => {
+    loadMoreGenRef.current += 1;
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
     setExtraMembers([]);
     setFetchedTotal(null);
+    setFetchedOffset(null);
     setLoadMoreExhausted(false);
     setLoadMoreError(null);
-    void query.refetch();
-  }, [query]);
+    void refetchQuery();
+  }, [refetchQuery]);
 
   const loadMoreMembers = useCallback(async () => {
-    if (loadingMore) return;
+    if (loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
     const epochAtCall = useCredentialStore.getState().epoch;
+    // Capture the wipe generation too: this is a direct fetch outside React
+    // Query, so `clearAllLocalData`'s `cancelQueries` cannot reach it. The
+    // epoch check alone only covers a swap whose keychain delete succeeded;
+    // a wipe landing mid-flight must also discard the late page instead of
+    // writing rows back into the just-cleared screen state.
+    const wipeGenerationAtCall = currentWipeGeneration();
+    const generation = loadMoreGenRef.current;
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
-      const page = await fetchOrganizationMembers({ offset: members.length, limit: 100 });
-      if (useCredentialStore.getState().epoch !== epochAtCall) return;
+      const offset = fetchedOffset ?? query.data?.length ?? members.length;
+      const page = await fetchOrganizationMembers({ offset, limit: 100 });
+      // A pull-refresh (or epoch swap) during this fetch owns the list now:
+      // appending its mixed-generation page would resurrect deleted rows and
+      // skip inserted ones. Only the epoch was checked before.
+      if (
+        useCredentialStore.getState().epoch !== epochAtCall ||
+        generation !== loadMoreGenRef.current ||
+        !isWipeGenerationCurrent(wipeGenerationAtCall)
+      ) {
+        return;
+      }
+      const rows = page.data ?? [];
       if (page.totalCount != null) setFetchedTotal(page.totalCount);
-      const known = new Set(members.map((m) => m.id ?? `${m.email ?? ''}:${m.name ?? ''}`));
-      const fresh = page.data.filter((m) => !known.has(m.id ?? `${m.email ?? ''}:${m.name ?? ''}`));
-      if (fresh.length === 0) setLoadMoreExhausted(true);
-      else setExtraMembers((current) => [...current, ...fresh]);
+      const nextOffset = offset + rows.length;
+      setFetchedOffset(nextOffset);
+      // Exhausted only on an empty page or when the raw cursor covers the
+      // total. A duplicate-only page advances the cursor; it is not terminal.
+      if (rows.length === 0) {
+        setLoadMoreExhausted(true);
+      } else {
+        const fresh = freshMembersAfter(members, page.data);
+        if (fresh.length > 0) setExtraMembers((current) => [...current, ...fresh]);
+        if (page.totalCount != null && nextOffset >= page.totalCount) setLoadMoreExhausted(true);
+      }
     } catch (error) {
-      if (useCredentialStore.getState().epoch !== epochAtCall) return;
-      setLoadMoreError(toApiError(error));
+      if (
+        useCredentialStore.getState().epoch !== epochAtCall ||
+        generation !== loadMoreGenRef.current ||
+        !isWipeGenerationCurrent(wipeGenerationAtCall)
+      ) {
+        return;
+      }
+      const loadError = toApiError(error);
+      setLoadMoreError(loadError);
+      // A 401 here bypasses the query/mutation cache auth handlers in the
+      // root layout (this fetch never enters the cache), so force a
+      // credential probe: a revoked key must not leave the old roster on
+      // screen presented as connected until some cached query happens to fail.
+      if (loadError.kind === 'unauthorized') void useCredentialStore.getState().verify();
     } finally {
-      setLoadingMore(false);
+      if (generation === loadMoreGenRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
     }
-  }, [loadingMore, members]);
+  }, [fetchedOffset, members, query.data]);
 
-  const credentialPending = useCredentialPending();
-  const credentialStatus = useCredentialStore((s) => s.status);
-  if (!connected && credentialPending) {
+  // Pinned search, settled changes land at the top (Models/Keys precedent):
+  // searching while scrolled deep must not strand the viewport at the bottom
+  // of the shrunken result list. Keyed on the settled deferred term, and
+  // mount does not scroll.
+  const listRef = useRef<FlatList<RosterItem>>(null);
+  const scrollToTop = useCallback(() => {
+    listRef.current?.scrollToOffset({ offset: 0, animated: false });
+  }, []);
+  const clearSearch = useCallback(() => {
+    setSearch('');
+    scrollToTop();
+  }, [scrollToTop]);
+
+  const previousNeedleRef = useRef(needle);
+  useEffect(() => {
+    if (needle === previousNeedleRef.current) return;
+    previousNeedleRef.current = needle;
+    scrollToTop();
+  }, [needle, scrollToTop]);
+
+  // Announce the settled match count (Models precedent): the visible count
+  // line updates silently while typing and `accessibilityLiveRegion` never
+  // speaks on iOS, so after a typing pause the count is announced outright —
+  // including the zero-match case, whose empty state otherwise appears
+  // mid-list unspoken. Only for an applied search, once per distinct line,
+  // re-armed when the filter clears.
+  const lastAnnouncedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!filtering || matchLine === null) {
+      lastAnnouncedRef.current = null;
+      return;
+    }
+    if (lastAnnouncedRef.current === matchLine) return;
+    const timer = setTimeout(() => {
+      lastAnnouncedRef.current = matchLine;
+      announce(matchLine);
+    }, ANNOUNCE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [filtering, matchLine]);
+
+  // The intro earns its place only while there is a roster (or one loading)
+  // to introduce. Over the personal-account empty state it would merely
+  // repeat that state in other words, and over an error it would sit above a
+  // failure it cannot explain.
+  const showIntro = queryIsPending || members.length > 0;
+  const showHeaderStats = members.length > 0;
+  const showSearch = members.length > 0;
+
+  const listHeader = useMemo(
+    () => (
+      <View style={styles.header}>
+        {showIntro ? (
+          <Text variant="callout" tone="secondary">
+            The organization that owns this Management key. A personal account has no members — an
+            empty list is normal.
+          </Text>
+        ) : null}
+
+        {showHeaderStats ? (
+          <View style={styles.headerGroup}>
+            <Surface level="base" padding={theme.spacing.lg}>
+              <View style={styles.statRow}>
+                <Stat
+                  label={membersStatLabel}
+                  value={membersStatValue}
+                  detail={membersStatDetail}
+                  detailLines={4}
+                  style={styles.statCell}
+                />
+                <Stat
+                  label="With a role"
+                  value={roleStatValue}
+                  detail={roleStatDetail}
+                  detailLines={4}
+                  style={styles.statCell}
+                />
+              </View>
+
+              <View style={{ marginTop: theme.spacing.lg }}>
+                <FreshnessNote
+                  timestamp={queryDataUpdatedAt || null}
+                  suffix=""
+                  error={freshnessError}
+                />
+              </View>
+            </Surface>
+
+            {hasShortfall && !filtering && totalCount !== null ? (
+              <Notice
+                tone="info"
+                title={`Showing ${formatInteger(members.length)} of ${formatInteger(totalCount)} members`}
+                body={`OpenRouter pages this roster and this screen reads one page per refresh, so ${formatInteger(shortfall)} ${shortfall === 1 ? 'member is' : 'members are'} not listed here. The counts above are of those shown.`}
+              />
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    ),
+    [
+      showIntro,
+      showHeaderStats,
+      theme,
+      membersStatLabel,
+      membersStatValue,
+      membersStatDetail,
+      roleStatValue,
+      roleStatDetail,
+      queryDataUpdatedAt,
+      freshnessError,
+      hasShortfall,
+      filtering,
+      totalCount,
+      members.length,
+      shortfall,
+    ]
+  );
+
+  const listEmpty = useMemo(() => {
+    if (isOfflinePending(queryIsPending, queryFetchStatus, online)) {
+      return (
+        <ErrorState
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={refreshMembers}
+          busy={queryIsFetching}
+        />
+      );
+    }
+    if (queryIsPending) {
+      return <SkeletonList rows={6} />;
+    }
+    if (apiError && !isNotVisible && !queryHasData) {
+      return <ErrorState error={apiError} onRetry={refreshMembers} busy={queryIsFetching} />;
+    }
+    if (isPersonalAccount) {
+      return (
+        <View style={{ gap: theme.spacing.md }}>
+          {isPausedOfflineRefresh ? (
+            <PartialNotice
+              failedCount={1}
+              phrase="You're offline — showing the last member list we loaded. It may be out of date."
+              onRetry={refreshMembers}
+            />
+          ) : queryHasData && apiError && !isNotVisible ? (
+            <PartialNotice
+              failedCount={1}
+              phrase="Couldn't refresh the member list"
+              onRetry={refreshMembers}
+            />
+          ) : null}
+          <EmptyState
+            title="Personal account"
+            body="This account has no organization members. Nothing is broken."
+            action={
+              <Button
+                label="Check again"
+                variant="secondary"
+                loading={queryIsFetching}
+                onPress={refreshMembers}
+              />
+            }
+          />
+        </View>
+      );
+    }
+    if (zeroMatch) {
+      return (
+        <EmptyState
+          compact
+          title={`No members match “${deferredSearch.trim()}”`}
+          body={
+            hasShortfall
+              ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} members shown here. ${formatInteger(shortfall)} more ${shortfall === 1 ? 'is' : 'are'} not loaded yet — load more members to search the rest of the roster.`
+              : 'Search checks the name each member is listed under and their email address.'
+          }
+          action={
+            <View style={styles.emptyActions}>
+              {hasShortfall && !loadMoreExhausted ? (
+                <Button
+                  label="Load more members"
+                  variant="secondary"
+                  loading={loadingMore}
+                  disabled={loadingMore}
+                  onPress={() => void loadMoreMembers()}
+                  accessibilityHint="Fetches the next page of members from OpenRouter"
+                />
+              ) : null}
+              <Button label="Clear search" variant="secondary" onPress={clearSearch} />
+            </View>
+          }
+        />
+      );
+    }
+    return null;
+  }, [
+    queryIsPending,
+    queryFetchStatus,
+    online,
+    queryIsFetching,
+    apiError,
+    isNotVisible,
+    queryHasData,
+    isPersonalAccount,
+    isPausedOfflineRefresh,
+    refreshMembers,
+    theme,
+    zeroMatch,
+    deferredSearch,
+    hasShortfall,
+    members.length,
+    shortfall,
+    loadMoreExhausted,
+    loadingMore,
+    loadMoreMembers,
+    clearSearch,
+  ]);
+
+  const listFooter = useMemo(
+    () =>
+      members.length > 0 ? (
+        <View style={[styles.footer, { gap: theme.spacing.sm }]}>
+          {hasShortfall ? (
+            <View style={{ gap: theme.spacing.sm }}>
+              {loadMoreError ? (
+                <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreMembers()} />
+              ) : null}
+              {!loadMoreExhausted ? (
+                // While a zero-match search is on screen the empty state
+                // itself offers Load more (it is the explanatory surface);
+                // repeating the button in the footer would duplicate it.
+                zeroMatch ? null : (
+                  <Button
+                    label="Load more members"
+                    variant="secondary"
+                    block
+                    loading={loadingMore}
+                    disabled={loadingMore}
+                    onPress={() => void loadMoreMembers()}
+                    accessibilityHint="Fetches the next page of members from OpenRouter"
+                  />
+                )
+              ) : (
+                <Text variant="caption" tone="tertiary">
+                  OpenRouter returned no further members.
+                </Text>
+              )}
+            </View>
+          ) : null}
+          <PrivacyNote />
+        </View>
+      ) : null,
+    [
+      members.length,
+      theme,
+      hasShortfall,
+      loadMoreError,
+      loadMoreExhausted,
+      zeroMatch,
+      loadingMore,
+      loadMoreMembers,
+    ]
+  );
+
+  const refreshControl = useMemo(
+    () => (
+      <RefreshControl
+        refreshing={queryIsRefetching}
+        onRefresh={refreshMembers}
+        // `textTertiary`, never the accent: a brand-bright spinner on a
+        // refresh the user already triggered reads as an error state.
+        tintColor={theme.colors.textTertiary}
+        colors={[theme.colors.accent]}
+        progressBackgroundColor={theme.colors.surfaceElevated}
+      />
+    ),
+    [queryIsRefetching, refreshMembers, theme]
+  );
+
+  // Credential gates. A settled `checking` + retained error (first probe
+  // transport-failed, no persisted profile) is NOT pending — it renders the
+  // retryable error, never a perpetual skeleton. `checking` *with* a profile
+  // (a replacement key being verified over the old one) still has no verdict,
+  // so it keeps the skeleton rather than flashing the definitive
+  // disconnected-headline state; that copy is only for the settled
+  // disconnected/invalid statuses.
+  if (!connected && credentialError && credentialStatus === 'checking') {
     return (
       <Screen testID="members-screen">
-        <Stack.Screen options={{ title: 'Members' }} />
+        <Stack.Screen options={MEMBERS_SCREEN_OPTIONS} />
+        <ErrorState
+          error={credentialError}
+          onRetry={() => void verifyCredential()}
+          busy={credentialVerifying}
+        />
+      </Screen>
+    );
+  }
+  if (!connected && (credentialPending || credentialStatus === 'checking')) {
+    return (
+      <Screen testID="members-screen">
+        <Stack.Screen options={MEMBERS_SCREEN_OPTIONS} />
         <SkeletonList rows={6} />
       </Screen>
     );
@@ -384,23 +960,19 @@ function MembersScreenInner() {
   if (!connected) {
     return (
       <Screen testID="members-screen">
-        <Stack.Screen options={{ title: 'Members' }} />
+        <Stack.Screen options={MEMBERS_SCREEN_OPTIONS} />
         <EmptyState
-          title={credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'}
+          title={
+            credentialStatus === 'invalid'
+              ? NO_KEY_HEADLINES.invalid
+              : NO_KEY_HEADLINES.disconnected
+          }
           body={
             credentialStatus === 'invalid'
               ? 'OpenRouter did not accept the stored key. Connect a different Management key to see members.'
               : 'Connect an OpenRouter Management key to see the members of the organization it belongs to.'
           }
-          action={
-            <Button
-              label="Connect a key"
-              block
-              onPress={() =>
-                router.push({ pathname: '/connect', params: { intent: 'management' } })
-              }
-            />
-          }
+          action={<Button label="Connect a key" block onPress={handleConnectKey} />}
         />
       </Screen>
     );
@@ -409,63 +981,37 @@ function MembersScreenInner() {
   if (!canReadMembers) {
     return (
       <Screen testID="members-screen">
-        <Stack.Screen options={{ title: 'Members' }} />
+        <Stack.Screen options={MEMBERS_SCREEN_OPTIONS} />
         <ManagementGate capability="organization.members" />
       </Screen>
     );
   }
 
-  // The intro earns its place only while there is a roster (or one loading)
-  // to introduce. Over the personal-account empty state it would merely
-  // repeat that state in other words, and over an error it would sit above a
-  // failure it cannot explain.
-  const showIntro = query.isPending || members.length > 0;
-  const showHeaderStats = members.length > 0;
-
-  const listHeader = (
-    <View style={styles.header}>
-      {showIntro ? (
-        <Text variant="callout" tone="secondary">
-          The organization that owns this Management key. A personal account has no members — an
-          empty list is normal.
-        </Text>
-      ) : null}
-
-      {showHeaderStats ? (
-        <View style={styles.headerGroup}>
-          <Surface level="base" padding={theme.spacing.lg}>
-            <View style={styles.statRow}>
-              <Stat
-                label={membersStatLabel}
-                value={formatInteger(members.length)}
-                detail={membersStatDetail}
-                style={styles.statCell}
-              />
-              <Stat
-                label="With a role"
-                value={formatInteger(rolesReported)}
-                detail={roleStatDetail}
-                style={styles.statCell}
-              />
-            </View>
-
-            <View style={{ marginTop: theme.spacing.lg }}>
-              <FreshnessNote
-                timestamp={query.dataUpdatedAt || null}
-                suffix=""
-                error={apiError && members.length > 0 ? apiError : null}
-              />
-            </View>
-          </Surface>
-
-          {hasShortfall && totalCount !== null ? (
-            <Notice
-              tone="info"
-              title={`Showing ${formatInteger(members.length)} of ${formatInteger(totalCount)} members`}
-              body={`OpenRouter pages this roster and this screen reads one page per refresh, so ${formatInteger(shortfall)} ${shortfall === 1 ? 'member is' : 'members are'} not listed here. The counts above are of those shown.`}
-            />
-          ) : null}
-
+  return (
+    <Screen
+      scroll={false}
+      testID="members-screen"
+      onRefresh={refreshMembers}
+      refreshing={queryIsRefetching}
+    >
+      <Stack.Screen options={MEMBERS_SCREEN_OPTIONS} />
+      {/* Search is pinned above the list, outside it (keys.tsx precedent:
+          "inside list header they scroll away"). Below the fold on a small
+          phone, the header's intro/stats/notice pushed it out of reach over
+          a large roster, and with no list ref a search typed deep in the
+          list stranded the viewport at the bottom of the shrunken results.
+          The settled-term effect above scrolls back to the top instead. */}
+      {showSearch ? (
+        <View
+          testID="members-pinned-controls"
+          style={[
+            styles.pinned,
+            {
+              borderBottomColor: theme.colors.border,
+              paddingTop: pinnedTopPadding + theme.spacing.sm,
+            },
+          ]}
+        >
           <TextField
             variant="search"
             accessibilityLabel="Search members by name or email"
@@ -473,58 +1019,27 @@ function MembersScreenInner() {
             onChangeText={setSearch}
             placeholder="Search by name or email"
             returnKeyType="search"
-            onClear={() => setSearch('')}
+            onSubmitEditing={scrollToTop}
+            onClear={clearSearch}
             clearAccessibilityLabel="Clear search"
             testID="members-search"
           />
+          {filtering && matchLine ? (
+            <Text variant="caption" tone="tertiary" tabular testID="members-match-count">
+              {matchLine}
+            </Text>
+          ) : null}
         </View>
       ) : null}
-    </View>
-  );
-
-  const listEmpty = isOfflinePending(query.isPending, query.fetchStatus, online) ? (
-    <ErrorState
-      error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-      onRetry={refreshMembers}
-      busy={query.isFetching}
-    />
-  ) : query.isPending ? (
-    <SkeletonList rows={6} />
-  ) : apiError && !isNotVisible && query.data === undefined ? (
-    <ErrorState error={apiError} onRetry={refreshMembers} busy={query.isFetching} />
-  ) : isPersonalAccount ? (
-    <View style={{ gap: theme.spacing.md }}>
-      {query.data !== undefined && apiError && !isNotVisible ? (
-        <PartialNotice failedCount={1} noun="refresh" onRetry={refreshMembers} />
-      ) : null}
-      <EmptyState
-        title="Personal account"
-        body="This account has no organization members. Nothing is broken."
-        action={<Button label="Check again" variant="secondary" onPress={refreshMembers} />}
-      />
-    </View>
-  ) : needle && visibleMembers.length === 0 ? (
-    <EmptyState
-      compact
-      title={`No members match “${deferredSearch.trim()}”`}
-      body="Search checks the name each member is listed under and their email address."
-      action={<Button label="Clear search" variant="secondary" onPress={() => setSearch('')} />}
-    />
-  ) : null;
-
-  return (
-    <Screen
-      scroll={false}
-      testID="members-screen"
-      onRefresh={refreshMembers}
-      refreshing={query.isRefetching}
-    >
-      <Stack.Screen options={{ title: 'Members' }} />
       <FlatList
+        ref={listRef}
         testID="members-list"
         style={styles.flex}
+        // The pinned block above (not this scroll view) clears the top
+        // inset, so UIKit must not pad the list again (Models precedent).
+        contentInsetAdjustmentBehavior="never"
         data={rosterItems}
-        keyExtractor={(item) => item.key}
+        keyExtractor={rosterKeyExtractor}
         renderItem={renderRosterItem}
         ItemSeparatorComponent={ItemSeparator}
         initialNumToRender={10}
@@ -535,52 +1050,10 @@ function MembersScreenInner() {
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.listContent}
-        refreshControl={
-          <RefreshControl
-            refreshing={query.isRefetching}
-            onRefresh={refreshMembers}
-            // `textTertiary`, never the accent: a brand-bright spinner on a
-            // refresh the user already triggered reads as an error state.
-            tintColor={theme.colors.textTertiary}
-            colors={[theme.colors.accent]}
-            progressBackgroundColor={theme.colors.surfaceElevated}
-          />
-        }
+        refreshControl={refreshControl}
         ListHeaderComponent={listHeader}
         ListEmptyComponent={listEmpty}
-        ListFooterComponent={
-          members.length > 0 ? (
-            <View style={[styles.footer, { gap: theme.spacing.sm }]}>
-              {hasShortfall ? (
-                <View style={{ gap: theme.spacing.sm }}>
-                  {loadMoreError ? (
-                    <ErrorState
-                      error={loadMoreError}
-                      compact
-                      onRetry={() => void loadMoreMembers()}
-                    />
-                  ) : null}
-                  {!loadMoreExhausted ? (
-                    <Button
-                      label="Load more members"
-                      variant="secondary"
-                      block
-                      loading={loadingMore}
-                      disabled={loadingMore}
-                      onPress={() => void loadMoreMembers()}
-                      accessibilityHint="Fetches the next page of members from OpenRouter"
-                    />
-                  ) : (
-                    <Text variant="caption" tone="tertiary">
-                      OpenRouter returned no further members.
-                    </Text>
-                  )}
-                </View>
-              ) : null}
-              <PrivacyNote />
-            </View>
-          ) : null
-        }
+        ListFooterComponent={listFooter}
       />
     </Screen>
   );
@@ -594,6 +1067,11 @@ function MembersScreenInner() {
  * and the user is entitled to know where they came from and that the app did
  * not gather them. Kept to two sentences so the provenance is stated without
  * the note becoming a second screen of prose under the roster.
+ *
+ * The retention claim is the narrow true one: the roster is held only in
+ * memory while the screen/session lives (React Query cache, the picker cache
+ * and this screen's own state) — it is never written to disk, which is the
+ * part the persister's bucket list enforces. "Not stored" overstated that.
  */
 function PrivacyNote() {
   const theme = useTheme();
@@ -606,8 +1084,8 @@ function PrivacyNote() {
         </Text>
       </View>
       <Text variant="caption" tone="secondary">
-        From your OpenRouter organization, read directly — not collected or stored by this app. Add
-        or remove members in OpenRouter.
+        From your OpenRouter organization, read directly. This app holds the list only in memory
+        while it is open — never saved to disk. Add or remove members in OpenRouter.
       </Text>
     </Surface>
   );
@@ -628,10 +1106,26 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.lg,
     paddingBottom: Spacing.huge,
   },
+  // Pinned search block: same 640 cap and horizontal padding as the list
+  // content so the field aligns with the roster cards below it.
+  pinned: {
+    maxWidth: 640,
+    width: '100%',
+    alignSelf: 'center',
+    paddingHorizontal: Spacing.lg,
+    paddingBottom: Spacing.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: Spacing.sm,
+  },
   header: { paddingTop: Spacing.sm, paddingBottom: Spacing.md, gap: Spacing.md },
   headerGroup: { gap: Spacing.md },
   footer: { paddingTop: Spacing.lg },
+  emptyActions: { gap: Spacing.sm, alignSelf: 'stretch' },
   separator: { height: Spacing.sm },
+  // 8pt separator + 12pt top margin = 20 above a role header, against the
+  // header's 8pt bottom margin + 8pt separator = 16 below it (see
+  // `renderRosterItem`).
+  roleHeader: { marginTop: Spacing.md },
   rowCard: { overflow: 'hidden' },
   statRow: { flexDirection: 'row', gap: Spacing.md },
   // Two stats on a 320pt phone would otherwise collide; each takes half the

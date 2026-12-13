@@ -19,6 +19,7 @@
 
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
+import * as ScreenCapture from 'expo-screen-capture';
 import React from 'react';
 import { AccessibilityInfo, Platform, StyleSheet } from 'react-native';
 
@@ -33,6 +34,8 @@ import {
   isKeyCapped,
 } from '../../../components/keys/keyForm';
 import { summarizeKeyUsage } from '../../../lib/analytics/summary';
+import { ApiError } from '../../../lib/api/errors';
+import { useCredentialStore } from '../../../state/credential';
 import {
   givenApi,
   mockedOpenrouter,
@@ -49,11 +52,21 @@ jest.mock('expo-clipboard', () => ({
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
   allowScreenCaptureAsync: jest.fn(async () => undefined),
+  // The Sheet `secure` primitive engages app-switcher protection too.
+  enableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
+  disableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
 }));
 
 const clipboard = Clipboard as unknown as {
   setStringAsync: jest.Mock<Promise<boolean>, [string]>;
   getStringAsync: jest.Mock<Promise<string>, []>;
+};
+
+const screenCapture = ScreenCapture as unknown as {
+  preventScreenCaptureAsync: jest.Mock<Promise<void>, []>;
+  allowScreenCaptureAsync: jest.Mock<Promise<void>, []>;
+  enableAppSwitcherProtectionAsync: jest.Mock<Promise<void>, []>;
+  disableAppSwitcherProtectionAsync: jest.Mock<Promise<void>, []>;
 };
 
 function keyFixture(overrides: Record<string, unknown> = {}) {
@@ -98,6 +111,14 @@ beforeEach(() => {
   clipboard.setStringAsync.mockResolvedValue(true);
   clipboard.getStringAsync.mockClear();
   clipboard.getStringAsync.mockResolvedValue('');
+  screenCapture.preventScreenCaptureAsync.mockClear();
+  screenCapture.preventScreenCaptureAsync.mockResolvedValue(undefined);
+  screenCapture.allowScreenCaptureAsync.mockClear();
+  screenCapture.allowScreenCaptureAsync.mockResolvedValue(undefined);
+  screenCapture.enableAppSwitcherProtectionAsync.mockClear();
+  screenCapture.enableAppSwitcherProtectionAsync.mockResolvedValue(undefined);
+  screenCapture.disableAppSwitcherProtectionAsync.mockClear();
+  screenCapture.disableAppSwitcherProtectionAsync.mockResolvedValue(undefined);
 });
 
 describe('no key connected', () => {
@@ -135,11 +156,40 @@ describe('the list', () => {
     await waitFor(() => expect(result.getByText('High spender')).toBeTruthy());
     expect(result.getByTestId('keys-list')).toBeTruthy();
     expect(result.getByText('Low spender')).toBeTruthy();
-    // Exactly one meter track: the capped key's. The uncapped row has none.
-    expect(result.getAllByTestId('progress-track')).toHaveLength(1);
-    expect(result.getByText('$10.00 of $50.00')).toBeTruthy();
-    expect(result.queryByText('No spend cap')).toBeNull();
-    expect(result.getByText('Uncapped')).toBeTruthy();
+    // Exactly one meter track: the capped key's (AT-hidden inside its row, so
+    // the query opts into hidden elements). The uncapped row has none.
+    expect(result.getAllByTestId('progress-track', { includeHiddenElements: true })).toHaveLength(
+      1
+    );
+    expect(result.getByText('$10.00 of $50.00', { hidden: true })).toBeTruthy();
+    expect(result.getAllByText('No spend cap').length).toBeGreaterThan(0);
+    expect(result.getAllByText(/Uncapped/).length).toBeGreaterThan(0);
+  });
+
+  it('hides the meter from AT: no progressbar stop nested inside the row button', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+
+    // Default (AT-traversal) queries must not surface the meter as its own
+    // stop: the row button's label already states spend, percent and cap.
+    expect(result.queryByRole('progressbar')).toBeNull();
+    // The meter still renders, just hidden: an ancestor wrapper carries the
+    // hide-descendants props (matching the Display caption pattern).
+    const track = result.getByTestId('progress-track', { includeHiddenElements: true });
+    let ancestor: unknown = track.parent;
+    let found = false;
+    while (ancestor && typeof ancestor === 'object') {
+      const rec = ancestor as { props?: Record<string, unknown>; parent?: unknown };
+      if (
+        rec.props?.importantForAccessibility === 'no-hide-descendants' &&
+        rec.props?.accessibilityElementsHidden === true
+      ) {
+        found = true;
+      }
+      ancestor = rec.parent;
+    }
+    expect(found).toBe(true);
   });
 
   it('summarises in one line: counts, spend, uncapped and headroom', async () => {
@@ -243,6 +293,129 @@ describe('the list', () => {
   });
 });
 
+describe('list honesty at the edges', () => {
+  it('marks every page-derived figure as a lower bound at 100 rows, and keeps the truncation notice on a failed refetch', async () => {
+    const many = Array.from({ length: 100 }, (_, i) =>
+      keyFixture({
+        hash: `hash-${i}`,
+        name: `Key ${i}`,
+        usage: 1,
+        limit: 50,
+        limit_remaining: 40,
+      })
+    );
+    givenApi({ fetchApiKeys: many });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText(/100\+ keys/)).toBeTruthy());
+    expect(result.getByText(/\$100\.00\+ spent/)).toBeTruthy();
+    expect(result.getByLabelText(/All, 100\+ keys/)).toBeTruthy();
+    expect(result.getAllByText(/All · 100\+/).length).toBeGreaterThan(0);
+    expect(result.getByText('This may not be every key on the account')).toBeTruthy();
+  });
+
+  it('reports null usage as unreported (never “— spent”), omits the spend total, and sorts it last', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({ hash: 'hash-null', name: 'Unknown spender', usage: null }),
+        keyFixture({ hash: 'hash-known', name: 'Known spender', usage: 10 }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Known spender')).toBeTruthy());
+    expect(result.getByLabelText(/Unknown spender, spend unreported/)).toBeTruthy();
+    expect(result.queryByLabelText(/— spent/)).toBeNull();
+    // The header says nothing about spend rather than summing over a gap.
+    expect(result.queryByText(/\$10\.00 spent/)).toBeNull();
+    const rows = result.getAllByLabelText(/spender,/);
+    expect(rows[0]?.props.accessibilityLabel).toMatch(/Known spender/);
+    expect(rows[1]?.props.accessibilityLabel).toMatch(/Unknown spender/);
+  });
+
+  it('breaks spend ties oldest-first, with invalid dates last', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({
+          hash: 'hash-new',
+          name: 'Newer key',
+          usage: 5,
+          created_at: '2026-03-01T00:00:00Z',
+        }),
+        keyFixture({ hash: 'hash-bad', name: 'Undated key', usage: 5, created_at: 'not-a-date' }),
+        keyFixture({
+          hash: 'hash-old',
+          name: 'Older key',
+          usage: 5,
+          created_at: '2026-01-01T00:00:00Z',
+        }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Older key')).toBeTruthy());
+    const labels = result
+      .getAllByLabelText(/key,/)
+      .map((row) => String(row.props.accessibilityLabel));
+    const order = ['Older key', 'Newer key', 'Undated key'].map((name) =>
+      labels.findIndex((label) => label.startsWith(name))
+    );
+    expect(order[0]).toBeLessThan(order[1]!);
+    expect(order[1]).toBeLessThan(order[2]!);
+  });
+
+  it('excludes disabled keys from headroom and clamps each remaining figure to [0, limit]', async () => {
+    givenApi({
+      fetchApiKeys: [
+        // Over-limit remaining clamps to its $50 cap.
+        keyFixture({ hash: 'hash-a', usage: 1, limit: 50, limit_remaining: 999 }),
+        // Disabled: contributes nothing, however large its allowance.
+        keyFixture({ hash: 'hash-b', usage: 1, limit: 50, limit_remaining: 40, disabled: true }),
+        // Negative remaining (in-flight overshoot) contributes $0, not −$5.
+        keyFixture({ hash: 'hash-c', usage: 51, limit: 50, limit_remaining: -5 }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText(/\$50\.00 headroom/)).toBeTruthy());
+    expect(result.queryByText(/\$90\.00 headroom/)).toBeNull();
+    expect(result.queryByText(/−\$5\.00 headroom/)).toBeNull();
+  });
+
+  it('shows a retryable error instead of a forever-skeleton when the credential probe fails with no profile', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: null,
+        error: new ApiError({ kind: 'offline', message: 'You are offline.' }),
+      });
+    });
+    expect(useCredentialStore.getState().status).toBe('checking');
+    expect(useCredentialStore.getState().profile).toBeNull();
+    expect(useCredentialStore.getState().error?.message).toBe('You are offline.');
+    expect(result.queryByText('Key management needs a Management key')).toBeNull();
+    expect(result.getByText('You are offline.')).toBeTruthy();
+    expect(result.queryByText('Alpha key')).toBeNull();
+  });
+
+  it('resets search and filter when the credential epoch changes', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({ hash: 'hash-a', name: 'Alpha key' }),
+        keyFixture({ hash: 'hash-b', name: 'Beta key', limit: null, limit_remaining: null }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByLabelText(/Uncapped, 1 key/));
+    expect(result.queryByText('Alpha key')).toBeNull();
+    await act(async () => {
+      useCredentialStore.setState({ epoch: 2 });
+    });
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    expect(result.getByTestId('keys-search').props.value).toBe('');
+  });
+});
+
 describe('creating a key', () => {
   async function openCreateSheet() {
     givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
@@ -284,6 +457,20 @@ describe('creating a key', () => {
     expect(result.queryByTestId('create-key-cap')).toBeNull();
   });
 
+  it('shows the parsed cap amount under the field before submit', async () => {
+    const result = await openCreateSheet();
+
+    // The $25 default parses to the very figure that will be sent.
+    expect(result.getByText('= $25.00')).toBeTruthy();
+
+    await fireEvent.changeText(result.getByTestId('create-key-cap'), '1,250.5');
+    expect(result.getByText('= $1,250.50')).toBeTruthy();
+
+    // A rejected parse shows no parsed figure (the error line stands alone).
+    await fireEvent.changeText(result.getByTestId('create-key-cap'), 'abc');
+    expect(result.queryByText(/= \$/)).toBeNull();
+  });
+
   it('sends the expiry preset to the create mutation as seconds-precise ISO', async () => {
     const result = await openCreateSheet();
 
@@ -322,9 +509,51 @@ describe('the reveal and its clipboard', () => {
     await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
     await fireEvent.press(result.getByTestId('create-key-submit'));
     await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
-    expect(result.getByLabelText('The new API key').props.value).toBe('sk-or-v1-created-secret');
+    // Starts masked: the raw key is not rendered (or selectable) until the
+    // user explicitly reveals it.
+    expect(result.getByTestId('created-key-masked')).toBeTruthy();
+    expect(result.queryByTestId('created-key-value')).toBeNull();
     return result;
   }
+
+  async function copyDisclosureOn(os: string) {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: os, configurable: true });
+    try {
+      const result = await createAndReveal();
+      await fireEvent.press(result.getByText('Copy key'));
+      await waitFor(() =>
+        expect(
+          result.getByText(/the clipboard clears automatically in about a minute/)
+        ).toBeTruthy()
+      );
+      return result;
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  }
+
+  it('announces the shared clipboard claim plus only the Android extras on Android', async () => {
+    const result = await copyDisclosureOn('android');
+    expect(result.getByText(/Android may show a clipboard preview of the key/)).toBeTruthy();
+    expect(result.getByText(/It may not clear if you close the app sooner/)).toBeTruthy();
+    expect(result.queryByText(/while the app is running/)).toBeNull();
+  });
+
+  it('announces the shared clipboard claim plus only the Universal Clipboard extra on iOS', async () => {
+    const result = await copyDisclosureOn('ios');
+    expect(result.getByText(/may sync to nearby devices via Universal Clipboard/)).toBeTruthy();
+    expect(result.queryByText(/while the app is running/)).toBeNull();
+  });
+
+  it('puts the Sheet into secure mode on reveal so the dialog window is FLAG_SECURE', async () => {
+    await createAndReveal();
+    // The caller's own prevent in onSuccess (before the reveal renders) plus
+    // the Sheet primitive's engage when `secure` flips at the swap: the
+    // primitive remounts the Modal so the Android dialog is recreated secure.
+    await waitFor(() => expect(screenCapture.preventScreenCaptureAsync).toHaveBeenCalledTimes(2));
+    expect(screenCapture.enableAppSwitcherProtectionAsync).toHaveBeenCalledTimes(1);
+  });
 
   it('keeps the reveal on screen when hardware back fires', async () => {
     const result = await createAndReveal();
@@ -354,7 +583,7 @@ describe('the reveal and its clipboard', () => {
     });
 
     // The secret is still on screen: back is not a dismissal of the reveal.
-    expect(result.getByLabelText('The new API key').props.value).toBe('sk-or-v1-created-secret');
+    expect(result.getByTestId('created-key-masked')).toBeTruthy();
   });
 
   it('does not overwrite a clipboard the user changed since copying', async () => {
@@ -402,6 +631,155 @@ describe('the reveal and its clipboard', () => {
   });
 });
 
+describe('the reveal, honestly', () => {
+  it('shows the whole key in wrapped, non-selectable lines when revealed — and re-masks on hide', async () => {
+    const LONG_KEY = `sk-or-v1-${'a1b2c3d4'.repeat(9)}`;
+    const result = await (async () => {
+      givenApi({
+        fetchApiKeys: [keyFixture({})],
+        createApiKey: { ...CREATED_KEY, key: LONG_KEY },
+      });
+      const rendered = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(rendered.getByText('Alpha key')).toBeTruthy());
+      await fireEvent.press(rendered.getByTestId('create-key-button'));
+      await userEvent.type(await rendered.findByTestId('create-key-name'), 'Fresh key');
+      await fireEvent.press(rendered.getByTestId('create-key-submit'));
+      await waitFor(() => expect(rendered.getByText('Your new key')).toBeTruthy());
+      return rendered;
+    })();
+
+    await fireEvent.press(result.getByLabelText('Show the key'));
+    const revealed = result.getByTestId('created-key-value');
+    // Non-selectable: long-press Copy cannot bypass the auto-clear registry.
+    expect(revealed.props.selectable).toBe(false);
+    const shown = String(revealed.props.children);
+    // Display-only line breaks; stripping them restores the raw key, which
+    // is what the Copy button writes.
+    expect(shown).toContain('\n');
+    expect(shown.replace(/\n/g, '')).toBe(LONG_KEY);
+
+    await fireEvent.press(result.getByLabelText('Hide the key'));
+    expect(result.getByTestId('created-key-masked')).toBeTruthy();
+    expect(result.queryByTestId('created-key-value')).toBeNull();
+  });
+
+  it('cannot mint a duplicate during the deferred screen-capture window', async () => {
+    let releaseCapture: () => void = () => {};
+    screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseCapture = () => resolve();
+        })
+    );
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1));
+
+    // The POST has settled but the reveal has not landed: the form is still
+    // up, yet Create must already be inert (loading + disabled).
+    expect(result.queryByText('Your new key')).toBeNull();
+    const submit = result.getByTestId('create-key-submit');
+    expect(submit.props.accessibilityState?.disabled).toBe(true);
+    await fireEvent.press(submit);
+    await fireEvent.press(submit);
+    expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1);
+
+    releaseCapture();
+    await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+    expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1);
+  });
+
+  it('claims no capture entirely when the block refuses, and keeps the secret on screen', async () => {
+    screenCapture.preventScreenCaptureAsync.mockRejectedValueOnce(new Error('unsupported'));
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+
+    await waitFor(() =>
+      expect(result.getByText(/Screen capture could not be blocked/)).toBeTruthy()
+    );
+    expect(result.queryByText('Screen capture is blocked while this key is on screen.')).toBeNull();
+    expect(result.getByTestId('created-key-masked')).toBeTruthy();
+  });
+
+  it('surfaces a refused copy while keeping the revealed key readable', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+
+    clipboard.setStringAsync.mockResolvedValueOnce(false);
+    await fireEvent.press(result.getByText('Copy key'));
+    await waitFor(() => expect(result.getByText(/clipboard refused the copy/)).toBeTruthy());
+
+    await fireEvent.press(result.getByLabelText('Show the key'));
+    expect(result.getByTestId('created-key-value')).toBeTruthy();
+  });
+
+  it('keeps the create sheet (and its in-flight secret) mounted across a credential verdict flip', async () => {
+    let releaseCreate: (value: typeof CREATED_KEY) => void = () => {};
+    const pending = new Promise<typeof CREATED_KEY>((resolve) => {
+      releaseCreate = resolve;
+    });
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    (mockedOpenrouter.createApiKey as jest.Mock).mockImplementationOnce(() => pending);
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1));
+
+    // The stored key is found revoked mid-flight: status flips to invalid.
+    // The sheet must survive so the landed secret can still be shown.
+    await act(async () => {
+      useCredentialStore.setState({ status: 'invalid', profile: null, epoch: 2 });
+    });
+    releaseCreate(CREATED_KEY);
+    await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+    expect(result.getByTestId('created-key-masked')).toBeTruthy();
+  });
+
+  it('lets the clipboard registry clear the key after the sheet has closed', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+
+    clipboard.getStringAsync.mockResolvedValue('sk-or-v1-created-secret');
+    jest.useFakeTimers();
+    try {
+      await fireEvent.press(result.getByText('Copy key'));
+      await act(async () => {
+        await flushMicrotasks();
+      });
+      await fireEvent.press(result.getByText("I've saved it"));
+      await act(async () => {
+        jest.advanceTimersByTime(60_000);
+        await flushMicrotasks();
+      });
+      // The registry — not a sheet-local timer — owns the clear, so closing
+      // the sheet does not strand the key in the clipboard.
+      expect(clipboard.setStringAsync).toHaveBeenCalledWith('');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
 describe('keyForm', () => {
   it('keeps the shared reset vocabulary and its API mapping', () => {
     expect(RESET_OPTIONS.map((option) => option.value)).toEqual([
@@ -440,7 +818,7 @@ describe('keyForm', () => {
     expect(capMeterCaption(keyFixture({ usage: 5, limit: 10, limit_remaining: 5 }))).toBe(
       '$5.00 of $10.00'
     );
-    expect(capMeterCaption(keyFixture({ usage: 10, limit: null }))).toBe('No spend cap');
+    expect(capMeterCaption(keyFixture({ usage: 10, limit: null }))).toBe('Spend cap');
     // A summary result captions identically to the record it came from.
     const summary = summarizeKeyUsage({ usage: 10, limit: 50, limit_remaining: 40 });
     expect(capMeterCaption(summary)).toBe('$10.00 of $50.00');

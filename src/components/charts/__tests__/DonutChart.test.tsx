@@ -2,7 +2,9 @@
  * The donut's structure and colour contracts (charts#1, charts#6, charts#9,
  * charts#11, overview-usage#3):
  *
- *   - no RN `View` inside an `<Svg>` (the slices are a sibling overlay);
+ *   - no RN `View` inside an `<Svg>` (the slices are a sibling overlay only
+ *     while the entrance plays; once settled they join the base Svg, so a
+ *     mounted donut keeps one Svg surface — charts#12);
  *   - colour follows the entity (alphabetical slot assignment), not rank;
  *   - negatives are excluded from ring, centre total and the spoken total;
  *   - the legend (when asked for) maps colour → label → share → exact money,
@@ -62,7 +64,7 @@ function svgHosts(result: RenderResult, type: string) {
 const money = (v: number) => formatMoney(v);
 
 describe('DonutChart structure', () => {
-  it('nests no RN View inside an Svg — slices are a sibling overlay (charts#1)', async () => {
+  it('nests no RN View inside an Svg — slices are a sibling overlay while the entrance plays (charts#1)', async () => {
     const result = await renderScreen(
       <DonutChart
         items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
@@ -71,7 +73,10 @@ describe('DonutChart structure', () => {
     );
 
     const svgs = svgHosts(result, 'RNSVGSvgView');
-    expect(svgs.length).toBeGreaterThanOrEqual(2); // track + slices overlay
+    // Exactly two while the entrance plays: the base track Svg plus the
+    // temporary slices overlay (which unmounts on settle — see the
+    // blurred-settle test below, charts#12).
+    expect(svgs.length).toBe(2);
     for (const svg of svgs) {
       const descendantTypes: string[] = [];
       const collect = (node: unknown): void => {
@@ -88,6 +93,15 @@ describe('DonutChart structure', () => {
     }
     // Both slices drew.
     expect(svgHosts(result, 'RNSVGPath')).toHaveLength(2);
+  });
+
+  it('is memoised like RankedBars/TimeSeriesChart, bailing out of unrelated renders (#5)', () => {
+    // A memo wrapper lets a focused parent re-render (a poll, a focused-screen
+    // sibling change) skip reconciling the legend and Svg subtrees entirely
+    // when the donut's own props are unchanged.
+    expect((DonutChart as unknown as { $$typeof?: symbol }).$$typeof).toBe(
+      Symbol.for('react.memo')
+    );
   });
 
   it('draws a full-ring single slice with a butt cap, no round knob (charts#9)', async () => {
@@ -295,9 +309,9 @@ describe('DonutChart centre Dynamic Type (a11y-platform#3)', () => {
       expect(centre.fontSize).toBeGreaterThan(TypeScale.title2.fontSize);
       expect(centre.lineHeight).toBe(TypeScale.title2.lineHeight * MAX_CENTRE_FONT_SCALE);
       expect(centre.props.allowFontScaling).toBe(false);
-      // Shrink-to-fit stays, now only as the guard for over-long totals…
-      expect(centre.props.adjustsFontSizeToFit).toBe(true);
-      expect(centre.props.numberOfLines).toBe(1);
+      // No shrink-to-fit: it shrank long totals below the chosen size (#32).
+      expect(centre.props.adjustsFontSizeToFit).toBeFalsy();
+      expect(centre.props.numberOfLines).toBe(2);
       // …and the full exact total is in the spoken label regardless.
       expect(result.getByLabelText(/Total \$15\.00/)).toBeTruthy();
     } finally {
@@ -396,6 +410,88 @@ describe('DonutChart legend', () => {
     expect(svgHosts(result, 'RNSVGPath')).toHaveLength(3);
   });
 
+  it('excludes non-finite values instead of poisoning the whole ring', async () => {
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 10),
+          item('bad/model', 'Bad model', Number.POSITIVE_INFINITY),
+          item('nan/model', 'NaN model', Number.NaN),
+          item('b/model', 'B model', 10),
+        ]}
+        formatValue={money}
+        legend
+      />
+    );
+    // Only the two finite slices draw; no arc path carries a NaN coordinate.
+    const paths = svgHosts(result, 'RNSVGPath');
+    expect(paths).toHaveLength(2);
+    for (const p of paths) expect(String(p.props.d)).not.toContain('NaN');
+    expect(result.getByText('$20.00')).toBeTruthy();
+    expect(result.getByLabelText(/Total \$20\.00/)).toBeTruthy();
+    expect(result.queryByText('Bad model')).toBeNull();
+  });
+
+  it('reserves a chevron slot on every legend row when rows are pressable', async () => {
+    const onPressItem = jest.fn();
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 10),
+          item('b/model', 'B model', 5),
+          item('c/model', 'C model', 1),
+          item('d/model', 'D model', 1),
+          item('e/model', 'E model', 1),
+          item('f/model', 'F model', 1),
+          item('g/model', 'G model', 1),
+        ]}
+        formatValue={money}
+        legend
+        onPressItem={onPressItem}
+      />
+    );
+    const flat = (s: unknown) =>
+      s == null ? {} : (StyleSheet.flatten(s as never) as Record<string, unknown>);
+    // One 20pt chevron slot per row — real rows carry the glyph, the folded
+    // Other row carries an empty slot, so the value column never shifts.
+    const slots = allHosts(result).filter((h) => flat(h.props.style).width === 20);
+    expect(slots.length).toBeGreaterThanOrEqual(7);
+    // The legend stretches to the caller's content width (not shrink-wrapped
+    // to its longest row), and interactive rows — folded included — keep a
+    // uniform 44pt height so the tail does not compress the rhythm.
+    const legend = allHosts(result).find((h) => flat(h.props.style).alignSelf === 'stretch');
+    expect(legend).toBeTruthy();
+    const rows44 = allHosts(result).filter((h) => flat(h.props.style).minHeight === 44);
+    expect(rows44.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it('scales the legend value column and caps/wraps the centre label at 2x font scale', async () => {
+    const spy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(2);
+    try {
+      const result = await renderScreen(
+        <DonutChart
+          items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+          formatValue={money}
+          legend
+          centerLabel="partial total"
+        />
+      );
+      const centreLabel = allHosts(result).find((h) => h.children[0] === 'partial total');
+      expect(centreLabel?.props.maxFontSizeMultiplier).toBe(1.3);
+      expect(centreLabel?.props.numberOfLines).toBe(2);
+      const flat = (s: unknown) =>
+        s == null ? {} : (StyleSheet.flatten(s as never) as Record<string, unknown>);
+      // 72pt base column scaled by the 2x-capped font scale = 144pt.
+      expect(allHosts(result).some((h) => flat(h.props.style).minWidth === 144)).toBe(true);
+      // Model labels may wrap to two lines at large scales instead of
+      // truncating to a sliver beside the wider value column.
+      const modelLabel = allHosts(result).find((h) => h.children[0] === 'A model');
+      expect(modelLabel?.props.numberOfLines).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('renders no legend rows unless asked', async () => {
     const result = await renderScreen(
       <DonutChart
@@ -430,6 +526,30 @@ describe('DonutChart blurred-tab entrance gate', () => {
     } finally {
       routerMock.useIsFocused = originalUseIsFocused;
       reanimatedMock.withTiming = originalWithTiming;
+    }
+  });
+
+  it('settles into a single Svg surface with the slices in the base Svg (charts#12)', async () => {
+    // A blurred mount settles during render (no entrance ever plays), so the
+    // temporary AnimatedView overlay is never mounted and the base track Svg
+    // draws track + slices itself — one full-size Svg surface, not two.
+    const router = jest.requireMock('expo-router') as Record<string, unknown>;
+    const routerMock = router as { useIsFocused: () => boolean };
+    const originalUseIsFocused = routerMock.useIsFocused;
+    routerMock.useIsFocused = () => false;
+    try {
+      const result = await renderScreen(
+        <DonutChart
+          items={[item('a/model', 'A', 10), item('b/model', 'B', 5)]}
+          formatValue={money}
+        />
+      );
+      expect(svgHosts(result, 'RNSVGSvgView')).toHaveLength(1);
+      // Both slices still drew — now as children of that one base Svg.
+      expect(svgHosts(result, 'RNSVGPath')).toHaveLength(2);
+      expect(result.getByText('$15.00')).toBeTruthy();
+    } finally {
+      routerMock.useIsFocused = originalUseIsFocused;
     }
   });
 });

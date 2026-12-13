@@ -28,21 +28,41 @@ import {
   QueryClient,
   QueryClientProvider,
 } from '@tanstack/react-query';
-import { Stack } from 'expo-router';
+import { Stack, usePathname } from 'expo-router';
+import * as ScreenCapture from 'expo-screen-capture';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useMemo, useState } from 'react';
-import { AppState, Platform, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AccessibilityInfo,
+  AppState,
+  findNodeHandle,
+  InteractionManager,
+  Platform,
+  View,
+} from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { isApiError, shouldRetryQuery } from '../lib/api/errors';
 import { clearIfExpired } from '../lib/storage/clipboardSecret';
-import { persistPublicQueryCache, restorePublicQueryCache } from '../lib/storage/queryCache';
+import {
+  PERSIST_MAX_DEFERRAL_MS,
+  isPublicQueryKey,
+  persistPublicQueryCache,
+  restorePublicQueryCache,
+} from '../lib/storage/queryCache';
 import { primeVault } from '../lib/storage/vault';
 import { useAppVisibilityStore } from '../state/appVisibility';
-import { setQueryClient, useCredentialStore } from '../state/credential';
-import { ThemeProvider, themePreferenceReady, useTheme } from '../theme/ThemeProvider';
+import { setQueryClient, useCredentialStore, type ConnectionStatus } from '../state/credential';
+import {
+  BOOT_DEADLINE_MS,
+  ThemeProvider,
+  reduceMotionReady,
+  themePreferenceReady,
+  useTheme,
+} from '../theme/ThemeProvider';
+import { announce } from '../components/ui/States';
 
 /**
  * The splash is pinned here, before the first render, so the user never sees a
@@ -78,7 +98,7 @@ if (Platform.OS !== 'web') {
     NetInfo.addEventListener((state) => {
       // `null` means "not known yet"; treated as online so a query is never
       // held back by a signal that has not arrived.
-      setOnline(state.isConnected !== false);
+      setOnline(state.isConnected !== false && state.isInternetReachable !== false);
     })
   );
 }
@@ -92,28 +112,30 @@ if (Platform.OS !== 'web') {
  * The stored public catalog is deliberately *not* in this gate: it is a
  * megabyte-scale parse the first tab (Overview) never reads, and gating
  * first paint on it cost tens-to-hundreds of milliseconds on low-end Android
- * for rows the Models tab would not show for seconds. It restores
- * fire-and-forget against the soft deadline below and hydrates underneath
- * the first frame instead.
+ * for rows the Models tab would not show for seconds. It is likewise never
+ * started during the first-paint window at all: the mount effect below
+ * defers it behind `InteractionManager.runAfterInteractions` (bounded by
+ * `PERSIST_MAX_DEFERRAL_MS`, the same bound the write side's
+ * `armInteractionFlush` uses), so the synchronous `JSON.parse` + `hydrate`
+ * lands after the first frame has committed instead of inside it.
  */
-const BOOT_DEADLINE_MS = 1_500;
-
-/** How long catalog restore may run before the boot race simply stops
- * waiting for it. The restore itself is never cancelled — it lands whenever
- * the read finishes, raced only against this soft deadline. */
-const RESTORE_SOFT_DEADLINE_MS = 250;
 
 // The keychain read, started now rather than from the credential store's
 // effect, which runs only after the first full render. See `primeVault`.
 primeVault();
 
 // Web bfcache: a persisted pageshow restore resurrects the in-memory key
-// (and typed-but-unsubmitted secrets) after the tab was "closed". Reload
-// atomically clears the frozen heap state; the fresh load starts with no
-// credential and `persisted` is false, so there is no reload loop.
+// (and typed-but-unsubmitted secrets) after the tab was "closed". Sweep an
+// expired copied secret first, while the frozen heap (and its in-memory
+// comparator) is still alive, then reload: the reload atomically clears the
+// rest of the frozen state; the fresh load starts with no credential and
+// `persisted` is false, so there is no reload loop.
 if (Platform.OS === 'web' && typeof window !== 'undefined') {
   window.addEventListener('pageshow', (event) => {
-    if (event.persisted) window.location.reload();
+    if (!event.persisted) return;
+    void clearIfExpired()
+      .catch(() => undefined)
+      .finally(() => window.location.reload());
   });
 }
 
@@ -139,12 +161,10 @@ export function createQueryClient(): QueryClient {
     onError: (error, query) => {
       if (!isApiError(error) || !error.isAuthFailure) return;
       const key = query.queryKey;
-      const first = key[0];
-      if (first === 'models' || first === 'providers' || first === 'model') return;
+      if (isPublicQueryKey(key)) return;
       const s = useCredentialStore.getState();
       if (s.status !== 'connected') return;
-      const trailing = key[key.length - 1];
-      if (typeof trailing !== 'number' || trailing !== s.epoch) return;
+      if (!key.includes(s.epoch)) return;
       probeAfterAuthFailure();
     },
   });
@@ -190,6 +210,142 @@ export function createQueryClient(): QueryClient {
   });
 }
 
+/**
+ * Routes whose visible content is account money: the Overview hero (exact
+ * balance, per-key spend and limits) and the Usage tab (per-key spend and
+ * identifiers). Native capture protection (`FLAG_SECURE` via
+ * `expo-screen-capture`, the same primitive the secret-reveal surfaces in
+ * connect/byok/keys/generation already use) is engaged at the root for
+ * exactly these paths. This is the *strong* half of the protection: the
+ * operating system blanks the app-switcher/recents thumbnail and refuses
+ * screenshots/recordings while it is engaged. The JS `backgroundCovered`
+ * view below remains only as a backstop — on its own it races the OS
+ * snapshot and must never be the claim made for recents protection.
+ *
+ * Kept in the root layout rather than on each tab screen so the engage /
+ * release pairing lives in one place: navigating to any other route
+ * releases it (and those screens then manage their own reveal-only
+ * protection), navigating back re-engages it. Both halves engage through
+ * the shared ref-counted guard below, so neither side's release can clear
+ * the flag while the other side still holds it.
+ */
+export function isScreenCaptureProtectedPath(pathname: string | null): boolean {
+  return pathname === '/' || pathname === '/usage';
+}
+
+/**
+ * The shared, ref-counted screen-capture guard (#15).
+ *
+ * `expo-screen-capture`'s flag is device-wide, not per-screen: one
+ * `allowScreenCaptureAsync()` clears it for everybody. The secret surfaces
+ * stack — a revealed key on Keys with a pushed generation detail (or a
+ * connect/byok sheet) on top of it — so the top screen's cleanup used to
+ * undo the underlying screen's `preventScreenCaptureAsync()` and leave the
+ * revealed secret capturable while it was still on screen underneath.
+ * Routing every engage/release (the money routes above, and the
+ * reveal-only surfaces in keys/connect/byok/generation) through this one
+ * counter makes the platform `allow` fire only when the last hold goes.
+ *
+ * `acquireScreenCaptureProtection` increments the count synchronously and
+ * resolves with that hold's idempotent `release` once the platform flag is
+ * actually set: a caller joining an engage already in flight awaits the
+ * same flight, so awaiting acquire before revealing plaintext never races
+ * the flag. A failed engage drops the hold and rejects, so the caller can
+ * say protection is unavailable instead of claiming it. Platform calls are
+ * serialised through one queue, so a release landing while its engage is
+ * still in flight — and a fresh acquire landing while that release is
+ * still queued — can never overtake each other.
+ */
+let screenCaptureHoldCount = 0;
+let screenCaptureEngaged = false;
+let screenCaptureEngageInFlight: Promise<void> | null = null;
+let screenCapturePlatformQueue: Promise<void> = Promise.resolve();
+
+function enqueueScreenCapturePlatformOp(op: () => Promise<void>): Promise<void> {
+  const run = screenCapturePlatformQueue.then(op, op);
+  screenCapturePlatformQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+function disengageScreenCaptureIfIdle(): void {
+  if (screenCaptureHoldCount > 0 || !screenCaptureEngaged) return;
+  screenCaptureEngaged = false;
+  void enqueueScreenCapturePlatformOp(() => ScreenCapture.allowScreenCaptureAsync()).catch(
+    () => {}
+  );
+}
+
+export function acquireScreenCaptureProtection(): Promise<() => void> {
+  // Web has no native capture flag to set (the JS background cover is the
+  // web story); resolving with a noop release keeps one code path.
+  if (Platform.OS === 'web') return Promise.resolve(() => {});
+  screenCaptureHoldCount += 1;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    screenCaptureHoldCount -= 1;
+    disengageScreenCaptureIfIdle();
+  };
+  if (!screenCaptureEngaged && screenCaptureEngageInFlight === null) {
+    const flight = enqueueScreenCapturePlatformOp(async () => {
+      await ScreenCapture.preventScreenCaptureAsync();
+      screenCaptureEngaged = true;
+    });
+    screenCaptureEngageInFlight = flight;
+    const clearFlight = () => {
+      if (screenCaptureEngageInFlight === flight) screenCaptureEngageInFlight = null;
+    };
+    flight.then(clearFlight, clearFlight);
+  }
+  const flight = screenCaptureEngageInFlight;
+  if (flight === null) return Promise.resolve(release);
+  return flight.then(
+    () => {
+      // Every hold may have been released while the engage was in flight;
+      // this is the first moment the flag exists to be cleared.
+      disengageScreenCaptureIfIdle();
+      return release;
+    },
+    (error: unknown) => {
+      // The engage never landed: drop this hold (no platform `allow` —
+      // there is nothing to undo) and let the caller surface the failure.
+      release();
+      throw error;
+    }
+  );
+}
+
+/**
+ * Effect form of the guard for screens whose reveal state already drives an
+ * effect (connect/byok/generation): engages while `active`, releases on
+ * cleanup — including a cleanup that lands while the engage is still in
+ * flight, which releases the moment the hold resolves. Engagement failure
+ * is swallowed: the toggle handlers that await `acquire…` before flipping
+ * reveal own the honest "protection unavailable" copy, and this backstop
+ * must not double-report it.
+ */
+export function useScreenCaptureProtection(active: boolean): void {
+  useEffect(() => {
+    if (!active) return;
+    let release: (() => void) | null = null;
+    let cancelled = false;
+    void acquireScreenCaptureProtection()
+      .then((rel) => {
+        if (cancelled) rel();
+        else release = rel;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      release?.();
+    };
+  }, [active]);
+}
+
 function RootNavigator() {
   const theme = useTheme();
   const [backgroundCovered, setBackgroundCovered] = useState(
@@ -210,6 +366,37 @@ function RootNavigator() {
   const hydrateAppVisibility = useAppVisibilityStore((s) => s.hydrate);
   useForegroundVerification();
 
+  // Native screen-capture protection on the money-bearing routes (see
+  // `isScreenCaptureProtectedPath`), held through the shared ref-counted
+  // guard: engaged on entering a protected route, released on leaving it.
+  // The `cancelled` flag releases a hold whose engage lands *after* a fast
+  // navigation away (which would otherwise leave `FLAG_SECURE` stuck on the
+  // destination screen), and because the guard counts holds, this route's
+  // release can never clear the flag under a stacked secret screen still
+  // holding its own — nor theirs under this route.
+  const pathname = usePathname();
+  useEffect(() => {
+    if (!isScreenCaptureProtectedPath(pathname)) return;
+    let cancelled = false;
+    let release: (() => void) | null = null;
+    void acquireScreenCaptureProtection()
+      .then((rel) => {
+        if (cancelled) rel();
+        else release = rel;
+      })
+      .catch(() => {
+        if (!cancelled) {
+          announce(
+            'Screen-capture protection is unavailable, so balances on this screen can be captured.'
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+      release?.();
+    };
+  }, [pathname]);
+
   useEffect(() => {
     void SplashScreen.hideAsync().catch(() => {
       // Already hidden, or unsupported on this platform. `hideAsync` is
@@ -220,6 +407,39 @@ function RootNavigator() {
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
+
+  // The connected → invalid transition, announced once (#16). The whole
+  // screen swaps under the user when a stored key is rejected mid-session
+  // (a foreground re-verify, a 401 probe), and the element holding
+  // assistive-technology focus is usually among the things unmounting — so
+  // the rejection is spoken and, on iOS, focus is moved to the transition's
+  // heading rather than dropped at the top of the new screen. The
+  // previous-status ref follows `FreshnessNote`'s pattern: seeded `null` so
+  // the opening status only records (a cold launch that never reaches
+  // `connected` — `checking` → `invalid` on a first probe — is not a
+  // rejection of anything the user saw working, and stays unannounced).
+  // Platform split, per `Sheet`/`connect`: iOS moves focus (VoiceOver
+  // speaks the heading it lands on), Android/web announce — never both on
+  // one platform, which double-speaks.
+  const credentialStatus = useCredentialStore((s) => s.status);
+  const prevStatusRef = useRef<ConnectionStatus | null>(null);
+  const invalidHeadingRef = useRef<View>(null);
+  useEffect(() => {
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = credentialStatus;
+    if (prev === null || prev !== 'connected' || credentialStatus !== 'invalid') return;
+    if (Platform.OS === 'ios') {
+      // The heading rendered below for exactly this state: the screens'
+      // own "That key was rejected" headings are per-surface nodes the root
+      // cannot ref, so the transition lands on this root-owned one, whose
+      // label carries the full sentence.
+      const node = invalidHeadingRef.current ? findNodeHandle(invalidHeadingRef.current) : null;
+      const target = node ?? invalidHeadingRef.current;
+      if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+    } else {
+      announce('That key was rejected. OpenRouter no longer accepts the stored key.');
+    }
+  }, [credentialStatus]);
 
   // Read once, before any screen can send a request. The preference lives in
   // app storage and is pushed into the API client by the store, so a session
@@ -280,8 +500,9 @@ function RootNavigator() {
          *                 the same name (was 'Organization')
          *   guardrails    stack title only — in-body title1 drop is owned by
          *                 the W4-2 guardrails package
-         *   +not-found    stack title only — the EmptyState title is the
-         *                 screen's message, not a second screen name
+         *   +not-found    in-body EmptyState title only ('That screen does
+         *                 not exist') — stack title suppressed ('') below,
+         *                 so the EmptyState title is the one heading
          */}
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
         <Stack.Screen name="connect" options={{ title: '', presentation: 'modal' }} />
@@ -293,8 +514,34 @@ function RootNavigator() {
         <Stack.Screen name="workspaces" options={{ title: 'Workspaces' }} />
         <Stack.Screen name="members" options={{ title: 'Members' }} />
         <Stack.Screen name="guardrails" options={{ title: 'Guardrails' }} />
-        <Stack.Screen name="+not-found" options={{ title: 'Not found' }} />
+        <Stack.Screen name="+not-found" options={{ title: '' }} />
       </Stack>
+      {/*
+       * The connected → invalid transition heading (#16, iOS only — other
+       * platforms announce instead; see the effect above). Mounted only
+       * while `invalid`, visually hidden, never interactive: it exists so
+       * the focus move has a root-owned node to land on in the same commit
+       * that swaps the screens to their rejected-key states.
+       */}
+      {Platform.OS === 'ios' && credentialStatus === 'invalid' ? (
+        <View
+          ref={invalidHeadingRef}
+          testID="credential-invalid-heading"
+          accessible
+          accessibilityRole="header"
+          accessibilityLabel="That key was rejected. OpenRouter no longer accepts the stored key."
+          pointerEvents="none"
+          style={{ position: 'absolute', top: 0, left: 0, width: 1, height: 1, opacity: 0 }}
+        />
+      ) : null}
+      {/*
+       * Backstop cover while backgrounded. This sibling `View` cannot cover
+       * RN `Modal` windows or other presented view controllers — those are
+       * separate native windows above this tree, snapshots and all — which
+       * is why secret sheets do not rely on it: they use `Sheet`'s `secure`
+       * prop instead (a `FLAG_SECURE` dialog window on Android, app-switcher
+       * protection on iOS). Here it only ever has to cover this Stack.
+       */}
       {backgroundCovered ? (
         <View
           testID="background-cover"
@@ -326,25 +573,53 @@ function RootNavigator() {
  *    `refetchOnWindowFocus`, and the public catalog, which never opts in,
  *    is excluded from the forced refetch;
  *  - app-visibility hydration retries, if its first read failed and left
- *    the store un-hydrated (a successful read makes this a no-op).
+ *    the store un-hydrated (a successful read makes this a no-op);
+ *  - a copied secret whose 60s clipboard deadline passed while the app was
+ *    hidden is swept (`clearIfExpired`) — the hidden-tab timer that was
+ *    supposed to fire it is throttled or never runs.
+ *
+ * The web runs the identical sweep on `visibilitychange`-visible and on
+ * window `focus`. It previously returned immediately on web, which quietly
+ * falsified two promises the rest of the app makes on its behalf: the
+ * credential store's "already probes `/key` on every return to the
+ * foreground" (the reason `keyInfo` sets `refetchOnWindowFocus: false`)
+ * and the "clipboard clears automatically in about a minute" copy. A key
+ * revoked while a web tab was hidden now surfaces on return, and an
+ * expired copied secret is swept on return instead of waiting for a
+ * throttled timer that may already have been dropped.
  */
 function useForegroundVerification(): null {
   const verify = useCredentialStore((s) => s.verify);
   const hydrateAppVisibility = useAppVisibilityStore((s) => s.hydrate);
   useEffect(() => {
-    if (Platform.OS === 'web') return;
-    const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
-        void clearIfExpired();
-        void verify({ source: 'foreground' });
-        void hydrateAppVisibility();
-      }
-    });
     const unsubOnline = onlineManager.subscribe((online) => {
       if (online) {
         const s = useCredentialStore.getState();
         if (s.status === 'checking' && s.error?.retryable) void s.verify();
       }
+    });
+    const sweep = () => {
+      void clearIfExpired();
+      void verify({ source: 'foreground' });
+      void hydrateAppVisibility();
+    };
+    if (Platform.OS === 'web') {
+      if (typeof document === 'undefined' || typeof window === 'undefined') {
+        return unsubOnline;
+      }
+      const onVisibilityChange = () => {
+        if (!document.hidden) sweep();
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      window.addEventListener('focus', sweep);
+      return () => {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        window.removeEventListener('focus', sweep);
+        unsubOnline();
+      };
+    }
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') sweep();
     });
     return () => {
       sub.remove();
@@ -373,25 +648,40 @@ export default function RootLayout() {
   // the very launch where it matters most.
   setQueryClient(queryClient);
 
-  // Fire-and-forget catalog restore, started on mount and raced against a
-  // short soft deadline. It is never awaited by the boot gate: the restore
-  // promise keeps running after the race settles and hydrates the catalog
-  // underneath the first frame, well before the Models tab is warm.
+  // Fire-and-forget catalog restore, deferred behind
+  // `InteractionManager.runAfterInteractions` so its megabyte-scale
+  // `JSON.parse` + `hydrate` never runs inside the first-paint window: the
+  // native read may resolve instantly, and racing the *wait* against a soft
+  // deadline (the previous shape) still executed that synchronous parse the
+  // moment the read landed. The deferral is bounded by
+  // `PERSIST_MAX_DEFERRAL_MS` — the same bound `armInteractionFlush` gives
+  // the write side — so a permanently busy interaction thread cannot starve
+  // the warm catalog past ~3s. The boot gate never awaits any of this.
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const softDeadline = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, RESTORE_SOFT_DEADLINE_MS);
-    });
-    void Promise.race([restorePublicQueryCache(queryClient), softDeadline]).catch(() => {
-      // `restorePublicQueryCache` never rejects by contract; this only keeps
-      // a future regression there from becoming an unhandled rejection.
-    });
-    // The restore itself is never cancelled (it hydrates whenever the read
-    // lands), but the deadline timer must not outlive the effect: an
-    // uncleared 250ms handle after unmount is exactly the kind of dangling
-    // timer that keeps a jest worker alive.
+    let cancelled = false;
+    let started = false;
+    const startRestore = () => {
+      if (cancelled || started) return;
+      started = true;
+      void restorePublicQueryCache(queryClient).catch(() => {
+        // `restorePublicQueryCache` never rejects by contract; this only
+        // keeps a future regression there from becoming an unhandled
+        // rejection.
+      });
+    };
+    const handle = InteractionManager.runAfterInteractions(startRestore);
+    const maxTimer = setTimeout(() => {
+      handle.cancel();
+      startRestore();
+    }, PERSIST_MAX_DEFERRAL_MS);
+    // Neither the deferred task nor the bound timer may outlive the
+    // effect: a fired-after-unmount restore (or an uncleared 3s handle)
+    // is exactly the kind of dangling work that keeps a jest worker alive
+    // and hydrates a client nobody owns any more.
     return () => {
-      if (timer !== undefined) clearTimeout(timer);
+      cancelled = true;
+      handle.cancel();
+      clearTimeout(maxTimer);
     };
   }, [queryClient]);
 
@@ -408,9 +698,11 @@ export default function RootLayout() {
     const deadline = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, BOOT_DEADLINE_MS);
     });
-    void Promise.race([themePreferenceReady, deadline]).finally(() => {
-      if (!cancelled) setBooted(true);
-    });
+    void Promise.race([Promise.all([themePreferenceReady, reduceMotionReady]), deadline]).finally(
+      () => {
+        if (!cancelled) setBooted(true);
+      }
+    );
     return () => {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);

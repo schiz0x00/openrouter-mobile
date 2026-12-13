@@ -27,13 +27,16 @@
 import { act, fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Linking, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Linking, StyleSheet } from 'react-native';
 
 import OverviewScreen from '@/app/(tabs)/index';
 import { ApiError } from '@/lib/api/errors';
 import { buildTimeRange, formatPointRangeLabel, toApiTimestamp } from '@/lib/format/dates';
+import { formatMoney } from '@/lib/format/numbers';
 import { queryKeys } from '@/hooks/queryKeys';
+import { nowBucketStart } from '@/hooks/queries';
 import { useAnalyticsRangeStore } from '@/state/analyticsRange';
+import { useCredentialStore } from '@/state/credential';
 import { saveCredential } from '@/lib/storage/vault';
 import {
   givenApi,
@@ -48,6 +51,14 @@ type AnalyticsInput = {
   metrics: string[];
   dimensions?: string[];
   timeRange?: { start: string; end: string };
+  /** Full wire contract, captured verbatim: a ranking that secretly sends a
+   * granularity (or a per-bucket `groupLimit`) truncates per bucket and the
+   * period total silently shrinks — the mock must not hide that by routing
+   * on dimensions alone. */
+  granularity?: string;
+  limit?: number;
+  groupLimit?: number;
+  orderBy?: { field: string; direction: 'asc' | 'desc' };
 };
 
 const analyticsCalls: AnalyticsInput[] = [];
@@ -90,6 +101,10 @@ function routeAnalytics(handlers: AnalyticsHandlers) {
         metrics: [...input.metrics],
         dimensions: input.dimensions ? [...input.dimensions] : undefined,
         timeRange: input.timeRange,
+        granularity: input.granularity,
+        limit: input.limit,
+        groupLimit: input.groupLimit,
+        orderBy: input.orderBy ? { ...input.orderBy } : undefined,
       });
       if (input.dimensions?.includes('model')) {
         return response((handlers.models ?? (() => []))(input));
@@ -432,9 +447,9 @@ describe('a regular key sees its own limits and exactly one gate', () => {
       expect(screen.getByText('Spend on this key — not your account balance')).toBeTruthy()
     );
     // ...Key limits (the content a regular key can use) render...
-    expect(screen.getByText('25%')).toBeTruthy();
+    expect(screen.getByText('25%', { hidden: true })).toBeTruthy();
     // ...and the missing capabilities are named by exactly one gate.
-    expect(screen.getAllByText('Create a management key')).toHaveLength(1);
+    expect(screen.getAllByText('Create a Management key')).toHaveLength(1);
     expect(screen.getAllByText('Paste a Management key')).toHaveLength(1);
     // The combined gate lists BOTH missing capabilities — balance and
     // analytics — not just the first one the ternary happened to pick.
@@ -456,8 +471,8 @@ describe('the key card states the cap, its reset and the free-model allowance', 
 
     // $10 cap, $7.50 remaining => 25% of the window used. Lifetime usage is
     // $4.50, which the old numerator would have rendered as 45%.
-    await waitFor(() => expect(screen.getByText('25%')).toBeTruthy());
-    expect(screen.getByText('Used against a $10.00 cap')).toBeTruthy();
+    await waitFor(() => expect(screen.getByText('25%', { hidden: true })).toBeTruthy());
+    expect(screen.getByText('Used against a $10.00 cap', { hidden: true })).toBeTruthy();
     expect(screen.getByText('$7.50 left')).toBeTruthy();
     expect(screen.getByText('UTC day')).toBeTruthy();
   });
@@ -500,7 +515,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     await waitFor(() => expect(screen.getByText('Resets: quarterly')).toBeTruthy());
   });
 
-  it('demotes the uncapped warning to a chip line and makes the remedy a real row', async () => {
+  it('states the uncapped warning once, as the meter, and makes the remedy a real row', async () => {
     givenApi({
       fetchKeyInfo: { ...KEY_FIXTURE, limit: null, limit_remaining: null },
     });
@@ -509,13 +524,15 @@ describe('the key card states the cap, its reset and the free-model allowance', 
 
     await renderScreen(<OverviewScreen />);
 
-    await waitFor(() => expect(screen.getByText('No spend cap')).toBeTruthy());
+    // Exactly one visible statement of the missing cap — the meter's own
+    // ("No spend cap" / "No limit" wording is the meter's, Display-owned);
+    // no chip or icon repeats it.
+    await waitFor(() => expect(screen.getAllByText(/^(No spend cap|No limit)$/).length).toBe(1));
     expect(screen.getByText('A runaway loop bills the account until you notice.')).toBeTruthy();
     expect(screen.queryByText(/blast radius/)).toBeNull();
     // No meter track for "no limit": the balance meter and the free-quota
     // mini-meter are the only tracks on screen.
     expect(screen.getAllByTestId('progress-track')).toHaveLength(2);
-    expect(screen.getByText('No limit')).toBeTruthy();
 
     await fireEvent.press(screen.getByText('Set a limit at openrouter.ai/settings/keys'));
     expect(openURL).toHaveBeenCalledWith('https://openrouter.ai/settings/keys');
@@ -585,7 +602,12 @@ describe('a range switch keeps the previous window on its own axis', () => {
 
     await waitFor(
       () => {
-        expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0);
+        // The headed sections carry the state in their scope slot now; the
+        // separate "Showing previous window" notes are gone.
+        expect(
+          screen.getAllByText('Previous window', { includeHiddenElements: true }).length
+        ).toBeGreaterThan(0);
+        expect(screen.queryByText('Showing previous window')).toBeNull();
         // Still the previous window's plotted range and total...
         expect(screen.getByText(expectedRangeLabel)).toBeTruthy();
         expect(screen.getByText(/\$12\.50 total/)).toBeTruthy();
@@ -726,5 +748,449 @@ describe('overview pull-to-refresh gating and remedies', () => {
     } finally {
       (globalThis as { fetch: unknown }).fetch = originalFetch;
     }
+  });
+});
+
+/**
+ * Round-5 honesty pins: unreported spend, the trimmed trailing bucket,
+ * the ranking wire contract, singular nouns, the double-tap latch, the
+ * exhausted-with-$0-purchased meter, and focus after a self-destroying remedy.
+ */
+describe('round-5 honesty pins', () => {
+  it('pins the top-models ranking wire contract: no granularity, limit 7, orderBy total_usage', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 12.5,
+          request_count: 7,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+      ],
+      models: () => [{ model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 }],
+    });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+    await waitFor(() =>
+      expect(analyticsCalls.some((call) => call.dimensions?.includes('model'))).toBeTruthy()
+    );
+
+    const modelCalls = analyticsCalls.filter((call) => call.dimensions?.includes('model'));
+    const ranking = modelCalls.at(-1);
+    expect(ranking?.granularity).toBeUndefined();
+    expect(ranking?.limit).toBe(7);
+    expect(ranking?.groupLimit).toBeUndefined();
+    expect(ranking?.orderBy).toEqual({ field: 'total_usage', direction: 'desc' });
+    // Contrast: the series read DOES send its bucket granularity.
+    const seriesCall = analyticsCalls.find(
+      (call) => !call.dimensions && call.timeRange?.start === currentWindowStart()
+    );
+    expect(seriesCall?.granularity).toBe('day');
+  });
+
+  it('reports spend as not reported — never free/$0 — when the spend column is absent', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          // No total_usage column: the server omits a metric it has no data for.
+          request_count: 5,
+          tokens_prompt: 1000,
+          tokens_completion: 0,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByText('Spend was not reported for this window')).toBeTruthy()
+    );
+    expect(screen.queryByText('All requests free in this window')).toBeNull();
+    expect(screen.queryByText(/Nothing was billed/)).toBeNull();
+    // The stat row still reports what WAS measured, with cost honestly blank.
+    expect(screen.getByText('Spend not reported')).toBeTruthy();
+    expect(screen.getAllByText('—').length).toBeGreaterThan(0);
+  });
+
+  it('shows a single ranking error below the collapsed empty panel when an empty window’s models read fails', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 0,
+          tokens_prompt: 0,
+          tokens_completion: 0,
+        },
+      ],
+      models: () => {
+        throw new ApiError({ kind: 'server', message: 'Ranking unavailable.' });
+      },
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('No activity in this window')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('Ranking unavailable.')).toHaveLength(1));
+    expect(screen.queryByText('This period')).toBeNull();
+  });
+
+  it('singularises count nouns at 1 in the previous-period detail and the free-spend line', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 1,
+          tokens_prompt: 10,
+          tokens_completion: 0,
+        },
+      ],
+      previous: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 1,
+          tokens_prompt: 1,
+          tokens_completion: 0,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('1 request · $0.00 spend')).toBeTruthy());
+    expect(screen.queryByText('1 requests')).toBeNull();
+  });
+
+  it('does not stack a duplicate detail screen on a rapid double-tap of a ranked model', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 12.5,
+          request_count: 7,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+      ],
+      models: () => [{ model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 }],
+    });
+
+    await renderScreen(<OverviewScreen />);
+    const row = await waitFor(() => screen.getByText(/claude-sonnet/));
+
+    (routerMock.push as jest.Mock).mockClear();
+    await fireEvent.press(row);
+    await fireEvent.press(row);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/model/[id]',
+      params: { id: 'anthropic/claude-sonnet-4.5' },
+    });
+  });
+
+  it('renders a full meter (not a dash) for an exhausted balance with $0 purchased', async () => {
+    givenApi({ fetchCredits: { total_credits: 0, total_usage: 5 } });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('$5.00 of $0.00 used')).toBeTruthy());
+    expect(screen.getAllByTestId('progress-track').length).toBeGreaterThan(0);
+    expect(screen.queryByTestId('progress-overflow')).toBeNull();
+  });
+
+  it('moves focus to the chart section and announces after the Show-last-90-days remedy', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 0,
+          tokens_prompt: 0,
+          tokens_completion: 0,
+        },
+      ],
+    });
+    const focusSpy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus');
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    try {
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() => expect(screen.getByText('No activity in this window')).toBeTruthy());
+      focusSpy.mockClear();
+      announceSpy.mockClear();
+
+      await fireEvent.press(screen.getByText('Show last 90 days'));
+
+      await waitFor(() => expect(focusSpy).toHaveBeenCalled());
+      expect(announceSpy).toHaveBeenCalledWith('Showing last 90 days');
+    } finally {
+      focusSpy.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('states the tier-honest disconnected promise and the shared headline', async () => {
+    await renderScreen(<OverviewScreen />, { tier: null });
+
+    await waitFor(() => expect(screen.getByText('No account connected')).toBeTruthy());
+    expect(screen.getByText(/A Management key unlocks your balance/)).toBeTruthy();
+    expect(screen.queryByText(/becomes your balance/)).toBeNull();
+  });
+});
+
+describe('round-5 trimmed current week (90D)', () => {
+  function route90d(
+    handler: (input: AnalyticsInput, isCurrent: boolean) => Record<string, unknown>[]
+  ) {
+    const currentStart = toApiTimestamp(buildTimeRange('90d').start);
+    routeAnalytics({
+      stats: (input) => handler(input, input.timeRange?.start === currentStart),
+    });
+  }
+
+  function trailingDayIso(): string {
+    return new Date(buildTimeRange('90d').end.getTime() - 86_400_000).toISOString();
+  }
+
+  it('shows the partial current week instead of "nothing billed" when only it carried spend', async () => {
+    useAnalyticsRangeStore.setState({ overviewRange: '90d' });
+    route90d((input, isCurrent) =>
+      isCurrent
+        ? [
+            {
+              date__day: trailingDayIso(),
+              total_usage: 42,
+              request_count: 3,
+              tokens_prompt: 100,
+              tokens_completion: 0,
+            },
+          ]
+        : []
+    );
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('Current week to date shows spend')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+    expect(screen.getByText(/in the current partial week/)).toBeTruthy();
+    // The period stats describe the same spend and stay on screen.
+    expect(screen.getByText('This period')).toBeTruthy();
+    expect(screen.queryByText('No activity in this window')).toBeNull();
+    expect(screen.queryByText(/Nothing was billed/)).toBeNull();
+  });
+
+  it('rates burn over the same window the total covers, trimmed bucket included', async () => {
+    useAnalyticsRangeStore.setState({ overviewRange: '90d' });
+    route90d((input, isCurrent) =>
+      isCurrent
+        ? [
+            {
+              date__day: input.timeRange!.start,
+              total_usage: 70,
+              request_count: 7,
+              tokens_prompt: 100,
+              tokens_completion: 0,
+            },
+            {
+              date__day: trailingDayIso(),
+              total_usage: 30,
+              request_count: 3,
+              tokens_prompt: 100,
+              tokens_completion: 0,
+            },
+          ]
+        : []
+    );
+
+    await renderScreen(<OverviewScreen />);
+
+    // windowTotal $100 over the whole elapsed window (whose exact length
+    // floors to week boundaries, hence computed here rather than hardcoded).
+    // The old completed-buckets-only mean understated this (it excluded the $30).
+    await waitFor(() => expect(screen.getByText(/\$100\.00 total/)).toBeTruthy(), {
+      timeout: 5_000,
+    });
+    // The screen's window is bucket-anchored (useOverviewAnalytics), so the
+    // expectation must anchor the same way rather than at raw `now`.
+    const range90 = buildTimeRange('90d', nowBucketStart('90d'));
+    const elapsedDays = (range90.end.getTime() - range90.start.getTime()) / 86_400_000;
+    const expectedRateText = `~${formatMoney(100 / elapsedDays)}/day`;
+    const expectedRate = new RegExp(expectedRateText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    expect(screen.getByText(expectedRate)).toBeTruthy();
+    expect(screen.getByText(/Incl\. current week to date/)).toBeTruthy();
+    // Weekly peaks are labelled as weeks, in the chart's a11y summary.
+    expect(screen.queryAllByLabelText(/week of/).length).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * Spillover pins: net-negative rankings keep their spend figures, the
+ * disconnected/checking branches surface the credential error, paused
+ * first-load sections say "offline" instead of pulsing forever, and the
+ * initial skeleton keeps its headings reachable under one loading label.
+ */
+describe('spillover fixes', () => {
+  it('keeps spend values for a net-negative ranking — no by-tokens claim', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: -11,
+          request_count: 11,
+          tokens_prompt: 10_099,
+          tokens_completion: 0,
+        },
+      ],
+      models: () => [
+        {
+          model: 'anthropic/refunded-a',
+          total_usage: -1,
+          request_count: 2,
+          tokens_prompt: 100,
+          tokens_completion: 0,
+        },
+        {
+          model: 'openai/refunded-b',
+          total_usage: -10,
+          request_count: 9,
+          tokens_prompt: 9_999,
+          tokens_completion: 0,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByText('Ranked by spend — no positive spend in this window')).toBeTruthy()
+    );
+    expect(screen.queryByText('Ranked by tokens — no spend in this window')).toBeNull();
+    // Spend figures in spend order (least negative first), not token values.
+    // (`-$1.00` also appears as the cost-per-request stat, hence getAllByText.)
+    expect(screen.getAllByText('-$1.00').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('-$10.00').length).toBeGreaterThan(0);
+  });
+
+  it('surfaces both the credential error message and its remedy when disconnected', async () => {
+    await renderScreen(<OverviewScreen />, { tier: null });
+    await waitFor(() => expect(screen.getByText('No account connected')).toBeTruthy());
+
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'disconnected',
+        error: new ApiError({
+          kind: 'unauthorized',
+          message: 'OpenRouter did not accept this key.',
+          remedy: 'Create a fresh key at openrouter.ai/settings/keys.',
+        }),
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText('OpenRouter did not accept this key.')).toBeTruthy()
+    );
+    expect(screen.getByText('Create a fresh key at openrouter.ai/settings/keys.')).toBeTruthy();
+  });
+
+  it('checking + error retries with verify() while the error is retained', async () => {
+    await renderScreen(<OverviewScreen />, { tier: null });
+    await waitFor(() => expect(screen.getByText('No account connected')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+
+    // Replace the probe with a spy: the real verify() outcome depends on
+    // vault state earlier tests in this file leave behind, but the wiring
+    // under test is simply "retry calls verify()".
+    const originalVerify = useCredentialStore.getState().verify;
+    const verifyMock = jest.fn(async () => 'failed' as const);
+    try {
+      await act(async () => {
+        useCredentialStore.setState({
+          status: 'checking',
+          profile: null,
+          // Pin the flag the harness seed does not reset: a leaked `true` from
+          // an earlier test would disable the retry button under test.
+          isRevalidating: false,
+          verify: verifyMock as never,
+          error: new ApiError({ kind: 'server', message: 'Could not reach OpenRouter.' }),
+        });
+      });
+
+      await waitFor(() => expect(screen.getByText('Could not reach OpenRouter.')).toBeTruthy());
+      await fireEvent.press(screen.getByText('Try again'));
+      await waitFor(() => expect(verifyMock).toHaveBeenCalledTimes(1));
+      // The spy does not clear the store error, so the ErrorState (not a
+      // skeleton) is still what the checking branch renders after the probe.
+      expect(screen.getByText('Could not reach OpenRouter.')).toBeTruthy();
+    } finally {
+      useCredentialStore.setState({ verify: originalVerify });
+    }
+  });
+
+  it('shows offline retries for paused chart and models reads while stats stay quiet', async () => {
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      () => new Promise<never>(() => undefined)
+    );
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText('$19.00 of $20.00 used')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+    await act(async () => {});
+
+    onlineManager.setOnline(false);
+    try {
+      await waitFor(() =>
+        expect(screen.getAllByText('You are offline.').length).toBeGreaterThan(1)
+      );
+      // The stats section shares the chart's read: it stays quiet (no second
+      // error, no endlessly pulsing skeleton) under its heading.
+      expect(screen.getByText('This period')).toBeTruthy();
+      expect(screen.queryByLabelText('Loading this period')).toBeNull();
+      expect(screen.queryByLabelText('Loading spend over time')).toBeNull();
+      expect(screen.queryByLabelText('Loading top models')).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await act(async () => {});
+  });
+
+  it('keeps skeleton headings reachable under a single Loading overview label', async () => {
+    routeAnalytics({});
+    await renderScreen(<OverviewScreen />, { hydrated: false });
+
+    await waitFor(() => expect(screen.getByLabelText('Loading overview')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+    for (const title of ['Left', 'Spend over time', 'This period', 'Key limits', 'Top models']) {
+      expect(screen.getByLabelText(title)).toBeTruthy();
+    }
+  });
+
+  it('speaks a flat trend as "Level." in the chart label, via the shared trendWord', async () => {
+    // First-half sum 30 (3 × $10) vs second-half sum 30 (4 × $7.50): flat.
+    routeAnalytics({
+      stats: (input) => {
+        const start = new Date(input.timeRange!.start).getTime();
+        return [10, 10, 10, 7.5, 7.5, 7.5, 7.5].map((total, i) => ({
+          date__day: new Date(start + i * 86_400_000).toISOString(),
+          total_usage: total,
+          request_count: 10,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        }));
+      },
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.queryAllByLabelText(/Level\./).length).toBeGreaterThan(0));
+    expect(screen.queryAllByLabelText(/Trending flat/).length).toBe(0);
   });
 });

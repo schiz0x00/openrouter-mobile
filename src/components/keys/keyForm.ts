@@ -21,7 +21,7 @@
 
 import { summarizeKeyUsage, type KeyUsageSummary } from '../../lib/analytics/summary';
 import type { ApiKey, LimitReset } from '../../lib/api/schemas';
-import { formatMoney } from '../../lib/format/numbers';
+import { formatMoney, NO_SPEND_CAP_LABEL } from '../../lib/format/numbers';
 
 export const RESET_OPTIONS = [
   { value: 'daily', label: 'Daily' },
@@ -31,6 +31,37 @@ export const RESET_OPTIONS = [
 ] as const;
 
 export type ResetChoice = (typeof RESET_OPTIONS)[number]['value'];
+
+/** The one cap-mode choice, same order/labels on create and edit (#70). */
+export const CAP_MODE_OPTIONS = [
+  { value: 'capped', label: 'Cap it' },
+  { value: 'uncapped', label: 'No limit' },
+] as const;
+export type CapMode = (typeof CAP_MODE_OPTIONS)[number]['value'];
+/**
+ * Canonical uncapped wording for statements: an alias of the one definition
+ * in `lib/format/numbers` (`NO_SPEND_CAP_LABEL`), kept under this name for
+ * existing importers. The literal lives in exactly one place, so the chip
+ * here and the meter statement in `ui/Display` can never drift apart.
+ */
+export const UNCAPPED_TERM = NO_SPEND_CAP_LABEL;
+
+/** Plain-decimal expansion for form seeding (handles exponent forms). */
+export function decimalSeed(value: number): string {
+  if (!Number.isFinite(value) || value === 0) return '0';
+  const sign = value < 0 ? '-' : '';
+  const abs = Math.abs(value);
+  const [mantissa, expStr] = abs.toString().split('e');
+  const mant = mantissa ?? '0';
+  const exp = expStr ? parseInt(expStr, 10) : 0;
+  const digits = mant.replace('.', '');
+  const dotPos = (mant.indexOf('.') === -1 ? mant.length : mant.indexOf('.')) + exp;
+  let out: string;
+  if (dotPos <= 0) out = `0.${'0'.repeat(-dotPos)}${digits}`;
+  else if (dotPos >= digits.length) out = `${digits}${'0'.repeat(dotPos - digits.length)}`;
+  else out = `${digits.slice(0, dotPos)}.${digits.slice(dotPos)}`;
+  return sign + out.replace(/\.?0+$/, (m) => (m.includes('.') ? '' : m));
+}
 
 export const RESET_TO_API: Record<ResetChoice, 'daily' | 'weekly' | 'monthly' | null> = {
   daily: 'daily',
@@ -52,6 +83,20 @@ export function asResetChoice(value: LimitReset): ResetChoice {
   return value === 'daily' || value === 'weekly' || value === 'monthly' ? value : 'never';
 }
 
+/**
+ * The one caption under the reset-period picker, rendered identically on the
+ * Keys tab's create sheet and the key detail screen's edit form so the two
+ * can never drift into two different explanations of the same control. The
+ * detail screen also uses it as the refill clause of its cap-amount hint.
+ * `never` states the consequence (no automatic refill); every cadence the
+ * picker offers states what the choice means (how often the cap refills).
+ */
+export function resetCaption(choice: ResetChoice): string {
+  return choice === 'never'
+    ? 'The cap does not refill automatically.'
+    : 'How often the cap refills to its full amount.';
+}
+
 /** The name a key is shown by everywhere: its chosen name, its redacted label. */
 export function displayName(key: Pick<ApiKey, 'name' | 'label'>): string {
   return key.name?.trim() || key.label || 'Unnamed key';
@@ -70,7 +115,7 @@ export function isKeyCapped(key: { limit?: number | null | undefined }): boolean
   // 0 reads as "No limit" (formatCap): a zero cap cannot be produced by any
   // write route, and treating it as a real cap would suppress the uncapped
   // warning and block the edit form.
-  return key.limit !== null && key.limit !== undefined && key.limit !== 0;
+  return key.limit !== null && key.limit !== undefined && key.limit > 0;
 }
 
 /**
@@ -90,10 +135,12 @@ export type CapMeterInput =
  * "used of cap" for a meter caption, rendered identically on the list and on
  * the key's own screen so the two can never disagree about the same numbers.
  *
- * An uncapped key has no meter to caption; the string it returns is the
- * standing wording for that state ("No spend cap"), kept here so a caller
- * that still renders a caption beside a null value says the same thing in
- * both places.
+ * An uncapped key has no meter to caption. Both callers gate on capped, so
+ * this branch is defensive only: it returns the meter's caption half,
+ * "Spend cap", so a caller that still renders a caption beside a no-limit
+ * meter value reads "Spend cap" over the canonical uncapped label
+ * (`NO_SPEND_CAP_LABEL`, "No spend cap") instead of repeating the same
+ * statement twice.
  */
 export function capMeterCaption(keySummary: CapMeterInput): string {
   const summary: KeyUsageSummary =
@@ -104,7 +151,7 @@ export function capMeterCaption(keySummary: CapMeterInput): string {
           limit: keySummary.limit ?? null,
           limit_remaining: keySummary.limit_remaining ?? null,
         });
-  if (summary.isUncapped || summary.limit === null || summary.limit === 0) return 'No spend cap';
+  if (summary.isUncapped || summary.limit === null || !(summary.limit > 0)) return 'Spend cap';
   const spent = summary.windowedSpend ?? summary.spentInWindow ?? summary.usage;
   return `${formatMoney(spent)} of ${formatMoney(summary.limit)}`;
 }

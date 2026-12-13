@@ -31,8 +31,3 @@ export function easeOut(theme: Theme) {
 export function easeInOut(theme: Theme) {
   return bezier(theme.motion.easing.easeInOut);
 }
-
-/** The token `standard` curve ([0.2, 0, 0, 1]) as a Reanimated easing. */
-export function easeStandard(theme: Theme) {
-  return bezier(theme.motion.easing.standard);
-}

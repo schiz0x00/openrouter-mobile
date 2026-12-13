@@ -9,8 +9,10 @@
  *   - Whole-row Pressable, `minHeight` 44 — the entire row is the target,
  *     not just the ~31pt native switch.
  *   - One screen-reader stop: role `switch` with `accessibilityState.checked`
- *     and the label + detail merged into a single announcement. The visible
- *     texts are hidden from AT so the sentence is not read three times.
+ *     and the label + detail merged into a single announcement (or a
+ *     caller-supplied `accessibilityLabel`, for rows whose visible label alone
+ *     does not say what the switch controls). The visible texts are hidden
+ *     from AT so the sentence is not read three times.
  *   - A shared custom animated switch (BYOK's proven 46×28 geometry) instead
  *     of RN Switch: no single `thumbColor` clears contrast on both tracks in
  *     the dark theme (near-black thumb on chartreuse vs on a near-black off
@@ -20,8 +22,8 @@
  *     toggle actually flips — callers never add their own.
  */
 
-import React, { useEffect } from 'react';
-import { I18nManager, Pressable, StyleSheet, View } from 'react-native';
+import React, { useEffect, useRef } from 'react';
+import { I18nManager, Platform, Pressable, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 
 import { easeOut } from '../../theme/motion';
@@ -33,6 +35,15 @@ export type ToggleTone = 'accent' | 'danger';
 export interface ToggleRowProps {
   label: string;
   detail?: string;
+  /**
+   * Announcement override for the switch. Defaults to `label` and `detail`
+   * merged (`[label, detail].join(', ')`). Pass this when the visible label
+   * needs spoken context the row does not show — e.g. guardrails' per-provider
+   * ZDR switches, whose visible labels are bare provider names under one
+   * shared heading — without repeating that context as a visible caption on
+   * every row.
+   */
+  accessibilityLabel?: string;
   value: boolean;
   onToggle: (next: boolean) => void;
   tone?: ToggleTone;
@@ -58,6 +69,7 @@ const THUMB_TRAVEL = TRACK_WIDTH - THUMB_SIZE - TRACK_PADDING * 2 - TRACK_BORDER
 export function ToggleRow({
   label,
   detail,
+  accessibilityLabel,
   value,
   onToggle,
   tone = 'accent',
@@ -68,17 +80,32 @@ export function ToggleRow({
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const progress = useSharedValue(value ? 1 : 0);
-
+  // Seeded at the current value above, so scheduling `withTiming` to that
+  // same target on mount/recycle/theme-flip is a full-duration no-op per
+  // instance. Track the last target instead: the first run and any
+  // unchanged-target run settle directly and never schedule an animation;
+  // only an actual flip animates. Motion tokens are read through a ref so
+  // `theme` stays out of the deps — a theme flip repaints every switch in
+  // the tree and must not re-run this effect app-wide.
+  const prevValueRef = useRef<boolean | null>(null);
+  const themeRef = useRef(theme);
   useEffect(() => {
-    if (reduceMotion) {
+    themeRef.current = theme;
+  }, [theme]);
+  useEffect(() => {
+    if (prevValueRef.current === value) return;
+    const first = prevValueRef.current === null;
+    prevValueRef.current = value;
+    if (first || reduceMotion) {
       progress.value = value ? 1 : 0;
       return;
     }
+    const activeTheme = themeRef.current;
     progress.value = withTiming(value ? 1 : 0, {
-      duration: theme.motion.duration.fast,
-      easing: easeOut(theme),
+      duration: activeTheme.motion.duration.fast,
+      easing: easeOut(activeTheme),
     });
-  }, [value, reduceMotion, progress, theme]);
+  }, [value, reduceMotion, progress]);
 
   // Travel is signed by direction: in RTL the thumb rests at the right
   // (cross-start) and the "on" end is to its left, so an always-positive
@@ -106,7 +133,7 @@ export function ToggleRow({
       ? onThumbColor
       : theme.colors.textTertiary;
 
-  const a11yLabel = [label, detail].filter(Boolean).join(', ');
+  const a11yLabel = accessibilityLabel ?? [label, detail].filter(Boolean).join(', ');
 
   return (
     <Pressable
@@ -120,6 +147,18 @@ export function ToggleRow({
       accessibilityRole="switch"
       accessibilityLabel={a11yLabel}
       accessibilityState={{ checked: value, disabled }}
+      {...(Platform.OS === 'web'
+        ? ({
+            'aria-checked': value,
+            onKeyDown: (e: { key: string; preventDefault?: () => void; repeat?: boolean }) => {
+              if (e.key === ' ' && !disabled && !e.repeat) {
+                e.preventDefault?.();
+                void haptics.selection();
+                onToggle(!value);
+              }
+            },
+          } as Record<string, unknown>)
+        : null)}
       style={({
         pressed,
         hovered,
@@ -152,6 +191,7 @@ export function ToggleRow({
         style={styles.text}
         accessibilityElementsHidden
         importantForAccessibility="no-hide-descendants"
+        {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
       >
         <Text variant="body" tone={disabled ? 'disabled' : 'primary'}>
           {label}
@@ -166,6 +206,7 @@ export function ToggleRow({
       <View
         accessibilityElementsHidden
         importantForAccessibility="no-hide-descendants"
+        {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
         style={[
           styles.track,
           {

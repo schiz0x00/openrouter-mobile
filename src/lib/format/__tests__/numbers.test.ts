@@ -36,6 +36,7 @@ import {
   formatPercent,
   formatPercentValue,
   formatPricePer1M,
+  formatRate,
   formatThroughput,
   formatTickValue,
   formatTokens,
@@ -104,6 +105,18 @@ describe('formatMoney', () => {
     expect(formatMoney(1.5)).toBe('$1.50');
     expect(formatMoney(12.3456)).toBe('$12.35');
     expect(formatMoney(999.994)).toBe('$999.99');
+  });
+
+  it('compacts on the rounded magnitude at the $1K seam', () => {
+    // 999.995 rounds to $1,000.00 at 2 dp — wider, and formatted differently,
+    // from the $1K one cent higher. Deciding compactness on the unrounded
+    // value gave '$1,000.00' beside '$1K'; the rounded magnitude promotes.
+    expect(formatMoney(999.995)).toBe('$1K');
+    expect(formatMoney(999.999)).toBe('$1K');
+    expect(formatMoney(-999.995)).toBe('-$1K');
+    // Only when compact is on: an explicit grouped rendering keeps the
+    // grouped form at the same value.
+    expect(formatMoney(999.995, { compact: false })).toBe('$1,000.00');
   });
 
   /**
@@ -506,6 +519,21 @@ describe('formatPercent', () => {
     expect(formatPercent(9.99)).toBe('999%');
   });
 
+  it('renders 0 dp once the 1 dp value rounds up to 100%', () => {
+    // 99.95% at 1 dp is "100.0%" beside the "100%" at exactly 100 — equal
+    // magnitudes at different precisions. Decide on the rounded magnitude.
+    expect(formatPercent(0.9995)).toBe('100%');
+    expect(formatPercent(0.9996)).toBe('100%');
+    expect(formatPercent(1)).toBe('100%');
+    // The sign survives the promotion, as it does on every other branch.
+    expect(formatPercent(-0.9996)).toBe('-100%');
+    expect(formatPercent(0.9994)).toBe('99.9%');
+    // And on the grouped 100–999% branch below the seam, where `abs` would
+    // otherwise render a drop as a gain.
+    expect(formatPercent(-1.2345)).toBe('-123%');
+    expect(formatPercent(1.2345)).toBe('123%');
+  });
+
   it('groups thousands when an explicit precision is requested', () => {
     // Compacting here would discard the decimals the caller asked for.
     expect(formatPercent(12.345, { decimals: 2 })).toBe('1,234.50%');
@@ -548,6 +576,25 @@ describe('formatDuration', () => {
     expect(formatDuration(125_000)).toBe('2 m 05 s');
   });
 
+  it('promotes on the rounded magnitude at every unit seam', () => {
+    // 999.5 ms used to render '1000 ms' while the axis said '1s' — the Usage
+    // latency headline and its own chart axis disagreed at ~1 s. Rounding to
+    // whole milliseconds first keeps the two in step at each boundary.
+    expect(formatDuration(999.4)).toBe('999 ms');
+    expect(formatDuration(999.5)).toBe('1 s');
+    expect(formatDuration(59_999.5)).toBe('1 m 00 s');
+    expect(formatDuration(3_599_999)).toBe('1 h 00 m');
+    expect(formatDuration(3_600_000)).toBe('1 h 00 m');
+    expect(formatDuration(7_200_000)).toBe('2 h 00 m');
+  });
+
+  it('decomposes negative durations instead of printing raw milliseconds', () => {
+    expect(formatDuration(-840)).toBe('-840 ms');
+    expect(formatDuration(-1500)).toBe('-1.5 s');
+    expect(formatDuration(-70_000)).toBe('-1 m 10 s');
+    expect(formatDuration(-999.5)).toBe('-1 s');
+  });
+
   it('returns a dash for null', () => {
     expect(formatDuration(null)).toBe('—');
   });
@@ -583,6 +630,27 @@ describe('formatThroughput', () => {
 describe('formatInteger', () => {
   it('groups and rounds', () => {
     expect(formatInteger(1234567.8)).toBe('1,234,568');
+  });
+
+  it('never renders a negative zero', () => {
+    // Math.round(-0.4) is -0, and Intl formats it signed: '-0' for a count
+    // that rounded to nothing. Reachable via formatTokens on negative
+    // fractional counts.
+    expect(formatInteger(-0.4)).toBe('0');
+    expect(formatInteger(-0.4)).not.toBe('-0');
+    expect(formatTokens(-0.4)).toBe('0');
+  });
+});
+
+describe('formatRate', () => {
+  it('keeps the sign on the sub-resolution bound', () => {
+    // An unsigned bound renders −0.02 identical to +0.02 — the failure
+    // formatMoney/formatPercent were fixed to avoid on their bounds.
+    expect(formatRate(-0.02, 'tok/s')).toBe('-<0.1 tok/s');
+    expect(formatRate(0.02, 'tok/s')).toBe('<0.1 tok/s');
+    expect(formatRate(-42.5, 'tok/s')).toBe('-43 tok/s');
+    expect(formatRate(0, 'tok/s')).toBe('0.0 tok/s');
+    expect(formatRate(null, 'tok/s')).toBe('—');
   });
 });
 
@@ -637,5 +705,51 @@ describe('parseAmountInput', () => {
   it('still reads the leading- and trailing-dot forms people type', () => {
     expect(parseAmountInput('.5')).toBe(0.5);
     expect(parseAmountInput('5.')).toBe(5);
+  });
+
+  it('reads a decimal comma as a decimal, not as concatenated digits', () => {
+    // The bug: stripping the comma turned '25,50' into 2550 — a $2,550 cap
+    // minted for a $25.50 intent, and the same ×100 written over an existing
+    // key from its detail screen. A lone comma with 1–2 trailing digits is
+    // the decimal comma a de-DE decimal pad produces.
+    expect(parseAmountInput('25,50')).toBe(25.5);
+    expect(parseAmountInput('12,50')).toBe(12.5);
+    expect(parseAmountInput('1,5')).toBe(1.5);
+    expect(parseAmountInput('25,5')).toBe(25.5);
+    expect(parseAmountInput(',5')).toBe(0.5);
+    expect(parseAmountInput('$25,50')).toBe(25.5);
+  });
+
+  it('reads EU thousands dots with a decimal comma', () => {
+    expect(parseAmountInput('1.234,56')).toBe(1234.56);
+    expect(parseAmountInput('1.234,50')).toBe(1234.5);
+    expect(parseAmountInput('1.234.567,89')).toBe(1234567.89);
+    // No grouping is also fine: the comma alone decides.
+    expect(parseAmountInput('1234,50')).toBe(1234.5);
+  });
+
+  it('keeps strict thousands groups as thousands', () => {
+    // Pinned behaviour that must not move while decimal commas are added.
+    expect(parseAmountInput('1,234.50')).toBe(1234.5);
+    expect(parseAmountInput('2,500')).toBe(2500);
+    expect(parseAmountInput('1,234')).toBe(1234);
+    expect(parseAmountInput('1,234,567')).toBe(1234567);
+    expect(parseAmountInput('1,234,567.89')).toBe(1234567.89);
+    expect(parseAmountInput('12,345')).toBe(12345);
+  });
+
+  it('refuses ambiguous comma shapes instead of guessing a bigger cap', () => {
+    // Neither a decimal comma (1–2 fractional digits) nor strict 3-digit
+    // thousands groups: each of these silently concatenated to a different
+    // (larger) amount under the old strip-everything parse.
+    expect(parseAmountInput('1,2345')).toBeNull();
+    expect(parseAmountInput('12,34,56')).toBeNull();
+    expect(parseAmountInput('1,23,456')).toBeNull();
+    expect(parseAmountInput('12,3456')).toBeNull();
+    expect(parseAmountInput('25,')).toBeNull();
+    expect(parseAmountInput(',')).toBeNull();
+    expect(parseAmountInput('12,34.50')).toBeNull();
+    expect(parseAmountInput('1.23,50')).toBeNull();
+    expect(parseAmountInput('1,234.567,89')).toBeNull();
   });
 });

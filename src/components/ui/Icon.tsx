@@ -7,9 +7,18 @@
  * type lists — a name that does not exist is a runtime blank on that platform,
  * not a compile error, so the check has to happen when the names are chosen.
  *
- * Icons are decorative everywhere they are used: every control that carries an
- * icon also carries a text label or an accessibility label, so icons are marked
- * hidden from assistive technology rather than announced as noise.
+ * The catalogue is deliberately only the names with a production caller.
+ * Tab-bar glyphs are NOT here: the tab bar owns them via
+ * `NativeTabs.Trigger.Icon` (SF `cube.fill` / Material `box` for Models —
+ * converging the in-body catalogue on that pair previously left three
+ * divergent Android "models" glyphs, `inventory_2` and `view_in_ar`
+ * included, for one concept).
+ *
+ * Icons are decorative everywhere they are used by default: every control
+ * that carries an icon also carries a text label or an accessibility label,
+ * so icons are marked hidden from assistive technology rather than announced
+ * as noise. Pass `accessibilityLabel` only when the icon is the sole content
+ * of its control.
  */
 
 import { SymbolView, type AndroidSymbol, type SFSymbol } from 'expo-symbols';
@@ -19,34 +28,21 @@ import { useTheme } from '../../theme/ThemeProvider';
 import type { TextTone } from './Text';
 
 type IconName =
-  | 'home'
   | 'usage'
-  | 'models'
   | 'keys'
-  | 'settings'
-  | 'balance'
-  | 'activity'
-  | 'activityKey'
   | 'search'
-  | 'refresh'
   | 'add'
   | 'delete'
   | 'warning'
   | 'lock'
   | 'copy'
   | 'external'
-  | 'back'
   | 'chevron'
   | 'info'
-  | 'trendUp'
-  | 'trendDown'
-  | 'speed'
-  | 'category'
   | 'key'
   | 'check'
   | 'eye'
   | 'eye-off'
-  | 'cube'
   | 'close';
 
 interface IconSpec {
@@ -60,40 +56,25 @@ interface IconSpec {
  * glyphs or vice versa.
  */
 const ICONS: Record<IconName, IconSpec> = {
-  home: { ios: 'house.fill', android: 'home' },
   usage: { ios: 'chart.bar.fill', android: 'bar_chart' },
-  models: { ios: 'cube.fill', android: 'inventory_2' },
+  // The management-key tier glyph on the connect screen (vs `key` below for
+  // the inference-key tier) — a live caller, so it stays.
   keys: { ios: 'key.fill', android: 'key' },
-  settings: { ios: 'gearshape.fill', android: 'settings' },
-  balance: { ios: 'creditcard.fill', android: 'account_balance_wallet' },
-  activity: { ios: 'list.bullet', android: 'history' },
-  activityKey: { ios: 'bolt.fill', android: 'bolt' },
   search: { ios: 'magnifyingglass', android: 'search' },
-  refresh: { ios: 'arrow.clockwise', android: 'refresh' },
   add: { ios: 'plus', android: 'add' },
   delete: { ios: 'trash', android: 'delete' },
   warning: { ios: 'exclamationmark.triangle.fill', android: 'warning' },
   lock: { ios: 'lock.fill', android: 'lock' },
   copy: { ios: 'doc.on.doc', android: 'content_copy' },
   external: { ios: 'arrow.up.right.square', android: 'open_in_new' },
-  back: { ios: 'chevron.left', android: 'arrow_back' },
   chevron: { ios: 'chevron.right', android: 'chevron_right' },
   info: { ios: 'info.circle.fill', android: 'info' },
-  trendUp: { ios: 'arrow.up.right', android: 'trending_up' },
-  trendDown: { ios: 'arrow.down.right', android: 'trending_down' },
-  speed: { ios: 'gauge.with.dots.needle.50percent', android: 'speed' },
-  category: { ios: 'square.grid.2x2.fill', android: 'category' },
   key: { ios: 'key.horizontal.fill', android: 'key' },
   // Verified in both shipped symbol tables: sf-symbols-typescript 2.2.0 and
   // expo-symbols' symbols.json.
   check: { ios: 'checkmark', android: 'check' },
   eye: { ios: 'eye.fill', android: 'visibility' },
   'eye-off': { ios: 'eye.slash.fill', android: 'visibility_off' },
-  // Material Symbols has no glyph named `cube`; `view_in_ar` is its cube
-  // outline glyph and is present in symbols.json. An unverified name would
-  // be a silent blank on Android, so the verified equivalent is used here
-  // rather than the SF name copied across.
-  cube: { ios: 'cube.fill', android: 'view_in_ar' },
   close: { ios: 'xmark', android: 'close' },
 };
 
@@ -102,7 +83,7 @@ export type { IconName };
 export interface IconProps {
   name: IconName;
   size?: number;
-  tone?: TextTone | 'muted';
+  tone?: TextTone;
   /** Overrides the tone with a literal colour. */
   color?: string;
   style?: StyleProp<ViewStyle>;
@@ -110,7 +91,7 @@ export interface IconProps {
   accessibilityLabel?: string;
 }
 
-const TONE_MAP: Record<string, (t: ReturnType<typeof useTheme>) => string> = {
+const TONE_MAP: Record<TextTone, (t: ReturnType<typeof useTheme>) => string> = {
   primary: (t) => t.colors.text,
   secondary: (t) => t.colors.textSecondary,
   tertiary: (t) => t.colors.textTertiary,
@@ -121,7 +102,6 @@ const TONE_MAP: Record<string, (t: ReturnType<typeof useTheme>) => string> = {
   warning: (t) => t.colors.warning,
   info: (t) => t.colors.info,
   onAccent: (t) => t.colors.onAccent,
-  muted: (t) => t.colors.textTertiary,
 };
 
 export function Icon({
@@ -134,9 +114,7 @@ export function Icon({
 }: IconProps) {
   const theme = useTheme();
   const spec = ICONS[name];
-  const resolved = color ?? TONE_MAP[tone]?.(theme) ?? theme.colors.textSecondary;
-
-  if (!spec) return null;
+  const resolved = color ?? TONE_MAP[tone](theme);
 
   return (
     <SymbolView

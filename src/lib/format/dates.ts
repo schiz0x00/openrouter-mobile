@@ -24,8 +24,12 @@ export interface TimeRange {
 
 export const RANGE_OPTIONS: readonly { key: RangeKey; label: string; shortLabel: string }[] = [
   { key: '24h', label: 'Last 24 hours', shortLabel: '24H' },
-  { key: '7d', label: 'Last 7 days', shortLabel: '7D' },
-  { key: '30d', label: 'Last 30 days', shortLabel: '30D' },
+  // 7d/30d fetch the previous *completed* UTC days (end floored to today's
+  // UTC midnight in `buildTimeRange`), so the label must not claim today is
+  // included. 90d's queried span varies 90–96 days with the weekday anchor,
+  // so `buildTimeRange` overrides its label with the actual span.
+  { key: '7d', label: 'Previous 7 completed days', shortLabel: '7D' },
+  { key: '30d', label: 'Previous 30 completed days', shortLabel: '30D' },
   { key: '90d', label: 'Last 90 days', shortLabel: '90D' },
 ];
 
@@ -107,10 +111,12 @@ export function buildTimeRange(key: RangeKey, now: Date = new Date()): TimeRange
         granularity: 'day',
         ...RANGE_META['30d'],
       };
-    case '90d':
+    case '90d': {
+      const start90 = floorToStep(new Date(end.getTime() - 90 * DAY_MS), 7 * DAY_MS);
+      const spanDays = Math.round((end.getTime() - start90.getTime()) / DAY_MS);
       return {
         key,
-        start: floorToStep(new Date(end.getTime() - 90 * DAY_MS), 7 * DAY_MS),
+        start: start90,
         // The end stays on **now**, not on the start of the current week.
         // Flooring it dropped up to six days of real spend off the right-hand
         // edge — `buildTimeSeries` only emits whole buckets inside the window,
@@ -121,7 +127,9 @@ export function buildTimeRange(key: RangeKey, now: Date = new Date()): TimeRange
         end: new Date(now),
         granularity: 'week',
         ...RANGE_META['90d'],
+        label: `Last ${spanDays} days`,
       };
+    }
   }
 }
 
@@ -185,6 +193,13 @@ export function fillTimeBuckets(
   const endMs = end.getTime();
   const byBucket = new Map<number, number>();
   for (const row of rows) {
+    // A row more than one step before the start is not "the bucket containing
+    // the start" — it is a stray from an earlier window, and `bucketKey`'s
+    // clamp would dump its full value into the first bin. Within one step is
+    // the legitimate case: a week bucket that begins before a mid-week start
+    // still contains it. `buildTimeSeries` already guards this upstream; the
+    // guard here keeps any direct caller honest too.
+    if (row.bucketStart.getTime() < startMs - step) continue;
     const key = bucketKey(start, granularity, row.bucketStart);
     byBucket.set(key, (byBucket.get(key) ?? 0) + row.value);
   }
@@ -196,13 +211,39 @@ export function fillTimeBuckets(
   return out;
 }
 
-const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-const FULL_FMT = new Intl.DateTimeFormat(undefined, {
-  month: 'short',
-  day: 'numeric',
-  hour: 'numeric',
-  minute: '2-digit',
-});
+/**
+ * Date formatters, built lazily on first use and then cached.
+ *
+ * This module is transitively imported by the query layer and every analytics
+ * screen, so constructing seven `Intl.DateTimeFormat`s (plus probing
+ * `Intl.RelativeTimeFormat`) at module scope put ICU construction on the cold
+ * start path whether or not any date was ever formatted — the same cost
+ * `lib/format/numbers.ts` already avoids with its lazy `grouped()` cache.
+ * Laziness changes *when* each formatter is built, never what it renders: the
+ * options below are identical to the eager versions.
+ */
+let timeFmt: Intl.DateTimeFormat | undefined;
+const timeFormat = (): Intl.DateTimeFormat =>
+  (timeFmt ??= new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }));
+
+let fullFmt: Intl.DateTimeFormat | undefined;
+const fullFormat = (): Intl.DateTimeFormat =>
+  (fullFmt ??= new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }));
+
+let fullYearFmt: Intl.DateTimeFormat | undefined;
+const fullYearFormat = (): Intl.DateTimeFormat =>
+  (fullYearFmt ??= new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }));
 
 /**
  * Calendar-day formatters, pinned to UTC.
@@ -212,44 +253,98 @@ const FULL_FMT = new Intl.DateTimeFormat(undefined, {
  * Formatting it in a `UTC-11` device's zone yields "Sep 27", so the axis label
  * contradicts the data it labels — and contradicts `formatDayLabel` on the same
  * screen, which already compares in UTC. Instants (hourly buckets, a
- * generation's `created_at`) stay on the local-zone formatters above, because
- * those genuinely are moments.
+ * generation's `created_at`) stay on the local-zone formatters, because those
+ * genuinely are moments.
  */
-const UTC_DAY_FMT = new Intl.DateTimeFormat(undefined, {
-  month: 'short',
-  day: 'numeric',
-  timeZone: 'UTC',
-});
-const UTC_DAY_YEAR_FMT = new Intl.DateTimeFormat(undefined, {
-  month: 'short',
-  day: 'numeric',
-  year: 'numeric',
-  timeZone: 'UTC',
-});
-const LOCAL_DAY_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
-const LOCAL_DAY_YEAR_FMT = new Intl.DateTimeFormat(undefined, {
-  month: 'short',
-  day: 'numeric',
-  year: 'numeric',
-});
+let utcDayFmt: Intl.DateTimeFormat | undefined;
+const utcDayFormat = (): Intl.DateTimeFormat =>
+  (utcDayFmt ??= new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  }));
+
+let utcDayYearFmt: Intl.DateTimeFormat | undefined;
+const utcDayYearFormat = (): Intl.DateTimeFormat =>
+  (utcDayYearFmt ??= new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }));
+
+let localDayFmt: Intl.DateTimeFormat | undefined;
+const localDayFormat = (): Intl.DateTimeFormat =>
+  (localDayFmt ??= new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }));
+
+let localDayYearFmt: Intl.DateTimeFormat | undefined;
+const localDayYearFormat = (): Intl.DateTimeFormat =>
+  (localDayYearFmt ??= new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }));
 
 /** Axis label for a bucket, at a granularity-appropriate precision. */
 export function formatBucketLabel(date: Date, granularity: TimeRange['granularity']): string {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '—';
   switch (granularity) {
     case 'hour':
-      return TIME_FMT.format(date);
+      return timeFormat().format(date);
     case 'day':
     case 'week':
-      return UTC_DAY_FMT.format(date);
+      return utcDayFormat().format(date);
   }
 }
 
-/** Full, unambiguous label for a detail row. */
+/** Explicit calendar day (UTC) for expiry/removal dates — never Today/Yesterday. */
+export function formatCalendarDay(value: string | Date): string {
+  const date = value instanceof Date ? value : parseCalendarDate(value);
+  if (!date) return '—';
+  return utcDayYearFormat().format(date);
+}
+
+/**
+ * Parses an API calendar-date string (`YYYY-MM-DD`, padding optional) to UTC
+ * midnight, or `null` when it does not name a real day. The parsed components
+ * are compared back against the input because `Date.UTC` silently rolls an
+ * impossible date over (`2026-02-31` becomes Mar 3) — rendering that rollover
+ * would fabricate a label for a malformed server date.
+ */
+function parseCalendarDate(value: string): Date | null {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(value.trim());
+  if (!m) {
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const dnum = Number(m[3]);
+  const date = new Date(Date.UTC(y, mo - 1, dnum));
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo - 1 || date.getUTCDate() !== dnum) {
+    return null;
+  }
+  return date;
+}
+/** Date+time label for hourly scrub readout (axis stays time-only). */
+export function formatBucketReadout(date: Date, granularity: TimeRange['granularity']): string {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '—';
+  if (granularity === 'hour') return formatTimestamp(date);
+  return formatBucketLabel(date, granularity);
+}
+
+/**
+ * Full, unambiguous label for a detail row. The year is included whenever the
+ * instant falls outside the current year — without it, a key expiring next
+ * March is indistinguishable from one expiring this March.
+ */
 export function formatTimestamp(value: string | number | Date | null | undefined): string {
   if (value === null || value === undefined) return '—';
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return '—';
-  return FULL_FMT.format(date);
+  return date.getFullYear() === new Date().getFullYear()
+    ? fullFormat().format(date)
+    : fullYearFormat().format(date);
 }
 
 /**
@@ -291,19 +386,19 @@ export function formatDayLabel(value: string | Date, now: Date = new Date()): st
       return 'Yesterday';
     }
     return value.getFullYear() === localToday.getFullYear()
-      ? LOCAL_DAY_FMT.format(value)
-      : LOCAL_DAY_YEAR_FMT.format(value);
+      ? localDayFormat().format(value)
+      : localDayYearFormat().format(value);
   }
 
   if (value === 'unknown') return '—';
-  const date = new Date(`${value}T00:00:00Z`);
-  if (Number.isNaN(date.getTime())) return '—';
+  const date = parseCalendarDate(value);
+  if (!date) return '—';
   const today = startOfUtcDay(now);
   if (date.getTime() === today.getTime()) return 'Today';
   if (date.getTime() === today.getTime() - DAY_MS) return 'Yesterday';
   return date.getUTCFullYear() === today.getUTCFullYear()
-    ? UTC_DAY_FMT.format(date)
-    : UTC_DAY_YEAR_FMT.format(date);
+    ? utcDayFormat().format(date)
+    : utcDayYearFormat().format(date);
 }
 
 /**
@@ -319,18 +414,30 @@ export function formatDayLabel(value: string | Date, now: Date = new Date()): st
  * against, in English — the app's strings are English throughout, so there is
  * no locale to lose.
  */
-type RelativeUnit = 'minute' | 'hour' | 'day' | 'month';
+type RelativeUnit = 'minute' | 'hour' | 'day' | 'month' | 'year';
 
-const RELATIVE_FMT: { format(value: number, unit: RelativeUnit): string } | null =
-  typeof Intl !== 'undefined' && typeof Intl.RelativeTimeFormat === 'function'
-    ? new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
-    : null;
+/**
+ * Probed and built on first use, like the date formatters above: the answer
+ * (including "not available" on Hermes) is cached, but the probe itself stays
+ * off the module-load path. `undefined` means "not probed yet".
+ */
+let relativeFmt: { format(value: number, unit: RelativeUnit): string } | null | undefined;
+function relativeFormat(): { format(value: number, unit: RelativeUnit): string } | null {
+  if (relativeFmt === undefined) {
+    relativeFmt =
+      typeof Intl !== 'undefined' && typeof Intl.RelativeTimeFormat === 'function'
+        ? new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+        : null;
+  }
+  return relativeFmt;
+}
 
 const RELATIVE_UNITS: Record<RelativeUnit, string> = {
   minute: 'minute',
   hour: 'hour',
   day: 'day',
   month: 'month',
+  year: 'year',
 };
 
 /**
@@ -350,6 +457,7 @@ function fallbackRelative(value: number, unit: RelativeUnit): string {
   if (magnitude === 1) {
     if (unit === 'day') return value < 0 ? 'yesterday' : 'tomorrow';
     if (unit === 'month') return value < 0 ? 'last month' : 'next month';
+    if (unit === 'year') return value < 0 ? 'last year' : 'next year';
   }
 
   const unitName = magnitude === 1 ? RELATIVE_UNITS[unit] : `${RELATIVE_UNITS[unit]}s`;
@@ -357,7 +465,8 @@ function fallbackRelative(value: number, unit: RelativeUnit): string {
 }
 
 function formatRelativeUnit(value: number, unit: RelativeUnit): string {
-  return RELATIVE_FMT ? RELATIVE_FMT.format(value, unit) : fallbackRelative(value, unit);
+  const fmt = relativeFormat();
+  return fmt ? fmt.format(value, unit) : fallbackRelative(value, unit);
 }
 
 /** `just now`, `4 min ago`, `2 h ago`, `3 d ago`. */
@@ -366,19 +475,33 @@ export function formatRelative(value: number | null | undefined, now: number = D
   const deltaSeconds = Math.round((value - now) / 1000);
   const abs = Math.abs(deltaSeconds);
   if (abs < 45) return 'just now';
-  if (abs < 3600) return formatRelativeUnit(Math.round(deltaSeconds / 60), 'minute');
-  if (abs < 86_400) return formatRelativeUnit(Math.round(deltaSeconds / 3600), 'hour');
-  if (abs < 2_592_000) return formatRelativeUnit(Math.round(deltaSeconds / 86_400), 'day');
-  return formatRelativeUnit(Math.round(deltaSeconds / 2_592_000), 'month');
+  const sign = deltaSeconds < 0 ? -1 : 1;
+  const minutes = Math.round(abs / 60);
+  if (minutes < 60) return formatRelativeUnit(sign * minutes, 'minute');
+  const hours = Math.round(abs / 3600);
+  if (hours < 24) return formatRelativeUnit(sign * hours, 'hour');
+  const days = Math.round(abs / 86_400);
+  if (days < 30) return formatRelativeUnit(sign * days, 'day');
+  const months = Math.round(abs / 2_592_000);
+  if (months < 12) return formatRelativeUnit(sign * Math.max(1, months), 'month');
+  const years = Math.round(abs / 31_536_000);
+  return formatRelativeUnit(sign * Math.max(1, years), 'year');
 }
 
-/** `4 min ago` — the standard "data is from" line under a screen title. */
+/**
+ * `4 min ago` — the standard "data is from" line under a screen title.
+ *
+ * Clamped to `now`: this label's semantics are always-past ("Updated …"), so
+ * a timestamp ahead of the clock (skew, a server clock ahead of the device)
+ * must read "just now", never "Updated in 2 hours". The clamp lives here and
+ * not in `formatRelative`, whose future direction is legitimate elsewhere.
+ */
 export function formatLastUpdated(
   timestamp: number | null | undefined,
   now: number = Date.now()
 ): string {
   if (!timestamp) return 'Not loaded yet';
-  return `Updated ${formatRelative(timestamp, now)}`;
+  return `Updated ${formatRelative(Math.min(timestamp, now), now)}`;
 }
 
 /**
@@ -496,15 +619,17 @@ export function formatPointRangeLabel(
       start.getFullYear() === end.getFullYear() &&
       start.getMonth() === end.getMonth() &&
       start.getDate() === end.getDate();
-    if (sameLocalDay) return LOCAL_DAY_FMT.format(start);
+    if (sameLocalDay) return localDayFormat().format(start);
     const sameLocalYear = start.getFullYear() === end.getFullYear();
-    const left = LOCAL_DAY_FMT.format(start);
-    const right = sameLocalYear ? LOCAL_DAY_FMT.format(end) : LOCAL_DAY_YEAR_FMT.format(end);
+    const left = localDayFormat().format(start);
+    const right = sameLocalYear ? localDayFormat().format(end) : localDayYearFormat().format(end);
     return `${left} – ${right}`;
   }
   // Day/week buckets are UTC calendar buckets, so the UTC range label is
   // correct for them (and remains the default for two-argument callers).
-  return formatRangeLabel(new Date(startMs), new Date(endMs));
+  // Week buckets cover 7 days: label through the last day of the final week.
+  const effectiveEndMs = gran === 'week' ? endMs + 6 * DAY_MS : endMs;
+  return formatRangeLabel(new Date(startMs), new Date(effectiveEndMs));
 }
 
 /**
@@ -534,12 +659,13 @@ export function expiryState(
 
 /** `Mar 4 – Mar 11` or `Mar 4 – Apr 2, 2026` for a range header. */
 export function formatRangeLabel(start: Date, end: Date): string {
+  if (!start || !end || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return '—';
   // Both ends of a range boundary are UTC calendar days, so both are rendered
   // and compared in UTC — `getFullYear()` on a UTC-midnight instant in a
   // negative-offset zone can read as the *previous* year and force the
   // with-year form on a same-year range.
   const sameYear = start.getUTCFullYear() === end.getUTCFullYear();
-  const left = UTC_DAY_FMT.format(start);
-  const right = sameYear ? UTC_DAY_FMT.format(end) : UTC_DAY_YEAR_FMT.format(end);
+  const left = utcDayFormat().format(start);
+  const right = sameYear ? utcDayFormat().format(end) : utcDayYearFormat().format(end);
   return `${left} – ${right}`;
 }

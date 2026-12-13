@@ -11,13 +11,26 @@
  * read count and a mid-loop swap are directly observable.
  */
 
-jest.mock('../../storage/vault', () => ({
-  loadCredential: jest.fn(),
-}));
+jest.mock('../../storage/vault', () => {
+  // Mirrors the real class (name + message + private cause): `client.ts`
+  // branches on `instanceof VaultReadUnavailable`, so the mock must provide
+  // the very class the client checks against.
+  class VaultReadUnavailable extends Error {
+    constructor(cause?: unknown) {
+      super('Secure store unavailable. Try again.');
+      this.name = 'VaultReadUnavailable';
+      Object.defineProperty(this, 'cause', { value: cause, enumerable: false });
+    }
+  }
+  return {
+    loadCredential: jest.fn(),
+    VaultReadUnavailable,
+  };
+});
 
 /* eslint-disable import/first -- the mock above must register before the imports below resolve the vault */
 import { request } from '../client';
-import { loadCredential } from '../../storage/vault';
+import { loadCredential, VaultReadUnavailable } from '../../storage/vault';
 import { ApiError } from '../errors';
 /* eslint-enable import/first */
 
@@ -113,6 +126,91 @@ describe('request: the credential is pinned for the whole logical request', () =
     expect(mockLoadCredential).toHaveBeenCalledTimes(3);
     expect(calls[0]?.headers.authorization).toBe(`Bearer ${SECRET_A}`);
     expect(calls[1]?.headers.authorization).toBe(`Bearer ${SECRET_A}`);
+  });
+
+  it('fails closed for a PATCH when the pin read is unavailable — no retry as the swapped-in account', async () => {
+    // Pin fails transiently; a later read would answer with the *new*
+    // account's secret. The write must not be re-authenticated as B: the
+    // logical request fails before any fetch, on the single pin read.
+    mockLoadCredential
+      .mockRejectedValueOnce(new VaultReadUnavailable(new Error('keystore busy')))
+      .mockResolvedValue(SECRET_B);
+    const calls = stubFetch([{ status: 200, body: {} }]);
+
+    const error = (await request({
+      method: 'PATCH',
+      path: '/keys/hash_1',
+      body: { name: 'After' },
+    }).catch((e: unknown) => e)) as ApiError;
+
+    expect(error.kind).toBe('unknown');
+    expect(error.retryable).toBe(true);
+    expect(error.message).toBe('Secure store unavailable. Try again.');
+    expect(mockLoadCredential).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('fails closed for a POST when the pin read throws any other error', async () => {
+    mockLoadCredential.mockRejectedValueOnce(new Error('vault locked')).mockResolvedValue(SECRET_B);
+    const calls = stubFetch([{ status: 200, body: {} }]);
+
+    const error = (await request({ method: 'POST', path: '/keys', body: { name: 'x' } }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+
+    expect(error.kind).toBe('unknown');
+    expect(mockLoadCredential).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('spends a single bounded deadline on a hung vault for a write — one read, no fetch', async () => {
+    // A vault that never answers: the pin slice (min(timeoutMs, 2s)) is the
+    // only deadline. Falling back would read a second time and arm a second
+    // deadline inside `attempt` — allowed for GETs, forbidden for writes.
+    mockLoadCredential.mockImplementation(() => new Promise<string | null>(() => {}));
+    const calls = stubFetch([{ status: 200, body: {} }]);
+
+    const error = (await request({
+      method: 'PATCH',
+      path: '/keys/hash_1',
+      body: { name: 'After' },
+      timeoutMs: 50,
+    }).catch((e: unknown) => e)) as ApiError;
+
+    expect(error.kind).toBe('timeout');
+    expect(mockLoadCredential).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('keeps the per-attempt fallback for a GET whose pin slice elapses', async () => {
+    // GETs may fall back: pin (50ms slice) + one attempt read (50ms deadline)
+    // both hang, so the timeout surfaces from `attempt` with no fetch. Two
+    // reads pins that the fallback — and only the fallback — still exists.
+    mockLoadCredential.mockImplementation(() => new Promise<string | null>(() => {}));
+    const calls = stubFetch([{ status: 200, body: {} }]);
+
+    const error = (await request({ path: '/credits', timeoutMs: 50 }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+
+    expect(error.kind).toBe('timeout');
+    expect(mockLoadCredential).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('does not read the vault or fetch when an authenticated request targets a foreign baseUrl', async () => {
+    mockLoadCredential.mockResolvedValue(SECRET_A);
+    const calls = stubFetch([{ status: 200, body: {} }]);
+
+    const error = (await request({
+      path: '/credits',
+      baseUrl: 'https://evil.example/api/v1',
+    }).catch((e: unknown) => e)) as ApiError;
+
+    expect(error.retryable).toBe(false);
+    expect(mockLoadCredential).toHaveBeenCalledTimes(0);
+    expect(calls).toHaveLength(0);
+    expect(calls.some((c) => c.headers.authorization !== undefined)).toBe(false);
   });
 
   it('fails fast as unauthorized when the pinned read finds no credential', async () => {

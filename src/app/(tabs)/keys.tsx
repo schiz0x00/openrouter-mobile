@@ -56,11 +56,15 @@ import {
 
 import { FreshnessNote } from '../../components/FreshnessNote';
 import {
+  CAP_MODE_OPTIONS,
   RESET_OPTIONS,
   RESET_TO_API,
+  UNCAPPED_TERM,
   displayName,
   isKeyCapped,
   capMeterCaption,
+  resetCaption,
+  type CapMode,
   type ResetChoice,
 } from '../../components/keys/keyForm';
 import { ManagementGate } from '../../components/ManagementGate';
@@ -72,6 +76,7 @@ import {
   consumptionTone,
   EmptyState,
   ErrorState,
+  IconButton,
   ListRow,
   NoKeyState,
   Notice,
@@ -81,16 +86,24 @@ import {
   ScreenTitle,
   Segmented,
   Sheet,
-  SkeletonList,
+  Skeleton,
+  SkeletonPulse,
   Surface,
   Text,
   TextField,
   useScreenInsets,
 } from '../../components/ui';
-import { isAmbiguousCreateFailure, useApiKeys, useCreateApiKey } from '../../hooks/queries';
+import { NO_KEY_HEADLINES } from '../../components/ui/States';
+import { useQueryClient } from '@tanstack/react-query';
+import {
+  isAmbiguousCreateFailure,
+  settleOrPaused,
+  useApiKeys,
+  useCreateApiKey,
+} from '../../hooks/queries';
 import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
 import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
-import { summarizeKeyUsage } from '../../lib/analytics/summary';
+import { summarizeKeyHeadroom, summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
 import { ApiError } from '../../lib/api/errors';
 import type { ApiKey, CreatedApiKey } from '../../lib/api/schemas';
@@ -98,9 +111,12 @@ import { formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
 import {
   useCan,
+  useCredentialEpoch,
+  useCredentialError,
   useCredentialPending,
   useCredentialStore,
   useCredentialTier,
+  useIsRevalidating,
 } from '../../state/credential';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
 import { Spacing } from '../../theme/tokens';
@@ -136,6 +152,50 @@ function sortBySpend(keys: ApiKey[]): ApiKey[] {
       (Number.isNaN(bt) ? Number.POSITIVE_INFINITY : bt)
     );
   });
+}
+
+/**
+ * Display-only line breaks for the revealed key. A ~73-char key in one
+ * unbroken string does not reliably wrap at 360dp on native text layout, so
+ * the reveal chunks it at 24 mono chars per line — short enough to fit a
+ * 320dp sheet beside the show/hide button. The breaks are presentation only:
+ * the Copy button always writes the raw `created.key`, never this string,
+ * and the revealed text is non-selectable, so no pasted copy can ever carry
+ * the separators (manual select-and-copy would bypass the clipboard
+ * auto-clear registry; the button is the only clipboard exit).
+ */
+function chunkKeyForDisplay(key: string, chunkSize = 24): string {
+  const chunks: string[] = [];
+  for (let i = 0; i < key.length; i += chunkSize) chunks.push(key.slice(i, i + chunkSize));
+  return chunks.join('\n');
+}
+
+/**
+ * The one conditional disclosure for a copied key, spoken and shown alike —
+ * a screen-reader user must never hear a stronger promise than a sighted
+ * user reads. The auto-clear is compare-then-clear while the app runs: it
+ * does not fire after the process dies, and on web the 60s timer has no
+ * user activation, so web promises nothing and says to clear manually.
+ * iOS syncs via Universal Clipboard; Android 12+ may flash a system
+ * clipboard preview of the key (the pinned clipboard library cannot set
+ * the sensitive flag that suppresses it — disclosed, not implied away).
+ *
+ * The auto-clear clause is the one shared claim `MoneyDisplay` uses in
+ * `components/ui/Display` ("the clipboard clears automatically in about a
+ * minute") — built once here and reused by both platform sentences below,
+ * so the promise cannot drift into a divergent wording per platform. Only
+ * the platform-specific extras are appended after it.
+ */
+const CLIPBOARD_AUTOCLEAR_CLAIM = 'the clipboard clears automatically in about a minute';
+
+function copiedKeyDisclosure(): string {
+  if (Platform.OS === 'web') {
+    return 'Key copied. The clipboard may not clear automatically on web — clear it manually after pasting; keyboard history may retain a copy.';
+  }
+  if (Platform.OS === 'ios') {
+    return `Key copied — ${CLIPBOARD_AUTOCLEAR_CLAIM}; it may sync to nearby devices via Universal Clipboard, and keyboard history may retain a copy.`;
+  }
+  return `Key copied — ${CLIPBOARD_AUTOCLEAR_CLAIM}; Android may show a clipboard preview of the key, and keyboard history may still retain it. It may not clear if you close the app sooner.`;
 }
 
 type KeyFilter = 'all' | 'uncapped' | 'disabled';
@@ -193,22 +253,28 @@ const KeyRow = memo(function KeyRow({
         subtitle={subtitle}
         value={value}
         detail={detail}
-        valueTone={disabledKey ? 'disabled' : 'primary'}
+        valueTone="primary"
         trailing={
           disabledKey ? (
             <Chip label="Disabled" tone="danger" />
           ) : !capped ? (
-            <Chip label="Uncapped" tone="neutral" />
+            <Chip label={UNCAPPED_TERM} tone="neutral" />
           ) : null
         }
       />
       {capped && meterCaption !== undefined ? (
         <View
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
           style={[
             styles.meterRow,
             { paddingHorizontal: theme.spacing.lg, paddingBottom: theme.spacing.md },
           ]}
         >
+          {/* Hidden from AT: the row's own label already states spend, percent
+              and cap, so the meter's progressbar stop inside the row button
+              would only repeat it. Matches the `Display` caption pattern. */}
           <ProgressMeter
             value={meterValue}
             tone={consumptionTone(meterValue)}
@@ -258,10 +324,12 @@ function FilterPills({
   value,
   onChange,
   counts,
+  truncated = false,
 }: {
   value: KeyFilter;
   onChange: (filter: KeyFilter) => void;
   counts: Record<KeyFilter, number>;
+  truncated?: boolean;
 }) {
   const theme = useTheme();
   return (
@@ -277,7 +345,7 @@ function FilterPills({
             }}
             accessibilityRole="radio"
             accessibilityState={{ selected }}
-            accessibilityLabel={`${option.label}, ${counts[option.value]} ${
+            accessibilityLabel={`${option.label}, ${counts[option.value]}${truncated ? '+' : ''} ${
               counts[option.value] === 1 ? 'key' : 'keys'
             }`}
             style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
@@ -288,7 +356,7 @@ function FilterPills({
                 borderColor: selected ? theme.colors.accent : theme.colors.border,
                 backgroundColor: selected ? theme.colors.accentSubtle : theme.colors.surfaceSunken,
               },
-              pressed ? styles.pressedPill : null,
+              pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
               focused
                 ? {
                     outlineColor: theme.colors.accent,
@@ -305,6 +373,7 @@ function FilterPills({
               style={selected ? styles.filterPillSelected : undefined}
             >
               {option.label} · {counts[option.value]}
+              {truncated ? '+' : ''}
             </Text>
           </Pressable>
         );
@@ -324,7 +393,6 @@ function FilterPills({
  * to every app on the device. The window is long enough to paste into a
  * password manager and short enough to be a mitigation.
  */
-const CLIPBOARD_CLEAR_MS = 60_000;
 
 /**
  * The create form's safe defaults. `capped` at $25 monthly is the app's own
@@ -333,13 +401,6 @@ const CLIPBOARD_CLEAR_MS = 60_000;
  * and the keys test pins both the mode and the amount.
  */
 const DEFAULT_CAP_TEXT = '25';
-
-type CapMode = 'capped' | 'uncapped';
-
-const CAP_MODE_OPTIONS = [
-  { value: 'capped', label: 'Cap it' },
-  { value: 'uncapped', label: 'No limit' },
-] as const;
 
 type ExpiryPreset = 'none' | '30d' | '90d';
 
@@ -362,8 +423,6 @@ function expiresAtForPreset(preset: ExpiryPreset, now: Date = new Date()): strin
     .toISOString()
     .replace(/\.\d{3}Z$/, 'Z');
 }
-
-const noop = () => undefined;
 
 /**
  * The create flow, in two steps that must not be collapsed into one.
@@ -395,7 +454,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   // screen-reader user starts at the warning and swipes on to the field and
   // Copy; Android was already announced in onSuccess, and focusing there is
   // a stub that would double-speak if paired with another announcement.
-  const revealRef = useRef<View>(null);
+  const revealRef = useRef<any>(null);
   const wasCreatedRef = useRef(false);
   useEffect(() => {
     if (created && !wasCreatedRef.current) {
@@ -411,10 +470,6 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clipboardTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // The exact string this flow put on the clipboard, so the auto-clear can
-  // tell "the key is still there" from "the user copied a password since".
-  const copiedKeyRef = useRef<string | null>(null);
 
   // `resetForm` clears the timer on the normal dismissal path, but this sheet
   // is mounted for the lifetime of the tab, so leaving the tab with the timer
@@ -438,12 +493,26 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   // API, and a platform that cannot block capture must not also break key
   // creation — it just must not claim otherwise.
   const [captureBlocked, setCaptureBlocked] = useState(false);
+  // Engaged synchronously in `onSuccess` *before* the prevent await, so an
+  // unmount landing inside that await (or any later unmount while the reveal
+  // is up) still releases the device-wide block instead of leaving
+  // `FLAG_SECURE` engaged until the app restarts. The ref — not the
+  // `created` state, which commits only after the await — is the source of
+  // truth for "we engaged it and have not released it".
+  const captureEngagedRef = useRef(false);
+  const releaseScreenCapture = useCallback(() => {
+    if (!captureEngagedRef.current) return;
+    captureEngagedRef.current = false;
+    void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
+  }, []);
+  // Unmount cleanup: unconditional (guarded by the ref), registered from
+  // first mount — unlike the old `[created]` cleanup, it exists even while
+  // `preventScreenCaptureAsync()` is still in flight.
+  useEffect(() => () => releaseScreenCapture(), [releaseScreenCapture]);
   useEffect(() => {
     if (!created) return;
-    return () => {
-      void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
-    };
-  }, [created]);
+    return () => releaseScreenCapture();
+  }, [created, releaseScreenCapture]);
 
   const parsedCap = useMemo(() => parseAmountInput(capText), [capText]);
 
@@ -454,7 +523,8 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
         : null
       : null;
 
-  const canSubmit = name.trim().length > 0 && capError === null && !createKey.isPending;
+  const canSubmit =
+    name.trim().length > 0 && capError === null && !createKey.isPending && !revealPending;
 
   const resetForm = useCallback(() => {
     setName('');
@@ -464,6 +534,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     setExpiry('none');
     setCreated(null);
     setRevealPending(false);
+    releaseScreenCapture();
     setCaptureBlocked(false);
     setRevealed(false);
     setCopied(false);
@@ -472,7 +543,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       clearTimeout(copyTimer.current);
       copyTimer.current = null;
     }
-  }, []);
+  }, [releaseScreenCapture]);
 
   const handleClose = useCallback(() => {
     // A `POST /keys` in flight is the only unrepeatable operation in the app:
@@ -501,9 +572,16 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   // must leave the secret on screen. The "I've saved it" button (and the X /
   // scrim, which route through `onRequestClose`) remain the explicit ways out.
   const handleBackRequest = useCallback(() => {
-    if (created) return;
+    if (created) {
+      announce('This key is shown once. Use “I have saved it” to close.');
+      return;
+    }
+    if (createKey.isPending || revealPending) {
+      announce('Please wait while your key is being created.');
+      return;
+    }
     handleClose();
-  }, [created, handleClose]);
+  }, [created, handleClose, createKey.isPending, revealPending]);
 
   const handleCreate = useCallback(() => {
     if (!canSubmit) return;
@@ -515,6 +593,13 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
         expires_at: expiresAtForPreset(expiry),
       },
       {
+        onError: (err) => {
+          if (isAmbiguousCreateFailure(err as ApiError)) {
+            announce(
+              'This key may already have been created. Close this sheet and check the key list before creating another.'
+            );
+          }
+        },
         onSuccess: (result) => {
           setRevealPending(true);
           // Announce before the reveal renders: the form swaps for the
@@ -523,11 +608,16 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
           announce('Key created. It is shown once — it cannot be retrieved again.');
           void (async () => {
             let blocked = false;
+            // Synchronous, before the await: if this sheet unmounts while the
+            // platform call is in flight, the unmount cleanup releases the
+            // block instead of stranding it device-wide.
+            captureEngagedRef.current = true;
             try {
               await ScreenCapture.preventScreenCaptureAsync();
               blocked = true;
             } catch {
               blocked = false;
+              captureEngagedRef.current = false;
             }
             setCaptureBlocked(blocked);
             setCreated(result);
@@ -557,45 +647,22 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
     void Clipboard.setStringAsync(created.key)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
-        copiedKeyRef.current = created.key;
+        // The registry is the sole owner of the compare-then-clear timer
+        // (survives this sheet closing, sweeps on foreground, wiped on
+        // disconnect) — no component-local duplicate.
         rememberCopiedSecret(created.key);
-        announce(
-          'Key copied. The clipboard clears automatically in about a minute; keyboard clipboard history may still retain it.'
-        );
+        announce(copiedKeyDisclosure());
         setCopied(true);
         setCopyFailed(false);
         void haptics.light();
         if (copyTimer.current) clearTimeout(copyTimer.current);
         copyTimer.current = setTimeout(() => setCopied(false), 2200);
-        if (clipboardTimer.current) clearTimeout(clipboardTimer.current);
-        clipboardTimer.current = setTimeout(() => {
-          clipboardTimer.current = null;
-          const expected = copiedKeyRef.current;
-          copiedKeyRef.current = null;
-          if (expected === null) return;
-          void (async () => {
-            try {
-              // Clear only if the clipboard still holds *this* key, byte for
-              // byte. Anything else is the user's own later copy — a password,
-              // a code — and overwriting it would destroy content this app
-              // never owned. A read that fails (permission denied, web prompt
-              // refused) takes the same no-op branch: when we cannot prove
-              // the key is still there, we leave the clipboard alone.
-              const current = await Clipboard.getStringAsync();
-              if (current !== expected) return;
-              await Clipboard.setStringAsync('');
-            } catch {
-              // Nothing left to try. The window has still elapsed, and the
-              // caption promised a clear, not a guaranteed one on every platform.
-            }
-          })();
-        }, CLIPBOARD_CLEAR_MS);
       })
       .catch(() => {
         // The copy is the only exit for a key that is about to be shown for the
         // last time, so a swallowed failure is the worst possible outcome.
         announce(
-          'Copy failed. Read the key above and copy it by hand before closing — it will not be shown again.'
+          'Copy failed. Reveal the key with the Show the key button, then read it above and copy it by hand before closing — it will not be shown again.'
         );
         setCopied(false);
         setCopyFailed(true);
@@ -610,6 +677,8 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       onRequestClose={handleClose}
       onBackRequest={handleBackRequest}
       dismissible={!createKey.isPending && !revealPending}
+      resetKey={created ? 'revealed' : 'form'}
+      secure={created != null}
       title={created ? 'Your new key' : 'Create a key'}
       subtitle={
         created
@@ -618,7 +687,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       }
     >
       {created ? (
-        <View ref={revealRef} style={{ gap: theme.spacing.lg }}>
+        <View style={{ gap: theme.spacing.lg }}>
           <Notice
             tone="warning"
             title="This is the only time the key will ever be displayed"
@@ -626,29 +695,83 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
           />
 
           <Surface level="sunken" padding={theme.spacing.md} style={{ gap: theme.spacing.md }}>
-            <Text variant="overline" tone="tertiary">
+            <Text
+              ref={revealRef as never}
+              variant="overline"
+              tone="tertiary"
+              accessibilityRole="header"
+              accessibilityLabel="New key. Shown once — it cannot be retrieved again."
+            >
               New key
             </Text>
-            <TextField
-              accessibilityLabel="The new API key"
-              hint={
-                revealed
-                  ? 'Visible. Activate the hide button to mask it again.'
-                  : 'Hidden. Activate the show button to read it.'
-              }
-              value={created.key}
-              onChangeText={noop}
-              placeholder="New key"
-              editable={false}
-              secure={!revealed}
-              onSecureToggle={() => setRevealed((value) => !value)}
-              secureToggleLabel={revealed ? 'Hide the key' : 'Show the key'}
-              mono
-              autoComplete="off"
-            />
+            {/*
+              The revealed key is a non-selectable, display-chunked Text —
+              never a TextInput. A single-line field clipped most of a
+              ~73-char key off-screen (no manual-copy fallback), and a
+              selectable/editable field would let long-press Copy bypass
+              `handleCopy` and its clipboard auto-clear registry entirely.
+              Chunked lines make the whole key readable/transcribable by
+              hand; the Copy button (raw key) is the only clipboard exit.
+            */}
+            <View
+              style={[
+                styles.revealedKeyField,
+                {
+                  borderColor: theme.colors.border,
+                  borderRadius: theme.radius.sm,
+                  backgroundColor: theme.colors.surfaceSunken,
+                  paddingHorizontal: theme.spacing.md,
+                  paddingVertical: theme.spacing.sm,
+                  gap: theme.spacing.sm,
+                },
+              ]}
+            >
+              <View style={styles.revealedKeyTextWrap}>
+                {revealed ? (
+                  <Text
+                    variant="mono"
+                    selectable={false}
+                    testID="created-key-value"
+                    accessibilityLabel={`The new API key: ${created.key}`}
+                    accessibilityHint="Visible. Activate the Hide the key button to mask it again. Use Copy key to copy it."
+                  >
+                    {chunkKeyForDisplay(created.key)}
+                  </Text>
+                ) : (
+                  <Text
+                    variant="mono"
+                    selectable={false}
+                    testID="created-key-masked"
+                    accessibilityLabel="The new API key, hidden"
+                    accessibilityHint="Hidden. Activate the Show the key button to read it."
+                  >
+                    {'••••••••••••••••••••••••'}
+                  </Text>
+                )}
+                <Text variant="caption" tone="tertiary">
+                  {revealed
+                    ? 'Visible. Activate Hide the key to mask it again.'
+                    : 'Hidden. Activate Show the key to read it.'}
+                </Text>
+              </View>
+              <IconButton
+                label={revealed ? 'Hide the key' : 'Show the key'}
+                size={36}
+                onPress={() => setRevealed((value) => !value)}
+              >
+                <Icon name={revealed ? 'eye-off' : 'eye'} size={18} tone="tertiary" />
+              </IconButton>
+            </View>
 
             <Text variant="caption" tone="tertiary">
-              {created.name ?? name} · {formatTimestamp(created.created_at)}
+              {[
+                created.name ?? name,
+                formatTimestamp(created.created_at) === '—'
+                  ? null
+                  : formatTimestamp(created.created_at),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </Text>
 
             <View style={styles.sheetActions}>
@@ -672,14 +795,12 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
               // not a quiet inconvenience — the user has to be told now, while
               // the key is still readable.
               <Text variant="caption" tone="danger">
-                The clipboard refused the copy. Read the key above and copy it by hand before
-                dismissing this screen — it will not be shown again.
+                The clipboard refused the copy. Reveal the key with Show the key, then read it above
+                and copy it by hand before dismissing this screen — it will not be shown again.
               </Text>
             ) : copied ? (
               <Text variant="caption" tone="tertiary">
-                Copied. The clipboard is cleared automatically about a minute from now while the app
-                is running; it may not clear if you close the app sooner, and keyboard clipboard
-                history may retain a copy.
+                {copiedKeyDisclosure()}
               </Text>
             ) : (
               <Text variant="caption" tone="tertiary">
@@ -697,7 +818,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
           <Notice
             tone="warning"
             title="You will only see this key once"
-            body="OpenRouter returns the raw key exactly once, at the moment it is created. This app shows it on this screen and stores it nowhere — not in the keychain, not in a cache, not in a log. If you lose it, you must delete the key and create another."
+            body="OpenRouter returns the raw key exactly once, at the moment it is created. This app shows it on this screen and stores it nowhere on this device — not in the keychain, not on disk, not in a log. It is discarded when this sheet closes. If you lose it, you must delete the key and create another."
           />
 
           <TextField
@@ -758,6 +879,13 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
                 </Text>
               }
               testID="create-key-cap"
+              footer={
+                parsedCap !== null ? (
+                  <Text variant="caption" tone="tertiary">
+                    {'= ' + formatMoney(parsedCap, { compact: false })}
+                  </Text>
+                ) : null
+              }
             />
           ) : null}
 
@@ -773,7 +901,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
                 accessibilityLabel="Cap reset period"
               />
               <Text variant="caption" tone="tertiary">
-                How often the cap refills back to its full amount.
+                {resetCaption(reset)}
               </Text>
             </View>
           ) : null}
@@ -796,6 +924,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
           {createError && isAmbiguousCreateFailure(createError) ? (
             <Notice
               tone="danger"
+              alert
               title="This key may already have been created"
               body="The request failed ambiguously, so a live key with this name may already exist even though its secret was never shown. Close this sheet and check the key list (and openrouter.ai/settings/keys) for a new key with this name before creating another — a landed-but-unseen key is live and its secret can never be shown again."
             />
@@ -806,13 +935,26 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
             <Button
               label="Cancel"
               variant="ghost"
+              disabled={createKey.isPending || revealPending}
+              accessibilityHint={
+                createKey.isPending || revealPending
+                  ? 'Please wait while your key is being created'
+                  : undefined
+              }
               onPress={handleClose}
               style={styles.sheetButton}
             />
             <Button
               label="Create key"
               onPress={handleCreate}
-              loading={createKey.isPending}
+              accessibilityHint={
+                name.trim().length === 0
+                  ? 'Enter a key name to create it'
+                  : capError
+                    ? 'Fix the cap amount above to create this key'
+                    : undefined
+              }
+              loading={createKey.isPending || revealPending}
               disabled={!canSubmit}
               style={[styles.sheetButton, styles.sheetButtonWide]}
               leading={<Icon name="add" size={16} />}
@@ -827,6 +969,21 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
 
 /* --------------------------------------------------------------- screen -- */
 
+function KeysCardSkeleton() {
+  const theme = useTheme();
+  return (
+    <SkeletonPulse style={{ gap: theme.spacing.md }}>
+      {[0, 1, 2].map((i) => (
+        <Surface key={i} level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.sm }}>
+          <Skeleton width="55%" height={theme.type.body.lineHeight} />
+          <Skeleton width="40%" height={theme.type.caption.lineHeight} />
+          <Skeleton width="100%" height={8} radius={theme.radius.pill} />
+        </Surface>
+      ))}
+    </SkeletonPulse>
+  );
+}
+
 export default function KeysScreen() {
   const theme = useTheme();
   // As on Models: the pinned title/create block is a non-scroll sibling, so
@@ -840,8 +997,27 @@ export default function KeysScreen() {
   const canManage = useCan('keys.manage');
   const credentialPending = useCredentialPending();
   const credentialStatus = useCredentialStore((s) => s.status);
+  const credentialError = useCredentialError();
+  const credentialHasProfile = useCredentialStore((s) => s.profile !== null);
+  const credentialVerifying = useIsRevalidating();
+  const verifyCredential = useCredentialStore((s) => s.verify);
+  const epoch = useCredentialEpoch();
   const warm = useTabWarm(7_000);
   const query = useApiKeys(tier, canManage && warm);
+  const queryClient = useQueryClient();
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const refreshInFlightRef = useRef(false);
+  const handleRefresh = useCallback(async () => {
+    if (refreshInFlightRef.current || !canManage || !warm) return;
+    refreshInFlightRef.current = true;
+    setManualRefreshing(true);
+    try {
+      await settleOrPaused(queryClient, [query.refetch()]);
+    } finally {
+      refreshInFlightRef.current = false;
+      setManualRefreshing(false);
+    }
+  }, [queryClient, query, canManage, warm]);
   const online = useIsOnline();
   const [creating, setCreating] = useState(false);
   const [search, setSearch] = useState('');
@@ -879,6 +1055,14 @@ export default function KeysScreen() {
     scrollToTop();
   }, [needle, scrollToTop]);
 
+  const prevEpochRef = useRef(epoch);
+  useEffect(() => {
+    if (prevEpochRef.current === epoch) return;
+    prevEpochRef.current = epoch;
+    setSearch('');
+    setFilter('all');
+  }, [epoch]);
+
   const keys = useMemo(() => (query.data ? sortBySpend(query.data) : []), [query.data]);
   // At the assumed page size, "N keys" would be a count of a page presented as
   // a count of an account. See `ASSUMED_KEYS_PAGE_SIZE`.
@@ -901,20 +1085,16 @@ export default function KeysScreen() {
   const totalSpend = useMemo(() => keys.reduce((sum, key) => sum + (key.usage ?? 0), 0), [keys]);
   const genuineZeroSpend = keys.length > 0 && keys.every((key) => key.usage === 0);
 
-  // Aggregate headroom across capped keys, summed from the server's own
-  // `limit_remaining` figures only — and only when *every* capped key
-  // reported one. A partial sum would understate the headroom while looking
-  // exact, so any missing figure omits the segment entirely.
-  const headroom = useMemo(() => {
-    const cappedKeys = keys.filter((key) => isKeyCapped(key));
-    if (cappedKeys.length === 0) return null;
-    if (
-      !cappedKeys.every((key) => key.limit_remaining !== null && key.limit_remaining !== undefined)
-    ) {
-      return null;
-    }
-    return cappedKeys.reduce((sum, key) => sum + (key.limit_remaining ?? 0), 0);
-  }, [keys]);
+  // Aggregate headroom across capped keys (`summarizeKeyHeadroom` in
+  // lib/analytics): summed from the server's own `limit_remaining` figures
+  // only, and only when *every* eligible capped key reported one — a partial
+  // sum would understate the headroom while looking exact. "Expired" is
+  // judged as of the data's own timestamp, not a render-time clock read:
+  // the figure describes the page as fetched.
+  const headroom = useMemo(
+    () => summarizeKeyHeadroom(keys, query.dataUpdatedAt),
+    [keys, query.dataUpdatedAt]
+  );
 
   const visible = useMemo(() => {
     const filtered = keys.filter((key) => {
@@ -935,10 +1115,20 @@ export default function KeysScreen() {
     if (query.isPending || query.isError) return;
     if (filter === 'all' && needle.length === 0) return;
     const id = setTimeout(() => {
-      announce(`${visible.length} of ${keys.length} ${keys.length === 1 ? 'key' : 'keys'} shown`);
+      announce(
+        `${visible.length} of ${keys.length}${possiblyTruncated ? '+' : ''} ${keys.length === 1 ? 'key' : 'keys'} shown`
+      );
     }, 350);
     return () => clearTimeout(id);
-  }, [visible.length, keys.length, filter, needle, query.isPending, query.isError]);
+  }, [
+    visible.length,
+    keys.length,
+    filter,
+    needle,
+    query.isPending,
+    query.isError,
+    possiblyTruncated,
+  ]);
 
   const openKey = useCallback((hash: string) => {
     if (!hash) return;
@@ -957,12 +1147,15 @@ export default function KeysScreen() {
       const title = displayName(item);
       const capPercent = formatPercent(summary.limitUsed, { decimals: 0 });
 
+      const createdLabel = formatTimestamp(item.created_at);
       const accessibilityLabel = [
         title,
         item.disabled === true ? 'disabled' : null,
-        `${formatMoney(item.usage)} spent`,
+        item.usage === null || item.usage === undefined
+          ? 'spend unreported'
+          : `${formatMoney(item.usage)} spent`,
         capped ? `${capPercent} of a ${formatMoney(item.limit)} cap` : 'no spend cap',
-        `created ${formatTimestamp(item.created_at)}`,
+        createdLabel === '—' ? null : `created ${createdLabel}`,
         manageable ? null : 'not manageable in this app',
       ]
         .filter(Boolean)
@@ -973,7 +1166,9 @@ export default function KeysScreen() {
           title={title}
           subtitle={
             manageable
-              ? `${item.label ?? 'No label'} · ${formatTimestamp(item.created_at)}`
+              ? formatTimestamp(item.created_at) === '—'
+                ? (item.label ?? 'No label')
+                : `${item.label ?? 'No label'} · ${formatTimestamp(item.created_at)}`
               : 'Manage this key at openrouter.ai/settings/keys'
           }
           value={formatMoney(item.usage)}
@@ -992,46 +1187,88 @@ export default function KeysScreen() {
     [openKey]
   );
 
+  // THE create sheet is mounted once, as a sibling outside every Screen
+  // branch below (same fragment position in each return), so a credential
+  // verdict flipping mid-create/mid-reveal — a foreground verify finding the
+  // key revoked — swaps the screen behind it without unmounting the sheet:
+  // the in-flight POST still delivers its secret, the reveal stays on
+  // screen, and the capture block stays owned by a live component.
+  const createSheet = <CreateKeySheet visible={creating} onClose={() => setCreating(false)} />;
+
+  // Probe failed with nothing persisted: `useCredentialPending` is false
+  // once an error is retained (the selector excludes the error case), so
+  // this branch keys off the raw checking/no-profile/error triple — the
+  // settings pattern — instead of pending forever behind a skeleton.
+  if (credentialStatus === 'checking' && !credentialHasProfile && credentialError) {
+    return (
+      <>
+        <Screen
+          testID="keys-screen"
+          onRefresh={() => void verifyCredential()}
+          refreshing={credentialVerifying}
+        >
+          <ScreenTitle title="API keys" />
+          <ErrorState
+            error={credentialError}
+            onRetry={() => void verifyCredential()}
+            busy={credentialVerifying}
+          />
+        </Screen>
+        {createSheet}
+      </>
+    );
+  }
   if (credentialPending) {
     return (
-      <Screen testID="keys-screen">
-        <ScreenTitle title="API keys" />
-        <SkeletonList rows={4} />
-      </Screen>
+      <>
+        <Screen testID="keys-screen">
+          <ScreenTitle title="API keys" />
+          <KeysCardSkeleton />
+        </Screen>
+        {createSheet}
+      </>
     );
   }
   if (credentialStatus === 'disconnected' || credentialStatus === 'invalid') {
     return (
-      <Screen testID="keys-screen">
-        <ScreenTitle title="API keys" />
-        <NoKeyState
-          headline={
-            credentialStatus === 'invalid' ? 'That key was rejected' : 'No account connected'
-          }
-          copy={
-            credentialStatus === 'invalid'
-              ? 'OpenRouter did not accept the stored key. Connect a different Management key to manage keys.'
-              : 'Connect an OpenRouter Management key to create, edit and delete API keys.'
-          }
-          primaryAction={
-            <Button
-              label="Connect a key"
-              block
-              onPress={() =>
-                router.push({ pathname: '/connect', params: { intent: 'management' } })
-              }
-            />
-          }
-        />
-      </Screen>
+      <>
+        <Screen testID="keys-screen">
+          <ScreenTitle title="API keys" />
+          <NoKeyState
+            headline={
+              credentialStatus === 'invalid'
+                ? NO_KEY_HEADLINES.invalid
+                : NO_KEY_HEADLINES.disconnected
+            }
+            copy={
+              credentialStatus === 'invalid'
+                ? 'OpenRouter did not accept the stored key. Connect a different Management key to manage keys.'
+                : 'Connect an OpenRouter Management key to create, edit and delete API keys.'
+            }
+            primaryAction={
+              <Button
+                label="Connect a key"
+                block
+                onPress={() =>
+                  router.push({ pathname: '/connect', params: { intent: 'management' } })
+                }
+              />
+            }
+          />
+        </Screen>
+        {createSheet}
+      </>
     );
   }
   if (!canManage) {
     return (
-      <Screen testID="keys-screen">
-        <ScreenTitle title="API keys" />
-        <ManagementGate capability="keys.manage" />
-      </Screen>
+      <>
+        <Screen testID="keys-screen">
+          <ScreenTitle title="API keys" />
+          <ManagementGate capability="keys.manage" />
+        </Screen>
+        {createSheet}
+      </>
     );
   }
 
@@ -1040,14 +1277,15 @@ export default function KeysScreen() {
     headerSummaryParts.push(
       `${keys.length}${possiblyTruncated ? '+' : ''} ${keys.length === 1 ? 'key' : 'keys'}`
     );
+    const plus = possiblyTruncated ? '+' : '';
     if (keys.length > 0 && !spendUnreported) {
       headerSummaryParts.push(
-        genuineZeroSpend ? 'no spend yet' : `${formatMoney(totalSpend)} spent`
+        genuineZeroSpend ? 'no spend yet' : `${formatMoney(totalSpend)}${plus} spent`
       );
     }
-    if (uncappedCount > 0) headerSummaryParts.push(`${uncappedCount} uncapped`);
-    if (disabledCount > 0) headerSummaryParts.push(`${disabledCount} disabled`);
-    if (headroom !== null) headerSummaryParts.push(`${formatMoney(headroom)} headroom`);
+    if (uncappedCount > 0) headerSummaryParts.push(`${uncappedCount}${plus} uncapped`);
+    if (disabledCount > 0) headerSummaryParts.push(`${disabledCount}${plus} disabled`);
+    if (headroom !== null) headerSummaryParts.push(`${formatMoney(headroom)}${plus} headroom`);
   }
   const headerSummary = headerSummaryParts.join(' · ');
 
@@ -1061,235 +1299,247 @@ export default function KeysScreen() {
   );
 
   return (
-    <Screen
-      scroll={false}
-      testID="keys-screen"
-      onRefresh={() => void query.refetch()}
-      refreshing={query.isRefetching && !query.isPending}
-    >
-      {/* Pinned above the list, outside it: over up to 100 rows a create
+    <>
+      <Screen
+        scroll={false}
+        testID="keys-screen"
+        onRefresh={() => void handleRefresh()}
+        refreshing={manualRefreshing || (query.isRefetching && !query.isPending)}
+      >
+        {/* Pinned above the list, outside it: over up to 100 rows a create
           button inside the list header scrolls away with the title. The
           title leads the pinned block so the heading is the first stop in
           visual and VoiceOver order, ahead of the create control. */}
-      <View
-        testID="keys-pinned-create"
-        style={[styles.pinnedCreate, { paddingTop: pinnedTopPadding + theme.spacing.sm }]}
-      >
-        <ScreenTitle
-          title="API keys"
-          caption={
-            query.isPending
-              ? 'Loading keys…'
-              : query.isError && !query.data
-                ? 'Keys did not load'
-                : headerSummary
-          }
-        />
-        {showHeaderCreate ? (
-          <Button
-            label="Create key"
-            block
-            onPress={() => setCreating(true)}
-            leading={<Icon name="add" size={18} />}
-            accessibilityHint="Opens a form that warns you the key is shown only once"
-            testID="create-key-button"
+        <View
+          testID="keys-pinned-create"
+          style={[styles.pinnedCreate, { paddingTop: pinnedTopPadding + theme.spacing.sm }]}
+        >
+          <ScreenTitle
+            title="API keys"
+            caption={
+              query.isPending
+                ? 'Loading keys…'
+                : query.isError && !query.data
+                  ? 'Keys did not load'
+                  : headerSummary
+            }
           />
-        ) : null}
-        {/* Search and filters are pinned with the title/Create block, as on
+          {showHeaderCreate ? (
+            <Button
+              label="Create key"
+              block
+              onPress={() => setCreating(true)}
+              leading={<Icon name="add" size={18} />}
+              accessibilityHint="Opens a form that warns you the key is shown only once"
+              testID="create-key-button"
+            />
+          ) : null}
+          {/* Search and filters are pinned with the title/Create block, as on
             Models: inside the list header they scroll away over dozens of
             rows and can only be reached by scrolling all the way back. */}
-        {keys.length > 0 ? (
-          <View style={{ gap: theme.spacing.md }}>
-            <TextField
-              variant="search"
-              accessibilityLabel="Search keys by name or label"
-              value={search}
-              onChangeText={setSearch}
-              placeholder="Search name or label"
-              returnKeyType="search"
-              onSubmitEditing={scrollToTop}
-              onClear={clearSearch}
-              clearAccessibilityLabel="Clear search"
-              testID="keys-search"
-            />
-            <FilterPills value={filter} onChange={handleFilterChange} counts={filterCounts} />
-          </View>
-        ) : null}
-      </View>
+          {keys.length > 0 ? (
+            <View style={{ gap: theme.spacing.md }}>
+              <TextField
+                variant="search"
+                accessibilityLabel="Search keys by name or label"
+                value={search}
+                onChangeText={setSearch}
+                placeholder="Search name or label"
+                returnKeyType="search"
+                onSubmitEditing={scrollToTop}
+                onClear={clearSearch}
+                clearAccessibilityLabel="Clear search"
+                testID="keys-search"
+              />
+              <FilterPills
+                value={filter}
+                onChange={handleFilterChange}
+                counts={filterCounts}
+                truncated={possiblyTruncated}
+              />
+            </View>
+          ) : null}
+        </View>
 
-      <FlatList
-        ref={listRef}
-        testID="keys-list"
-        style={styles.flex}
-        // As on Models: the pinned block above the list (not this scroll
-        // view's content) is what clears the iOS top inset under
-        // `Screen`'s chrome contract, so UIKit must not pad this list
-        // again and leave a dead band under the pinned title/create row.
-        contentInsetAdjustmentBehavior="never"
-        data={visible}
-        // Hash-less keys (bulk-provisioned rows the list cannot open) can
-        // share a label and a second-precision `created_at`, so the index is
-        // the duplicate-safe tiebreaker of last resort.
-        keyExtractor={(item, index) =>
-          item.hash ? item.hash : `${item.label ?? ''}|${item.created_at ?? ''}|${index}`
-        }
-        renderItem={renderItem}
-        ItemSeparatorComponent={ItemSeparator}
-        // No `getItemLayout`: capped and uncapped rows are different heights
-        // by design, and a constant would be wrong for one of them.
-        initialNumToRender={10}
-        maxToRenderPerBatch={10}
-        windowSize={5}
-        removeClippedSubviews
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="on-drag"
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={styles.listContent}
-        refreshControl={
-          <RefreshControl
-            refreshing={query.isRefetching && !query.isPending}
-            onRefresh={() => void query.refetch()}
-            tintColor={theme.colors.textTertiary}
-            colors={[theme.colors.accent]}
-            progressBackgroundColor={theme.colors.surfaceElevated}
-          />
-        }
-        ListHeaderComponent={
-          <View style={styles.header}>
-            {/* Rendered whenever a read has landed, fresh or stale: the note
+        <FlatList
+          ref={listRef}
+          testID="keys-list"
+          style={styles.flex}
+          // As on Models: the pinned block above the list (not this scroll
+          // view's content) is what clears the iOS top inset under
+          // `Screen`'s chrome contract, so UIKit must not pad this list
+          // again and leave a dead band under the pinned title/create row.
+          contentInsetAdjustmentBehavior="never"
+          data={visible}
+          // Hash-less keys (bulk-provisioned rows the list cannot open) can
+          // share a label and a second-precision `created_at`, so the index is
+          // the duplicate-safe tiebreaker of last resort.
+          keyExtractor={(item, index) =>
+            item.hash ? item.hash : `${item.label ?? ''}|${item.created_at ?? ''}|${index}`
+          }
+          renderItem={renderItem}
+          ItemSeparatorComponent={ItemSeparator}
+          // No `getItemLayout`: capped and uncapped rows are different heights
+          // by design, and a constant would be wrong for one of them.
+          initialNumToRender={6}
+          maxToRenderPerBatch={5}
+          windowSize={5}
+          removeClippedSubviews
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={styles.listContent}
+          refreshControl={
+            <RefreshControl
+              refreshing={manualRefreshing || (query.isRefetching && !query.isPending)}
+              onRefresh={() => void handleRefresh()}
+              tintColor={theme.colors.textTertiary}
+              colors={[theme.colors.accent]}
+              progressBackgroundColor={theme.colors.surfaceElevated}
+            />
+          }
+          ListHeaderComponent={
+            <View style={styles.header}>
+              {/* Rendered whenever a read has landed, fresh or stale: the note
                 owns its own 30s tick and focus snap, so its age escalates
                 while this tab sits open with no screen-level clock. (The
                 old gate re-stamped a screen clock on every read beside
                 `dataUpdatedAt`, so the age branch could essentially never
                 become true and the note was dead code while fresh.) */}
-            {query.dataUpdatedAt > 0 ? (
-              <FreshnessNote
-                timestamp={query.dataUpdatedAt}
-                suffix=""
-                error={query.error ?? null}
-              />
-            ) : null}
+              {query.dataUpdatedAt > 0 ? (
+                <FreshnessNote
+                  timestamp={query.dataUpdatedAt}
+                  suffix=""
+                  error={query.error ?? null}
+                />
+              ) : null}
 
-            {uncappedCount > 0 && !query.isPending ? (
-              <Pressable
-                onPress={() => {
-                  void haptics.selection();
-                  handleFilterChange('uncapped');
-                }}
-                accessibilityRole="button"
-                accessibilityLabel={`${uncappedCount} ${
-                  uncappedCount === 1 ? 'key uncapped' : 'keys uncapped'
-                } — set a cap. Show uncapped keys`}
-                style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
-                  styles.warningRow,
-                  { minHeight: 44 },
-                  pressed ? styles.pressedPill : null,
-                  focused
-                    ? {
-                        outlineColor: theme.colors.accent,
-                        outlineWidth: 2,
-                        outlineStyle: 'solid' as const,
-                        borderRadius: theme.radius.sm,
-                      }
-                    : null,
-                ]}
-              >
-                <Icon name="warning" size={16} color={theme.colors.warning} />
-                <Text variant="caption" tone="secondary" style={styles.warningText}>
-                  {`${uncappedCount} ${uncappedCount === 1 ? 'key' : 'keys'} uncapped — set a cap`}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {possiblyTruncated && !query.isPending && !query.isError ? (
-              <Notice
-                tone="info"
-                title="This may not be every key on the account"
-                body="OpenRouter's key list is a single offset page with no documented size. This app asks for one page and assumes 100 rows, so an account with more keys than that shows only the first 100 here. openrouter.ai/settings/keys lists all of them."
-              />
-            ) : null}
-          </View>
-        }
-        ListEmptyComponent={
-          query.isPending &&
-          query.data === undefined &&
-          (query.fetchStatus === 'paused' || !online) ? (
-            <ErrorState
-              error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-              onRetry={() => void query.refetch()}
-              busy={query.isFetching}
-            />
-          ) : query.isPending ? (
-            <SkeletonList rows={4} />
-          ) : query.isError && !query.data ? (
-            <ErrorState
-              error={query.error as ApiError}
-              onRetry={() => void query.refetch()}
-              busy={query.isFetching}
-            />
-          ) : filtering ? (
-            <EmptyState
-              compact
-              title={
-                needle.length > 0
-                  ? `No keys match “${deferredSearch.trim()}”`
-                  : filter === 'uncapped'
-                    ? 'No uncapped keys'
-                    : 'No disabled keys'
-              }
-              body={
-                needle.length > 0
-                  ? 'Search matches the key name and its redacted label.'
-                  : 'Every key is accounted for under this filter.'
-              }
-              action={
-                <Button
-                  label="Clear search and filters"
-                  variant="secondary"
+              {uncappedCount > 0 && !query.isPending ? (
+                <Pressable
                   onPress={() => {
-                    setSearch('');
-                    setFilter('all');
-                    scrollToTop();
+                    void haptics.selection();
+                    handleFilterChange('uncapped');
                   }}
-                />
-              }
-            />
-          ) : (
-            <EmptyState
-              title="No API keys yet"
-              body="Keys you create on openrouter.ai, or from this tab, appear here with their spend and limits. Creating one is the fastest way to scope a project to its own budget."
-              action={
-                <Button
-                  label="Create key"
-                  onPress={() => setCreating(true)}
-                  leading={<Icon name="add" size={16} />}
-                />
-              }
-            />
-          )
-        }
-        ListFooterComponent={
-          visible.length > 0 ? (
-            <View style={styles.footer}>
-              <Text variant="caption" tone="tertiary">
-                Sorted by total spend. Caps and limits are also managed at
-                openrouter.ai/settings/keys.
-              </Text>
-              <Button
-                label="Open key settings"
-                variant="secondary"
-                size="sm"
-                onPress={() => openExternal(KEYS_URL)}
-                leading={<Icon name="external" size={14} />}
-                style={{ alignSelf: 'flex-start' }}
-              />
-            </View>
-          ) : null
-        }
-      />
+                  accessibilityRole="button"
+                  accessibilityLabel={`${uncappedCount} ${
+                    uncappedCount === 1 ? 'key uncapped' : 'keys uncapped'
+                  } — set a cap. Show uncapped keys`}
+                  style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+                    styles.warningRow,
+                    { minHeight: 44 },
+                    pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+                    focused
+                      ? {
+                          outlineColor: theme.colors.accent,
+                          outlineWidth: 2,
+                          outlineStyle: 'solid' as const,
+                          borderRadius: theme.radius.sm,
+                        }
+                      : null,
+                  ]}
+                >
+                  <Icon name="warning" size={16} color={theme.colors.warning} />
+                  <Text variant="caption" tone="secondary" style={styles.warningText}>
+                    {`${uncappedCount} ${uncappedCount === 1 ? 'key' : 'keys'} uncapped — set a cap`}
+                  </Text>
+                </Pressable>
+              ) : null}
 
-      <CreateKeySheet visible={creating} onClose={() => setCreating(false)} />
-    </Screen>
+              {possiblyTruncated && !query.isPending ? (
+                <Notice
+                  tone="info"
+                  title="This may not be every key on the account"
+                  body="OpenRouter's key list is a single offset page with no documented size. This app asks for one page and assumes 100 rows, so an account with more keys than that shows only the first 100 here. openrouter.ai/settings/keys lists all of them."
+                />
+              ) : null}
+            </View>
+          }
+          ListEmptyComponent={
+            query.isPending &&
+            query.data === undefined &&
+            (query.fetchStatus === 'paused' || !online) ? (
+              <ErrorState
+                error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+                onRetry={() => void handleRefresh()}
+                busy={query.isFetching || manualRefreshing}
+              />
+            ) : query.isPending ? (
+              <KeysCardSkeleton />
+            ) : query.isError && !query.data ? (
+              <ErrorState
+                error={query.error as ApiError}
+                onRetry={() => void handleRefresh()}
+                busy={query.isFetching || manualRefreshing}
+              />
+            ) : filtering ? (
+              <EmptyState
+                compact
+                title={
+                  needle.length > 0 && filter !== 'all'
+                    ? `No ${filter} keys match “${deferredSearch.trim()}”`
+                    : needle.length > 0
+                      ? `No keys match “${deferredSearch.trim()}”`
+                      : filter === 'uncapped'
+                        ? 'No uncapped keys'
+                        : 'No disabled keys'
+                }
+                body={
+                  needle.length > 0
+                    ? filter !== 'all'
+                      ? 'Search matches the key name and its redacted label, and this filter also applies.'
+                      : 'Search matches the key name and its redacted label.'
+                    : possiblyTruncated
+                      ? 'Every loaded key is accounted for under this filter.'
+                      : 'Every key is accounted for under this filter.'
+                }
+                action={
+                  <Button
+                    label="Clear search and filters"
+                    variant="secondary"
+                    onPress={() => {
+                      setSearch('');
+                      setFilter('all');
+                      scrollToTop();
+                    }}
+                  />
+                }
+              />
+            ) : (
+              <EmptyState
+                title="No API keys yet"
+                body="Keys you create on openrouter.ai, or from this tab, appear here with their spend and limits. Creating one is the fastest way to scope a project to its own budget."
+                action={
+                  <Button
+                    label="Create key"
+                    onPress={() => setCreating(true)}
+                    leading={<Icon name="add" size={16} />}
+                  />
+                }
+              />
+            )
+          }
+          ListFooterComponent={
+            visible.length > 0 ? (
+              <View style={styles.footer}>
+                <Text variant="caption" tone="tertiary">
+                  Sorted by total spend. Caps and limits are also managed at
+                  openrouter.ai/settings/keys.
+                </Text>
+                <Button
+                  label="Open key settings"
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => openExternal(KEYS_URL)}
+                  leading={<Icon name="external" size={14} />}
+                  style={{ alignSelf: 'flex-start' }}
+                />
+              </View>
+            ) : null
+          }
+        />
+      </Screen>
+      {createSheet}
+    </>
   );
 }
 
@@ -1304,14 +1554,21 @@ const styles = StyleSheet.create({
   // 0% and therefore never wraps) so a long label gets a full-width button on
   // a 320pt phone instead of an ellipsised one.
   sheetActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
-  sheetButton: { flexGrow: 1, flexShrink: 1, flexBasis: 132 },
-  sheetButtonWide: { flexBasis: 200 },
+  revealedKeyField: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    borderWidth: 1,
+    minHeight: 48,
+  },
+  revealedKeyTextWrap: { flex: 1, minWidth: 0, gap: Spacing.xs },
+  sheetButton: { flexGrow: 1, flexShrink: 1, flexBasis: 112 },
+  sheetButtonWide: { flexBasis: 168 },
   warningRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
   warningText: { flexShrink: 1 },
   filterRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm },
   filterPill: { minHeight: 44, justifyContent: 'center', paddingHorizontal: Spacing.md },
   filterPillSelected: { fontWeight: '700' },
-  pressedPill: { opacity: 0.7 },
+  pressedPill: {},
   // The 640 cap mirrors `Screen`'s scroll-content cap (and the workspaces
   // list): pixel-identical at phone widths, centred and readable on
   // tablet/web, where `scroll={false}` would otherwise stretch the pinned

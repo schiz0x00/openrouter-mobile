@@ -17,6 +17,7 @@ import React, { useState } from 'react';
 import { Text } from 'react-native';
 
 import {
+  BOOT_DEADLINE_MS,
   resetStoredThemePreferenceForTests,
   ThemeGate,
   ThemeProvider,
@@ -169,4 +170,41 @@ test('only the first mount after a reset re-reads storage', async () => {
   await act(async () => {});
   expect(second.getByTestId('preference').props.children).toBe('dark');
   expect(storageMock.getItem).not.toHaveBeenCalledWith('or.theme.v1');
+});
+
+test('a hung storage read releases children at the boot deadline, and the mount issues no second read', async () => {
+  // The bounded-boot contract: the root layout races the preference read
+  // against BOOT_DEADLINE_MS, but it renders *into* this provider — if the
+  // provider's own gate had no deadline of its own, a never-settling getItem
+  // left children nulled (and the splash pinned) forever. The mount must
+  // also consume the import/reset read rather than issuing a second
+  // concurrent getItem for the same key.
+  const originalGetItem = storageMock.getItem.getMockImplementation() as
+    ((k: string) => Promise<string | null>) | undefined;
+  storageMock.getItem.mockImplementation(() => new Promise<string | null>(() => {}));
+  try {
+    resetStoredThemePreferenceForTests();
+    storageMock.getItem.mockClear();
+
+    const r = await render(
+      <ThemeProvider>
+        <PreferenceProbe />
+      </ThemeProvider>
+    );
+
+    // Still gated on the hung read — and exactly one read serves the mount
+    // (the reset-armed promise the effect consumes), not a second concurrent
+    // getItem for the same key.
+    expect(r.queryByTestId('preference')).toBeNull();
+    expect(storageMock.getItem).toHaveBeenCalledTimes(1);
+    expect(storageMock.getItem).toHaveBeenCalledWith('or.theme.v1');
+
+    // At the deadline the gate releases with the fallback preference.
+    await waitFor(() => expect(r.getByTestId('preference')).toBeTruthy(), {
+      timeout: BOOT_DEADLINE_MS + 2_000,
+    });
+    expect(r.getByTestId('preference').props.children).toBe('system');
+  } finally {
+    if (originalGetItem) storageMock.getItem.mockImplementation(originalGetItem);
+  }
 });

@@ -181,8 +181,6 @@ export interface Theme {
   press: typeof Press;
   /** Per-theme shadow/elevation levels. Spread onto the surface they lift. */
   elevation: ThemeElevation;
-  /** Alias of `elevation`, so sheet code can read `theme.shadow.sheet`. */
-  shadow: ThemeElevation;
   /** Chart-only palette. §6.4 — gridlines, baseline, axis ink, crosshair. */
   chart: ChartColors;
   /**
@@ -646,7 +644,6 @@ export const darkTheme: Theme = {
   motion: Motion,
   press: Press,
   elevation: darkElevation,
-  shadow: darkElevation,
   chart: darkChart,
   series: [
     '#C8FF00', // 1 chartreuse (brand)
@@ -672,7 +669,6 @@ export const lightTheme: Theme = {
   motion: Motion,
   press: Press,
   elevation: lightElevation,
-  shadow: lightElevation,
   chart: lightChart,
   series: [
     '#617d00', // 1 chartreuse (brand) — darkened from #769800 (3.35:1 on white)

@@ -12,6 +12,8 @@
 
 import {
   arcPath,
+  countDomainMaxFor,
+  countTicksFor,
   domainMaxFor,
   linearScale,
   nearestIndex,
@@ -69,6 +71,19 @@ describe('niceTicks', () => {
     expect(ticks[ticks.length - 1]).toBeLessThanOrEqual(0.001);
     expect(ticks.length).toBeGreaterThan(1);
   });
+
+  it('terminates when the step is below the float spacing at that magnitude', () => {
+    // Regression: step is 50 but ulp(1e18) is 128, so `v += step` never
+    // moves `v` — the old loop appended ticks forever (a hard freeze/ANR).
+    // The unchanged-value break must end it after the first tick.
+    expect(niceTicks(1e18, 1e18 + 128)).toEqual([1e18]);
+  });
+
+  it('keeps fractional steps for money-sized domains', () => {
+    // The count clamp must not leak into the generic axis: a $1 domain
+    // legitimately steps by $0.50.
+    expect(niceTicks(0, 1)).toEqual([0, 0.5, 1]);
+  });
 });
 
 describe('domainMaxFor (charts#3)', () => {
@@ -90,6 +105,40 @@ describe('domainMaxFor (charts#3)', () => {
     expect(domainMaxFor(-3)).toBe(1);
     expect(domainMaxFor(Number.NaN)).toBe(1);
     expect(domainMaxFor(Number.POSITIVE_INFINITY)).toBe(1);
+  });
+});
+
+describe('countDomainMaxFor / countTicksFor', () => {
+  it('never produces fractional ticks for a peak of 1–2', () => {
+    // The day-one failure: `niceTicks(0, 1)` steps by 0.5, so a brand-new
+    // account's axis read "0.5 requests". Count ticks step by at least 1
+    // over at most `floor(max)` intervals.
+    expect(countTicksFor(1)).toEqual([0, 1]);
+    expect(countTicksFor(2)).toEqual([0, 1, 2]);
+    expect(countTicksFor(3)).toEqual([0, 1, 2, 3]);
+    expect(countTicksFor(0.5)).toEqual([0, 1]);
+  });
+
+  it('extends to an integral ceiling at or above the max', () => {
+    for (const max of [0.5, 1, 2, 3, 4, 7, 9, 11, 999]) {
+      const domain = countDomainMaxFor(max);
+      expect(domain).toBeGreaterThanOrEqual(max);
+      expect(Number.isInteger(domain)).toBe(true);
+      const ticks = countTicksFor(max);
+      expect(ticks.every((t) => Number.isInteger(t))).toBe(true);
+      expect(ticks[ticks.length - 1]).toBe(domain);
+      expect(ticks[0]).toBe(0);
+    }
+    expect(countDomainMaxFor(7)).toBe(8);
+    expect(countTicksFor(7)).toEqual([0, 2, 4, 6, 8]);
+  });
+
+  it('falls back to a [0, 1] axis for a zero, negative or non-finite max', () => {
+    expect(countDomainMaxFor(0)).toBe(1);
+    expect(countDomainMaxFor(-2)).toBe(1);
+    expect(countDomainMaxFor(Number.NaN)).toBe(1);
+    expect(countTicksFor(0)).toEqual([0, 1]);
+    expect(countTicksFor(Number.NaN)).toEqual([0, 1]);
   });
 });
 

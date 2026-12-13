@@ -10,17 +10,23 @@
 import {
   analyticsQuerySchema,
   apiKeyListSchema,
+  byokCredentialListSchema,
+  byokCredentialSchema,
   createdApiKeySchema,
+  deleteByokResponseSchema,
   frontendProviderListSchema,
   freeModelQuotaSchema,
   generationContentSchema,
   generationSchema,
   guardrailListSchema,
+  keyAssignmentListSchema,
   keyInfoSchema,
+  memberAssignmentListSchema,
   modelDetailSchema,
   modelEndpointSchema,
   modelListSchema,
   modelPricingSchema,
+  organizationMemberListSchema,
   providerListSchema,
   modelEndpointsEnvelopeSchema,
   zdrEndpointListSchema,
@@ -35,6 +41,7 @@ import {
   createByokCredential,
   createGuardrail,
   deleteApiKey,
+  deleteByokCredential,
   deleteWorkspaceBudget,
   fetchActivity,
   fetchAllApiKeys,
@@ -187,6 +194,185 @@ describe('modelListSchema', () => {
   it('still fails a non-array catalog envelope', () => {
     expect(modelListSchema.safeParse({ data: 'not-an-array' }).success).toBe(false);
     expect(modelListSchema.safeParse({}).success).toBe(false);
+  });
+});
+
+/* ------------------------------------------- model display fields fail soft -- */
+
+/**
+ * Display-only nested drift must degrade the field, not the model. The
+ * schemas are strict per *model* (list) or not isolated at all (detail), so
+ * one bad nested value — a pricing object, a non-string array element, a
+ * string boolean — used to vanish the row from the catalog or fail the
+ * whole detail screen even though name/price/context were readable.
+ */
+describe('modelSchema display-field drift', () => {
+  it('parses a detail payload whose pricing values are objects, booleans and arrays', () => {
+    const parsed = modelDetailSchema.safeParse({
+      data: {
+        id: 'openai/gpt-4o-mini',
+        name: 'GPT-4o mini',
+        context_length: 128000,
+        pricing: {
+          prompt: { amount: 0.00000015 },
+          completion: true,
+          request: [5],
+          image: '0.00001',
+        },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.id).toBe('openai/gpt-4o-mini');
+    // Drifted prices are unpriced (null), never coerced: Number(true) would
+    // be a confident $1 and Number([5]) a confident 5.
+    expect(parsed.data.data.pricing?.prompt).toBeNull();
+    expect(parsed.data.data.pricing?.completion).toBeNull();
+    expect(parsed.data.data.pricing?.request).toBeNull();
+    expect(parsed.data.data.pricing?.image).toBe(0.00001);
+  });
+
+  it('keeps the model in the catalog when a string array carries non-strings', () => {
+    const parsed = modelListSchema.safeParse({
+      data: [
+        {
+          id: 'openai/gpt-4o-mini',
+          supported_parameters: ['temperature', null, 42, 'tools'],
+          supported_voices: 'not-an-array',
+          architecture: {
+            modality: 'text->text',
+            input_modalities: ['text', 7],
+            output_modalities: null,
+          },
+          reasoning: { mandatory: 'yes', supported_efforts: ['low', false] },
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.map((m) => m.id)).toEqual(['openai/gpt-4o-mini']);
+    const model = parsed.data.data[0]!;
+    expect(model.supported_parameters).toEqual(['temperature', 'tools']);
+    expect(model.supported_voices).toBeNull();
+    expect(model.architecture?.input_modalities).toEqual(['text']);
+    // 'yes' is not a boolean the client can honour: unavailable, while the
+    // efforts beside it survive the filter.
+    expect(model.reasoning?.mandatory).toBeNull();
+    expect(model.reasoning?.supported_efforts).toEqual(['low']);
+  });
+
+  it('accepts string booleans for is_moderated and nulls anything else', () => {
+    const moderated = modelDetailSchema.safeParse({
+      data: { id: 'x/y', top_provider: { context_length: 100, is_moderated: 'true' } },
+    });
+    expect(moderated.success).toBe(true);
+    if (moderated.success) {
+      expect(moderated.data.data.top_provider?.is_moderated).toBe(true);
+      expect(moderated.data.data.top_provider?.context_length).toBe(100);
+    }
+
+    const unknown = modelDetailSchema.safeParse({
+      data: { id: 'x/y', top_provider: { context_length: 100, is_moderated: 'sometimes' } },
+    });
+    expect(unknown.success).toBe(true);
+    if (unknown.success) {
+      expect(unknown.data.data.top_provider?.is_moderated).toBeNull();
+    }
+  });
+
+  it('nulls non-object nested containers instead of failing the model', () => {
+    const parsed = modelDetailSchema.safeParse({
+      data: {
+        id: 'x/y',
+        name: 'Still readable',
+        architecture: 'text-only',
+        top_provider: 42,
+        reasoning: ['mandatory'],
+        per_request_limits: 'unlimited-ish',
+        endpoints: { 0: 'nope' },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.name).toBe('Still readable');
+    expect(parsed.data.data.architecture).toBeNull();
+    expect(parsed.data.data.top_provider).toBeNull();
+    expect(parsed.data.data.reasoning).toBeNull();
+    expect(parsed.data.data.per_request_limits).toBeNull();
+    expect(parsed.data.data.endpoints).toBeNull();
+  });
+
+  it('drops only the malformed pricing override entries', () => {
+    const parsed = modelPricingSchema.safeParse({
+      prompt: '0.000001',
+      completion: '0.000002',
+      overrides: [
+        { min_prompt_tokens: 1000, prompt: '0.000002' },
+        'not-an-entry',
+        { utc_start: 900, utc_end: 1700, utc_days: ['saturday', 3, null], prompt: '0.000003' },
+        { prompt: { amount: 1 } },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.overrides).toHaveLength(3);
+    expect(parsed.data.overrides?.[0]?.prompt).toBe(0.000002);
+    expect(parsed.data.overrides?.[1]?.utc_days).toEqual(['saturday']);
+    // The third entry's own prompt drifted; the entry survives unpriced.
+    expect(parsed.data.overrides?.[2]?.prompt).toBeNull();
+  });
+
+  it('nulls a drifted endpoint pricing container without dropping the endpoint', () => {
+    const parsed = modelEndpointSchema.safeParse({
+      provider_name: 'OpenAI',
+      tag: 'openai',
+      pricing: 'not-an-object',
+      supports_implicit_caching: 'true',
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.pricing).toBeNull();
+    expect(parsed.data.tag).toBe('openai');
+    expect(parsed.data.supports_implicit_caching).toBe(true);
+  });
+});
+
+/* --------------------------------------------------------- BYOK stripping -- */
+
+describe('byokCredentialSchema secret stripping', () => {
+  it('never carries a server-sent raw key into the parsed credential', () => {
+    // The routes document that the raw provider key is NEVER returned, but
+    // that is the server's promise. A buggy proxy or a future API field
+    // must not be able to park plaintext key material in the query cache
+    // and screen state via looseObject passthrough.
+    const parsed = byokCredentialSchema.safeParse({
+      id: 'b1',
+      provider: 'openai',
+      label: 'sk-…1234',
+      key: 'sk-upstream-plaintext-secret',
+      secret: 'another-secret',
+      API_KEY: 'sk-third-secret',
+      'api-key': 'sk-fourth-secret',
+      token: 'a-token',
+      password: 'hunter2',
+      future_forward_compat_field: 'kept',
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data).not.toHaveProperty('key');
+    expect(parsed.data).not.toHaveProperty('secret');
+    expect(parsed.data).not.toHaveProperty('API_KEY');
+    expect(parsed.data).not.toHaveProperty('api-key');
+    expect(parsed.data).not.toHaveProperty('token');
+    expect(parsed.data).not.toHaveProperty('password');
+    expect(JSON.stringify(parsed.data)).not.toContain('sk-upstream-plaintext-secret');
+    // Forward compatibility survives: unknown non-secret fields pass through.
+    expect(parsed.data).toMatchObject({
+      id: 'b1',
+      provider: 'openai',
+      label: 'sk-…1234',
+      future_forward_compat_field: 'kept',
+    });
   });
 });
 
@@ -514,6 +700,121 @@ describe('unavailable quantities', () => {
     expect(parsed.data.prompt).toBe(0.000001);
     // A padded zero is a genuinely free price, distinct from unpriced.
     expect(parsed.data.completion).toBe(0);
+  });
+});
+
+/* ------------------------------------- display names trimmed at boundary -- */
+
+describe('trimmed display-name fields', () => {
+  it('turns a blank provider_name/name/tag into undefined so ?? fallbacks fire', () => {
+    // `strOrNull` admits '', which slips through `??` to a blank title, an
+    // empty React key and a tappable copy of nothing. The model screen
+    // already trimmed locally; the schema now does it for every consumer.
+    const endpoint = modelEndpointSchema.safeParse({
+      name: '  ',
+      provider_name: ' OpenAI ',
+      tag: ' ',
+    });
+    expect(endpoint.success).toBe(true);
+    if (!endpoint.success) return;
+    expect(endpoint.data.name).toBeUndefined();
+    expect(endpoint.data.provider_name).toBe('OpenAI');
+    expect(endpoint.data.tag).toBeUndefined();
+
+    const model = modelDetailSchema.safeParse({ data: { id: 'a/b', name: '' } });
+    expect(model.success).toBe(true);
+    if (model.success) expect(model.data.data.name).toBeUndefined();
+
+    const provider = providerListSchema.safeParse({ data: [{ slug: 'openai', name: ' ' }] });
+    expect(provider.success).toBe(true);
+    if (provider.success) expect(provider.data.data[0]?.name).toBeUndefined();
+  });
+
+  it('preserves an explicit null (server said none) distinct from blank', () => {
+    const endpoint = modelEndpointSchema.safeParse({ provider_name: null, tag: null });
+    expect(endpoint.success).toBe(true);
+    if (!endpoint.success) return;
+    expect(endpoint.data.provider_name).toBeNull();
+    expect(endpoint.data.tag).toBeNull();
+  });
+});
+
+/* ------------------------------------------- bounded display string lists -- */
+
+describe('bounded supported_parameters / supported_efforts', () => {
+  const many = Array.from({ length: 30 }, (_, i) => `p${i}`);
+
+  it('caps a model’s supported_parameters and supported_efforts at 24', () => {
+    // The model screen renders at most 24 capability chips; an unbounded
+    // server list must not be retained whole in the on-disk catalog either.
+    const parsed = modelListSchema.safeParse({
+      data: [
+        {
+          id: 'openai/gpt-4o-mini',
+          supported_parameters: many,
+          reasoning: { supported_efforts: many },
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const model = parsed.data.data[0]!;
+    expect(model.supported_parameters).toHaveLength(24);
+    expect(model.supported_parameters?.[0]).toBe('p0');
+    expect(model.supported_parameters?.[23]).toBe('p23');
+    expect(model.reasoning?.supported_efforts).toHaveLength(24);
+  });
+
+  it('caps an endpoint’s supported_parameters, filtering non-strings first', () => {
+    const parsed = modelEndpointSchema.safeParse({
+      supported_parameters: [null, 42, ...many],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.supported_parameters).toHaveLength(24);
+    expect(parsed.data.supported_parameters?.[0]).toBe('p0');
+  });
+});
+
+/* ------------------------------------------------- sanitised total_count -- */
+
+describe('total_count sanitisation at the schema layer', () => {
+  const listSchemas = [
+    organizationMemberListSchema,
+    byokCredentialListSchema,
+    workspaceListSchema,
+    guardrailListSchema,
+    keyAssignmentListSchema,
+    memberAssignmentListSchema,
+  ];
+
+  it('degrades a negative, fractional or unparseable total to unknown (null)', () => {
+    // `openrouter.ts` already sanitises before paging; the schema now does
+    // it too, so every consumer is protected. The rows beside a bad total
+    // are still true and must survive.
+    for (const schema of listSchemas) {
+      expect(schema.safeParse({ data: [], total_count: -1 }).data?.total_count).toBeNull();
+      expect(schema.safeParse({ data: [], total_count: 3.5 }).data?.total_count).toBeNull();
+      expect(schema.safeParse({ data: [], total_count: 'abc' }).data?.total_count).toBeNull();
+    }
+  });
+
+  it('keeps a genuine non-negative integer total, including a numeric string', () => {
+    for (const schema of listSchemas) {
+      expect(schema.safeParse({ data: [], total_count: '42' }).data?.total_count).toBe(42);
+      expect(schema.safeParse({ data: [], total_count: 0 }).data?.total_count).toBe(0);
+    }
+  });
+});
+
+/* ---------------------------------------------- deleteByokResponseSchema -- */
+
+describe('deleteByokResponseSchema', () => {
+  it('accepts only the explicit { deleted: true } confirmation', () => {
+    expect(deleteByokResponseSchema.safeParse({ deleted: true }).success).toBe(true);
+    expect(deleteByokResponseSchema.safeParse({ deleted: false }).success).toBe(false);
+    expect(deleteByokResponseSchema.safeParse({}).success).toBe(false);
+    expect(deleteByokResponseSchema.safeParse(null).success).toBe(false);
   });
 });
 
@@ -1166,6 +1467,20 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
     await expect(deleteApiKey('h1')).resolves.toBeUndefined();
     expect(methodOf(calls[0]!)).toBe('DELETE');
     expect(calls[0]!.url).toContain('/keys/h1');
+  });
+
+  it('deleteByokCredential is a DELETE confirmed only by {deleted:true}', async () => {
+    let calls = interceptFetch({ deleted: true });
+    await expect(deleteByokCredential('b1')).resolves.toBeUndefined();
+    expect(methodOf(calls[0]!)).toBe('DELETE');
+    expect(calls[0]!.url).toContain('/byok/b1');
+
+    // A bare 2xx or a refusal-shaped body must not read as a confirmed
+    // irreversible deletion (same positive assertion as the key delete).
+    calls = interceptFetch({});
+    await expect(deleteByokCredential('b1')).rejects.toMatchObject({ kind: 'bad_request' });
+    calls = interceptFetch({ deleted: false });
+    await expect(deleteByokCredential('b1')).rejects.toMatchObject({ kind: 'bad_request' });
   });
 
   it('fetchGeneration and content send ?id=', async () => {

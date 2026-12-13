@@ -25,10 +25,12 @@ import React from 'react';
 import {
   AccessibilityInfo,
   I18nManager,
+  Platform,
   Pressable,
   StyleSheet,
   Text as RNText,
   View,
+  useWindowDimensions,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
@@ -43,15 +45,18 @@ import Animated, {
 
 import { useIsAppActive, useTabFocused } from '../../hooks/useTabWarm';
 
-import type { ApiError } from '../../lib/api/errors';
+import { retryAfterRemainingMs, type ApiError } from '../../lib/api/errors';
 import {
+  CREDITS_URL,
+  KEYS_URL,
   MANAGEMENT_KEYS_DOCS_URL,
+  MANAGEMENT_KEYS_URL,
   MANAGEMENT_REQUIRED_COPY,
   MANAGEMENT_REQUIRED_STATE,
   type GatedCapability,
 } from '../../lib/api/capabilities';
 import { openExternal } from '../../lib/external';
-import { formatLastUpdated, formatRelative } from '../../lib/format/dates';
+import { formatCountdown, formatLastUpdated, formatRelative } from '../../lib/format/dates';
 import { easeInOut } from '../../theme/motion';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Button } from './Button';
@@ -67,14 +72,7 @@ const REFRESH_LINE_HEIGHT = 2;
 /** §6.9: the stale line "switches to `warning` past 15 min". */
 const STALE_WARNING_MS = 15 * 60 * 1000;
 
-/**
- * §6.9 names a `footnote` token for every one of these lines — "the 'updated 4m
- * ago' line" is its own row in §6.5's table — and the shipped scale has no
- * `footnote`. Its 13pt slot is `caption` (13/18), which is what every
- * "Updated…" line in the app already uses, so that is what these render at
- * rather than a new token bolted on for two call sites. Logged as a §6.5
- * divergence rather than fixed here.
- */
+/** Freshness/footnote lines render at the `footnote` token (13/18/400). */
 
 /* ------------------------------------------------------------- skeleton -- */
 
@@ -123,8 +121,14 @@ export function SkeletonPulse({
 }: {
   children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
-  /** Announced for the group. Defaults to "Loading". The blocks inside are silent. */
-  accessibilityLabel?: string;
+  /**
+   * Announced for the group. Defaults to "Loading". Pass a distinct label
+   * ("Loading top models") when several pulses share a screen, or `null`
+   * when an enclosing element already names the region — `null` removes the
+   * pulse from the accessibility tree entirely (an explicit `undefined`
+   * would just re-trigger the default, so it can never silence a pulse).
+   */
+  accessibilityLabel?: string | null;
 }) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
@@ -151,11 +155,14 @@ export function SkeletonPulse({
 
   const animatedStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
 
+  const silent = accessibilityLabel === null;
   return (
     <PulseContext.Provider value>
       <AnimatedView
-        accessible={accessibilityLabel !== undefined}
-        accessibilityLabel={accessibilityLabel}
+        accessible={!silent}
+        accessibilityLabel={silent ? undefined : accessibilityLabel}
+        accessibilityElementsHidden={silent}
+        importantForAccessibility={silent ? 'no-hide-descendants' : undefined}
         style={[animatedStyle, style]}
       >
         {children}
@@ -196,8 +203,25 @@ export function Skeleton({
   );
 }
 
-/** A stack of skeleton lines matching a list row's proportions. */
-export function SkeletonList({ rows = 6, style }: { rows?: number; style?: StyleProp<ViewStyle> }) {
+/**
+ * A stack of skeleton lines matching a list row's proportions.
+ *
+ * Geometry mirrors `ListRow` (Controls.tsx) so rows do not grow when data
+ * lands: the comfortable row is `minHeight 56` with `paddingVertical md`
+ * (12+12), a 36-wide leading slot (Avatar's default size), and a body
+ * (22) + `xxs` gap (2) + caption (18) text column — 66pt end to end, which
+ * the blocks below reproduce box for box rather than at glyph height.
+ */
+export function SkeletonList({
+  rows = 6,
+  style,
+  accessibilityLabel,
+}: {
+  rows?: number;
+  style?: StyleProp<ViewStyle>;
+  /** Defaults to "Loading"; `null` silences the pulse. Ignored inside an outer pulse. */
+  accessibilityLabel?: string | null;
+}) {
   const theme = useTheme();
   // Join an enclosing pulse instead of nesting a second one: an outer region
   // (the Overview's initial skeleton) already animates as one, and a nested
@@ -205,19 +229,26 @@ export function SkeletonList({ rows = 6, style }: { rows?: number; style?: Style
   const pulsed = React.useContext(PulseContext);
   const groupStyle: StyleProp<ViewStyle> = [{ gap: theme.spacing.sm }, style];
   const content = Array.from({ length: rows }).map((_, i) => (
-    <View key={i} style={styles.skeletonRow}>
-      <Skeleton width={44} height={44} radius={theme.radius.sm} />
+    <View
+      key={i}
+      style={[styles.skeletonRow, { minHeight: 56, paddingVertical: theme.spacing.md }]}
+    >
+      <Skeleton width={36} height={36} radius={theme.radius.sm} />
       <View style={styles.skeletonText}>
-        <Skeleton width="55%" height={13} />
-        <Skeleton width="35%" height={11} style={{ marginTop: 8 }} />
+        <Skeleton width="55%" height={theme.type.body.lineHeight} />
+        <Skeleton
+          width="35%"
+          height={theme.type.caption.lineHeight}
+          style={{ marginTop: theme.spacing.xxs }}
+        />
       </View>
-      <Skeleton width={56} height={13} />
+      <Skeleton width={56} height={theme.type.caption.lineHeight} />
     </View>
   ));
   return pulsed ? (
     <View style={groupStyle}>{content}</View>
   ) : (
-    <SkeletonPulse style={groupStyle} accessibilityLabel="Loading">
+    <SkeletonPulse style={groupStyle} accessibilityLabel={accessibilityLabel}>
       {content}
     </SkeletonPulse>
   );
@@ -229,12 +260,23 @@ export function SkeletonList({ rows = 6, style }: { rows?: number; style?: Style
  * gap between them. (The blocks used to be 10/26 — glyph heights rather than
  * line boxes — so every tile grew 8pt when the data landed.)
  */
-export function SkeletonStats({ count = 3 }: { count?: number }) {
+export function SkeletonStats({
+  count = 3,
+  wrap = false,
+  accessibilityLabel,
+}: {
+  count?: number;
+  wrap?: boolean;
+  /** Defaults to "Loading"; `null` silences the pulse. Ignored inside an outer pulse. */
+  accessibilityLabel?: string | null;
+}) {
   const theme = useTheme();
   const pulsed = React.useContext(PulseContext);
-  const groupStyle: StyleProp<ViewStyle> = [styles.skeletonStats, { gap: theme.spacing.lg }];
+  const groupStyle: StyleProp<ViewStyle> = wrap
+    ? [{ flexDirection: 'row', flexWrap: 'wrap', gap: theme.spacing.lg } as ViewStyle]
+    : [styles.skeletonStats, { gap: theme.spacing.lg }];
   const content = Array.from({ length: count }).map((_, i) => (
-    <View key={i} style={styles.skeletonStat}>
+    <View key={i} style={wrap ? styles.skeletonStatWrap : styles.skeletonStat}>
       <Skeleton width={56} height={theme.type.overline.lineHeight} />
       <Skeleton
         width={84}
@@ -246,7 +288,9 @@ export function SkeletonStats({ count = 3 }: { count?: number }) {
   return pulsed ? (
     <View style={groupStyle}>{content}</View>
   ) : (
-    <SkeletonPulse style={groupStyle}>{content}</SkeletonPulse>
+    <SkeletonPulse style={groupStyle} accessibilityLabel={accessibilityLabel}>
+      {content}
+    </SkeletonPulse>
   );
 }
 
@@ -261,7 +305,14 @@ const SKELETON_CHART_BARS = [0.45, 0.7, 0.55, 0.85, 0.62] as const;
  * a single solid rectangle promised a layout and then broke it by ~90pt.
  * One pulse, static bars: no extra animations for a placeholder.
  */
-export function SkeletonChart({ height = 190 }: { height?: number }) {
+export function SkeletonChart({
+  height = 190,
+  accessibilityLabel,
+}: {
+  height?: number;
+  /** Defaults to "Loading"; `null` silences the pulse. Ignored inside an outer pulse. */
+  accessibilityLabel?: string | null;
+}) {
   const theme = useTheme();
   const pulsed = React.useContext(PulseContext);
   const groupStyle: StyleProp<ViewStyle> = { gap: theme.spacing.sm };
@@ -299,7 +350,9 @@ export function SkeletonChart({ height = 190 }: { height?: number }) {
   return pulsed ? (
     <View style={groupStyle}>{content}</View>
   ) : (
-    <SkeletonPulse style={groupStyle}>{content}</SkeletonPulse>
+    <SkeletonPulse style={groupStyle} accessibilityLabel={accessibilityLabel}>
+      {content}
+    </SkeletonPulse>
   );
 }
 
@@ -309,7 +362,16 @@ export function SkeletonChart({ height = 190 }: { height?: number }) {
  * `SkeletonList` avatar rows are the shape of a `ListRow`, and ranked rows
  * are not list rows — the swap moved everything below them.)
  */
-export function SkeletonBars({ rows = 3, style }: { rows?: number; style?: StyleProp<ViewStyle> }) {
+export function SkeletonBars({
+  rows = 3,
+  style,
+  accessibilityLabel,
+}: {
+  rows?: number;
+  style?: StyleProp<ViewStyle>;
+  /** Defaults to "Loading"; `null` silences the pulse. Ignored inside an outer pulse. */
+  accessibilityLabel?: string | null;
+}) {
   const theme = useTheme();
   const pulsed = React.useContext(PulseContext);
   const groupStyle: StyleProp<ViewStyle> = [{ gap: theme.spacing.md }, style];
@@ -322,7 +384,9 @@ export function SkeletonBars({ rows = 3, style }: { rows?: number; style?: Style
   return pulsed ? (
     <View style={groupStyle}>{content}</View>
   ) : (
-    <SkeletonPulse style={groupStyle}>{content}</SkeletonPulse>
+    <SkeletonPulse style={groupStyle} accessibilityLabel={accessibilityLabel}>
+      {content}
+    </SkeletonPulse>
   );
 }
 
@@ -398,13 +462,21 @@ export function RefreshLine({
       accessibilityRole="progressbar"
       accessibilityLabel={label}
       accessibilityValue={undefined}
-      style={[styles.refreshLine, { backgroundColor: theme.colors.accent }, style]}
+      style={[
+        styles.refreshLine,
+        { backgroundColor: reduceMotion ? theme.colors.accent : 'transparent' },
+        style,
+      ]}
       // Absolute at the top of whatever it is placed in — the caller pins it to
       // the screen's top inset edge. Full width when motion is reduced, so the
       // line still reads as "something is happening".
       pointerEvents="none"
     >
-      {reduceMotion ? null : <AnimatedView style={[StyleSheet.absoluteFill, animatedStyle]} />}
+      {reduceMotion ? null : (
+        <AnimatedView
+          style={[StyleSheet.absoluteFill, animatedStyle, { backgroundColor: theme.colors.accent }]}
+        />
+      )}
     </View>
   );
 }
@@ -433,6 +505,8 @@ export type FreshnessLineState =
 
 export interface FreshnessLineProps {
   state: FreshnessLineState;
+  /** Set false when embedded inside a button (alert would nest). Default true. */
+  alertRole?: boolean;
   /** Injected so the caller can own the tick; defaults to now. */
   now?: number;
   /** Already-formatted text appended to the line, e.g. " · Last 7 days". */
@@ -451,7 +525,13 @@ export interface FreshnessLineProps {
  * a screen can swap between them without the content underneath moving by a
  * different amount each time.
  */
-export function FreshnessLine({ state, now, suffix = '', style }: FreshnessLineProps) {
+export function FreshnessLine({
+  state,
+  now,
+  suffix = '',
+  style,
+  alertRole = true,
+}: FreshnessLineProps) {
   // The clock lives in a lazy initialiser rather than being read inline, for
   // two reasons: `Date.now()` in a render body is an impure read that makes
   // every re-render produce different text, and the caller that owns a ticking
@@ -464,26 +544,27 @@ export function FreshnessLine({ state, now, suffix = '', style }: FreshnessLineP
   // One switch, four arms. Offline and stale are the same slot in §6.9's table
   // — the offline strip replaces the "Updated…" line rather than joining it —
   // so they cannot both be produced.
+  const shownAt = Math.min(state.updatedAt, clock);
   let text: string;
   let tone: TextTone;
   switch (state.kind) {
     case 'offline':
-      text = `Offline · showing data from ${formatRelative(state.updatedAt, clock)}`;
+      text = `Offline · showing data from ${formatRelative(shownAt, clock)}`;
       tone = 'info';
       break;
     case 'refreshFailed':
-      text = `Couldn't refresh · showing data from ${formatRelative(state.updatedAt, clock)}`;
+      text = `Couldn't refresh · showing data from ${formatRelative(shownAt, clock)}`;
       tone = 'danger';
       break;
     case 'stale': {
-      text = formatLastUpdated(state.updatedAt, clock);
+      text = formatLastUpdated(shownAt, clock);
       // §6.9: "switches to `warning` past 15 min". Not dismissible — a stale
       // figure the user cannot see the age of is the failure this prevents.
-      tone = clock - state.updatedAt > STALE_WARNING_MS ? 'warning' : 'tertiary';
+      tone = clock - shownAt > STALE_WARNING_MS ? 'warning' : 'tertiary';
       break;
     }
     case 'current':
-      text = formatLastUpdated(state.updatedAt, clock);
+      text = formatLastUpdated(shownAt, clock);
       tone = 'tertiary';
       break;
   }
@@ -491,9 +572,11 @@ export function FreshnessLine({ state, now, suffix = '', style }: FreshnessLineP
   return (
     <View style={style}>
       <Text
-        variant="caption"
+        variant="footnote"
         tone={tone}
-        accessibilityRole={tone === 'danger' || tone === 'warning' ? 'alert' : undefined}
+        accessibilityRole={
+          alertRole && (tone === 'danger' || tone === 'warning') ? 'alert' : undefined
+        }
       >
         {`${text}${suffix}`}
       </Text>
@@ -508,10 +591,36 @@ export function FreshnessLine({ state, now, suffix = '', style }: FreshnessLineP
  * take it under readable contrast, so the caption carries the honesty and
  * the section's `busy` state the semantics. Shared by Overview and Usage,
  * the two screens with range switching over retained rows.
+ *
+ * **Always mounted, toggled with `visible`.** Conditionally mounting this
+ * inserts a line (plus the parent's gap) on every range switch, shoving
+ * everything below it down and then back up when the new window lands — the
+ * primary interaction on both screens must not move the page. With
+ * `visible={false}` it renders an empty slot at exactly the footnote line
+ * height, hidden from assistive technology, so showing and hiding the text
+ * is the only thing that changes. Headed sections that already carry the
+ * state in their `SectionHeader` scope slot ("Previous window") should drop
+ * the note entirely and let the scope swap in place instead.
  */
-export function PreviousWindowNote() {
+export function PreviousWindowNote({
+  visible = true,
+}: {
+  /** Default true, for callers that mount it only while the note shows. */
+  visible?: boolean;
+}) {
+  const theme = useTheme();
+  const minHeight = theme.type.footnote.lineHeight;
+  if (!visible) {
+    return (
+      <View
+        style={{ minHeight }}
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+      />
+    );
+  }
   return (
-    <Text variant="caption" tone="tertiary">
+    <Text variant="footnote" tone="tertiary" style={{ minHeight }}>
       Showing previous window
     </Text>
   );
@@ -552,7 +661,10 @@ export function isOfflinePending(
  * to, the docs link inside the gated card. Shared so the two are the *same*
  * control — an accent label, a pressed state, and a 44 pt effective target
  * (the 13 pt `hitSlop` makes up the difference between the 18 pt line box and
- * the house minimum). A bare `Text onPress` has none of the three.
+ * the house minimum). On web `hitSlop` does not expand the DOM hit area the
+ * way it expands a native responder, so the inline form takes a real 44 pt
+ * box there instead and drops the slop. A bare `Text onPress` has none of
+ * the three.
  *
  * `variant="row"` is the full-width form for a remedy that is the most
  * safety-relevant control on its screen (the Overview's "set a limit" link
@@ -565,6 +677,7 @@ export function InlineLink({
   role = 'button',
   variant = 'inline',
   style,
+  accessibilityHint,
 }: {
   label: string;
   onPress: () => void;
@@ -572,6 +685,8 @@ export function InlineLink({
   role?: 'button' | 'link';
   variant?: 'inline' | 'row';
   style?: StyleProp<ViewStyle>;
+  /** Where the action goes, for external targets ("Opens openrouter.ai…"). */
+  accessibilityHint?: string;
 }) {
   const theme = useTheme();
   if (variant === 'row') {
@@ -580,13 +695,14 @@ export function InlineLink({
         onPress={onPress}
         accessibilityRole={role}
         accessibilityLabel={label}
+        accessibilityHint={accessibilityHint}
         style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
           styles.inlineLinkRow,
           {
             minHeight: 44,
             backgroundColor: theme.colors.surface,
             borderWidth: theme.hairline,
-            borderColor: theme.colors.border,
+            borderColor: theme.colors.borderStrong,
             borderRadius: theme.radius.md,
             paddingHorizontal: theme.spacing.md,
           },
@@ -618,8 +734,10 @@ export function InlineLink({
       onPress={onPress}
       accessibilityRole={role}
       accessibilityLabel={label}
-      hitSlop={13}
+      accessibilityHint={accessibilityHint}
+      hitSlop={Platform.OS === 'web' ? 0 : 13}
       style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+        Platform.OS === 'web' ? { minHeight: 44, justifyContent: 'center' } : null,
         pressed ? { opacity: theme.press.opacity } : null,
         focused
           ? {
@@ -643,6 +761,31 @@ export function InlineLink({
 }
 
 /**
+ * The sentence a `PartialNotice` says for a failed read.
+ *
+ * The count template ("1 model failed to load") is only honest for genuinely
+ * countable items. Most callers pass a *collective* noun with a count of 1 —
+ * a refresh, a key list, an assignment count — and the naive template
+ * rendered "1 refresh failed to load" / "1 cap list failed to load" on every
+ * partial-failure surface. So: a bare "refresh" is a failed refresh, a
+ * multi-word collective drops the count and reads as its own subject
+ * ("Key list failed to load"), a trailing "refresh" names what could not be
+ * refreshed, and only a single countable noun keeps the number. Callers that
+ * want exact wording pass `phrase` and bypass all of this.
+ */
+function partialNoticeLabel(failedCount: number, noun: string, phrase?: string): string {
+  if (phrase) return phrase;
+  if (noun === 'refresh') return "Couldn't refresh";
+  if (noun.endsWith(' refresh')) {
+    return `Couldn't refresh the ${noun.slice(0, -' refresh'.length)}`;
+  }
+  if (failedCount === 1 && noun.includes(' ')) {
+    return `${noun.charAt(0).toUpperCase()}${noun.slice(1)} failed to load`;
+  }
+  return `${failedCount} ${noun}${failedCount === 1 ? '' : 's'} failed to load`;
+}
+
+/**
  * §6.9's partial row: "Render what loaded, mark the gap **inline**, never a
  * modal." One line, in the flow of the content it is qualifying, with the
  * retry beside the sentence rather than below it.
@@ -652,17 +795,23 @@ export function PartialNotice({
   noun = 'item',
   onRetry,
   style,
+  phrase,
 }: {
   failedCount: number;
-  /** Plural noun for what failed to load, e.g. "model". */
+  /**
+   * What failed: a countable noun ("model") keeps the count template;
+   * a collective ("refresh", "key list") reads as a subject instead.
+   */
   noun?: string;
   onRetry?: () => void;
   style?: StyleProp<ViewStyle>;
+  /** Ready-made label overriding the derived sentence. */
+  phrase?: string;
 }) {
   const theme = useTheme();
   if (failedCount <= 0) return null;
 
-  const label = `${failedCount} ${noun}${failedCount === 1 ? '' : 's'} failed to load`;
+  const label = partialNoticeLabel(failedCount, noun, phrase);
   const retryLabel = 'Retry';
 
   return (
@@ -815,7 +964,7 @@ export function EmptyState({
           heading for this state, and gating the role on `compact` left
           heading navigation with nothing to land on here. */}
       <Text
-        variant={compact ? 'title3' : 'headline'}
+        variant={compact ? 'headline' : 'title3'}
         tone="primary"
         center
         numberOfLines={compact ? 2 : undefined}
@@ -843,6 +992,41 @@ export function EmptyState({
 /* --------------------------------------------------------------- error -- */
 
 /**
+ * A bounded, never-understated wait for a `Retry-After` the server imposed.
+ *
+ * `formatCountdown` floors every unit (right for a cap-reset countdown, wrong
+ * here: 90s floored to "1 min" invites a retry 30s early), so waits of a
+ * minute or more are first rounded *up* to the next whole minute. The result
+ * is bounded at every scale — "45 seconds", "2 min", "1h 30m", "3 days" —
+ * where `formatDuration` grows unbounded minutes ("180 m 00 s").
+ */
+function formatWaitDuration(ms: number): string {
+  if (ms < 60_000) {
+    const seconds = Math.ceil(ms / 1000);
+    return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  }
+  return formatCountdown(Math.ceil(ms / 60_000) * 60_000).replace(/^in /, '');
+}
+
+/**
+ * The tappable destination behind a URL-bearing remedy, by kind. The remedy
+ * text itself stays prose (it reads as a sentence); this is the control that
+ * makes the URL in it one tap instead of a hand transcription.
+ */
+function remedyLinkFor(kind: ApiError['kind']): { url: string; label: string } | null {
+  switch (kind) {
+    case 'forbidden_management_key':
+      return { url: MANAGEMENT_KEYS_URL, label: 'openrouter.ai/settings/management-keys' };
+    case 'insufficient_credits':
+      return { url: CREDITS_URL, label: 'openrouter.ai/settings/credits' };
+    case 'unauthorized':
+      return { url: KEYS_URL, label: 'openrouter.ai/settings/keys' };
+    default:
+      return null;
+  }
+}
+
+/**
  * Renders an `ApiError` honestly: the message we wrote (never a raw response
  * body), the remedy, and a retry only when retrying could plausibly work.
  *
@@ -851,6 +1035,22 @@ export function EmptyState({
  * is never signalled by colour alone, §6.3) and exactly one **filled** retry —
  * a secondary button there reads as "there is something better to do", and
  * there is not.
+ *
+ * Two honesties this primitive owns so no caller can forget them:
+ *
+ *   - **`Retry-After` is obeyed, visibly.** When the error carries
+ *     `retryAfterMs` (the client only surfaces values beyond the few seconds
+ *     it will sit through itself), the remedy names that wait and "Try again"
+ *     is disabled with a live countdown until it elapses — never an enabled
+ *     immediate retry under a long-wait remedy. The countdown measures the
+ *     wait *remaining* against the deadline carried on the error
+ *     (`retryAfterUntil`, via `retryAfterRemainingMs`), so remounting this
+ *     state part-way through the wait counts down what is actually left
+ *     instead of restarting the full wait.
+ *   - **URL remedies are tappable.** Kinds whose remedy embeds an
+ *     openrouter.ai URL render an opener row for it (or the caller's
+ *     `remedyAction`, which wins), because dead URL prose on a phone is a
+ *     transcription task.
  */
 export function ErrorState({
   error,
@@ -859,9 +1059,16 @@ export function ErrorState({
   compact = false,
   fill = false,
   style,
+  remedyAction,
 }: {
   error: ApiError;
   onRetry?: () => void;
+  /**
+   * Caller-supplied action for a URL remedy (e.g. routing
+   * `forbidden_management_key` to `ManagementGate`). Replaces the built-in
+   * opener row this state otherwise derives from the error kind.
+   */
+  remedyAction?: React.ReactNode;
   /**
    * The retry is in flight. Renders the button's loading state (spinner +
    * disabled + `busy` announced) so a tap on "Try again" is visibly
@@ -874,6 +1081,61 @@ export function ErrorState({
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
+  const retryMs = error.retryAfterMs;
+  const retryUntil = error.retryAfterUntil;
+  const [waitSeconds, setWaitSeconds] = React.useState(() =>
+    Math.ceil(retryAfterRemainingMs(error) / 1000)
+  );
+  // Native announcement, mirroring TextField's error transition: the
+  // container's `alert` role never enters the native accessibility tree (the
+  // container is not `accessible`, so its retry stays independently
+  // focusable), so on native the *change* of message is announced instead.
+  // Seeded with the mount message — an error already on screen at mount is
+  // not a transition — and skipped on web, where the role is a live region.
+  const prevMessageRef = React.useRef(error.message);
+  const prevRetryRef = React.useRef(retryUntil);
+  React.useEffect(() => {
+    if (prevRetryRef.current !== retryUntil) {
+      prevRetryRef.current = retryUntil;
+      setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
+    }
+    if (prevMessageRef.current !== error.message) {
+      prevMessageRef.current = error.message;
+      // A new message is a new failure (e.g. a retry that failed again):
+      // restart its wait from the deadline the new error carries, whatever
+      // it is now — still the remaining wait, never a fresh full restart
+      // of a wait part of which has already elapsed.
+      setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
+      if (Platform.OS !== 'web') announce(error.message);
+    }
+  }, [error, error.message, retryUntil]);
+  const waiting = waitSeconds > 0;
+  React.useEffect(() => {
+    if (!waiting) return;
+    const id = setInterval(
+      () => setWaitSeconds(Math.ceil(retryAfterRemainingMs(error, Date.now()) / 1000)),
+      1000
+    );
+    return () => clearInterval(id);
+    // `waiting` (not `waitSeconds`) so the interval is not recreated every tick.
+  }, [error, waiting]);
+  const waitLabel = retryMs
+    ? `Wait about ${formatWaitDuration(retryMs)} before trying again.`
+    : null;
+  // A wait remedy is superseded by the real wait above, in both its forms:
+  // the generic rate-limit "Wait a moment…" and the dynamic server-named
+  // "Wait 60 seconds before trying again." (`retryAfterWaitRemedy`) — either
+  // would print the wait twice beside `waitLabel`. Any *specific* (non-wait)
+  // remedy still renders beside it.
+  const showRemedy =
+    error.remedy !== undefined && !(waitLabel !== null && error.remedy.startsWith('Wait '));
+  const remedyLink = remedyLinkFor(error.kind);
+  const retryLabel =
+    waitSeconds > 0
+      ? waitSeconds < 60
+        ? `Try again in ${waitSeconds}s`
+        : `Try again in ${formatWaitDuration(waitSeconds * 1000)}`
+      : 'Try again';
   return (
     <View
       style={[
@@ -891,13 +1153,21 @@ export function ErrorState({
           severity. A whole server message set in danger red reads as alarm
           rather than information, and on long messages it becomes a large
           red headline shouting over the remedy under it. */}
-      {/* The container is the `alert`; the headline itself also carries the
-          `header` role, so on a screen this state replaces, heading
-          navigation lands on what went wrong instead of past it. */}
-      <Text variant="headline" center tone="primary" accessibilityRole="header">
+      {/* The container's `alert` role is the web live region; on native it
+          is inert (the container is not an accessible stop, so the retry
+          stays independently focusable) and the announce-on-change effect
+          above carries the announcement instead. The headline itself also
+          carries the `header` role, so on a screen this state replaces,
+          heading navigation lands on what went wrong instead of past it. */}
+      <Text
+        variant={compact ? 'headline' : 'title3'}
+        center
+        tone="primary"
+        accessibilityRole="header"
+      >
         {error.message}
       </Text>
-      {error.remedy ? (
+      {showRemedy ? (
         <Text
           variant="callout"
           tone="secondary"
@@ -907,11 +1177,33 @@ export function ErrorState({
           {error.remedy}
         </Text>
       ) : null}
+      {waitLabel ? (
+        <Text
+          variant="callout"
+          tone="secondary"
+          center
+          style={{ marginTop: showRemedy ? theme.spacing.xs : theme.spacing.sm, maxWidth: 340 }}
+        >
+          {waitLabel}
+        </Text>
+      ) : null}
+      {remedyAction ??
+        (remedyLink ? (
+          <InlineLink
+            role="link"
+            variant="row"
+            label={remedyLink.label}
+            onPress={() => void openExternal(remedyLink.url)}
+            accessibilityHint="Opens openrouter.ai in your browser"
+            style={{ marginTop: theme.spacing.md }}
+          />
+        ) : null)}
       {onRetry && error.retryable ? (
         <Button
-          label="Try again"
+          label={retryLabel}
           onPress={onRetry}
           loading={busy}
+          disabled={waitSeconds > 0}
           style={{ marginTop: theme.spacing.xl }}
         />
       ) : null}
@@ -941,7 +1233,20 @@ export function ErrorState({
  * by capability, so a screen cannot invent its own wording for the same blocked
  * route; the two labels live beside it in `MANAGEMENT_REQUIRED_STATE`, for the
  * same reason.
+ *
+ * The pair's layout and hints mirror `ManagementGate`'s (responsive stack,
+ * web `md` box, a hint on *each* action), and `onPasteKey`'s prop contract
+ * requires a focus-guarded handler — see `GatedStateProps`.
  */
+/**
+ * Card-inner width the Create/Paste pair needs at 1.0x: the two `sm` labels
+ * (~180pt + ~174pt) plus the gap between them. Below it (scaled by the user's
+ * font scale) the pair stacks full-width instead of wrapping raggedly — the
+ * same responsive treatment `ManagementGate` gives its pair, so the two
+ * gates cannot drift apart on narrow phones or large type.
+ */
+const GATED_PAIR_MIN_INNER_WIDTH = 366;
+
 export interface GatedStateProps {
   /**
    * Typed as the *gated* subset, so a capability no regular key has and no
@@ -951,7 +1256,16 @@ export interface GatedStateProps {
   capability: GatedCapability;
   /** [Create a management key] — opens OpenRouter's Management-key page. */
   onCreateManagementKey: () => void;
-  /** [Paste a different key] — opens this app's key entry. */
+  /**
+   * [Paste a different key] — opens this app's key entry.
+   *
+   * The caller must pass a **focus-guarded** handler: single-entry, refusing
+   * a second push until the screen regains focus (the `ManagementGate`
+   * pattern — an armed ref reset on the focus transition). This layer
+   * cannot guard it itself: navigating and focus are the caller's, and an
+   * unguarded double-tap would stack two key-entry screens whose single
+   * `router.back()` on success strands the duplicate.
+   */
   onPasteKey: () => void;
   style?: StyleProp<ViewStyle>;
 }
@@ -963,6 +1277,21 @@ export function GatedState({
   style,
 }: GatedStateProps) {
   const theme = useTheme();
+  const { width, fontScale } = useWindowDimensions();
+  // Stack on phones, row on tablet/web widths — mirrored from
+  // `ManagementGate`: the card sits inside the Screen gutter (16pt each
+  // side) with 16pt card padding, so 64pt (`lg` × 4) of the window never
+  // reaches the buttons; the pair needs its 366pt at whatever scale the
+  // user reads at, so large type stacks even on wider screens. A wrapping
+  // row left "Paste a Management key" orphaned on a second line.
+  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  const innerWidth = width - theme.spacing.lg * 4;
+  const stacked = innerWidth < GATED_PAIR_MIN_INNER_WIDTH * scale;
+  // On web the `sm` box is a real 36px and `hitSlop` does not expand the DOM
+  // hit area the way it expands a native responder, so the pair takes the
+  // real 44pt `md` box there. Native keeps `sm` + hitSlop, preserving the
+  // compact rhythm the size token defends.
+  const actionSize = Platform.OS === 'web' ? 'md' : 'sm';
   // Total by construction: `GatedCapability` is derived from the record's own
   // keys. The guard stays as a runtime backstop rather than a cast, so a
   // caller that reaches this through `any` still gets a real state.
@@ -992,18 +1321,34 @@ export function GatedState({
           onPress={() => openExternal(MANAGEMENT_KEYS_DOCS_URL)}
         />
       </View>
-      <View style={[styles.gateActions, { marginTop: theme.spacing.lg }]}>
+      <View
+        testID="gated-state-primary-actions"
+        style={[
+          stacked
+            ? { flexDirection: 'column', alignItems: 'stretch', gap: theme.spacing.md }
+            : {
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: theme.spacing.md,
+              },
+          { marginTop: theme.spacing.lg },
+        ]}
+      >
         <Button
           label={MANAGEMENT_REQUIRED_STATE.actions.createManagementKey}
-          size="sm"
+          size={actionSize}
+          block={stacked}
           onPress={onCreateManagementKey}
-          accessibilityHint="Opens openrouter.ai in your browser"
+          accessibilityHint="Opens openrouter.ai in your browser to create a new Management key"
         />
         <Button
           label={MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey}
-          size="sm"
+          size={actionSize}
           variant="secondary"
+          block={stacked}
           onPress={onPasteKey}
+          accessibilityHint="Opens the connect screen to paste an existing Management key"
         />
       </View>
     </Surface>
@@ -1011,6 +1356,19 @@ export function GatedState({
 }
 
 /* ------------------------------------------------------------ no-key -- */
+
+/**
+ * The one pair of credential headlines, beside the component that renders
+ * them. The same credential fact — no key at all, or a key OpenRouter no
+ * longer accepts — must not change its wording or alarm level with the tab:
+ * every screen passes one of these two strings as `NoKeyState`'s `headline`
+ * (disconnected = calm, invalid = calm `NoKeyState` too, never a danger
+ * `ErrorState`), so the copy lives in exactly one place.
+ */
+export const NO_KEY_HEADLINES = {
+  disconnected: 'No account connected',
+  invalid: 'That key was rejected',
+} as const;
 
 /**
  * The one "no key connected" state, identical on every tab.
@@ -1090,7 +1448,10 @@ export function NoKeyState({
  *
  * The row is a single 44pt stop whose `expanded` state is announced; the
  * chevron rotates rather than swapping glyphs. Children render only while
- * open — collapsed depth costs no layout and no screen-reader stops.
+ * open — collapsed depth costs no layout and no screen-reader stops. On web
+ * the state is also mirrored as `aria-expanded`: RNW drops
+ * `accessibilityState`, so without it the shipped button carries no expanded
+ * state in the DOM at all.
  */
 export function Disclosure({
   title = 'Why this matters',
@@ -1104,7 +1465,17 @@ export function Disclosure({
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
+  const reduceMotion = useReduceMotion();
   const [open, setOpen] = React.useState(defaultOpen);
+  const rotation = useSharedValue(defaultOpen ? 90 : 0);
+  React.useEffect(() => {
+    rotation.value = withTiming(open ? 90 : 0, {
+      duration: reduceMotion ? 0 : theme.motion.duration.fast,
+    });
+  }, [open, reduceMotion, rotation, theme]);
+  const chevronStyle = useAnimatedStyle(() => ({
+    transform: [{ rotate: `${rotation.value}deg` }],
+  }));
   return (
     <View style={style}>
       <Pressable
@@ -1112,6 +1483,7 @@ export function Disclosure({
         accessibilityRole="button"
         accessibilityLabel={title}
         accessibilityState={{ expanded: open }}
+        {...(Platform.OS === 'web' ? ({ 'aria-expanded': open } as Record<string, unknown>) : null)}
         style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
           styles.disclosureRow,
           { minHeight: 44, gap: theme.spacing.sm },
@@ -1134,12 +1506,9 @@ export function Disclosure({
             chevron, rotated to point down, is unchanged by a horizontal
             mirror, so the 90deg rotation itself needs no sign change. */}
         <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
-          <Icon
-            name="chevron"
-            size={16}
-            tone="tertiary"
-            style={{ transform: [{ rotate: open ? '90deg' : '0deg' }] }}
-          />
+          <Animated.View style={chevronStyle}>
+            <Icon name="chevron" size={16} tone="tertiary" />
+          </Animated.View>
         </View>
       </Pressable>
       {open ? children : null}
@@ -1167,13 +1536,10 @@ const styles = StyleSheet.create({
   skeletonText: { flex: 1 },
   skeletonStats: { flexDirection: 'row', justifyContent: 'space-between' },
   skeletonStat: { flex: 1 },
+  skeletonStatWrap: { flexBasis: '47%', flexGrow: 1 },
   /** Absolute at the top inset edge, so it never takes layout space. */
   refreshLine: { position: 'absolute', top: 0, left: 0, right: 0, height: REFRESH_LINE_HEIGHT },
   noticeRow: { flexDirection: 'row', alignItems: 'center' },
   noticeText: { flexShrink: 1 },
   inlineLink: { fontWeight: '600' },
-  // §6.9: "a full-width explanatory card". Two actions side by side on a 320pt
-  // phone is 150pt each, which the Button label layer already ellipsizes; a
-  // column would be safer and is what a narrow phone really wants.
-  gateActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, alignItems: 'center' },
 });

@@ -27,8 +27,19 @@ import { loadAppVisibility, saveAppVisibility } from '../lib/storage/preferences
 interface AppVisibilityState {
   /** The user's choice, as persisted. */
   hidden: boolean;
-  /** True until the persisted value has been read once. */
+  /**
+   * True once the persisted value has been read once (or the user has just
+   * set a newer one). False means *unknown*: `hidden` is still the
+   * fail-safe default, and no UI may render it as the user's choice yet.
+   */
   hydrated: boolean;
+  /**
+   * True when the latest toggle could not be confirmed persisted. The
+   * in-session value is kept either way (see `setHidden`); this flag exists
+   * so the UI can say the choice may revert next launch instead of letting
+   * the switch announce a value that never reached disk.
+   */
+  saveFailed: boolean;
   hydrate: () => Promise<void>;
   setHidden: (hidden: boolean) => void;
 }
@@ -36,6 +47,7 @@ interface AppVisibilityState {
 export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
   hidden: false,
   hydrated: false,
+  saveFailed: false,
 
   hydrate: async () => {
     // Already read once, or already changed by the user: either way the stored
@@ -55,7 +67,7 @@ export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
       return;
     }
     setAppVisibility(hidden);
-    set({ hidden, hydrated: true });
+    set({ hidden, hydrated: true, saveFailed: false });
   },
 
   setHidden: (hidden) => {
@@ -69,20 +81,47 @@ export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
     // afterwards from publishing the value the user just replaced. The store
     // and the client are therefore always set together, which is the property
     // the module exists to keep.
-    set({ hidden, hydrated: true });
-    void saveAppVisibility(hidden);
+    set({ hidden, hydrated: true, saveFailed: false });
+    void (async () => {
+      try {
+        await saveAppVisibility(hidden);
+      } catch {
+        // `saveAppVisibility` currently swallows write errors itself; handle
+        // a rejection anyway so this stays correct if that ever changes.
+        if (get().hidden === hidden) set({ saveFailed: true });
+        return;
+      }
+      // A swallowed write failure still has to be surfaced, so confirm by
+      // reading back: anything other than the value just written (including
+      // `null`, a failed read) means disk does not hold this toggle. The
+      // in-session value is deliberately kept — rolling the header back
+      // under the user would be worse — and `saveFailed` carries the truth
+      // to the UI. A toggle flipped in the meantime wins: its own save and
+      // read-back supersede this older verification.
+      const persisted = await loadAppVisibility();
+      if (get().hidden !== hidden) return;
+      set({ saveFailed: persisted !== hidden });
+    })();
   },
 }));
 
 /**
- * `true` to send `X-OpenRouter-App-Visibility: hidden`, plus the setter.
+ * `true` to send `X-OpenRouter-App-Visibility: hidden`, plus the setter, the
+ * hydration flag, and the save-failure flag.
  *
  * The hook the Settings screen binds its switch to. The value it returns is the
  * persisted preference, not the client's internal flag, so the control and the
- * header are rendered from one source.
+ * header are rendered from one source. `hydrated` must gate rendering:
+ * before it is true the persisted value is unknown, and showing the
+ * fail-safe `false` as the choice (then sliding the thumb when the read
+ * lands) asserts OFF for a user who may have hidden. `saveFailed` must be
+ * surfaced the same way: the kept in-session value is real for this
+ * session, but it has not been confirmed on disk.
  */
-export function useAppVisibility(): [boolean, (hidden: boolean) => void] {
+export function useAppVisibility(): [boolean, (hidden: boolean) => void, boolean, boolean] {
   const hidden = useAppVisibilityStore((s) => s.hidden);
+  const hydrated = useAppVisibilityStore((s) => s.hydrated);
+  const saveFailed = useAppVisibilityStore((s) => s.saveFailed);
   const setHidden = useAppVisibilityStore((s) => s.setHidden);
-  return [hidden, setHidden];
+  return [hidden, setHidden, hydrated, saveFailed];
 }

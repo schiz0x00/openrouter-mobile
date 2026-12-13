@@ -8,7 +8,7 @@
  * screen's chain alive for a second and a half.
  */
 
-import { attempt, parseRetryAfter, request } from '../client';
+import { attempt, MAX_RESPONSE_BODY_BYTES, parseBody, parseRetryAfter, request } from '../client';
 import {
   API_MAX_ATTEMPTS,
   ApiError,
@@ -174,6 +174,59 @@ describe('request: Retry-After', () => {
   });
 });
 
+describe('attempt: Retry-After goes through the shared error helper', () => {
+  // `attempt` used to rebuild the error by hand, copying kind/status/code/
+  // message/remedy/cause field by field. That dropped `retryable` (losing
+  // the 408 exception to the `bad_request` kind default) and never swapped
+  // in the named-wait remedy past the honoured window. Routing the header
+  // through `errorFromResponse` is the one path both transports share.
+  it('stamps retryAfterUntil and names the real wait past the honoured window', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 429, headers: { 'retry-after': '60' }, body: { error: {} } });
+
+    const before = Date.now();
+    const error = (await attempt({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+    const after = Date.now();
+
+    expect(error.kind).toBe('rate_limited');
+    expect(error.retryAfterMs).toBe(60_000);
+    expect(error.retryAfterUntil).toBeGreaterThanOrEqual(before + 60_000);
+    expect(error.retryAfterUntil).toBeLessThanOrEqual(after + 60_000);
+    expect(error.remedy).toBe('Wait 60 seconds before trying again.');
+  });
+
+  it('preserves the 408 retryable exception when a Retry-After is present', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 408, headers: { 'retry-after': '60' }, body: { error: {} } });
+
+    const error = (await attempt({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.kind).toBe('bad_request');
+    expect(error.retryable).toBe(true);
+    expect(error.retryAfterMs).toBe(60_000);
+    expect(error.remedy).toBe('Wait 60 seconds before trying again.');
+  });
+
+  it('keeps the default remedy for a wait inside the honoured window', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 429, headers: { 'retry-after': '1' }, body: { error: {} } });
+
+    const error = (await attempt({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.retryAfterMs).toBe(1_000);
+    expect(error.retryAfterUntil).toBeDefined();
+    expect(error.remedy).toBe('Wait a moment before retrying.');
+  });
+
+  it('carries no wait when the response sent no Retry-After header', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 503, body: { error: { message: 'upstream' } } });
+
+    const error = (await attempt({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.kind).toBe('server');
+    expect(error.retryAfterMs).toBeUndefined();
+    expect(error.retryAfterUntil).toBeUndefined();
+  });
+});
+
 describe('request: cancellation', () => {
   it('reports an already-aborted request as cancelled, without fetching', async () => {
     // A cancellation is a fact about this app's lifecycle, not a network
@@ -210,10 +263,11 @@ describe('request: cancellation', () => {
     // The two signals reach `fetch` as the same `AbortError`, and only the
     // deadline is retryable and renderable. Resolving it as `cancelled` made
     // every genuine 20s timeout a user action that did not happen.
-    const { calls } = stubFetch();
+    let calls = 0;
     (globalThis as { fetch: unknown }).fetch = jest.fn(
       (_url: string, init: RequestInit = {}) =>
         new Promise((_resolve, reject) => {
+          calls += 1;
           init.signal?.addEventListener('abort', () => {
             const err = new Error('aborted');
             err.name = 'AbortError';
@@ -230,7 +284,10 @@ describe('request: cancellation', () => {
     // A timeout the user can act on: this is the kind that renders a retry.
     expect(error.retryable).toBe(true);
     expect(error.remedy).toMatch(/too long/i);
-    expect(calls).toHaveLength(0);
+    // The deadline must still have attempted: exactly one fetch fired before
+    // its deadline aborted it. Counting inside the replacement fetch (not a
+    // recorder from a stubFetch replaced above) is what makes this observable.
+    expect(calls).toBe(1);
   });
 
   it('does not replay a spent deadline', async () => {
@@ -418,6 +475,112 @@ describe('attempt: the credential never reaches a URL', () => {
     expect(calls[0]?.url).toBe('https://openrouter.ai/api/v1/credits?foo=bar');
     expect(calls[0]?.url).not.toContain(SECRET);
     expect(calls[0]?.headers.authorization).toBe(`Bearer ${SECRET}`);
+  });
+});
+
+describe('parseBody: byte cap without a full-size encode on small bodies', () => {
+  function textResponse(text: string): Response {
+    return {
+      body: null,
+      text: async () => text,
+    } as unknown as Response;
+  }
+
+  it('never encodes a body short enough to be provably under the cap', async () => {
+    // UTF-8 length <= 3x string length, so text.length <= MAX/3 needs no
+    // encode at all — the old code allocated a full-size copy of every
+    // response (1MB catalog, multi-MB analytics) just to measure it.
+    const encode = jest.spyOn(TextEncoder.prototype, 'encode');
+    try {
+      await expect(parseBody(textResponse('{"data":[]}'))).resolves.toEqual({ data: [] });
+      expect(encode).not.toHaveBeenCalled();
+    } finally {
+      encode.mockRestore();
+    }
+  });
+
+  it('encodes only the ambiguous zone and admits a body whose bytes fit', async () => {
+    const encode = jest.spyOn(TextEncoder.prototype, 'encode');
+    try {
+      // ASCII just past MAX/3: ambiguous by length, exact by encode — and
+      // under the cap, so it reaches JSON.parse (which fails closed to __raw).
+      const text = 'a'.repeat(Math.floor(MAX_RESPONSE_BODY_BYTES / 3) + 1);
+      const result = await parseBody(textResponse(text));
+      expect(encode).toHaveBeenCalledTimes(1);
+      expect((result as { __raw: string }).__raw).toHaveLength(512);
+    } finally {
+      encode.mockRestore();
+    }
+  });
+
+  it('rejects a body whose encoded bytes exceed the cap', async () => {
+    // 'é' is 1 UTF-16 unit but 2 UTF-8 bytes: 9M units is 18MB of bytes.
+    const text = 'é'.repeat(9_000_000);
+    const error = (await parseBody(textResponse(text)).catch((e: unknown) => e)) as ApiError;
+    expect(error.kind).toBe('parse');
+  });
+
+  it('encodes non-Uint8Array stream chunks through the shared encoder', async () => {
+    const encode = jest.spyOn(TextEncoder.prototype, 'encode');
+    const chunks: unknown[] = ['{"b":', '2}'];
+    const response = {
+      body: {
+        getReader: () => ({
+          read: async () =>
+            chunks.length > 0
+              ? { done: false, value: chunks.shift() }
+              : { done: true, value: undefined },
+          cancel: async () => {},
+        }),
+      },
+      text: async () => {
+        throw new Error('streaming path must not fall back to text()');
+      },
+    } as unknown as Response;
+    try {
+      await expect(parseBody(response)).resolves.toEqual({ b: 2 });
+      expect(encode).toHaveBeenCalledTimes(2);
+    } finally {
+      encode.mockRestore();
+    }
+  });
+});
+
+describe('attempt: authenticated requests never leave the OpenRouter API origin', () => {
+  it('refuses a foreign baseUrl with auth before any fetch can carry the key', async () => {
+    const { calls, queue } = stubFetch();
+    queue({ status: 200, body: {} });
+
+    const error = (await attempt({
+      path: '/credits',
+      baseUrl: 'https://evil.example/api/v1',
+    }).catch((e: unknown) => e)) as ApiError;
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.retryable).toBe(false);
+    expect(error.message).toMatch(/not sent/i);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('allows the API origin with a trailing slash', async () => {
+    const { calls, queue } = stubFetch();
+    queue({ status: 200, body: { data: {} } });
+
+    await attempt({ path: '/credits', baseUrl: 'https://openrouter.ai/api/v1/' });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.headers.authorization).toBe(`Bearer ${SECRET}`);
+  });
+
+  it('still allows a foreign baseUrl without auth (the provider-icon lookup)', async () => {
+    const { calls, queue } = stubFetch();
+    queue({ status: 200, body: { data: [] } });
+
+    await attempt({ path: '/models', baseUrl: 'https://openrouter.ai', auth: false });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe('https://openrouter.ai/models');
+    expect(calls[0]?.headers.authorization).toBeUndefined();
   });
 });
 

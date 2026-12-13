@@ -13,8 +13,11 @@ import {
   boundedDelta,
   buildRanked,
   buildTimeSeries,
+  describeShape,
+  peakPoint,
   percentChange,
   trendDirection,
+  trendWord,
   type Series,
 } from '../series';
 import { readNumber } from '../rows';
@@ -185,6 +188,94 @@ describe('Series: unavailable is not zero', () => {
   });
 });
 
+describe('buildTimeSeries: rows outside the emitted grid', () => {
+  // 7d at NOW spans Sep 21 00:00Z (inclusive) to Sep 28 00:00Z (exclusive).
+  it('drops far-before-window rows instead of clamping them into the first bucket', () => {
+    const range = buildTimeRange('7d', NOW);
+    const series = buildTimeSeries(
+      [
+        { date__day: '2026-08-01T00:00:00.000Z', total_usage: 100 },
+        { date__day: '2026-08-02T00:00:00.000Z', total_usage: 50 },
+        { date__day: '2026-09-21T00:00:00.000Z', total_usage: 1 },
+      ],
+      { valueColumn: 'total_usage', range }
+    );
+    expect(series.points[0]?.v).toBe(1);
+    expect(series.total).toBe(1);
+    expect(series.windowTotal).toBe(1);
+    expect(series.hasValue).toBe(true);
+  });
+
+  it('does not claim hasValue from a far-past row alone', () => {
+    const range = buildTimeRange('7d', NOW);
+    const series = buildTimeSeries([{ date__day: '2026-08-01T00:00:00.000Z', total_usage: 100 }], {
+      valueColumn: 'total_usage',
+      range,
+    });
+    expect(series.hasValue).toBe(false);
+    expect(series.total).toBe(0);
+  });
+
+  it('keeps the one-step clamp for the bucket containing the start', () => {
+    // Sep 20 is the day bucket containing the Sep 21 start instant's window
+    // edge: within one step before the start, so it still lands in bin one.
+    const range = buildTimeRange('7d', NOW);
+    const series = buildTimeSeries(
+      [
+        { date__day: '2026-09-20T12:00:00.000Z', total_usage: 3 },
+        { date__day: '2026-09-21T00:00:00.000Z', total_usage: 1 },
+      ],
+      { valueColumn: 'total_usage', range }
+    );
+    expect(series.points[0]?.v).toBe(4);
+    expect(series.hasValue).toBe(true);
+  });
+
+  it('does not count a row at or after the exclusive end as reported', () => {
+    const range = buildTimeRange('7d', NOW);
+    for (const atEnd of ['2026-09-28T00:00:00.000Z', '2026-09-30T00:00:00.000Z']) {
+      const series = buildTimeSeries([{ date__day: atEnd, total_usage: 5 }], {
+        valueColumn: 'total_usage',
+        range,
+      });
+      expect(series.hasValue).toBe(false);
+      expect(series.total).toBe(0);
+      expect(series.windowTotal).toBe(0);
+      expect(series.points.every((p) => p.v === 0)).toBe(true);
+    }
+    // One bucket inside the end is a real measurement.
+    const inside = buildTimeSeries([{ date__day: '2026-09-27T00:00:00.000Z', total_usage: 5 }], {
+      valueColumn: 'total_usage',
+      range,
+    });
+    expect(inside.hasValue).toBe(true);
+    expect(inside.total).toBe(5);
+  });
+
+  it('resolves the bucket column per row, so mixed-shape responses are not dropped', () => {
+    const range = buildTimeRange('7d', NOW);
+    const mixedPrefix = buildTimeSeries(
+      [
+        { date__month: '2026-09-21T00:00:00.000Z', total_usage: 3 },
+        { date__day: '2026-09-22T00:00:00.000Z', total_usage: 4 },
+      ],
+      { valueColumn: 'total_usage', range }
+    );
+    expect(mixedPrefix.total).toBe(7);
+    expect(mixedPrefix.points[0]?.v).toBe(3);
+    expect(mixedPrefix.points[1]?.v).toBe(4);
+
+    const mixedAlias = buildTimeSeries(
+      [
+        { date__day: '2026-09-21T00:00:00.000Z', total_usage: 3 },
+        { created_at__day: '2026-09-22T00:00:00.000Z', total_usage: 4 },
+      ],
+      { valueColumn: 'total_usage', range }
+    );
+    expect(mixedAlias.total).toBe(7);
+  });
+});
+
 describe('Series: the rate metric is weighted, not averaged twice', () => {
   it('weights per-bucket averages by their request counts', () => {
     // Day 1: one request at 5,000 ms. Day 2: 1,000 requests at 100 ms.
@@ -267,6 +358,46 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
     // An account with no requests has no average latency. Zero is a
     // measurement; this is the absence of one.
     expect(series.weightedMean).toBeNull();
+  });
+
+  it('ignores negative weights for the weighted mean instead of cancelling into zero', () => {
+    // (100 ms × 10) and (200 ms × −5): admitting the negative weight gives a
+    // confident 0 ms headline. The corrupt bucket still plots and sums, but
+    // the mean is over positive weights only — the true 100 ms.
+    const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
+    const series = buildTimeSeries(
+      [
+        { date__day: '2026-09-01T00:00:00.000Z', avg_latency: 100, request_count: 10 },
+        { date__day: '2026-09-02T00:00:00.000Z', avg_latency: 200, request_count: -5 },
+      ],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(series.weightedMean).toBeCloseTo(100, 5);
+    expect(series.total).toBe(300);
+
+    // Same-bucket variant: the negative-weight row must not dilute its bucket.
+    const sameBucket = buildTimeSeries(
+      [
+        { date__day: '2026-09-01T00:00:00.000Z', avg_latency: 100, request_count: 10 },
+        { date__day: '2026-09-01T00:00:00.000Z', avg_latency: 999, request_count: -5 },
+      ],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(sameBucket.weightedMean).toBeCloseTo(100, 5);
+  });
+
+  it('is null when no positive weight remains', () => {
+    const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
+    const negativeOnly = buildTimeSeries(
+      [{ date__day: '2026-09-01T00:00:00.000Z', avg_latency: 200, request_count: -5 }],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(negativeOnly.weightedMean).toBeNull();
+    const zeroOnly = buildTimeSeries(
+      [{ date__day: '2026-09-01T00:00:00.000Z', avg_latency: 200, request_count: 0 }],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(zeroOnly.weightedMean).toBeNull();
   });
 });
 
@@ -442,7 +573,10 @@ describe('buildRanked: zero totals and deterministic order', () => {
     expect(other?.value).toBe(3);
   });
 
-  it('keeps the first row label for an aggregated key, even when it is Unknown', () => {
+  it('upgrades an Unknown fallback label when a later row for the same key carries one', () => {
+    // The first row has no dimension or label column, so it lands on the
+    // 'unknown' key labelled 'Unknown'. A sibling row for that same key that
+    // names the entity must repair the label, not inherit the fallback.
     const ranked = buildRanked(
       [
         { total_usage: 1, request_count: 1, tokens_prompt: 1 },
@@ -452,8 +586,58 @@ describe('buildRanked: zero totals and deterministic order', () => {
     );
     expect(ranked).toHaveLength(1);
     expect(ranked[0]?.key).toBe('unknown');
-    expect(ranked[0]?.label).toBe('Unknown');
+    expect(ranked[0]?.label).toBe('Labelled');
     expect(ranked[0]?.value).toBe(3);
+  });
+
+  it('upgrades a raw-id label when a later row carries a real label', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a', total_usage: 1, request_count: 1 },
+        { model: 'a', model_label: 'Alpha', total_usage: 2, request_count: 1 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0]?.label).toBe('Alpha');
+    expect(ranked[0]?.value).toBe(3);
+  });
+
+  it('keeps the first real label, and never downgrades it to the raw id', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a', model_label: 'First', total_usage: 1 },
+        { model: 'a', model_label: 'Second', total_usage: 2 },
+        { model: 'a', total_usage: 4 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0]?.label).toBe('First');
+    expect(ranked[0]?.value).toBe(7);
+  });
+
+  it('reads request counts from the requests alias, reported zero included', () => {
+    // An account whose meta advertises only 'requests' (no 'request_count'):
+    // the tie-break and the per-row counts must still work, not degenerate
+    // to alphabetical over a wall of zeros.
+    const ranked = buildRanked(
+      [
+        { api_key_id: 'k1', total_usage: 0, requests: 4 },
+        { api_key_id: 'k2', total_usage: 0, requests: 99 },
+        { api_key_id: 'k2', total_usage: 0, requests: 1 },
+      ],
+      { dimension: 'api_key_id', valueColumn: 'total_usage', tieBreak: 'requests' }
+    );
+    expect(ranked.map((i) => i.key)).toEqual(['k2', 'k1']);
+    expect(ranked.find((i) => i.key === 'k2')?.requestCount).toBe(100);
+    expect(ranked.find((i) => i.key === 'k1')?.requestCount).toBe(4);
+    // A reported request_count of 0 is a measurement and wins over the alias.
+    const zero = buildRanked([{ model: 'm', total_usage: 1, request_count: 0, requests: 500 }], {
+      dimension: 'model',
+      valueColumn: 'total_usage',
+    });
+    expect(zero[0]?.requestCount).toBe(0);
   });
 
   it('takes a reported zero token column over its alias, not the alias value', () => {
@@ -500,6 +684,81 @@ describe('trendDirection with a negative first half', () => {
     expect(trendDirection(seriesOf([10, 10, 30, 30]))).toBe('up');
     expect(trendDirection(seriesOf([30, 30, 10, 10]))).toBe('down');
     expect(trendDirection(seriesOf([10, 10, 10, 10]))).toBe('flat');
+  });
+
+  it('reads the sign of the second half when the first half is zero', () => {
+    // The zero-first short-circuit used to return 'up' unconditionally, so a
+    // window starting flat and going into negative (refund) buckets was
+    // announced as trending up.
+    expect(trendDirection(seriesOf([0, 0, -5, -5]))).toBe('down');
+    expect(trendDirection(seriesOf([0, 0, 5, 5]))).toBe('up');
+    expect(trendDirection(seriesOf([0, 0, 0, 0, 0, 0, -50]))).toBe('down');
+    expect(trendDirection(seriesOf([0, 0, 0, 0]))).toBe('flat');
+  });
+});
+
+describe('describeShape and peakPoint', () => {
+  const shapeOf = (values: number[]): Series => {
+    const total = values.reduce((s, v) => s + v, 0);
+    const peak = values.reduce((max, v) => (v > max ? v : max), 0);
+    return {
+      points: values.map((v, i) => ({ t: i * DAY_MS, v })),
+      total,
+      windowTotal: total,
+      trimmedBucketValue: 0,
+      trimmedPartialBucket: false,
+      peak,
+      trough: values.length ? values.reduce((min, v) => (v < min ? v : min), values[0] ?? 0) : 0,
+      hasNonZero: values.some((v) => v !== 0),
+      mean: values.length ? total / values.length : 0,
+      weightedMean: null,
+      hasValue: true,
+      peakShare: total > 0 ? peak / total : 0,
+      granularity: 'day',
+    };
+  };
+
+  it.each([
+    ['empty series', [], 'No data'],
+    ['all-zero series', [0, 0, 0], 'No activity'],
+    ['a single zero bucket', [0], 'No activity'],
+    ['a single bucket', [7], 'Single point'],
+    ['perfectly steady two buckets', [10, 10], 'Steady'],
+    ['perfectly steady', [10, 10, 10, 10], 'Steady'],
+    ['perfectly steady all-negative', [-5, -5, -5], 'Steady'],
+    ['hourly series with one quiet hour', [...Array.from({ length: 23 }, () => 100), 0], 'Steady'],
+    ['near-even active series', [10, 12, 11, 13, 10, 11], 'Steady'],
+    ['1000x alternation', Array.from({ length: 90 }, (_, i) => (i % 2 === 0 ? 1 : 1000)), 'Mixed'],
+    ['mostly-empty series', [10, 0, 10, 0, 10, 0], 'Intermittent'],
+    ['one dominant bucket', [1, 1, 1, 1, 100], 'One dominant spike'],
+    ['a larger bucket among equals', [10, 10, 10, 10, 40], 'Peaky'],
+    ['spike label gated below four buckets', [0, 100], 'Intermittent'],
+    ['peaky label gated below four buckets', [10, 100], 'Mixed'],
+  ])('labels %s', (_name, values, expected) => {
+    expect(describeShape(shapeOf(values as number[]))).toBe(expected);
+  });
+
+  it('never calls violently swinging series Steady', () => {
+    const alternating = Array.from({ length: 90 }, (_, i) => (i % 2 === 0 ? 1 : 1000));
+    expect(describeShape(shapeOf(alternating))).not.toBe('Steady');
+    // All-negative, judged on magnitudes like its positive mirror image.
+    expect(describeShape(shapeOf([-100, -1, -50, -50]))).not.toBe('Steady');
+    expect(describeShape(shapeOf([-100, -1, -50, -50]))).toBe(
+      describeShape(shapeOf([100, 1, 50, 50]))
+    );
+  });
+
+  it('peakPoint returns the largest bucket, or null for an empty series', () => {
+    expect(peakPoint(shapeOf([]))).toBeNull();
+    expect(peakPoint(shapeOf([1, 9, 3]))).toEqual({ t: DAY_MS, v: 9 });
+    // All-negative: the least-negative bucket is the peak.
+    expect(peakPoint(shapeOf([-5, -2, -9]))).toEqual({ t: DAY_MS, v: -2 });
+  });
+
+  it('trendWord speaks every verdict without inventing "Trending flat"', () => {
+    expect(trendWord('up')).toBe('Trending up');
+    expect(trendWord('down')).toBe('Trending down');
+    expect(trendWord('flat')).toBe('Level');
   });
 });
 

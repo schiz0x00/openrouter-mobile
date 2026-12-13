@@ -13,11 +13,12 @@
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { AccessibilityInfo } from 'react-native';
+import { AccessibilityInfo, Platform } from 'react-native';
 
 import { FreshnessNote } from '../FreshnessNote';
 import { ApiError } from '../../lib/api/errors';
 import { ThemeProvider } from '../../theme/ThemeProvider';
+import { themes } from '../../theme/tokens';
 
 jest.mock('expo-router', () => ({
   useIsFocused: jest.fn(),
@@ -37,6 +38,24 @@ function tree(error: ApiError | null = null) {
       <FreshnessNote timestamp={TWO_MINUTES_AGO} suffix=" · Last 7 days" error={error} />
     </ThemeProvider>
   );
+}
+
+// `Pressable`'s style reaches the test renderer either still a function or
+// already resolved to an array/object, depending on the platform build —
+// flatten any of those shapes into one mutable record.
+function flattenStyle(style: unknown): Record<string, unknown> {
+  if (Array.isArray(style)) {
+    return style.reduce<Record<string, unknown>>(
+      (acc, part) => ({ ...acc, ...flattenStyle(part) }),
+      {}
+    );
+  }
+  if (typeof style === 'function') {
+    return flattenStyle(
+      (style as (s: Record<string, unknown>) => unknown)({ pressed: false, focused: false })
+    );
+  }
+  return style && typeof style === 'object' ? (style as Record<string, unknown>) : {};
 }
 
 const offlineError = new ApiError({ kind: 'offline', message: 'You are offline.' });
@@ -111,6 +130,71 @@ describe('FreshnessNote absolute toggle', () => {
     expect(screen.getByText(/Updated .*ago · Last 7 days/).props.children).toBe(relative);
   });
 
+  it('answers a press with the shared press opacity', async () => {
+    await render(tree());
+    const flatten = (style: unknown): Record<string, unknown> => {
+      if (Array.isArray(style)) {
+        return style.reduce<Record<string, unknown>>(
+          (acc, part) => ({ ...acc, ...flatten(part) }),
+          {}
+        );
+      }
+      if (typeof style === 'function') {
+        return flatten(
+          (style as (s: Record<string, unknown>) => unknown)({ pressed: true, focused: false })
+        );
+      }
+      return style && typeof style === 'object' ? (style as Record<string, unknown>) : {};
+    };
+    expect(flatten(screen.getByRole('button').props.style).opacity).toBeUndefined();
+
+    // The responder events a real touch drives through Pressability, which
+    // flips the Pressable into its pressed state (same pattern as Button).
+    const touchEvent = {
+      persist: () => {},
+      stopPropagation: () => {},
+      preventDefault: () => {},
+      nativeEvent: {
+        timestamp: 1,
+        locationX: 10,
+        locationY: 10,
+        pageX: 10,
+        pageY: 10,
+        target: 1,
+        touches: [],
+        changedTouches: [],
+      },
+    };
+    await fireEvent(screen.getByRole('button'), 'responderGrant', touchEvent);
+    expect(flatten(screen.getByRole('button').props.style).opacity).toBe(
+      themes.light.press.opacity
+    );
+  });
+
+  it('gives the toggle a 44pt target via hitSlop on native', async () => {
+    await render(tree());
+    const button = screen.getByRole('button');
+    // Native: the 13pt hitSlop lifts the 18pt line box to 44pt, and no real
+    // `minHeight` is added to the line's rhythm.
+    expect(button.props.hitSlop).toBe(13);
+    expect(flattenStyle(button.props.style).minHeight).toBeUndefined();
+  });
+
+  it('gives the toggle a real 44pt box on web, where hitSlop does not expand the DOM hit area', async () => {
+    const originalOS = Platform.OS;
+    (Platform as { OS: string }).OS = 'web';
+    try {
+      await render(tree());
+      const button = screen.getByRole('button');
+      expect(button.props.hitSlop).toBe(0);
+      const flattened = flattenStyle(button.props.style);
+      expect(flattened.minHeight).toBe(44);
+      expect(flattened.justifyContent).toBe('center');
+    } finally {
+      (Platform as { OS: string }).OS = originalOS;
+    }
+  });
+
   it('renders no toggle before anything has loaded', async () => {
     await render(
       <ThemeProvider>
@@ -119,6 +203,29 @@ describe('FreshnessNote absolute toggle', () => {
     );
     expect(screen.getByText('Not loaded yet')).toBeTruthy();
     expect(screen.queryByRole('button')).toBeNull();
+  });
+});
+
+describe('FreshnessNote embedded alert role', () => {
+  // The line sits inside the toggle button, so it must never carry the
+  // standalone `alert` role: nested in a button it is a separate
+  // unactivatable stop on Android and is swallowed into the button label
+  // on iOS. FreshnessNote announces transitions itself (below), and the
+  // button label speaks the full line, so nothing is lost.
+  it('does not nest an alert-role Text in the toggle when refresh failed', async () => {
+    await render(tree(refreshFailedError));
+    expect(screen.getByRole('button')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not nest an alert-role Text in the toggle when stale past 15 min', async () => {
+    await render(
+      <ThemeProvider>
+        <FreshnessNote timestamp={T0 - 16 * 60_000} suffix="" />
+      </ThemeProvider>
+    );
+    expect(screen.getByRole('button')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });
 
@@ -159,6 +266,23 @@ describe('FreshnessNote failure announcements', () => {
       jest.advanceTimersByTime(60_000);
     });
     expect(announceSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('clamps a future timestamp to "just now" in the announcement, never a future age', async () => {
+    // A fetch timestamp ahead of the device clock (server skew): the rendered
+    // relative text already clamps via `shownAt`, so the flip announcement
+    // must not say "in 2 minutes" while the line on screen says otherwise.
+    const futureTree = (error: ApiError | null) => (
+      <ThemeProvider>
+        <FreshnessNote timestamp={T0 + 120_000} suffix=" · Last 7 days" error={error} />
+      </ThemeProvider>
+    );
+    const result = await render(futureTree(null));
+    await result.rerender(futureTree(offlineError));
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Offline · showing data from just now · Last 7 days')
+    );
   });
 
   it('announces a flip between failure kinds as a new transition', async () => {

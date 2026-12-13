@@ -30,9 +30,16 @@
 import * as Clipboard from 'expo-clipboard';
 import { Stack, useLocalSearchParams } from 'expo-router';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  Platform,
+  Pressable,
+  StyleSheet,
+  View,
+} from 'react-native';
 
-import { blendedPerMillion, isFreeVariant, pricePerMillion, vendorOf } from '../(tabs)/models';
+import { blendedPerMillion, pricePerMillion, vendorOf } from '../(tabs)/models';
 import {
   announce,
   Button,
@@ -46,6 +53,7 @@ import {
   Section,
   SectionHeader,
   SkeletonList,
+  SkeletonPulse,
   SkeletonStats,
   Stat,
   Surface,
@@ -57,11 +65,12 @@ import { useModel, useModelEndpoints, useProviderIcons } from '../../hooks/queri
 import { FreshnessNote } from '../../components/FreshnessNote';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import { modelPageUrl } from '../../lib/api/capabilities';
+import { isSafeIdentifier } from '../../lib/api/openrouter';
 import { openExternal } from '../../lib/external';
 import { useIsOnline } from '../../hooks/useTabWarm';
 import type { ModelEndpoint, Model, ModelPricingOverride } from '../../lib/api/schemas';
 import type { ProviderIconMap } from '../../lib/catalog/vendorLogos';
-import { formatDayLabel } from '../../lib/format/dates';
+import { expiryState, formatCalendarDay, formatDayLabel } from '../../lib/format/dates';
 import {
   compactNumber,
   formatDuration,
@@ -77,15 +86,49 @@ import { Spacing } from '../../theme/tokens';
 /**
  * Model ids are `author/slug` and the `:free` variants carry a third segment,
  * so the id contains characters that have to survive the trip through a URL
- * path parameter. One decode pass covers both the encoded (web) and already
- * decoded (native) shapes; a decoded value contains no `%` and passes through.
+ * path parameter.
+ *
+ * Decode behaviour (verified): expo-router decodes a path param once on
+ * native and web, so the common case arrives already decoded and passes
+ * through untouched. A still-encoded shape (e.g. a web param the router did
+ * not decode, or the test harness's raw param) gets exactly one tolerant
+ * decode pass here — pinned by the `'amazon%2Fnova-lite-1.0'` test, which
+ * asserts `fetchModel` receives `'amazon/nova-lite-1.0'`. A double-encoded
+ * value (`%252F`) decodes once to a string still containing `%`, which
+ * `isSafeIdentifier` then rejects outright, and dot/empty segments are
+ * rejected before any fetch either way — so the one pass cannot amplify a
+ * traversal into a valid-looking id.
  */
 function decodeModelId(value: string): string {
   if (!value) return '';
-  // expo-router already decodes params once; a second decode would amplify
-  // double-encoded traversals (..%252F...). Defense in depth: dot/empty
-  // segments are rejected by encodeModelId at fetch time regardless.
-  return value;
+  if (!value.includes('%')) return value;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+// `isSafeIdentifier` is the shared check from `lib/api/openrouter` (the same
+// one `encodeModelId` enforces before any fetch): a bounded plain identifier,
+// never whitespace/control/BiDi/backslash/`%`, and no empty or dot segments.
+// Rejected ids never reach a query key, a clipboard write, or an echoed
+// error string, and the decode/fetch/page-URL paths all agree on validity.
+
+/** A trimmed non-blank string, or `null` — `''`/`'  '` must not pass a `??`. */
+function nonBlank(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+/** A sane `created` instant (epoch seconds), or `null` for garbage ranges. */
+function createdDate(value: number | null | undefined): Date | null {
+  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return null;
+  const date = new Date(value * 1000);
+  const year = date.getFullYear();
+  if (Number.isNaN(date.getTime()) || year < 1990 || year > 2100) return null;
+  return date;
 }
 
 /* ------------------------------------------------------------- pricing -- */
@@ -142,7 +185,7 @@ function readPriceField(model: Model, key: string): number | null {
 function describeOverride(override: ModelPricingOverride): string | null {
   const parts: string[] = [];
   if (override.min_prompt_tokens !== null && override.min_prompt_tokens > 0) {
-    parts.push(`At or above ${formatTokens(override.min_prompt_tokens)} prompt tokens`);
+    parts.push(`Above ${formatTokens(override.min_prompt_tokens)} prompt tokens`);
   }
   if (override.utc_start !== null || override.utc_end !== null) {
     // A window whose end precedes its start wraps past midnight, and printing
@@ -273,27 +316,65 @@ function formatOtherBenchmarkValue(value: number): string {
  * server order. Sorting an ELO (~1150) against a percentage (~52) put the
  * ELO first with a full `/100` bar — a number and a unit the API never sent.
  */
+function parseBenchmarkNumber(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (s === '' || !/^-?\d+(\.\d+)?$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
 function benchmarkRows(benchmarks: Record<string, unknown> | null | undefined): BenchmarkRowData[] {
   if (!benchmarks) return [];
   const rows: BenchmarkRowData[] = [];
 
   for (const [group, groupValue] of Object.entries(benchmarks)) {
-    const groupLabel = BENCHMARK_LABELS[group] ?? humanizeKey(group);
+    const groupLabel = Object.hasOwn(BENCHMARK_LABELS, group)
+      ? (BENCHMARK_LABELS[group] as string)
+      : humanizeKey(group);
     const isArtificialAnalysis = group === 'artificial_analysis';
     const scale: BenchmarkScale = isArtificialAnalysis ? 'percent100' : 'other';
 
     if (typeof groupValue === 'number') {
-      if (Number.isFinite(groupValue))
+      if (
+        Number.isFinite(groupValue) &&
+        !(scale === 'percent100' && (groupValue < 0 || groupValue > 100))
+      )
         rows.push({ label: groupLabel, value: groupValue, groupLabel, scale });
       continue;
     }
-    if (typeof groupValue !== 'object' || groupValue === null || Array.isArray(groupValue))
+    if (Array.isArray(groupValue)) {
+      for (const entry of groupValue) {
+        if (typeof entry !== 'object' || entry === null) continue;
+        const rec = entry as Record<string, unknown>;
+        const eloRaw = rec.elo ?? rec.value ?? rec.score;
+        const n = parseBenchmarkNumber(eloRaw);
+        if (n === null) continue;
+        const arena =
+          typeof rec.arena === 'string'
+            ? rec.arena
+            : typeof rec.category === 'string'
+              ? rec.category
+              : null;
+        rows.push({
+          label: arena ? `${groupLabel} · ${arena} ELO` : `${groupLabel} ELO`,
+          value: n,
+          groupLabel,
+          scale: 'other',
+        });
+      }
       continue;
+    }
+    if (typeof groupValue !== 'object' || groupValue === null) continue;
 
     for (const [metric, raw] of Object.entries(groupValue as Record<string, unknown>)) {
-      const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : Number.NaN;
-      if (!Number.isFinite(n)) continue;
-      const metricLabel = BENCHMARK_LABELS[metric] ?? humanizeKey(metric);
+      const n = parseBenchmarkNumber(raw);
+      if (n === null) continue;
+      if (scale === 'percent100' && (n < 0 || n > 100)) continue;
+      const metricLabel = Object.hasOwn(BENCHMARK_LABELS, metric)
+        ? (BENCHMARK_LABELS[metric] as string)
+        : humanizeKey(metric);
       rows.push({
         label: isArtificialAnalysis ? metricLabel : `${groupLabel} · ${metricLabel}`,
         value: n,
@@ -336,6 +417,8 @@ interface ProviderRow {
   toolChoice: boolean | null;
   /** True when this endpoint charges a different rate above a token threshold. */
   hasOverride: boolean;
+  /** Effective-direction override chip text, or null when none can be asserted. */
+  overrideLabel: string | null;
   /** 0..1 uptime over the trailing 30 minutes (1 day as a fallback), or `null`. */
   uptime: number | null;
   uptimeWindow: '30m' | '1d' | null;
@@ -385,32 +468,105 @@ function normalizeUptime(value: number | null | undefined): number | null {
   return Math.min(1, n / 100);
 }
 
+/** A non-negative per-1M price, or `null` — a `-1` sentinel bypassing the schema must not price at −$1M. */
+function safePricePerMillion(perToken: number | null | undefined): number | null {
+  const price = pricePerMillion(perToken);
+  return price !== null && price >= 0 && Number.isFinite(price) ? price : null;
+}
+
 function toProviderRow(endpoint: ModelEndpoint, index: number): ProviderRow {
-  const input = pricePerMillion(endpoint.pricing?.prompt);
-  const output = pricePerMillion(endpoint.pricing?.completion);
+  const input = safePricePerMillion(endpoint.pricing?.prompt);
+  const output = safePricePerMillion(endpoint.pricing?.completion);
   const uptime30m = normalizeUptime(endpoint.uptime_last_30m);
   const uptime1d = normalizeUptime(endpoint.uptime_last_1d);
+  // `strOrNull` admits `''`, which `??` lets straight through to a blank
+  // title, an empty React key, and a tappable copy of nothing. Trim-to-null
+  // at this boundary; a tag that is not a safe identifier is not copied.
+  const rawTag = nonBlank(endpoint.tag);
+  const tag = rawTag !== null && isSafeIdentifier(rawTag) ? rawTag : null;
+  const name = nonBlank(endpoint.provider_name) ?? nonBlank(endpoint.name) ?? 'Unnamed provider';
 
   return {
-    key: endpoint.tag ?? endpoint.name ?? `${endpoint.provider_name ?? 'provider'}-${index}`,
-    name: endpoint.provider_name ?? endpoint.name ?? 'Unnamed provider',
-    tag: endpoint.tag ?? null,
-    quantization:
-      endpoint.quantization && endpoint.quantization.length > 0 ? endpoint.quantization : null,
+    // Provisional key; `buildProviderRows` guarantees uniqueness (two
+    // tagless rows for one provider would otherwise share a key and bleed
+    // VendorLogo/CopyableText state across a re-sort).
+    key: tag ?? `${name}-${index}`,
+    name,
+    tag,
+    quantization: nonBlank(endpoint.quantization),
     latency: positive(endpoint.latency_last_30m),
     throughput: positive(endpoint.throughput_last_30m),
-    status: endpoint.status && endpoint.status.length > 0 ? endpoint.status : null,
+    status: nonBlank(endpoint.status),
     contextLength: positive(endpoint.context_length),
     maxCompletionTokens: positive(endpoint.max_completion_tokens),
     implicitCaching: endpoint.supports_implicit_caching === true,
     toolChoice: endpoint.supports_tool_choice,
     hasOverride: (endpoint.pricing?.overrides?.length ?? 0) > 0,
+    overrideLabel: overrideChipLabel(endpoint, input, output),
     uptime: uptime30m ?? uptime1d,
     uptimeWindow: uptime30m !== null ? '30m' : uptime1d !== null ? '1d' : null,
     input,
     output,
-    blended: input !== null && output !== null ? input + output : null,
+    blended:
+      input !== null && output !== null && Number.isFinite(input + output) ? input + output : null,
   };
+}
+
+function overrideChipLabel(
+  endpoint: ModelEndpoint,
+  baseIn: number | null,
+  baseOut: number | null
+): string | null {
+  const overrides = endpoint.pricing?.overrides ?? [];
+  if (overrides.length === 0 || baseIn === null || baseOut === null) return null;
+  const base = baseIn + baseOut;
+  const directions = new Set<'higher' | 'lower' | 'same'>();
+  let conditionLabel: string | null = null;
+  for (const o of overrides) {
+    const effIn = safePricePerMillion(o.prompt) ?? baseIn;
+    const effOut = safePricePerMillion(o.completion) ?? baseOut;
+    if (safePricePerMillion(o.prompt) === null && safePricePerMillion(o.completion) === null)
+      continue;
+    const eff = effIn + effOut;
+    if (!Number.isFinite(eff)) continue;
+    directions.add(Math.abs(eff - base) <= 1e-9 ? 'same' : eff > base ? 'higher' : 'lower');
+    if (conditionLabel === null) {
+      const described = describeOverride(o);
+      if (described) {
+        conditionLabel =
+          o.min_prompt_tokens !== null &&
+          o.min_prompt_tokens > 0 &&
+          !o.utc_start &&
+          !o.utc_end &&
+          !(o.utc_days && o.utc_days.length > 0)
+            ? `above ${formatTokens(o.min_prompt_tokens)} tokens`
+            : 'at certain times';
+      }
+    }
+  }
+  if (directions.size === 0) return null;
+  if (directions.size > 1)
+    return conditionLabel
+      ? `Different rate ${conditionLabel}`
+      : 'Different rate (conditional pricing)';
+  const only = [...directions][0];
+  const dirWord = only === 'higher' ? 'Higher' : only === 'lower' ? 'Lower' : 'Same';
+  return conditionLabel
+    ? `${dirWord} rate ${conditionLabel}`
+    : `${dirWord} rate (conditional pricing)`;
+}
+
+/** Provider rows with keys guaranteed unique even for tagless, name-sharing endpoints. */
+function buildProviderRows(list: readonly ModelEndpoint[]): ProviderRow[] {
+  const seen = new Map<string, number>();
+  return list.map((endpoint, index) => {
+    const row = toProviderRow(endpoint, index);
+    const base = row.tag ?? `${row.name}-${index}`;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    row.key = count === 1 ? base : `${base}-${count}`;
+    return row;
+  });
 }
 
 /**
@@ -456,7 +612,7 @@ function sentenceCaseStatus(status: string): string {
  */
 function cheapestPriceLabel(rows: readonly ProviderRow[], index: number): string | null {
   const lowest = rows[0]?.blended ?? null;
-  if (lowest === null) return null;
+  if (lowest === null || !Number.isFinite(lowest)) return null;
   if (rows[index]?.blended !== lowest) return null;
   const tied = rows.filter((row) => row.blended === lowest).length;
   return tied > 1 ? 'Joint cheapest' : 'Cheapest';
@@ -468,7 +624,11 @@ export default function ModelDetailScreen() {
   const theme = useTheme();
   const params = useLocalSearchParams<{ id?: string | string[] }>();
   const rawId = Array.isArray(params.id) ? params.id[0] : params.id;
-  const modelId = useMemo(() => decodeModelId(rawId ?? ''), [rawId]);
+  const decodedId = useMemo(() => decodeModelId(rawId ?? ''), [rawId]);
+  // A malformed deep-linked id is never fetched, keyed, echoed, or copied:
+  // it renders the generic not-found surface below with no raw echo.
+  const hasInvalidModelId = decodedId !== '' && !isSafeIdentifier(decodedId);
+  const modelId = hasInvalidModelId ? '' : decodedId;
 
   const modelQuery = useModel(modelId || null);
   const endpointsQuery = useModelEndpoints(modelId || null);
@@ -480,26 +640,70 @@ export default function ModelDetailScreen() {
   // Incremental reveal: each press mounts at most one more page of cards, so
   // a 60-endpoint model never commits 800+ views in a single tap.
   const [revealedCount, setRevealedCount] = useState(PROVIDER_CARD_LIMIT);
+  const [revealTarget, setRevealTarget] = useState(PROVIDER_CARD_LIMIT);
+  React.useEffect(() => {
+    if (revealedCount >= revealTarget) return;
+    let raf = 0;
+    const step = () => {
+      setRevealedCount((c) => {
+        if (c >= revealTarget) return c;
+        raf = requestAnimationFrame(step);
+        return Math.min(revealTarget, c + 4);
+      });
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [revealTarget, revealedCount]);
   const [prevModelId, setPrevModelId] = useState(modelId);
   if (prevModelId !== modelId) {
     setPrevModelId(modelId);
     setRevealedCount(PROVIDER_CARD_LIMIT);
+    setRevealTarget(PROVIDER_CARD_LIMIT);
   }
 
   const providers = useMemo(() => {
     const list = endpointsQuery.data ?? [];
-    return list.map(toProviderRow).sort(byPrice);
+    return buildProviderRows(list).sort(byPrice);
   }, [endpointsQuery.data]);
-  const visibleProviders = providers.slice(0, revealedCount);
+  const visibleProviders = providers.slice(0, Math.min(revealedCount, 36));
   const hiddenProviderCount = providers.length - visibleProviders.length;
+
+  // Reveal focus (house idiom, keys/connect): iOS moves accessibility focus
+  // to the first newly revealed card head (or, on collapse, the last card
+  // left standing); other platforms announce instead — never both.
+  const pendingFocusRankRef = useRef<number | null>(null);
+  const providerHeadRefs = useRef(new Map<number, View | null>());
+  useEffect(() => {
+    const rank = pendingFocusRankRef.current;
+    if (rank === null || Platform.OS !== 'ios') return;
+    if (visibleProviders.length <= rank) return;
+    const node = providerHeadRefs.current.get(rank);
+    if (!node) return;
+    pendingFocusRankRef.current = null;
+    const handle = findNodeHandle(node);
+    if (handle != null) AccessibilityInfo.setAccessibilityFocus(handle as never);
+  }, [visibleProviders.length]);
 
   const benchmarkData = useMemo(() => benchmarkRows(model?.benchmarks), [model?.benchmarks]);
   const benchmarks = benchmarkData.slice(0, BENCHMARK_LIMIT);
   const benchmarkOverflow = Math.max(0, benchmarkData.length - BENCHMARK_LIMIT);
 
+  if (hasInvalidModelId) {
+    return (
+      <Screen testID="model-detail-screen">
+        <Stack.Screen options={{ title: 'Model' }} />
+        <EmptyState
+          title="This model is not in the catalog"
+          body="OpenRouter has no public entry for this id. The id may be malformed, or the variant may have been retired."
+        />
+      </Screen>
+    );
+  }
+
   if (!modelId) {
     return (
       <Screen testID="model-detail-screen">
+        <Stack.Screen options={{ title: 'Model' }} />
         <EmptyState
           title="No model selected"
           body="Open a model from the catalog to see its pricing, capabilities and providers."
@@ -511,39 +715,46 @@ export default function ModelDetailScreen() {
   if (!model && isOfflinePending(modelQuery.isPending, modelQuery.fetchStatus, online)) {
     return (
       <Screen testID="model-detail-screen">
+        <Stack.Screen options={{ title: vendorOf(modelId) || modelId }} />
         <ErrorState
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
           onRetry={() => void modelQuery.refetch()}
-          busy={modelQuery.isFetching}
+          busy={modelQuery.isFetching || modelQuery.fetchStatus === 'paused'}
         />
       </Screen>
     );
   }
 
+  const detailTitle = model ? (model.name ?? vendorOf(modelId)) : vendorOf(modelId) || modelId;
+  const detailHeader = <Stack.Screen options={{ title: detailTitle }} />;
   if (!model && modelQuery.isPending) {
     return (
       <Screen testID="model-detail-screen">
-        <View style={styles.block}>
-          <SkeletonStats count={1} />
-        </View>
-        <View style={styles.block}>
-          <SkeletonList rows={4} />
-        </View>
-        <View style={styles.block}>
-          <SkeletonList rows={3} />
-        </View>
+        {detailHeader}
+        <SkeletonPulse style={{ gap: theme.spacing.md }}>
+          <SkeletonStats count={3} />
+          <SkeletonList rows={4} accessibilityLabel={null} />
+          <SkeletonList rows={3} accessibilityLabel={null} />
+        </SkeletonPulse>
       </Screen>
     );
   }
 
   if (!model) {
+    const modelErr = modelQuery.error ? toApiError(modelQuery.error) : null;
     return (
       <Screen testID="model-detail-screen">
-        {modelQuery.error ? (
+        <Stack.Screen options={{ title: vendorOf(modelId) || modelId }} />
+        {modelErr && modelErr.kind === 'not_found' ? (
+          <EmptyState
+            title="This model is not in the catalog"
+            body={`OpenRouter has no public entry for “${modelId}”. The id may have changed, or the variant may have been retired.`}
+          />
+        ) : modelQuery.error ? (
           <ErrorState
-            error={toApiError(modelQuery.error)}
+            error={modelErr as ApiError}
             onRetry={() => void modelQuery.refetch()}
-            busy={modelQuery.isFetching}
+            busy={modelQuery.isFetching || modelQuery.fetchStatus === 'paused'}
           />
         ) : (
           <EmptyState
@@ -556,11 +767,13 @@ export default function ModelDetailScreen() {
   }
 
   const vendor = vendorOf(model.id);
-  const free = isFreeVariant(model.id);
   const inputModalities = model.architecture?.input_modalities ?? [];
   const outputModalities = model.architecture?.output_modalities ?? [];
   const parameters = model.supported_parameters ?? [];
   const efforts = model.reasoning?.supported_efforts ?? [];
+  const supportedChips = [
+    ...new Set([...parameters, ...efforts.map((effort) => `reasoning:${effort}`)]),
+  ];
   // A flat per-request price is already US dollars *per call*. Running it
   // through `pricePerMillion` turned a $0.0005/request fee into "$500.00" on a
   // row whose own caption said the value was per call. (0 of 458 live models
@@ -593,14 +806,12 @@ export default function ModelDetailScreen() {
     return [
       {
         label,
-        // A missing side is dropped rather than rendered "$0.00 out".
+        // A missing side inherits the base rate (per OpenRouter's override
+        // semantics) — say so, rather than dropping it or rendering $0.00.
         value: [
-          inPrice === null ? null : `in ${formatPricePer1M(inPrice)}`,
-          outPrice === null ? null : `out ${formatPricePer1M(outPrice)}`,
-        ]
-          .filter((part): part is string => part !== null)
-          .join(' · '),
-        tone: 'secondary' as TextTone,
+          inPrice === null ? 'in at base rate' : `in ${formatPricePer1M(inPrice)}`,
+          outPrice === null ? 'out at base rate' : `out ${formatPricePer1M(outPrice)}`,
+        ].join(' · '),
       },
     ];
   });
@@ -634,11 +845,42 @@ export default function ModelDetailScreen() {
   // drift apart in JSX: the threshold sentence only when a token-threshold
   // override makes it true, and the web-search sentence only for the models
   // that actually carry a web_search price (most do not).
+  const hasThresholdPrice = thresholdOverrides.some(
+    (o) => pricePerMillion(o.prompt) !== null || pricePerMillion(o.completion) !== null
+  );
+  // Direction is only asserted after comparing the effective override price
+  // (missing side inherits base) with the base blended price — a cheaper
+  // threshold override must not be captioned "a higher rate applies".
+  const thresholdDirection: 'higher' | 'lower' | 'same' | 'different' | null =
+    ((): typeof thresholdDirection => {
+      if (lowestThreshold === null || prompt === null || completion === null) return null;
+      const base = prompt + completion;
+      const dirs = new Set<string>();
+      for (const o of thresholdOverrides) {
+        if (o.min_prompt_tokens !== lowestThreshold) continue;
+        const pIn = safePricePerMillion(o.prompt);
+        const pOut = safePricePerMillion(o.completion);
+        if (pIn === null && pOut === null) continue;
+        const eff = (pIn ?? prompt) + (pOut ?? completion);
+        dirs.add(Math.abs(eff - base) <= 1e-9 ? 'same' : eff > base ? 'higher' : 'lower');
+      }
+      if (dirs.size === 0) return null;
+      if (dirs.size > 1) return 'different';
+      return [...dirs][0] as 'higher' | 'lower' | 'same';
+    })();
+  const thresholdRateClause =
+    thresholdDirection === 'higher'
+      ? 'a higher rate applies above it'
+      : thresholdDirection === 'lower'
+        ? 'a lower rate applies above it'
+        : thresholdDirection === 'same'
+          ? 'the same rate applies above it'
+          : 'a different rate may apply above it';
   const pricingCaption = `${
-    lowestThreshold !== null
+    lowestThreshold !== null && hasThresholdPrice
       ? lowestThresholdIsUnconditional
-        ? `Base rate, for requests under ${formatTokens(lowestThreshold)} prompt tokens; a higher rate applies at or above it. `
-        : `Base rate, for requests under ${formatTokens(lowestThreshold)} prompt tokens when no other condition applies. `
+        ? `Base rate, for requests at or below ${formatTokens(lowestThreshold)} prompt tokens; ${thresholdRateClause}. `
+        : `Base rate, for requests at or below ${formatTokens(lowestThreshold)} prompt tokens when no other condition applies. `
       : 'List rates, before provider routing. '
   }${
     hasWebSearchPrice ? 'Web search is a flat fee per call. ' : ''
@@ -699,8 +941,8 @@ export default function ModelDetailScreen() {
     // formatter. The old `> 0` guard compared a date against a number, which
     // is `false` for every one of them — so 180 of 464 models that do report
     // a cutoff were rendering no row at all.
-    ...(model.knowledge_cutoff
-      ? [{ label: 'Knowledge cutoff', value: formatDayLabel(model.knowledge_cutoff) }]
+    ...(model.knowledge_cutoff && formatCalendarDay(model.knowledge_cutoff) !== '—'
+      ? [{ label: 'Knowledge cutoff', value: formatCalendarDay(model.knowledge_cutoff) }]
       : []),
     ...(model.top_provider?.is_moderated !== null && model.top_provider?.is_moderated !== undefined
       ? [
@@ -756,18 +998,23 @@ export default function ModelDetailScreen() {
         <View style={[styles.headerRow, { gap: theme.spacing.md }]}>
           <VendorLogo vendor={vendor} size={36} icons={providerIcons} />
           <View style={styles.headerText}>
-            <CopyableText
-              value={model.id}
-              numberOfLines={2}
-              accessibilityLabel={`Copy model ID ${model.id}`}
-            />
+            <CopyableText value={model.id} accessibilityLabel={`Copy model ID ${model.id}`} />
             <Text variant="caption" tone="tertiary" numberOfLines={1}>
               {vendorMeta}
             </Text>
           </View>
         </View>
         <View style={styles.chipRow}>
-          {free ? <Chip label="Free" tone="neutral" /> : null}
+          {blended === 0 ? (
+            <Chip
+              label={
+                extraPrices.length > 0 || (requestPrice !== null && requestPrice > 0)
+                  ? 'Free per token'
+                  : 'Free'
+              }
+              tone="neutral"
+            />
+          ) : null}
           {/*
            * 28 of 464 live models carry an `expiration_date`. A model that is
            * scheduled for removal is the one fact on this page that changes a
@@ -775,12 +1022,26 @@ export default function ModelDetailScreen() {
            * was unreadable before (it arrived as a date string into a numeric
            * coercion), so it is shown rather than left on the floor.
            */}
-          {model.expiration_date ? (
-            <Chip label={`Retiring ${formatDayLabel(model.expiration_date)}`} tone="warning" />
-          ) : null}
-          {model.created ? (
+          {(() => {
+            const exp = model.expiration_date ? expiryState(model.expiration_date) : null;
+            if (!exp) return null;
+            if (exp === 'expired')
+              return (
+                <Chip
+                  label={`Removal date ${formatCalendarDay(model.expiration_date as string)} has passed`}
+                  tone="warning"
+                />
+              );
+            return (
+              <Chip
+                label={`May be removed after ${formatCalendarDay(model.expiration_date as string)}`}
+                tone="warning"
+              />
+            );
+          })()}
+          {createdDate(model.created) ? (
             <Text variant="caption" tone="tertiary">
-              Added {formatDayLabel(new Date(model.created * 1000))}
+              Added {formatDayLabel(createdDate(model.created) as Date)}
             </Text>
           ) : null}
           <FreshnessNote
@@ -806,7 +1067,7 @@ export default function ModelDetailScreen() {
 
       {/* ----------------------------------------------------- pricing -- */}
       <Section gap={theme.spacing.sm}>
-        <SectionHeader title={`Pricing — per 1M tokens${free ? ' (free variant)' : ''}`} />
+        <SectionHeader title={`Pricing — per 1M tokens${blended === 0 ? ' (free variant)' : ''}`} />
         <Surface level="base" padding={theme.spacing.lg}>
           {blended === 0 ? (
             // Genuinely zero-priced (every side exactly 0): one "Free" stat
@@ -819,6 +1080,7 @@ export default function ModelDetailScreen() {
                 value={prompt === null ? 'Not priced' : formatPricePer1M(prompt)}
                 tone={prompt === null ? 'tertiary' : 'primary'}
                 tabular
+                reserveDeltaSlot
                 style={styles.statCell}
               />
               <Stat
@@ -826,6 +1088,7 @@ export default function ModelDetailScreen() {
                 value={completion === null ? 'Not priced' : formatPricePer1M(completion)}
                 tone={completion === null ? 'tertiary' : 'primary'}
                 tabular
+                reserveDeltaSlot
                 style={styles.statCell}
               />
               <Stat
@@ -839,10 +1102,10 @@ export default function ModelDetailScreen() {
             </View>
           )}
         </Surface>
-        {secondaryPriceItems.length > 0 ? <FactCard items={secondaryPriceItems} /> : null}
         <Text variant="caption" tone="tertiary">
           {pricingCaption}
         </Text>
+        {secondaryPriceItems.length > 0 ? <FactCard items={secondaryPriceItems} /> : null}
       </Section>
 
       {/* ------------------------------------------------- capabilities -- */}
@@ -861,12 +1124,32 @@ export default function ModelDetailScreen() {
           <SectionHeader title="Supported parameters" />
           <Surface level="base" padding={theme.spacing.lg}>
             <View style={styles.chipWrap}>
-              {[...parameters, ...efforts.map((effort) => `reasoning:${effort}`)].map(
-                (parameter) => (
-                  <Chip key={parameter} label={parameter} tone="neutral" />
-                )
-              )}
+              {supportedChips.slice(0, 24).map((parameter) => (
+                <Chip key={parameter} label={parameter} tone="neutral" />
+              ))}
             </View>
+            {supportedChips.length > 24 ? (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  gap: Spacing.xs,
+                  marginTop: Spacing.sm,
+                }}
+              >
+                <Text variant="caption" tone="tertiary">
+                  {`+${supportedChips.length - 24} more — see the full list on openrouter.ai. `}
+                </Text>
+                <InlineLink
+                  role="link"
+                  label="View this model on openrouter.ai"
+                  onPress={() => {
+                    const pageUrl = modelPageUrl(model.id);
+                    if (pageUrl) void openExternal(pageUrl);
+                  }}
+                />
+              </View>
+            ) : null}
           </Surface>
         </Section>
       ) : null}
@@ -875,26 +1158,29 @@ export default function ModelDetailScreen() {
       <Section gap={theme.spacing.sm}>
         <SectionHeader title="Providers" />
         <Text variant="caption" tone="tertiary">
-          Cheapest first, by list price, with any endpoint that has no complete published price
-          last. OpenRouter picks one of these at request time — the price and recent uptime here are
-          what routing is choosing between. Rates are base rates: a provider that charges more above
-          a prompt-token threshold is marked.
+          Sorted cheapest first by published list price, endpoints without a complete price last.
+          OpenRouter chooses the provider when a request runs, weighted among providers in good
+          standing and subject to your routing settings — the provider and price reached can differ
+          from this public list.
         </Text>
         {isOfflinePending(endpointsQuery.isPending, endpointsQuery.fetchStatus, online) ? (
           <ErrorState
             compact
             error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
             onRetry={() => void endpointsQuery.refetch()}
-            busy={endpointsQuery.isFetching}
+            busy={endpointsQuery.isFetching || endpointsQuery.fetchStatus === 'paused'}
           />
         ) : endpointsQuery.isPending ? (
           <SkeletonList rows={3} />
-        ) : endpointsQuery.isError && endpointsQuery.error && endpointsQuery.data === undefined ? (
+        ) : endpointsQuery.isError &&
+          endpointsQuery.error &&
+          endpointsQuery.data === undefined &&
+          toApiError(endpointsQuery.error).kind !== 'not_found' ? (
           <ErrorState
             compact
             error={toApiError(endpointsQuery.error)}
             onRetry={() => void endpointsQuery.refetch()}
-            busy={endpointsQuery.isFetching}
+            busy={endpointsQuery.isFetching || endpointsQuery.fetchStatus === 'paused'}
           />
         ) : providers.length === 0 ? (
           <Surface level="base" padding={theme.spacing.lg}>
@@ -907,7 +1193,10 @@ export default function ModelDetailScreen() {
             <InlineLink
               role="link"
               label="View this model on openrouter.ai"
-              onPress={() => openExternal(modelPageUrl(model.id))}
+              onPress={() => {
+                const pageUrl = modelPageUrl(model.id);
+                if (pageUrl) void openExternal(pageUrl);
+              }}
             />
           </Surface>
         ) : (
@@ -919,6 +1208,17 @@ export default function ModelDetailScreen() {
                 onRetry={() => void endpointsQuery.refetch()}
               />
             ) : null}
+            {endpointsQuery.data !== undefined ? (
+              <FreshnessNote
+                timestamp={endpointsQuery.dataUpdatedAt || null}
+                suffix=""
+                error={
+                  endpointsQuery.isError && endpointsQuery.error
+                    ? toApiError(endpointsQuery.error)
+                    : null
+                }
+              />
+            ) : null}
             <View style={styles.providerList}>
               {visibleProviders.map((provider, index) => (
                 <ProviderCard
@@ -928,21 +1228,45 @@ export default function ModelDetailScreen() {
                   priceLabel={cheapestPriceLabel(providers, index)}
                   modelContext={model.context_length}
                   icons={providerIcons}
+                  headRef={(node) => {
+                    if (node) providerHeadRefs.current.set(index, node);
+                    else providerHeadRefs.current.delete(index);
+                  }}
                 />
               ))}
             </View>
-            {hiddenProviderCount > 0 ? (
+            {hiddenProviderCount > 0 && revealedCount < 36 ? (
               <Button
                 variant="ghost"
-                label={`Show ${Math.min(PROVIDER_CARD_LIMIT, hiddenProviderCount)} more providers`}
-                onPress={() => setRevealedCount((c) => c + PROVIDER_CARD_LIMIT)}
+                label={`Show ${Math.min(PROVIDER_CARD_LIMIT, hiddenProviderCount)} more provider${Math.min(PROVIDER_CARD_LIMIT, hiddenProviderCount) === 1 ? '' : 's'}`}
+                onPress={() => {
+                  const next = Math.min(36, revealTarget + PROVIDER_CARD_LIMIT, providers.length);
+                  const firstNewRank = Math.min(revealTarget, providers.length);
+                  setRevealTarget(next);
+                  if (Platform.OS === 'ios') pendingFocusRankRef.current = firstNewRank;
+                  else announce(`Showing ${next} of ${providers.length} providers`);
+                }}
                 accessibilityHint="Shows the next providers by price"
+              />
+            ) : hiddenProviderCount > 0 ? (
+              <InlineLink
+                role="link"
+                label="Show all providers on openrouter.ai"
+                onPress={() => {
+                  const pageUrl = modelPageUrl(model.id);
+                  if (pageUrl) void openExternal(pageUrl);
+                }}
               />
             ) : providers.length > PROVIDER_CARD_LIMIT ? (
               <Button
                 variant="ghost"
                 label="Show fewer providers"
-                onPress={() => setRevealedCount(PROVIDER_CARD_LIMIT)}
+                onPress={() => {
+                  setRevealTarget(PROVIDER_CARD_LIMIT);
+                  setRevealedCount(PROVIDER_CARD_LIMIT);
+                  if (Platform.OS === 'ios') pendingFocusRankRef.current = PROVIDER_CARD_LIMIT - 1;
+                  else announce(`Showing ${PROVIDER_CARD_LIMIT} of ${providers.length} providers`);
+                }}
                 accessibilityHint="Collapses back to the first providers by price"
               />
             ) : null}
@@ -958,13 +1282,16 @@ export default function ModelDetailScreen() {
           {benchmarkOverflow > 0 ? (
             <View style={{ gap: theme.spacing.xs }}>
               <Text variant="caption" tone="tertiary">
-                {benchmarkOverflow} further {benchmarkOverflow === 1 ? 'index is' : 'indices are'}{' '}
-                not shown. The full set is on the model page at openrouter.ai.
+                {benchmarkOverflow} further result{benchmarkOverflow === 1 ? '' : 's'} not shown.
+                The full set is on the model page at openrouter.ai.
               </Text>
               <InlineLink
                 role="link"
                 label="View this model on openrouter.ai"
-                onPress={() => openExternal(modelPageUrl(model.id))}
+                onPress={() => {
+                  const pageUrl = modelPageUrl(model.id);
+                  if (pageUrl) void openExternal(pageUrl);
+                }}
               />
             </View>
           ) : null}
@@ -990,7 +1317,7 @@ const COPIED_FEEDBACK_MS = 2000;
  */
 function CopyableText({
   value,
-  numberOfLines = 1,
+  numberOfLines = undefined,
   tone = 'primary',
   accessibilityLabel,
 }: {
@@ -1101,7 +1428,7 @@ function BenchmarkCard({ rows }: { rows: readonly BenchmarkRowData[] }) {
             <Text
               variant="callout"
               tone="secondary"
-              numberOfLines={1}
+              numberOfLines={2}
               style={styles.benchmarkLabel}
             >
               {row.label}
@@ -1109,7 +1436,7 @@ function BenchmarkCard({ rows }: { rows: readonly BenchmarkRowData[] }) {
             <View
               style={[
                 styles.benchmarkTrack,
-                { borderRadius: theme.radius.pill, backgroundColor: theme.colors.surfacePressed },
+                { borderRadius: theme.radius.pill, backgroundColor: theme.colors.track },
               ]}
             >
               <View
@@ -1176,6 +1503,7 @@ function ProviderCard({
   priceLabel,
   modelContext,
   icons,
+  headRef,
 }: {
   provider: ProviderRow;
   rank: number;
@@ -1183,6 +1511,7 @@ function ProviderCard({
   priceLabel: string | null;
   modelContext: number | null;
   icons: ProviderIconMap;
+  headRef?: React.Ref<View>;
 }) {
   const theme = useTheme();
 
@@ -1216,6 +1545,7 @@ function ProviderCard({
        */}
       <View style={[styles.provider, { padding: theme.spacing.lg, gap: theme.spacing.sm }]}>
         <View
+          ref={headRef}
           accessible
           accessibilityLabel={[
             // The routing slug is the actionable fact — it is what goes in the
@@ -1226,14 +1556,20 @@ function ProviderCard({
               : `${rank + 1}. ${provider.name}`,
             priceLabel ? priceLabel.toLowerCase() : null,
             provider.blended === null
-              ? 'price not published'
+              ? provider.input === null && provider.output === null
+                ? 'price not published'
+                : 'combined price not published'
               : `${formatPricePer1M(provider.blended)} for 1M input and 1M output tokens`,
             provider.input === null ? null : `input ${formatPricePer1M(provider.input)}`,
             provider.output === null ? null : `output ${formatPricePer1M(provider.output)}`,
             provider.latency === null ? null : `latency ${formatDuration(provider.latency)}`,
+            provider.throughput === null
+              ? null
+              : `throughput ${formatRate(provider.throughput, 'tok/s')}`,
+            provider.quantization,
             provider.uptime === null
               ? 'uptime not reported'
-              : `uptime ${formatPercentValue(provider.uptime * 100)} over ${provider.uptimeWindow}`,
+              : `uptime ${formatPercentValue(provider.uptime * 100)} over ${provider.uptimeWindow === '30m' ? 'the last 30 minutes' : 'the last day'}`,
             truncated && provider.contextLength !== null
               ? `context limited to ${formatTokens(provider.contextLength)} tokens`
               : null,
@@ -1244,18 +1580,22 @@ function ProviderCard({
           <View style={styles.providerHead}>
             <VendorLogo vendor={provider.name} kind="provider" size={32} icons={icons} />
             <View style={styles.providerTitle}>
-              <Text variant="bodyStrong" numberOfLines={1}>
+              <Text variant="bodyStrong" numberOfLines={2}>
                 {provider.name}
               </Text>
               {meta.length > 0 ? (
-                <Text variant="caption" tone="tertiary" numberOfLines={1}>
+                <Text variant="caption" tone="tertiary" numberOfLines={2}>
                   {meta.join(' · ')}
                 </Text>
               ) : null}
             </View>
             <View style={styles.providerPrice}>
               <Text variant="callout" tabular>
-                {provider.blended === null ? 'Not priced' : formatPricePer1M(provider.blended)}
+                {provider.blended !== null
+                  ? formatPricePer1M(provider.blended)
+                  : provider.input === null && provider.output === null
+                    ? 'Not priced'
+                    : 'Incomplete price'}
               </Text>
               {provider.blended !== null ? (
                 <Text
@@ -1267,10 +1607,22 @@ function ProviderCard({
                   / 1M blended (1M in + 1M out)
                 </Text>
               ) : null}
-              <Text variant="micro" tone="tertiary" tabular>
+              <Text
+                variant="micro"
+                tone={
+                  provider.uptime === null
+                    ? 'tertiary'
+                    : provider.uptime >= 0.99
+                      ? 'primary'
+                      : provider.uptime >= 0.9
+                        ? 'secondary'
+                        : 'danger'
+                }
+                tabular
+              >
                 {provider.uptime === null
-                  ? 'uptime unknown'
-                  : `${formatPercentValue(provider.uptime * 100)} up · ${provider.uptimeWindow}`}
+                  ? 'uptime not reported'
+                  : `${formatPercentValue(provider.uptime * 100)} up · ${provider.uptimeWindow === '30m' ? 'last 30 min' : 'last day'}`}
               </Text>
             </View>
           </View>
@@ -1301,17 +1653,39 @@ function ProviderCard({
         <View style={styles.chipWrap}>
           {priceLabel ? <Chip label={priceLabel} tone="success" /> : null}
           {truncated && provider.contextLength !== null ? (
-            <Chip label={`${formatTokens(provider.contextLength)} context`} tone="neutral" />
+            <Chip
+              label={`Limited to ${formatTokens(provider.contextLength)} context`}
+              tone="warning"
+            />
+          ) : null}
+          {provider.maxCompletionTokens !== null ? (
+            <Chip
+              label={`Limited to ${formatTokens(provider.maxCompletionTokens)} output`}
+              tone="neutral"
+            />
           ) : null}
           {provider.implicitCaching ? <Chip label="Implicit caching" tone="neutral" /> : null}
           {provider.toolChoice === true ? <Chip label="Tool choice" tone="neutral" /> : null}
-          {provider.hasOverride ? (
-            <Chip label="Higher rate on long context" tone="neutral" />
+          {provider.overrideLabel ? (
+            <Chip
+              label={provider.overrideLabel}
+              tone={provider.overrideLabel.startsWith('Higher') ? 'warning' : 'neutral'}
+            />
+          ) : provider.hasOverride ? (
+            <Chip label="Conditional pricing" tone="neutral" />
           ) : null}
           {provider.status ? (
             <Chip
               label={sentenceCaseStatus(provider.status)}
-              tone={isLiveStatus(provider.status) ? 'success' : 'neutral'}
+              tone={
+                isLiveStatus(provider.status)
+                  ? 'success'
+                  : /down|outage|offline/i.test(provider.status)
+                    ? 'danger'
+                    : /degrad/i.test(provider.status)
+                      ? 'warning'
+                      : 'neutral'
+              }
             />
           ) : null}
         </View>
@@ -1320,12 +1694,8 @@ function ProviderCard({
           {provider.blended === null
             ? provider.input === null && provider.output === null
               ? 'This endpoint publishes no per-token price.'
-              : `Input ${provider.input === null ? 'n/a' : formatPricePer1M(provider.input)} · Output ${
-                  provider.output === null ? 'n/a' : formatPricePer1M(provider.output)
-                } · no combined price, because OpenRouter did not publish both`
-            : `Input ${formatPricePer1M(provider.input)} · Output ${formatPricePer1M(
-                provider.output
-              )} · total above is both, per 1M`}
+              : `Input ${provider.input === null ? 'not published' : formatPricePer1M(provider.input)} · Output ${provider.output === null ? 'not published' : formatPricePer1M(provider.output)}`
+            : `In ${formatPricePer1M(provider.input)} · Out ${formatPricePer1M(provider.output)}`}
         </Text>
       </View>
     </Surface>
@@ -1340,8 +1710,8 @@ const styles = StyleSheet.create({
   copyable: { alignSelf: 'flex-start', maxWidth: '100%' },
   chipRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: Spacing.sm },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.xs + Spacing.xxs },
-  statRow: { flexDirection: 'row' },
-  statCell: { flex: 1 },
+  statRow: { flexDirection: 'row', flexWrap: 'wrap' },
+  statCell: { flexGrow: 1, flexBasis: 88, minWidth: 0 },
   factRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
@@ -1353,7 +1723,7 @@ const styles = StyleSheet.create({
   paragraphTop: { marginTop: Spacing.xs + Spacing.xxs },
   benchmarkRow: { flexDirection: 'row', alignItems: 'center' },
   benchmarkLabel: { flex: 1.4, flexShrink: 1 },
-  benchmarkTrack: { flex: 1, height: Spacing.xs, overflow: 'hidden' },
+  benchmarkTrack: { flex: 1, height: 6, overflow: 'hidden' },
   benchmarkFill: { height: '100%' },
   benchmarkValue: { flex: 0.8, textAlign: 'right' },
   providerList: { gap: Spacing.sm },

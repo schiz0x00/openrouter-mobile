@@ -26,6 +26,7 @@ import { Button, IconButton } from '@/components/ui/Button';
 import { Segmented } from '@/components/ui/Controls';
 import { ProgressMeter, SectionHeader } from '@/components/ui/Display';
 import { ToggleRow } from '@/components/ui/ToggleRow';
+import { MANAGEMENT_REQUIRED_STATE } from '@/lib/api/capabilities';
 import { themes } from '@/theme/tokens';
 import {
   expectContrastPair,
@@ -224,13 +225,13 @@ describe('tab screen headings', () => {
   it('Keys carries its title in the regular-key gate state too', async () => {
     const result = await renderScreen(<KeysScreen />, { tier: 'regular' });
     await waitFor(() => expect(findHeading(result, 'API keys')).toBeTruthy());
-    expect(result.getByText('Create a management key')).toBeTruthy();
+    expect(result.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey)).toBeTruthy();
   });
 
   it('Overview carries its title in the disconnected state too', async () => {
     const result = await renderScreen(<OverviewScreen />, { tier: null });
     await waitFor(() => expect(findHeading(result, 'Overview')).toBeTruthy());
-    expect(result.getByText('No API key connected')).toBeTruthy();
+    expect(result.getByText('No account connected')).toBeTruthy();
   });
 
   it('SectionHeader carries the header role', async () => {
@@ -364,7 +365,7 @@ describe('effective touch targets', () => {
 });
 
 describe('ProgressMeter with no cap', () => {
-  it('renders no track and a dash at an unmeasured null cap (never "No limit")', async () => {
+  it('renders no track and a dash at an unmeasured null cap (never "No spend cap")', async () => {
     const result = await renderScreen(
       <ProgressMeter value={null} caption="$0 of a $50 cap" accessibilityLabel="Spend cap" />
     );
@@ -372,14 +373,16 @@ describe('ProgressMeter with no cap', () => {
     expect(result.queryByRole('progressbar')).toBeNull();
     expect(result.getByText('—')).toBeTruthy();
     expect(result.queryByText('No limit')).toBeNull();
+    expect(result.queryByText('No spend cap')).toBeNull();
     expect(result.getByLabelText('Spend cap: unavailable')).toBeTruthy();
   });
 
-  it('renders "No limit" only when noLimit asserts there is no cap', async () => {
+  it('renders "No spend cap" only when noLimit asserts there is no cap', async () => {
     const result = await renderScreen(<ProgressMeter value={null} caption="Spend cap" noLimit />);
     expect(result.queryByTestId('progress-track')).toBeNull();
-    expect(result.getByText('No limit')).toBeTruthy();
-    expect(result.getByLabelText('Spend cap: No limit')).toBeTruthy();
+    expect(result.getByText('No spend cap')).toBeTruthy();
+    expect(result.queryByText('No limit')).toBeNull();
+    expect(result.getByLabelText('Spend cap: No spend cap')).toBeTruthy();
   });
 });
 

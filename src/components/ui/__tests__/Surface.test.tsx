@@ -125,6 +125,55 @@ describe('Surface borders', () => {
   });
 });
 
+describe('Surface elevation', () => {
+  const eitherElevation = (pick: (theme: Theme) => number): number[] => [
+    pick(themes.light),
+    pick(themes.dark),
+  ];
+
+  it('spreads the card elevation on base surfaces', async () => {
+    // Light cards are white on a near-white ground (1.02:1): without the
+    // card shadow a base surface separated by its hairline alone. Dark
+    // elevation is all zeros, so either theme's card values pin the mapping.
+    const style = await surfaceStyle(
+      <Surface level="base" testID="surface">
+        <RNText>Content</RNText>
+      </Surface>
+    );
+    expect(eitherElevation((theme) => theme.elevation.card.shadowRadius)).toContain(
+      style.shadowRadius
+    );
+    expect(eitherElevation((theme) => theme.elevation.card.elevation)).toContain(style.elevation);
+  });
+
+  it('spreads the elevated elevation on elevated surfaces', async () => {
+    const style = await surfaceStyle(
+      <Surface level="elevated" testID="surface">
+        <RNText>Content</RNText>
+      </Surface>
+    );
+    expect(eitherElevation((theme) => theme.elevation.elevated.shadowRadius)).toContain(
+      style.shadowRadius
+    );
+    expect(eitherElevation((theme) => theme.elevation.elevated.elevation)).toContain(
+      style.elevation
+    );
+  });
+
+  it.each<SurfaceLevel>(['sunken', 'plain'])(
+    'carries no elevation on %s surfaces',
+    async (level) => {
+      const style = await surfaceStyle(
+        <Surface level={level} testID="surface">
+          <RNText>Content</RNText>
+        </Surface>
+      );
+      expect(style.shadowRadius).toBeUndefined();
+      expect(style.elevation).toBeUndefined();
+    }
+  );
+});
+
 describe('Surface radius and padding', () => {
   it('defaults the radius to the md token', async () => {
     const style = await surfaceStyle(

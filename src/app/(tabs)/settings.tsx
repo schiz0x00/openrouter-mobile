@@ -25,11 +25,11 @@
  * essays around them instead of blending into one grey wall.
  */
 
-import { openExternal } from '../../lib/external';
+import { openExternalOrSay } from '../../lib/external';
 import { useQueryClient } from '@tanstack/react-query';
 import Constants from 'expo-constants';
 import { router } from 'expo-router';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { Platform, View } from 'react-native';
 
 import {
@@ -38,6 +38,7 @@ import {
   Disclosure,
   ErrorState,
   ListRow,
+  NO_KEY_HEADLINES,
   NoKeyState,
   Notice,
   RowDivider,
@@ -54,19 +55,23 @@ import {
   Text,
   ToggleRow,
   type TextTone,
+  announce,
+  InlineLink,
 } from '../../components/ui';
+import { settleOrPaused } from '../../hooks/queries';
+import { isPublicQueryKey } from '../../lib/storage/queryCache';
 import { Icon } from '../../components/ui/Icon';
 import {
   CREDITS_URL,
   KEYS_URL,
   MANAGEMENT_KEYS_URL,
+  MANAGEMENT_REQUIRED_STATE,
   NOTIFICATIONS_URL,
   PRIVACY_SETTINGS_URL,
   can,
   type Capability,
 } from '../../lib/api/capabilities';
 import { ATTRIBUTION_HEADERS } from '../../lib/api/client';
-import { ApiError } from '../../lib/api/errors';
 import { formatLastUpdated } from '../../lib/format/dates';
 import {
   AFFILIATION_NOTICE,
@@ -88,6 +93,10 @@ import {
 } from '../../theme/ThemeProvider';
 
 const APP_VERSION = Constants.expoConfig?.version ?? 'unknown';
+
+/** Hoisted: recomputing these on every root render was pure waste. */
+const ATTRIBUTION_ENTRIES = Object.entries(ATTRIBUTION_HEADERS);
+const DATA_SUMMARY_LINES = DATA_SUMMARY.split('\n');
 
 const THEME_OPTIONS: readonly { value: ThemePreference; label: string }[] = [
   { value: 'system', label: 'System' },
@@ -144,6 +153,10 @@ const CAPABILITY_ROWS: readonly { capability: Capability; label: string }[] = [
   { capability: 'activity.rollup', label: '30-day activity rollup' },
   { capability: 'analytics.query', label: 'Spend, per model, per key' },
   { capability: 'keys.manage', label: 'Create and delete keys' },
+  { capability: 'byok.manage', label: 'BYOK provider credentials' },
+  { capability: 'workspaces', label: 'Workspaces and budgets' },
+  { capability: 'organization.members', label: 'Organization members' },
+  { capability: 'guardrails.manage', label: 'Guardrails' },
 ];
 
 /** Short nouns for the one-line "not with this key" summary. */
@@ -153,6 +166,10 @@ const CAPABILITY_SHORT: Partial<Record<Capability, string>> = {
   'analytics.query': 'analytics',
   'keys.manage': 'key management',
   'completions.send': 'inference',
+  'byok.manage': 'BYOK credentials',
+  workspaces: 'workspaces',
+  'organization.members': 'organization members',
+  'guardrails.manage': 'guardrails',
 };
 
 /**
@@ -161,18 +178,6 @@ const CAPABILITY_SHORT: Partial<Record<Capability, string>> = {
  * prefixes, so the credential-scoped `['models','user',…]` entry (which the
  * app does not currently read) is NOT spared by a blanket `models` prefix.
  */
-function isPublicQueryKey(key: readonly unknown[]): boolean {
-  if (key[0] === 'models' && key[1] === 'public') return true;
-  if (key[0] === 'providers' && key[1] === 'icons') return true;
-  if (key[0] === 'model') return true;
-  return false;
-}
-
-const DISCONNECTED_ERROR = new ApiError({
-  kind: 'unauthorized',
-  message: 'OpenRouter no longer accepts the stored key.',
-  remedy: 'Connect a key again to load your account.',
-});
 
 export default function SettingsScreen() {
   const theme = useTheme();
@@ -180,7 +185,12 @@ export default function SettingsScreen() {
   // The preference genuinely applies: ThemeProvider persists it and resolves
   // every palette from it, so the Segmented stays a real control — with a
   // caption that says it applies now, instead of undercutting itself.
-  const [hiddenFromMarketplace, setHiddenFromMarketplace] = useAppVisibility();
+  const [
+    hiddenFromMarketplace,
+    setHiddenFromMarketplace,
+    visibilityHydrated,
+    visibilitySaveFailed,
+  ] = useAppVisibility();
   const queryClient = useQueryClient();
 
   const status = useCredentialStore((s) => s.status);
@@ -206,6 +216,14 @@ export default function SettingsScreen() {
   const canManageGuardrails = useCan('guardrails.manage');
   const [deleting, setDeleting] = useState(false);
   const [deleteResult, setDeleteResult] = useState<ClearAllResult | null>(null);
+  const prevProfileRef = React.useRef<typeof profile>(null);
+  React.useEffect(() => {
+    if (prevProfileRef.current === null && profile !== null) {
+      setDataNote(null);
+      setDeleteResult(null);
+    }
+    prevProfileRef.current = profile;
+  }, [profile]);
 
   const tier: CredentialTier | null = profile?.tier ?? null;
   const checking = status === 'checking';
@@ -246,29 +264,61 @@ export default function SettingsScreen() {
    * The identity card's Re-verify is a different, narrower action (check the
    * stored key only) and says so in its hint and caption.
    */
+  const refreshInFlightRef = React.useRef(false);
   const refresh = useCallback(async () => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     setDataNote(null);
     setBulkRefreshing(true);
+    let outcome: string = 'skipped';
     try {
-      await queryClient.invalidateQueries({
-        predicate: (q) => !isPublicQueryKey(q.queryKey),
-      });
-      await verify();
+      outcome = await verify();
+      // Only refetch account data when the probe did not fail; invalidating
+      // after a rejected key is wasted work. A skipped probe (already
+      // checking) still refreshes the data it can.
+      if (outcome !== 'failed') {
+        await settleOrPaused(queryClient, [
+          queryClient.invalidateQueries({
+            predicate: (q) =>
+              !isPublicQueryKey(q.queryKey) &&
+              !(q.queryKey[0] === 'key' && q.queryKey[1] === 'info'),
+          }),
+        ]);
+      }
     } finally {
+      refreshInFlightRef.current = false;
       setBulkRefreshing(false);
       const after = useCredentialStore.getState();
+      let note: { text: string; tone: TextTone };
       if (after.status === 'disconnected') {
-        setDataNote({
-          text: 'No key connected, so there is nothing to refresh.',
+        note = { text: 'No account connected, so there is nothing to refresh.', tone: 'tertiary' };
+      } else if (outcome === 'failed' || after.error) {
+        note = {
+          text: after.error?.message ?? 'Credential re-verification failed.',
+          tone: 'danger',
+        };
+      } else if (outcome === 'skipped') {
+        note = {
+          text: 'Credential check was already in progress — account data refreshed.',
           tone: 'tertiary',
-        });
+        };
       } else {
-        setDataNote(
-          after.error
-            ? { text: after.error.message, tone: 'danger' }
-            : { text: 'Credential re-verified and cached data invalidated.', tone: 'success' }
-        );
+        const partial = queryClient
+          .getQueryCache()
+          .getAll()
+          .some((q) => !isPublicQueryKey(q.queryKey) && q.state.status === 'error');
+        note = partial
+          ? {
+              text: 'Credential re-verified, but some data could not be refreshed.',
+              tone: 'warning',
+            }
+          : {
+              text: 'Credential re-verified and account data refreshed; public catalog kept.',
+              tone: 'success',
+            };
       }
+      setDataNote(note);
+      announce(note.text);
     }
   }, [queryClient, verify]);
 
@@ -276,14 +326,20 @@ export default function SettingsScreen() {
     setDisconnecting(true);
     try {
       await disconnect();
-      void queryClient.clear();
+      const after = useCredentialStore.getState();
+      if (after.error) {
+        announce(after.error.message);
+        void haptics.warning();
+        return;
+      }
+      setHiddenFromMarketplace(false);
       void haptics.warning();
       setConfirmingDisconnect(false);
       router.replace('/connect');
     } finally {
       setDisconnecting(false);
     }
-  }, [disconnect, queryClient]);
+  }, [disconnect, setHiddenFromMarketplace]);
 
   /**
    * The compliance wipe. Three surfaces, one action, and no silent partial
@@ -325,40 +381,60 @@ export default function SettingsScreen() {
       setConfirmingDelete(false);
       if (result.ok) {
         void haptics.success();
+        announce(`Deleted. ${describeWipe(result)} ${NO_KEY_HEADLINES.disconnected}.`);
       } else {
         void haptics.warning();
+        announce(
+          'Could not delete everything. ' +
+            (result.keychainCleared
+              ? 'The API key has been removed from this device.'
+              : 'The key may still be on this device.') +
+            ' ' +
+            (result.errors[0] ?? '')
+        );
       }
     } finally {
       setDeleting(false);
     }
   }, [queryClient, setPreference, setHiddenFromMarketplace]);
 
-  const showOrganization = status !== 'disconnected' && status !== 'invalid';
+  const showOrganization = profile !== null;
 
   // Capability summary for the connected tier: what this app surfaces, as
   // quiet check rows, and what this key cannot do in one line. `completions`
   // is excluded from the granted list on purpose (see CAPABILITY_ROWS above);
   // for a Management key it appears in the not-available line instead.
-  const grantedCapabilities = tier
-    ? CAPABILITY_ROWS.filter(
-        (row) => can(tier, row.capability) && row.capability !== 'completions.send'
-      )
-    : [];
-  const lockedShort = tier
-    ? CAPABILITY_ROWS.filter((row) => !can(tier, row.capability))
-        .map((row) => CAPABILITY_SHORT[row.capability] ?? row.label.toLowerCase())
-        .filter(Boolean)
-    : [];
+  const grantedCapabilities = useMemo(
+    () =>
+      tier
+        ? CAPABILITY_ROWS.filter(
+            (row) => can(tier, row.capability) && row.capability !== 'completions.send'
+          )
+        : [],
+    [tier]
+  );
+  const lockedShort = useMemo(
+    () =>
+      tier
+        ? CAPABILITY_ROWS.filter((row) => !can(tier, row.capability))
+            .map((row) => CAPABILITY_SHORT[row.capability] ?? row.label.toLowerCase())
+            .filter(Boolean)
+        : [],
+    [tier]
+  );
 
   if (!warm) {
     return (
       <Screen testID="settings">
         <ScreenTitle title="Settings" />
         <Surface padding={theme.spacing.lg}>
-          <SkeletonPulse>
-            <Skeleton width={180} height={15} />
-            <Skeleton width="70%" height={11} style={{ marginTop: theme.spacing.md }} />
-            <Skeleton width="55%" height={11} style={{ marginTop: theme.spacing.sm }} />
+          <SkeletonPulse style={{ gap: theme.spacing.md }}>
+            <Skeleton width={180} height={18} />
+            <Skeleton width="70%" height={18} />
+            <Skeleton width="55%" height={13} />
+            <Skeleton width="100%" height={44} />
+            <Skeleton width="80%" height={13} />
+            <Skeleton width="100%" height={120} />
           </SkeletonPulse>
         </Surface>
       </Screen>
@@ -369,9 +445,7 @@ export default function SettingsScreen() {
     <Screen
       testID="settings"
       refreshTitle={formatLastUpdated(lastVerifiedAt)}
-      onRefresh={() => {
-        void refresh();
-      }}
+      onRefresh={profile || status === 'checking' ? () => void refresh() : undefined}
       refreshing={refreshing}
     >
       <ScreenTitle title="Settings" />
@@ -380,9 +454,12 @@ export default function SettingsScreen() {
       <Section gap={theme.spacing.md}>
         <SectionHeader title="ACCOUNT" />
 
+        {status === 'disconnected' && hydrated && storeError ? (
+          <ErrorState error={storeError} compact onRetry={() => void verify()} />
+        ) : null}
         {status === 'disconnected' && hydrated ? (
           <NoKeyState
-            headline="No key connected"
+            headline={NO_KEY_HEADLINES.disconnected}
             copy="Paste an OpenRouter API key to see usage, and — with a Management key — your balance, activity and analytics."
             primaryAction={
               <Button
@@ -398,27 +475,39 @@ export default function SettingsScreen() {
         ) : null}
 
         {status === 'invalid' ? (
-          <View style={{ gap: theme.spacing.md }}>
-            <ErrorState error={storeError ?? DISCONNECTED_ERROR} compact />
-            <Button
-              label="Connect a different key"
-              onPress={() => {
-                router.push('/connect');
-              }}
-              block
-              accessibilityHint="Opens the connect screen"
-            />
-          </View>
+          <NoKeyState
+            headline={NO_KEY_HEADLINES.invalid}
+            copy="OpenRouter did not accept the stored key. Connect a different key to continue."
+            primaryAction={
+              <Button
+                label="Connect a key"
+                block
+                onPress={() => router.push('/connect')}
+                accessibilityHint="Opens the connect screen"
+              />
+            }
+          />
         ) : null}
 
         {((status === 'checking' && !profile) || !hydrated) && !storeError ? (
-          <Surface padding={theme.spacing.lg}>
-            <SkeletonPulse>
-              <Skeleton width={180} height={15} />
-              <Skeleton width="70%" height={11} style={{ marginTop: theme.spacing.md }} />
-              <Skeleton width="55%" height={11} style={{ marginTop: theme.spacing.sm }} />
-            </SkeletonPulse>
-          </Surface>
+          <>
+            <Surface padding={theme.spacing.lg}>
+              <SkeletonPulse style={{ gap: theme.spacing.md }}>
+                <Skeleton width={180} height={18} />
+                <Skeleton width="70%" height={13} />
+                <Skeleton width="55%" height={13} />
+                <Skeleton width="100%" height={13} />
+                <Skeleton width={140} height={44} />
+              </SkeletonPulse>
+            </Surface>
+            <Surface padding={theme.spacing.lg}>
+              <SkeletonPulse style={{ gap: theme.spacing.sm }}>
+                <Skeleton width="85%" height={13} />
+                <Skeleton width="70%" height={13} />
+                <Skeleton width="60%" height={13} />
+              </SkeletonPulse>
+            </Surface>
+          </>
         ) : null}
 
         {status === 'checking' && !profile && storeError ? (
@@ -433,11 +522,7 @@ export default function SettingsScreen() {
                   inline-start side, so a physical left margin would leave
                   the icon touching the label with stray space trailing. */}
               <View style={{ flex: 1, marginStart: theme.spacing.md, minWidth: 0 }}>
-                <Text
-                  variant="mono"
-                  numberOfLines={1}
-                  accessibilityLabel={`Key label ${profile.label}`}
-                >
+                <Text variant="mono" accessibilityLabel={`Key label ${profile.label}`}>
                   {profile.label}
                 </Text>
                 <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xxs }}>
@@ -448,7 +533,7 @@ export default function SettingsScreen() {
                   the neutral management tone, never warning amber. Amber is
                   reserved for states that need action. */}
               <Chip
-                label={profile.tier === 'management' ? 'MANAGEMENT' : 'REGULAR'}
+                label={profile.tier === 'management' ? 'Management' : 'Regular'}
                 tone={profile.tier === 'management' ? 'management' : 'neutral'}
               />
             </View>
@@ -461,7 +546,17 @@ export default function SettingsScreen() {
               }}
             />
 
-            <Text variant="bodyStrong">{TIER_COPY[profile.tier].title}</Text>
+            {storeError ? (
+              <View style={{ marginTop: theme.spacing.md }}>
+                <Text variant="caption" tone="danger">
+                  {storeError.message}
+                </Text>
+                <InlineLink label="Retry" onPress={() => void verify()} />
+              </View>
+            ) : null}
+            <Text variant="bodyStrong" style={{ marginTop: theme.spacing.sm }}>
+              {TIER_COPY[profile.tier].title}
+            </Text>
             {/* Secondary, not tertiary: for a Management key the unlocks line
                 carries the screen's riskiest fact — it can delete every key —
                 and tertiary caption was burying it at reading-floor contrast. */}
@@ -482,7 +577,7 @@ export default function SettingsScreen() {
               }}
               loading={verifying}
               disabled={verifying}
-              style={{ alignSelf: 'flex-start', marginTop: theme.spacing.lg }}
+              style={{ alignSelf: 'flex-start', marginTop: theme.spacing.lg, minWidth: 148 }}
               accessibilityHint="Checks the stored key only — pull to refresh all data"
             />
             <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xs }}>
@@ -506,7 +601,7 @@ export default function SettingsScreen() {
                   body="Requires a Management key — account-admin access that can delete every key."
                 />
                 <Button
-                  label="Paste a Management key"
+                  label={MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey}
                   variant="secondary"
                   onPress={() => {
                     router.push({ pathname: '/connect', params: { intent: 'management' } });
@@ -515,14 +610,20 @@ export default function SettingsScreen() {
                   style={{ alignSelf: 'flex-start' }}
                 />
                 <Button
-                  label="Create a Management key"
+                  label={MANAGEMENT_REQUIRED_STATE.actions.createManagementKey}
                   variant="secondary"
-                  onPress={() => openExternal(MANAGEMENT_KEYS_URL)}
+                  onPress={() => {
+                    void openExternalOrSay(
+                      MANAGEMENT_KEYS_URL,
+                      announce,
+                      'openrouter.ai/settings/management-keys'
+                    );
+                  }}
                   leading={<Icon name="external" size={14} />}
                   accessibilityHint="Opens openrouter.ai in your browser to create a new Management key"
                   style={{ alignSelf: 'flex-start' }}
                 />
-                <Disclosure>
+                <Disclosure title="Why a Management key is powerful">
                   <Text variant="caption" tone="tertiary">
                     It is account-admin access — it can create, edit and delete every key on the
                     account, including the one that would let you recover it — so create it with an
@@ -539,28 +640,10 @@ export default function SettingsScreen() {
         {tier ? (
           <Surface padding={theme.spacing.lg}>
             {grantedCapabilities.map((row) => (
-              <View
-                key={row.capability}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: theme.spacing.sm,
-                  paddingVertical: theme.spacing.xxs,
-                }}
-              >
-                <Icon name="check" size={16} tone="tertiary" />
-                <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
-                  {row.label}
-                </Text>
-              </View>
+              <CapabilityRow key={row.capability} label={row.label} />
             ))}
             {lockedShort.length > 0 ? (
-              <Text
-                variant="caption"
-                tone="tertiary"
-                numberOfLines={2}
-                style={{ marginTop: theme.spacing.sm }}
-              >
+              <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
                 {`Not with this key: ${lockedShort.join(', ')}.`}
               </Text>
             ) : null}
@@ -582,7 +665,11 @@ export default function SettingsScreen() {
               navigates={canManageWorkspaces}
               disabled={!canManageWorkspaces}
               onPress={() => router.push('/workspaces')}
-              accessibilityHint="Opens the workspaces screen, where you can read and set a per-workspace spending cap"
+              accessibilityHint={
+                canManageWorkspaces
+                  ? 'Opens the workspaces screen, where you can read and set a per-workspace spending cap'
+                  : 'Requires a Management key'
+              }
             />
             <ListRow
               title="Bring-your-own-key"
@@ -590,7 +677,11 @@ export default function SettingsScreen() {
               navigates={canManageByok}
               disabled={!canManageByok}
               onPress={() => router.push('/byok')}
-              accessibilityHint="Opens the bring-your-own-key screen, where you can add and remove provider credentials"
+              accessibilityHint={
+                canManageByok
+                  ? 'Opens the bring-your-own-key screen, where you can add and remove provider credentials'
+                  : 'Requires a Management key'
+              }
             />
             <ListRow
               title="Organization members"
@@ -598,7 +689,11 @@ export default function SettingsScreen() {
               navigates={canReadMembers}
               disabled={!canReadMembers}
               onPress={() => router.push('/members')}
-              accessibilityHint="Opens the list of members on the organization that owns this key"
+              accessibilityHint={
+                canReadMembers
+                  ? 'Opens the list of members on the organization that owns this key'
+                  : 'Requires a Management key'
+              }
             />
             <ListRow
               title="Guardrails"
@@ -606,7 +701,11 @@ export default function SettingsScreen() {
               navigates={canManageGuardrails}
               disabled={!canManageGuardrails}
               onPress={() => router.push('/guardrails')}
-              accessibilityHint="Opens the guardrail policies, which are the only controls that can refuse a request rather than charge for it"
+              accessibilityHint={
+                canManageGuardrails
+                  ? 'Opens the guardrail policies, which are the only controls that can refuse a request rather than charge for it'
+                  : 'Requires a Management key'
+              }
             />
           </RowGroup>
         </Section>
@@ -657,21 +756,17 @@ export default function SettingsScreen() {
       <Section gap={theme.spacing.md}>
         <SectionHeader title="ATTRIBUTION" />
         <Surface padding={theme.spacing.lg}>
-          <Text variant="body">Sent with every request</Text>
+          <Text variant="body">Sent with account requests</Text>
+          <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xxs }}>
+            The connect check and logo loads send neither header.
+          </Text>
 
           <View style={{ marginTop: theme.spacing.md }}>
-            {Object.entries(ATTRIBUTION_HEADERS).map(([header, value], index) => (
+            {ATTRIBUTION_ENTRIES.map(([header, value], index) => (
               <React.Fragment key={header}>
                 {index > 0 ? <RowDivider inset={0} /> : null}
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: theme.spacing.md,
-                    paddingVertical: theme.spacing.sm,
-                  }}
-                >
-                  <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
+                <View style={{ paddingVertical: theme.spacing.sm, gap: theme.spacing.xxs }}>
+                  <Text variant="caption" tone="secondary">
                     {header}
                   </Text>
                   <Text variant="mono" tone="primary">
@@ -681,22 +776,15 @@ export default function SettingsScreen() {
               </React.Fragment>
             ))}
             <RowDivider inset={0} />
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: theme.spacing.md,
-                paddingVertical: theme.spacing.sm,
-              }}
-            >
-              <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
+            <View style={{ paddingVertical: theme.spacing.sm, gap: theme.spacing.xxs }}>
+              <Text variant="caption" tone="secondary">
                 X-OpenRouter-App-Visibility
               </Text>
               {/* 'not sent' is a real value here, so it gets the same mono
                   treatment as an actual header value instead of masquerading
                   as a caption. */}
               <Text variant="mono" tone="primary">
-                {hiddenFromMarketplace ? 'hidden' : 'not sent'}
+                {!visibilityHydrated ? 'unknown' : hiddenFromMarketplace ? 'hidden' : 'not sent'}
               </Text>
             </View>
           </View>
@@ -716,12 +804,25 @@ export default function SettingsScreen() {
 
           <ToggleRow
             label="Create new apps unlisted"
-            detail="Read only when a new app is created."
+            detail={
+              visibilityHydrated
+                ? 'Read only when a new app is created.'
+                : 'Unknown — still reading your saved choice.'
+            }
             value={hiddenFromMarketplace}
+            disabled={!visibilityHydrated}
             onToggle={setHiddenFromMarketplace}
             inset
           />
-          <Disclosure style={{ marginTop: theme.spacing.xs }}>
+          {visibilitySaveFailed ? (
+            <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.xs }}>
+              Could not save this choice; it may revert next launch.
+            </Text>
+          ) : null}
+          <Disclosure
+            title="When the visibility header applies"
+            style={{ marginTop: theme.spacing.xs }}
+          >
             <Text variant="caption" tone="tertiary">
               Sends X-OpenRouter-App-Visibility: hidden, which OpenRouter reads only on the request
               that creates a brand-new app. It cannot un-hide an app that already exists — your app
@@ -765,10 +866,19 @@ export default function SettingsScreen() {
             disabled={!profile}
             block
             style={{ marginTop: theme.spacing.md }}
-            accessibilityHint="Re-verifies the key and refetches every screen's data"
+            accessibilityHint={
+              profile
+                ? 'Re-verifies the key and refetches account data; the public catalog is kept'
+                : 'Connect a key first'
+            }
           />
           {dataNote ? (
-            <Text variant="caption" tone={dataNote.tone} style={{ marginTop: theme.spacing.sm }}>
+            <Text
+              variant="caption"
+              tone={dataNote.tone}
+              accessibilityRole="alert"
+              style={{ marginTop: theme.spacing.sm }}
+            >
               {dataNote.text}
             </Text>
           ) : (
@@ -784,7 +894,10 @@ export default function SettingsScreen() {
             Prompts go to OpenRouter and your provider. Content is kept only if I/O Logging was on —
             off by default.
           </Text>
-          <Disclosure style={{ marginTop: theme.spacing.xs }}>
+          <Disclosure
+            title="What OpenRouter keeps, in full"
+            style={{ marginTop: theme.spacing.xs }}
+          >
             <Text variant="caption" tone="tertiary">
               Prompts and responses go to OpenRouter and to the model provider your request is
               routed to. OpenRouter keeps their content only when Input &amp; Output Logging was on
@@ -815,7 +928,11 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                openExternal(PRIVACY_SETTINGS_URL);
+                void openExternalOrSay(
+                  PRIVACY_SETTINGS_URL,
+                  announce,
+                  'openrouter.ai/settings/privacy'
+                );
               }}
               accessibilityHint="Opens openrouter.ai in your browser, where logging and privacy are managed"
             />
@@ -825,7 +942,11 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                openExternal(NOTIFICATIONS_URL);
+                void openExternalOrSay(
+                  NOTIFICATIONS_URL,
+                  announce,
+                  'openrouter.ai/settings/notifications'
+                );
               }}
               accessibilityHint="Opens openrouter.ai in your browser, where credit and key alerts are configured"
             />
@@ -835,7 +956,7 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                openExternal(CREDITS_URL);
+                void openExternalOrSay(CREDITS_URL, announce, 'openrouter.ai/settings/credits');
               }}
               accessibilityHint="Opens openrouter.ai in your browser; this app has no purchase flow"
             />
@@ -853,12 +974,17 @@ export default function SettingsScreen() {
         <RowGroup>
           <ListRow
             title="Look up a request"
-            subtitle="By gen-id, plus the 30-day rollup"
-            navigates
+            subtitle="Lookup by gen-id; rollup needs a Management key"
+            navigates={Boolean(tier && can(tier, 'generation.detail'))}
+            disabled={!tier || !can(tier, 'generation.detail')}
             onPress={() => {
               router.push('/activity');
             }}
-            accessibilityHint="Opens the request lookup and the 30-day activity rollup"
+            accessibilityHint={
+              tier && can(tier, 'generation.detail')
+                ? 'Opens the request lookup and the 30-day activity rollup'
+                : 'Connect a key to look up requests'
+            }
           />
         </RowGroup>
         <Text variant="caption" tone="tertiary">
@@ -898,13 +1024,20 @@ export default function SettingsScreen() {
             title="A Management key is account-admin access"
             body="It can create, edit and delete every API key. Treat it like an account password."
           />
-          <Disclosure style={{ marginTop: theme.spacing.md }}>
-            <Text variant="caption" tone="tertiary">
-              Anyone with an unlocked device — or with malware, a jailbreak, or a compromised backup
-              — can read it. The platform keychain raises the bar against casual extraction. It does
-              not create a boundary, and this app is not sandboxed against an attacker who already
-              owns the phone.
-            </Text>
+          <Disclosure title="The full security picture" style={{ marginTop: theme.spacing.md }}>
+            {profile ? (
+              <Text variant="caption" tone="tertiary">
+                Anyone with an unlocked device — or with malware, a jailbreak, or a compromised
+                backup — can read it. The platform keychain raises the bar against casual
+                extraction. It does not create a boundary, and this app is not sandboxed against an
+                attacker who already owns the phone.
+              </Text>
+            ) : (
+              <Text variant="caption" tone="tertiary">
+                Once connected, anyone with an unlocked device could read the stored key. The
+                platform keychain raises the bar against casual extraction.
+              </Text>
+            )}
             <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
               {UNINSTALL_NOTE}
             </Text>
@@ -916,8 +1049,10 @@ export default function SettingsScreen() {
           </Disclosure>
         </Surface>
 
-        <Surface level="sunken" padding={theme.spacing.lg}>
-          <Text variant="bodyStrong">Before you rely on this key</Text>
+        <Surface level="sunken" bordered padding={theme.spacing.lg}>
+          <Text variant="bodyStrong">
+            {profile ? 'Before you rely on this key' : 'Before you rely on a key'}
+          </Text>
           <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
             Keys are unlimited by default and don&apos;t expire. A spend cap limits a leaked
             key&apos;s damage.
@@ -928,7 +1063,7 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                openExternal(KEYS_URL);
+                void openExternalOrSay(KEYS_URL, announce, 'openrouter.ai/settings/keys');
               }}
               accessibilityHint="Opens openrouter.ai in your browser"
             />
@@ -938,7 +1073,11 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                openExternal(MANAGEMENT_KEYS_URL);
+                void openExternalOrSay(
+                  MANAGEMENT_KEYS_URL,
+                  announce,
+                  'openrouter.ai/settings/management-keys'
+                );
               }}
               accessibilityHint="Opens openrouter.ai in your browser"
             />
@@ -1011,7 +1150,7 @@ export default function SettingsScreen() {
               ? 'Your account and the key itself stay at OpenRouter until you revoke the key there.'
               : 'Your account stays at OpenRouter; delete-all here only removes what this device stored.'}
           </Text>
-          <Disclosure style={{ marginTop: theme.spacing.xs }}>
+          <Disclosure title="What delete-all cannot delete" style={{ marginTop: theme.spacing.xs }}>
             <Text variant="caption" tone="tertiary">
               Your OpenRouter account, and the API key itself. The key stays on your account and
               stays usable by anything else holding it until you delete it at openrouter.ai. This
@@ -1024,7 +1163,7 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                openExternal(KEYS_URL);
+                void openExternalOrSay(KEYS_URL, announce, 'openrouter.ai/settings/keys');
               }}
               accessibilityHint="Opens openrouter.ai in your browser so you can delete the key"
             />
@@ -1036,15 +1175,31 @@ export default function SettingsScreen() {
               padding={theme.spacing.md}
               style={{ marginTop: theme.spacing.md }}
             >
-              <Text variant="caption" tone={deleteResult.ok ? 'success' : 'danger'}>
+              <Text
+                variant="caption"
+                tone={deleteResult.ok ? 'success' : 'danger'}
+                accessibilityRole="alert"
+              >
                 {deleteResult.ok
-                  ? `Deleted. ${describeWipe(deleteResult)} No key is connected.`
+                  ? `Deleted. ${describeWipe(deleteResult)} ${NO_KEY_HEADLINES.disconnected}.`
                   : `Could not delete everything. ${
                       deleteResult.keychainCleared
-                        ? 'The API key has been removed from this device and no key is connected.'
+                        ? 'The API key has been removed from this device and no account is connected.'
                         : 'The key may still be on this device.'
-                    } ${deleteResult.errors.join(' ')}`}
+                    }`}
               </Text>
+              {deleteResult.ok
+                ? null
+                : deleteResult.errors.map((error, index) => (
+                    <Text
+                      key={`${index}-${error}`}
+                      variant="caption"
+                      tone="danger"
+                      style={{ marginTop: theme.spacing.xs }}
+                    >
+                      {error}
+                    </Text>
+                  ))}
             </Surface>
           ) : null}
 
@@ -1087,7 +1242,7 @@ export default function SettingsScreen() {
           <Text variant="caption" tone="secondary">
             An independent client — not affiliated with or endorsed by OpenRouter.
           </Text>
-          <Disclosure style={{ marginTop: theme.spacing.xs }}>
+          <Disclosure title="Relationship with OpenRouter" style={{ marginTop: theme.spacing.xs }}>
             <Text variant="caption" tone="tertiary">
               {AFFILIATION_NOTICE}
             </Text>
@@ -1108,7 +1263,11 @@ export default function SettingsScreen() {
                 external
                 inset
                 onPress={() => {
-                  openExternal(PRIVACY_POLICY_URL);
+                  void openExternalOrSay(
+                    PRIVACY_POLICY_URL,
+                    announce,
+                    PRIVACY_POLICY_URL.replace('https://', '')
+                  );
                 }}
                 accessibilityHint="Opens the full privacy policy in your browser"
               />
@@ -1118,7 +1277,11 @@ export default function SettingsScreen() {
                 external
                 inset
                 onPress={() => {
-                  openExternal(TERMS_OF_SERVICE_URL);
+                  void openExternalOrSay(
+                    TERMS_OF_SERVICE_URL,
+                    announce,
+                    TERMS_OF_SERVICE_URL.replace('https://', '')
+                  );
                 }}
                 accessibilityHint="Opens the full terms of service in your browser"
               />
@@ -1126,6 +1289,15 @@ export default function SettingsScreen() {
           ) : (
             <>
               <ListRow
+                trailing={
+                  <View
+                    style={{
+                      transform: [{ rotate: showLegalDetail ? '90deg' : '0deg' }],
+                    }}
+                  >
+                    <Icon name="chevron" size={16} tone="tertiary" />
+                  </View>
+                }
                 title="Privacy & terms — shown in app"
                 subtitle="What this app stores and where"
                 expanded={showLegalDetail}
@@ -1136,7 +1308,7 @@ export default function SettingsScreen() {
               {showLegalDetail ? (
                 <View style={{ marginTop: theme.spacing.md }}>
                   <Text variant="bodyStrong">What this app stores</Text>
-                  {DATA_SUMMARY.split('\n').map((line, i) => (
+                  {DATA_SUMMARY_LINES.map((line, i) => (
                     <View
                       key={i}
                       style={{
@@ -1155,11 +1327,12 @@ export default function SettingsScreen() {
                   ))}
                   <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
                     OpenRouter&apos;s own terms and privacy policy govern your account, your usage
-                    and your billing. This app reads your balance, usage and activity, and — with a
-                    Management key — can also create, edit and delete API keys, add, disable and
-                    delete bring-your-own-key provider credentials, create, edit and delete
-                    guardrails, and set or clear a workspace spending cap. It never writes to your
-                    usage, your balance or your activity.
+                    and your billing.{' '}
+                    {tier === 'management'
+                      ? 'This app reads your balance, usage and activity, and can also create, edit and delete API keys, add, disable and delete bring-your-own-key provider credentials, create, edit and delete guardrails, and set or clear a workspace spending cap. It never writes to your usage, your balance or your activity.'
+                      : tier === 'regular'
+                        ? 'This app reads only your own key usage and limits, the public catalog, and generations you look up by id. It cannot read your balance or change account settings.'
+                        : 'With a Management key, this app can read your balance, usage and activity and manage keys; with a regular key it reads only that key’s usage and limits.'}
                   </Text>
                 </View>
               ) : null}
@@ -1215,7 +1388,7 @@ export default function SettingsScreen() {
             />
             <FactList
               ok={false}
-              text="Analytics and the activity rollup cover completed UTC days. Today is never included, so the newest bucket is always yesterday."
+              text="The activity rollup and 7/30-day analytics cover completed UTC days and end yesterday. Last 24 hours and 90 days are rolling windows ending now, so today can appear there."
             />
             <FactList
               ok
@@ -1226,8 +1399,9 @@ export default function SettingsScreen() {
           <Button
             label="Open openrouter.ai"
             variant="secondary"
+            leading={<Icon name="external" size={14} />}
             onPress={() => {
-              openExternal('https://openrouter.ai');
+              void openExternalOrSay('https://openrouter.ai', announce, 'openrouter.ai');
             }}
             block
             style={{ marginTop: theme.spacing.lg }}
@@ -1285,18 +1459,34 @@ export default function SettingsScreen() {
         title="Delete all local data on this device?"
       >
         <Text variant="caption" tone="secondary">
-          This cannot be undone. You will need to paste a key again to reconnect.
+          {profile
+            ? 'This cannot be undone. You will need to paste a key again to reconnect.'
+            : 'This cannot be undone. Saved settings and cached data will be removed from this device.'}
         </Text>
         <Text variant="captionStrong">This removes</Text>
         <View>
           <FactList
             ok
-            text="The API key from this device's keychain — the only copy this app holds."
+            text={
+              profile
+                ? 'The API key stored on this device — the only copy this app holds.'
+                : 'Any stored key on this device.'
+            }
+          />
+          <FactList
+            ok
+            text="Copies of the key on the clipboard, catalog and logo caches, and your marketplace-visibility choice."
           />
           <FactList ok text="The saved key label, key type and account id from app storage." />
           <FactList
             ok
-            text="Every cached response in memory: your balance, the 30-day activity rollup, analytics, and the list of keys on the account."
+            text={
+              profile?.tier === 'management'
+                ? "Every cached response in memory: your balance, the 30-day activity rollup, analytics, the list of keys on the account, the organization member list (other people's email addresses), and the workspace list."
+                : profile
+                  ? 'Every cached response in memory for this key: its usage, limits and analytics.'
+                  : 'Any cached responses in memory for the stored key.'
+            }
           />
           <FactList ok text="Your theme preference, which resets to System." />
           <FactList
@@ -1342,14 +1532,19 @@ function describeWipe(result: ClearAllResult): string {
   // false there.
   const stored = result.storageKeysRemoved.length;
   const parts = [
-    `The key and ${stored} stored app ${stored === 1 ? 'setting' : 'settings'} removed`,
+    `The key and ${stored} stored app data removed`,
     `${result.queriesDiscarded} cached ${
       result.queriesDiscarded === 1 ? 'response' : 'responses'
     } cleared from memory`,
   ];
   if (result.mutationsDiscarded > 0) {
-    parts.push(`${result.mutationsDiscarded} pending request discarded`);
+    parts.push(
+      `${result.mutationsDiscarded} cached change${result.mutationsDiscarded === 1 ? '' : 's'} discarded`
+    );
   }
+  parts.push(
+    'plus any clipboard copy of the key, the cached public catalog and cached logos cleared'
+  );
   return `${parts.join('. ')}.`;
 }
 
@@ -1359,7 +1554,26 @@ function describeWipe(result: ClearAllResult): string {
  * honest answer there is "memory only". One visible line; the full posture
  * sits behind the disclosure under it.
  */
-function StorageFacts() {
+const CapabilityRow = React.memo(function CapabilityRow({ label }: { label: string }) {
+  const theme = useTheme();
+  return (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: theme.spacing.sm,
+        paddingVertical: theme.spacing.xxs,
+      }}
+    >
+      <Icon name="check" size={16} tone="tertiary" />
+      <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
+        {label}
+      </Text>
+    </View>
+  );
+});
+
+const StorageFacts = React.memo(function StorageFacts() {
   const theme = useTheme();
   const ephemeral = isEphemeralStorage();
   const storeName = Platform.select({
@@ -1387,10 +1601,12 @@ function StorageFacts() {
       </Disclosure>
     </>
   );
-}
+});
 
 const UNINSTALL_NOTE_SHORT =
-  "Deleting the app doesn't reliably remove the key. Revoke it on openrouter.ai to be certain.";
+  Platform.OS === 'android'
+    ? 'Uninstalling removes the on-device key, but does not revoke it. Revoke it on openrouter.ai to be certain.'
+    : "Deleting the app doesn't reliably remove the key. Revoke it on openrouter.ai to be certain.";
 
 const UNINSTALL_NOTE =
   Platform.OS === 'ios'
@@ -1399,7 +1615,13 @@ const UNINSTALL_NOTE =
       ? 'On Android, uninstalling this app removes the Keystore entry with it. Revoking the key on openrouter.ai is still the only way to be certain.'
       : 'Revoking the key on openrouter.ai is the only way to be certain it is gone.';
 
-function SecurityFact({ title, body }: { title: string; body: string }) {
+const SecurityFact = React.memo(function SecurityFact({
+  title,
+  body,
+}: {
+  title: string;
+  body: string;
+}) {
   const theme = useTheme();
   return (
     <View style={{ marginTop: theme.spacing.lg }}>
@@ -1409,7 +1631,7 @@ function SecurityFact({ title, body }: { title: string; body: string }) {
       </Text>
     </View>
   );
-}
+});
 
 /**
  * A bulleted yes/no line. `ok` reads as a check ("this happens"), so the
@@ -1418,7 +1640,7 @@ function SecurityFact({ title, body }: { title: string; body: string }) {
  * the privacy list passes `ok={false}` for the one thing the wipe cannot do.
  * A check glyph, never a plus: a plus reads as "add", not "granted".
  */
-function FactList({ ok, text }: { ok: boolean; text: string }) {
+const FactList = React.memo(function FactList({ ok, text }: { ok: boolean; text: string }) {
   const theme = useTheme();
   return (
     <View
@@ -1436,4 +1658,4 @@ function FactList({ ok, text }: { ok: boolean; text: string }) {
       </Text>
     </View>
   );
-}
+});

@@ -22,6 +22,7 @@
  *     closes and clears only on success, with its error rendered inside.
  */
 
+import { onlineManager } from '@tanstack/react-query';
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
 
@@ -117,7 +118,7 @@ describe('bulk assignment counts', () => {
     await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
     // Wait until the bulk count has actually landed on the card, so "not
     // called yet" cannot pass by racing an early render.
-    await waitFor(() => expect(result.getByLabelText(/0 subjects/)).toBeTruthy());
+    await waitFor(() => expect(result.getByLabelText(/no assignments/)).toBeTruthy());
 
     // No per-guardrail detail (the old 2N storm) and no rosters: the picker
     // data is only needed once a card expands.
@@ -161,7 +162,7 @@ describe('bulk assignment counts', () => {
       totalCount: 1,
     });
 
-    await waitFor(() => expect(result.getByLabelText(/1 subject(?!s)/)).toBeTruthy());
+    await waitFor(() => expect(result.getByLabelText(/1 member/)).toBeTruthy());
   });
 
   it('shows the server total in the section chip, with a shortfall note', async () => {
@@ -206,6 +207,14 @@ describe('reading the ZDR setting', () => {
     });
     // The section is labelled by what it can actually promise.
     expect(result.getByText('ZDR where supported')).toBeTruthy();
+    // Each switch announces what it controls, not just the provider name —
+    // the shared heading above is not part of a switch stop's announcement.
+    expect(result.getByTestId('zdr-openai').props.accessibilityLabel).toBe(
+      'Zero data retention for OpenAI where supported'
+    );
+    expect(result.getByTestId('zdr-other').props.accessibilityLabel).toBe(
+      'Zero data retention for Other providers where supported'
+    );
   });
 
   it('shows every provider on when all five flags are enforced', async () => {
@@ -486,7 +495,9 @@ describe('a half-read assignment list', () => {
 
     await fireEvent.press(result.getByText('Show what this governs'));
 
-    await waitFor(() => expect(result.getByText('1 key list failed to load')).toBeTruthy());
+    await waitFor(() => expect(result.getByText(/key list failed to load/i)).toBeTruthy(), {
+      timeout: 5_000,
+    });
     // Exactly one: the members half really is empty, and says so.
     expect(
       result.getAllByText('Nothing assigned. This guardrail is not restricting anything.')
@@ -494,7 +505,7 @@ describe('a half-read assignment list', () => {
     // The failed side's chip claims no count; the bulk-backed card summary
     // (both bulk sides answered) still states its server count.
     expect(result.getByText('Not read')).toBeTruthy();
-    expect(result.getByLabelText(/0 subjects/)).toBeTruthy();
+    expect(result.getByLabelText(/no assignments/)).toBeTruthy();
   });
 });
 
@@ -619,13 +630,14 @@ describe('the assignment picker', () => {
     const result = await showAssignments();
     await waitFor(() => result.getByText('Assign keys'), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Alpha'));
-    await fireEvent.press(result.getByText('Assign 1'));
+    await fireEvent.press(result.getByText('Assign 1 key'));
 
     // The error renders inside the still-open picker, picks intact — not
     // discarded-and-closed with the failure buried at the section's foot.
     await waitFor(() => expect(result.getByText('assign exploded')).toBeTruthy());
-    expect(result.getByText('Assign 1')).toBeTruthy();
+    expect(result.getByText('Assign 1 key')).toBeTruthy();
     expect(result.getByText('Alpha')).toBeTruthy();
   });
 
@@ -653,15 +665,16 @@ describe('the assignment picker', () => {
     const result = await showAssignments();
     await waitFor(() => result.getByText('Assign keys'), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Alpha'));
-    await fireEvent.press(result.getByText('Assign 1'));
+    await fireEvent.press(result.getByText('Assign 1 key'));
 
     await waitFor(() =>
       expect(mockedOpenrouter.assignKeysToGuardrail).toHaveBeenCalledWith('g1', ['k1'])
     );
     // Picker closed (its Assign action is gone, the opener is back) and the
     // optimistic row reads "Alpha" — never the raw hash it was picked by.
-    await waitFor(() => expect(result.queryByText('Assign 1')).toBeNull());
+    await waitFor(() => expect(result.queryByText(/Assign 1 key/)).toBeNull());
     expect(result.getByText('Assign keys')).toBeTruthy();
     expect(result.getByText('Alpha')).toBeTruthy();
     expect(result.queryByText('k1')).toBeNull();
@@ -682,7 +695,7 @@ describe('the assignment picker', () => {
     // First page only: the 21st candidate is not mounted until asked for.
     await waitFor(() => expect(result.getByText('Key 0')).toBeTruthy());
     expect(result.queryByText('Key 20')).toBeNull();
-    await fireEvent.press(result.getByText(/Show more candidates \(5 more\)/));
+    await fireEvent.press(result.getByText(/Show more keys \(5 more\)/));
     await waitFor(() => expect(result.getByText('Key 24')).toBeTruthy());
 
     // Search narrows by label immediately.
@@ -757,9 +770,12 @@ describe('what a guardrail governs', () => {
     });
 
     const result = await showAssignments();
+    await fireEvent.press(result.getByText('Assign members'));
 
     await waitFor(() => expect(result.getByText('Dana Okafor')).toBeTruthy());
     expect(result.queryByText('user_2abc')).toBeNull();
+    // `assigned_by` resolves through the roster or is dropped — never the raw id.
+    expect(result.queryByText(/user_1owner/)).toBeNull();
   });
 
   it('says when the list is one page of the account, not the whole of it', async () => {
@@ -775,7 +791,7 @@ describe('what a guardrail governs', () => {
     // The header mixes the server total with page-only ZDR/capped counts, so
     // those segments must carry the same "of those shown" qualifier the
     // notice states — otherwise they read as account-wide.
-    expect(result.getByText(/enforcing ZDR of those shown/)).toBeTruthy();
+    expect(result.getByText(/enforcing ZDR for at least one provider of those shown/)).toBeTruthy();
     expect(result.getByText(/The counts above are of those shown/)).toBeTruthy();
   });
 });
@@ -845,8 +861,9 @@ describe('the member assignment picker (screen level)', () => {
     const result = await showAssignments();
     await waitFor(() => result.getByText('Assign members'), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Assign members'));
+    await waitFor(() => expect(result.getByText('Mia Member')).toBeTruthy(), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Mia Member'));
-    await fireEvent.press(result.getByText('Assign 1'));
+    await fireEvent.press(result.getByText('Assign 1 member'));
     await waitFor(() =>
       expect(mockedOpenrouter.assignMembersToGuardrail).toHaveBeenCalledWith('g1', ['u1'])
     );
@@ -874,6 +891,8 @@ describe('the member assignment picker (screen level)', () => {
       },
     });
     const result = await showAssignments();
+    // Opening the picker loads the roster the assigned row names itself from.
+    await fireEvent.press(result.getByText('Assign members'));
     await waitFor(() => result.getByText('Mia Member'), { timeout: 5_000 });
     await fireEvent.press(result.getByTestId('unassign-u1'));
     expect(mockedOpenrouter.unassignMembersFromGuardrail).not.toHaveBeenCalled();
@@ -931,6 +950,85 @@ describe('load more paging', () => {
     expect(result.queryByText('Staging policy')).toBeNull();
     expect(result.queryByText('Production')).toBeNull();
   });
+
+  it('does not append an in-flight page that lands after a pull-to-refresh (#17)', async () => {
+    // A Load-more page in flight when PTR bumps the pagination generation
+    // must not append onto the refreshed list when it finally lands — the
+    // refreshed first page is the sole authority again.
+    const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+    let resolvePageTwo: (value: unknown) => void = () => {};
+    const pageTwo = new Promise((resolve) => {
+      resolvePageTwo = resolve as (value: unknown) => void;
+    });
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset ? pageTwo : { data: [GUARDRAIL], totalCount: 2 }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Load more guardrails')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+
+    const refreshControl = result.getByTestId('guardrails-list').props.refreshControl as {
+      props: { onRefresh: () => void };
+    };
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+
+    await act(async () => {
+      resolvePageTwo({ data: [second], totalCount: 2 });
+    });
+    expect(result.queryByText('Staging policy')).toBeNull();
+    expect(result.getByText('Production')).toBeTruthy();
+  });
+
+  it('restores loaded pages when a pull-to-refresh does not land (#23)', async () => {
+    const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset ? { data: [second], totalCount: 2 } : { data: [GUARDRAIL], totalCount: 2 }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Load more guardrails')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+
+    givenApiFailure(
+      'fetchGuardrails',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const refreshControl = result.getByTestId('guardrails-list').props.refreshControl as {
+      props: { onRefresh: () => void };
+    };
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+
+    // The refetch failed, so the already-loaded second page survives
+    // instead of collapsing back to a lone first page.
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+    expect(result.getByText('Production')).toBeTruthy();
+  });
+});
+
+describe('a fully-duplicate Load-more page stalls honestly (#7)', () => {
+  it('does not claim "no further" rows while the total says more exist', async () => {
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset ? { data: [GUARDRAIL], totalCount: 2 } : { data: [GUARDRAIL], totalCount: 2 }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() =>
+      expect(
+        result.getByText('Load more returned rows already shown — refresh to reconcile.')
+      ).toBeTruthy()
+    );
+    expect(result.queryByText('OpenRouter returned no further guardrails.')).toBeNull();
+    expect(result.getByText('Load more guardrails')).toBeTruthy();
+    expect(result.getByText('Refresh guardrails')).toBeTruthy();
+  });
 });
 
 describe('screen-level rosters and expanded-only detail reads', () => {
@@ -952,7 +1050,14 @@ describe('screen-level rosters and expanded-only detail reads', () => {
     await fireEvent.press(nth(result.getAllByText('Show what this governs'), 0));
     await waitFor(() => expect(result.getByText('Assign keys')).toBeTruthy(), { timeout: 5_000 });
 
-    // One roster read serves every expanded card; it is not refetched per card.
+    // Expanding to *view* assignments fires no roster walk — rosters are
+    // picker data, loaded only when a picker actually opens.
+    expect(mockedOpenrouter.fetchApiKeys).not.toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchOrganizationMembers).not.toHaveBeenCalled();
+
+    // Opening the picker loads each roster once for the screen.
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
     expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
     expect(mockedOpenrouter.fetchOrganizationMembers).toHaveBeenCalledTimes(1);
     // Detail reads fired only for the expanded guardrail — never for g2,
@@ -1019,10 +1124,10 @@ describe('the shared delete mutation', () => {
 
     // B's Delete trigger is disabled while A's delete is in flight, and
     // pressing it starts nothing.
-    expect(
-      nth(result.getAllByLabelText('Delete guardrail'), 0).props.accessibilityState
-    ).toMatchObject({ disabled: true });
-    await fireEvent.press(nth(result.getAllByLabelText('Delete guardrail'), 0));
+    expect(nth(result.getAllByLabelText(/Delete /), 0).props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+    await fireEvent.press(nth(result.getAllByLabelText(/Delete /), 0));
     expect(mockedOpenrouter.deleteGuardrail).toHaveBeenCalledTimes(1);
     expect(mockedOpenrouter.deleteGuardrail).toHaveBeenCalledWith('g1');
 
@@ -1064,6 +1169,7 @@ describe('hoisted picker and confirmation state', () => {
     const result = await showAssignments();
     await waitFor(() => expect(result.getByText('Assign keys')).toBeTruthy(), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Alpha'));
     const search = result.getByLabelText('Search keys');
     await fireEvent.changeText(search, 'Alp');
@@ -1083,7 +1189,7 @@ describe('hoisted picker and confirmation state', () => {
     expect(result.getByLabelText('Alpha').props.accessibilityState).toMatchObject({
       checked: true,
     });
-    expect(result.getByText('Assign 1')).toBeTruthy();
+    expect(result.getByText('Assign 1 key')).toBeTruthy();
   });
 
   it('keeps an open delete confirmation across a roster landing', async () => {
@@ -1115,18 +1221,18 @@ describe('guardrail card memoization', () => {
       fetchApiKeys: [{ hash: 'k1', name: 'Alpha', label: null }],
     });
     const result = await renderScreen(<GuardrailsScreen />);
-    await waitFor(() => expect(result.getAllByLabelText(/0 subjects/)).toHaveLength(2), {
+    await waitFor(() => expect(result.getAllByLabelText(/no assignments/)).toHaveLength(2), {
       timeout: 5_000,
     });
 
     // The Edit button's host press closure is recreated iff its Button
     // re-renders, so identity here pins "the second card did not render".
-    const editBefore = nth(result.getAllByLabelText('Edit'), 1).props.onPress;
+    const editBefore = nth(result.getAllByLabelText(/Edit /), 1).props.onPress;
 
-    await fireEvent.press(nth(result.getAllByLabelText('Show what this governs'), 0));
+    await fireEvent.press(nth(result.getAllByLabelText(/Show assignments for/), 0));
     await waitFor(() => expect(result.getByText('Assign keys')).toBeTruthy(), { timeout: 5_000 });
 
-    expect(nth(result.getAllByLabelText('Edit'), 1).props.onPress).toBe(editBefore);
+    expect(nth(result.getAllByLabelText(/Edit /), 1).props.onPress).toBe(editBefore);
   });
 });
 
@@ -1135,14 +1241,16 @@ describe('expand toggle accessibility', () => {
     const result = await renderScreen(<GuardrailsScreen />);
     await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
 
-    const collapsed = result.getByLabelText('Show what this governs');
+    const collapsed = result.getByLabelText(/Show assignments for Production/);
     expect(collapsed.props.accessibilityState).toMatchObject({ expanded: false });
     expect(collapsed.props.accessibilityHint).toBe(
       'Lists the keys and members this guardrail applies to'
     );
 
     await fireEvent.press(collapsed);
-    const expandedButton = await waitFor(() => result.getByLabelText('Hide what this governs'));
+    const expandedButton = await waitFor(() =>
+      result.getByLabelText(/Hide assignments for Production/)
+    );
     expect(expandedButton.props.accessibilityState).toMatchObject({ expanded: true });
     expect(expandedButton.props.accessibilityHint).toBe(
       'Hides the keys and members this guardrail applies to'
@@ -1160,5 +1268,317 @@ describe('keyboard behaviour', () => {
     const list = result.getByTestId('guardrails-list');
     expect(list.props.keyboardDismissMode).toBe('on-drag');
     expect(list.props.automaticallyAdjustKeyboardInsets).toBe(true);
+  });
+});
+
+describe('discard confirmation hardening', () => {
+  it('a second close press while confirming never discards, and Save hides', async () => {
+    const result = await openEditor();
+    const name = result.getByLabelText('Guardrail name');
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Unsaved rename');
+
+    // First close attempt (the sheet X) arms the confirmation.
+    await fireEvent.press(result.getByLabelText('Close'));
+    await waitFor(() => expect(result.getByText('Discard changes?')).toBeTruthy());
+    // While confirming, the contradictory Save action is gone.
+    expect(result.queryByText('Save changes')).toBeNull();
+
+    // A second close/back press must be a no-op — only the explicit Discard
+    // button may close a dirty editor.
+    await fireEvent.press(result.getByLabelText('Close'));
+    expect(result.getByLabelText('Guardrail name')).toBeTruthy();
+    expect(result.getByText('Discard changes?')).toBeTruthy();
+    expect(mockedOpenrouter.updateGuardrail).not.toHaveBeenCalled();
+
+    await fireEvent.press(result.getByTestId('discard-changes'));
+    await waitFor(() => expect(result.queryByText('Discard changes?')).toBeNull());
+  });
+
+  it('locks the whole form while a save is in flight', async () => {
+    (mockedOpenrouter.updateGuardrail as jest.Mock).mockImplementation(() => new Promise(() => {}));
+    const result = await openEditor();
+    const name = result.getByLabelText('Guardrail name');
+    await userEvent.clear(name);
+    await userEvent.type(name, 'In flight');
+    await fireEvent.press(result.getByText('Save changes'));
+
+    await waitFor(() =>
+      expect(
+        (result.getByLabelText('Guardrail name').props as { editable?: boolean }).editable
+      ).toBe(false)
+    );
+    expect(result.getByTestId('zdr-openai').props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+    expect(result.getByTestId('include-byok-in-budgets').props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+    expect(result.getByLabelText('Cap it').props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+    expect(result.getByLabelText('US').props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+  });
+
+  it('shows the cap error on the cap field and disables Save', async () => {
+    const result = await openEditor();
+    await fireEvent.press(result.getByText('Cap it'));
+    await waitFor(() =>
+      expect(result.getByText('Enter a cap above $0, or choose No limit.')).toBeTruthy()
+    );
+    expect(result.getByLabelText('Save changes').props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+  });
+});
+
+describe('card facts: cap period, split counts, unset BYOK', () => {
+  it('states the reset period and the key/member split, never "subjects"', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, limit_usd: 100, reset_interval: 'daily' }],
+        totalCount: 1,
+      },
+      fetchAllKeyAssignments: {
+        data: [{ id: 'a1', guardrail_id: 'g1', key_hash: 'k1' }],
+        totalCount: 1,
+      },
+      fetchAllMemberAssignments: {
+        data: [{ id: 'a2', guardrail_id: 'g1', user_id: 'u1' }],
+        totalCount: 1,
+      },
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByLabelText(/daily cap/)).toBeTruthy());
+    expect(result.getByLabelText(/1 key · 1 member/)).toBeTruthy();
+    expect(result.queryByLabelText(/subjects/)).toBeNull();
+  });
+
+  it('unifies unset BYOK copy on card and editor, and drops the stale detail once touched', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, include_byok_in_budgets: null, limit_usd: null }],
+        totalCount: 1,
+      },
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy());
+    expect(result.getByText('Not set — the account default applies.')).toBeTruthy();
+    expect(result.getByText('No cap set')).toBeTruthy();
+    expect(result.queryByText(/did not report/)).toBeNull();
+    expect(result.queryByText('Not reported')).toBeNull();
+
+    await fireEvent.press(result.getByLabelText('Edit Production'));
+    const toggle = result.getByTestId('include-byok-in-budgets');
+    expect(toggle.props.accessibilityState).toMatchObject({ checked: false });
+    expect(toggle.props.accessibilityLabel).toContain(
+      'account default applies until you change this'
+    );
+    await fireEvent.press(toggle);
+    expect(result.getByTestId('include-byok-in-budgets').props.accessibilityState).toMatchObject({
+      checked: true,
+    });
+    // The unset detail must not read alongside the now-checked switch.
+    expect(result.getByTestId('include-byok-in-budgets').props.accessibilityLabel).not.toContain(
+      'until you change this'
+    );
+  });
+
+  it('does not claim "not restricted" above an exclusions list', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, allowed_models: null, ignored_models: ['model-x'] }],
+        totalCount: 1,
+      },
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() =>
+      expect(result.getByText(/OpenRouter default, with exclusions: model-x/)).toBeTruthy()
+    );
+    expect(result.queryByText(/not restricted here\. Excluded/)).toBeNull();
+  });
+
+  it('qualifies the empty-assignment claim for a workspace default and names it on delete', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, workspace_id: 'w1' }],
+        totalCount: 1,
+      },
+      fetchWorkspaces: [{ id: 'w1', name: 'Team workspace', default_guardrail_id: 'g1' }],
+    });
+    const result = await showAssignments();
+    await waitFor(() => expect(result.getAllByText(/Nothing assigned directly/)).toHaveLength(2));
+    expect(result.getAllByText(/default guardrail for Team workspace/).length).toBeGreaterThan(0);
+    expect(result.queryByText(/not restricting anything/)).toBeNull();
+
+    await fireEvent.press(result.getByLabelText('Delete Production'));
+    await waitFor(() =>
+      expect(result.getByText(/removes the default policy for that workspace/)).toBeTruthy()
+    );
+  });
+});
+
+describe('editor seeds: unknown regions and exotic caps', () => {
+  it('renders a seeded unknown region as a selected removable chip', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, allowed_data_regions: ['apac'] }],
+        totalCount: 1,
+      },
+    });
+    const result = await openEditor();
+    expect(result.getByLabelText('apac').props.accessibilityState).toMatchObject({
+      selected: true,
+    });
+    expect(result.getByText(/not listed above: apac/)).toBeTruthy();
+  });
+
+  it('expands an exponent-form stored cap into editable decimal text', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, limit_usd: 0.0000001, reset_interval: 'daily' }],
+        totalCount: 1,
+      },
+    });
+    const result = await openEditor();
+    expect(result.getByLabelText('Guardrail cap in US dollars').props.value).toBe('0.0000001');
+
+    const name = result.getByLabelText('Guardrail name');
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Sub cent');
+    await fireEvent.press(result.getByText('Save changes'));
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    expect(lastPatchBody().limit_usd).toBeCloseTo(0.0000001);
+  });
+
+  it('keeps a negative stored cap saveable, omitting the cap pair while untouched', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, limit_usd: -5, reset_interval: 'daily' }],
+        totalCount: 1,
+      },
+    });
+    const result = await openEditor();
+    expect(result.getByLabelText('Guardrail cap in US dollars').props.value).toBe('-5');
+
+    const name = result.getByLabelText('Guardrail name');
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Still saveable');
+    await fireEvent.press(result.getByText('Save changes'));
+    await waitFor(() => expect(mockedOpenrouter.updateGuardrail).toHaveBeenCalled());
+    expect(lastPatchBody()).not.toHaveProperty('limit_usd');
+    expect(lastPatchBody()).not.toHaveProperty('reset_interval');
+  });
+});
+
+describe('assignment list bounds and picker search', () => {
+  it('caps rendered assigned rows behind Show more', async () => {
+    givenApi({
+      fetchGuardrailKeyAssignments: {
+        data: Array.from({ length: 25 }, (_, i) => ({
+          id: `a${i}`,
+          guardrail_id: 'g1',
+          key_hash: `keyhash${i}`,
+          key_name: `Key ${i}`,
+          key_label: null,
+          assigned_by: null,
+          created_at: null,
+        })),
+        totalCount: 25,
+      },
+    });
+    const result = await showAssignments();
+    await waitFor(() => expect(result.getByText('Key 0')).toBeTruthy());
+    expect(result.queryByText('Key 20')).toBeNull();
+
+    await fireEvent.press(result.getByText(/Show more assigned keys \(5 more\)/));
+    await waitFor(() => expect(result.getByText('Key 24')).toBeTruthy());
+  });
+
+  it('searches picker candidates by hash fragment, with section-noun copy', async () => {
+    givenApi({
+      fetchApiKeys: [{ hash: 'abcdefghijklmnop', name: 'Alpha', label: null }],
+    });
+    const result = await showAssignments();
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
+
+    const search = result.getByLabelText('Search keys');
+    await fireEvent.changeText(search, 'cdefgh');
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy());
+
+    await fireEvent.changeText(search, 'zzzz');
+    await waitFor(() => expect(result.getByText(/No keys match “zzzz”/)).toBeTruthy());
+  });
+});
+
+describe('load-more rows reconcile after edit and delete', () => {
+  const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+  function pagedApi() {
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 1
+          ? { data: [second], totalCount: 2 }
+          : { data: [GUARDRAIL], totalCount: 2 }
+    );
+  }
+
+  it('patches a load-more row in place after editing it', async () => {
+    pagedApi();
+    givenApi({ updateGuardrail: { ...second, name: 'Renamed extra' } });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Load more guardrails')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+
+    await fireEvent.press(result.getByLabelText('Edit Staging policy'));
+    const name = await waitFor(() => result.getByLabelText('Guardrail name'), {
+      timeout: 5_000,
+    });
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Renamed extra');
+    await fireEvent.press(result.getByText('Save changes'));
+
+    await waitFor(() => expect(result.getByText('Renamed extra')).toBeTruthy());
+    expect(result.queryByText('Staging policy')).toBeNull();
+  });
+
+  it('removes a load-more row from the list when it is deleted', async () => {
+    pagedApi();
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Load more guardrails')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+
+    await fireEvent.press(result.getByLabelText('Delete Staging policy'));
+    await fireEvent.press(result.getByText('Delete permanently'));
+
+    await waitFor(() => expect(result.queryByText('Staging policy')).toBeNull());
+  });
+});
+
+describe('pull-to-refresh while offline', () => {
+  it('clears the refresh spinner instead of hanging on paused refetches', async () => {
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+
+    const refreshControlOf = () =>
+      (
+        result.getByTestId('guardrails-list').props as {
+          refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+        }
+      ).refreshControl;
+
+    onlineManager.setOnline(false);
+    try {
+      await act(async () => {
+        refreshControlOf()?.props.onRefresh?.();
+      });
+      await waitFor(() => expect(refreshControlOf()?.props.refreshing).toBe(false));
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 });

@@ -1,9 +1,10 @@
 /**
  * 404 — the screen expo-router routes an unmatched path to.
  *
- * It is reachable by deep link into a model, key or generation id that no
- * longer exists, which is why its copy names the likely cause, and why its one
- * action has to work: a dead end on a phone is a dead end.
+ * It fires only for paths matching no route (a deleted model/key/request
+ * still matches its dynamic route and is handled there), so its copy names
+ * the broken/moved-link cause space — never the stored credential — and its
+ * one action has to work: a dead end on a phone is a dead end.
  *
  * The action was `<Link href="/" asChild><Button …/></Link>`, the same pairing
  * as the Overview connect prompt — see the note there for why that press does
@@ -43,6 +44,7 @@ beforeEach(() => {
   // a previous test installed, so restate the warm-stack default here.
   setCanGoBack(true);
   dismissToMock.mockClear();
+  (routerMock.replace as jest.Mock).mockClear();
 });
 
 describe('the not-found screen', () => {
@@ -50,7 +52,28 @@ describe('the not-found screen', () => {
     const result = await renderScreen(<NotFoundScreen />);
 
     await waitFor(() => expect(result.getByText('That screen does not exist')).toBeTruthy());
-    expect(result.getByText(/no longer visible to this credential/)).toBeTruthy();
+    expect(result.getByText(/link may be broken, or the page may have moved/)).toBeTruthy();
+    // The unmatched-path cause space is credential-independent: the copy
+    // must not blame key visibility for a path no route matched.
+    expect(result.queryByText(/credential/)).toBeNull();
+    expect(result.queryByText(/check the id and try again/)).toBeNull();
+    expect(result.getByText(/it may have expired — Overview is the way back/)).toBeTruthy();
+  });
+
+  it('ignores a fast double-tap instead of queueing a second navigation', async () => {
+    // The first press commits asynchronously; a second tap in that window
+    // re-evaluating `canGoBack()` after a landed `dismissTo` would take the
+    // `replace('/')` branch and remount every tab screen. One press, one
+    // action.
+    setCanGoBack(true);
+    const result = await renderScreen(<NotFoundScreen />);
+
+    const action = await waitFor(() => result.getByText('Back to Overview'));
+    await fireEvent.press(action);
+    await fireEvent.press(action);
+
+    expect(dismissToMock).toHaveBeenCalledTimes(1);
+    expect(routerMock.replace).not.toHaveBeenCalled();
   });
 
   it('sends the user back to the Overview tab', async () => {

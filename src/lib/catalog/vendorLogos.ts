@@ -192,29 +192,79 @@ function proxiedFavicon(siteUrl: string): string {
 }
 
 /**
+ * Whether a parsed URL is a public `https:` URL safe to hand to the
+ * image-proxy. Plaintext `http:` is rejected for every host: the proxy
+ * fetching it server-side would be a cleartext leg a network attacker could
+ * use to substitute a lab mark. Literal IPs (dotted, integer and hex forms),
+ * IPv6 literals, `localhost` and `.local`/`.internal` names are rejected so
+ * the proxy can never be aimed at an internal address.
+ */
+function isPublicHttpsUrl(parsed: URL): boolean {
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port !== '' && parsed.port !== '443') return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
+  if (host.includes(':') || host.startsWith('[')) return false;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/.test(host)) return false;
+  return true;
+}
+
+/**
+ * Validates (and favicon-size-normalises) the inner URL of an image-proxy URL
+ * in place. Returns `false` when the nested target is not a public `https:`
+ * URL, so a proxied `http://169.254.169.254/…` can never ride through inside
+ * an otherwise-first-party proxy URL.
+ */
+function normalizeNestedProxyUrl(parsed: URL): boolean {
+  if (!parsed.pathname.includes('image-proxy')) return true;
+  const innerRaw = parsed.searchParams.get('url');
+  if (!innerRaw) return true;
+  if (innerRaw.length > 2048) return false;
+  let inner: URL;
+  try {
+    inner = new URL(innerRaw);
+  } catch {
+    return false;
+  }
+  const innerIsFirstParty = inner.hostname === 'openrouter.ai';
+  if (!isPublicHttpsUrl(inner) && !innerIsFirstParty) return false;
+  if (innerIsFirstParty && inner.protocol !== 'https:') return false;
+  if (innerIsFirstParty && (inner.username || inner.password)) return false;
+  if (innerIsFirstParty && inner.port !== '' && inner.port !== '443') return false;
+  if (inner.hostname === 't0.gstatic.com' && inner.pathname.includes('faviconV2')) {
+    inner.searchParams.set('size', '128');
+  }
+  parsed.searchParams.set('url', inner.href);
+  return true;
+}
+
+/**
  * An `icon.url` from the provider list as absolute URLs to try, in order.
  * Relative paths are files on openrouter.ai; anything else is an external
- * image the site loads through its proxy, so it is proxied here too.
+ * image the site loads through its proxy, so it is proxied here too. Only
+ * `https:` URLs are accepted (see `isPublicHttpsUrl`), length-capped so a
+ * hostile provider record cannot hand the proxy an unbounded URL.
  */
 function candidatesForIconUrl(url: string): string[] {
+  if (typeof url !== 'string' || url.length > 2048) return [];
   let parsed: URL;
   try {
     parsed = new URL(url.trim(), OPENROUTER_ORIGIN);
   } catch {
     return [];
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return [];
-  if (parsed.username || parsed.password) return [];
-  const isFirstParty =
-    parsed.protocol === 'https:' &&
-    parsed.hostname === 'openrouter.ai' &&
-    (parsed.port === '' || parsed.port === '443');
+  const isFirstParty = parsed.hostname === 'openrouter.ai';
+  if (!isFirstParty && !isPublicHttpsUrl(parsed)) return [];
+  if (isFirstParty && parsed.protocol !== 'https:') return [];
+  if (isFirstParty && (parsed.username || parsed.password)) return [];
+  if (isFirstParty && parsed.port !== '' && parsed.port !== '443') return [];
+  if (!normalizeNestedProxyUrl(parsed)) return [];
   if (isFirstParty) {
-    // Server faviconV2 URLs may carry size=256; rewrite to 128 on that host.
-    if (parsed.hostname === 'openrouter.ai') return [parsed.href];
+    if (parsed.pathname.includes('faviconV2')) parsed.searchParams.set('size', '128');
     return [parsed.href];
   }
-  // Shrink a gstatic faviconV2 size param before proxying (item 49 completeness).
   if (parsed.hostname === 't0.gstatic.com' && parsed.pathname.includes('faviconV2')) {
     parsed.searchParams.set('size', '128');
   }
@@ -249,15 +299,21 @@ let cachedIconMap: ProviderIconMap | null = null;
 
 export function buildProviderIconMap(providers: readonly ProviderIconRecord[]): ProviderIconMap {
   if (providers === cachedProviders && cachedIconMap !== null) return cachedIconMap;
-  const map: Record<string, string> = {};
+  const map: Record<string, string> = Object.create(null) as Record<string, string>;
+  const put = (spelling: string | null | undefined, url: string, overwrite = false) => {
+    if (!spelling) return;
+    const key = normalizeVendor(spelling);
+    if (key && (overwrite || !Object.hasOwn(map, key))) map[key] = url;
+  };
   for (const provider of providers) {
     const url = provider.icon?.url;
-    if (!url) continue;
-    for (const spelling of [provider.slug, provider.displayName, provider.name]) {
-      if (!spelling) continue;
-      const key = normalizeVendor(spelling);
-      if (key && !(key in map)) map[key] = url;
-    }
+    if (typeof url === 'string' && url) put(provider.slug, url);
+  }
+  for (const provider of providers) {
+    const url = provider.icon?.url;
+    if (typeof url !== 'string' || !url) continue;
+    put(provider.displayName, url);
+    put(provider.name, url);
   }
   cachedProviders = providers;
   cachedIconMap = map;
@@ -270,9 +326,12 @@ export function buildProviderIconMap(providers: readonly ProviderIconRecord[]): 
  *
  * `author` (a model's lab) consults the site's author table before the live
  * provider list, as the site does; `provider` (an endpoint's host) prefers the
- * live list, which is where the site reads provider icons from. The lists are
- * short — at most two URLs — and a component walks them on load failure.
+ * live list, which is where the site reads provider icons from. Both sources
+ * contribute a candidate (typically one URL each), flattened best-first and
+ * deduplicated; a component walks the list on load failure before falling
+ * back to initials.
  */
+const candidateCache = new WeakMap<object, Map<string, string[]>>();
 export function vendorLogoCandidates(
   name: string,
   icons: ProviderIconMap = {},
@@ -280,29 +339,30 @@ export function vendorLogoCandidates(
 ): string[] {
   const key = normalizeVendor(name);
   if (!key) return [];
-  const fromTable = STATIC[key];
-  const fromList = icons[key];
+  const cacheKey = `${kind}:${key}`;
+  let byKey = candidateCache.get(icons);
+  if (byKey) {
+    const hit = byKey.get(cacheKey);
+    if (hit) return hit;
+  }
+  const fromTable = Object.hasOwn(STATIC, key) ? STATIC[key] : undefined;
+  const fromList = Object.hasOwn(icons, key) ? icons[key] : undefined;
   const ordered =
     kind === 'author'
       ? [
-          fromTable ? candidatesForSource(fromTable) : null,
-          fromList ? candidatesForIconUrl(fromList) : null,
+          fromTable ? candidatesForSource(fromTable) : [],
+          fromList ? candidatesForIconUrl(fromList) : [],
         ]
       : [
-          fromList ? candidatesForIconUrl(fromList) : null,
-          fromTable ? candidatesForSource(fromTable) : null,
+          fromList ? candidatesForIconUrl(fromList) : [],
+          fromTable ? candidatesForSource(fromTable) : [],
         ];
-  // First *non-empty* list: a rejected live icon URL yields [], which must
-  // not short-circuit past the static-table candidate behind it.
-  const first = ordered.find((c) => c !== null && c.length > 0);
-  return first ?? [];
-}
-
-/** The best single URL for a lab's logo, or `null`. */
-export function vendorLogoUrl(
-  name: string,
-  icons: ProviderIconMap = {},
-  kind: 'author' | 'provider' = 'author'
-): string | null {
-  return vendorLogoCandidates(name, icons, kind)[0] ?? null;
+  const out: string[] = [];
+  for (const list of ordered) for (const u of list) if (!out.includes(u)) out.push(u);
+  if (!byKey) {
+    byKey = new Map();
+    candidateCache.set(icons, byKey);
+  }
+  byKey.set(cacheKey, out);
+  return out;
 }

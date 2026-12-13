@@ -56,6 +56,68 @@ const numericRequired = z.union([z.number(), z.string()]).transform((v, ctx) => 
 
 const strOrNull = z.string().nullable().optional();
 
+/**
+ * A display-name field (`name`, `provider_name`, `tag`) at the schema
+ * boundary.
+ *
+ * `strOrNull` admits `''`, which slips straight through the `??` fallbacks
+ * consumers write — a blank provider title, an empty React key, a tappable
+ * copy of nothing (the model screen's `toProviderRow` already trims locally;
+ * this moves that guard to the boundary so every consumer gets it). The
+ * value is trimmed, and a value that is nothing but whitespace becomes
+ * `undefined` — *unsaid*, exactly like a missing field — while an explicit
+ * `null` stays `null`, so "server said none" and "blank cell" remain
+ * distinguishable for the fields that already draw that line.
+ */
+const trimmedStrOrNull = strOrNull.transform((v) => {
+  if (v === null || v === undefined) return v;
+  const trimmed = v.trim();
+  return trimmed === '' ? undefined : trimmed;
+});
+
+/**
+ * A list `total_count`, sanitised at the schema layer.
+ *
+ * The walkers in `openrouter.ts` already run the parsed total through
+ * `sanitizeTotalCount`; doing it here too means *every* consumer of these
+ * schemas is protected, not only those boundaries. A total is only usable
+ * as a roster size when it is a finite, non-negative integer — anything
+ * else (negative, fractional, unparseable, unreported) is "unknown total"
+ * (`null`), never a guessed figure and never a failing parse: the rows
+ * beside it are still true.
+ */
+const totalCount = numeric.transform((v) =>
+  v !== null && Number.isInteger(v) && v >= 0 ? v : null
+);
+
+/** Fail-soft string array: non-strings filtered, non-arrays become null. */
+const softStringArray = z.unknown().transform((v): string[] | null => {
+  if (v === null || v === undefined) return null;
+  if (!Array.isArray(v)) return null;
+  return v.filter((x): x is string => typeof x === 'string');
+});
+
+/**
+ * A fail-soft string array with a length bound, for the display lists the
+ * server enumerates without limit (`supported_parameters`,
+ * `supported_efforts`). The model screen already dedupes and renders at
+ * most 24 capability chips; bounding the parsed value to the same 24 here
+ * stops an unbounded (or hostile) array from being retained whole in the
+ * on-disk public catalog and in memory, while the fail-soft filter above
+ * still applies — truncation, never a dropped row.
+ */
+const BOUNDED_STRING_LIST_MAX = 24;
+const boundedSoftStringArray = z.unknown().transform((v): string[] | null => {
+  if (v === null || v === undefined) return null;
+  if (!Array.isArray(v)) return null;
+  return v.filter((x): x is string => typeof x === 'string').slice(0, BOUNDED_STRING_LIST_MAX);
+});
+const softBool = z.unknown().transform((v): boolean | null => {
+  if (v === true || v === 'true') return true;
+  if (v === false || v === 'false') return false;
+  return null;
+});
+
 const envelope = <T extends z.ZodType>(inner: T) => z.looseObject({ data: inner });
 
 /**
@@ -185,7 +247,7 @@ export const creditsSchema = envelope(
 
 export const apiKeySchema = z.looseObject({
   hash: strOrNull,
-  name: strOrNull,
+  name: trimmedStrOrNull,
   label: strOrNull,
   limit: numeric,
   limit_remaining: numeric,
@@ -269,7 +331,7 @@ export const activityItemSchema = z.looseObject({
   model: strOrNull,
   model_permaslug: strOrNull,
   endpoint_id: strOrNull,
-  provider_name: strOrNull,
+  provider_name: trimmedStrOrNull,
   usage: numeric,
   byok_usage_inference: numeric,
   requests: numeric,
@@ -339,17 +401,26 @@ export const analyticsQuerySchema = z.looseObject({
  * `{"prompt":"-1","completion":"-1"}`). `pricePerToken` normalises both.
  */
 const priceString = z
-  .union([z.string(), z.number()])
-  .nullish()
+  .unknown()
   .transform((v) => {
+    // Only a number or a numeric string is a price. Anything else — an
+    // object (`{amount: …}`), a boolean or an array — is drift in a
+    // display-only field and becomes *unpriced* (null), never a coerced
+    // figure: `Number(true)` is 1 and `Number([])` is 0, and both would
+    // render as a confident wrong price instead of unavailable.
+    if (typeof v !== 'string' && typeof v !== 'number') return null;
     // Trim first (see `numeric`): a whitespace-only price is *unpriced*
     // (null), not a $0 price; padded prices like ' 1.25 ' still parse.
     const s = typeof v === 'string' ? v.trim() : v;
-    if (s === null || s === undefined || s === '') return null;
+    if (s === '') return null;
     const n = typeof s === 'number' ? s : Number(s);
     if (!Number.isFinite(n) || n < 0) return null;
     return n;
-  });
+  })
+  // Outermost nullish, as on `softStringArray`: a pricing block that omits
+  // most fields (the common case) must parse with those fields undefined,
+  // not fail zod's nonoptional check on the bare transform pipe.
+  .nullish();
 
 /**
  * A conditional price. Present on 80 of 464 live models, so ignoring it means
@@ -379,7 +450,7 @@ const priceOverrideSchema = z.looseObject({
   /** Exclusive end; `utc_start > utc_end` means the window wraps midnight. */
   utc_end: numeric,
   /** Weekday names, e.g. `["saturday", "sunday"]`. */
-  utc_days: z.array(z.string()).nullish(),
+  utc_days: softStringArray.nullish(),
   prompt: priceString,
   completion: priceString,
   request: priceString,
@@ -409,38 +480,53 @@ export const modelPricingSchema = z.looseObject({
   input_cache_write: priceString,
   input_cache_write_1h: priceString,
   input_audio_cache: priceString,
-  overrides: z.array(priceOverrideSchema).nullish(),
+  overrides: z
+    .unknown()
+    .transform((v) => {
+      if (v === null || v === undefined) return null;
+      if (!Array.isArray(v)) return null;
+      return v.flatMap((entry) => {
+        const r = priceOverrideSchema.safeParse(entry);
+        return r.success ? [r.data] : [];
+      });
+    })
+    .nullish(),
 });
 
 export const modelSchema = z.looseObject({
   id: z.string(),
   canonical_slug: strOrNull,
   hugging_face_id: strOrNull,
-  name: strOrNull,
+  name: trimmedStrOrNull,
   created: numeric,
   description: strOrNull,
   context_length: numeric,
   architecture: z
     .looseObject({
       modality: strOrNull,
-      input_modalities: z.array(z.string()).nullish(),
-      output_modalities: z.array(z.string()).nullish(),
+      input_modalities: softStringArray.nullish(),
+      output_modalities: softStringArray.nullish(),
       tokenizer: strOrNull,
       instruct_type: strOrNull,
     })
-    .nullish(),
-  pricing: modelPricingSchema.nullish(),
+    .nullish()
+    .catch(null),
+  pricing: modelPricingSchema.nullish().catch(null),
   top_provider: z
     .looseObject({
       context_length: numeric,
       max_completion_tokens: numeric,
-      is_moderated: z.boolean().nullish(),
+      is_moderated: softBool.nullish(),
     })
-    .nullish(),
-  per_request_limits: z.record(z.string(), z.unknown()).nullish(),
-  supported_parameters: z.array(z.string()).nullish(),
-  default_parameters: z.record(z.string(), z.unknown()).nullish(),
-  supported_voices: z.array(z.string()).nullish(),
+    .nullish()
+    .catch(null),
+  // Display-only containers: a drifted shape (a bare string where a record
+  // was sent) drops the field to null instead of failing the whole model —
+  // in the list the row would vanish, on detail the screen would not load.
+  per_request_limits: z.record(z.string(), z.unknown()).nullish().catch(null),
+  supported_parameters: boundedSoftStringArray.nullish(),
+  default_parameters: z.record(z.string(), z.unknown()).nullish().catch(null),
+  supported_voices: softStringArray.nullish(),
   /**
    * Both are **ISO-8601 date strings** (`"2026-02-16"`), not epoch numbers —
    * the spec declares `{"type": ["string", "null"]}` and 180 of 464 live
@@ -451,15 +537,16 @@ export const modelSchema = z.looseObject({
    */
   knowledge_cutoff: strOrNull,
   expiration_date: strOrNull,
-  links: z.record(z.string(), z.unknown()).nullish(),
-  benchmarks: z.record(z.string(), z.unknown()).nullish(),
+  links: z.record(z.string(), z.unknown()).nullish().catch(null),
+  benchmarks: z.record(z.string(), z.unknown()).nullish().catch(null),
   reasoning: z
     .looseObject({
-      mandatory: z.boolean().nullish(),
-      supported_efforts: z.array(z.string()).nullish(),
+      mandatory: softBool.nullish(),
+      supported_efforts: boundedSoftStringArray.nullish(),
       default_effort: strOrNull,
     })
-    .nullish(),
+    .nullish()
+    .catch(null),
   /**
    * `alias_target` is an OBJECT `{ name, slug }`, not an array. It appears on
    * the `~`-prefixed redirect rows of the public list (verified 2026-09-28:
@@ -472,11 +559,12 @@ export const modelSchema = z.looseObject({
    * every observed row.
    */
   alias_target: z
-    .union([z.array(z.string()), z.looseObject({ name: strOrNull, slug: z.string() })])
-    .nullish(),
+    .union([z.array(z.string()), z.looseObject({ name: trimmedStrOrNull, slug: z.string() })])
+    .nullish()
+    .catch(null),
   /** Present on `GET /api/v1/models/user`, absent from the public list. */
-  endpoints: z.array(z.unknown()).nullish(),
-  playground_settings: z.record(z.string(), z.unknown()).nullish(),
+  endpoints: z.array(z.unknown()).nullish().catch(null),
+  playground_settings: z.record(z.string(), z.unknown()).nullish().catch(null),
 });
 
 /** Per-row isolated: one malformed model drops, the other 627 survive. */
@@ -525,18 +613,20 @@ const endpointStatus = z
  * answerable rather than merely "this provider exists".
  */
 export const modelEndpointSchema = z.looseObject({
-  name: strOrNull,
-  provider_name: strOrNull,
+  name: trimmedStrOrNull,
+  provider_name: trimmedStrOrNull,
   /** The provider routing slug, e.g. `openai`, `fireworks`, `together`. */
-  tag: strOrNull,
+  tag: trimmedStrOrNull,
   model_id: strOrNull,
   model_name: strOrNull,
   context_length: numeric,
   max_prompt_tokens: numeric,
   max_completion_tokens: numeric,
-  pricing: modelPricingSchema.nullish(),
+  // Fail-soft like the model's own pricing: a drifted pricing container
+  // must not drop the whole endpoint row (tag/uptime are still readable).
+  pricing: modelPricingSchema.nullish().catch(null),
   quantization: strOrNull,
-  supported_parameters: z.array(z.string()).nullish(),
+  supported_parameters: boundedSoftStringArray.nullish(),
   /**
    * The wire sends an OBJECT of per-mode flags, never a bare boolean:
    * `{"none":true,"auto":true,"required":true,"function":true}`. Declaring
@@ -564,7 +654,7 @@ export const modelEndpointSchema = z.looseObject({
       if (typeof v === 'boolean') return v;
       return v.auto === true || v.required === true || v.function === true;
     }),
-  supports_implicit_caching: z.boolean().nullish(),
+  supports_implicit_caching: softBool.nullish(),
   status: endpointStatus,
   uptime_last_5m: numeric,
   uptime_last_30m: numeric,
@@ -582,7 +672,7 @@ export const modelEndpointSchema = z.looseObject({
 export const modelEndpointsEnvelopeSchema = envelope(
   z.looseObject({
     id: strOrNull,
-    name: strOrNull,
+    name: trimmedStrOrNull,
     description: strOrNull,
     architecture: z.record(z.string(), z.unknown()).nullish(),
     endpoints: isolateRows(modelEndpointSchema).nullish(),
@@ -596,7 +686,7 @@ export const modelCountSchema = envelope(z.looseObject({ count: numeric }));
 
 /** `GET /api/v1/providers`. Use `slug`, never a slug derived from `name`. */
 export const providerSchema = z.looseObject({
-  name: strOrNull,
+  name: trimmedStrOrNull,
   slug: z.string(),
   privacy_policy_url: strOrNull,
   terms_of_service_url: strOrNull,
@@ -617,7 +707,7 @@ export const providerListSchema = envelope(isolateRows(providerSchema));
  */
 export const frontendProviderSchema = z.looseObject({
   slug: z.string(),
-  name: strOrNull,
+  name: trimmedStrOrNull,
   displayName: strOrNull,
   icon: z.looseObject({ url: strOrNull }).nullish(),
 });
@@ -634,9 +724,9 @@ export const frontendProviderListSchema = envelope(isolateRows(frontendProviderS
  */
 export const zdrEndpointSchema = z.looseObject({
   id: strOrNull,
-  name: strOrNull,
-  provider_name: strOrNull,
-  tag: strOrNull,
+  name: trimmedStrOrNull,
+  provider_name: trimmedStrOrNull,
+  tag: trimmedStrOrNull,
   model_id: strOrNull,
   quantization: strOrNull,
   context_length: numeric,
@@ -670,7 +760,7 @@ export const organizationMemberSchema = z.looseObject({
  */
 export const organizationMemberListSchema = z.looseObject({
   data: z.array(organizationMemberSchema),
-  total_count: numeric,
+  total_count: totalCount,
 });
 
 /* ------------------------------------------------------------------ byok -- */
@@ -684,34 +774,76 @@ export const organizationMemberListSchema = z.looseObject({
  * That is a stronger privacy property than OpenRouter's own account keys, which
  * are returned once in plaintext on creation.
  */
-export const byokCredentialSchema = z.looseObject({
-  id: z.string(),
-  /** Stable public identifier, a UUID. */
-  provider: strOrNull,
-  label: strOrNull,
-  name: strOrNull,
-  /** Null when the credential is global rather than scoped to one workspace. */
-  workspace_id: strOrNull,
-  disabled: z.boolean().nullish(),
-  /** Used only after non-fallback credentials for the same provider. */
-  is_fallback: z.boolean().nullish(),
-  is_required: z.boolean().nullish(),
-  is_byok_only: z.boolean().nullish(),
-  /** The user's own ZDR declaration; null inherits OpenRouter's default. */
-  declared_zdr: z.boolean().nullish(),
-  allowed_models: z.array(z.string()).nullish(),
-  allowed_api_key_hashes: z.array(z.string()).nullish(),
-  allowed_user_ids: z.array(z.string()).nullish(),
-  sort_order: z.number().nullish(),
-  created_at: strOrNull,
-});
+/**
+ * Field names (lowercased, with `_`/`-`/spaces stripped, so `api_key`,
+ * `apiKey` and `API-KEY` all land on `apikey`) that must never ride along
+ * in a parsed credential. The schema is `looseObject` for forward
+ * compatibility, but loose passthrough is exactly how a server-sent secret
+ * would otherwise be carried — invisibly — into the query cache, optimistic
+ * copies and screen state. Stripping at this boundary keeps the "the raw
+ * key is never returned" property enforced by the client rather than
+ * assumed of the server; a future API field with one of these names is
+ * dropped, which is the safe direction for a credential record.
+ */
+const SECRET_SHAPED = new Set([
+  'key',
+  'secret',
+  'apikey',
+  'token',
+  'accesstoken',
+  'authtoken',
+  'password',
+  'passwd',
+  'credential',
+  'credentials',
+  'rawkey',
+  'plaintext',
+  'plaintextkey',
+  'privatekey',
+  'secretkey',
+  'clientsecret',
+  'providerkey',
+  'authkey',
+  'bearer',
+]);
+
+function isSecretShapedField(name: string): boolean {
+  return SECRET_SHAPED.has(name.toLowerCase().replace(/[-_\s]/g, ''));
+}
+export const byokCredentialSchema = z
+  .looseObject({
+    id: z.string(),
+    /** Stable public identifier, a UUID. */
+    provider: strOrNull,
+    label: strOrNull,
+    name: trimmedStrOrNull,
+    /** Null when the credential is global rather than scoped to one workspace. */
+    workspace_id: strOrNull,
+    disabled: z.boolean().nullish(),
+    /** Used only after non-fallback credentials for the same provider. */
+    is_fallback: z.boolean().nullish(),
+    is_required: z.boolean().nullish(),
+    is_byok_only: z.boolean().nullish(),
+    /** The user's own ZDR declaration; null inherits OpenRouter's default. */
+    declared_zdr: z.boolean().nullish(),
+    allowed_models: z.array(z.string()).nullish(),
+    allowed_api_key_hashes: z.array(z.string()).nullish(),
+    allowed_user_ids: z.array(z.string()).nullish(),
+    sort_order: z.number().nullish(),
+    created_at: strOrNull,
+  })
+  .transform((v) => {
+    const out: Record<string, unknown> = { ...(v as Record<string, unknown>) };
+    for (const k of Object.keys(out)) if (isSecretShapedField(k)) delete out[k];
+    return out as typeof v;
+  });
 
 export const byokCredentialListSchema = z.looseObject({
   data: z.array(byokCredentialSchema).nullish(),
   // Nullable numeric: a null/missing count means "unknown total", never a
   // zero — and it must not kill a list whose rows are fine. Consumers treat
   // null as unknown (no asserted total), not as `data.length`.
-  total_count: numeric,
+  total_count: totalCount,
 });
 
 /** Single-credential routes return `{ data: <BYOKKey> }`. */
@@ -752,7 +884,7 @@ export const workspaceListSchema = z.looseObject({
   // Nullable numeric: a null/missing count means "unknown total", never a
   // zero — and it must not kill a list whose rows are fine. Consumers treat
   // null as unknown (no asserted total), not as `data.length`.
-  total_count: numeric,
+  total_count: totalCount,
 });
 
 /**
@@ -880,7 +1012,7 @@ export const guardrailSchema = z.looseObject({
 export const guardrailListSchema = z.looseObject({
   data: z.array(guardrailSchema).nullish(),
   // Nullable: null = unknown total (see `byokCredentialListSchema`).
-  total_count: numeric,
+  total_count: totalCount,
 });
 
 export const guardrailEnvelopeSchema = envelope(guardrailSchema);
@@ -923,12 +1055,12 @@ export const memberAssignmentSchema = z.looseObject({
 export const keyAssignmentListSchema = z.looseObject({
   data: z.array(keyAssignmentSchema).nullish(),
   // Nullable: null = unknown total (see `byokCredentialListSchema`).
-  total_count: numeric,
+  total_count: totalCount,
 });
 
 export const memberAssignmentListSchema = z.looseObject({
   data: z.array(memberAssignmentSchema).nullish(),
-  total_count: numeric,
+  total_count: totalCount,
 });
 
 /* ---------------------------------------------------------- /generation -- */
@@ -944,7 +1076,7 @@ export const providerResponseSchema = z.looseObject({
    * A ~160-value closed enum that OpenRouter marks `unknown-values: allow`, so
    * this stays a plain string and the UI renders unknown providers verbatim.
    */
-  provider_name: strOrNull,
+  provider_name: trimmedStrOrNull,
   /**
    * Also an open string: the spec declares `enum: ["flex","priority"]` with
    * `x-speakeasy-unknown-values: allow`, so a new tier would fail the whole
@@ -972,7 +1104,7 @@ export const generationSchema = envelope(
     app_id: numeric,
     streamed: z.boolean().nullish(),
     cancelled: z.boolean().nullish(),
-    provider_name: strOrNull,
+    provider_name: trimmedStrOrNull,
     latency: numeric,
     moderation_latency: numeric,
     generation_time: numeric,
@@ -1015,14 +1147,14 @@ export const generationContentErrorAttemptSchema = z.looseObject({
   // no numeric code, and that must not fail the whole content envelope.
   code: numeric,
   message: strOrNull,
-  provider_name: strOrNull,
+  provider_name: trimmedStrOrNull,
   raw: strOrNull,
 });
 
 export const generationContentErrorSchema = z.looseObject({
   status: numeric,
   message: strOrNull,
-  provider_name: strOrNull,
+  provider_name: trimmedStrOrNull,
   raw: strOrNull,
   previous_errors: z.array(generationContentErrorAttemptSchema).nullish(),
 });
@@ -1060,6 +1192,14 @@ export const deleteKeyResponseSchema = z.looseObject({ deleted: z.literal(true) 
  * surfaced rather than reported as a budget the user believes they cleared.
  */
 export const deleteBudgetResponseSchema = z.looseObject({ deleted: z.literal(true) });
+
+/**
+ * `DELETE /api/v1/byok/{id}` — the same confirmation shape as a key, budget
+ * or guardrail deletion, asserted the same positive way: only an explicit
+ * `{ deleted: true }` counts as a removal, so a 2xx with an unexpected body
+ * is surfaced rather than reported as a credential the user believes is gone.
+ */
+export const deleteByokResponseSchema = z.looseObject({ deleted: z.literal(true) });
 
 /* ----------------------------------------------------------------- oauth -- */
 

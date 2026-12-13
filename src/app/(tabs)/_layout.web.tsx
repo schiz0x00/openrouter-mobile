@@ -12,7 +12,14 @@
  * pill the shim drew, grown to the house geometry — `Spacing.xxl` from the
  * top, pill triggers with a 44pt minimum height inside a bar they pad by
  * `Spacing.xs` on every side, the active tab in `accentSubtle` with an
- * `accent` label, the rest in `textTertiary`. The old 30pt trigger inside a
+ * `accent` label, the rest in `textSecondary` (the `tabIconInactive` step
+ * native tabs use, so the platforms' inactive tabs match). The bar itself
+ * rests on `surface` with a `borderElevated` hairline and, in light, the
+ * `raised` elevation: floating over the page ground on the ground colour
+ * alone left its edge invisible. Below ~480px the pills tighten to
+ * `Spacing.md` horizontal padding — at `Spacing.xl` five labelled pills
+ * overflow a 360px phone viewport and the last tabs sat cut off mid-pill.
+ * The old 30pt trigger inside a
  * 40pt bar was the one navigation control exempt from the app's 44pt touch
  * minimum; the bar height is now derived from the trigger minimum plus its
  * padding, so raising either moves the bar (and `barClearance`) with it.
@@ -32,6 +39,7 @@ import { forwardRef, useEffect, type ForwardRefExoticComponent, type RefAttribut
 import {
   Pressable,
   StyleSheet,
+  useWindowDimensions,
   type GestureResponderEvent,
   type PressableProps,
   type PressableStateCallbackType,
@@ -45,6 +53,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ScreenChromeProvider, Text, type ScreenChrome } from '../../components/ui';
 import { useTheme } from '../../theme/ThemeProvider';
 import { Radius, Spacing } from '../../theme/tokens';
+import { scrollActivePillIntoView, type TabBarDocumentLike } from './webTabBarScroll';
 
 /**
  * The bar's geometry, in one place. `position: fixed` means it reserves no
@@ -108,6 +117,7 @@ const TabPill = forwardRef<View, TabPillProps>(function TabPill(
   ref
 ) {
   const theme = useTheme();
+  const { width } = useWindowDimensions();
   // Hover and press read as the next step of the same wash the selected pill
   // uses, so affordance never introduces a colour the bar does not own. The
   // focused step is `selectedSubtle`, not `accentMuted`: the label stays
@@ -126,6 +136,7 @@ const TabPill = forwardRef<View, TabPillProps>(function TabPill(
       style={({ pressed, hovered, focused }: WebPressState) => [
         style,
         styles.trigger,
+        { paddingHorizontal: width < 480 ? Spacing.md : Spacing.xl },
         isFocused ? { backgroundColor: theme.colors.accentSubtle } : null,
         hovered && !pressed ? { backgroundColor: activeWash } : null,
         pressed ? { backgroundColor: activeWash } : null,
@@ -144,7 +155,7 @@ const TabPill = forwardRef<View, TabPillProps>(function TabPill(
     >
       <Text
         variant="micro"
-        tone={isFocused ? 'accent' : 'tertiary'}
+        tone={isFocused ? 'accent' : 'secondary'}
         numberOfLines={1}
         style={{ fontWeight: isFocused ? '600' : '500' }}
       >
@@ -169,17 +180,12 @@ export default function WebTabsLayout() {
    * hydration comparison.
    */
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-
-    const bar = document.querySelector<HTMLElement>('[role="navigation"][aria-label="Main"]');
-    const active = bar?.querySelector<HTMLElement>('[aria-current="page"]');
-    if (!bar || !active) return;
-
-    const barRect = bar.getBoundingClientRect();
-    const activeRect = active.getBoundingClientRect();
-    if (activeRect.left < barRect.left || activeRect.right > barRect.right) {
-      bar.scrollLeft += activeRect.left - barRect.left - (barRect.width - activeRect.width) / 2;
-    }
+    // The DOM lookup lives in `webTabBarScroll` behind a document-like
+    // interface so it is unit-tested with a fake DOM (the RNTL environment
+    // has no `document`, which is why this effect always no-ops under test).
+    scrollActivePillIntoView(
+      typeof document === 'undefined' ? undefined : (document as unknown as TabBarDocumentLike)
+    );
   }, [pathname]);
 
   return (
@@ -194,7 +200,16 @@ export default function WebTabsLayout() {
             styles.bar,
             // Below the browser's own safe area (zero on a desktop, the status
             // bar on a phone with the page installed to the home screen).
-            { top: BAR_TOP + insets.top, backgroundColor: theme.colors.background },
+            {
+              top: BAR_TOP + insets.top,
+              backgroundColor: theme.colors.surface,
+              borderWidth: theme.hairline,
+              borderColor: theme.colors.borderElevated,
+              // Light lifts the floating bar with a real shadow; dark's
+              // elevation is a deliberate no-op (the border + lifted surface
+              // carry the separation there).
+              ...(theme.name === 'light' ? theme.elevation.raised : null),
+            },
           ]}
         >
           {TABS.map((tab) => (

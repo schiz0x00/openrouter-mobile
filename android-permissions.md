@@ -235,11 +235,26 @@ Prebuild warns:
 generating build noise. Whoever owns `app.json` should delete the key.
 
 ### `predictiveBackGestureEnabled` and the custom scheme
-`"predictiveBackGestureEnabled": true` is fine and supported. The `openrouter://` scheme in the
-manifest comes from the `expo-router` plugin and is inert today — the PKCE flow that would need a
-callback URL is deliberately not wired to any UI (`src/lib/auth/pkce.ts` documents this at length).
-Harmless, but it is a registered deep link that resolves to a screen with no handler; consider
-whether you want it at all.
+`"predictiveBackGestureEnabled": true` is fine and supported. The `ai.openrouter.mobile://` scheme
+in the manifest comes from the `expo-router` plugin and is inert today — the PKCE flow that would
+need a callback URL is deliberately not wired to any UI (`src/lib/auth/pkce.ts` documents this at
+length). Harmless, but it is a registered deep link that resolves to a screen with no handler;
+consider whether you want it at all.
+
+The scheme is bundle-scoped (the same string as the bundle/package ids), not the bare brand name —
+any app could claim `openrouter://`, and iOS hands a contested scheme to one claimant with no
+chooser. Be precise about what that buys: **collision-odds reduction only, not proof of
+ownership.** Any string scheme remains claimable by any other app; nothing about
+`ai.openrouter.mobile://` verifies that this app is its owner.
+
+The durable fix is a human/ops step, not a config edit that can be made blind: once a domain this
+project controls can serve `/.well-known/apple-app-site-association` and
+`/.well-known/assetlinks.json` for `ai.openrouter.mobile`, add `ios.associatedDomains:
+['applinks:<domain>']` and an auto-verified Android `intentFilters` entry (VIEW / BROWSABLE /
+DEFAULT for `https://<domain>`, limited to the `/connect` return path), then switch the
+(currently unwired) PKCE `callback_url` in `src/lib/auth/pkce.ts` to that universal link. Until
+that domain exists, do not document the custom scheme as ownership — see the matching pin and
+comment in `src/__tests__/app-config.test.ts`.
 
 ---
 

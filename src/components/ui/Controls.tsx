@@ -12,9 +12,11 @@
  * `RowGroup` groups use. Explicit props always win over the group density.
  */
 
-import React, { useContext } from 'react';
+import React, { forwardRef, useCallback, useContext, useRef } from 'react';
 import {
   I18nManager,
+  PixelRatio,
+  Platform,
   Pressable,
   StyleSheet,
   View,
@@ -42,6 +44,8 @@ export interface ListRowProps {
   subtitleLines?: number;
   /** Right-aligned value. Kept tabular so a column of rows lines up. */
   value?: string;
+  /** Max lines for value (default 2 so large type wraps). */
+  valueLines?: number;
   valueTone?: TextTone;
   /** Secondary line under `value`, e.g. a percentage share. Max 2 lines. */
   detail?: string;
@@ -76,29 +80,41 @@ export interface ListRowProps {
   accessibilityLabel?: string;
 }
 
-export function ListRow({
-  title,
-  subtitle,
-  titleLines = 2,
-  subtitleLines = 2,
-  value,
-  valueTone = 'secondary',
-  detail,
-  leading,
-  trailing,
-  onPress,
-  navigates,
-  external = false,
-  disabled = false,
-  destructive = false,
-  density,
-  inset = false,
-  expanded,
-  style,
-  testID,
-  accessibilityHint,
-  accessibilityLabel,
-}: ListRowProps) {
+/**
+ * Forwards its ref to the host `Pressable` (pressable rows) or the wrapping
+ * `View` (static rows) — both are `View`-ref hosts in React Native — so a
+ * caller can `setAccessibilityFocus` the row that invoked a sheet/dialog and
+ * land focus back on it when the sheet closes (the workspaces budget-editor
+ * return-focus fix). Without it there is no node handle for the row itself:
+ * the row's `testID` reaches the host, but a testID is not a focus target.
+ */
+export const ListRow = forwardRef<View, ListRowProps>(function ListRow(
+  {
+    title,
+    subtitle,
+    titleLines = 2,
+    subtitleLines = 2,
+    value,
+    valueLines = 2,
+    valueTone = 'secondary',
+    detail,
+    leading,
+    trailing,
+    onPress,
+    navigates,
+    external = false,
+    disabled = false,
+    destructive = false,
+    density,
+    inset = false,
+    expanded,
+    style,
+    testID,
+    accessibilityHint,
+    accessibilityLabel,
+  },
+  ref
+) {
   const theme = useTheme();
   const groupDensity = useContext(GroupedDensityContext);
   // Own prop wins; otherwise the enclosing RowGroup density decides
@@ -156,7 +172,7 @@ export function ListRow({
               variant="callout"
               tone={disabled ? 'disabled' : valueTone}
               tabular
-              numberOfLines={1}
+              numberOfLines={valueLines}
             >
               {value}
             </Text>
@@ -174,15 +190,39 @@ export function ListRow({
           <Icon name="external" size={14} tone="tertiary" />
         </View>
       ) : null}
-      {trailing ? <View style={styles.trailing}>{trailing}</View> : null}
+      {trailing ? <View style={styles.trailingCaller}>{trailing}</View> : null}
       {navigates || (external && !trailing) ? <Chevron /> : null}
     </View>
   );
 
   if (!onPress) {
-    if (!accessibilityLabel) return body;
+    // A disabled static row groups into one accessible stop carrying
+    // `accessibilityState={{ disabled }}` even when the caller supplies no
+    // label/hint — the plain branch used to return the bare body, so e.g.
+    // the workspaces unknown-cadence budget rows announced as ordinary text
+    // and never as disabled, unlike the pressable `BudgetRow` beside them.
+    // Grouped rows always announce the state (false included, like the
+    // pressable branch and `Button`), never a dropped/undefined one.
+    if (!accessibilityLabel && !accessibilityHint && !disabled) {
+      // Enabled plain static row: no extra accessible stop, exactly as
+      // before — but a caller's forwarded ref (or a testID) still needs a
+      // host View to land on, so only the truly bare case returns `body`.
+      if (!testID && ref == null) return body;
+      return (
+        <View ref={ref} testID={testID}>
+          {body}
+        </View>
+      );
+    }
     return (
-      <View accessible accessibilityLabel={a11yLabel} accessibilityHint={accessibilityHint}>
+      <View
+        ref={ref}
+        accessible
+        testID={testID}
+        accessibilityLabel={a11yLabel}
+        accessibilityHint={accessibilityHint}
+        accessibilityState={{ disabled }}
+      >
         {body}
       </View>
     );
@@ -190,6 +230,7 @@ export function ListRow({
 
   return (
     <Pressable
+      ref={ref}
       testID={testID}
       onPress={() => {
         void haptics.selection();
@@ -203,6 +244,11 @@ export function ListRow({
         disabled,
         ...(expanded !== undefined ? { expanded } : null),
       }}
+      {...(Platform.OS === 'web'
+        ? ({
+            ...(expanded !== undefined ? { 'aria-expanded': expanded } : null),
+          } as Record<string, unknown>)
+        : null)}
       style={({
         pressed,
         hovered,
@@ -229,7 +275,7 @@ export function ListRow({
       {body}
     </Pressable>
   );
-}
+});
 
 function Chevron() {
   const theme = useTheme();
@@ -255,8 +301,28 @@ function Chevron() {
   );
 }
 
+export interface SegmentedOption<T extends string> {
+  value: T;
+  label: string;
+  /**
+   * This segment alone is unavailable (the whole-control `disabled` on
+   * `SegmentedProps` still disables every segment). A per-option disabled
+   * segment renders disabled — disabled ink/state, no press, skipped by
+   * keyboard arrows — instead of looking selectable and refusing the tap
+   * in `onChange` (the BYOK workspace-scope case: Global stays selectable
+   * while the workspace roster loads, Workspace does not).
+   */
+  disabled?: boolean;
+  /**
+   * Why this segment is unavailable, announced as its `accessibilityHint`.
+   * Pair it with `disabled` so a screen-reader user hears the reason, not
+   * just that the radio is inert.
+   */
+  disabledReason?: string;
+}
+
 export interface SegmentedProps<T extends string> {
-  options: readonly { value: T; label: string }[];
+  options: readonly SegmentedOption<T>[];
   value: T;
   onChange: (value: T) => void;
   disabled?: boolean;
@@ -272,9 +338,11 @@ export interface SegmentedProps<T extends string> {
  * these segments switch a value, they do not switch panels, and announcing
  * "tab" promises a panel that does not exist.
  *
- * The selected segment lifts with an accent-tinted fill (`selectedSubtle`)
- * and an accent label, so selection is never colour-only on white text over
- * a near-black track. The change stays instant: a sliding pill would cost a
+ * The selected segment lifts with an accent-tinted fill (`selectedSubtle`),
+ * a 1.5pt accent border, and an accent label, so selection is never
+ * colour-only on white text over a near-black track — and never rests on
+ * the hairline `border`, which was ~1.1:1 against the sunken track in
+ * both themes. The change stays instant: a sliding pill would cost a
  * measured width and a UI-thread animation, deferred until it earns it.
  */
 export function Segmented<T extends string>({
@@ -286,10 +354,51 @@ export function Segmented<T extends string>({
   accessibilityLabel,
 }: SegmentedProps<T>) {
   const theme = useTheme();
-  const index = Math.max(
-    0,
-    options.findIndex((o) => o.value === value)
+  const index = options.findIndex((o) => o.value === value);
+  const segmentRefs = useRef<({ focus?: () => void } | null)[]>([]);
+  const fontScale = PixelRatio.getFontScale();
+  const wrapLarge = fontScale >= 1.3 && options.length >= 4;
+  // Per-option disabled folds into the whole-control flag for every
+  // segment-level decision (ink, fill, tab stop, keyboard routing), so the
+  // rest of the component only ever reasons about `segmentDisabled`.
+  const segmentDisabled = useCallback(
+    (option: SegmentedOption<T> | undefined) => disabled || (option?.disabled ?? false),
+    [disabled]
   );
+  const firstEnabledIndex = options.findIndex((o) => !o.disabled);
+  const lastEnabledIndex = options.reduce((last, o, i) => (o.disabled ? last : i), -1);
+  // Next enabled segment from `from` in `direction`, wrapping — arrows must
+  // skip a disabled radio rather than land on (or select) it.
+  const nextEnabledIndex = useCallback(
+    (from: number, direction: 1 | -1): number => {
+      if (disabled || options.length === 0) return -1;
+      for (let step = 1; step <= options.length; step += 1) {
+        const idx =
+          (((from + direction * step) % options.length) + options.length) % options.length;
+        if (!options[idx]?.disabled) return idx;
+      }
+      return -1;
+    },
+    [disabled, options]
+  );
+  const selectAt = useCallback(
+    (i: number) => {
+      const opt = options[i];
+      if (!opt || segmentDisabled(opt)) return;
+      void haptics.selection();
+      onChange(opt.value);
+      if (Platform.OS === 'web') segmentRefs.current[i]?.focus?.();
+    },
+    [onChange, options, segmentDisabled]
+  );
+  // No options, no track: an empty radiogroup (a group with zero radios)
+  // is a dead stop for AT and a stray sunken bar for sighted users.
+  if (options.length === 0) return null;
+  // The one roving tab stop: the selected segment, unless it (or the
+  // no-selection fallback) is per-option disabled — then the first enabled
+  // segment, so the group stays reachable without ever stopping on a
+  // disabled radio.
+  const tabStopIndex = index >= 0 && !options[index]?.disabled ? index : firstEnabledIndex;
   return (
     <View
       accessibilityRole="radiogroup"
@@ -297,7 +406,10 @@ export function Segmented<T extends string>({
       style={[
         {
           flexDirection: 'row',
+          flexWrap: wrapLarge ? 'wrap' : 'nowrap',
           backgroundColor: theme.colors.surfaceSunken,
+          borderWidth: theme.hairline,
+          borderColor: theme.colors.borderStrong,
           borderRadius: theme.radius.sm,
           padding: 2,
           // No container opacity when disabled: the tokens raised
@@ -311,23 +423,77 @@ export function Segmented<T extends string>({
     >
       {options.map((option, i) => {
         const selected = i === index;
+        const optionDisabled = segmentDisabled(option);
+        // Roving tabindex needs exactly one tab stop (see `tabStopIndex`):
+        // the selected segment, or the first enabled one when nothing
+        // enabled is selected, so the group stays reachable and arrows can
+        // select. A per-option disabled segment is never that stop.
+        const tabbable = i === tabStopIndex && !optionDisabled;
         return (
           <Pressable
             key={option.value}
+            ref={(r) => {
+              segmentRefs.current[i] = r;
+            }}
             onPress={() => {
+              // Guarded here as well as by `disabled`: a per-option disabled
+              // segment must never reach `onChange`, whatever drives the press.
+              if (optionDisabled) return;
               void haptics.selection();
               onChange(option.value);
             }}
-            disabled={disabled}
+            disabled={optionDisabled}
             accessibilityRole="radio"
+            {...(Platform.OS === 'web'
+              ? ({
+                  tabIndex: optionDisabled ? -1 : tabbable ? 0 : -1,
+                  'aria-checked': selected,
+                  onKeyDown: (e: {
+                    key: string;
+                    preventDefault?: () => void;
+                    repeat?: boolean;
+                  }) => {
+                    if (optionDisabled || e.repeat) return;
+                    if (e.key === ' ') {
+                      e.preventDefault?.();
+                      void haptics.selection();
+                      onChange(option.value);
+                    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                      e.preventDefault?.();
+                      // APG radio pattern: arrows wrap around the ends and
+                      // skip per-option disabled segments.
+                      selectAt(nextEnabledIndex(i, 1));
+                    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                      e.preventDefault?.();
+                      selectAt(nextEnabledIndex(i, -1));
+                    } else if (e.key === 'Home') {
+                      e.preventDefault?.();
+                      selectAt(firstEnabledIndex);
+                    } else if (e.key === 'End') {
+                      e.preventDefault?.();
+                      selectAt(lastEnabledIndex);
+                    }
+                  },
+                } as Record<string, unknown>)
+              : null)}
             // `selected` *and* `disabled`. The disabled flag was missing, so a
             // greyed-out range picker announced four live options and a
             // screen-reader user could not tell it was inert.
-            accessibilityState={{ selected, disabled }}
+            accessibilityState={{ selected, disabled: optionDisabled }}
             accessibilityLabel={option.label}
-            style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+            accessibilityHint={option.disabled ? option.disabledReason : undefined}
+            style={({
+              pressed,
+              hovered,
+              focused,
+            }: {
+              pressed: boolean;
+              hovered?: boolean;
+              focused?: boolean;
+            }) => [
               {
-                flex: 1,
+                flex: wrapLarge ? undefined : 1,
+                ...(wrapLarge ? { flexBasis: '48%', flexGrow: 1, flexShrink: 1 } : null),
                 // 44pt, the house minimum for every interactive control. This is
                 // the app's primary range picker, so a 32pt segment means a user
                 // aiming at "30d" has a good chance of landing on a neighbour and
@@ -347,22 +513,26 @@ export function Segmented<T extends string>({
                 // tone rather than the accent-tinted selected fill — the
                 // disabled mapping `ListRow`/`Button` use, with no opacity.
                 backgroundColor: selected
-                  ? disabled
+                  ? optionDisabled
                     ? theme.colors.surfacePressed
                     : selectedFill(theme)
                   : 'transparent',
-                borderWidth: selected ? theme.hairline : 0,
-                borderColor: theme.colors.border,
+                // Selected segment gets a 1.5pt accent border: `accent`
+                // clears ~4.8:1 on the light sunken track where the old
+                // hairline `border` was ~1.1:1 (invisible in sunlight).
+                // Every segment reserves the same 1.5pt (transparent when
+                // unselected) so selection never shifts layout.
+                borderWidth: 1.5,
+                borderColor: selected ? theme.colors.accent : 'transparent',
               },
-              // Pressed feedback was missing entirely: the four segments gave
-              // no sign a tap landed until the selection moved, which on a
-              // control that re-queries a whole screen felt like it had
-              // swallowed the press. Opacity rather than a fill, so the
-              // press does not also change which segment reads as selected.
-              pressed && !disabled ? { opacity: theme.press.opacity } : null,
+              pressed && !optionDisabled
+                ? { backgroundColor: theme.colors.surfacePressed }
+                : hovered && !optionDisabled && !selected
+                  ? { backgroundColor: theme.colors.surfacePressed }
+                  : null,
               // Web keyboard focus: the same accent outline `Button` shows,
               // so focus is visible on the radio the keyboard lands on.
-              focused && !disabled
+              focused && !optionDisabled
                 ? {
                     outlineColor: theme.colors.accent,
                     outlineWidth: 2,
@@ -373,9 +543,9 @@ export function Segmented<T extends string>({
           >
             <Text
               variant="caption"
-              tone={disabled ? 'disabled' : selected ? 'accent' : 'tertiary'}
+              tone={optionDisabled ? 'disabled' : selected ? 'accent' : 'tertiary'}
               center
-              style={selected && !disabled ? { fontWeight: '700' } : undefined}
+              style={selected && !optionDisabled ? { fontWeight: '700' } : undefined}
               numberOfLines={2}
             >
               {option.label}
@@ -385,6 +555,44 @@ export function Segmented<T extends string>({
       })}
     </View>
   );
+}
+
+/**
+ * Two-letter monogram for a label. Mirrors `VendorLogo.initialsFor`
+ * (`lib/catalog/vendorLogos` normalisation): a leading `~` variant prefix is
+ * stripped and the rest splits on every non-alphanumeric run, so
+ * `~aion-labs`, `aion/labs` and `my_key_name` all derive two real initials
+ * instead of leaving the `~`/`_` glued to the first token (the old
+ * `/[\s/:.-]+/` split). One deliberate widening vs the vendor copy: non-ASCII
+ * code points (accented/CJK letters and emoji) stay word characters rather
+ * than splitting away, so an emoji-led member name keeps its glyph whole —
+ * `Array.from` below takes the first full code point, never a lone UTF-16
+ * surrogate. ASCII behaviour is identical either way, which is all vendor
+ * slugs contain.
+ */
+function initialsForLabel(label: string): string {
+  const clean = label.trim().replace(/^~/, '');
+  const parts: string[] = [];
+  let current = '';
+  for (const ch of clean) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const isWordChar =
+      (cp >= 0x30 && cp <= 0x39) || // 0-9
+      (cp >= 0x41 && cp <= 0x5a) || // A-Z
+      (cp >= 0x61 && cp <= 0x7a) || // a-z
+      cp >= 0x80; // accented/CJK letters, emoji: word characters, not separators
+    if (isWordChar) {
+      current += ch;
+    } else if (current) {
+      parts.push(current);
+      current = '';
+    }
+  }
+  if (current) parts.push(current);
+  return parts
+    .slice(0, 2)
+    .map((part) => (Array.from(part)[0] ?? '').toUpperCase())
+    .join('');
 }
 
 /** A letter avatar for a model provider or key name. */
@@ -400,12 +608,7 @@ export function Avatar({
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
-  const initials = label
-    .split(/[\s/:.-]+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? '')
-    .join('');
+  const initials = initialsForLabel(label);
 
   return (
     <View
@@ -422,6 +625,7 @@ export function Avatar({
       ]}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
+      {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
     >
       <Text variant="caption" tone="secondary" style={{ fontWeight: '700' }}>
         {initials || '?'}
@@ -437,9 +641,18 @@ const styles = StyleSheet.create({
   rowCompact: { minHeight: 44 },
   main: { flex: 1, minWidth: 0 },
   leading: { width: 36, alignItems: 'center' },
-  trailing: { width: 16, alignItems: 'flex-end' },
+  // Internal affordances only (chevron, external glyph): a fixed 16pt slot so
+  // the glyph column lines up between rows. Caller-supplied `trailing` must
+  // NOT use this — a ~64pt Chip or ~76pt sm Button in a 16pt-minded slot
+  // squeezed the title/value columns beside it.
+  trailing: { minWidth: 16, alignItems: 'flex-end', flexShrink: 0 },
+  // Caller-supplied trailing shrink-wraps its content (no width/minWidth),
+  // so the `main` flex column and the capped value column yield real space
+  // to it instead of ellipsizing against a phantom slot.
+  trailingCaller: { flexShrink: 0 },
   // Was a hard 140pt cap, which truncated long values at large type sizes.
-  // The value column now shrinks (and wraps its detail line) instead of
-  // clipping, while the title column keeps the remaining space.
-  trailingValue: { alignItems: 'flex-end', flexShrink: 1, minWidth: 0 },
+  // The value now wraps to 2 lines instead of ellipsizing, and the column
+  // is capped at 45% of the row so the title column always keeps the
+  // majority of the width at 2.0x Dynamic Type.
+  trailingValue: { alignItems: 'flex-end', flexShrink: 1, minWidth: 0, maxWidth: '45%' },
 });
