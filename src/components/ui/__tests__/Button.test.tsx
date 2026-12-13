@@ -113,29 +113,65 @@ describe('Button states', () => {
 });
 
 describe('Button press feedback', () => {
+  // The responder events a real touch drives through Pressability, which
+  // flips the Pressable into its pressed state (and fires onPressIn/Out).
+  const touchEvent = {
+    persist: () => {},
+    stopPropagation: () => {},
+    preventDefault: () => {},
+    nativeEvent: {
+      timestamp: 1,
+      locationX: 10,
+      locationY: 10,
+      pageX: 10,
+      pageY: 10,
+      target: 1,
+      touches: [],
+      changedTouches: [],
+    },
+  };
+
   it('pressed applies the shared press scale and wash', async () => {
-    await renderInTheme(<Button label="Go" testID="btn" onPress={jest.fn()} />);
-    // Drive Pressability's responder grant (the path a real touch takes),
-    // which flips the Pressable into its pressed state.
-    const event = {
-      persist: () => {},
-      stopPropagation: () => {},
-      preventDefault: () => {},
-      nativeEvent: {
-        timestamp: 1,
-        locationX: 10,
-        locationY: 10,
-        pageX: 10,
-        pageY: 10,
-        target: 1,
-        touches: [],
-        changedTouches: [],
-      },
+    const onPress = jest.fn();
+    const { rerender } = await renderInTheme(<Button label="Go" testID="btn" onPress={onPress} />);
+    await fireEvent(screen.getByTestId('btn'), 'responderGrant', touchEvent);
+    // The animated scale lives on the wrapper Animated.View (the Pressable's
+    // parent), driven by a shared value. The Reanimated test double is a
+    // render-time snapshot whereas the real runtime updates on the UI
+    // thread, so re-render once to observe the settled shared value.
+    await rerender(
+      <ThemeProvider>
+        <Button label="Go" testID="btn" onPress={onPress} />
+      </ThemeProvider>
+    );
+    const wrapper = screen.getByTestId('btn').parent as unknown as {
+      props: { style?: unknown };
     };
-    await fireEvent(screen.getByTestId('btn'), 'responderGrant', event);
+    expect(flatten(wrapper).transform).toEqual([{ scale: themes.light.press.scale }]);
+    // The wash stays on the Pressable itself, with no style-swap transform.
     const style = flatten(screen.getByTestId('btn'));
-    expect(style.transform).toEqual([{ scale: themes.light.press.scale }]);
+    expect(style.transform).toBeUndefined();
     expect(style.backgroundColor).toBe(themes.light.colors.accentPressed);
+  });
+
+  it('releases the press scale back to 1 on press-out', async () => {
+    const onPress = jest.fn();
+    // Fresh element per render: reusing one element object lets React bail
+    // out of the re-render, and the mock animated style would never refresh.
+    const makeButton = () => <Button label="Go" testID="btn" onPress={onPress} />;
+    const { rerender } = await renderInTheme(makeButton());
+    const wrapperStyle = () =>
+      flatten(screen.getByTestId('btn').parent as unknown as { props: { style?: unknown } })
+        .transform;
+    expect(wrapperStyle()).toEqual([{ scale: 1 }]);
+    await fireEvent(screen.getByTestId('btn'), 'responderGrant', touchEvent);
+    await rerender(<ThemeProvider>{makeButton()}</ThemeProvider>);
+    expect(wrapperStyle()).toEqual([{ scale: themes.light.press.scale }]);
+    // Drive `onPressOut` directly (a responder release after a manual
+    // re-render no longer reaches Pressability here).
+    await fireEvent(screen.getByTestId('btn'), 'pressOut', touchEvent);
+    await rerender(<ThemeProvider>{makeButton()}</ThemeProvider>);
+    expect(wrapperStyle()).toEqual([{ scale: 1 }]);
   });
 
   it('fires onPress', async () => {

@@ -89,6 +89,35 @@ describe('ProgressMeter', () => {
     expect(screen.queryByTestId('progress-overflow')).toBeNull();
     expect(screen.getByText('38%')).toBeTruthy();
   });
+
+  it('seeds the fill at its true width on mount', async () => {
+    await renderInTheme(<ProgressMeter value={0.38} caption="Credits used" />);
+    expect(flatStyleOf(screen.getByTestId('progress-fill')).width).toBe('38%');
+  });
+
+  it('animates the fill to the new fraction on refresh instead of jumping', async () => {
+    const { rerender } = await renderInTheme(<ProgressMeter value={0.38} caption="Credits used" />);
+    const next = (
+      <ThemeProvider>
+        <ProgressMeter value={0.75} caption="Credits used" />
+      </ThemeProvider>
+    );
+    await rerender(next);
+    // The Reanimated test double resolves `withTiming` immediately but its
+    // animated style is a render-time snapshot, so one more render observes
+    // the settled shared value (the real runtime updates on the UI thread).
+    await rerender(next);
+    expect(flatStyleOf(screen.getByTestId('progress-fill')).width).toBe('75%');
+    expect(screen.getByText('75%')).toBeTruthy();
+  });
+
+  it('keeps the fill/overflow geometry when animated past the cap', async () => {
+    await renderInTheme(<ProgressMeter value={2} caption="Credits used" />);
+    // Fill reserves the usual share minus the capped overflow segment:
+    // 1 × (1 − 0.35) = 65% fill beside a 35% ticked overflow.
+    expect(flatStyleOf(screen.getByTestId('progress-fill')).width).toBe('65%');
+    expect(flatStyleOf(screen.getByTestId('progress-overflow')).width).toBe('35%');
+  });
 });
 
 describe('consumptionTone', () => {

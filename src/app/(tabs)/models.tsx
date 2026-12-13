@@ -375,6 +375,7 @@ export default function ModelsScreen() {
           scroll away with the list, so the pinned chrome costs the viewport
           two rows, not a quarter of a small phone. */}
       <View
+        testID="models-pinned-controls"
         style={[
           styles.pinned,
           {
@@ -722,9 +723,20 @@ function FreeOnlyPill({
 
 const styles = StyleSheet.create({
   // The list sits outside `Screen`'s scroll container, so it carries the
-  // gutter itself — from the same tokens, not a literal copy of them.
-  listContent: { paddingBottom: Spacing.huge },
+  // gutter itself — from the same tokens, not a literal copy of them. The
+  // 640 cap mirrors `Screen`'s scroll-content cap (and the workspaces list):
+  // pixel-identical at phone widths, centred and readable on tablet/web,
+  // where `scroll={false}` would otherwise stretch the rows edge to edge.
+  listContent: {
+    maxWidth: 640,
+    width: '100%',
+    alignSelf: 'center',
+    paddingBottom: Spacing.huge,
+  },
   pinned: {
+    maxWidth: 640,
+    width: '100%',
+    alignSelf: 'center',
     paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.sm,
     paddingBottom: Spacing.md,

@@ -13,7 +13,7 @@
  */
 
 import React, { useMemo, useRef } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { PixelRatio, Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   Easing,
   useAnimatedStyle,
@@ -41,6 +41,26 @@ const AnimatedView = Animated.createAnimatedComponent(View);
  * separator instead.
  */
 const SLICE_INSET_POINTS = 1;
+
+/**
+ * Upper bound on how far system font scaling may grow the donut centre
+ * (a11y-platform#3). React Native multiplies a `Text`'s fontSize by the
+ * system font scale, and `adjustsFontSizeToFit` then shrinks the result back
+ * to the hole width — at 2.0x the centre rendered at roughly 1x, exactly the
+ * enlargement Dynamic Type exists to provide, while a long total could
+ * shrink almost without bound. Capping the *source* size at 1.3x (the same
+ * cap `TimeSeriesChart` applies to its tick labels) lets a typical total
+ * genuinely grow inside the hole; shrink-to-fit remains only as the guard
+ * for exceptionally long values, and the exact total is always carried by
+ * the chart's accessibility label.
+ */
+export const MAX_CENTRE_FONT_SCALE = 1.3;
+
+/** `systemScale` capped at `MAX_CENTRE_FONT_SCALE`; unusable input reads as 1. */
+export function cappedCentreFontScale(systemScale: number): number {
+  if (!Number.isFinite(systemScale) || systemScale <= 0) return 1;
+  return Math.min(systemScale, MAX_CENTRE_FONT_SCALE);
+}
 
 export interface DonutChartProps {
   items: readonly RankedItem[];
@@ -142,6 +162,14 @@ export function DonutChart({
 
   const centreText = centerValue ?? (total > 0 ? formatValue(total) : undefined);
 
+  // Centre source size, grown by the capped system font scale
+  // (a11y-platform#3) — see `MAX_CENTRE_FONT_SCALE`. The Text below sets
+  // `allowFontScaling={false}` so RN does not multiply this already-scaled
+  // size by the full system scale a second time.
+  const centreScale = cappedCentreFontScale(PixelRatio.getFontScale());
+  const centreFontSize = theme.type.title2.fontSize * centreScale;
+  const centreLineHeight = theme.type.title2.lineHeight * centreScale;
+
   const a11y = useMemo(() => {
     if (slices.length === 0) return 'No spending to break down';
     const parts = slices
@@ -235,7 +263,14 @@ export function DonutChart({
 
         {centreText ? (
           <View style={styles.overlay} pointerEvents="none">
-            <Text variant="title2" tone="primary" numberOfLines={1} adjustsFontSizeToFit>
+            <Text
+              variant="title2"
+              tone="primary"
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              allowFontScaling={false}
+              style={{ fontSize: centreFontSize, lineHeight: centreLineHeight }}
+            >
               {centreText}
             </Text>
             {centerLabel ? (

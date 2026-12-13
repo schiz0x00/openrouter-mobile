@@ -902,7 +902,7 @@ export default function KeysScreen() {
     <Screen scroll={false} testID="keys-screen">
       {/* Pinned above the list, outside it: over up to 100 rows a create
           button inside the list header scrolls away with the title. */}
-      <View style={styles.pinnedCreate}>
+      <View testID="keys-pinned-create" style={styles.pinnedCreate}>
         <Button
           label="Create key"
           block
@@ -1099,12 +1099,25 @@ const styles = StyleSheet.create({
   filterPill: { minHeight: 44, justifyContent: 'center', paddingHorizontal: Spacing.md },
   filterPillSelected: { fontWeight: '700' },
   pressedPill: { opacity: 0.7 },
+  // The 640 cap mirrors `Screen`'s scroll-content cap (and the workspaces
+  // list): pixel-identical at phone widths, centred and readable on
+  // tablet/web, where `scroll={false}` would otherwise stretch the pinned
+  // create row and the list edge to edge.
   pinnedCreate: {
+    maxWidth: 640,
+    width: '100%',
+    alignSelf: 'center',
     paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.sm,
     paddingBottom: Spacing.sm,
   },
-  listContent: { paddingHorizontal: Spacing.lg, paddingBottom: Spacing.huge },
+  listContent: {
+    maxWidth: 640,
+    width: '100%',
+    alignSelf: 'center',
+    paddingHorizontal: Spacing.lg,
+    paddingBottom: Spacing.huge,
+  },
   header: { paddingTop: Spacing.sm, paddingBottom: Spacing.md, gap: Spacing.md },
   separator: { height: Spacing.sm },
   footer: { paddingTop: Spacing.lg, gap: Spacing.sm, paddingBottom: Spacing.sm },

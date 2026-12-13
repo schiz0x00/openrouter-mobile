@@ -32,7 +32,7 @@
  * than allowed to fail with a 403.
  */
 
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Linking, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useQuery } from '@tanstack/react-query';
 
@@ -47,6 +47,7 @@ import {
   InlineLink,
   ListRow,
   Notice,
+  announce,
   Screen,
   Section,
   SectionHeader,
@@ -88,6 +89,15 @@ const BYOK_SETTINGS_URL = 'https://openrouter.ai/settings/integrations';
  * set — and say so ("of those shown") while the set is short.
  */
 const BYOK_PAGE_SIZE = 25;
+
+/**
+ * Pause after the last keystroke before the provider-filter count is
+ * announced to assistive technology (a11y-platform#9) — the same debounce
+ * the models and keys searches use. Announcing per keystroke would talk
+ * over the reader; never announcing left VoiceOver users with no
+ * confirmation of what the search returned.
+ */
+const ANNOUNCE_DEBOUNCE_MS = 500;
 
 /* ------------------------------------------------------------- providers -- */
 
@@ -346,6 +356,31 @@ function CreateByokSheet({ visible, onClose }: { visible: boolean; onClose: () =
         (provider.name ?? '').toLowerCase().includes(needle)
     );
   }, [providers.data, search]);
+
+  // Announce the settled filter count (a11y-platform#9), mirroring models:
+  // only while a search is applied on the provider step, only once per
+  // distinct count, re-armed when the search clears so searching the same
+  // term again announces again. The full catalogue count on load is not
+  // news, and the form step's retained search is not a filter anyone is
+  // looking at any more.
+  const providerFiltering = search.trim() !== '';
+  const providerCountLine =
+    providers.data !== undefined && providerFiltering
+      ? `${filteredProviders.length} of ${providers.data.length} providers match`
+      : null;
+  const lastAnnouncedProviderCount = useRef<string | null>(null);
+  useEffect(() => {
+    if (step !== 'provider' || providerCountLine === null) {
+      lastAnnouncedProviderCount.current = null;
+      return;
+    }
+    if (lastAnnouncedProviderCount.current === providerCountLine) return;
+    const timer = setTimeout(() => {
+      lastAnnouncedProviderCount.current = providerCountLine;
+      announce(providerCountLine);
+    }, ANNOUNCE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [providerCountLine, step]);
 
   const reset = useCallback(() => {
     setStep('provider');
@@ -1108,7 +1143,9 @@ export default function ByokScreen() {
     return (
       <Screen testID="byok-screen">
         <View style={{ gap: theme.spacing.xs }}>
-          <Text variant="title1">BYOK credentials</Text>
+          <Text variant="title1" accessibilityRole="header">
+            BYOK credentials
+          </Text>
         </View>
         <Text variant="caption" tone="tertiary">
           Bring-your-own-key credentials are part of the account-admin surface, which only a
@@ -1155,7 +1192,9 @@ export default function ByokScreen() {
       refreshing={query.isRefetching && !query.isPending}
     >
       <View style={{ gap: theme.spacing.xs }}>
-        <Text variant="title1">BYOK credentials</Text>
+        <Text variant="title1" accessibilityRole="header">
+          BYOK credentials
+        </Text>
         <Text variant="caption" tone="tertiary" tabular>
           {query.isPending ? 'Loading credentials…' : headerSummary}
         </Text>

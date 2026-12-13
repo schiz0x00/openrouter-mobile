@@ -482,7 +482,17 @@ function PrivacyNote() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  listContent: { paddingHorizontal: Spacing.lg, paddingBottom: Spacing.huge },
+  // The 640 cap mirrors `Screen`'s scroll-content cap (and the workspaces
+  // list): pixel-identical at phone widths, centred and readable on
+  // tablet/web, where `scroll={false}` would otherwise stretch the roster
+  // edge to edge.
+  listContent: {
+    maxWidth: 640,
+    width: '100%',
+    alignSelf: 'center',
+    paddingHorizontal: Spacing.lg,
+    paddingBottom: Spacing.huge,
+  },
   header: { paddingTop: Spacing.sm, paddingBottom: Spacing.md, gap: Spacing.md },
   headerGroup: { gap: Spacing.md },
   footer: { paddingTop: Spacing.lg },

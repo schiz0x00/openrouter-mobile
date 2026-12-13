@@ -12,9 +12,10 @@
  * The composition assertions pin the `NoKeyState` re-implementation: the
  * gate is the shared left-aligned bordered card (capability title as the one
  * header, capability body as the copy), ONE primary row holding the
- * Create-or-Paste pair, and the docs link as the single secondary. The props
- * signature (`{ capability, style }`) is unchanged, so Overview/Usage/Keys
- * keep compiling against it.
+ * Create-or-Paste pair, and the docs link as the single secondary. The
+ * combined form (a capability *list*, for a credential missing more than
+ * one) keeps that shape: every listed title/body in the one card, still
+ * one docs link and one Create/Paste row.
  */
 
 import { fireEvent, screen } from '@testing-library/react-native';
@@ -70,6 +71,31 @@ describe('ManagementGate', () => {
     expect(screen.getAllByRole('button')).toHaveLength(2);
     expect(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey)).toBeTruthy();
     expect(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey)).toBeTruthy();
+    expect(screen.getAllByRole('link')).toHaveLength(1);
+    expect(screen.getByText('How Management keys work')).toBeTruthy();
+  });
+
+  it('renders the combined gate for a capability list: both titles and bodies, one docs link, one Create/Paste row', async () => {
+    await renderScreen(<ManagementGate capability={['credits.balance', 'analytics.query']} />, {
+      tier: 'regular',
+    });
+
+    // Every listed capability's title/body, verbatim — the analytics title
+    // must not be dropped just because it is second in the list.
+    expect(screen.getByText(MANAGEMENT_REQUIRED_COPY['credits.balance'].title)).toBeTruthy();
+    expect(screen.getByText(MANAGEMENT_REQUIRED_COPY['credits.balance'].body)).toBeTruthy();
+    expect(screen.getByText(MANAGEMENT_REQUIRED_COPY['analytics.query'].title)).toBeTruthy();
+    expect(screen.getByText(MANAGEMENT_REQUIRED_COPY['analytics.query'].body)).toBeTruthy();
+
+    // Still exactly one pair of actions and one docs link — the combined
+    // gate replaces two stacked gates, it does not stack them into one card.
+    expect(screen.getAllByRole('button')).toHaveLength(2);
+    expect(screen.getAllByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey)).toHaveLength(
+      1
+    );
+    expect(screen.getAllByText(MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey)).toHaveLength(
+      1
+    );
     expect(screen.getAllByRole('link')).toHaveLength(1);
     expect(screen.getByText('How Management keys work')).toBeTruthy();
   });

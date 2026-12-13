@@ -21,7 +21,7 @@
 
 import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
-import { Modal } from 'react-native';
+import { AccessibilityInfo, Modal } from 'react-native';
 
 import ByokScreen from '../byok';
 import { ApiError } from '../../lib/api/errors';
@@ -311,6 +311,43 @@ describe('a toggle the server refuses', () => {
 });
 
 describe('creating a credential', () => {
+  it('carries the header role on the screen title', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    const title = await result.findByText('BYOK credentials');
+    expect(title.props.accessibilityRole).toBe('header');
+  });
+
+  it('announces the settled provider-filter count after a typing pause', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({
+        fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+        fetchProviders: PROVIDER_CATALOGUE,
+      });
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+      await fireEvent.press(result.getByText('Add a credential'));
+      await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+      // Opening the picker with an empty search announces nothing — the
+      // full-catalogue count is not news.
+      expect(spy).not.toHaveBeenCalledWith(expect.stringContaining('providers match'));
+
+      await fireEvent.changeText(result.getByLabelText('Search providers'), 'open');
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('1 of 2 providers match'), {
+        timeout: 3000,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('warns before submit that the new credential has no allowlists', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },

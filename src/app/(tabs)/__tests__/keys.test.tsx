@@ -20,7 +20,7 @@
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import React from 'react';
-import { AccessibilityInfo } from 'react-native';
+import { AccessibilityInfo, StyleSheet } from 'react-native';
 
 import KeysScreen from '../keys';
 import {
@@ -409,5 +409,28 @@ describe('keyForm', () => {
     // A summary result captions identically to the record it came from.
     const summary = summarizeKeyUsage({ usage: 10, limit: 50, limit_remaining: 40 });
     expect(capMeterCaption(summary)).toBe('$10.00 of $50.00');
+  });
+});
+
+describe('wide-screen width cap', () => {
+  it('caps the list content and the pinned create row at 640, centred', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+
+    const content = StyleSheet.flatten(
+      result.getByTestId('keys-list').props.contentContainerStyle as never
+    ) as Record<string, unknown>;
+    expect(content.maxWidth).toBe(640);
+    expect(content.width).toBe('100%');
+    expect(content.alignSelf).toBe('center');
+
+    const pinned = StyleSheet.flatten(
+      result.getByTestId('keys-pinned-create').props.style as never
+    ) as Record<string, unknown>;
+    expect(pinned.maxWidth).toBe(640);
+    expect(pinned.width).toBe('100%');
+    expect(pinned.alignSelf).toBe('center');
   });
 });

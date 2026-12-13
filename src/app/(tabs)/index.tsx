@@ -32,7 +32,7 @@
 
 import { useRouter } from 'expo-router';
 import React, { useCallback, useMemo } from 'react';
-import { Linking, Pressable, StyleSheet, View } from 'react-native';
+import { I18nManager, Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { RankedBars, TimeSeriesChart } from '../../components/charts';
 import { FreshnessNote } from '../../components/FreshnessNote';
@@ -46,6 +46,7 @@ import {
   EmptyState,
   ErrorState,
   MoneyDisplay,
+  PreviousWindowNote,
   ProgressMeter,
   Screen,
   ScreenTitle,
@@ -634,10 +635,23 @@ export default function OverviewScreen() {
 
   // A range change keeps the previous window's rows on screen (see
   // `keepSameAccountData`) and the new ones replace them in one commit. While
-  // that is pending the analytics sections are dimmed, so the reader can see
-  // the figures are the old window's and nothing jumps when they change.
-  const switching = overviewQuery.isPlaceholderData || modelsQuery.isPlaceholderData;
-  const switchingStyle = switching ? styles.switching : null;
+  // that is pending the analytics sections are NOT dimmed — an opacity crush
+  // over the whole section takes every figure in it under readable contrast
+  // (a11y-platform#8). Instead, mirroring Usage: each stale section carries
+  // `accessibilityState={{ busy }}` and says "Showing previous window" in
+  // words, and only the chart's own Svg fill is muted (its `color` below).
+  // Per-query, matching each section's note: a section is busy only while
+  // *its own* query is serving the previous window, not while a sibling
+  // query happens to be stale.
+  const overviewSwitching = overviewQuery.isPlaceholderData;
+  const modelsSwitching = modelsQuery.isPlaceholderData;
+
+  // The capabilities this credential is missing, for the one combined gate
+  // after Key limits: a regular key lacks both, a Management key neither.
+  const missingCapabilities = [
+    ...(canBalance ? [] : (['credits.balance'] as const)),
+    ...(canAnalytics ? [] : (['analytics.query'] as const)),
+  ];
 
   // Label the chart from the buckets actually plotted: the first and last
   // retained points, never the (exclusive) range end, which claims a day of
@@ -824,51 +838,96 @@ export default function OverviewScreen() {
             </Surface>
           </Section>
         ) : (
-          <Section style={switchingStyle}>
-            <SectionHeader title="Spend over time" />
-            {!overviewSettled ? (
-              overviewQuery.isPending ? (
-                <View style={{ gap: theme.spacing.md }}>
-                  <SkeletonChart height={190} />
-                  <Skeleton width="70%" height={13} />
-                </View>
-              ) : overviewQuery.error ? (
-                // The chart section owns this read's failure. The stats
-                // section below renders nothing in this state rather than a
-                // second copy of the same error. A *background* refetch
-                // failure is not this case — retained data stays plotted and
-                // the freshness line above reports the read as stale.
-                <ErrorState
-                  compact
-                  style={STATE}
-                  error={toApiError(overviewQuery.error)}
-                  onRetry={() => {
-                    void overviewQuery.refetch();
-                    void previousQuery.refetch();
-                  }}
-                />
-              ) : null
-            ) : series === null ? null : seriesEmpty ? (
-              spendFreeStats ? (
-                // Free but active: the spend chart is legitimately blank, so
-                // the well promotes tokens to the display slot and says the
-                // one honest zero-spend sentence, instead of a prose wall
-                // about why nothing was billed.
-                <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.xs }}>
-                  <Text variant="overline" tone="tertiary">
-                    Tokens
-                  </Text>
-                  <Text
-                    variant="display"
-                    accessibilityLabel={`${formatInteger(spendFreeStats.promptTokens + spendFreeStats.completionTokens)} tokens`}
+          <Section>
+            <View
+              style={{ gap: theme.spacing.md }}
+              accessibilityState={{ busy: overviewSwitching }}
+            >
+              <SectionHeader title="Spend over time" />
+              {overviewQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+              {!overviewSettled ? (
+                overviewQuery.isPending ? (
+                  <View style={{ gap: theme.spacing.md }}>
+                    <SkeletonChart height={190} />
+                    <Skeleton width="70%" height={13} />
+                  </View>
+                ) : overviewQuery.error ? (
+                  // The chart section owns this read's failure. The stats
+                  // section below renders nothing in this state rather than a
+                  // second copy of the same error. A *background* refetch
+                  // failure is not this case — retained data stays plotted and
+                  // the freshness line above reports the read as stale.
+                  <ErrorState
+                    compact
+                    style={STATE}
+                    error={toApiError(overviewQuery.error)}
+                    onRetry={() => {
+                      void overviewQuery.refetch();
+                      void previousQuery.refetch();
+                    }}
+                  />
+                ) : null
+              ) : series === null ? null : seriesEmpty ? (
+                spendFreeStats ? (
+                  // Free but active: the spend chart is legitimately blank, so
+                  // the well promotes tokens to the display slot and says the
+                  // one honest zero-spend sentence, instead of a prose wall
+                  // about why nothing was billed.
+                  <Surface
+                    level="base"
+                    padding={theme.spacing.lg}
+                    style={{ gap: theme.spacing.xs }}
                   >
-                    {formatTokens(spendFreeStats.promptTokens + spendFreeStats.completionTokens)}
-                  </Text>
-                  <Text variant="captionStrong" tone="secondary">
-                    All requests free in this window
-                  </Text>
+                    <Text variant="overline" tone="tertiary">
+                      Tokens
+                    </Text>
+                    <Text
+                      variant="display"
+                      accessibilityLabel={`${formatInteger(spendFreeStats.promptTokens + spendFreeStats.completionTokens)} tokens`}
+                    >
+                      {formatTokens(spendFreeStats.promptTokens + spendFreeStats.completionTokens)}
+                    </Text>
+                    <Text variant="captionStrong" tone="secondary">
+                      All requests free in this window
+                    </Text>
+                    <Text variant="caption" tone="tertiary">
+                      {`${formatInteger(spendFreeStats.requests)} requests · ${formatMoney(spendFreeStats.totalCost)} spend`}
+                    </Text>
+                    {chartRangeLabel ? (
+                      <Text variant="micro" tone="tertiary">
+                        {chartRangeLabel}
+                      </Text>
+                    ) : null}
+                  </Surface>
+                ) : (
+                  <Surface level="base" padding={theme.spacing.lg}>
+                    <EmptyState
+                      compact
+                      icon="usage"
+                      style={STATE}
+                      title="No spend recorded"
+                      body="Nothing was billed in this window."
+                      action={showLast90DaysAction}
+                    />
+                  </Surface>
+                )
+              ) : (
+                <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.sm }}>
+                  <TimeSeriesChart
+                    timestamps={chartTimestamps}
+                    values={chartValues}
+                    granularity={series.granularity}
+                    valueKind="money"
+                    height={190}
+                    accessibilityLabel={chartAccessibilityLabel}
+                    color={overviewSwitching ? theme.colors.textTertiary : undefined}
+                  />
                   <Text variant="caption" tone="tertiary">
-                    {`${formatInteger(spendFreeStats.requests)} requests · ${formatMoney(spendFreeStats.totalCost)} spend`}
+                    {[
+                      `${formatMoney(series.total)} total`,
+                      describeShape(series),
+                      `~${formatMoney(dailyMean(series))}/day`,
+                    ].join(' · ')}
                   </Text>
                   {chartRangeLabel ? (
                     <Text variant="micro" tone="tertiary">
@@ -876,107 +935,76 @@ export default function OverviewScreen() {
                     </Text>
                   ) : null}
                 </Surface>
-              ) : (
-                <Surface level="base" padding={theme.spacing.lg}>
-                  <EmptyState
-                    compact
-                    icon="usage"
-                    style={STATE}
-                    title="No spend recorded"
-                    body="Nothing was billed in this window."
-                    action={showLast90DaysAction}
-                  />
-                </Surface>
-              )
-            ) : (
-              <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.sm }}>
-                <TimeSeriesChart
-                  timestamps={chartTimestamps}
-                  values={chartValues}
-                  granularity={series.granularity}
-                  valueKind="money"
-                  height={190}
-                  accessibilityLabel={chartAccessibilityLabel}
-                />
-                <Text variant="caption" tone="tertiary">
-                  {[
-                    `${formatMoney(series.total)} total`,
-                    describeShape(series),
-                    `~${formatMoney(dailyMean(series))}/day`,
-                  ].join(' · ')}
-                </Text>
-                {chartRangeLabel ? (
-                  <Text variant="micro" tone="tertiary">
-                    {chartRangeLabel}
-                  </Text>
-                ) : null}
-              </Surface>
-            )}
+              )}
+            </View>
           </Section>
         )
       ) : null}
 
       {/* -------------------------------------------------------- stat row */}
       {canAnalytics && !analyticsAllEmpty ? (
-        <Section style={switchingStyle}>
-          <SectionHeader title="This period" />
-          {!overviewSettled ? (
-            // Pending: skeleton. Failed with nothing cached: the chart
-            // section above owns the one ErrorState for this shared read, so
-            // this section stays quiet instead of shouting the same sentence.
-            overviewQuery.isPending ? (
-              <SkeletonStats count={4} />
-            ) : null
-          ) : stats === null ? null : (
-            <Surface level="base" padding={theme.spacing.lg}>
-              <View style={[styles.grid, { gap: theme.spacing.lg }]}>
-                <Stat
-                  label="Requests"
-                  value={formatInteger(stats.requests)}
-                  delta={requestsDelta.delta}
-                  deltaTone="neutral"
-                  detail={requestsDelta.detail}
-                  style={styles.cell}
-                />
-                <Stat
-                  label="Tokens"
-                  value={formatTokens(totalTokens)}
-                  delta={tokensDelta.delta}
-                  deltaTone="neutral"
-                  detail={tokensDelta.detail}
-                  style={styles.cell}
-                />
-                <Stat
-                  label="Cost per request"
-                  value={formatMoney(stats.costPerRequest)}
-                  delta={costPerRequestDelta.delta}
-                  deltaTone="semantic"
-                  higherIsBetter={false}
-                  detail={
-                    costPerRequestDelta.detail ??
-                    (stats.spendFree ? 'All requests free' : undefined)
-                  }
-                  style={styles.cell}
-                />
-                {stats.reasoningShare !== null ? (
+        <Section>
+          <View style={{ gap: theme.spacing.md }} accessibilityState={{ busy: overviewSwitching }}>
+            <SectionHeader title="This period" />
+            {overviewQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+            {!overviewSettled ? (
+              // Pending: skeleton. Failed with nothing cached: the chart
+              // section above owns the one ErrorState for this shared read, so
+              // this section stays quiet instead of shouting the same sentence.
+              overviewQuery.isPending ? (
+                <SkeletonStats count={4} />
+              ) : null
+            ) : stats === null ? null : (
+              <Surface level="base" padding={theme.spacing.lg}>
+                <View style={[styles.grid, { gap: theme.spacing.lg }]}>
                   <Stat
-                    label="Reasoning share"
-                    value={formatPercent(stats.reasoningShare, { decimals: 0 })}
-                    detail={`of ${formatTokens(stats.completionTokens)} output`}
+                    label="Requests"
+                    value={formatInteger(stats.requests)}
+                    delta={requestsDelta.delta}
+                    deltaTone="neutral"
+                    detail={requestsDelta.detail}
                     style={styles.cell}
                   />
-                ) : (
                   <Stat
-                    label="Reasoning share"
-                    value="—"
-                    detail="No output tokens"
+                    label="Tokens"
+                    value={formatTokens(totalTokens)}
+                    delta={tokensDelta.delta}
+                    deltaTone="neutral"
+                    detail={tokensDelta.detail}
                     style={styles.cell}
                   />
-                )}
-              </View>
-              {overviewQuery.data?.truncated ? <TruncationNote /> : null}
-            </Surface>
-          )}
+                  <Stat
+                    label="Cost per request"
+                    value={formatMoney(stats.costPerRequest)}
+                    delta={costPerRequestDelta.delta}
+                    deltaTone="semantic"
+                    higherIsBetter={false}
+                    detail={
+                      costPerRequestDelta.detail ??
+                      (stats.spendFree ? 'All requests free' : undefined)
+                    }
+                    style={styles.cell}
+                  />
+                  {stats.reasoningShare !== null ? (
+                    <Stat
+                      label="Reasoning share"
+                      value={formatPercent(stats.reasoningShare, { decimals: 0 })}
+                      detail={`of ${formatTokens(stats.completionTokens)} output`}
+                      style={styles.cell}
+                    />
+                  ) : (
+                    <Stat
+                      label="Reasoning share"
+                      value="—"
+                      detail="No output tokens"
+                      style={styles.cell}
+                    />
+                  )}
+                </View>
+                {overviewQuery.data?.truncated ? <TruncationNote /> : null}
+              </Surface>
+            )}
+          </View>
         </Section>
       ) : null}
 
@@ -1052,7 +1080,12 @@ export default function OverviewScreen() {
                   >
                     Set a limit at openrouter.ai/settings/keys
                   </Text>
-                  <Icon name="chevron" size={16} tone="tertiary" />
+                  {/* Mirrored in RTL (the `ListRow` pattern in Controls.tsx):
+                      the row flexes to the trailing edge automatically, but
+                      the glyph itself still points the LTR way until flipped. */}
+                  <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
+                    <Icon name="chevron" size={16} tone="tertiary" />
+                  </View>
                 </Pressable>
               </>
             ) : (
@@ -1163,65 +1196,71 @@ export default function OverviewScreen() {
         )}
       </Section>
 
-      {/* One gate, after the content a regular key *can* use — not two
-          stacked before it. It carries the balance capability copy, which is
-          also the sentence that explains why this key's own limits above are
-          all a regular key gets to see. */}
-      {!canBalance || !canAnalytics ? (
+      {/* One combined gate, after the content a regular key *can* use — not
+          two stacked before it. When both capabilities are missing (the
+          regular key) it lists each one's title/body in the one card, with
+          the one docs link and the one Create/Paste row; when only one is
+          missing it is that capability's single gate. */}
+      {missingCapabilities.length > 0 ? (
         <Section>
-          <ManagementGate capability={!canBalance ? 'credits.balance' : 'analytics.query'} />
+          <ManagementGate capability={missingCapabilities} />
         </Section>
       ) : null}
 
       {/* ------------------------------------------------------ top models */}
       {canAnalytics && !analyticsAllEmpty ? (
-        <Section style={switchingStyle}>
-          <SectionHeader title="Top models" />
-          {!modelsSettled ? (
-            modelsQuery.isPending ? (
-              <View style={{ gap: theme.spacing.md }}>
-                <Skeleton width="80%" height={13} />
-                <Skeleton width="65%" height={13} />
-                <Skeleton width="70%" height={13} />
-              </View>
-            ) : modelsQuery.error ? (
-              <ErrorState
-                compact
-                style={STATE}
-                error={toApiError(modelsQuery.error)}
-                onRetry={() => void modelsQuery.refetch()}
-              />
-            ) : null
-          ) : topModelsRaw.length === 0 ? (
-            <Text variant="caption" tone="secondary">
-              No models recorded in this window.
-            </Text>
-          ) : (
-            <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.md }}>
-              {zeroSpendRanking ? (
-                <Text variant="caption" tone="tertiary">
-                  Ranked by tokens — no spend in this window
-                </Text>
-              ) : null}
-              <RankedBars
-                items={topModels}
-                formatValue={
-                  zeroSpendRanking ? (value) => formatTokens(value) : (value) => formatMoney(value)
-                }
-                formatDetail={(item) => {
-                  if (zeroSpendRanking) return `${formatInteger(item.requestCount)} req`;
-                  if (item.key === '__other__') return `${formatTokens(item.tokens)} tok`;
-                  return item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined;
-                }}
-                onPressItem={openModel}
-                isItemPressable={isModelPressable}
-                leading={renderModelLeading}
-                maxRows={MODEL_LIMIT + 1}
-                accessibilityLabel="Top models"
-              />
-              {modelsQuery.data?.truncated ? <TruncationNote /> : null}
-            </Surface>
-          )}
+        <Section>
+          <View style={{ gap: theme.spacing.md }} accessibilityState={{ busy: modelsSwitching }}>
+            <SectionHeader title="Top models" />
+            {modelsQuery.isPlaceholderData ? <PreviousWindowNote /> : null}
+            {!modelsSettled ? (
+              modelsQuery.isPending ? (
+                <View style={{ gap: theme.spacing.md }}>
+                  <Skeleton width="80%" height={13} />
+                  <Skeleton width="65%" height={13} />
+                  <Skeleton width="70%" height={13} />
+                </View>
+              ) : modelsQuery.error ? (
+                <ErrorState
+                  compact
+                  style={STATE}
+                  error={toApiError(modelsQuery.error)}
+                  onRetry={() => void modelsQuery.refetch()}
+                />
+              ) : null
+            ) : topModelsRaw.length === 0 ? (
+              <Text variant="caption" tone="secondary">
+                No models recorded in this window.
+              </Text>
+            ) : (
+              <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.md }}>
+                {zeroSpendRanking ? (
+                  <Text variant="caption" tone="tertiary">
+                    Ranked by tokens — no spend in this window
+                  </Text>
+                ) : null}
+                <RankedBars
+                  items={topModels}
+                  formatValue={
+                    zeroSpendRanking
+                      ? (value) => formatTokens(value)
+                      : (value) => formatMoney(value)
+                  }
+                  formatDetail={(item) => {
+                    if (zeroSpendRanking) return `${formatInteger(item.requestCount)} req`;
+                    if (item.key === '__other__') return `${formatTokens(item.tokens)} tok`;
+                    return item.hasShare ? formatPercent(item.share, { decimals: 0 }) : undefined;
+                  }}
+                  onPressItem={openModel}
+                  isItemPressable={isModelPressable}
+                  leading={renderModelLeading}
+                  maxRows={MODEL_LIMIT + 1}
+                  accessibilityLabel="Top models"
+                />
+                {modelsQuery.data?.truncated ? <TruncationNote /> : null}
+              </Surface>
+            )}
+          </View>
         </Section>
       ) : null}
     </Screen>
@@ -1246,8 +1285,6 @@ function TruncationNote() {
 }
 
 const styles = StyleSheet.create({
-  /** The previous window's figures, while the selected one loads. */
-  switching: { opacity: 0.55 },
   grid: { flexDirection: 'row', flexWrap: 'wrap' },
   // Container-only gap (set from the theme at the call site); cells flex at
   // 47% so two columns survive to ~280dp and one column wraps gracefully

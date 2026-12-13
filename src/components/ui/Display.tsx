@@ -10,11 +10,17 @@
  *     where an empty track reads as a broken meter
  */
 
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Pressable, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 
 import { type Theme } from '../../theme/tokens';
-import { haptics, useTheme } from '../../theme/ThemeProvider';
+import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { formatExact, formatMoney, formatPercent } from '../../lib/format/numbers';
 import { Surface } from './Surface';
 import { Text, type TextTone } from './Text';
@@ -209,6 +215,7 @@ export function ProgressMeter({
   style,
 }: ProgressMeterProps) {
   const theme = useTheme();
+  const reduceMotion = useReduceMotion();
   const effective = unclampedRatio ?? value;
   const fill =
     tone === 'accent'
@@ -219,12 +226,56 @@ export function ProgressMeter({
           ? theme.colors.warning
           : theme.colors.danger;
 
+  // Measured-ness and the clamped geometry are computed before the hooks so
+  // the animation hooks below run unconditionally on every render, including
+  // the no-track branch (hooks may not sit below an early return).
+  const measuredValue =
+    typeof effective === 'number' && Number.isFinite(effective) ? effective : null;
+  const clamped = measuredValue === null ? 0 : Math.max(0, Math.min(1, measuredValue));
+  // The overflow segment is a marker past the cap, not a scaled measure: its
+  // share is floored so a 2% overage is visible at all and capped so a 3×
+  // overage still reads as a meter. The exact figure is in the caption
+  // percentage and the accessibility label, both from `effective`.
+  const overflowShare =
+    measuredValue !== null && measuredValue > 1
+      ? Math.min(0.35, Math.max(0.08, measuredValue - 1))
+      : 0;
+  const over = overflowShare > 0;
+  // The fill's share of the track: everything except the overflow segment
+  // reserved at the right edge. This is the value the animation drives, so
+  // crossing the cap animates the fill back as the overflow segment appears.
+  const fillFraction = clamped * (1 - overflowShare);
+
+  // The fill animates between refreshes instead of jumping: a meter that
+  // snaps from 38% to 61% on every poll reads as a glitch next to the chart
+  // entrances. Seeded at the current fraction so a first mount renders at
+  // its true width (no entrance sweep — cards mount and remount constantly,
+  // and a fill that grows from empty on every tab visit is noise, not
+  // feedback); later changes `withTiming` to the new fraction over
+  // `motion.duration.base`. Width only — the one property this animation
+  // may touch. Reduce Motion settles instantly, as everywhere else.
+  const fillProgress = useSharedValue(fillFraction);
+  useEffect(() => {
+    if (reduceMotion) {
+      fillProgress.value = fillFraction;
+      return;
+    }
+    fillProgress.value = withTiming(fillFraction, {
+      duration: theme.motion.duration.base,
+      // The easeOut curve's neighbour in Reanimated's set (the token's
+      // cubic-bezier points are for RN Animated; every animated component
+      // in the app uses this same out-cubic).
+      easing: Easing.out(Easing.cubic),
+    });
+  }, [fillFraction, reduceMotion, fillProgress, theme]);
+  const fillStyle = useAnimatedStyle(() => ({ width: `${fillProgress.value * 100}%` }));
+
   // No cap, or a consumption nobody measured: **no track at all**. An empty
   // grey track beside a "—" reads as a broken or still-loading meter (the
   // uncapped-key card did exactly this), and the warning tone never showed
   // because the fill was 0% wide. The label and "No limit" carry the whole
   // statement. A NaN ratio is unmeasured too, never rendered as a width.
-  if (effective === null || effective === undefined || !Number.isFinite(effective)) {
+  if (measuredValue === null) {
     const name = accessibilityLabel ?? caption ?? 'Progress';
     return (
       <View
@@ -244,13 +295,6 @@ export function ProgressMeter({
     );
   }
 
-  const clamped = Math.max(0, Math.min(1, effective));
-  const over = effective > 1;
-  // The overflow segment is a marker past the cap, not a scaled measure: its
-  // share is floored so a 2% overage is visible at all and capped so a 3×
-  // overage still reads as a meter. The exact figure is in the caption
-  // percentage and the accessibility label, both from `effective`.
-  const overflowShare = over ? Math.min(0.35, Math.max(0.08, effective - 1)) : 0;
   const percent = formatPercent(effective, { decimals: 0 });
   const name = accessibilityLabel ?? caption ?? 'Progress';
 
@@ -280,13 +324,16 @@ export function ProgressMeter({
         accessibilityLabel={over ? `${name}: ${percent} used, over the limit` : name}
         accessibilityValue={{ min: 0, max: 100, now: Math.round(clamped * 100) }}
       >
-        <View
-          style={{
-            width: `${(clamped - overflowShare * clamped) * 100}%`,
-            height: '100%',
-            borderRadius: height / 2,
-            backgroundColor: fill,
-          }}
+        <Animated.View
+          testID="progress-fill"
+          style={[
+            {
+              height: '100%',
+              borderRadius: height / 2,
+              backgroundColor: fill,
+            },
+            fillStyle,
+          ]}
         />
         {over ? (
           <View

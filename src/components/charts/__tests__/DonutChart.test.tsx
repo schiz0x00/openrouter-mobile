@@ -12,11 +12,13 @@
 import type { RenderResult } from '@testing-library/react-native';
 import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
+import { PixelRatio, StyleSheet } from 'react-native';
 
 import type { RankedItem } from '../../../lib/analytics/series';
 import { formatMoney } from '../../../lib/format/numbers';
+import { TypeScale } from '../../../theme/tokens';
 import { renderScreen } from '../../../testing/screen';
-import { DonutChart } from '../DonutChart';
+import { DonutChart, MAX_CENTRE_FONT_SCALE, cappedCentreFontScale } from '../DonutChart';
 
 function item(
   key: string,
@@ -152,6 +154,73 @@ describe('DonutChart colours and totals', () => {
     const label = result.getByLabelText(/Spend by 1 category/).props.accessibilityLabel as string;
     expect(label).not.toContain('%');
     expect(label).toContain('A model $10.00');
+  });
+});
+
+describe('DonutChart centre Dynamic Type (a11y-platform#3)', () => {
+  /** The host carrying the centre value, with its props. */
+  function centreHost(result: RenderResult, text: string) {
+    const host = allHosts(result).find(
+      (node) => node.children.length === 1 && node.children[0] === text && node.props.style != null
+    );
+    if (!host) throw new Error(`No centre text host for "${text}"`);
+    return host;
+  }
+
+  function centreFont(result: RenderResult, text = '$15.00') {
+    const host = centreHost(result, text);
+    const flat = StyleSheet.flatten(host.props.style as never) as {
+      fontSize?: number;
+      lineHeight?: number;
+    };
+    return { props: host.props, fontSize: flat.fontSize, lineHeight: flat.lineHeight };
+  }
+
+  const twoSlices = () => [item('a/model', 'A model', 10), item('b/model', 'B model', 5)];
+
+  it('caps the centre scale at 1.3x (and harmless input at 1x)', () => {
+    expect(MAX_CENTRE_FONT_SCALE).toBe(1.3);
+    expect(cappedCentreFontScale(1)).toBe(1);
+    expect(cappedCentreFontScale(1.15)).toBe(1.15);
+    expect(cappedCentreFontScale(1.3)).toBe(1.3);
+    expect(cappedCentreFontScale(2)).toBe(1.3);
+    expect(cappedCentreFontScale(0)).toBe(1);
+    expect(cappedCentreFontScale(-1)).toBe(1);
+    expect(cappedCentreFontScale(Number.NaN)).toBe(1);
+    expect(cappedCentreFontScale(Number.POSITIVE_INFINITY)).toBe(1);
+  });
+
+  it('grows the centre source size at 2.0x, capped — no shrink-to-1x defeat', async () => {
+    const spy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(2);
+    try {
+      const result = await renderScreen(<DonutChart items={twoSlices()} formatValue={money} />);
+      const centre = centreFont(result);
+      // Genuinely larger than the 1x token size, but bounded by the cap —
+      // RN's own scaling is off so the already-scaled size is not doubled.
+      expect(centre.fontSize).toBe(TypeScale.title2.fontSize * MAX_CENTRE_FONT_SCALE);
+      expect(centre.fontSize).toBeGreaterThan(TypeScale.title2.fontSize);
+      expect(centre.lineHeight).toBe(TypeScale.title2.lineHeight * MAX_CENTRE_FONT_SCALE);
+      expect(centre.props.allowFontScaling).toBe(false);
+      // Shrink-to-fit stays, now only as the guard for over-long totals…
+      expect(centre.props.adjustsFontSizeToFit).toBe(true);
+      expect(centre.props.numberOfLines).toBe(1);
+      // …and the full exact total is in the spoken label regardless.
+      expect(result.getByLabelText(/Total \$15\.00/)).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('renders the centre at the plain token size at 1.0x', async () => {
+    const spy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(1);
+    try {
+      const result = await renderScreen(<DonutChart items={twoSlices()} formatValue={money} />);
+      const centre = centreFont(result);
+      expect(centre.fontSize).toBe(TypeScale.title2.fontSize);
+      expect(centre.lineHeight).toBe(TypeScale.title2.lineHeight);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

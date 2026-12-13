@@ -25,7 +25,7 @@
 
 import { fireEvent, userEvent } from '@testing-library/react-native';
 import React from 'react';
-import { AccessibilityInfo, FlatList } from 'react-native';
+import { AccessibilityInfo, FlatList, StyleSheet } from 'react-native';
 
 import ModelsScreen from '../models';
 import { ApiError } from '../../../lib/api/errors';
@@ -305,6 +305,10 @@ describe('provider icons', () => {
   });
 });
 
+function flatStyleOf(node: { props: Record<string, unknown> }): Record<string, unknown> {
+  return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
+}
+
 describe('result-count announcement', () => {
   it('announces the settled count after a typing pause', async () => {
     const spy = jest
@@ -323,5 +327,25 @@ describe('result-count announcement', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('wide-screen width cap', () => {
+  it('caps the list content and the pinned controls at 640, centred', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    const content = StyleSheet.flatten(
+      result.getByTestId('models-list').props.contentContainerStyle as never
+    ) as Record<string, unknown>;
+    expect(content.maxWidth).toBe(640);
+    expect(content.width).toBe('100%');
+    expect(content.alignSelf).toBe('center');
+
+    const pinned = flatStyleOf(result.getByTestId('models-pinned-controls'));
+    expect(pinned.maxWidth).toBe(640);
+    expect(pinned.width).toBe('100%');
+    expect(pinned.alignSelf).toBe('center');
   });
 });

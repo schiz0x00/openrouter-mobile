@@ -30,6 +30,7 @@ export {
   FreshnessLine,
   type FreshnessLineState,
   type FreshnessLineProps,
+  PreviousWindowNote,
   PartialNotice,
   Notice,
   InlineLink,

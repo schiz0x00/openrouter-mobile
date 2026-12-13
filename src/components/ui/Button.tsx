@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -8,6 +8,12 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Text } from './Text';
@@ -71,6 +77,42 @@ export function Button({
   const reduceMotion = useReduceMotion();
   const isDisabled = disabled || loading;
 
+  // Press scale is animated on the UI thread from a shared value driven by
+  // press-in/out, not swapped in the Pressable style function: a style swap
+  // lands in one frame (the button teleports to 0.97 and back), while a
+  // `withTiming` over `motion.duration.fast` settles and releases. Press
+  // state is React state set from `onPressIn`/`onPressOut` and the effect
+  // below writes the shared value (the ToggleRow pattern — shared values
+  // are mutated in effects, never in render-scope handlers). The animated
+  // style lives on a wrapper `Animated.View` because a plain `Pressable`
+  // never re-renders from the UI thread — the Pressable keeps the pressed
+  // wash via its style function, the wrapper only scales. The wrapper
+  // carries `block` and the caller's `style` (flex/alignment/margin
+  // layouts such as the sheet-row `flexGrow` buttons target the wrapper,
+  // which is the box the parent lays out), and the Pressable stretches to
+  // fill it (`styles.base`), so layout is identical to the unwrapped button.
+  // Reduce Motion (and a button that becomes disabled mid-press) settles to
+  // scale 1 instantly — the wash still communicates the press.
+  const [pressActive, setPressActive] = useState(false);
+  const pressScale = useSharedValue(1);
+  useEffect(() => {
+    // One assignment, settled instantly under Reduce Motion / disabled,
+    // animated otherwise (see the ToggleRow effect for the same shape).
+    pressScale.value =
+      reduceMotion || isDisabled
+        ? 1
+        : withTiming(pressActive ? theme.press.scale : 1, {
+            duration: theme.motion.duration.fast,
+            // The easeOut curve's neighbour in Reanimated's set (the token's
+            // cubic-bezier points are for RN Animated; every animated
+            // component in the app uses this same out-cubic).
+            easing: Easing.out(Easing.cubic),
+          });
+  }, [pressActive, reduceMotion, isDisabled, pressScale, theme]);
+  const pressScaleStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: pressScale.value }],
+  }));
+
   const palette: Record<ButtonVariant, { bg: string; fg: string; border?: string }> = {
     primary: { bg: theme.colors.accent, fg: theme.colors.onAccent },
     secondary: { bg: theme.colors.surfacePressed, fg: theme.colors.text },
@@ -116,75 +158,77 @@ export function Button({
         : theme.colors.surfacePressed;
 
   return (
-    <Pressable
-      testID={testID}
-      hitSlop={hitSlop}
-      onPress={() => {
-        if (isDisabled) return;
-        void (variant === 'destructive' || filledDanger ? haptics.warning() : haptics.light());
-        onPress?.();
-      }}
-      disabled={isDisabled}
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityHint={accessibilityHint}
-      accessibilityState={{ disabled: isDisabled, busy: loading, selected }}
-      style={({ pressed, hovered, focused }: ButtonPressState) => [
-        styles.base,
-        {
-          minHeight: sizeStyle.minHeight,
-          paddingHorizontal: sizeStyle.px,
-          borderRadius: theme.radius.md,
-          backgroundColor: colors.bg,
-          // Vertical padding lets a wrapped label at 2.0x type grow the box
-          // rhythmically instead of touching its edges.
-          paddingVertical: theme.spacing.sm,
-        },
-        colors.border ? { borderWidth: theme.hairline, borderColor: colors.border } : null,
-        block ? styles.block : null,
-        // Web parity: hover reads the same wash as press; focus gets a real
-        // accent outline (outline does not consume layout, unlike a border).
-        hovered && !isDisabled && !pressed ? { backgroundColor: pressedFill } : null,
-        focused
-          ? {
-              outlineColor: theme.colors.accent,
-              outlineWidth: 2,
-              outlineStyle: 'solid',
-            }
-          : null,
-        // The one press-feedback system: the shared `press.scale` token,
-        // gated by Reduce Motion, over a fill wash. No opacity dimming —
-        // that washed fills below their tested contrast instead of
-        // communicating press.
-        pressed && !isDisabled
-          ? {
-              backgroundColor: pressedFill,
-              transform: [{ scale: reduceMotion ? 1 : theme.press.scale }],
-            }
-          : null,
-        style,
-      ]}
-    >
-      {loading ? (
-        <ActivityIndicator size="small" color={colors.fg} />
-      ) : (
-        <View style={styles.content}>
-          {leading}
-          <Text
-            variant={size === 'sm' ? 'caption' : 'bodyStrong'}
-            style={[styles.label, { color: colors.fg }]}
-            numberOfLines={undefined}
-          >
-            {label}
-          </Text>
-        </View>
-      )}
-    </Pressable>
+    <Animated.View style={[pressScaleStyle, block ? styles.block : null, style]}>
+      <Pressable
+        testID={testID}
+        hitSlop={hitSlop}
+        onPressIn={() => {
+          if (!isDisabled && !reduceMotion) setPressActive(true);
+        }}
+        onPressOut={() => setPressActive(false)}
+        onPress={() => {
+          if (isDisabled) return;
+          void (variant === 'destructive' || filledDanger ? haptics.warning() : haptics.light());
+          onPress?.();
+        }}
+        disabled={isDisabled}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityHint={accessibilityHint}
+        accessibilityState={{ disabled: isDisabled, busy: loading, selected }}
+        style={({ pressed, hovered, focused }: ButtonPressState) => [
+          styles.base,
+          {
+            minHeight: sizeStyle.minHeight,
+            paddingHorizontal: sizeStyle.px,
+            borderRadius: theme.radius.md,
+            backgroundColor: colors.bg,
+            // Vertical padding lets a wrapped label at 2.0x type grow the box
+            // rhythmically instead of touching its edges.
+            paddingVertical: theme.spacing.sm,
+          },
+          colors.border ? { borderWidth: theme.hairline, borderColor: colors.border } : null,
+          // Web parity: hover reads the same wash as press; focus gets a real
+          // accent outline (outline does not consume layout, unlike a border).
+          hovered && !isDisabled && !pressed ? { backgroundColor: pressedFill } : null,
+          focused
+            ? {
+                outlineColor: theme.colors.accent,
+                outlineWidth: 2,
+                outlineStyle: 'solid',
+              }
+            : null,
+          // The fill wash half of the one press-feedback system. The scale
+          // half is the wrapper's animated style (see `pressScale` above) —
+          // no transform here, and no opacity dimming, which washed fills
+          // below their tested contrast instead of communicating press.
+          pressed && !isDisabled ? { backgroundColor: pressedFill } : null,
+        ]}
+      >
+        {loading ? (
+          <ActivityIndicator size="small" color={colors.fg} />
+        ) : (
+          <View style={styles.content}>
+            {leading}
+            <Text
+              variant={size === 'sm' ? 'caption' : 'bodyStrong'}
+              style={[styles.label, { color: colors.fg }]}
+              numberOfLines={undefined}
+            >
+              {label}
+            </Text>
+          </View>
+        )}
+      </Pressable>
+    </Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
   base: {
+    // Stretch to fill the scaling wrapper, expanded or shrink-wrapped —
+    // the wrapper, not the Pressable, is the box the parent lays out.
+    alignSelf: 'stretch',
     alignItems: 'center',
     justifyContent: 'center',
     flexDirection: 'row',

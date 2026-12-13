@@ -25,6 +25,7 @@
 
 import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
+import { StyleSheet } from 'react-native';
 
 import MembersScreen, { memberName } from '../members';
 import { ApiError } from '../../lib/api/errors';
@@ -398,5 +399,21 @@ describe('credential gates', () => {
 
     await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
     expect(result.queryByText('Personal account')).toBeNull();
+  });
+});
+
+describe('wide-screen width cap', () => {
+  it('caps the roster list content at 640, centred', async () => {
+    givenRoster([ALICE, CAROL], 2);
+    const result = await renderScreen(<MembersScreen />);
+
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy());
+
+    const content = StyleSheet.flatten(
+      result.getByTestId('members-list').props.contentContainerStyle as never
+    ) as Record<string, unknown>;
+    expect(content.maxWidth).toBe(640);
+    expect(content.width).toBe('100%');
+    expect(content.alignSelf).toBe('center');
   });
 });

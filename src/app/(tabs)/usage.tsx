@@ -35,6 +35,8 @@ import {
   EmptyState,
   ErrorState,
   NoKeyState,
+  Notice,
+  PreviousWindowNote,
   Screen,
   ScreenTitle,
   Section,
@@ -48,7 +50,6 @@ import {
   Text,
 } from '../../components/ui';
 
-import { Icon } from '../../components/ui/Icon';
 import { toApiError } from '../../lib/api/errors';
 import { adaptRows, DIMENSIONS } from '../../lib/analytics/rows';
 import {
@@ -713,6 +714,9 @@ export default function UsageScreen() {
 
       {truncatedSections.length > 0 ? (
         <Notice
+          tone="warning"
+          level="sunken"
+          alert
           title="Results were capped"
           body={`OpenRouter returned a partial result set for ${truncatedSections.join(', ')}. Every total above and below excludes whatever was cut off, so they understate real usage. Shorten the range or split it to get a complete answer.`}
         />
@@ -871,7 +875,9 @@ export default function UsageScreen() {
 
           {isWeeklyRange ? (
             <Notice
-              tone="neutral"
+              tone="info"
+              level="sunken"
+              alert
               title="One point per week"
               body="A 90-day window shows a single point per week, so one large request can look like a trend. Switch to 30D to see each day."
             />
@@ -1069,58 +1075,6 @@ export default function UsageScreen() {
 
 /* ------------------------------------------------------------ components -- */
 
-/**
- * "Showing previous window" — said in words under each section whose query
- * is serving the previous range's rows while the new ones load. The figures
- * stay at full contrast beside it; dimming text to signal staleness would
- * take it under readable contrast, so the caption carries the honesty and
- * the chart carries the `busy` state.
- */
-function PreviousWindowNote() {
-  return (
-    <Text variant="caption" tone="tertiary">
-      Showing previous window
-    </Text>
-  );
-}
-
-/**
- * The one thing on this screen that must never be missed. `metadata.truncated`
- * means the numbers on this screen are a subset of the real ones, which is a
- * materially different statement from "this is what you spent".
- */
-function Notice({
-  title,
-  body,
-  tone = 'warning',
-}: {
-  title: string;
-  body: string;
-  tone?: 'warning' | 'neutral';
-}) {
-  const theme = useTheme();
-  const color = tone === 'warning' ? theme.colors.warning : theme.colors.info;
-  return (
-    <Surface
-      level="sunken"
-      padding={theme.spacing.lg}
-      bordered
-      style={{ borderColor: tone === 'warning' ? color : theme.colors.border }}
-      accessibilityRole="alert"
-    >
-      <View style={styles.noticeHeader}>
-        <Icon name={tone === 'warning' ? 'warning' : 'info'} size={16} color={color} />
-        <Text variant="overline" style={{ color }}>
-          {title}
-        </Text>
-      </View>
-      <Text variant="callout" tone="secondary" style={{ marginTop: 6 }}>
-        {body}
-      </Text>
-    </Surface>
-  );
-}
-
 interface Insight {
   label: string;
   value: string;
@@ -1197,7 +1151,6 @@ const styles = StyleSheet.create({
   logoSpacer: { width: MODEL_LOGO_SIZE, height: MODEL_LOGO_SIZE },
   donut: { alignItems: 'center', paddingVertical: 4 },
   donutSkeleton: { alignItems: 'center' },
-  noticeHeader: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   insightHeader: {
     flexDirection: 'row',
     alignItems: 'baseline',

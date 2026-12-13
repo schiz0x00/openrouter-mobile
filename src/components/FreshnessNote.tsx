@@ -37,10 +37,10 @@
  */
 
 import { useIsFocused } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Pressable } from 'react-native';
 
-import { FreshnessLine, Text, type FreshnessLineState, type TextTone } from './ui';
+import { announce, FreshnessLine, Text, type FreshnessLineState, type TextTone } from './ui';
 import type { ApiError } from '../lib/api/errors';
 import { formatLastUpdated, formatRelative, formatTimestamp } from '../lib/format/dates';
 
@@ -95,24 +95,53 @@ export function FreshnessNote({
     return () => clearInterval(id);
   }, [focused, intervalMs]);
 
+  // The state the line shows (`null` before anything has loaded), derived
+  // once here: the announce effect below reads its `kind`, and the render
+  // reuses the whole object, so the two can never disagree. Kept above the
+  // early return so the announce effect's hooks stay unconditional.
+  const state: FreshnessLineState | null =
+    timestamp === null
+      ? null
+      : error
+        ? {
+            kind: error.kind === 'offline' ? 'offline' : 'refreshFailed',
+            updatedAt: timestamp,
+          }
+        : {
+            kind: now - timestamp < FRESH_WINDOW_MS ? 'current' : 'stale',
+            updatedAt: timestamp,
+          };
+  const kind = state?.kind ?? null;
+
+  // Announce a flip into `offline`/`refreshFailed` (a11y-platform#9): the
+  // line changing is a state change a screen-reader user otherwise has no
+  // way to learn about — the data simply stays old, silently. Only on the
+  // *transition* (`previousKindRef`): not on mount (the first effect run
+  // records the opening kind and is done), not on the 30s tick, and not
+  // repeated while the same failed kind persists. A flip from `offline` to
+  // `refreshFailed` is a new kind, so it announces again.
+  const previousKindRef = useRef<FreshnessLineState['kind'] | null>(null);
+  useEffect(() => {
+    const previousKind = previousKindRef.current;
+    previousKindRef.current = kind;
+    if (previousKind === null || previousKind === kind || kind === null) return;
+    if (kind !== 'offline' && kind !== 'refreshFailed') return;
+    if (timestamp === null) return;
+    const prefix =
+      kind === 'offline' ? 'Offline · showing data from' : "Couldn't refresh · showing data from";
+    announce(`${prefix} ${formatRelative(timestamp, now)}${suffix}`);
+  }, [kind, now, suffix, timestamp]);
+
   // Nothing has ever loaded. `formatRelative` has no meaningful value for that,
   // and "Offline · showing data from —" would be worse than saying so plainly.
   // There is also no instant to absolutise, so the line is not a toggle.
-  if (timestamp === null) {
+  if (state === null) {
     return (
       <Text variant="caption" tone="tertiary">
         {`Not loaded yet${suffix}`}
       </Text>
     );
   }
-
-  const state: FreshnessLineState = error
-    ? error.kind === 'offline'
-      ? { kind: 'offline', updatedAt: timestamp }
-      : { kind: 'refreshFailed', updatedAt: timestamp }
-    : now - timestamp < FRESH_WINDOW_MS
-      ? { kind: 'current', updatedAt: timestamp }
-      : { kind: 'stale', updatedAt: timestamp };
 
   // The absolute form reuses `FreshnessLine`'s own wording and tone per kind,
   // with `formatTimestamp` in place of the relative age. The relative text is
@@ -129,14 +158,14 @@ export function FreshnessNote({
       ? 'info'
       : state.kind === 'refreshFailed'
         ? 'danger'
-        : state.kind === 'stale' && now - timestamp > STALE_WARNING_MS
+        : state.kind === 'stale' && now - state.updatedAt > STALE_WARNING_MS
           ? 'warning'
           : 'tertiary';
-  const absoluteText = `${prefix} ${formatTimestamp(timestamp)}${suffix}`;
+  const absoluteText = `${prefix} ${formatTimestamp(state.updatedAt)}${suffix}`;
   const relativeText =
     state.kind === 'offline' || state.kind === 'refreshFailed'
-      ? `${prefix} ${formatRelative(timestamp, now)}${suffix}`
-      : `${formatLastUpdated(timestamp, now)}${suffix}`;
+      ? `${prefix} ${formatRelative(state.updatedAt, now)}${suffix}`
+      : `${formatLastUpdated(state.updatedAt, now)}${suffix}`;
 
   return (
     <Pressable

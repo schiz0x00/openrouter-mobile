@@ -13,8 +13,10 @@
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
+import { AccessibilityInfo } from 'react-native';
 
 import { FreshnessNote } from '../FreshnessNote';
+import { ApiError } from '../../lib/api/errors';
 import { ThemeProvider } from '../../theme/ThemeProvider';
 
 jest.mock('expo-router', () => ({
@@ -29,13 +31,16 @@ const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
 const T0 = 1_790_000_000_000;
 const TWO_MINUTES_AGO = T0 - 120_000;
 
-function tree() {
+function tree(error: ApiError | null = null) {
   return (
     <ThemeProvider>
-      <FreshnessNote timestamp={TWO_MINUTES_AGO} suffix=" · Last 7 days" />
+      <FreshnessNote timestamp={TWO_MINUTES_AGO} suffix=" · Last 7 days" error={error} />
     </ThemeProvider>
   );
 }
+
+const offlineError = new ApiError({ kind: 'offline', message: 'You are offline.' });
+const refreshFailedError = new ApiError({ kind: 'server', message: 'The server failed.' });
 
 beforeEach(() => {
   jest.useFakeTimers();
@@ -114,5 +119,57 @@ describe('FreshnessNote absolute toggle', () => {
     );
     expect(screen.getByText('Not loaded yet')).toBeTruthy();
     expect(screen.queryByRole('button')).toBeNull();
+  });
+});
+
+describe('FreshnessNote failure announcements', () => {
+  let announceSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    announceSpy.mockRestore();
+  });
+
+  it('announces only on the transition into offline, not on mount or while it persists', async () => {
+    // Mounting straight into the offline state is not a flip — the opening
+    // kind is recorded silently.
+    const result = await render(tree(offlineError));
+    expect(announceSpy).not.toHaveBeenCalled();
+
+    // Recovery is not announced either; the line simply goes back to neutral.
+    await result.rerender(tree());
+    expect(announceSpy).not.toHaveBeenCalled();
+
+    // The flip into offline is announced, once, in the line's own words.
+    await result.rerender(tree(offlineError));
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Offline · showing data from 2 minutes ago · Last 7 days')
+    );
+
+    // Persisting in the same kind — re-renders and the 30s tick alike — must
+    // not repeat the announcement.
+    await result.rerender(tree(offlineError));
+    await act(async () => {
+      jest.advanceTimersByTime(60_000);
+    });
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('announces a flip between failure kinds as a new transition', async () => {
+    const result = await render(tree());
+    await result.rerender(tree(offlineError));
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+
+    await result.rerender(tree(refreshFailedError));
+    expect(announceSpy).toHaveBeenCalledTimes(2);
+    expect(announceSpy).toHaveBeenLastCalledWith(
+      expect.stringContaining("Couldn't refresh · showing data from")
+    );
   });
 });

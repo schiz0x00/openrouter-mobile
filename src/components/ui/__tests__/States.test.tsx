@@ -20,7 +20,7 @@
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { AccessibilityInfo, Linking, StyleSheet } from 'react-native';
+import { AccessibilityInfo, I18nManager, Linking, StyleSheet } from 'react-native';
 
 import {
   Button,
@@ -33,6 +33,7 @@ import {
   NoKeyState,
   Notice,
   PartialNotice,
+  PreviousWindowNote,
   RefreshLine,
   SkeletonBars,
   Text,
@@ -177,6 +178,13 @@ describe('RefreshLine', () => {
   });
 });
 
+describe('PreviousWindowNote', () => {
+  it('says in words that the previous window is on screen', async () => {
+    await renderInTheme(<PreviousWindowNote />);
+    expect(screen.getByText('Showing previous window')).toBeTruthy();
+  });
+});
+
 describe('GatedState', () => {
   const actions = { onCreateManagementKey: jest.fn(), onPasteKey: jest.fn() };
 
@@ -274,6 +282,17 @@ describe('EmptyState (compact)', () => {
   });
 });
 
+describe('EmptyState (non-compact)', () => {
+  it('carries the header role on its title too, not only in the compact form', async () => {
+    await renderInTheme(
+      <EmptyState title="No activity yet" body="Nothing was recorded in this window." />
+    );
+    const title = screen.getByText('No activity yet');
+    expect(title.props.accessibilityRole).toBe('header');
+    expect(screen.getByRole('header')).toBeTruthy();
+  });
+});
+
 describe('ErrorState', () => {
   it('keeps the danger icon and alert role but never a danger title', async () => {
     const error = new ApiError({
@@ -292,6 +311,9 @@ describe('ErrorState', () => {
     const title = screen.getByText('The server refused the query.');
     expect(flatStyleOf(title).color).toBe(capturedTheme?.colors.text);
     expect(flatStyleOf(title).color).not.toBe(capturedTheme?.colors.danger);
+    // The headline is a heading as well as part of the alert, so heading
+    // navigation lands on what went wrong.
+    expect(title.props.accessibilityRole).toBe('header');
     expect(screen.getByText('Try again')).toBeTruthy();
   });
 });
@@ -357,6 +379,62 @@ describe('announce', () => {
     announce('');
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
+  });
+});
+
+type JsonNode = {
+  props?: { style?: unknown };
+  children?: (JsonNode | string | null)[] | null;
+};
+
+/** Every `scaleX` transform anywhere in the rendered tree, flattened. */
+function scaleXTransformsOf(node: JsonNode | string | null | undefined): number[] {
+  if (!node || typeof node === 'string') return [];
+  const flat = (StyleSheet.flatten(node.props?.style as never) ?? {}) as {
+    transform?: { scaleX?: number }[];
+  };
+  const own =
+    flat.transform?.flatMap((entry) => (entry.scaleX !== undefined ? [entry.scaleX] : [])) ?? [];
+  return [...own, ...(node.children ?? []).flatMap((child) => scaleXTransformsOf(child))];
+}
+
+describe('RTL chevron mirroring', () => {
+  const originalIsRTL = I18nManager.isRTL;
+
+  afterEach(() => {
+    I18nManager.isRTL = originalIsRTL;
+  });
+
+  it('mirrors the InlineLink row chevron in RTL, and not otherwise', async () => {
+    I18nManager.isRTL = true;
+    const rtl = await renderInTheme(
+      <InlineLink label="Set a limit" role="link" variant="row" onPress={() => {}} />
+    );
+    expect(scaleXTransformsOf(rtl.toJSON() as JsonNode)).toContain(-1);
+
+    I18nManager.isRTL = false;
+    const ltr = await renderInTheme(
+      <InlineLink label="Set a limit" role="link" variant="row" onPress={() => {}} />
+    );
+    expect(scaleXTransformsOf(ltr.toJSON() as JsonNode)).not.toContain(-1);
+  });
+
+  it('mirrors the Disclosure chevron in RTL, and not otherwise', async () => {
+    I18nManager.isRTL = true;
+    const rtl = await renderInTheme(
+      <Disclosure>
+        <Text>Because the cap protects the whole balance.</Text>
+      </Disclosure>
+    );
+    expect(scaleXTransformsOf(rtl.toJSON() as JsonNode)).toContain(-1);
+
+    I18nManager.isRTL = false;
+    const ltr = await renderInTheme(
+      <Disclosure>
+        <Text>Because the cap protects the whole balance.</Text>
+      </Disclosure>
+    );
+    expect(scaleXTransformsOf(ltr.toJSON() as JsonNode)).not.toContain(-1);
   });
 });
 

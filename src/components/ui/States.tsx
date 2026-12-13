@@ -24,6 +24,7 @@
 import React from 'react';
 import {
   AccessibilityInfo,
+  I18nManager,
   Linking,
   Pressable,
   StyleSheet,
@@ -458,6 +459,22 @@ export function FreshnessLine({ state, now, suffix = '', style }: FreshnessLineP
 }
 
 /**
+ * "Showing previous window" — said in words under each section whose query
+ * is serving the previous range's rows while the new ones load. The figures
+ * stay at full contrast beside it; dimming text to signal staleness would
+ * take it under readable contrast, so the caption carries the honesty and
+ * the section's `busy` state the semantics. Shared by Overview and Usage,
+ * the two screens with range switching over retained rows.
+ */
+export function PreviousWindowNote() {
+  return (
+    <Text variant="caption" tone="tertiary">
+      Showing previous window
+    </Text>
+  );
+}
+
+/**
  * Announce a transient confirmation to assistive technology: a copy
  * succeeding, a search settling on "N of M match", a freshness line flipping
  * to offline. `AccessibilityInfo.announceForAccessibility` speaks on both
@@ -521,7 +538,12 @@ export function InlineLink({
         <Text variant="captionStrong" tone="accent" style={styles.noticeText}>
           {label}
         </Text>
-        <Icon name="chevron" size={16} tone="tertiary" />
+        {/* Mirrored in RTL, the `ListRow` pattern (Controls.tsx): the row
+            flexes across the trailing edge automatically, but the glyph
+            itself still points the LTR way until it is flipped. */}
+        <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
+          <Icon name="chevron" size={16} tone="tertiary" />
+        </View>
       </Pressable>
     );
   }
@@ -717,12 +739,15 @@ export function EmptyState({
           </View>
         )
       ) : null}
+      {/* A heading in both forms: the non-compact title is the screen's
+          heading for this state, and gating the role on `compact` left
+          heading navigation with nothing to land on here. */}
       <Text
         variant={compact ? 'title3' : 'headline'}
         tone="primary"
         center
         numberOfLines={compact ? 1 : undefined}
-        accessibilityRole={compact ? 'header' : undefined}
+        accessibilityRole="header"
       >
         {title}
       </Text>
@@ -788,7 +813,10 @@ export function ErrorState({
           severity. A whole server message set in danger red reads as alarm
           rather than information, and on long messages it becomes a large
           red headline shouting over the remedy under it. */}
-      <Text variant="headline" center tone="primary">
+      {/* The container is the `alert`; the headline itself also carries the
+          `header` role, so on a screen this state replaces, heading
+          navigation lands on what went wrong instead of past it. */}
+      <Text variant="headline" center tone="primary" accessibilityRole="header">
         {error.message}
       </Text>
       {error.remedy ? (
@@ -926,7 +954,14 @@ export function NoKeyState({
 }: {
   icon?: IconName;
   headline: string;
-  copy?: string;
+  /**
+   * A plain string renders as the callout copy. A node renders as given —
+   * the combined `ManagementGate` uses this to list each missing
+   * capability's title/body as its own text rather than one concatenated
+   * paragraph (a `View` inside the callout `Text` would not be valid, so
+   * the node replaces that `Text` instead of nesting within it).
+   */
+  copy?: React.ReactNode;
   primaryAction: React.ReactNode;
   secondaryAction?: React.ReactNode;
   style?: StyleProp<ViewStyle>;
@@ -950,9 +985,13 @@ export function NoKeyState({
         {headline}
       </Text>
       {copy ? (
-        <Text variant="callout" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
-          {copy}
-        </Text>
+        typeof copy === 'string' ? (
+          <Text variant="callout" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
+            {copy}
+          </Text>
+        ) : (
+          <View style={{ marginTop: theme.spacing.sm }}>{copy}</View>
+        )
       ) : null}
       <View style={[styles.noKeyActions, { marginTop: theme.spacing.lg, gap: theme.spacing.sm }]}>
         {primaryAction}
@@ -1001,12 +1040,19 @@ export function Disclosure({
         <Text variant="captionStrong" tone="secondary" style={styles.noticeText}>
           {title}
         </Text>
-        <Icon
-          name="chevron"
-          size={16}
-          tone="tertiary"
-          style={{ transform: [{ rotate: open ? '90deg' : '0deg' }] }}
-        />
+        {/* Mirrored in RTL (the `ListRow` pattern in Controls.tsx): the
+            wrapper flip turns the closed chevron from pointing right to
+            pointing left — the *mirrored* rotation — while the open
+            chevron, rotated to point down, is unchanged by a horizontal
+            mirror, so the 90deg rotation itself needs no sign change. */}
+        <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
+          <Icon
+            name="chevron"
+            size={16}
+            tone="tertiary"
+            style={{ transform: [{ rotate: open ? '90deg' : '0deg' }] }}
+          />
+        </View>
       </Pressable>
       {open ? children : null}
     </View>

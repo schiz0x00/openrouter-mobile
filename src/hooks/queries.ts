@@ -115,6 +115,7 @@ import {
   type RangeKey,
   type TimeRange,
 } from '../lib/format/dates';
+import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
 import type { CredentialTier } from '../lib/storage/vault';
 import { useCredentialEpoch } from '../state/credential';
 import { queryKeys } from './queryKeys';
@@ -122,6 +123,22 @@ import { useTabFocused } from './useTabWarm';
 
 export { queryKeys } from './queryKeys';
 export { useTabFocused };
+
+/**
+ * Wipe-generation guard, wired into every mutation in this module.
+ *
+ * `clearAllLocalData` bumps a monotonic generation synchronously at the start
+ * of a wipe, then waits (bounded, 2s) for in-flight mutations to settle
+ * before clearing the cache. A mutation still pending at that bound would
+ * otherwise land its `onSuccess`/`onError` *after* the clear and write
+ * account rows back into the emptied cache — the resurrection the generation
+ * exists to prevent. So each mutation captures
+ * `currentWipeGeneration()` in `onMutate` and checks
+ * `isWipeGenerationCurrent(captured)` before any `setQueryData`, optimistic
+ * restore, or invalidation in `onSuccess`/`onError`/`onSettled`: a superseded
+ * mutation settles silently instead of resurrecting wiped data. A mutation
+ * *started* after the wipe captures the new generation and is unaffected.
+ */
 
 /**
  * Server state cadences. Spec §5.3: `refetchInterval` 30 s on Usage and on the
@@ -808,11 +825,15 @@ export function useCreateApiKey(
   return useMutation({
     mutationFn: (input: KeyCreateInput) => createApiKey(input),
     gcTime: 0,
-    onSuccess: (created) => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (created, _variables, context) => {
       // Hook-level rather than per-call `mutate` options: those only fire while
       // an observer is attached, so a sheet that unmounts mid-flight would
-      // strand the response — and with it the only copy of the secret.
+      // strand the response — and with it the only copy of the secret. That
+      // delivery stays unconditional (suppressing it would strand the raw
+      // key); only the cache write behind it is wipe-guarded.
       options?.onCreated?.(created);
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, epoch) });
     },
   });
@@ -838,6 +859,10 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
     mutationFn: ({ hash, input }: { hash: string; input: KeyUpdateInput }) =>
       updateApiKey(hash, input),
     onMutate: async ({ hash, input }) => {
+      // Captured before the first await: a wipe landing while the cancels below
+      // are in flight bumps the generation, and the settle handlers then know
+      // this mutation has been superseded.
+      const wipeGeneration = currentWipeGeneration();
       const oneKey = queryKeys.apiKey(hash, tier, epoch);
       // A refetch landing mid-edit would overwrite the optimistic row with the
       // pre-edit server state; cancelling first keeps the order honest.
@@ -851,14 +876,15 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
         record.hash === hash ? { ...record, ...input } : record;
       if (previousList) client.setQueryData<ApiKeyRecord[]>(listKey, previousList.map(patch));
       if (previousOne) client.setQueryData<ApiKeyRecord>(oneKey, patch(previousOne));
-      return { previousList, previousOne, oneKey };
+      return { previousList, previousOne, oneKey, wipeGeneration };
     },
     onError: (_error, _variables, context) => {
-      if (!context) return;
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       if (context.previousList) client.setQueryData(listKey, context.previousList);
       if (context.previousOne) client.setQueryData(context.oneKey, context.previousOne);
     },
-    onSuccess: (updated, { hash }) => {
+    onSuccess: (updated, { hash }, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       // The server's own record, including the recomputed cap fields.
       const oneKey = queryKeys.apiKey(hash, tier, epoch);
       client.setQueryData<ApiKeyRecord>(oneKey, updated);
@@ -866,7 +892,8 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
         list?.map((record) => (record.hash === hash ? updated : record))
       );
     },
-    onSettled: (_data, _error, { hash }) => {
+    onSettled: (_data, _error, { hash }, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: listKey });
       void client.invalidateQueries({ queryKey: queryKeys.apiKey(hash, tier, epoch) });
     },
@@ -884,12 +911,17 @@ export function useDeleteApiKey(tier: CredentialTier | null) {
   };
   return useMutation({
     mutationFn: (hash: string) => deleteApiKey(hash),
-    onSuccess: (_data, hash) => invalidate(hash),
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, hash, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
+      invalidate(hash);
+    },
     // A delete that answers 404 has converged — the key the user asked to
     // remove is not there. Without this the list keeps the row and, on the
     // connected key, the app keeps using a credential the account has already
     // dropped.
-    onError: (error, hash) => {
+    onError: (error, hash, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       if (deleteIsConverged(error)) invalidate(hash);
     },
   });
@@ -965,7 +997,9 @@ export function useCreateByokCredential(tier: CredentialTier | null) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (input: CreateByokInput) => createByokCredential(input),
-    onSuccess: () => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
     },
   });
@@ -986,6 +1020,7 @@ export function useUpdateByokCredential(tier: CredentialTier | null) {
     mutationFn: ({ id, input }: { id: string; input: ByokUpdateInput }) =>
       updateByokCredential(id, input),
     onMutate: async ({ id, input }) => {
+      const wipeGeneration = currentWipeGeneration();
       await client.cancelQueries({ queryKey: listKey });
       const previous = client.getQueryData<ByokList>(listKey);
       if (previous) {
@@ -997,17 +1032,20 @@ export function useUpdateByokCredential(tier: CredentialTier | null) {
           data: previous.data.map((row) => (row.id === id ? { ...row, ...visible } : row)),
         });
       }
-      return { previous };
+      return { previous, wipeGeneration };
     },
     onError: (_error, _variables, context) => {
-      if (context?.previous) client.setQueryData(listKey, context.previous);
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
+      if (context.previous) client.setQueryData(listKey, context.previous);
     },
-    onSuccess: (updated, { id }) => {
+    onSuccess: (updated, { id }, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       client.setQueryData<ByokList>(listKey, (list) =>
         list ? { ...list, data: list.data.map((row) => (row.id === id ? updated : row)) } : list
       );
     },
-    onSettled: () => {
+    onSettled: (_data, _error, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none'] });
     },
   });
@@ -1020,8 +1058,13 @@ export function useDeleteByokCredential(tier: CredentialTier | null) {
   };
   return useMutation({
     mutationFn: (id: string) => deleteByokCredential(id),
-    onSuccess: invalidate,
-    onError: (error) => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
+      invalidate();
+    },
+    onError: (error, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       if (deleteIsConverged(error)) invalidate();
     },
   });
@@ -1110,7 +1153,9 @@ export function useUpsertWorkspaceBudget(tier: CredentialTier | null) {
       interval: 'daily' | 'weekly' | 'monthly';
       limitUsd: number;
     }) => upsertWorkspaceBudget(input.workspaceId, input.interval, input.limitUsd),
-    onSuccess: (_data, input) => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, input, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', input.workspaceId] });
       void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none'] });
     },
@@ -1130,7 +1175,9 @@ export function useDeleteWorkspaceBudget(tier: CredentialTier | null) {
   return useMutation({
     mutationFn: (input: { workspaceId: string; interval: BudgetInterval }) =>
       deleteWorkspaceBudget(input.workspaceId, input.interval),
-    onSuccess: (_data, input) => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, input, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', input.workspaceId] });
       void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none'] });
     },
@@ -1261,7 +1308,9 @@ export function useCreateGuardrail(tier: CredentialTier | null) {
   const epoch = useCredentialEpoch();
   return useMutation({
     mutationFn: (input: GuardrailCreateInput) => createGuardrail(input),
-    onSuccess: () => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
     },
   });
@@ -1274,7 +1323,9 @@ export function useUpdateGuardrail(tier: CredentialTier | null) {
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: GuardrailUpdateInput }) =>
       updateGuardrail(id, input),
-    onSuccess: (updated, { id }) => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (updated, { id }, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       // The response is the record: the list shows the edit now, and the
       // invalidation below only confirms it.
       client.setQueryData<{ data: Guardrail[]; totalCount: number | null }>(listKey, (list) =>
@@ -1293,8 +1344,13 @@ export function useDeleteGuardrail(tier: CredentialTier | null) {
   };
   return useMutation({
     mutationFn: (id: string) => deleteGuardrail(id),
-    onSuccess: invalidate,
-    onError: (error) => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
+      invalidate();
+    },
+    onError: (error, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       if (deleteIsConverged(error)) invalidate();
     },
   });
@@ -1328,17 +1384,20 @@ function useAssignmentMutation(
      * echo back as `null`; the real row replaces it when the list is re-read.
      */
     onMutate: async (input) => {
+      const wipeGeneration = currentWipeGeneration();
       const base = queryKeys.guardrailAssignments(tier, input.guardrailId, epoch);
       const key = optimistic.kind === 'members' ? [...base, 'members'] : base;
       await client.cancelQueries({ queryKey: key });
       const previous = client.getQueryData<AssignmentList>(key);
       if (previous) client.setQueryData<AssignmentList>(key, optimistic.apply(previous, input.ids));
-      return { key, previous };
+      return { key, previous, wipeGeneration };
     },
     onError: (_error, _input, context) => {
-      if (context?.previous) client.setQueryData(context.key, context.previous);
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
+      if (context.previous) client.setQueryData(context.key, context.previous);
     },
-    onSettled: (_data, _error, input) => {
+    onSettled: (_data, _error, input, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, epoch) });
       void client.invalidateQueries({
         queryKey: queryKeys.guardrailAssignments(tier, input.guardrailId, epoch),
@@ -1459,7 +1518,9 @@ export function useCreateWorkspace(tier: CredentialTier | null) {
   const epoch = useCredentialEpoch();
   return useMutation({
     mutationFn: (input: CreateWorkspaceInput) => createWorkspace(input),
-    onSuccess: () => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', epoch] });
     },
   });
@@ -1471,13 +1532,15 @@ export function useUpdateWorkspace(tier: CredentialTier | null) {
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: WorkspaceWriteFields }) =>
       updateWorkspace(id, input),
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
     // Invalidation keys off the **workspace id from the mutation variables**,
     // not off the write body. `WorkspaceWriteFields` is the set of fields the
     // route accepts, and it has no `id` on it — so reading the id from `input`
     // targeted `undefined`, and the budgets entry for the workspace that was
     // just renamed or re-pointed was never refetched. Nothing type-checked
     // because `id` is a legal index signature lookup on a loose type.
-    onSuccess: (_data, { id }) => {
+    onSuccess: (_data, { id }, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: ['workspaces', tier ?? 'none', epoch] });
       void client.invalidateQueries({ queryKey: ['workspaces', 'budgets', id] });
     },
@@ -1493,8 +1556,13 @@ export function useDeleteWorkspace(tier: CredentialTier | null) {
   return useMutation({
     mutationFn: ({ id, isDefault }: { id: string; isDefault?: boolean }) =>
       deleteWorkspace(id, { isDefault }),
-    onSuccess: invalidate,
-    onError: (error) => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
+      invalidate();
+    },
+    onError: (error, _variables, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       if (deleteIsConverged(error)) invalidate();
     },
   });
@@ -1521,7 +1589,9 @@ export function useAddWorkspaceMembers(tier: CredentialTier | null) {
   return useMutation({
     mutationFn: ({ id, userIds }: { id: string; userIds: string[] }) =>
       addWorkspaceMembers(id, userIds),
-    onSuccess: (_data, input) => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, input, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: ['workspaces', input.id, 'members'] });
       void client.invalidateQueries({ queryKey: queryKeys.organizationMembers(tier, epoch) });
     },
@@ -1534,7 +1604,9 @@ export function useRemoveWorkspaceMembers(tier: CredentialTier | null) {
   return useMutation({
     mutationFn: ({ id, userIds }: { id: string; userIds: string[] }) =>
       removeWorkspaceMembers(id, userIds),
-    onSuccess: (_data, input) => {
+    onMutate: () => ({ wipeGeneration: currentWipeGeneration() }),
+    onSuccess: (_data, input, context) => {
+      if (!context || !isWipeGenerationCurrent(context.wipeGeneration)) return;
       void client.invalidateQueries({ queryKey: ['workspaces', input.id, 'members'] });
       void client.invalidateQueries({ queryKey: queryKeys.organizationMembers(tier, epoch) });
     },
