@@ -13,9 +13,14 @@ import {
   boundedDelta,
   buildRanked,
   buildTimeSeries,
+  collapseRanked,
   describeShape,
+  peakInfo,
   peakPoint,
+  peakTieCount,
   percentChange,
+  plottableValues,
+  reportedPoints,
   trendDirection,
   trendWord,
   type Series,
@@ -349,6 +354,45 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
     expect(series.windowTotal).toBeGreaterThan(series.total);
   });
 
+  it('carries the trimmed bucket weight under the weighted-mean rules', () => {
+    // 24h at NOW trims the in-progress 14:00 hour. Only that bucket reported:
+    // the weighted mean is null (its weight is excluded with the bucket),
+    // while trimmedWeight still reports the counts — reported rows only,
+    // negative weights skipped, a reported zero latency counting its weight.
+    const range = buildTimeRange('24h', NOW);
+    const trimmedHour = '2026-09-28T14:00:00.000Z';
+    const series = buildTimeSeries(
+      [
+        { date__hour: trimmedHour, avg_latency: 200, request_count: 7 },
+        { date__hour: trimmedHour, avg_latency: 0, request_count: 3 },
+        { date__hour: trimmedHour, avg_latency: 999, request_count: -5 },
+        { date__hour: trimmedHour, request_count: 500 },
+      ],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(series.trimmedPartialBucket).toBe(true);
+    expect(series.weightedMean).toBeNull();
+    expect(series.trimmedWeight).toBe(10);
+  });
+
+  it('reports zero trimmed weight when nothing was trimmed or no weight column was given', () => {
+    const dayRange = buildTimeRange('7d', NOW);
+    const untrimmed = buildTimeSeries(
+      [{ date__day: '2026-09-27T00:00:00.000Z', avg_latency: 100, request_count: 9 }],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range: dayRange }
+    );
+    expect(untrimmed.trimmedPartialBucket).toBe(false);
+    expect(untrimmed.trimmedWeight).toBe(0);
+
+    const hourRange = buildTimeRange('24h', NOW);
+    const noWeight = buildTimeSeries(
+      [{ date__hour: '2026-09-28T14:00:00.000Z', total_usage: 5, request_count: 9 }],
+      { valueColumn: 'total_usage', range: hourRange }
+    );
+    expect(noWeight.trimmedPartialBucket).toBe(true);
+    expect(noWeight.trimmedWeight).toBe(0);
+  });
+
   it('is null, not zero, when no weight was reported', () => {
     const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
     const series = buildTimeSeries([{ date__day: '2026-09-01T00:00:00.000Z', avg_latency: 250 }], {
@@ -657,6 +701,7 @@ describe('trendDirection with a negative first half', () => {
     total: values.reduce((s, v) => s + v, 0),
     windowTotal: values.reduce((s, v) => s + v, 0),
     trimmedBucketValue: 0,
+    trimmedWeight: 0,
     trimmedPartialBucket: false,
     peak: Math.max(0, ...values),
     trough: values.length ? Math.min(...values) : 0,
@@ -706,6 +751,7 @@ describe('describeShape and peakPoint', () => {
       total,
       windowTotal: total,
       trimmedBucketValue: 0,
+      trimmedWeight: 0,
       trimmedPartialBucket: false,
       peak,
       trough: values.length ? values.reduce((min, v) => (v < min ? v : min), values[0] ?? 0) : 0,
@@ -884,5 +930,330 @@ describe('negative buckets: trough, hasNonZero and ranked shares', () => {
     );
     expect(ranked.find((r) => r.key === 'a')?.share).toBe(1);
     expect(ranked[0]?.hasShare).toBe(true);
+  });
+});
+
+describe('trendDirection: odd-length halves compare per-bucket means', () => {
+  const seriesOf = (values: number[]): Series => ({
+    points: values.map((v, i) => ({ t: i * DAY_MS, v })),
+    total: values.reduce((s, v) => s + v, 0),
+    windowTotal: values.reduce((s, v) => s + v, 0),
+    trimmedBucketValue: 0,
+    trimmedWeight: 0,
+    trimmedPartialBucket: false,
+    peak: Math.max(0, ...values),
+    trough: values.length ? Math.min(...values) : 0,
+    hasNonZero: values.some((v) => v !== 0),
+    mean: values.length ? values.reduce((s, v) => s + v, 0) / values.length : 0,
+    weightedMean: null,
+    hasValue: true,
+    peakShare: 0,
+    granularity: 'day',
+  });
+
+  it('reads constant odd-length series as flat, not up', () => {
+    // Summing floor(n/2) buckets against the longer remainder called a
+    // constant 7D window "up" (30 vs 40) — the common case, since 7D always
+    // has 7 points and 90D 12–13.
+    expect(trendDirection(seriesOf(Array.from({ length: 7 }, () => 10)))).toBe('flat');
+    expect(trendDirection(seriesOf(Array.from({ length: 13 }, () => 10)))).toBe('flat');
+    expect(trendDirection(seriesOf(Array.from({ length: 5 }, () => 10)))).toBe('flat');
+  });
+
+  it('reads a per-day decline whose unequal sums happen to be equal as down', () => {
+    // 30 vs 30 by sum, but 10/day against 7.5/day by mean: a 25% fall.
+    expect(trendDirection(seriesOf([10, 10, 10, 7.5, 7.5, 7.5, 7.5]))).toBe('down');
+    expect(trendDirection(seriesOf([10, 10, 10, 9, 9, 9, 9]))).toBe('flat'); // exactly -10%
+    expect(trendDirection(seriesOf([10, 10, 10, 8, 8, 8, 8]))).toBe('down');
+    expect(trendDirection(seriesOf([5, 5, 5, 10, 10, 10, 10]))).toBe('up');
+  });
+});
+
+describe('describeShape: a monotonic ramp is Building/Fading, not Mixed/Steady', () => {
+  const shapeOf = (values: number[]): Series => {
+    const total = values.reduce((s, v) => s + v, 0);
+    const peak = values.reduce((max, v) => (v > max ? v : max), 0);
+    return {
+      points: values.map((v, i) => ({ t: i * DAY_MS, v })),
+      total,
+      windowTotal: total,
+      trimmedBucketValue: 0,
+      trimmedWeight: 0,
+      trimmedPartialBucket: false,
+      peak,
+      trough: values.length ? values.reduce((min, v) => (v < min ? v : min), values[0] ?? 0) : 0,
+      hasNonZero: values.some((v) => v !== 0),
+      mean: values.length ? total / values.length : 0,
+      weightedMean: null,
+      hasValue: true,
+      peakShare: total > 0 ? peak / total : 0,
+      granularity: 'day',
+    };
+  };
+
+  it('never calls a monotonic ramp Mixed or Steady', () => {
+    const up = Array.from({ length: 10 }, (_, i) => i + 1);
+    expect(describeShape(shapeOf(up))).toBe('Building');
+    expect(describeShape(shapeOf([...up].reverse()))).toBe('Fading');
+  });
+
+  it('does not call a gentle ramp Steady beside its own trend word', () => {
+    expect(describeShape(shapeOf([8, 9, 10, 11, 12]))).toBe('Building');
+    expect(describeShape(shapeOf([12, 11, 10, 9, 8]))).toBe('Fading');
+  });
+
+  it('keeps prior labels for monotonic series that are spiky or trend-flat', () => {
+    // Ascending into one dominant bucket is still a spike, not a build.
+    expect(describeShape(shapeOf([1, 1, 1, 1, 100]))).toBe('One dominant spike');
+    expect(describeShape(shapeOf([10, 10, 10, 10, 40]))).toBe('Peaky');
+    // Monotonic but within the trend threshold: no direction to build toward.
+    expect(describeShape(shapeOf([10, 10, 10, 11]))).toBe('Steady');
+  });
+});
+
+describe('peak ties: a tied displayed peak is not a single busiest day', () => {
+  const shapeOf = (values: number[]): Series => {
+    const total = values.reduce((s, v) => s + v, 0);
+    const peak = values.reduce((max, v) => (v > max ? v : max), 0);
+    return {
+      points: values.map((v, i) => ({ t: i * DAY_MS, v })),
+      total,
+      windowTotal: total,
+      trimmedBucketValue: 0,
+      trimmedWeight: 0,
+      trimmedPartialBucket: false,
+      peak,
+      trough: values.length ? values.reduce((min, v) => (v < min ? v : min), values[0] ?? 0) : 0,
+      hasNonZero: values.some((v) => v !== 0),
+      mean: values.length ? total / values.length : 0,
+      weightedMean: null,
+      hasValue: true,
+      peakShare: total > 0 ? peak / total : 0,
+      granularity: 'day',
+    };
+  };
+  const cents = (v: number): string => `$${v.toFixed(2)}`;
+
+  it('counts raw ties, including the all-equal series', () => {
+    expect(peakTieCount(shapeOf([3, 3, 1]))).toBe(2);
+    expect(peakTieCount(shapeOf([10, 10, 10]))).toBe(3);
+    expect(peakTieCount(shapeOf([1, 9, 3]))).toBe(1);
+    expect(peakInfo(shapeOf([3, 3, 1])).isTied).toBe(true);
+    expect(peakInfo(shapeOf([1, 9, 3]))).toMatchObject({ tieCount: 1, isTied: false });
+    expect(peakInfo(shapeOf([]))).toEqual({ point: null, tieCount: 0, isTied: false });
+  });
+
+  it('counts ties by displayed value and returns the first displayed peak', () => {
+    // $1.001 and $1.004 both display as $1.00: raw peak is day 2, displayed
+    // peak is tied from day 1.
+    const series = shapeOf([1.001, 1.004, 0.5]);
+    expect(peakPoint(series)?.t).toBe(DAY_MS);
+    expect(peakPoint(series, cents)?.t).toBe(0);
+    expect(peakTieCount(series, cents)).toBe(2);
+    expect(peakTieCount(series)).toBe(1);
+  });
+});
+
+describe('buildRanked limit contract: 0 and negatives mean zero rows', () => {
+  const rows = [
+    { model: 'a', total_usage: 3, request_count: 3 },
+    { model: 'b', total_usage: 2, request_count: 2 },
+    { model: 'c', total_usage: 1, request_count: 1 },
+  ];
+  const rank = (limit?: number, collapseRest?: boolean) =>
+    buildRanked(rows, { dimension: 'model', valueColumn: 'total_usage', limit, collapseRest });
+
+  it('limit 0 folds everything into one Other, or nothing when uncollapsed', () => {
+    expect(rank(0, true)).toEqual([
+      expect.objectContaining({ key: '__other__', label: 'Other · 3 more', value: 6, share: 1 }),
+    ]);
+    expect(rank(0, false)).toEqual([]);
+  });
+
+  it('negative and fractional limits truncate toward a non-negative cap', () => {
+    expect(rank(-3, true)).toEqual(rank(0, true));
+    expect(rank(-3, false)).toEqual([]);
+    expect(rank(2.5, true).map((i) => i.key)).toEqual(['a', 'b', '__other__']);
+    expect(rank(2.5, true).at(-1)?.label).toBe('Other · 1 more');
+  });
+
+  it('NaN and +Infinity are the decided no-limit rule', () => {
+    expect(rank(Number.NaN).map((i) => i.key)).toEqual(['a', 'b', 'c']);
+    expect(rank(Number.POSITIVE_INFINITY).map((i) => i.key)).toEqual(['a', 'b', 'c']);
+    expect(rank(undefined).map((i) => i.key)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('collapseRanked derives the bars of a full ranking without re-aggregating', () => {
+    const full = rank(undefined, false);
+    expect(collapseRanked(full, 2, true)).toEqual(rank(2, true));
+    expect(collapseRanked(full, 0, true)).toEqual(rank(0, true));
+    expect(collapseRanked(full, 0, false)).toEqual([]);
+    expect(collapseRanked(full, undefined)).toEqual(full);
+    expect(collapseRanked(full, 8, true)).toEqual(full);
+  });
+});
+
+describe('buildRanked masks a raw apiKey label centrally', () => {
+  const hash = '0123456789abcdef'.repeat(4); // 64-hex, ends "cdef"
+  const byKey = (rows: Record<string, unknown>[]) =>
+    buildRanked(rows, { dimension: 'api_key_id', valueColumn: 'total_usage' });
+
+  it('keeps only the last four of a 64-hex hash used as its own label', () => {
+    const ranked = byKey([{ api_key_id: hash, total_usage: 3 }]);
+    expect(ranked[0]?.label).toBe('Key ••••cdef');
+    expect(ranked[0]?.key).toBe(hash);
+  });
+
+  it('emits a plain mask for a numeric or short id used as its own label', () => {
+    expect(byKey([{ api_key_id: '482910', total_usage: 1 }])[0]?.label).toBe('Key ••••');
+    expect(byKey([{ api_key_id: 'k1', total_usage: 1 }])[0]?.label).toBe('Key ••••');
+  });
+
+  it('still masks when invisibles are interleaved in the key or the label', () => {
+    const interleavedKey = `${hash.slice(0, 10)}\u200d${hash.slice(10, 20)}\ufe0f${hash.slice(20)}`;
+    const fromKey = byKey([{ api_key_id: interleavedKey, total_usage: 1 }]);
+    expect(fromKey[0]?.key).toBe(hash);
+    expect(fromKey[0]?.label).toBe('Key ••••cdef');
+
+    const interleavedLabel = `${hash.slice(0, 10)}\u200d${hash.slice(10, 20)}\ufe0f${hash.slice(20)}`;
+    const fromLabel = byKey([
+      { api_key_id: hash, api_key_id_label: interleavedLabel, total_usage: 1 },
+    ]);
+    expect(fromLabel[0]?.label).toBe('Key ••••cdef');
+  });
+
+  it('leaves a server-supplied key name untouched, including a repaired one', () => {
+    const named = byKey([{ api_key_id: hash, api_key_id_label: 'Production key', total_usage: 1 }]);
+    expect(named[0]?.label).toBe('Production key');
+
+    // A raw-id first row masked at the end must not block a sibling row's
+    // real name from repairing the label during aggregation.
+    const repaired = byKey([
+      { api_key_id: hash, total_usage: 1 },
+      { api_key_id: hash, api_key_id_label: 'Production key', total_usage: 2 },
+    ]);
+    expect(repaired[0]?.label).toBe('Production key');
+    expect(repaired[0]?.value).toBe(3);
+  });
+
+  it('does not mask other dimensions whose label equals the key', () => {
+    const ranked = buildRanked([{ model: hash, total_usage: 1 }], {
+      dimension: 'model',
+      valueColumn: 'total_usage',
+    });
+    expect(ranked[0]?.label).toBe(hash);
+  });
+});
+
+describe('buildTimeSeries: a row exactly one step before the start is outside', () => {
+  // 7d at NOW spans Sep 21 00:00Z (inclusive) to Sep 28 00:00Z (exclusive).
+  it('excludes the bucket ending exactly at the window start', () => {
+    const range = buildTimeRange('7d', NOW);
+    const series = buildTimeSeries([{ date__day: '2026-09-20T00:00:00.000Z', total_usage: 100 }], {
+      valueColumn: 'total_usage',
+      range,
+    });
+    expect(series.points[0]?.v).toBe(0);
+    expect(series.total).toBe(0);
+    expect(series.hasValue).toBe(false);
+  });
+
+  it('still clamps a row one millisecond inside that step into bin 0', () => {
+    const range = buildTimeRange('7d', NOW);
+    const series = buildTimeSeries(
+      [
+        { date__day: '2026-09-20T00:00:00.001Z', total_usage: 3 },
+        { date__day: '2026-09-21T00:00:00.000Z', total_usage: 1 },
+      ],
+      { valueColumn: 'total_usage', range }
+    );
+    expect(series.points[0]?.v).toBe(4);
+  });
+
+  it('keeps an exactly-one-step-before latency row out of the weighted mean', () => {
+    const range = buildTimeRange('7d', NOW);
+    const series = buildTimeSeries(
+      [
+        { date__day: '2026-09-20T00:00:00.000Z', avg_latency: 100, request_count: 10 },
+        { date__day: '2026-09-21T00:00:00.000Z', avg_latency: 200, request_count: 10 },
+      ],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(series.weightedMean).toBeCloseTo(200, 5);
+    expect(series.points[0]?.v).toBe(200);
+  });
+});
+
+describe('rate series: quiet buckets are absent, not 0 ms', () => {
+  const range = buildTimeRange('7d', NOW); // Sep 21..27
+  const latencyRows = [
+    { date__day: '2026-09-22T00:00:00.000Z', avg_latency: 200, request_count: 10 },
+    { date__day: '2026-09-24T00:00:00.000Z', avg_latency: 100, request_count: 10 },
+  ];
+
+  it('retains every timestamp, nulls the unmeasured buckets, flags reported ones', () => {
+    const series = buildTimeSeries(latencyRows, {
+      valueColumn: 'avg_latency',
+      weightColumn: 'request_count',
+      range,
+    });
+    expect(series.isRate).toBe(true);
+    expect(series.points).toHaveLength(7);
+    expect(series.points.map((p) => p.t)).toEqual(
+      Array.from({ length: 7 }, (_, i) => range.start.getTime() + i * DAY_MS)
+    );
+    expect(series.points[0]).toMatchObject({ v: null, reported: false });
+    expect(series.points[1]).toMatchObject({ v: 200, reported: true });
+    expect(series.points[3]).toMatchObject({ v: 100, reported: true });
+    expect(plottableValues(series)).toEqual([null, 200, null, 100, null, null, null]);
+    expect(reportedPoints(series).map((p) => p.v)).toEqual([200, 100]);
+    // The headline was always right; now the plot stops contradicting it.
+    expect(series.weightedMean).toBeCloseTo(150, 5);
+    expect(peakPoint(series)?.v).toBe(200);
+  });
+
+  it('isRate alone (no weight column) also nulls quiet buckets', () => {
+    const series = buildTimeSeries(latencyRows, {
+      valueColumn: 'avg_latency',
+      range,
+      isRate: true,
+    });
+    expect(plottableValues(series)).toEqual([null, 200, null, 100, null, null, null]);
+  });
+
+  it('keeps a reported zero as a measured 0, distinct from absent', () => {
+    const series = buildTimeSeries(
+      [{ date__day: '2026-09-21T00:00:00.000Z', avg_latency: 0, request_count: 10 }],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(series.points[0]).toMatchObject({ v: 0, reported: true });
+    expect(plottableValues(series)[0]).toBe(0);
+  });
+
+  it('judges shape and trend over reported buckets only', () => {
+    const oneActive = buildTimeSeries(
+      [{ date__day: '2026-09-24T00:00:00.000Z', avg_latency: 500, request_count: 10 }],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(describeShape(oneActive)).toBe('Single point');
+    expect(trendDirection(oneActive)).toBe('flat');
+
+    const declining = buildTimeSeries(
+      [
+        { date__day: '2026-09-21T00:00:00.000Z', avg_latency: 200, request_count: 10 },
+        { date__day: '2026-09-27T00:00:00.000Z', avg_latency: 100, request_count: 10 },
+      ],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(trendDirection(declining)).toBe('down');
+    expect(describeShape(declining)).not.toBe('Intermittent');
+  });
+
+  it('leaves additive series zero-filled exactly as before', () => {
+    const series = buildTimeSeries(latencyRows, { valueColumn: 'avg_latency', range });
+    expect(series.isRate).toBe(false);
+    expect(series.points.every((p) => p.v !== null)).toBe(true);
+    expect(series.points[0]?.v).toBe(0);
+    expect(plottableValues(series)[0]).toBe(0);
   });
 });

@@ -28,6 +28,11 @@ export default function Root({ children }: PropsWithChildren) {
           name="viewport"
           content="width=device-width, initial-scale=1, shrink-to-fit=no, viewport-fit=cover"
         />
+        {/* Pre-hydration chrome, keyed to the OS scheme: ThemeProvider drops
+            these metas' `media` and rewrites them (plus the document
+            background) to the resolved theme once the stored in-app
+            preference lands, so a forced Always Light/Dark is not stuck
+            behind opposite-scheme browser chrome for the whole session. */}
         <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FCFCFE" />
         <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#03080A" />
         <meta name="color-scheme" content="light dark" />

@@ -13,14 +13,21 @@
 
 import type { RenderResult } from '@testing-library/react-native';
 import { act, fireEvent } from '@testing-library/react-native';
-import React from 'react';
-import { PixelRatio, StyleSheet } from 'react-native';
+import React, { useState } from 'react';
+import { Dimensions, Pressable, StyleSheet, Text as RNText } from 'react-native';
+
+import * as Haptics from 'expo-haptics';
 
 import { buildRanked, type RankedItem } from '../../../lib/analytics/series';
 import { formatMoney } from '../../../lib/format/numbers';
-import { TypeScale } from '../../../theme/tokens';
+import { Radius, TypeScale, darkTheme, lightTheme } from '../../../theme/tokens';
 import { renderScreen } from '../../../testing/screen';
-import { DonutChart, MAX_CENTRE_FONT_SCALE, cappedCentreFontScale } from '../DonutChart';
+import {
+  DonutChart,
+  MAX_CENTRE_FONT_SCALE,
+  cappedCentreFontScale,
+  effectiveDonutMaxSlices,
+} from '../DonutChart';
 import { TimeSeriesChart } from '../TimeSeriesChart';
 
 function item(
@@ -61,6 +68,20 @@ function svgHosts(result: RenderResult, type: string) {
   return allHosts(result).filter((node) => node.type === type);
 }
 
+const flatStyle = (s: unknown) =>
+  s == null ? {} : (StyleSheet.flatten(s as never) as Record<string, unknown>);
+
+/**
+ * The chart reads its font scale from `useWindowDimensions`, whose initial
+ * value is `Dimensions.get('window')` — the mock sibling suites (States,
+ * ManagementGate) drive it with.
+ */
+function mockWindowFontScale(fontScale: number) {
+  return jest
+    .spyOn(Dimensions, 'get')
+    .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale }) as never);
+}
+
 const money = (v: number) => formatMoney(v);
 
 describe('DonutChart structure', () => {
@@ -95,13 +116,55 @@ describe('DonutChart structure', () => {
     expect(svgHosts(result, 'RNSVGPath')).toHaveLength(2);
   });
 
-  it('is memoised like RankedBars/TimeSeriesChart, bailing out of unrelated renders (#5)', () => {
-    // A memo wrapper lets a focused parent re-render (a poll, a focused-screen
-    // sibling change) skip reconciling the legend and Svg subtrees entirely
-    // when the donut's own props are unchanged.
+  it('is memoised like RankedBars/TimeSeriesChart, bailing out of unrelated renders (#5)', async () => {
+    // The wrapper pin first (cheap), then the behaviour it exists for: a
+    // parent re-render with identical prop identities must not recompute the
+    // centre value at all, and a changed `items` identity must. Counting
+    // `formatValue` invocations is the observable — the centre total is the
+    // one place the body formats a value per render — mirroring how
+    // RankedBars.test pins its bail-out by counting `leading()` calls.
     expect((DonutChart as unknown as { $$typeof?: symbol }).$$typeof).toBe(
       Symbol.for('react.memo')
     );
+
+    const formatValue = jest.fn((value: number) => formatMoney(value));
+    const onPressItem = jest.fn();
+    const initial = [item('a/model', 'A model', 10), item('b/model', 'B model', 5)];
+    const changed = [item('a/model', 'A model', 20), item('b/model', 'B model', 5)];
+
+    function Harness() {
+      const [items, setItems] = useState<readonly RankedItem[]>(initial);
+      const [, setTick] = useState(0);
+      return (
+        <>
+          <DonutChart items={items} formatValue={formatValue} onPressItem={onPressItem} legend />
+          <Pressable accessibilityLabel="unrelated render" onPress={() => setTick((t) => t + 1)}>
+            <RNText>unrelated render</RNText>
+          </Pressable>
+          <Pressable accessibilityLabel="change items" onPress={() => setItems(changed)}>
+            <RNText>change items</RNText>
+          </Pressable>
+        </>
+      );
+    }
+
+    const result = await renderScreen(<Harness />);
+    expect(result.getByText('$15.00')).toBeTruthy();
+    const callsAfterMount = formatValue.mock.calls.length;
+    expect(callsAfterMount).toBeGreaterThan(0);
+
+    await act(async () => {
+      await fireEvent(result.getByLabelText('unrelated render'), 'press');
+    });
+    // Identical prop identities: the memoised donut bails out, so the body
+    // (and its centre formatting) does not run again.
+    expect(formatValue).toHaveBeenCalledTimes(callsAfterMount);
+
+    await act(async () => {
+      await fireEvent(result.getByLabelText('change items'), 'press');
+    });
+    expect(formatValue.mock.calls.length).toBeGreaterThan(callsAfterMount);
+    expect(result.getByText('$25.00')).toBeTruthy();
   });
 
   it('draws a full-ring single slice with a butt cap, no round knob (charts#9)', async () => {
@@ -299,7 +362,7 @@ describe('DonutChart centre Dynamic Type (a11y-platform#3)', () => {
   });
 
   it('grows the centre source size at 2.0x, capped — no shrink-to-1x defeat', async () => {
-    const spy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(2);
+    const spy = mockWindowFontScale(2);
     try {
       const result = await renderScreen(<DonutChart items={twoSlices()} formatValue={money} />);
       const centre = centreFont(result);
@@ -320,7 +383,7 @@ describe('DonutChart centre Dynamic Type (a11y-platform#3)', () => {
   });
 
   it('renders the centre at the plain token size at 1.0x', async () => {
-    const spy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(1);
+    const spy = mockWindowFontScale(1);
     try {
       const result = await renderScreen(<DonutChart items={twoSlices()} formatValue={money} />);
       const centre = centreFont(result);
@@ -350,7 +413,8 @@ describe('DonutChart legend', () => {
 
     // Legend rows are the model buttons; the folded Other is not one.
     expect(result.getAllByRole('button')).toHaveLength(6);
-    expect(result.getByText('Other')).toBeTruthy();
+    // The fold names its category and its count (7 items, cap 6 → 1 folded).
+    expect(result.getByText('Other · 1 more')).toBeTruthy();
     expect(result.queryByRole('button', { name: /Other/ })).toBeNull();
     // Exact money is on the rows (formatExact), share beside it. The shares
     // are recomputed against the filtered total (130), not the hand-set
@@ -388,9 +452,11 @@ describe('DonutChart legend', () => {
       <DonutChart items={ranked} formatValue={money} legend onPressItem={onPressItem} />
     );
 
-    // Label normalised from the producer's "3 more" to the category name.
-    expect(result.getByText('Other')).toBeTruthy();
-    expect(result.queryByText(/3 more/)).toBeNull();
+    // Label normalised from the producer's bare "3 more" to the shared fold
+    // name — category plus count, the same naming the bars' producer uses —
+    // so the bare count never stands alone as the category.
+    expect(result.getByText('Other · 3 more')).toBeTruthy();
+    expect(result.queryByText('3 more')).toBeNull();
     // Inert: only the two real models are buttons; Other routes nowhere.
     expect(result.getAllByRole('button')).toHaveLength(2);
     expect(result.queryByRole('button', { name: /Other/ })).toBeNull();
@@ -406,8 +472,13 @@ describe('DonutChart legend', () => {
       const first = (Array.isArray(style) ? style[0] : style) as { color?: unknown } | undefined;
       return first?.color;
     };
-    expect(textColor('Other')).not.toBe(textColor('a/model'));
-    expect(svgHosts(result, 'RNSVGPath')).toHaveLength(3);
+    expect(textColor('Other · 3 more')).not.toBe(textColor('a/model'));
+    // Three slice arcs (arc `d` starts "M <x>"); the two pressable rows also
+    // carry RowChevron strokes, whose `d` is a different shape entirely.
+    const slicePaths = svgHosts(result, 'RNSVGPath').filter((p) =>
+      String(p.props.d).startsWith('M ')
+    );
+    expect(slicePaths).toHaveLength(3);
   });
 
   it('excludes non-finite values instead of poisoning the whole ring', async () => {
@@ -456,17 +527,20 @@ describe('DonutChart legend', () => {
     // Other row carries an empty slot, so the value column never shifts.
     const slots = allHosts(result).filter((h) => flat(h.props.style).width === 20);
     expect(slots.length).toBeGreaterThanOrEqual(7);
-    // The legend stretches to the caller's content width (not shrink-wrapped
-    // to its longest row), and interactive rows — folded included — keep a
-    // uniform 44pt height so the tail does not compress the rhythm.
-    const legend = allHosts(result).find((h) => flat(h.props.style).alignSelf === 'stretch');
+    // The legend is capped centrally at 480pt and centred — full width below
+    // the cap, never shrink-wrapped to its longest row — and interactive
+    // rows, folded included, keep a uniform 44pt height so the tail does
+    // not compress the rhythm.
+    const legend = allHosts(result).find((h) => flat(h.props.style).maxWidth === 480);
     expect(legend).toBeTruthy();
+    expect(flat(legend?.props.style).alignSelf).toBe('center');
+    expect(flat(legend?.props.style).width).toBe('100%');
     const rows44 = allHosts(result).filter((h) => flat(h.props.style).minHeight === 44);
     expect(rows44.length).toBeGreaterThanOrEqual(7);
   });
 
-  it('scales the legend value column and caps/wraps the centre label at 2x font scale', async () => {
-    const spy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(2);
+  it('caps legend glyphs at 1.3x and wraps exact money to two lines at 2x font scale', async () => {
+    const spy = mockWindowFontScale(2);
     try {
       const result = await renderScreen(
         <DonutChart
@@ -479,16 +553,82 @@ describe('DonutChart legend', () => {
       const centreLabel = allHosts(result).find((h) => h.children[0] === 'partial total');
       expect(centreLabel?.props.maxFontSizeMultiplier).toBe(1.3);
       expect(centreLabel?.props.numberOfLines).toBe(2);
-      const flat = (s: unknown) =>
-        s == null ? {} : (StyleSheet.flatten(s as never) as Record<string, unknown>);
-      // 72pt base column scaled by the 2x-capped font scale = 144pt.
-      expect(allHosts(result).some((h) => flat(h.props.style).minWidth === 144)).toBe(true);
-      // Model labels may wrap to two lines at large scales instead of
-      // truncating to a sliver beside the wider value column.
+      // Exact money is content-sized and wraps to two lines instead of
+      // tail-ellipsising: no scaled fixed-minWidth column, so the label
+      // pays for the width and the number never truncates. Label, share
+      // and value all carry the same 1.3x glyph cap as RankedBars.
+      const value = allHosts(result).find((h) => h.children[0] === '$10.00');
+      expect(value?.props.numberOfLines).toBe(2);
+      expect(value?.props.maxFontSizeMultiplier).toBe(1.3);
+      expect(flatStyle(value?.props.style).minWidth).toBeUndefined();
+      expect(flatStyle(value?.props.style).flexShrink).toBe(0);
+      const share = allHosts(result).find((h) => h.children[0] === '66.7%');
+      expect(share?.props.maxFontSizeMultiplier).toBe(1.3);
       const modelLabel = allHosts(result).find((h) => h.children[0] === 'A model');
       expect(modelLabel?.props.numberOfLines).toBe(2);
+      expect(modelLabel?.props.maxFontSizeMultiplier).toBe(1.3);
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it("makes only model-id legend rows pressable — slash-less 'unknown' stays inert and unchevroned, and the latch ticks haptics only on accepted presses", async () => {
+    const onPressItem = jest.fn();
+    (Haptics.selectionAsync as jest.Mock).mockClear();
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 10),
+          item('unknown', 'Unknown', 5),
+          item('b/model', 'B model', 5),
+        ]}
+        formatValue={money}
+        legend
+        onPressItem={onPressItem}
+      />
+    );
+
+    // Only the two model-id rows are buttons; `unknown` (no '/') is visible
+    // but inert, mirroring Usage's `openModelByKey` guard.
+    expect(result.getAllByRole('button')).toHaveLength(2);
+    expect(result.queryByRole('button', { name: /Unknown/ })).toBeNull();
+    expect(result.getByText('Unknown')).toBeTruthy();
+    // RowChevron's static stroke appears only on pressable rows: two
+    // chevrons, not one per legend row.
+    const chevrons = svgHosts(result, 'RNSVGPath').filter(
+      (p) => String(p.props.d) === 'M9 4.5L16.5 12L9 19.5'
+    );
+    expect(chevrons).toHaveLength(2);
+
+    // The 600ms latch + selection haptic: an accepted press routes and
+    // ticks once; an immediate repeat is swallowed whole (no route, no
+    // tick); a press after the window routes and ticks again.
+    let now = 1000;
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      await act(async () => {
+        await fireEvent(result.getByRole('button', { name: /A model/ }), 'press');
+      });
+      expect(onPressItem).toHaveBeenCalledTimes(1);
+      expect(onPressItem).toHaveBeenCalledWith('a/model');
+      expect(Haptics.selectionAsync).toHaveBeenCalledTimes(1);
+
+      now = 1200;
+      await act(async () => {
+        await fireEvent(result.getByRole('button', { name: /B model/ }), 'press');
+      });
+      expect(onPressItem).toHaveBeenCalledTimes(1);
+      expect(Haptics.selectionAsync).toHaveBeenCalledTimes(1);
+
+      now = 2000;
+      await act(async () => {
+        await fireEvent(result.getByRole('button', { name: /B model/ }), 'press');
+      });
+      expect(onPressItem).toHaveBeenCalledTimes(2);
+      expect(onPressItem).toHaveBeenLastCalledWith('b/model');
+      expect(Haptics.selectionAsync).toHaveBeenCalledTimes(2);
+    } finally {
+      nowSpy.mockRestore();
     }
   });
 
@@ -500,6 +640,310 @@ describe('DonutChart legend', () => {
       />
     );
     expect(result.queryByText('A model')).toBeNull();
+  });
+});
+
+describe('DonutChart fold naming, palette bound, spoken total and alignment', () => {
+  const twelve = () =>
+    Array.from({ length: 12 }, (_, i) => item(`m${i + 1}/model`, `Model ${i + 1}`, (12 - i) * 10));
+
+  it('names its fold "Other · N more" with the folded count, in legend and speech', async () => {
+    // 12 models, cap 6: the tail is models 7–12 (60+50+40+30+20+10 = $210).
+    // The ranked bars below fold at a different threshold (beyond 8) under
+    // the same "Other · N more" name, so the count — not a different word —
+    // is what signals the different aggregation.
+    const result = await renderScreen(<DonutChart items={twelve()} formatValue={money} legend />);
+    expect(result.getByText('Other · 6 more')).toBeTruthy();
+    const spoken = result.getByLabelText(/Spend by 7 categories/).props
+      .accessibilityLabel as string;
+    expect(spoken).toContain('Other · 6 more');
+    expect(spoken).toContain('$210.00');
+  });
+
+  it('sanitises maxSlices and bounds it by the palette, never cycling hues', () => {
+    expect(effectiveDonutMaxSlices(6, 8)).toBe(6);
+    expect(effectiveDonutMaxSlices(20, 8)).toBe(8);
+    expect(effectiveDonutMaxSlices(6, 2)).toBe(2);
+    expect(effectiveDonutMaxSlices(Number.NaN, 8)).toBe(8);
+    expect(effectiveDonutMaxSlices(Number.POSITIVE_INFINITY, 8)).toBe(8);
+    expect(effectiveDonutMaxSlices(-3, 8)).toBe(0);
+    expect(effectiveDonutMaxSlices(Number.NEGATIVE_INFINITY, 8)).toBe(0);
+    expect(effectiveDonutMaxSlices(2.9, 8)).toBe(2);
+    // No palette assigns no colours, so it imposes no bound.
+    expect(effectiveDonutMaxSlices(20, 0)).toBe(20);
+  });
+
+  it('folds past the palette into Other instead of reusing a hue (maxSlices 20, 12 models)', async () => {
+    const result = await renderScreen(
+      <DonutChart items={twelve()} formatValue={money} legend maxSlices={20} />
+    );
+    // Eight palette slots + the neutral fold; a cycled ninth slice would
+    // repeat slot 1's hue for the ninth model.
+    const paths = svgHosts(result, 'RNSVGPath');
+    expect(paths).toHaveLength(9);
+    const fills = paths.map((p) => JSON.stringify(p.props.fill));
+    expect(new Set(fills).size).toBe(9);
+    expect(result.getByText('Other · 4 more')).toBeTruthy();
+  });
+
+  it('folds past a short caller palette rather than wrapping it', async () => {
+    const result = await renderScreen(
+      <DonutChart
+        items={twelve().slice(0, 5)}
+        formatValue={money}
+        legend
+        maxSlices={6}
+        colors={['#111111', '#222222']}
+      />
+    );
+    expect(svgHosts(result, 'RNSVGPath')).toHaveLength(3);
+    expect(result.getByText('Other · 3 more')).toBeTruthy();
+  });
+
+  it('treats a negative maxSlices as 0 — everything folds, nothing is dropped', async () => {
+    const result = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+        formatValue={money}
+        legend
+        maxSlices={-2}
+      />
+    );
+    expect(result.getByText('Other · 2 more')).toBeTruthy();
+    // Centre and the folded row's exact money both carry the $15 total.
+    expect(result.getAllByText('$15.00').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('announces a "Partial total" when the centre label says the total is partial', async () => {
+    const partial = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+        formatValue={money}
+        centerLabel="partial total"
+      />
+    );
+    const partialSpoken = partial.getByLabelText(/Spend by/).props.accessibilityLabel as string;
+    expect(partialSpoken).toContain('Partial total $15.00');
+    expect(partialSpoken).not.toMatch(/\bTotal \$15\.00/);
+    // The visible centre is unchanged — only the spoken noun follows it.
+    expect(partial.getByText('partial total')).toBeTruthy();
+
+    const complete = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+        formatValue={money}
+        centerLabel="total"
+      />
+    );
+    const completeSpoken = complete.getByLabelText(/Spend by/).props.accessibilityLabel as string;
+    expect(completeSpoken).toContain('Total $15.00');
+  });
+
+  it('fills the pressed legend row with surfacePressed instead of dimming its text', async () => {
+    const result = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+        formatValue={money}
+        legend
+        onPressItem={jest.fn()}
+      />
+    );
+    // Style may arrive as a function or a pre-resolved array depending on
+    // the host; flatten recursively either way (FreshnessNote's pattern).
+    const deepFlatten = (
+      style: unknown,
+      state: Record<string, unknown> = { pressed: true, focused: false }
+    ): Record<string, unknown> => {
+      if (Array.isArray(style)) {
+        return style.reduce<Record<string, unknown>>(
+          (acc, part) => ({ ...acc, ...deepFlatten(part, state) }),
+          {}
+        );
+      }
+      if (typeof style === 'function') {
+        return deepFlatten((style as (s: Record<string, unknown>) => unknown)(state), state);
+      }
+      return style && typeof style === 'object' ? (style as Record<string, unknown>) : {};
+    };
+    const rowStyle = (state?: Record<string, unknown>) =>
+      deepFlatten(result.getByRole('button', { name: /A model/ }).props.style, state);
+    expect(rowStyle().opacity).toBeUndefined();
+
+    // The host element's style arrives pre-resolved by Pressable, so drive
+    // the row's own style callback directly: walk the fiber chain above the
+    // button host to the composite Pressable carrying it (the `Display.test`
+    // precedent — RNTL's tree is host-only, and native Pressable passes only
+    // `{pressed}`, so `hovered` is supplied by react-native-web at runtime
+    // and the callback itself is the contract under test). Web hover takes
+    // the same surfacePressed fill (`pressed || hovered`); rest has no wash.
+    type Fiber = {
+      type?: unknown;
+      memoizedProps?: Record<string, unknown>;
+      return?: Fiber | null;
+    };
+    let fiber = (result.getByRole('button', { name: /A model/ }) as { unstable_fiber?: Fiber })
+      .unstable_fiber;
+    let styleFn: ((s: Record<string, unknown>) => unknown) | undefined;
+    while (fiber) {
+      if (
+        typeof fiber.type === 'function' &&
+        (fiber.type as { name?: string }).name === 'Pressable' &&
+        typeof fiber.memoizedProps?.style === 'function'
+      ) {
+        styleFn = fiber.memoizedProps.style as (s: Record<string, unknown>) => unknown;
+        break;
+      }
+      fiber = fiber.return ?? undefined;
+    }
+    expect(styleFn).toBeDefined();
+    const restStyle = deepFlatten(styleFn?.({ pressed: false, hovered: false, focused: false }));
+    expect(restStyle.backgroundColor).toBeUndefined();
+    const hoveredStyle = deepFlatten(styleFn?.({ pressed: false, hovered: true, focused: false }));
+    expect([darkTheme.colors.surfacePressed, lightTheme.colors.surfacePressed]).toContain(
+      hoveredStyle.backgroundColor
+    );
+    expect(hoveredStyle.borderRadius).toBe(Radius.sm);
+    expect(hoveredStyle.opacity).toBeUndefined();
+
+    // Drive the real pressed state through Pressability's responder events,
+    // the same path a touch takes.
+    const touchEvent = {
+      persist: () => {},
+      stopPropagation: () => {},
+      preventDefault: () => {},
+      nativeEvent: {
+        timestamp: 1,
+        locationX: 10,
+        locationY: 10,
+        pageX: 10,
+        pageY: 10,
+        target: 1,
+        touches: [],
+        changedTouches: [],
+      },
+    };
+    await act(async () => {
+      await fireEvent(
+        result.getByRole('button', { name: /A model/ }),
+        'responderGrant',
+        touchEvent
+      );
+    });
+    const pressedStyle = rowStyle();
+    // No opacity wash: label/value/detail stay at full contrast while pressed.
+    expect(pressedStyle.opacity).toBeUndefined();
+    expect([darkTheme.colors.surfacePressed, lightTheme.colors.surfacePressed]).toContain(
+      pressedStyle.backgroundColor
+    );
+    expect(pressedStyle.borderRadius).toBe(Radius.sm);
+  });
+
+  it('aligns legend label/value edges with the ranked bars (28pt in, 20pt trailing)', async () => {
+    const onPressItem = jest.fn();
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 10),
+          item('b/model', 'B model', 5),
+          item('c/model', 'C model', 1),
+        ]}
+        formatValue={money}
+        legend
+        onPressItem={onPressItem}
+      />
+    );
+    const hosts = allHosts(result);
+    const row = hosts.find((h) => {
+      const f = flatStyle(h.props.style);
+      return f.gap === 8 && f.minHeight === 44;
+    });
+    expect(row).toBeTruthy();
+    const dotSlots = hosts.filter((h) => {
+      const f = flatStyle(h.props.style);
+      return f.width === 20 && f.marginStart === undefined && f.alignItems === 'center';
+    });
+    const chevronSlots = hosts.filter((h) => {
+      const f = flatStyle(h.props.style);
+      return f.width === 20 && f.marginStart === -8;
+    });
+    expect(dotSlots.length).toBeGreaterThanOrEqual(3);
+    expect(chevronSlots.length).toBeGreaterThanOrEqual(3);
+    const rowGap = Number(flatStyle(row?.props.style).gap);
+    // Label edge: 20pt dot slot + 8pt row gap — the bars' 20pt leading slot
+    // + 8pt margin. Trailing edge: 8pt gap cancelled by the slot's -8 start
+    // margin, leaving the slot's 20pt — the bars' 4pt margin + 16pt icon.
+    expect(Number(flatStyle(dotSlots[0]?.props.style).width) + rowGap).toBe(28);
+    const chevron = flatStyle(chevronSlots[0]?.props.style);
+    expect(rowGap + Number(chevron.marginStart) + Number(chevron.width)).toBe(20);
+  });
+
+  it('wraps long legend labels to two middle-ellipsised lines even at 1x', async () => {
+    const spy = mockWindowFontScale(1);
+    try {
+      const result = await renderScreen(
+        <DonutChart
+          items={[
+            item('anthropic/claude-sonnet-4.5', 'anthropic/claude-sonnet-4.5', 10),
+            item('b/model', 'B model', 5),
+          ]}
+          formatValue={money}
+          legend
+        />
+      );
+      const label = allHosts(result).find((h) => h.children[0] === 'anthropic/claude-sonnet-4.5');
+      expect(label?.props.numberOfLines).toBe(2);
+      expect(label?.props.ellipsizeMode).toBe('middle');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('refreshes centre geometry when the window font scale changes mid-session (memo cannot bail it out)', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    const setWindowFontScale = (fontScale: number) => {
+      const win = { width: 360, height: 800, scale: 2, fontScale };
+      Dimensions.set({ window: win, screen: win } as never);
+    };
+    try {
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      const result = await renderScreen(
+        <DonutChart
+          items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+          formatValue={money}
+          legend
+        />
+      );
+      const centreFontSize = () => {
+        const host = allHosts(result).find(
+          (h) => h.children.length === 1 && h.children[0] === '$15.00' && h.props.style != null
+        );
+        return flatStyle(host?.props.style).fontSize;
+      };
+      const legendValue = () => allHosts(result).find((h) => h.children[0] === '$10.00');
+
+      expect(centreFontSize()).toBe(TypeScale.title2.fontSize);
+      // The legend value column is content-sized at every scale — no
+      // scale-multiplied minWidth to refresh; exact money wraps instead.
+      expect(legendValue()?.props.numberOfLines).toBe(2);
+      expect(flatStyle(legendValue()?.props.style).minWidth).toBeUndefined();
+
+      // Same props, no parent re-render: only the `useWindowDimensions`
+      // subscription inside the memoised chart can pick this up.
+      await act(async () => {
+        setWindowFontScale(2);
+      });
+      expect(centreFontSize()).toBe(TypeScale.title2.fontSize * MAX_CENTRE_FONT_SCALE);
+      expect(legendValue()?.props.numberOfLines).toBe(2);
+      expect(legendValue()?.props.maxFontSizeMultiplier).toBe(1.3);
+      expect(allHosts(result).some((h) => flatStyle(h.props.style).minWidth === 144)).toBe(false);
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
   });
 });
 

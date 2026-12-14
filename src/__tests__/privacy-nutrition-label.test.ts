@@ -7,12 +7,17 @@
  *   - the marketplace-visibility preference really is persisted under
  *     `or.appVisibility.v1` with the literal `'hidden'` value
  *     (`src/lib/storage/preferences.ts`), really is reset to off by
- *     Settings → Disconnect (`src/app/(tabs)/settings.tsx`), and really is
- *     swept only by the full wipe — so the label's storage table and
- *     Disconnect paragraph cannot quietly go stale;
+ *     Settings → Disconnect (`src/app/(tabs)/settings.tsx`, scoped to
+ *     `onDisconnect`'s body — the same call also appears in the full wipe),
+ *     and `saveAppVisibility(false)` really removes the key — so the label's
+ *     storage table and Disconnect paragraph cannot quietly go stale;
  *   - `no-console` really is error-grade in app code with `warn`/`error`
  *     allowed and the rule off only in scripts and tests
  *     (`eslint.config.js`), so "Nothing is logged" keeps its evidence;
+ *   - the transmission evidence pointers (`attempt()` for the bearer
+ *     token and the visibility header, `ATTRIBUTION_HEADERS`) still name
+ *     the lines in `src/lib/api/client.ts` actually holding each claim
+ *     (expected lines derived from that file, never hard-coded);
  *   - lab/provider logos really do include public https icon URLs from
  *     OpenRouter's provider list fetched through the same `image-proxy`
  *     as favicons (`src/lib/catalog/vendorLogos.ts`), with literal-IP,
@@ -54,16 +59,37 @@ describe('privacy nutrition label — storage table', () => {
   });
 
   it('states what Disconnect leaves, what Settings resets, and what only the full wipe removes', () => {
+    // Normalized label text (hard-wrapped at a different column than the
+    // phrases below): "Settings → Disconnect leaves the theme preference and
+    // the public catalog/logo caches in place, and resets the
+    // marketplace-visibility preference to off".
     expect(normalized).toContain(
-      'Disconnect leaves the theme preference, this marketplace-visibility preference and the public catalog/logo caches in place, and only the full wipe removes them'
+      'Disconnect leaves the theme preference and the public catalog/logo caches in place, and resets the marketplace-visibility preference to off'
     );
-    expect(normalized).toContain(
-      'Settings → Disconnect resets the marketplace-visibility preference to off'
+    expect(normalized).not.toContain(
+      'Disconnect leaves the theme preference, this marketplace-visibility preference'
     );
+    expect(normalized).not.toContain('only the full wipe removes them');
     expect(normalized).toContain('Delete all local data sweeps every `or.*` key');
-    // The reset the label describes is the one Settings actually performs.
+    // The reset the label describes is the one onDisconnect actually
+    // performs: scope the assertion to that callback's body (the same
+    // `setHiddenFromMarketplace(false)` call also appears in the full wipe,
+    // so a whole-file string check cannot tell the two apart), gated on
+    // disconnect()'s boolean — a superseded disconnect must not reset the
+    // new account's choice.
     const settings = read('../app/(tabs)/settings.tsx');
-    expect(settings).toContain('setHiddenFromMarketplace(false)');
+    const onDisconnectStart = settings.indexOf('const onDisconnect');
+    const onDisconnectEnd = settings.indexOf('const onDeleteAll', onDisconnectStart);
+    expect(onDisconnectStart).toBeGreaterThanOrEqual(0);
+    expect(onDisconnectEnd).toBeGreaterThan(onDisconnectStart);
+    const onDisconnectBody = settings.slice(onDisconnectStart, onDisconnectEnd);
+    expect(onDisconnectBody).toContain('const ok = await disconnect();');
+    expect(onDisconnectBody).toContain('if (!ok)');
+    expect(onDisconnectBody).toContain('setHiddenFromMarketplace(false)');
+    // And `false` really means removal, not a stored 'visible' literal:
+    // saveAppVisibility(false) removes the persisted key.
+    const preferences = read('../lib/storage/preferences.ts');
+    expect(preferences).toContain('else await AsyncStorage.removeItem(APP_VISIBILITY_KEY);');
   });
 });
 
@@ -95,5 +121,38 @@ describe('privacy nutrition label — image-proxy disclosures', () => {
     expect(vendorLogos).toContain('image-proxy?url=');
     expect(vendorLogos).toContain('t0.gstatic.com/faviconV2');
     expect(vendorLogos).toContain('isPublicHttpsUrl');
+  });
+});
+
+describe('privacy nutrition label — transmission evidence pointers', () => {
+  it('points the bearer-token and visibility-header claims at the attempt() code holding them', () => {
+    // The expected line numbers are derived from client.ts itself, never
+    // hard-coded: the pointer must name the line currently holding each
+    // claim, so this fails the moment the label and the code part ways
+    // (whoever moves the code bumps the label), instead of the test and
+    // the label drifting together.
+    const lines = read('../lib/api/client.ts').split('\n');
+    const lineOf = (needle: string): number => {
+      const index = lines.findIndex((line) => line.includes(needle));
+      expect(index).toBeGreaterThanOrEqual(0);
+      return index + 1;
+    };
+    const bearerLine = lineOf('headers.Authorization = `Bearer ${secret}`;');
+    const visibilityLine = lineOf(
+      "if (appHiddenFromMarketplace) headers['X-OpenRouter-App-Visibility'] = 'hidden';"
+    );
+    const attributionStart = lineOf('export const ATTRIBUTION_HEADERS');
+    const attributionEnd = lineOf("'X-OpenRouter-Title': 'OpenRouter Mobile',") + 1;
+
+    expect(normalized).toContain('`attempt()` in `src/lib/api/client.ts` line ' + bearerLine);
+    expect(normalized).toContain('`attempt()` in `src/lib/api/client.ts` line ' + visibilityLine);
+    expect(normalized).toContain(
+      '`ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` lines ' +
+        attributionStart +
+        '-' +
+        attributionEnd
+    );
+    expect(normalized).not.toContain('src/lib/api/client.ts:519');
+    expect(normalized).not.toContain('src/lib/api/client.ts:421');
   });
 });

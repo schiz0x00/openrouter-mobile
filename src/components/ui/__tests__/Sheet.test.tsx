@@ -8,12 +8,21 @@
  *   - Hardware/predictive back (`onBackRequest`, the Modal callback) is
  *     distinct from close (`onRequestClose`): scrim/X close, back steps back.
  *   - The sheet carries the elevated shadow token.
+ *   - Blocked dismissal (`!dismissible`) is never silent: back/Escape and
+ *     the Close X announce (caller copy when given, a throttled generic
+ *     default otherwise).
+ *   - `returnFocus` moves accessibility focus back to the invoker on
+ *     dismiss (iOS focus, Android/web announcement), before `onDismiss`.
+ *   - Secure sheets: no revealed children until capture protection +
+ *     remount land, the remount presentation does not re-fire the header
+ *     focus move, and the epoch reset on dismiss restores slide animation
+ *     for the next presentation.
  */
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import * as ScreenCapture from 'expo-screen-capture';
 import React from 'react';
-import { AccessibilityInfo, Platform, StyleSheet, Text as RNText } from 'react-native';
+import { AccessibilityInfo, Platform, StyleSheet, Text as RNText, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { themes } from '@/theme/tokens';
@@ -48,7 +57,12 @@ function renderSheet(element: React.ReactElement) {
   );
 }
 
-type TreeNode = { props?: Record<string, unknown>; children?: unknown[]; type?: unknown };
+type TreeNode = {
+  props?: Record<string, unknown>;
+  children?: unknown[];
+  type?: unknown;
+  key?: string | number | null;
+};
 
 /** Depth-first walk of the test-renderer tree (the removed findAllByType API). */
 function walk(node: unknown, visit: (node: TreeNode) => void): void {
@@ -98,6 +112,29 @@ function fireOnShow(root: unknown): void {
   });
   expect(holder.node).not.toBeNull();
   (holder.node?.props?.onShow as (() => void) | undefined)?.();
+}
+
+/** The Modal node (its React `key` is the secure epoch; props carry animation/onShow/onDismiss). */
+function findModalNode(root: unknown): TreeNode {
+  const holder: { node: TreeNode | null } = { node: null };
+  walk(root, (node) => {
+    if (
+      !holder.node &&
+      typeof node.props?.onRequestClose === 'function' &&
+      'visible' in (node.props ?? {}) &&
+      'animationType' in (node.props ?? {})
+    ) {
+      holder.node = node;
+    }
+  });
+  expect(holder.node).not.toBeNull();
+  return holder.node as TreeNode;
+}
+
+/** Fires the Modal's `onDismiss` (dismissal completed). */
+function fireModalDismiss(root: unknown): void {
+  const node = findModalNode(root);
+  (node.props?.onDismiss as (() => void) | undefined)?.();
 }
 
 function findStyleWith(
@@ -348,24 +385,73 @@ describe('Sheet back vs close', () => {
     expect(onRequestClose).not.toHaveBeenCalled();
   });
 
-  it('swallows blocked back silently when no onBlockedBack is given', async () => {
+  it('announces (throttled) instead of swallowing blocked back when no onBlockedBack is given', async () => {
+    // Regression pin: blocked back used to fall through to a no-op, so
+    // hardware back / Escape during a pending mutation gave zero feedback
+    // — indistinguishable from a hung sheet. The default now speaks the
+    // generic still-in-progress message through `announce` (native
+    // `announceForAccessibility`; web live region — Android is used here
+    // only to keep the assertion on the spy), throttled so repeated
+    // presses cannot spam the announcer.
+    setPlatformOS('android');
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const onRequestClose = jest.fn();
+      const onBackRequest = jest.fn();
+      const { root } = await renderSheet(
+        <Sheet
+          visible
+          dismissible={false}
+          testID="sheet"
+          title="New key"
+          onRequestClose={onRequestClose}
+          onBackRequest={onBackRequest}
+        >
+          <RNText>Sheet body</RNText>
+        </Sheet>
+      );
+
+      fireModalBack(root);
+      expect(announceSpy).toHaveBeenCalledTimes(1);
+      expect(announceSpy).toHaveBeenCalledWith('Still finishing — wait for it to complete');
+      expect(onBackRequest).not.toHaveBeenCalled();
+      expect(onRequestClose).not.toHaveBeenCalled();
+
+      // Immediate repeat press: throttled, not re-announced.
+      fireModalBack(root);
+      expect(announceSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('routes Close taps to the blocked handler while dismissible is false, never closing', async () => {
+    // The X stays enabled-but-intercepted while blocked: a disabled
+    // button receives no press, so the tap would be silent. Pressing it
+    // surfaces the blocked handler (and does not close).
     const onRequestClose = jest.fn();
-    const onBackRequest = jest.fn();
-    const { root } = await renderSheet(
+    const onBlockedBack = jest.fn();
+    await renderSheet(
       <Sheet
         visible
         dismissible={false}
         testID="sheet"
         title="New key"
         onRequestClose={onRequestClose}
-        onBackRequest={onBackRequest}
+        onBlockedBack={onBlockedBack}
       >
         <RNText>Sheet body</RNText>
       </Sheet>
     );
 
-    fireModalBack(root);
-    expect(onBackRequest).not.toHaveBeenCalled();
+    const close = screen.getByLabelText('Close');
+    expect(close.props.accessibilityState).toMatchObject({ disabled: false });
+    expect(close.props.accessibilityHint).toContain('Still in progress');
+
+    await fireEvent.press(close);
+    expect(onBlockedBack).toHaveBeenCalledTimes(1);
     expect(onRequestClose).not.toHaveBeenCalled();
   });
 
@@ -412,6 +498,89 @@ describe('Sheet back vs close', () => {
     expect(holder.node).toBeTruthy();
     (holder.node!.props!.onDismiss as () => void)();
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns focus to the invoker on dismiss (iOS), chained before caller onDismiss', async () => {
+    setPlatformOS('ios');
+    const order: string[] = [];
+    const focus = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {
+      order.push('returnFocus');
+    });
+    try {
+      const invokerRef = React.createRef<View>();
+      const onDismiss = jest.fn(() => {
+        order.push('onDismiss');
+      });
+      const { root } = await renderSheet(
+        <>
+          <View ref={invokerRef} accessible accessibilityLabel="Create key" testID="invoker" />
+          <Sheet
+            visible
+            testID="sheet"
+            title="Plain"
+            onRequestClose={jest.fn()}
+            onDismiss={onDismiss}
+            returnFocus={{ ref: invokerRef, label: 'Create key' }}
+          >
+            <RNText>Sheet body</RNText>
+          </Sheet>
+        </>
+      );
+
+      await act(async () => {
+        fireModalDismiss(root);
+      });
+
+      // Focus landed on the invoker (not the sheet header), and the
+      // caller's onDismiss ran after — a caller handler that consumes
+      // its invoker ref cannot starve the return.
+      expect(focus).toHaveBeenCalledTimes(1);
+      const target = focus.mock.calls[0]?.[0] as { props?: { testID?: unknown } } | null;
+      expect(target?.props?.testID).toBe('invoker');
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(['returnFocus', 'onDismiss']);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it('announces the invoker label on dismiss instead of focussing on Android', async () => {
+    setPlatformOS('android');
+    const focus = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const invokerRef = React.createRef<View>();
+      const { root } = await renderSheet(
+        <>
+          <View ref={invokerRef} accessible accessibilityLabel="Create key" testID="invoker" />
+          <Sheet
+            visible
+            testID="sheet"
+            title="Plain"
+            onRequestClose={jest.fn()}
+            returnFocus={{ ref: invokerRef, label: 'Create key' }}
+          >
+            <RNText>Sheet body</RNText>
+          </Sheet>
+        </>
+      );
+
+      await act(async () => {
+        fireModalDismiss(root);
+      });
+
+      // RN's setAccessibilityFocus is an iOS-only stub on Android, so the
+      // invoker is named by announcement instead of silently unfocussed.
+      expect(announceSpy).toHaveBeenCalledWith('Create key');
+      expect(focus).not.toHaveBeenCalled();
+    } finally {
+      focus.mockRestore();
+      announceSpy.mockRestore();
+    }
   });
 
   it('falls back to onRequestClose for back when no onBackRequest is given', async () => {
@@ -489,19 +658,28 @@ describe('Sheet secure (screen-capture protection)', () => {
   });
 
   it('engages capture + app-switcher protection while a secure sheet is visible, releasing on unmount', async () => {
+    // The app-switcher blur rides the guard's first hold on iOS only, so
+    // pin the platform for the blur assertions (restored in `afterEach`).
+    setPlatformOS('ios');
     const { unmount } = await renderSheet(
       <Sheet visible secure testID="sheet" title="Your new key" onRequestClose={jest.fn()}>
         <RNText>secret</RNText>
       </Sheet>
     );
+    // Through the shared ref-counted guard: `prevent…` (and, with the
+    // first hold, the iOS app-switcher blur) land before the reveal.
     await waitFor(() => expect(screenCapture.preventScreenCaptureAsync).toHaveBeenCalled());
     await waitFor(() => expect(screenCapture.enableAppSwitcherProtectionAsync).toHaveBeenCalled());
 
     await act(async () => {
       unmount();
     });
-    expect(screenCapture.disableAppSwitcherProtectionAsync).toHaveBeenCalled();
-    expect(screenCapture.allowScreenCaptureAsync).toHaveBeenCalled();
+    // Release drops the sheet's hold; the guard tears the platform flags
+    // down (queued, hence `waitFor`) only because it was the last hold.
+    // Awaiting the teardown here also drains the guard before the next
+    // test acquires, so no stale engage can leak across cases.
+    await waitFor(() => expect(screenCapture.disableAppSwitcherProtectionAsync).toHaveBeenCalled());
+    await waitFor(() => expect(screenCapture.allowScreenCaptureAsync).toHaveBeenCalled());
   });
 
   it('engages nothing for a plain (non-secure) sheet', async () => {
@@ -517,13 +695,177 @@ describe('Sheet secure (screen-capture protection)', () => {
     expect(screenCapture.allowScreenCaptureAsync).not.toHaveBeenCalled();
   });
 
-  it('still remounts/engages app-switcher protection when prevent rejects', async () => {
+  it('still remounts when the capture-protection engage rejects', async () => {
+    // Through the shared guard a failed `prevent…` rejects the acquire
+    // (and the guard drops the never-landed hold itself): the sheet
+    // still remounts — harmless — and reveals, with the caller's own
+    // copy carrying the disclosure. No app-switcher engage is attempted
+    // on a capture flag that never landed.
+    setPlatformOS('ios');
     screenCapture.preventScreenCaptureAsync.mockRejectedValueOnce(new Error('unsupported'));
-    await renderSheet(
+    const { root } = await renderSheet(
       <Sheet visible secure testID="sheet" title="Your new key" onRequestClose={jest.fn()}>
         <RNText>secret</RNText>
       </Sheet>
     );
-    await waitFor(() => expect(screenCapture.enableAppSwitcherProtectionAsync).toHaveBeenCalled());
+    // The remount is the mechanism (new Android dialog samples
+    // FLAG_SECURE) — pin it behaviourally (fresh Modal host instance +
+    // the epoch's `animationType: 'none'` signature), not just the
+    // platform calls: deleting the bump must fail here, not pass green
+    // while Android screenshots the plaintext dialog.
+    await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+    // `animationType: 'none'` is only reachable once the epoch has
+    // bumped (a plain sheet slides) — deleting the remount bump fails here.
+    expect(findModalNode(root).props?.animationType).toBe('none');
+    expect(screenCapture.enableAppSwitcherProtectionAsync).not.toHaveBeenCalled();
+  });
+
+  it('renders no revealed children until prevent + remount land, then remounts key 0→1 with no slide', async () => {
+    let resolvePrevent: (() => void) | undefined;
+    screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePrevent = resolve;
+        })
+    );
+    const { root } = await renderSheet(
+      <Sheet visible secure testID="sheet" title="Your new key" onRequestClose={jest.fn()}>
+        <RNText>secret</RNText>
+      </Sheet>
+    );
+
+    // Engagement pending: the caller's reveal must not paint inside the
+    // still-unprotected dialog — not even for the frames before the
+    // remount commit lands.
+    expect(screen.queryByText('secret')).toBeNull();
+    const modalBefore = findModalNode(root);
+    expect(findModalNode(root).props?.animationType).toBe('slide');
+
+    await act(async () => {
+      resolvePrevent?.();
+    });
+    await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+
+    // Remounted (epoch key bumped so the new Android dialog is created
+    // after the flag is set) with no second slide-up: a fresh Modal host
+    // instance in the tree.
+    expect(findModalNode(root)).not.toBe(modalBefore);
+    expect(findModalNode(root).props?.animationType).toBe('none');
+  });
+
+  it('does not re-fire the header focus move for the secure-remount presentation (iOS)', async () => {
+    setPlatformOS('ios');
+    const focus = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    let resolvePrevent: (() => void) | undefined;
+    screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePrevent = resolve;
+        })
+    );
+    try {
+      const { root } = await renderSheet(
+        <Sheet visible secure testID="sheet" title="Your new key" onRequestClose={jest.fn()}>
+          <RNText>secret</RNText>
+        </Sheet>
+      );
+      // First presentation: the one legitimate header move.
+      fireOnShow(root);
+      expect(focus).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolvePrevent?.();
+      });
+      await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+
+      // Remount presentation: no second move — it would steal focus back
+      // to the title over whatever the caller/user did after the reveal.
+      fireOnShow(root);
+      expect(focus).toHaveBeenCalledTimes(1);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it('does not re-announce the title for the secure-remount presentation (Android)', async () => {
+    setPlatformOS('android');
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    let resolvePrevent: (() => void) | undefined;
+    screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePrevent = resolve;
+        })
+    );
+    try {
+      const { root } = await renderSheet(
+        <Sheet
+          visible
+          secure
+          testID="sheet"
+          title="Your new key"
+          subtitle="Shown once."
+          onRequestClose={jest.fn()}
+        >
+          <RNText>secret</RNText>
+        </Sheet>
+      );
+      fireOnShow(root);
+      expect(announceSpy).toHaveBeenCalledTimes(1);
+      expect(announceSpy).toHaveBeenCalledWith('Your new key. Shown once.');
+
+      await act(async () => {
+        resolvePrevent?.();
+      });
+      await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+
+      // No double title+subtitle announcement over the caller's own
+      // post-reveal announcement.
+      fireOnShow(root);
+      expect(announceSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('resets the secure epoch on dismiss so the next presentation slides again', async () => {
+    const { root } = await renderSheet(
+      <Sheet visible secure testID="sheet" title="Your new key" onRequestClose={jest.fn()}>
+        <RNText>secret</RNText>
+      </Sheet>
+    );
+    await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+    const modalRemounted = findModalNode(root);
+    expect(modalRemounted.props?.animationType).toBe('none');
+
+    // Dismissal completed (Modal onDismiss wrapper): epoch back to 0 —
+    // a long-lived sheet (keys create lives for the tab's lifetime) must
+    // not lose its slide animation forever after its first reveal.
+    await act(async () => {
+      fireModalDismiss(root);
+    });
+    // Epoch reset remounts the hidden Modal again and the next
+    // presentation slides.
+    expect(findModalNode(root)).not.toBe(modalRemounted);
+    expect(findModalNode(root).props?.animationType).toBe('slide');
+  });
+
+  it('tracks body scroll on the ScrollView so the remount can restore it', async () => {
+    const { root } = await renderSheet(
+      <Sheet visible testID="sheet" title="Plain" onRequestClose={jest.fn()}>
+        <RNText>Sheet body</RNText>
+      </Sheet>
+    );
+    let sawScrollTracking = false;
+    walk(root, (node) => {
+      if (typeof node.props?.onScroll === 'function' && node.props?.scrollEventThrottle === 16) {
+        sawScrollTracking = true;
+      }
+    });
+    expect(sawScrollTracking).toBe(true);
   });
 });

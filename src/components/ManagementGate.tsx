@@ -22,13 +22,20 @@
  * in one heading voice (`headline`, header role) rather than an overline
  * stacked on a sub-head.
  *
- * The pair's layout is responsive, not a wrapping row: the two `sm` labels
- * need roughly 366pt of card-inner width at 1.0x, and a phone card offers
- * 296pt at 360dp (390pt-ish screens are little better) — so on phones the
- * pair stacks full-width, matching the block disconnected branches, and only
- * wider viewports (tablet, web) keep the side-by-side row. A wrapping row
- * left "Paste a Management key" orphaned on a second line and grew the gate
- * by a ragged row either way.
+ * The pair's layout is responsive, not a wrapping row: the two labels need
+ * roughly 394pt of card-inner width at 1.0x on native (`sm` caption labels,
+ * plus the Create button's leading external glyph) and roughly 484pt on web
+ * (the pair takes the `md` box there, whose `bodyStrong` labels are wider) —
+ * and a phone card offers 296pt at 360dp (390pt-ish screens are little
+ * better), so on phones the pair stacks full-width, matching the block
+ * disconnected branches, and only wider viewports (tablet, web) keep the
+ * side-by-side row. A wrapping row left "Paste a Management key" orphaned
+ * on a second line and grew the gate by a ragged row either way. The
+ * decision measures the primary-action view itself (`onLayout` below): the
+ * window is only a fallback estimate, capped at the Screen content column's
+ * 640pt, because a wide window with a narrow card (or a ≥640pt window at
+ * large type, where the capped inner width cannot hold the pair) must stack
+ * even though the window could hold it.
  *
  * `capability` accepts one capability or a list of them. The list form is
  * the combined gate Overview needs when a regular key is missing both
@@ -51,11 +58,16 @@
  *     refuses a second push until the gate regains focus (see
  *     `handlePasteKey`), so a double-tap cannot stack two Connect screens
  *     whose single `router.back()` on success would strand the duplicate.
- *   - **External opens say so when nothing handled them.** `openExternal`
- *     resolves `false` for every failure shape (rejected `openURL`, a sync
- *     validation throw, a web popup resolving `false`); the gate turns that
- *     into a `Notice` naming the address to type instead of a tap that
- *     silently does nothing on a browser-less device.
+ *   - **External opens are single-flight and say so when nothing handled
+ *     them.** `openExternal` resolves `false` for every failure shape
+ *     (rejected `openURL`, a sync validation throw, a web popup resolving
+ *     `false`); the gate turns that into a `Notice` naming the address to
+ *     type instead of a tap that silently does nothing on a browser-less
+ *     device. A pending guard drops taps while an open is in flight (a
+ *     double-tap must not stack browser intents/choosers), and a settlement
+ *     token ensures only the latest press may set that Notice — a slow
+ *     failure settling after a later success must not resurrect a stale
+ *     "Couldn't open your browser".
  *
  * The gate is also memoized (`areManagementGatePropsEqual` below): Overview
  * re-renders on every 30–60s poll while a regular-key user stares at this
@@ -64,11 +76,19 @@
  * rebuilt on every poll for byte-identical output.
  */
 
-import { useIsFocused, useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Platform, useWindowDimensions, View, type StyleProp, type ViewStyle } from 'react-native';
+import {
+  Platform,
+  useWindowDimensions,
+  View,
+  type LayoutChangeEvent,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 
 import { Button, InlineLink, NoKeyState, Notice, Text } from './ui';
+import { Icon } from './ui/Icon';
 import { useTheme } from '../theme/ThemeProvider';
 import {
   MANAGEMENT_KEYS_DOCS_URL,
@@ -116,24 +136,46 @@ export function areManagementGatePropsEqual(
 }
 
 /**
- * Card-inner width the side-by-side pair needs at 1.0x: the two `sm` labels
- * (~180pt + ~174pt) plus the `md` gap between them. Below it (scaled by the
- * user's font scale) the pair stacks full-width instead of wrapping raggedly.
+ * Card-inner width the side-by-side pair needs at 1.0x, per platform size:
+ * native `sm` renders the labels as `caption` (~180pt + ~174pt, plus the
+ * `md` gap and the Create button's leading-glyph slot, ~28pt) — ~394pt;
+ * web takes the `md` size whose `bodyStrong` labels are wider (~444–456pt
+ * for the pair alone) — ~484pt with the same glyph slot. Below the
+ * applicable threshold (scaled by the user's font scale) the pair stacks
+ * full-width instead of wrapping raggedly. The threshold must follow the
+ * size actually rendered: calibrating web against the native `sm` number
+ * chose the row at 430–520px windows whose inner width cannot hold the
+ * `md` pair, orphaning "Paste…" on a second line.
  */
-const PRIMARY_PAIR_MIN_INNER_WIDTH = 366;
+const PRIMARY_PAIR_MIN_INNER_WIDTH_NATIVE = 394;
+const PRIMARY_PAIR_MIN_INNER_WIDTH_WEB = 484;
+/**
+ * The Screen content column's cap (`Screen.tsx`'s `maxWidth: 640`): the
+ * window past this width adds no card-inner width, so the pre-measurement
+ * fallback clamps to it instead of crediting the pair with window width
+ * the card never receives.
+ */
+const SCREEN_CONTENT_MAX_WIDTH = 640;
 
 function ManagementGateInner({ capability, style }: ManagementGateProps) {
   const router = useRouter();
   const theme = useTheme();
-  const isFocused = useIsFocused();
   const { width, fontScale } = useWindowDimensions();
   const [externalFailure, setExternalFailure] = useState<string | null>(null);
+  // Measured card-inner width of the primary-action view, once `onLayout`
+  // reports it. Null until the first layout (and in layout-less test
+  // renders): the capped window estimate below stands in, which is stacked
+  // on every phone width. Storing the measured *width* (not a stacked
+  // boolean) means a font-scale change re-derives the decision on the next
+  // render even though the container width — and therefore `onLayout` —
+  // does not change.
+  const [measuredInnerWidth, setMeasuredInnerWidth] = useState<number | null>(null);
 
   // Total by construction (`GatedCapability` is derived from the copy
   // record's own keys); the guards stay as a runtime backstop for a caller
-  // reaching this through `any`, mirroring `GatedState`. Duplicate entries
-  // collapse so a caller building the list from independent checks cannot
-  // say the same missing capability twice.
+  // reaching this through `any`, mirroring the capability-copy guard.
+  // Duplicate entries collapse so a caller building the list from independent
+  // checks cannot say the same missing capability twice.
   const capabilities = useMemo<GatedCapability[]>(
     () => [...new Set<GatedCapability>(Array.isArray(capability) ? capability : [capability])],
     [capability]
@@ -150,16 +192,20 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
   // dropped until the gate regains focus (the user came back from /connect,
   // so a press now is a fresh intent). Resetting on the focus *transition*
   // rather than a fixed timestamp means a legitimately fast round-trip —
-  // push, back, press again — is never blocked. `useIsFocused` carries the
-  // same signal `useFocusEffect` would fire on.
+  // push, back, press again — is never blocked.
+  //
+  // `useFocusEffect` (not a stateful `useIsFocused` subscription): the
+  // reset only mutates a ref, so it must not re-render the card. The old
+  // `useIsFocused` + effect pair re-rendered the whole gate — actions,
+  // Reanimated buttons, `SymbolView` — on every blur/focus, bypassing this
+  // component's memo during the very navigation transitions (push to
+  // /connect, return) that already strain a low-end phone's frame budget.
   const connectPushedRef = useRef(false);
-  const wasFocusedRef = useRef(isFocused);
-  useEffect(() => {
-    if (isFocused && !wasFocusedRef.current) {
+  useFocusEffect(
+    useCallback(() => {
       connectPushedRef.current = false;
-    }
-    wasFocusedRef.current = isFocused;
-  }, [isFocused]);
+    }, [])
+  );
 
   const handlePasteKey = useCallback(() => {
     if (connectPushedRef.current) return;
@@ -167,34 +213,77 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
     router.push({ pathname: '/connect', params: { intent: 'management' } });
   }, [router]);
 
+  // Single-flight external opens, with a settlement token. The pending ref
+  // is armed synchronously at handler entry — before the first `await` —
+  // so a double-tap (or Create-then-docs in quick succession) cannot fire
+  // a second `openURL` stacking browser intents/choosers while the first
+  // is still in flight; it is cleared in `finally`. The token is the
+  // second half: only the latest press may settle the failure Notice, so a
+  // slow failure resolving after a later success cannot resurrect a stale
+  // "Couldn't open your browser" (and vice versa). Unmount bumps the token
+  // to invalidate a settlement that lands after the card is gone.
+  const externalPendingRef = useRef(false);
+  const externalTokenRef = useRef(0);
+  useEffect(
+    () => () => {
+      externalTokenRef.current += 1;
+    },
+    []
+  );
+
   // `openExternal` resolves `false` on every failure shape — including a web
   // `window.open` resolving `false` for a blocked popup rather than
   // rejecting. Treat that like any other failure: name the address in a
   // Notice instead of leaving a tap that does literally nothing.
   const handleOpenExternal = useCallback(async (url: string, destination: string) => {
-    const opened = await openExternal(url);
-    setExternalFailure(opened ? null : destination);
+    if (externalPendingRef.current) return;
+    externalPendingRef.current = true;
+    const token = (externalTokenRef.current += 1);
+    try {
+      const opened = await openExternal(url);
+      if (token !== externalTokenRef.current) return;
+      setExternalFailure(opened ? null : destination);
+    } finally {
+      if (token === externalTokenRef.current) {
+        externalPendingRef.current = false;
+      }
+    }
   }, []);
 
-  // Stack on phones, row on tablet/web widths. The card sits inside the
-  // Screen gutter (16pt each side) with 16pt card padding, so 64pt of the
-  // window never reaches the buttons; the pair needs its 366pt at whatever
-  // scale the user reads at, so large type stacks even on wider screens.
-  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
-  const innerWidth = width - theme.spacing.lg * 4;
-  const stacked = innerWidth < PRIMARY_PAIR_MIN_INNER_WIDTH * scale;
-
+  // Stack on phones, row on tablet/web widths — decided against the width
+  // the pair actually gets. The measured width (from `onLayout` on the
+  // primary-action view) is authoritative: it already excludes the Screen
+  // gutter, the card padding, any deeper nesting, and the 640pt content
+  // cap, none of which the window width knows about. Until the first
+  // layout lands, the fallback estimates that inner width as the capped
+  // column (`min(window, 640)`) minus the Screen gutter and card padding
+  // (`lg` × 4) — stacked on phone widths, and stacked at large type even
+  // on ≥640pt windows whose capped inner width cannot hold the pair. The
+  // threshold follows the size actually rendered (web `md` vs native
+  // `sm`, below) at whatever scale the user reads at.
+  //
   // On web the `sm` box is a real 36px and `hitSlop` does not expand the DOM
   // hit area the way it expands a native responder, so the gate's primary
   // pair takes the real 44pt `md` box there. Native keeps `sm` + hitSlop,
   // preserving the compact rhythm the size token defends.
-  const actionSize = Platform.OS === 'web' ? 'md' : 'sm';
+  const isWeb = Platform.OS === 'web';
+  const actionSize = isWeb ? 'md' : 'sm';
+  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  const pairMinInnerWidth =
+    (isWeb ? PRIMARY_PAIR_MIN_INNER_WIDTH_WEB : PRIMARY_PAIR_MIN_INNER_WIDTH_NATIVE) * scale;
+  const fallbackInnerWidth = Math.min(width, SCREEN_CONTENT_MAX_WIDTH) - theme.spacing.lg * 4;
+  const innerWidth = measuredInnerWidth ?? fallbackInnerWidth;
+  const stacked = innerWidth < pairMinInnerWidth;
+  const handlePrimaryLayout = useCallback((event: LayoutChangeEvent) => {
+    setMeasuredInnerWidth(event.nativeEvent.layout.width);
+  }, []);
 
   if (copies.length === 0) return null;
 
   const primaryAction = (
     <View
       testID="management-gate-primary-actions"
+      onLayout={handlePrimaryLayout}
       style={
         stacked
           ? { flexDirection: 'column', alignItems: 'stretch', gap: theme.spacing.md }
@@ -210,6 +299,12 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
         label={MANAGEMENT_REQUIRED_STATE.actions.createManagementKey}
         size={actionSize}
         block={stacked}
+        // The external glyph is the sighted affordance the hint only speaks:
+        // Create leaves for openrouter.ai while Paste stays in-app, and
+        // identically-dressed buttons hid that. `onAccent` matches the
+        // primary fill's label ink (the default secondary tone would sit
+        // on the accent fill at the wrong contrast).
+        leading={<Icon name="external" size={14} tone="onAccent" />}
         onPress={() =>
           void handleOpenExternal(MANAGEMENT_KEYS_URL, 'openrouter.ai/settings/management-keys')
         }
@@ -228,10 +323,24 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
   // §6.9's "docs link": the buttons below are how the user leaves the
   // state, and this is how they find out whether a Management key is
   // something they want to create with whatever privileges it carries.
-  // The external-failure Notice rides in this secondary slot, under both
-  // external actions, so either failed open explains itself in one place.
+  // The external-failure Notice leads this secondary slot — directly
+  // adjacent under the primary-action pair and above the docs link — so a
+  // failed Create tap explains itself next to the button just tapped. In
+  // the stacked layout the second button and the docs link sit between a
+  // trailing Notice and the tap, pushing the explanation ~120pt below the
+  // fold on a small phone where the card already overflows: a sighted
+  // user saw a silent failure. One slot serves both external actions
+  // (Create and the docs link share `handleOpenExternal`).
   const secondaryAction = (
     <View style={{ gap: theme.spacing.md }}>
+      {externalFailure ? (
+        <Notice
+          tone="warning"
+          title="Couldn't open your browser"
+          body={`Go to ${externalFailure} yourself.`}
+          alert
+        />
+      ) : null}
       <InlineLink
         role="link"
         label="How Management keys work"
@@ -243,14 +352,6 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
         }
         accessibilityHint="Opens openrouter.ai in your browser"
       />
-      {externalFailure ? (
-        <Notice
-          tone="warning"
-          title="Couldn't open your browser"
-          body={`Go to ${externalFailure} yourself.`}
-          alert
-        />
-      ) : null}
     </View>
   );
 

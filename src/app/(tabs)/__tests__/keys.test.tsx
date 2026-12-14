@@ -21,6 +21,7 @@ import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
 import * as ScreenCapture from 'expo-screen-capture';
 import React from 'react';
+import { onlineManager } from '@tanstack/react-query';
 import { AccessibilityInfo, Platform, StyleSheet } from 'react-native';
 
 import KeysScreen from '../keys';
@@ -38,6 +39,7 @@ import { ApiError } from '../../../lib/api/errors';
 import { useCredentialStore } from '../../../state/credential';
 import {
   givenApi,
+  givenApiFailure,
   mockedOpenrouter,
   renderScreen,
   routerMock,
@@ -134,6 +136,9 @@ describe('no key connected', () => {
       pathname: '/connect',
       params: { intent: 'management' },
     });
+    // Double-tap guard: a second rapid press must not stack a duplicate.
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -216,7 +221,9 @@ describe('the list', () => {
     // the age escalates while the tab sits open — the old screen-level
     // clock gate could essentially never become true and was dead code).
     expect(result.getByText(/Updated/)).toBeTruthy();
-    expect(result.getByLabelText(/Show absolute time/)).toBeTruthy();
+    // Label-in-name: the toggle's accessible name is the visible text and
+    // the action rides in the hint (FreshnessNote).
+    expect(result.getByLabelText(/Updated/).props.accessibilityHint).toBe('Show absolute time');
   });
 
   it('says no spend yet at a genuine $0, and omits headroom it cannot sum honestly', async () => {
@@ -311,6 +318,30 @@ describe('list honesty at the edges', () => {
     expect(result.getByLabelText(/All, 100\+ keys/)).toBeTruthy();
     expect(result.getAllByText(/All · 100\+/).length).toBeGreaterThan(0);
     expect(result.getByText('This may not be every key on the account')).toBeTruthy();
+
+    // A failed refetch retains the loaded page: the figures stay lower
+    // bounds (the `100+` markings survive), the truncation notice stays up
+    // beside the freshness error, and neither is dropped just because the
+    // newest read failed. This is the clause the test name claims — it must
+    // actually refetch and fail, or a gate change to `&& !isError` (which
+    // kept the notice on first load but dropped it here) passes silently.
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'server', message: 'Keys exploded on refetch.' })
+    );
+    const list = result.getByTestId('keys-list');
+    const refreshControl = (
+      list.props as { refreshControl?: { props: { onRefresh?: () => void } } }
+    ).refreshControl;
+    expect(typeof refreshControl?.props.onRefresh).toBe('function');
+    await act(async () => {
+      refreshControl?.props.onRefresh?.();
+    });
+    await waitFor(() => expect(result.getByText(/Couldn't refresh/)).toBeTruthy());
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(2);
+    expect(result.getByText(/100\+ keys/)).toBeTruthy();
+    expect(result.getByText(/\$100\.00\+ spent/)).toBeTruthy();
+    expect(result.getByLabelText(/All, 100\+ keys/)).toBeTruthy();
+    expect(result.getByText('This may not be every key on the account')).toBeTruthy();
   });
 
   it('reports null usage as unreported (never “— spent”), omits the spend total, and sorts it last', async () => {
@@ -329,6 +360,28 @@ describe('list honesty at the edges', () => {
     const rows = result.getAllByLabelText(/spender,/);
     expect(rows[0]?.props.accessibilityLabel).toMatch(/Known spender/);
     expect(rows[1]?.props.accessibilityLabel).toMatch(/Unknown spender/);
+  });
+
+  it('reads “spend unreported” — never “— of cap” — when a capped key reports neither remaining nor usage', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({
+          hash: 'hash-nullcap',
+          name: 'Unknown cap spender',
+          usage: null,
+          limit: 50,
+          limit_remaining: null,
+        }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Unknown cap spender')).toBeTruthy());
+    // Visible detail and spoken label both state the gap honestly, once.
+    expect(result.getByText('spend unreported')).toBeTruthy();
+    expect(result.queryByText('— of cap')).toBeNull();
+    const label = String(result.getByLabelText(/Unknown cap spender/).props.accessibilityLabel);
+    expect(label.split('spend unreported')).toHaveLength(2);
+    expect(label).not.toContain('— of a');
   });
 
   it('breaks spend ties oldest-first, with invalid dates last', async () => {
@@ -430,6 +483,9 @@ describe('creating a key', () => {
     const result = await openCreateSheet();
 
     expect(result.getByTestId('create-key-cap').props.value).toBe('25');
+    // Visible label-in-name: the announced name is the visible label text.
+    expect(result.getByText('Cap amount (USD)')).toBeTruthy();
+    expect(result.getByLabelText('Cap amount (USD)')).toBeTruthy();
     expect(result.getByLabelText('Cap it').props.accessibilityState.selected).toBe(true);
     expect(result.getByLabelText('No limit').props.accessibilityState.selected).toBe(false);
     expect(result.getByLabelText('Monthly').props.accessibilityState.selected).toBe(true);
@@ -437,15 +493,14 @@ describe('creating a key', () => {
     await userEvent.type(result.getByTestId('create-key-name'), 'Fresh key');
     await fireEvent.press(result.getByTestId('create-key-submit'));
 
-    await waitFor(() =>
-      expect(mockedOpenrouter.createApiKey).toHaveBeenCalledWith(
-        expect.objectContaining({
-          name: 'Fresh key',
-          limit: 25,
-          limit_reset: 'monthly',
-          expires_at: null,
-        })
-      )
+    await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalled());
+    expect((mockedOpenrouter.createApiKey as jest.Mock).mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        name: 'Fresh key',
+        limit: 25,
+        limit_reset: 'monthly',
+        expires_at: null,
+      })
     );
   });
 
@@ -498,6 +553,34 @@ describe('creating a key', () => {
     expect(result.getByLabelText('Cap it').props.accessibilityState.selected).toBe(true);
     expect(result.getByTestId('create-key-cap').props.value).toBe('25');
   });
+
+  it('disables every form control while the create POST is in flight', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    (mockedOpenrouter.createApiKey as jest.Mock).mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Pending key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1));
+    // Wait for the pending render itself (the mock call precedes its
+    // commit), so the disabled assertions read the settled-pending tree.
+    await waitFor(() =>
+      expect(result.getByTestId('create-key-submit').props.accessibilityState?.disabled).toBe(true)
+    );
+
+    // An edit landing now would be discarded by the reveal, which restates
+    // only the minted key — so name, cap mode, cap amount, reset period and
+    // expiry are all inert until the POST settles.
+    expect(result.getByTestId('create-key-name').props.editable).toBe(false);
+    expect(result.getByLabelText('Cap it').props.accessibilityState.disabled).toBe(true);
+    expect(result.getByLabelText('No limit').props.accessibilityState.disabled).toBe(true);
+    expect(result.getByTestId('create-key-cap').props.editable).toBe(false);
+    expect(result.getByLabelText('Monthly').props.accessibilityState.disabled).toBe(true);
+    expect(result.getByLabelText('30 days').props.accessibilityState.disabled).toBe(true);
+  });
 });
 
 describe('the reveal and its clipboard', () => {
@@ -543,16 +626,34 @@ describe('the reveal and its clipboard', () => {
   it('announces the shared clipboard claim plus only the Universal Clipboard extra on iOS', async () => {
     const result = await copyDisclosureOn('ios');
     expect(result.getByText(/may sync to nearby devices via Universal Clipboard/)).toBeTruthy();
+    expect(result.getByText(/It may not clear if you close the app sooner/)).toBeTruthy();
     expect(result.queryByText(/while the app is running/)).toBeNull();
   });
 
   it('puts the Sheet into secure mode on reveal so the dialog window is FLAG_SECURE', async () => {
-    await createAndReveal();
-    // The caller's own prevent in onSuccess (before the reveal renders) plus
-    // the Sheet primitive's engage when `secure` flips at the swap: the
-    // primitive remounts the Modal so the Android dialog is recreated secure.
-    await waitFor(() => expect(screenCapture.preventScreenCaptureAsync).toHaveBeenCalledTimes(2));
-    expect(screenCapture.enableAppSwitcherProtectionAsync).toHaveBeenCalledTimes(1);
+    const result = await createAndReveal();
+    // Both engages — the caller's own acquire in onSuccess (before the
+    // reveal renders) and the Sheet primitive's engage when `secure`
+    // flips at the swap (the primitive remounts the Modal so the Android
+    // dialog is recreated secure) — now stack through the shared
+    // ref-counted guard (`lib/screenCapture`), so the platform engage
+    // fires exactly once for the stacked holds, iOS app-switcher
+    // protection included. The matching `allow`/`disable` likewise fire
+    // only when the last hold goes (asserted on close below).
+    await waitFor(() => expect(screenCapture.preventScreenCaptureAsync).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screenCapture.enableAppSwitcherProtectionAsync).toHaveBeenCalledTimes(1)
+    );
+    expect(screenCapture.allowScreenCaptureAsync).not.toHaveBeenCalled();
+
+    await fireEvent.press(result.getByText("I've saved it"));
+    await waitFor(() => expect(screenCapture.allowScreenCaptureAsync).toHaveBeenCalledTimes(1));
+    expect(screenCapture.disableAppSwitcherProtectionAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it('restates the minted cap and reset in the reveal caption', async () => {
+    const result = await createAndReveal();
+    expect(result.getByText(/\$50\.00 cap · resets monthly/)).toBeTruthy();
   });
 
   it('keeps the reveal on screen when hardware back fires', async () => {
@@ -899,9 +1000,374 @@ describe('web refresh on the scroll={false} branch (item 18)', () => {
     const result = await renderScreen(<KeysScreen />);
     await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
     (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+    // The refresh control names the data's age once a read has landed.
+    expect(result.getByTestId('screen-web-refresh').props.accessibilityLabel).toMatch(
+      /Refresh, Updated/
+    );
 
     await fireEvent.press(result.getByTestId('screen-web-refresh'));
 
     await waitFor(() => expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalled());
+  });
+});
+
+describe('uncapped create submission (wire contract)', () => {
+  async function openSheet() {
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await result.findByTestId('create-key-name');
+    return result;
+  }
+
+  it('submits limit:null and limit_reset:null for a no-limit key', async () => {
+    const result = await openSheet();
+    await userEvent.type(result.getByTestId('create-key-name'), 'Unbounded');
+    await fireEvent.press(result.getByLabelText('No limit'));
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalled());
+    expect((mockedOpenrouter.createApiKey as jest.Mock).mock.calls[0]?.[0]).toEqual({
+      name: 'Unbounded',
+      limit: null,
+      limit_reset: null,
+      expires_at: null,
+    });
+  });
+
+  it('still sends limit_reset:null after Daily was selected then switched to No limit', async () => {
+    const result = await openSheet();
+    await fireEvent.press(result.getByLabelText('Daily'));
+    await userEvent.type(result.getByTestId('create-key-name'), 'Unbounded two');
+    await fireEvent.press(result.getByLabelText('No limit'));
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalled());
+    expect((mockedOpenrouter.createApiKey as jest.Mock).mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ name: 'Unbounded two', limit: null, limit_reset: null })
+    );
+  });
+});
+
+describe('ambiguous create failure', () => {
+  it('shows only the check-the-list notice, never a try-again remedy under it', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    (mockedOpenrouter.createApiKey as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'server', message: 'Create exploded ambiguously.' })
+    );
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Maybe created');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() =>
+      expect(result.getByText('This key may already have been created')).toBeTruthy()
+    );
+    expect(result.queryByText('Create exploded ambiguously.')).toBeNull();
+    expect(result.queryByText('Try again')).toBeNull();
+  });
+});
+
+describe('blocked back while create is pending', () => {
+  it('announces please-wait and does not dismiss', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})] });
+      (mockedOpenrouter.createApiKey as jest.Mock).mockImplementationOnce(
+        () => new Promise(() => {})
+      );
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      await userEvent.type(await result.findByTestId('create-key-name'), 'Pending key');
+      await fireEvent.press(result.getByTestId('create-key-submit'));
+      await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1));
+      // The mock being called precedes the pending render committing; the
+      // back handler read below must come from the pending tree (its
+      // `dismissible` is false only there), so wait for that render too.
+      await waitFor(() =>
+        expect(result.getByTestId('create-key-submit').props.accessibilityState?.disabled).toBe(
+          true
+        )
+      );
+
+      type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
+      const findBackHandler = (node: unknown): (() => void) | null => {
+        if (!node || typeof node !== 'object') return null;
+        const current = node as TreeNode;
+        if (
+          current.props?.visible === true &&
+          typeof current.props?.onRequestClose === 'function' &&
+          'animationType' in (current.props ?? {})
+        ) {
+          return current.props.onRequestClose as () => void;
+        }
+        for (const child of Array.isArray(current.children) ? current.children : []) {
+          const found = findBackHandler(child);
+          if (found) return found;
+        }
+        return null;
+      };
+      const onBack = findBackHandler(result.root);
+      expect(onBack).not.toBeNull();
+      await act(async () => {
+        onBack?.();
+      });
+      expect(announceSpy).toHaveBeenCalledWith('Please wait while your key is being created.');
+      // Sheet still open on the form.
+      expect(result.getByTestId('create-key-name')).toBeTruthy();
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+});
+
+describe('list read failures', () => {
+  it('shows the load error with retry (and no header Create) and refetches on retry', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    givenApiFailure('fetchApiKeys', new ApiError({ kind: 'server', message: 'Keys exploded.' }));
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Keys exploded.')).toBeTruthy());
+    expect(result.getByText('Keys did not load')).toBeTruthy();
+    expect(result.queryByTestId('create-key-button')).toBeNull();
+
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockResolvedValue([keyFixture({})]);
+    await fireEvent.press(result.getByText('Try again'));
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+  });
+
+  it('shows the offline error state while the first load is paused offline', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      expect(result.getByText('Try again')).toBeTruthy();
+      // Paused offline: the retry paints busy (the settle latch resolves
+      // immediately when paused, so `isFetching` alone would read idle).
+      expect(result.getByLabelText('Try again').props.accessibilityState?.busy).toBe(true);
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await act(async () => {});
+  });
+});
+
+describe('hashless keys', () => {
+  it('renders a non-button row with the manage-at-openrouter subtitle', async () => {
+    givenApi({
+      fetchApiKeys: [keyFixture({ hash: null, name: 'Bulk key', label: 'sk-or-v1-bulk…bulk' })],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Bulk key')).toBeTruthy());
+    expect(result.getByText('Manage this key at openrouter.ai/settings/keys')).toBeTruthy();
+    expect(result.getByLabelText(/Bulk key/)).toBeTruthy();
+    const row = result.getByLabelText(/not manageable in this app/);
+    expect(row.props.accessibilityLabel).toMatch(/not manageable in this app$/);
+    expect(row.props.accessibilityRole).not.toBe('button');
+    expect(result.queryByRole('button', { name: /Bulk key/ })).toBeNull();
+  });
+
+  it('renders two hashless keys sharing label and created_at (extractor fallback)', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({ hash: null, name: 'Bulk one', label: 'sk-or-v1-same…same' }),
+        keyFixture({ hash: null, name: 'Bulk two', label: 'sk-or-v1-same…same' }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Bulk one')).toBeTruthy());
+    expect(result.getByText('Bulk two')).toBeTruthy();
+    expect(result.getAllByText('Manage this key at openrouter.ai/settings/keys')).toHaveLength(2);
+  });
+});
+
+describe('row navigation guard', () => {
+  it('pushes the key detail exactly once on a rapid double-tap', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    const row = result.getByLabelText(/Alpha key/);
+    await fireEvent.press(row);
+    await fireEvent.press(row);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/key/[hash]',
+      params: { hash: 'hash-alpha' },
+    });
+  });
+
+  it('holds the lock past the old 600ms window and failsafes at 1500ms', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    const row = result.getByLabelText(/Alpha key/);
+    // Plain sleep, deliberately NOT wrapped in act(): holding an act scope
+    // open across the wait lets background timers (debounces, query
+    // callbacks) fire inside it and overlap the next act — which then
+    // poisons every later test's rendering. The presses below act
+    // themselves; stray background updates are filtered by the setup.
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    fireEvent.press(row);
+    // Past the old timestamp guard: a slow-device transition may still
+    // not have landed, so this tap must still not stack a duplicate.
+    await wait(700);
+    fireEvent.press(row);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    // Failsafe expiry: a later deliberate press works again.
+    await wait(900);
+    fireEvent.press(row);
+    expect(routerMock.push).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('create sheet return focus', () => {
+  it('returns focus to the Create invoker by name when the sheet dismisses (Android)', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})] });
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      await result.findByTestId('create-key-name');
+
+      // The Modal host's onDismiss is the Sheet's dismiss wrapper, which
+      // restores return-focus before chaining a caller onDismiss. On
+      // Android the invoker is named by announcement (setAccessibilityFocus
+      // is an iOS-only stub there) — hearing "Create key" proves the
+      // invoker ref was mounted and labelled.
+      type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
+      const findDismiss = (node: unknown): (() => void) | null => {
+        if (!node || typeof node !== 'object') return null;
+        const current = node as TreeNode;
+        if (
+          current.props?.visible === true &&
+          typeof current.props?.onDismiss === 'function' &&
+          'animationType' in (current.props ?? {})
+        ) {
+          return current.props.onDismiss as () => void;
+        }
+        for (const child of Array.isArray(current.children) ? current.children : []) {
+          const found = findDismiss(child);
+          if (found) return found;
+        }
+        return null;
+      };
+      const onDismiss = findDismiss(result.root);
+      expect(onDismiss).not.toBeNull();
+      await act(async () => {
+        onDismiss?.();
+      });
+      expect(announceSpy).toHaveBeenCalledWith('Create key');
+    } finally {
+      announceSpy.mockRestore();
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+});
+
+describe('credential probe retry latch', () => {
+  it('guards the checking-state retry: a second rapid press does not re-probe', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+
+    let release: () => void = () => {};
+    const verifyMock = jest.fn(
+      () =>
+        new Promise<'failed'>((resolve) => {
+          release = () => resolve('failed');
+        })
+    );
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: null,
+        error: new ApiError({ kind: 'offline', message: 'You are offline.' }),
+        verify: verifyMock as never,
+      });
+    });
+    await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+    await fireEvent.press(result.getByText('Try again'));
+    await fireEvent.press(result.getByText('Try again'));
+    expect(verifyMock).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      release();
+    });
+  });
+});
+
+describe('web live region for the create sheet', () => {
+  const originalOS = Platform.OS;
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('carries the copied-key disclosure on web, where announce() is a stub', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+    await fireEvent.press(result.getByText('Copy key'));
+    await waitFor(() =>
+      expect(String(result.getByTestId('create-key-live-region').props.children)).toMatch(
+        /Key copied/
+      )
+    );
+  });
+});
+
+describe('web filter pill keyboard pattern', () => {
+  const originalOS = Platform.OS;
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('ArrowRight selects the next pill and Home returns to the first', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({ hash: 'hash-a', name: 'Alpha key', usage: 10 }),
+        keyFixture({
+          hash: 'hash-b',
+          name: 'Beta key',
+          usage: 5,
+          limit: null,
+          limit_remaining: null,
+        }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+
+    const preventDefault = jest.fn();
+    fireEvent(result.getByLabelText(/All, 2 keys/), 'keyDown', {
+      key: 'ArrowRight',
+      preventDefault,
+    });
+    expect(preventDefault).toHaveBeenCalled();
+    expect(result.getByText('Beta key')).toBeTruthy();
+    await waitFor(() =>
+      expect(result.getByLabelText(/Uncapped, 1 key/).props.accessibilityState.selected).toBe(true)
+    );
+    expect(result.queryByText('Alpha key')).toBeNull();
+
+    fireEvent(result.getByLabelText(/Uncapped, 1 key/), 'keyDown', {
+      key: 'Home',
+      preventDefault: jest.fn(),
+    });
+    await waitFor(() =>
+      expect(result.getByLabelText(/All, 2 keys/).props.accessibilityState.selected).toBe(true)
+    );
+    expect(result.getByText('Alpha key')).toBeTruthy();
   });
 });

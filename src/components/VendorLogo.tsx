@@ -31,6 +31,7 @@ import { useProviderIcons } from '../hooks/queries';
 import { useIsOnline, useTabFocused } from '../hooks/useTabWarm';
 import {
   LOGO_REQUEST_HEADERS,
+  initialsForVendor,
   vendorLogoCandidates,
   type ProviderIconMap,
 } from '../lib/catalog/vendorLogos';
@@ -89,6 +90,16 @@ export interface VendorLogoProps {
   icons?: ProviderIconMap;
   /** Crossfade ms for the mark (0 in list rows). Defaults to 120. */
   transitionMs?: number;
+  /**
+   * Hoisted tab-focus / online signals from the screen root. When BOTH are
+   * supplied this logo subscribes to neither signal itself — a list of fifty
+   * logos otherwise registers fifty focus/online listeners that all fire (and
+   * re-render every tile, unmounting each native image) on every tab switch
+   * and reconnect. Pass both, or neither (the subscribing fallback serves
+   * non-list uses); passing one still subscribes for the other.
+   */
+  focused?: boolean;
+  online?: boolean;
 }
 
 export function VendorLogo(props: VendorLogoProps) {
@@ -109,39 +120,93 @@ function VendorLogoSubscribed(props: Omit<VendorLogoProps, 'icons'>) {
   return <VendorLogoWithIcons {...props} icons={icons} />;
 }
 
-function VendorLogoWithIcons({
+/**
+ * Resolves the focus/online signals without a conditional hook: a caller
+ * that hoisted both onto the screen root gets a subscription-free logo;
+ * anyone else mounts the signalling wrapper, which reads the hooks once and
+ * still honours a single hoisted prop for the signal it supplied.
+ */
+function VendorLogoWithIcons(props: ResolvedVendorLogoProps) {
+  const { focused, online } = props;
+  if (focused !== undefined && online !== undefined) {
+    return <VendorLogoCore {...props} focused={focused} online={online} />;
+  }
+  return <VendorLogoSignalled {...props} />;
+}
+
+function VendorLogoSignalled(props: ResolvedVendorLogoProps) {
+  const subscribedFocused = useTabFocused();
+  const subscribedOnline = useIsOnline();
+  return (
+    <VendorLogoCore
+      {...props}
+      focused={props.focused ?? subscribedFocused}
+      online={props.online ?? subscribedOnline}
+    />
+  );
+}
+
+type CoreVendorLogoProps = Omit<ResolvedVendorLogoProps, 'focused' | 'online'> & {
+  focused: boolean;
+  online: boolean;
+};
+
+function VendorLogoCore({
   vendor,
   kind = 'author',
   size = 36,
   style,
   icons,
   transitionMs,
-}: ResolvedVendorLogoProps) {
+  focused,
+  online,
+}: CoreVendorLogoProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
-  const focused = useTabFocused();
-  const online = useIsOnline();
-  const candidateKey = `${kind}:${vendor}`;
+  // Memoised inside `vendorLogos` by (icons-map identity, kind, normalised
+  // vendor), so a remounted/scrolled cell does not re-run the URL parsing
+  // and proxy encoding for the same map.
+  const candidates = vendorLogoCandidates(vendor, icons, kind);
+  // Keyed by the candidate list as well as the vendor (#16): a refreshed
+  // provider-icons map changes the URIs on offer, and that change must
+  // re-enable loading — otherwise a URI that transiently failed stays
+  // blocked for this vendor until an offline → online flap, even though
+  // the retry would now go through a different candidate chain. While the
+  // list is unchanged the key is stable, so failed URIs stay blocked
+  // within the cycle; the offline → online reset below still applies.
+  const candidateKey = `${kind}:${vendor}:${candidates.join('|')}`;
   const [failedState, setFailedState] = useState<{ key: string; uris: ReadonlySet<string> }>({
     key: candidateKey,
     uris: new Set(),
   });
   const failedUris = failedState.key === candidateKey ? failedState.uris : EMPTY_SET;
-  // Memoised inside `vendorLogos` by (icons-map identity, kind, normalised
-  // vendor), so a remounted/scrolled cell does not re-run the URL parsing
-  // and proxy encoding for the same map.
-  const candidates = vendorLogoCandidates(vendor, icons, kind);
   const uri = candidates.find((c) => !failedUris.has(c));
-  const [loadedUri, setLoadedUri] = useState<string | null>(null);
+  // Keyed by candidate, exactly like `failedState`: a bare loaded URI would
+  // survive a recycled cell changing vendor (A → B → A), and if A's URI was
+  // evicted from `LOADED_URIS` meanwhile (FIFO cap, or another instance's
+  // onError for the same URI) the remounted A would render no initials behind
+  // its not-yet-loaded image — a blank plate. Clearing on key mismatch (the
+  // render-phase adjust-state pattern) folds that case back onto the
+  // `LOADED_URIS` check below, which is the cross-instance truth.
+  const [loadedState, setLoadedState] = useState<{ key: string; uri: string } | null>(null);
+  if (loadedState && loadedState.key !== candidateKey) {
+    setLoadedState(null);
+  }
+  const loadedUri = loadedState?.key === candidateKey ? loadedState.uri : null;
   const wasOnlineRef = useRef(online);
   useEffect(() => {
     if (!wasOnlineRef.current && online) {
       setFailedState({ key: candidateKey, uris: new Set() });
-      setLoadedUri(null);
+      setLoadedState(null);
     }
     wasOnlineRef.current = online;
   }, [online, candidateKey]);
   const showInitials = uri === undefined || (loadedUri !== uri && !LOADED_URIS.has(uri));
+  // The focus gate exists to avoid loading marks for unseen tabs; once a mark
+  // has decoded (this instance or any other) it is latched — blurring must
+  // not unmount the native image only for the next focus to remount and
+  // re-decode it mid-transition.
+  const markLoadedOnce = uri !== undefined && (loadedUri === uri || LOADED_URIS.has(uri));
 
   // The mark is inset by a sixth of the tile on each side, which is roughly
   // where a favicon's own padding puts it and keeps a square logo from
@@ -168,6 +233,10 @@ function VendorLogoWithIcons({
       ]}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
+      // RNW ignores the native hiding props, so the initials text and the
+      // expo-image `<img>` would otherwise leak into the web accessibility
+      // tree as stray stops (the `Avatar` fix, mirrored).
+      {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
     >
       {/* The white inner plate: the fixed light ground the glyph (and the
           initials, while it loads) sit on in both themes. */}
@@ -178,7 +247,11 @@ function VendorLogoWithIcons({
           left: inset,
           width: plateSize,
           height: plateSize,
-          borderRadius: plateSize / 3,
+          // Concentric with the tile: tile radius (`size / 3`) minus the
+          // inset (`size / 6`) on every side, so the ring between tile edge
+          // and plate is even all the way round instead of ~6dp on the sides
+          // and ~3dp on the diagonals.
+          borderRadius: size / 6,
           backgroundColor: PLATE_COLOR,
         }}
       />
@@ -195,14 +268,25 @@ function VendorLogoWithIcons({
             numberOfLines={1}
             allowFontScaling={false}
           >
-            {initialsFor(vendor)}
+            {initialsForVendor(vendor)}
           </Text>
         </View>
       ) : null}
-      {uri && focused ? (
+      {uri && (focused || markLoadedOnce) ? (
         <Image
           source={{ uri, headers: REQUEST_HEADERS }}
-          style={{ width: size - inset * 2, height: size - inset * 2 }}
+          // Defence in depth for the tile's hiding (native + web aria-hidden
+          // above): the mark itself is never an accessibility stop.
+          accessible={false}
+          alt=""
+          style={{
+            width: size - inset * 2,
+            height: size - inset * 2,
+            // Same concentric radius as the plate: expo-image's corners are
+            // square, so without this an opaque favicon paints sharp 90°
+            // corners over the rounded plate.
+            borderRadius: size / 6,
+          }}
           contentFit="contain"
           cachePolicy="memory-disk"
           // A short crossfade from the initials, unless Reduce Motion asks
@@ -213,7 +297,7 @@ function VendorLogoWithIcons({
           recyclingKey={uri}
           onLoad={() => {
             markLoaded(uri);
-            setLoadedUri(uri);
+            setLoadedState({ key: candidateKey, uri });
           }}
           onError={() => {
             // A URI that errors must not stay in the cross-instance loaded
@@ -233,18 +317,7 @@ function VendorLogoWithIcons({
   );
 }
 
-/** Two-letter monogram for a vendor slug/name, mirroring `Avatar`'s split. */
 const EMPTY_SET: ReadonlySet<string> = new Set();
-function initialsFor(label: string): string {
-  const clean = label.trim().replace(/^~/, '');
-  const initials = clean
-    .split(/[^A-Za-z0-9]+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => (Array.from(part)[0] ?? '').toUpperCase())
-    .join('');
-  return initials || '?';
-}
 
 /**
  * The monogram type step for a tile size, capped: caption (13pt) is sized

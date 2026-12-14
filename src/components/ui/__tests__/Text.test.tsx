@@ -87,3 +87,32 @@ describe('Text family, tone and overline', () => {
     );
   });
 });
+
+/**
+ * The base style is cached per theme: two nodes with the same
+ * variant/tone/tabular share one object by reference (the render path builds
+ * it once, however many leaves a parent re-render touches), while a different
+ * tone builds its own. Reverting to an inline object per node would silently
+ * keep every value assertion above green — only identity pins the cache.
+ */
+describe('Text base-style cache', () => {
+  it('shares one base style object across nodes with the same variant/tone/tabular', async () => {
+    await renderInTheme(
+      <>
+        <Text variant="caption" tone="secondary">
+          first
+        </Text>
+        <Text variant="caption" tone="secondary">
+          second
+        </Text>
+        <Text variant="caption" tone="primary">
+          third
+        </Text>
+      </>
+    );
+    const styleOf = (text: string) => screen.getByText(text).props.style as unknown[];
+    const first = styleOf('first')[0];
+    expect(styleOf('second')[0]).toBe(first);
+    expect(styleOf('third')[0]).not.toBe(first);
+  });
+});

@@ -14,7 +14,9 @@
  *   - an error state that says what went wrong, whether retrying helps, and
  *     gives the retry — never just "Something went wrong"
  *   - a gated state for a capability the current credential does not have,
- *     which is *not* an error and must not look like one
+ *     which is *not* an error and must not look like one — that surface is
+ *     `ManagementGate` (`NoKeyState`-based, wired with its destinations);
+ *     there is deliberately no second, unwired gate primitive here
  *   - a set of **one-line** notices for the states where data is already on
  *     screen and must stay there: refresh in flight, refresh failed, stale,
  *     offline, partially loaded. These never replace the content and never
@@ -30,6 +32,7 @@ import {
   StyleSheet,
   Text as RNText,
   View,
+  findNodeHandle,
   useWindowDimensions,
   type StyleProp,
   type ViewStyle,
@@ -46,19 +49,11 @@ import Animated, {
 import { useIsAppActive, useTabFocused } from '../../hooks/useTabWarm';
 
 import { retryAfterRemainingMs, type ApiError } from '../../lib/api/errors';
-import {
-  CREDITS_URL,
-  KEYS_URL,
-  MANAGEMENT_KEYS_DOCS_URL,
-  MANAGEMENT_KEYS_URL,
-  MANAGEMENT_REQUIRED_COPY,
-  MANAGEMENT_REQUIRED_STATE,
-  type GatedCapability,
-} from '../../lib/api/capabilities';
-import { openExternal } from '../../lib/external';
+import { CREDITS_URL, KEYS_URL, MANAGEMENT_KEYS_URL } from '../../lib/api/capabilities';
+import { openExternalOrSay } from '../../lib/external';
 import { formatCountdown, formatLastUpdated, formatRelative } from '../../lib/format/dates';
 import { easeInOut } from '../../theme/motion';
-import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Button } from './Button';
 import { Surface, type SurfaceLevel } from './Surface';
 import { Icon, type IconName } from './Icon';
@@ -73,6 +68,23 @@ const REFRESH_LINE_HEIGHT = 2;
 const STALE_WARNING_MS = 15 * 60 * 1000;
 
 /** Freshness/footnote lines render at the `footnote` token (13/18/400). */
+
+/**
+ * The user's font scale (1 at default Dynamic Type), for sizing *placeholder
+ * boxes and reserved slots* that stand in for real text. RN scales a `Text`'s
+ * line height by `fontScale` but never scales a dp style value, so a slot
+ * reserving a raw token line height matches the real text only at 1x — at
+ * 2x the real line is twice the slot and toggling it in shifts everything
+ * below by a full line, which is the shift the slot exists to prevent.
+ * Multiply token line heights by this wherever a `View`/block reserves the
+ * space a text line will occupy (the `Stat` delta-slot precedent reserves
+ * with a real glyph instead; either scales, a raw dp number does not).
+ */
+function useScaledLineHeight(lineHeight: number): number {
+  const { fontScale } = useWindowDimensions();
+  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  return lineHeight * scale;
+}
 
 /* ------------------------------------------------------------- skeleton -- */
 
@@ -227,6 +239,12 @@ export function SkeletonList({
   // (the Overview's initial skeleton) already animates as one, and a nested
   // pulse would multiply opacity animations and deepen the trough.
   const pulsed = React.useContext(PulseContext);
+  // Block heights are the line boxes the real row's texts will occupy, so
+  // they scale with the user's type size (`useScaledLineHeight`): at 2x a
+  // real ListRow text column is ~82dp, and 1x blocks (~42dp) would grow the
+  // row by ~40dp the moment data lands.
+  const bodyLineHeight = useScaledLineHeight(theme.type.body.lineHeight);
+  const captionLineHeight = useScaledLineHeight(theme.type.caption.lineHeight);
   const groupStyle: StyleProp<ViewStyle> = [{ gap: theme.spacing.sm }, style];
   const content = Array.from({ length: rows }).map((_, i) => (
     <View
@@ -235,14 +253,10 @@ export function SkeletonList({
     >
       <Skeleton width={36} height={36} radius={theme.radius.sm} />
       <View style={styles.skeletonText}>
-        <Skeleton width="55%" height={theme.type.body.lineHeight} />
-        <Skeleton
-          width="35%"
-          height={theme.type.caption.lineHeight}
-          style={{ marginTop: theme.spacing.xxs }}
-        />
+        <Skeleton width="55%" height={bodyLineHeight} />
+        <Skeleton width="35%" height={captionLineHeight} style={{ marginTop: theme.spacing.xxs }} />
       </View>
-      <Skeleton width={56} height={theme.type.caption.lineHeight} />
+      <Skeleton width={56} height={captionLineHeight} />
     </View>
   ));
   return pulsed ? (
@@ -272,17 +286,15 @@ export function SkeletonStats({
 }) {
   const theme = useTheme();
   const pulsed = React.useContext(PulseContext);
+  const overlineLineHeight = useScaledLineHeight(theme.type.overline.lineHeight);
+  const title2LineHeight = useScaledLineHeight(theme.type.title2.lineHeight);
   const groupStyle: StyleProp<ViewStyle> = wrap
     ? [{ flexDirection: 'row', flexWrap: 'wrap', gap: theme.spacing.lg } as ViewStyle]
     : [styles.skeletonStats, { gap: theme.spacing.lg }];
   const content = Array.from({ length: count }).map((_, i) => (
     <View key={i} style={wrap ? styles.skeletonStatWrap : styles.skeletonStat}>
-      <Skeleton width={56} height={theme.type.overline.lineHeight} />
-      <Skeleton
-        width={84}
-        height={theme.type.title2.lineHeight}
-        style={{ marginTop: theme.spacing.xs + 2 }}
-      />
+      <Skeleton width={56} height={overlineLineHeight} />
+      <Skeleton width={84} height={title2LineHeight} style={{ marginTop: theme.spacing.xs + 2 }} />
     </View>
   ));
   return pulsed ? (
@@ -315,10 +327,11 @@ export function SkeletonChart({
 }) {
   const theme = useTheme();
   const pulsed = React.useContext(PulseContext);
+  const bodyLineHeight = useScaledLineHeight(theme.type.body.lineHeight);
   const groupStyle: StyleProp<ViewStyle> = { gap: theme.spacing.sm };
   const content = (
     <>
-      <Skeleton width="42%" height={22} />
+      <Skeleton width="42%" height={bodyLineHeight} />
       <View style={{ height, gap: theme.spacing.xs }}>
         <View
           style={{ flex: 1, flexDirection: 'row', alignItems: 'flex-end', gap: theme.spacing.sm }}
@@ -344,7 +357,7 @@ export function SkeletonChart({
           }}
         />
       </View>
-      <Skeleton width="100%" height={22} />
+      <Skeleton width="100%" height={bodyLineHeight} />
     </>
   );
   return pulsed ? (
@@ -374,10 +387,11 @@ export function SkeletonBars({
 }) {
   const theme = useTheme();
   const pulsed = React.useContext(PulseContext);
+  const captionLineHeight = useScaledLineHeight(theme.type.caption.lineHeight);
   const groupStyle: StyleProp<ViewStyle> = [{ gap: theme.spacing.md }, style];
   const content = Array.from({ length: rows }).map((_, i) => (
     <View key={i} style={{ gap: theme.spacing.sm }}>
-      <Skeleton width="45%" height={theme.type.caption.lineHeight} />
+      <Skeleton width="45%" height={captionLineHeight} />
       <Skeleton height={8} radius={theme.radius.pill} />
     </View>
   ));
@@ -448,12 +462,27 @@ export function RefreshLine({
     );
   }, [sweep, reduceMotion, theme, focused, appActive, active]);
 
-  const animatedStyle = useAnimatedStyle(() => ({
-    // A fixed third of the width travelling the full width: the rule is always
-    // the same length and the edge it leaves from is always the left edge.
-    transform: [{ translateX: `${sweep.value * 200}%` }],
-    width: '33.33%',
-  }));
+  // Directional, like every other travelling animation in the app
+  // (`ProgressMeter`'s transform origin, `ToggleRow`'s signed thumb travel):
+  // in RTL the segment anchors at the right (inline-start) edge and sweeps
+  // leftwards — a positive-only translateX ran it against the reading
+  // direction. The value is read in the worklet, but `I18nManager.isRTL` is
+  // a launch-time constant, so closing over it is exact.
+  const isRTL = I18nManager.isRTL;
+  const animatedStyle = useAnimatedStyle(() => {
+    const p = sweep.value;
+    // Fade in/out at the pass ends so the loop's instant reset is not a hard
+    // teleport: the segment is transparent exactly where it wraps.
+    const fade = Math.max(0, Math.min(p / 0.15, (1 - p) / 0.15, 1));
+    return {
+      // A fixed third of the width travelling the full width: the rule is
+      // always the same length and the edge it leaves from is always the
+      // inline-start edge.
+      transform: [{ translateX: `${p * 200 * (isRTL ? -1 : 1)}%` }],
+      width: '33.33%',
+      opacity: fade,
+    };
+  });
 
   return (
     <View
@@ -474,7 +503,11 @@ export function RefreshLine({
     >
       {reduceMotion ? null : (
         <AnimatedView
-          style={[StyleSheet.absoluteFill, animatedStyle, { backgroundColor: theme.colors.accent }]}
+          style={[
+            isRTL ? styles.refreshSegmentRTL : StyleSheet.absoluteFill,
+            animatedStyle,
+            { backgroundColor: theme.colors.accent },
+          ]}
         />
       )}
     </View>
@@ -609,7 +642,11 @@ export function PreviousWindowNote({
   visible?: boolean;
 }) {
   const theme = useTheme();
-  const minHeight = theme.type.footnote.lineHeight;
+  // Scaled (`useScaledLineHeight`): the `Text` scales its line box with the
+  // user's type size but a dp `minHeight` does not, so the raw token height
+  // reserved a 1x slot for a 2x line and toggling the note in shifted the
+  // section by a full line — the shift this slot exists to prevent.
+  const minHeight = useScaledLineHeight(theme.type.footnote.lineHeight);
   if (!visible) {
     return (
       <View
@@ -627,16 +664,60 @@ export function PreviousWindowNote({
 }
 
 /**
+ * The lazily-created singleton behind web `announce()` (below). Created on
+ * first use rather than mounted by a root component, so every existing call
+ * site gets a working web announcement without new plumbing at the app root;
+ * it then lives for the page's lifetime as the one permanently-present live
+ * region.
+ */
+let webAnnounceNode: HTMLElement | null = null;
+let webAnnounceSuffix = false;
+
+function webAnnounceRegion(): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  if (webAnnounceNode && document.body?.contains(webAnnounceNode)) return webAnnounceNode;
+  const node = document.createElement('div');
+  node.setAttribute('aria-live', 'polite');
+  node.setAttribute('aria-atomic', 'true');
+  // Visually hidden but NOT display:none/visibility:hidden (which would drop
+  // it from the accessibility tree): the `srOnly` treatment `TextField` and
+  // Connect's `LiveRegion` already use for their web live regions.
+  node.style.cssText =
+    'position:absolute;width:1px;height:1px;left:-9999px;top:0;opacity:0;overflow:hidden;';
+  (document.body ?? document.documentElement).appendChild(node);
+  webAnnounceNode = node;
+  return node;
+}
+
+/**
  * Announce a transient confirmation to assistive technology: a copy
  * succeeding, a search settling on "N of M match", a freshness line flipping
- * to offline. `AccessibilityInfo.announceForAccessibility` speaks on both
- * iOS and Android in RN 0.86, so one call is the whole helper — layering an
- * `accessibilityLiveRegion` on the same message would announce it twice.
- * Callers own the timing (debounce search counts; announce state flips, not
- * ticks); this only guards the empty string.
+ * to offline, a rejected credential swapping the screen. Callers own the
+ * timing (debounce search counts; announce state flips, not ticks); this
+ * only guards the empty string.
+ *
+ * Platform-split, because the two do not share an implementation:
+ * `AccessibilityInfo.announceForAccessibility` speaks on both iOS and
+ * Android in RN 0.86 — but on web it is an *empty stub* in react-native-web,
+ * so every announcement routed here was silently dropped there (the reason
+ * `TextField`/Connect carry their own web aria-live regions). On web this
+ * writes to the singleton visually-hidden `aria-live="polite"` region above
+ * instead, and never calls `announceForAccessibility`, so nothing
+ * double-speaks on any platform. The region is cleared then set, with a
+ * trailing no-break space alternated on repeats, so announcing the *same*
+ * message twice ("Daily cap saved" again) still re-announces rather than
+ * being swallowed as an unchanged live-region value.
  */
 export function announce(message: string): void {
   if (!message) return;
+  if (Platform.OS === 'web') {
+    const node = webAnnounceRegion();
+    if (!node) return;
+    webAnnounceSuffix = !webAnnounceSuffix;
+    node.textContent = '';
+    node.textContent = webAnnounceSuffix ? `${message} ` : message;
+    return;
+  }
   void AccessibilityInfo.announceForAccessibility(message);
 }
 
@@ -658,7 +739,7 @@ export function isOfflinePending(
 
 /**
  * A footnote-sized inline text action: "Retry" beside the sentence it belongs
- * to, the docs link inside the gated card. Shared so the two are the *same*
+ * to, the docs link inside the gated card. Shared so they are the *same*
  * control — an accent label, a pressed state, and a 44 pt effective target
  * (the 13 pt `hitSlop` makes up the difference between the 18 pt line box and
  * the house minimum). On web `hitSlop` does not expand the DOM hit area the
@@ -678,6 +759,8 @@ export function InlineLink({
   variant = 'inline',
   style,
   accessibilityHint,
+  accessibilityLabel,
+  disabled = false,
 }: {
   label: string;
   onPress: () => void;
@@ -687,27 +770,62 @@ export function InlineLink({
   style?: StyleProp<ViewStyle>;
   /** Where the action goes, for external targets ("Opens openrouter.ai…"). */
   accessibilityHint?: string;
+  /**
+   * Announced name when it must differ from the visible label (repeated
+   * controls — several "Retry" links on one screen). Defaults to `label`,
+   * so label-in-name holds wherever no override is passed.
+   */
+  accessibilityLabel?: string;
+  /**
+   * The action cannot run right now (e.g. a retry whose read is paused
+   * offline): presses are dropped, the disabled state is announced, and the
+   * ink drops to the disabled tone instead of looking tappable.
+   */
+  disabled?: boolean;
 }) {
   const theme = useTheme();
+  // Hover is tracked for the inline form because its feedback is a *text*
+  // change (accent-pressed ink + underline) that a container style callback
+  // cannot reach; the row form takes its wash from the callback's `hovered`
+  // like its sibling primitives. Pressed is tracked the same way, for the
+  // same reason: the pressed feedback is the hover treatment (accent-pressed
+  // ink + underline), never a container opacity dim — dimming the light
+  // accent label dropped it to 2.99:1 pressed.
+  const [hovered, setHovered] = React.useState(false);
+  const [pressed, setPressed] = React.useState(false);
+  const name = accessibilityLabel ?? label;
   if (variant === 'row') {
     return (
       <Pressable
+        disabled={disabled}
         onPress={onPress}
         accessibilityRole={role}
-        accessibilityLabel={label}
+        accessibilityLabel={name}
         accessibilityHint={accessibilityHint}
-        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+        accessibilityState={disabled ? { disabled: true } : undefined}
+        style={({
+          pressed,
+          hovered: isHovered,
+          focused,
+        }: {
+          pressed: boolean;
+          hovered?: boolean;
+          focused?: boolean;
+        }) => [
           styles.inlineLinkRow,
           {
             minHeight: 44,
-            backgroundColor: theme.colors.surface,
+            backgroundColor: disabled
+              ? theme.colors.surfaceSunken
+              : pressed || isHovered
+                ? theme.colors.surfacePressed
+                : theme.colors.surface,
             borderWidth: theme.hairline,
             borderColor: theme.colors.borderStrong,
             borderRadius: theme.radius.md,
             paddingHorizontal: theme.spacing.md,
           },
-          pressed ? { opacity: theme.press.opacity } : null,
-          focused
+          focused && !disabled
             ? {
                 outlineColor: theme.colors.accent,
                 outlineWidth: 2,
@@ -717,29 +835,56 @@ export function InlineLink({
           style,
         ]}
       >
-        <Text variant="captionStrong" tone="accent" style={styles.noticeText}>
+        <Text
+          variant="captionStrong"
+          tone={disabled ? 'disabled' : 'accent'}
+          style={styles.noticeText}
+        >
           {label}
         </Text>
-        {/* Mirrored in RTL, the `ListRow` pattern (Controls.tsx): the row
-            flexes across the trailing edge automatically, but the glyph
-            itself still points the LTR way until it is flipped. */}
-        <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
-          <Icon name="chevron" size={16} tone="tertiary" />
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: theme.spacing.xs }}>
+          {/* A `link` row leaves the app, so it carries the external glyph
+              before the chevron — the `ListRow` pairing (Controls.tsx). The
+              chevron alone reserves "in-app navigation" in this design
+              language, and the row's only production caller opens
+              openrouter.ai in the browser. */}
+          {role === 'link' ? <Icon name="external" size={14} tone="tertiary" /> : null}
+          {/* Mirrored in RTL, the `ListRow` pattern (Controls.tsx): the row
+              flexes across the trailing edge automatically, but the glyph
+              itself still points the LTR way until it is flipped. */}
+          <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
+            <Icon name="chevron" size={16} tone="tertiary" />
+          </View>
         </View>
       </Pressable>
     );
   }
   return (
     <Pressable
+      disabled={disabled}
       onPress={onPress}
+      onHoverIn={() => {
+        if (!disabled) setHovered(true);
+      }}
+      onHoverOut={() => setHovered(false)}
+      onPressIn={() => {
+        if (!disabled) setPressed(true);
+      }}
+      onPressOut={() => setPressed(false)}
       accessibilityRole={role}
-      accessibilityLabel={label}
+      accessibilityLabel={name}
       accessibilityHint={accessibilityHint}
+      accessibilityState={disabled ? { disabled: true } : undefined}
       hitSlop={Platform.OS === 'web' ? 0 : 13}
-      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+      style={({ focused }: { pressed: boolean; focused?: boolean }) => [
         Platform.OS === 'web' ? { minHeight: 44, justifyContent: 'center' } : null,
-        pressed ? { opacity: theme.press.opacity } : null,
-        focused
+        // The web hover wash, for `Button`/`ListRow` parity: the same
+        // `surfacePressed` fill their hover takes. Suppressed while pressed
+        // (the text treatment below carries that state) and while disabled.
+        hovered && !disabled && !pressed
+          ? { backgroundColor: theme.colors.surfacePressed, borderRadius: theme.radius.sm }
+          : null,
+        focused && !disabled
           ? {
               outlineColor: theme.colors.accent,
               outlineWidth: 2,
@@ -748,14 +893,31 @@ export function InlineLink({
           : null,
       ]}
     >
-      <RNText
-        style={[
-          styles.inlineLink,
-          { color: theme.colors.accent, fontSize: theme.type.caption.fontSize },
-        ]}
-      >
-        {label}
-      </RNText>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: theme.spacing.xs }}>
+        <RNText
+          style={[
+            styles.inlineLink,
+            {
+              color: disabled
+                ? theme.colors.textDisabled
+                : hovered || pressed
+                  ? theme.colors.accentPressed
+                  : theme.colors.accent,
+              fontSize: theme.type.caption.fontSize,
+              textDecorationLine: (hovered || pressed) && !disabled ? 'underline' : 'none',
+            },
+          ]}
+        >
+          {label}
+        </RNText>
+        {/* A `link` leaves the app, so it carries the external glyph inline
+            too — the row variant's pairing (above). The accessible name is
+            unchanged (`accessibilityLabel` on the Pressable), so the glyph
+            is decoration on a name that already says where it goes. */}
+        {role === 'link' ? (
+          <Icon name="external" size={12} tone={disabled ? 'disabled' : 'accent'} />
+        ) : null}
+      </View>
     </Pressable>
   );
 }
@@ -796,6 +958,10 @@ export function PartialNotice({
   onRetry,
   style,
   phrase,
+  retryAccessibilityLabel,
+  busy = false,
+  paused = false,
+  disabled = false,
 }: {
   failedCount: number;
   /**
@@ -807,12 +973,35 @@ export function PartialNotice({
   style?: StyleProp<ViewStyle>;
   /** Ready-made label overriding the derived sentence. */
   phrase?: string;
+  /**
+   * Accessible name for the retry, for screens mounting several notices at
+   * once ("Retry workspace names"). The visible text stays "Retry"; without
+   * an override the name is derived from the notice's own sentence
+   * ("Couldn't refresh the member list — Retry"), so rotor/buttons lists
+   * never present identical "Retry" buttons that re-run different reads.
+   */
+  retryAccessibilityLabel?: string;
+  /**
+   * The retry's read is in flight. Disables the retry (with `paused`/
+   * `disabled`) rather than leaving a live-looking link whose tap restarts
+   * or races the request already running.
+   */
+  busy?: boolean;
+  /**
+   * The retry's read is paused (TanStack `fetchStatus === 'paused'`, i.e.
+   * offline): `onRetry` would no-op until reconnect, so the retry renders
+   * disabled instead of inviting a tap that literally does nothing.
+   */
+  paused?: boolean;
+  /** The retry cannot run right now, for any caller-side reason. */
+  disabled?: boolean;
 }) {
   const theme = useTheme();
   if (failedCount <= 0) return null;
 
   const label = partialNoticeLabel(failedCount, noun, phrase);
-  const retryLabel = 'Retry';
+  const retryName = retryAccessibilityLabel ?? `${label} — Retry`;
+  const retryDisabled = busy || paused || disabled;
 
   return (
     <View style={[styles.noticeRow, { gap: theme.spacing.sm }, style]}>
@@ -821,7 +1010,14 @@ export function PartialNotice({
           {label}
         </Text>
       </View>
-      {onRetry ? <InlineLink label={retryLabel} onPress={onRetry} /> : null}
+      {onRetry ? (
+        <InlineLink
+          label="Retry"
+          accessibilityLabel={retryName}
+          disabled={retryDisabled}
+          onPress={onRetry}
+        />
+      ) : null}
     </View>
   );
 }
@@ -997,7 +1193,7 @@ export function EmptyState({
  * `formatCountdown` floors every unit (right for a cap-reset countdown, wrong
  * here: 90s floored to "1 min" invites a retry 30s early), so waits of a
  * minute or more are first rounded *up* to the next whole minute. The result
- * is bounded at every scale — "45 seconds", "2 min", "1h 30m", "3 days" —
+ * is bounded at every scale — "45 seconds", "2m", "1h 30m", "3d" —
  * where `formatDuration` grows unbounded minutes ("180 m 00 s").
  */
 function formatWaitDuration(ms: number): string {
@@ -1009,12 +1205,24 @@ function formatWaitDuration(ms: number): string {
 }
 
 /**
- * The tappable destination behind a URL-bearing remedy, by kind. The remedy
- * text itself stays prose (it reads as a sentence); this is the control that
+ * The tappable destination behind a URL-bearing remedy. The remedy text
+ * itself stays prose (it reads as a sentence); this is the control that
  * makes the URL in it one tap instead of a hand transcription.
+ *
+ * The error's own carried `remedyUrl` wins: the tier-aware rebuild
+ * (`withUnauthorizedTierRemedy`) names the page the stored credential's
+ * tier actually uses, where the kind alone cannot. An explicit `null`
+ * (the tier-blind 401, whose remedy names two pages) — or an
+ * unauthenticated error — suppresses the link entirely rather than
+ * guessing a page; only an error that carries neither falls back to the
+ * kind-derived destinations below.
  */
-function remedyLinkFor(kind: ApiError['kind']): { url: string; label: string } | null {
-  switch (kind) {
+function remedyLinkFor(error: ApiError): { url: string; label: string } | null {
+  if (typeof error.remedyUrl === 'string') {
+    return { url: error.remedyUrl, label: error.remedyUrl.replace(/^https:\/\//, '') };
+  }
+  if (error.remedyUrl === null || error.authenticated === false) return null;
+  switch (error.kind) {
     case 'forbidden_management_key':
       return { url: MANAGEMENT_KEYS_URL, label: 'openrouter.ai/settings/management-keys' };
     case 'insufficient_credits':
@@ -1046,16 +1254,23 @@ function remedyLinkFor(kind: ApiError['kind']): { url: string; label: string } |
  *     wait *remaining* against the deadline carried on the error
  *     (`retryAfterUntil`, via `retryAfterRemainingMs`), so remounting this
  *     state part-way through the wait counts down what is actually left
- *     instead of restarting the full wait.
- *   - **URL remedies are tappable.** Kinds whose remedy embeds an
- *     openrouter.ai URL render an opener row for it (or the caller's
- *     `remedyAction`, which wins), because dead URL prose on a phone is a
- *     transcription task.
+ *     instead of restarting the full wait. The tick is gated on the tab
+ *     being focused and the app active (the `SkeletonPulse`/`RefreshLine`
+ *     precedent — native tabs keep every screen mounted, so an ungated
+ *     interval re-rendered invisible subtrees all session), scheduled at
+ *     the next label change (1s under a minute, the next minute boundary
+ *     above), and skipped entirely when no retry button renders.
+ *   - **URL remedies are tappable.** An error carrying a `remedyUrl` (its
+ *     tier-aware rebuild names the right page) renders an opener row for
+ *     it — or the caller's `remedyAction`, which wins — because dead URL
+ *     prose on a phone is a transcription task. No `remedyUrl` renders
+ *     nothing: the tier-blind 401 names two pages and neither is guessed.
  */
 export function ErrorState({
   error,
   onRetry,
   busy = false,
+  paused = false,
   compact = false,
   fill = false,
   style,
@@ -1075,17 +1290,43 @@ export function ErrorState({
    * acknowledged instead of leaving a live button over a paused read.
    */
   busy?: boolean;
+  /**
+   * The retry's read is *paused* — TanStack `fetchStatus === 'paused'`
+   * (offline) — so `onRetry` would no-op until reconnect. Renders the
+   * button disabled *without* the spinner: a perpetual spinner over a
+   * paused read misreads as "working", where disabled says "cannot run
+   * right now". Callers pass `paused={fetchStatus === 'paused'}` rather
+   * than hardcoding `busy={false}` on their offline branches.
+   */
+  paused?: boolean;
   compact?: boolean;
   /** Grow to fill the parent. Off by default, so nesting works. */
   fill?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
+  const tabFocused = useTabFocused();
+  const appActive = useIsAppActive();
+  const countdownActive = tabFocused && appActive;
   const retryMs = error.retryAfterMs;
   const retryUntil = error.retryAfterUntil;
   const [waitSeconds, setWaitSeconds] = React.useState(() =>
     Math.ceil(retryAfterRemainingMs(error) / 1000)
   );
+  // Snap to the deadline on *regaining* view (render-phase adjustment, the
+  // `useTabWarm` latch pattern): while blurred/backgrounded no timer runs,
+  // so the displayed wait is stale by however long the screen was hidden —
+  // regaining focus recomputes it from `retryAfterUntil` in the same render
+  // rather than waiting for the next scheduled wake (up to a minute away
+  // at minute-precision cadence). Seeded with the mount visibility, so a
+  // mount already focused never snaps (the initial state is exact).
+  const [prevCountdownActive, setPrevCountdownActive] = React.useState(countdownActive);
+  if (countdownActive !== prevCountdownActive) {
+    setPrevCountdownActive(countdownActive);
+    if (countdownActive) {
+      setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
+    }
+  }
   // Native announcement, mirroring TextField's error transition: the
   // container's `alert` role never enters the native accessibility tree (the
   // container is not `accessible`, so its retry stays independently
@@ -1094,42 +1335,88 @@ export function ErrorState({
   // not a transition — and skipped on web, where the role is a live region.
   const prevMessageRef = React.useRef(error.message);
   const prevRetryRef = React.useRef(retryUntil);
+  const prevBusyRef = React.useRef(busy);
   React.useEffect(() => {
     if (prevRetryRef.current !== retryUntil) {
       prevRetryRef.current = retryUntil;
       setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
     }
-    if (prevMessageRef.current !== error.message) {
+    const messageChanged = prevMessageRef.current !== error.message;
+    if (messageChanged) {
       prevMessageRef.current = error.message;
       // A new message is a new failure (e.g. a retry that failed again):
       // restart its wait from the deadline the new error carries, whatever
       // it is now — still the remaining wait, never a fresh full restart
       // of a wait part of which has already elapsed.
       setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
-      if (Platform.OS !== 'web') announce(error.message);
     }
-  }, [error, error.message, retryUntil]);
+    // A retry that fails again with the *same* message is still a new
+    // failure, but the message compare above cannot see it — the busy
+    // true→false edge can: the read that was in flight has settled back
+    // onto an error that is still present, so re-announce it instead of
+    // leaving the failed retry silent. One announcement either way: a
+    // changed message ending a busy read announces once, not twice.
+    const busyEnded = prevBusyRef.current && !busy;
+    prevBusyRef.current = busy;
+    if ((messageChanged || busyEnded) && Platform.OS !== 'web') announce(error.message);
+  }, [error, error.message, retryUntil, busy]);
   const waiting = waitSeconds > 0;
+  // The countdown only *renders* on the retry button, so it only ticks when
+  // that button renders — a non-retryable error (or no `onRetry`) has no
+  // countdown to age, and an invisible 1Hz re-render of the whole subtree
+  // for the length of an uncapped wait bought nothing.
+  const showsCountdown = Boolean(onRetry && error.retryable);
   React.useEffect(() => {
-    if (!waiting) return;
-    const id = setInterval(
-      () => setWaitSeconds(Math.ceil(retryAfterRemainingMs(error, Date.now()) / 1000)),
-      1000
-    );
-    return () => clearInterval(id);
-    // `waiting` (not `waitSeconds`) so the interval is not recreated every tick.
-  }, [error, waiting]);
-  const waitLabel = retryMs
-    ? `Wait about ${formatWaitDuration(retryMs)} before trying again.`
+    if (!showsCountdown) return;
+    if (!countdownActive) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const remaining = retryAfterRemainingMs(error);
+      if (remaining <= 0) {
+        setWaitSeconds(0);
+        return;
+      }
+      // Adaptive cadence: the label is second-precise below a minute and
+      // minute-precise at/above it (`formatWaitDuration` ceils minutes), so
+      // above 60s the next *visible* change is the next minute boundary —
+      // sleep straight to it instead of waking every second for a label
+      // that changes once a minute (or, for hour-plus waits, ~3600 times).
+      const delay =
+        remaining > 60_000 ? remaining - (Math.ceil(remaining / 60_000) - 1) * 60_000 : 1000;
+      timer = setTimeout(() => {
+        setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+    // `showsCountdown`/`countdownActive` (not `waitSeconds`) so the timer is
+    // rescheduled per wake, not recreated on every render.
+  }, [error, countdownActive, showsCountdown]);
+  // Derived from the *remaining* wait (`waitSeconds`), never the error's
+  // original `retryAfterMs`: mounted part-way through, the prose must agree
+  // with the button's countdown ("Wait about 1m…" beside "Try again in 1m"), and at zero both statements retire together instead of the
+  // prose freezing on the full original wait above an enabled button. (An
+  // error carrying `retryAfterMs` but no deadline has zero remaining, so
+  // no wait is claimed at all.)
+  const waitLabel = waiting
+    ? `Wait about ${formatWaitDuration(waitSeconds * 1000)} before trying again.`
     : null;
   // A wait remedy is superseded by the real wait above, in both its forms:
   // the generic rate-limit "Wait a moment…" and the dynamic server-named
   // "Wait 60 seconds before trying again." (`retryAfterWaitRemedy`) — either
   // would print the wait twice beside `waitLabel`. Any *specific* (non-wait)
-  // remedy still renders beside it.
+  // remedy still renders beside it. Suppression is keyed on the *presence*
+  // of a server wait, not on `waitLabel`: keying it on the (derived) label
+  // would resurrect the "Wait 60 seconds…" remedy the moment the countdown
+  // expired and `waitLabel` suppressed itself, printing the wait above the
+  // now-enabled button.
+  const hasServerWait = retryMs !== undefined || retryUntil !== undefined;
   const showRemedy =
-    error.remedy !== undefined && !(waitLabel !== null && error.remedy.startsWith('Wait '));
-  const remedyLink = remedyLinkFor(error.kind);
+    error.remedy !== undefined && !(hasServerWait && error.remedy.startsWith('Wait '));
+  const remedyLink = remedyLinkFor(error);
   const retryLabel =
     waitSeconds > 0
       ? waitSeconds < 60
@@ -1193,7 +1480,7 @@ export function ErrorState({
             role="link"
             variant="row"
             label={remedyLink.label}
-            onPress={() => void openExternal(remedyLink.url)}
+            onPress={() => void openExternalOrSay(remedyLink.url, announce, remedyLink.label)}
             accessibilityHint="Opens openrouter.ai in your browser"
             style={{ marginTop: theme.spacing.md }}
           />
@@ -1203,155 +1490,11 @@ export function ErrorState({
           label={retryLabel}
           onPress={onRetry}
           loading={busy}
-          disabled={waitSeconds > 0}
+          disabled={waitSeconds > 0 || paused}
           style={{ marginTop: theme.spacing.xl }}
         />
       ) : null}
     </View>
-  );
-}
-
-/* --------------------------------------------------------------- gated -- */
-
-/**
- * The current credential cannot reach this feature.
- *
- * Deliberately calm: this is a property of the key the user chose, not a
- * failure, and it must not be styled like one. §6.9 is blunt about it — "Not an
- * error — an onboarding state", a full-width explanatory card with a docs link
- * and **two** actions, because there are exactly two things a reader in this
- * state can do about it: go and make a Management key, or bring a different one.
- *
- * Both actions are **required props**, and that is the whole point of the
- * signature: §6.9 asks for the pair, so a caller that can only offer one route
- * out of the state cannot render this card at all. An optional second action
- * would be dropped at exactly the call sites that are hardest to reach — the
- * ones nobody looks at — which is where the single-action version of this card
- * already was.
- *
- * The copy lives in `MANAGEMENT_REQUIRED_COPY` (`lib/api/capabilities`), keyed
- * by capability, so a screen cannot invent its own wording for the same blocked
- * route; the two labels live beside it in `MANAGEMENT_REQUIRED_STATE`, for the
- * same reason.
- *
- * The pair's layout and hints mirror `ManagementGate`'s (responsive stack,
- * web `md` box, a hint on *each* action), and `onPasteKey`'s prop contract
- * requires a focus-guarded handler — see `GatedStateProps`.
- */
-/**
- * Card-inner width the Create/Paste pair needs at 1.0x: the two `sm` labels
- * (~180pt + ~174pt) plus the gap between them. Below it (scaled by the user's
- * font scale) the pair stacks full-width instead of wrapping raggedly — the
- * same responsive treatment `ManagementGate` gives its pair, so the two
- * gates cannot drift apart on narrow phones or large type.
- */
-const GATED_PAIR_MIN_INNER_WIDTH = 366;
-
-export interface GatedStateProps {
-  /**
-   * Typed as the *gated* subset, so a capability no regular key has and no
-   * `GatedState` copy exists for is a compile error at the call site rather
-   * than a component that renders `null`.
-   */
-  capability: GatedCapability;
-  /** [Create a management key] — opens OpenRouter's Management-key page. */
-  onCreateManagementKey: () => void;
-  /**
-   * [Paste a different key] — opens this app's key entry.
-   *
-   * The caller must pass a **focus-guarded** handler: single-entry, refusing
-   * a second push until the screen regains focus (the `ManagementGate`
-   * pattern — an armed ref reset on the focus transition). This layer
-   * cannot guard it itself: navigating and focus are the caller's, and an
-   * unguarded double-tap would stack two key-entry screens whose single
-   * `router.back()` on success strands the duplicate.
-   */
-  onPasteKey: () => void;
-  style?: StyleProp<ViewStyle>;
-}
-
-export function GatedState({
-  capability,
-  onCreateManagementKey,
-  onPasteKey,
-  style,
-}: GatedStateProps) {
-  const theme = useTheme();
-  const { width, fontScale } = useWindowDimensions();
-  // Stack on phones, row on tablet/web widths — mirrored from
-  // `ManagementGate`: the card sits inside the Screen gutter (16pt each
-  // side) with 16pt card padding, so 64pt (`lg` × 4) of the window never
-  // reaches the buttons; the pair needs its 366pt at whatever scale the
-  // user reads at, so large type stacks even on wider screens. A wrapping
-  // row left "Paste a Management key" orphaned on a second line.
-  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
-  const innerWidth = width - theme.spacing.lg * 4;
-  const stacked = innerWidth < GATED_PAIR_MIN_INNER_WIDTH * scale;
-  // On web the `sm` box is a real 36px and `hitSlop` does not expand the DOM
-  // hit area the way it expands a native responder, so the pair takes the
-  // real 44pt `md` box there. Native keeps `sm` + hitSlop, preserving the
-  // compact rhythm the size token defends.
-  const actionSize = Platform.OS === 'web' ? 'md' : 'sm';
-  // Total by construction: `GatedCapability` is derived from the record's own
-  // keys. The guard stays as a runtime backstop rather than a cast, so a
-  // caller that reaches this through `any` still gets a real state.
-  const copy = MANAGEMENT_REQUIRED_COPY[capability];
-  if (!copy) return null;
-
-  return (
-    <Surface level="sunken" padding={theme.spacing.lg} style={style}>
-      <Text variant="overline" tone="tertiary">
-        Requires a Management key
-      </Text>
-      <Text variant="bodyStrong" style={{ marginTop: 6 }}>
-        {copy.title}
-      </Text>
-      <Text variant="callout" tone="secondary" style={{ marginTop: 6 }}>
-        {copy.body}
-      </Text>
-      {/* §6.9's "docs link". It is not decoration: the two buttons below are
-          how the user leaves the state, and this is how they find out whether
-          a Management key is something they want to create with whatever
-          privileges it carries. `accessibilityRole="link"` because it leaves
-          the app, which the two buttons below it do not both do. */}
-      <View style={{ marginTop: theme.spacing.sm }}>
-        <InlineLink
-          role="link"
-          label="How Management keys work"
-          onPress={() => openExternal(MANAGEMENT_KEYS_DOCS_URL)}
-        />
-      </View>
-      <View
-        testID="gated-state-primary-actions"
-        style={[
-          stacked
-            ? { flexDirection: 'column', alignItems: 'stretch', gap: theme.spacing.md }
-            : {
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                gap: theme.spacing.md,
-              },
-          { marginTop: theme.spacing.lg },
-        ]}
-      >
-        <Button
-          label={MANAGEMENT_REQUIRED_STATE.actions.createManagementKey}
-          size={actionSize}
-          block={stacked}
-          onPress={onCreateManagementKey}
-          accessibilityHint="Opens openrouter.ai in your browser to create a new Management key"
-        />
-        <Button
-          label={MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey}
-          size={actionSize}
-          variant="secondary"
-          block={stacked}
-          onPress={onPasteKey}
-          accessibilityHint="Opens the connect screen to paste an existing Management key"
-        />
-      </View>
-    </Surface>
   );
 }
 
@@ -1448,10 +1591,12 @@ export function NoKeyState({
  *
  * The row is a single 44pt stop whose `expanded` state is announced; the
  * chevron rotates rather than swapping glyphs. Children render only while
- * open — collapsed depth costs no layout and no screen-reader stops. On web
- * the state is also mirrored as `aria-expanded`: RNW drops
- * `accessibilityState`, so without it the shipped button carries no expanded
- * state in the DOM at all.
+ * open — collapsed depth costs no layout and no screen-reader stops — and
+ * expanding moves focus into the revealed content (see the focus effect
+ * below), so the new text is where the user's attention already is rather
+ * than below the fold past the next control. On web the state is also
+ * mirrored as `aria-expanded`: RNW drops `accessibilityState`, so without
+ * it the shipped button carries no expanded state in the DOM at all.
  */
 export function Disclosure({
   title = 'Why this matters',
@@ -1468,26 +1613,98 @@ export function Disclosure({
   const reduceMotion = useReduceMotion();
   const [open, setOpen] = React.useState(defaultOpen);
   const rotation = useSharedValue(defaultOpen ? 90 : 0);
+  // The `ToggleRow` guard (ToggleRow.tsx): the shared value is seeded at its
+  // final angle, so scheduling `withTiming` to that same angle on mount —
+  // and on every theme-identity change, previously in the deps — was a
+  // full-duration no-op animation per instance (eight Settings disclosures
+  // warming blurred in one mount; all of them again on a theme flip).
+  // Track the last target instead: first run and unchanged targets settle
+  // directly, only an actual flip animates. Motion tokens are read through
+  // a ref so `theme` stays out of the deps — a theme flip repaints the tree
+  // and must not re-run this effect app-wide.
+  const prevTargetRef = React.useRef<number | null>(null);
+  const themeRef = React.useRef(theme);
   React.useEffect(() => {
-    rotation.value = withTiming(open ? 90 : 0, {
-      duration: reduceMotion ? 0 : theme.motion.duration.fast,
+    themeRef.current = theme;
+  }, [theme]);
+  React.useEffect(() => {
+    const target = open ? 90 : 0;
+    if (prevTargetRef.current === target) return;
+    const first = prevTargetRef.current === null;
+    prevTargetRef.current = target;
+    if (first || reduceMotion) {
+      rotation.value = target;
+      return;
+    }
+    rotation.value = withTiming(target, {
+      duration: themeRef.current.motion.duration.fast,
     });
-  }, [open, reduceMotion, rotation, theme]);
+  }, [open, reduceMotion, rotation]);
   const chevronStyle = useAnimatedStyle(() => ({
     transform: [{ rotate: `${rotation.value}deg` }],
   }));
+  // Expanding inserts the content *below* the toggle with no scroll or focus
+  // move, so at large type (or below the fold) pressing the toggle visibly
+  // does nothing near the control and a keyboard/screen-reader user tabs
+  // straight past the new text to the next control. On a closed→open
+  // transition, move focus into the revealed content wrapper: on web
+  // `tabIndex={-1}` + `focus()` scrolls it into view; on native
+  // `setAccessibilityFocus` lands assistive-tech focus on it (iOS; Android's
+  // implementation is a stub, where the toggle's own expanded state is the
+  // announcement). Seeded with the initial state so a `defaultOpen` mount
+  // never steals focus. The wrapper is deliberately not `accessible`, so
+  // the children's own stops are preserved — it is a focus *landing*, not a
+  // grouped element.
+  const contentRef = React.useRef<View>(null);
+  const prevOpenRef = React.useRef(open);
+  React.useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open || wasOpen) return;
+    const node = contentRef.current;
+    if (!node) return;
+    if (Platform.OS === 'web') {
+      const el = node as unknown as { focus?: () => void };
+      el.focus?.();
+    } else {
+      const tag = findNodeHandle(node);
+      const target = tag ?? node;
+      if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+    }
+  }, [open]);
   return (
     <View style={style}>
       <Pressable
-        onPress={() => setOpen((value) => !value)}
+        onPress={() => {
+          // The primitive owns its haptic (the `ToggleRow` contract): a
+          // disclosure tap is a selection change like any other.
+          void haptics.selection();
+          setOpen((value) => !value);
+        }}
         accessibilityRole="button"
         accessibilityLabel={title}
         accessibilityState={{ expanded: open }}
         {...(Platform.OS === 'web' ? ({ 'aria-expanded': open } as Record<string, unknown>) : null)}
-        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+        style={({
+          pressed,
+          hovered,
+          focused,
+        }: {
+          pressed: boolean;
+          hovered?: boolean;
+          focused?: boolean;
+        }) => [
           styles.disclosureRow,
-          { minHeight: 44, gap: theme.spacing.sm },
-          pressed ? { opacity: theme.press.opacity } : null,
+          {
+            minHeight: 44,
+            gap: theme.spacing.sm,
+            borderRadius: theme.radius.sm,
+            // Pressed folds into the hover fill rather than dimming the
+            // row's labels under an opacity (the `ListRow` treatment):
+            // accent/tertiary ink on `surfacePressed` is pinned ≥4.5:1 in
+            // the tokens, where an opacity dim over transparent was not.
+            backgroundColor: pressed || hovered ? theme.colors.surfacePressed : 'transparent',
+          },
           focused
             ? {
                 outlineColor: theme.colors.accent,
@@ -1511,7 +1728,15 @@ export function Disclosure({
           </Animated.View>
         </View>
       </Pressable>
-      {open ? children : null}
+      {open ? (
+        <View
+          ref={contentRef}
+          testID="disclosure-content"
+          {...(Platform.OS === 'web' ? ({ tabIndex: -1 } as Record<string, unknown>) : null)}
+        >
+          {children}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -1539,6 +1764,8 @@ const styles = StyleSheet.create({
   skeletonStatWrap: { flexBasis: '47%', flexGrow: 1 },
   /** Absolute at the top inset edge, so it never takes layout space. */
   refreshLine: { position: 'absolute', top: 0, left: 0, right: 0, height: REFRESH_LINE_HEIGHT },
+  /** The travelling third anchored at the inline-start (right, in RTL) edge. */
+  refreshSegmentRTL: { position: 'absolute', top: 0, bottom: 0, right: 0 },
   noticeRow: { flexDirection: 'row', alignItems: 'center' },
   noticeText: { flexShrink: 1 },
   inlineLink: { fontWeight: '600' },

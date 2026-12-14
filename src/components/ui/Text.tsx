@@ -25,7 +25,7 @@ import {
 } from 'react-native';
 
 import { useTheme } from '../../theme/ThemeProvider';
-import type { ThemeColors, TypeStyle } from '../../theme/tokens';
+import type { Theme, ThemeColors, TypeStyle } from '../../theme/tokens';
 
 export type TextTone =
   | 'primary'
@@ -52,6 +52,35 @@ const TONE_COLOR: Record<TextTone, keyof ThemeColors> = {
   onAccent: 'onAccent',
 };
 
+/**
+ * The base style (metrics + family + tone colour) is fully determined by
+ * (theme, variant, tone, tabular), and thousands of `Text` nodes stay mounted
+ * across the five tabs — so it is built once per theme and reused by reference
+ * rather than constructed fresh for every node on every render (a parent
+ * re-render — poll flip, search keystroke, scrub tick — used to allocate one
+ * 6-field object per leaf). The array around it still allocates when a caller
+ * style is present, which is unavoidable; the saving is the object construct,
+ * and identical refs let RN's style diffing skip unchanged leaves. Bounded:
+ * variants × tones × tabular per theme. `center` is not part of the key — it
+ * stays the `StyleSheet`-registered entry below, like `tabular`/`uppercase`
+ * as conditionals (keyed here only because the resolved flag is already paid
+ * for, and it keeps the entry honest about everything the base was built from).
+ */
+const baseStyleCache = new WeakMap<Theme, Map<string, TextStyle>>();
+
+function baseStyleFor(theme: Theme, key: string, make: () => TextStyle): TextStyle {
+  let perTheme = baseStyleCache.get(theme);
+  if (!perTheme) {
+    perTheme = new Map();
+    baseStyleCache.set(theme, perTheme);
+  }
+  const cached = perTheme.get(key);
+  if (cached) return cached;
+  const built = make();
+  perTheme.set(key, built);
+  return built;
+}
+
 export interface AppTextProps extends TextProps {
   variant?: TypeStyle;
   tone?: TextTone;
@@ -75,19 +104,21 @@ export const Text = forwardRef<RNText, AppTextProps>(function Text(
   // Only `mono` carries a family today; the other styles have no such key.
   const fontFamily = 'fontFamily' in scale ? scale.fontFamily : undefined;
 
+  const base = baseStyleFor(theme, `${variant}|${tone}|${useTabular ? 1 : 0}`, () => ({
+    fontSize: scale.fontSize,
+    lineHeight: scale.lineHeight,
+    fontWeight: scale.fontWeight,
+    letterSpacing: scale.letterSpacing,
+    fontFamily,
+    color: theme.colors[TONE_COLOR[tone]],
+  }));
+
   return (
     <RNText
       ref={ref}
       {...rest}
       style={[
-        {
-          fontSize: scale.fontSize,
-          lineHeight: scale.lineHeight,
-          fontWeight: scale.fontWeight,
-          letterSpacing: scale.letterSpacing,
-          fontFamily,
-          color: theme.colors[TONE_COLOR[tone]],
-        },
+        base,
         useTabular ? styles.tabular : null,
         variant === 'overline' ? styles.uppercase : null,
         center ? styles.center : null,

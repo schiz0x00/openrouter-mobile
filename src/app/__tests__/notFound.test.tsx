@@ -18,8 +18,9 @@
  * a cold start (no history below) `replace`s this screen with it.
  */
 
-import { fireEvent } from '@testing-library/react-native';
+import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
+import { StyleSheet } from 'react-native';
 
 import NotFoundScreen from '../+not-found';
 import { renderScreen, routerMock, waitFor } from '../../testing/screen';
@@ -58,6 +59,58 @@ describe('the not-found screen', () => {
     expect(result.queryByText(/credential/)).toBeNull();
     expect(result.queryByText(/check the id and try again/)).toBeNull();
     expect(result.getByText(/it may have expired — Overview is the way back/)).toBeTruthy();
+  });
+
+  it('centres the 404 eyebrow and does not double-gutter the block', async () => {
+    const result = await renderScreen(<NotFoundScreen />);
+    await waitFor(() => expect(result.getByText('That screen does not exist')).toBeTruthy());
+
+    // The eyebrow shares the centred composition (title/body/button/footer
+    // are all centred); left-aligned it was the one off-axis element.
+    const eyebrowStyle = StyleSheet.flatten(result.getByText('404').props.style as never) as Record<
+      string,
+      unknown
+    >;
+    expect(eyebrowStyle.textAlign).toBe('center');
+
+    // Screen already supplies the lg content gutter; a second one on the
+    // block put the eyebrow and CTA on a 32dp gutter against the app's
+    // 16dp column. The 640-capped block itself carries no horizontal padding.
+    const eyebrow = result.getByText('404') as unknown as { parent: unknown };
+    let blockStyle: Record<string, unknown> | undefined;
+    let current = eyebrow.parent as { props: Record<string, unknown>; parent: unknown } | null;
+    while (current) {
+      const flat = StyleSheet.flatten(current.props.style as never) as
+        Record<string, unknown> | undefined;
+      if (flat && flat.maxWidth === 640) {
+        blockStyle = flat;
+        break;
+      }
+      current = current.parent as typeof current;
+    }
+    expect(blockStyle).toBeTruthy();
+    expect(blockStyle?.paddingHorizontal).toBeUndefined();
+  });
+
+  it('re-arms the latch after the failsafe when navigation never unmounts', async () => {
+    // An interrupted transition (cancelled predictive-back pop, a
+    // `dismissTo` with no '/' below) leaves this screen up; a latch that
+    // never reset would leave the sole recovery CTA enabled-looking while
+    // every tap silently returned. Real timers, as in the models lock
+    // test: fake clocks in this harness leak into later `waitFor` polls.
+    setCanGoBack(true);
+    const result = await renderScreen(<NotFoundScreen />);
+    const action = await waitFor(() => result.getByText('Back to Overview'));
+
+    await fireEvent.press(action);
+    await fireEvent.press(action);
+    expect(dismissToMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1600));
+    });
+    await fireEvent.press(action);
+    expect(dismissToMock).toHaveBeenCalledTimes(2);
   });
 
   it('ignores a fast double-tap instead of queueing a second navigation', async () => {

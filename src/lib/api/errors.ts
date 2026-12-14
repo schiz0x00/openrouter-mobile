@@ -4,13 +4,17 @@
  * Every failure the app can encounter is funnelled into `ApiError` so that the
  * UI can branch on a stable discriminant instead of sniffing status codes at
  * fifteen call sites. The user-facing `message` is deliberately written to be
- * safe to render directly: it never embeds the credential, a raw response body,
- * The one message that is *not* written here is the 200-level
+ * safe to render directly: it never embeds the credential, a raw response
+ * body, or unbounded server text. The one exception is the 200-level
  * `{success:false, error:{message}}` envelope the client's `attempt` turns
- * into an `ApiError` (`client.ts`), which does carry the server's own words —
- * single-lined and truncated, because the refusal names the field the caller
- * got wrong and hiding that is worse than showing it.
+ * into an `ApiError` (`client.ts`): even there the headline is app-owned
+ * (`'OpenRouter rejected the request.'`) and the server's own words —
+ * single-lined and word-boundary truncated — ride as the *remedy*, because
+ * the refusal names the field the caller got wrong and hiding that is
+ * worse than showing it at secondary size.
  */
+
+import { CREDITS_URL, KEYS_URL, MANAGEMENT_KEYS_URL } from './capabilities';
 
 export type ApiErrorKind =
   | 'offline'
@@ -43,6 +47,26 @@ export interface ApiErrorOptions {
   message: string;
   /** What the user can do next. Rendered as a secondary line. */
   remedy?: string;
+  /**
+   * Whether the failed request actually carried the credential. `false` is
+   * only ever set by a transport that provably sent none (`auth: false` in
+   * `client.ts`'s `attempt`, which attaches `Authorization` only when auth is
+   * on): a 401/403 from such a request cannot be the user's key's fault, so
+   * the classifier writes neutral copy instead of key-blaming copy. Left
+   * `undefined` by constructions that do not know (legacy/direct sites),
+   * which read as "a key was presented" — the historical assumption.
+   */
+  authenticated?: boolean;
+  /**
+   * The tappable destination behind a URL-bearing remedy. A string overrides
+   * the kind-derived link `ErrorState` would otherwise render (the tier-aware
+   * 401 remedy: a Management key belongs on the management-keys page, not the
+   * inference-keys page); `null` explicitly suppresses the link — the remedy
+   * text names both pages, or the request carried no credential at all, so a
+   * one-tap link derived from `kind` alone would send the reader to a page
+   * for a key that does not apply. `undefined` keeps the kind default.
+   */
+  remedyUrl?: string | null;
   /** Whether retrying the identical request could plausibly succeed. */
   retryable?: boolean;
   /**
@@ -70,7 +94,22 @@ export interface ApiErrorOptions {
  */
 export const MAX_HONOURED_RETRY_AFTER_MS = 5_000;
 
-const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string }> = {
+/**
+ * The tier-blind 401 remedy: a rejected key of unknown class is told where
+ * *both* credential classes are created, and carries no tappable link
+ * (`remedyUrl: null` below) — linking the inference-keys page from a revoked
+ * Management key silently downgraded the reader out of Management
+ * capabilities. The verify/connect layer replaces this with the
+ * tier-specific page via {@link withUnauthorizedTierRemedy} when the stored
+ * profile's tier is known.
+ */
+export const UNAUTHORIZED_REMEDY_BOTH_PAGES =
+  'Check the key, or create a new one at openrouter.ai — regular keys are created under Settings, API Keys; Management keys under Settings, Management Keys.';
+
+const KIND_DEFAULTS: Record<
+  ApiErrorKind,
+  { retryable: boolean; remedy?: string; remedyUrl?: string | null }
+> = {
   offline: { retryable: true, remedy: 'Check your connection and try again.' },
   timeout: { retryable: true, remedy: 'The request took too long. Try again.' },
   // No remedy: a cancellation is never user-facing — the user is the one who
@@ -78,12 +117,18 @@ const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string 
   cancelled: { retryable: false },
   unauthorized: {
     retryable: false,
-    remedy: 'Check the key, or create a new one at openrouter.ai/settings/keys.',
+    remedy: UNAUTHORIZED_REMEDY_BOTH_PAGES,
+    // No kind-derived link: the tier-blind remedy names two pages, and a
+    // one-tap link to the inference-keys page is wrong for exactly the
+    // Management-key readers this copy serves. The tier-aware rebuild
+    // supplies the right URL when the tier is known.
+    remedyUrl: null,
   },
   forbidden_management_key: {
     retryable: false,
     remedy:
       'This screen needs a Management API key, which is created on openrouter.ai/settings/management-keys.',
+    remedyUrl: MANAGEMENT_KEYS_URL,
   },
   // No remedy: a generic 403 carries no actionable next step, and the previous
   // generation-specific copy ("returns a request to the key that made it")
@@ -98,13 +143,19 @@ const KIND_DEFAULTS: Record<ApiErrorKind, { retryable: boolean; remedy?: string 
     // 308-redirects, and a remedy the user has to follow through a redirect is
     // a remedy that reads as a broken link.
     remedy: 'Add credits at openrouter.ai/settings/credits.',
+    remedyUrl: CREDITS_URL,
   },
   rate_limited: { retryable: true, remedy: 'Wait a moment before retrying.' },
   not_found: { retryable: false },
   bad_request: { retryable: false },
   server: { retryable: true, remedy: 'OpenRouter had a problem. Try again shortly.' },
   parse: { retryable: false },
-  unknown: { retryable: true, remedy: 'Try again. If it keeps failing, pull to refresh.' },
+  // Context-free on purpose: this remedy also renders inside Sheets and on
+  // Connect, where no pull-to-refresh gesture exists (the sheet's own
+  // primary action is the retry). List screens already pair it with a
+  // retry button *and* a pull gesture; neither needs the remedy to
+  // advertise the gesture.
+  unknown: { retryable: true, remedy: 'Try again.' },
 };
 
 export class ApiError extends Error {
@@ -112,6 +163,8 @@ export class ApiError extends Error {
   readonly status?: number;
   readonly code?: number | string;
   readonly remedy?: string;
+  readonly authenticated?: boolean;
+  readonly remedyUrl?: string | null;
   readonly retryable: boolean;
   readonly retryAfterMs?: number;
   readonly retryAfterUntil?: number;
@@ -123,6 +176,11 @@ export class ApiError extends Error {
     this.status = options.status;
     this.code = options.code;
     this.remedy = options.remedy ?? KIND_DEFAULTS[options.kind].remedy;
+    if (options.authenticated !== undefined) this.authenticated = options.authenticated;
+    // `!== undefined`, not `??`: `null` is an explicit "no link" that must
+    // survive — `??` would silently fall through to the kind default.
+    this.remedyUrl =
+      options.remedyUrl !== undefined ? options.remedyUrl : KIND_DEFAULTS[options.kind].remedyUrl;
     this.retryable = options.retryable ?? KIND_DEFAULTS[options.kind].retryable;
     if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
     if (options.retryAfterUntil !== undefined) {
@@ -193,10 +251,58 @@ export function withRetryAfter(
         ? retryAfterWaitRemedy(retryAfterMs)
         : error.remedy,
     retryable: error.retryable,
+    authenticated: error.authenticated,
+    remedyUrl: error.remedyUrl,
     retryAfterMs,
     retryAfterUntil: now + retryAfterMs,
     cause: error.cause,
   });
+}
+
+/**
+ * Rebuilds a 401 carrying the remedy for the credential class that was
+ * actually rejected. Non-`unauthorized` errors pass through unchanged.
+ *
+ * The tier is known only in the credential store (`state/credential.ts`):
+ * the client cannot import it without a cycle, and a connect *candidate*
+ * has no tier at all until the probe answers. So the layer that knows the
+ * tier stamps it here — `verify()` from the stored profile, `connect()`
+ * with `null` (tier unknown → the neutral both-pages remedy and no link).
+ * A Management key rejected at launch verify is then sent to the
+ * management-keys page instead of being silently downgraded by advice to
+ * create a regular key.
+ */
+export function withUnauthorizedTierRemedy(
+  error: ApiError,
+  tier: 'management' | 'regular' | null | undefined
+): ApiError {
+  if (!error.isAuthFailure) return error;
+  const base: ApiErrorOptions = {
+    kind: error.kind,
+    status: error.status,
+    code: error.code,
+    message: error.message,
+    retryable: error.retryable,
+    authenticated: error.authenticated,
+    retryAfterMs: error.retryAfterMs,
+    retryAfterUntil: error.retryAfterUntil,
+    cause: error.cause,
+  };
+  if (tier === 'management') {
+    return new ApiError({
+      ...base,
+      remedy: 'Check the key, or create a new one at openrouter.ai/settings/management-keys.',
+      remedyUrl: MANAGEMENT_KEYS_URL,
+    });
+  }
+  if (tier === 'regular') {
+    return new ApiError({
+      ...base,
+      remedy: 'Check the key, or create a new one at openrouter.ai/settings/keys.',
+      remedyUrl: KEYS_URL,
+    });
+  }
+  return new ApiError({ ...base, remedy: UNAUTHORIZED_REMEDY_BOTH_PAGES, remedyUrl: null });
 }
 
 /* --------------------------------------------------------- retry budget -- */
@@ -277,21 +383,66 @@ const CREDITS_HINT = /insufficient credits|not enough credits|add credits/i;
  * `retryAfterMs` is the parsed `Retry-After` header when the caller read one
  * (the client does; the connect probe must too — see {@link withRetryAfter});
  * when supplied it is carried on the error with its deadline stamped.
+ *
+ * `options.authenticated` is threaded from the transport that made the
+ * request (`client.ts` passes `(options.auth !== false)`): `false` means no
+ * credential was attached, so a 401/403 is answered with neutral "this
+ * request" copy — blaming "your key" for a refusal of a key-less public
+ * request (a WAF/geo 403 on the catalog) sends a key-less reader hunting a
+ * nonexistent key problem. `options.remedy`/`remedyUrl` let a caller that
+ * knows more (the credential tier, via {@link withUnauthorizedTierRemedy}'s
+ * sibling path) override the remedy and its link.
  */
-export function errorFromResponse(status: number, body: unknown, retryAfterMs?: number): ApiError {
-  const error = errorFromResponseInternal(status, body);
+export interface ErrorFromResponseOptions {
+  authenticated?: boolean;
+  remedy?: string;
+  remedyUrl?: string | null;
+}
+
+export function errorFromResponse(
+  status: number,
+  body: unknown,
+  retryAfterMs?: number,
+  options?: ErrorFromResponseOptions
+): ApiError {
+  const error = errorFromResponseInternal(status, body, options);
   return retryAfterMs !== undefined ? withRetryAfter(error, retryAfterMs) : error;
 }
 
-function errorFromResponseInternal(status: number, body: unknown): ApiError {
+function errorFromResponseInternal(
+  status: number,
+  body: unknown,
+  options?: ErrorFromResponseOptions
+): ApiError {
   const envelope = extractEnvelope(body);
+  const unauthenticated = options?.authenticated === false;
 
   if (status === 401) {
+    if (unauthenticated) {
+      // No key was presented, so no key can be blamed — and retrying is
+      // plausible (a WAF edge rule clearing), which the presented-key 401
+      // never is. `shouldAutoRetry` still excludes kind `unauthorized`, so
+      // this only arms the manual retry affordances that read `retryable`.
+      return new ApiError({
+        kind: 'unauthorized',
+        status,
+        code: envelope?.code,
+        message: 'OpenRouter did not accept this request.',
+        remedy: options?.remedy ?? 'Try again shortly.',
+        remedyUrl: options?.remedyUrl ?? null,
+        authenticated: false,
+        retryable: true,
+        cause: body,
+      });
+    }
     return new ApiError({
       kind: 'unauthorized',
       status,
       code: envelope?.code,
       message: 'OpenRouter did not accept this key.',
+      remedy: options?.remedy,
+      remedyUrl: options?.remedyUrl,
+      authenticated: options?.authenticated,
       cause: body,
     });
   }
@@ -314,6 +465,23 @@ function errorFromResponseInternal(status: number, body: unknown): ApiError {
         status,
         code: envelope?.code,
         message: 'This feature requires a Management API key.',
+        authenticated: options?.authenticated,
+        cause: body,
+      });
+    }
+    if (unauthenticated) {
+      // The request provably carried no key (`auth: false`), so "your key"
+      // names a credential that was never sent. Neutral copy, no link, and
+      // the same transient-retry reading as the unauthenticated 401.
+      return new ApiError({
+        kind: 'forbidden',
+        status,
+        code: envelope?.code,
+        message: 'OpenRouter did not allow this request.',
+        remedy: options?.remedy ?? 'Try again shortly.',
+        remedyUrl: options?.remedyUrl ?? null,
+        authenticated: false,
+        retryable: true,
         cause: body,
       });
     }
@@ -327,6 +495,9 @@ function errorFromResponseInternal(status: number, body: unknown): ApiError {
       status,
       code: envelope?.code,
       message: 'Your key is not allowed to perform this operation.',
+      remedy: options?.remedy,
+      remedyUrl: options?.remedyUrl,
+      authenticated: options?.authenticated,
       cause: body,
     });
   }
@@ -410,9 +581,33 @@ interface ErrorEnvelope {
 function extractEnvelope(body: unknown): ErrorEnvelope | null {
   if (typeof body !== 'object' || body === null) return null;
   const outer = body as Record<string, unknown>;
-  const inner = typeof outer.error === 'object' && outer.error !== null ? outer.error : null;
-  if (inner) return inner as ErrorEnvelope;
-  return outer as ErrorEnvelope;
+  const source: Record<string, unknown> =
+    typeof outer.error === 'object' && outer.error !== null
+      ? (outer.error as Record<string, unknown>)
+      : outer;
+  // The wire fields are untrusted: a non-number/non-string `code` (object,
+  // array, boolean, NaN/Infinity) must never be cast into `ApiError.code`
+  // (typed `number | string`) — the same validation `client.ts` applies to
+  // its 2xx-envelope path. Only a finite number or a non-empty string
+  // survives; `message` likewise survives only as a string.
+  const rawCode = source.code;
+  const code =
+    typeof rawCode === 'number' && Number.isFinite(rawCode)
+      ? rawCode
+      : typeof rawCode === 'string' && rawCode !== ''
+        ? rawCode
+        : undefined;
+  const envelope: ErrorEnvelope = {};
+  if (code !== undefined) envelope.code = code;
+  if (typeof source.message === 'string') envelope.message = source.message;
+  if (
+    typeof source.metadata === 'object' &&
+    source.metadata !== null &&
+    !Array.isArray(source.metadata)
+  ) {
+    envelope.metadata = source.metadata as Record<string, unknown>;
+  }
+  return envelope;
 }
 
 export function toApiError(err: unknown): ApiError {
@@ -426,7 +621,20 @@ export function toApiError(err: unknown): ApiError {
       // Every abort that arrives at this line is the caller's.
       return new ApiError({ kind: 'cancelled', message: 'The request was cancelled.', cause: err });
     }
-    if (/network request failed|failed to fetch|networkerror/i.test(err.message)) {
+    // Every transport-failure phrasing the engines actually ship: RN's
+    // "Network request failed", Chromium/undici's "Failed to fetch" and
+    // "fetch failed", Safari's "Load failed" and "NetworkError when
+    // attempting to fetch resource", and the offline notices that spell
+    // out "Internet connection". All are unambiguous dead-connection
+    // failures — none is a server refusal or a programming fault — so
+    // missing one (the old pattern missed Safari's) surfaces the generic
+    // `unknown` copy on a dead connection instead of the offline remedy
+    // screens branch on.
+    if (
+      /network request failed|failed to fetch|fetch failed|load failed|networkerror|network error|internet connection/i.test(
+        err.message
+      )
+    ) {
       return new ApiError({
         kind: 'offline',
         message: 'Could not reach OpenRouter.',

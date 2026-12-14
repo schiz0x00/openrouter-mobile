@@ -22,7 +22,7 @@
 import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
-import { AccessibilityInfo, Modal, Platform } from 'react-native';
+import { AccessibilityInfo, Modal, Platform, StyleSheet } from 'react-native';
 import * as ScreenCapture from 'expo-screen-capture';
 import * as Clipboard from 'expo-clipboard';
 
@@ -30,9 +30,11 @@ import { useCredentialStore } from '../../state/credential';
 
 import ByokScreen from '../byok';
 import { ApiError } from '../../lib/api/errors';
+import { clearCopiedSecretNow } from '../../lib/storage/clipboardSecret';
 import {
   givenApi,
   givenApiFailure,
+  harnessQueryClients,
   mockedOpenrouter,
   renderScreen,
   resetApi,
@@ -320,7 +322,17 @@ describe('a toggle the server refuses', () => {
   });
 
   it('disables every row toggle while one toggle is in flight', async () => {
-    givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
+    // Stateful server rows (the delete-pagination pattern below): the
+    // resolved update mutates the store the fetch reads, so the post-settle
+    // refetch echoes `disabled: true` instead of flipping the row back to
+    // the static fixture — which previously pinned the wrong final state
+    // ("both read Disable") and would have masked a broken success-path
+    // cache write.
+    const serverRows = [{ ...OPENAI }, { ...ANTHROPIC }];
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(async () => ({
+      data: serverRows.map((row) => ({ ...row })),
+      totalCount: serverRows.length,
+    }));
     let resolveUpdate: (value: unknown) => void = () => {};
     (mockedOpenrouter.updateByokCredential as jest.Mock).mockImplementation(
       () =>
@@ -346,17 +358,92 @@ describe('a toggle the server refuses', () => {
     expect((mockedOpenrouter.updateByokCredential as jest.Mock).mock.calls).toHaveLength(1);
 
     await act(async () => {
+      const first = serverRows[0];
+      if (first) first.disabled = true;
       resolveUpdate({ ...OPENAI, disabled: true });
     });
-    // Settled: the refetched fixture has both rows enabled again (both read
-    // "Disable" and neither is busy).
-    await waitFor(() => expect(result.getAllByLabelText(/^Disable /)).toHaveLength(2));
-    expect(result.queryByLabelText(/^Enable /)).toBeNull();
-    for (const node of result.getAllByLabelText(/^Disable /)) {
+    // Settled: the toggled row persists reading "Enable" against the
+    // stateful server echo, the other row still reads "Disable", and
+    // neither toggle is busy any more.
+    await waitFor(() => expect(result.getByLabelText(/^Enable Work laptop/)).toBeTruthy());
+    expect(result.getByLabelText(/^Disable CI runner/)).toBeTruthy();
+    // The server response is authoritative on settle (refetchType: 'none'):
+    // one row reads Enable, the other Disable — never both Disable.
+    expect(result.getAllByLabelText(/^Disable /)).toHaveLength(1);
+    expect(result.getByLabelText(/^Enable /)).toBeTruthy();
+    expect(result.queryByLabelText(/^Disable Work laptop/)).toBeNull();
+    expect(result.queryByLabelText(/^Enable CI runner/)).toBeNull();
+    // The Enable label appears with the optimistic flip, before the toggle
+    // settles — so the not-busy check waits for the settle itself.
+    await waitFor(() => {
+      for (const node of [
+        result.getByLabelText(/^Enable Work laptop/),
+        result.getByLabelText(/^Disable CI runner/),
+      ]) {
+        expect(
+          (node.props as { accessibilityState?: { disabled?: boolean } }).accessibilityState
+            ?.disabled
+        ).toBe(false);
+      }
+    });
+  });
+
+  it('leaves a successfully disabled row reading Enable after settle and refresh', async () => {
+    // The success-path pin (#69): the update mutates the server store and
+    // the fetch returns it, so neither the hook's `onSuccess` cache write
+    // nor the post-settle refetch can be masked by a static fixture that
+    // still says `disabled: false`. A regression in either would flip the
+    // row back to "Disable" here.
+    const serverRows = [{ ...OPENAI }, { ...ANTHROPIC }];
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(async () => ({
+      data: serverRows.map((row) => ({ ...row })),
+      totalCount: serverRows.length,
+    }));
+    (mockedOpenrouter.updateByokCredential as jest.Mock).mockImplementation(
+      async (id: string, input: { disabled?: boolean }) => {
+        const row = serverRows.find((candidate) => candidate.id === id);
+        if (row && typeof input?.disabled === 'boolean') row.disabled = input.disabled;
+        return row ? { ...row } : { ...OPENAI, disabled: input?.disabled ?? false };
+      }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await fireEvent.press(result.getByLabelText(/Disable Work laptop/));
+
+    // Settled success: this row now reads Enable (and is no longer busy),
+    // the untouched row still reads Disable.
+    await waitFor(() => expect(result.getByLabelText(/^Enable Work laptop/)).toBeTruthy());
+    expect(serverRows[0]?.disabled).toBe(true);
+    expect(serverRows[1]?.disabled).toBe(false);
+    expect(result.getByLabelText(/^Disable CI runner/)).toBeTruthy();
+    expect(result.queryByLabelText(/^Disable Work laptop/)).toBeNull();
+    await waitFor(() =>
       expect(
-        (node.props as { accessibilityState?: { disabled?: boolean } }).accessibilityState?.disabled
-      ).toBe(false);
-    }
+        (
+          result.getByLabelText(/^Enable Work laptop/).props as {
+            accessibilityState?: { disabled?: boolean };
+          }
+        ).accessibilityState?.disabled
+      ).toBe(false)
+    );
+
+    // A pull-to-refresh refetch echoes the mutated server row: the toggle
+    // persists through it rather than reverting to the pre-toggle state.
+    const refreshControl = result.getByTestId('byok-list').props.refreshControl as {
+      props: { onRefresh: () => void };
+    };
+    const callsBefore = (mockedOpenrouter.fetchByokCredentials as jest.Mock).mock.calls.length;
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+    await waitFor(() =>
+      expect(
+        (mockedOpenrouter.fetchByokCredentials as jest.Mock).mock.calls.length
+      ).toBeGreaterThan(callsBefore)
+    );
+    expect(result.getByLabelText(/^Enable Work laptop/)).toBeTruthy();
+    expect(result.getByLabelText(/^Disable CI runner/)).toBeTruthy();
   });
 });
 
@@ -390,7 +477,7 @@ describe('creating a credential', () => {
       expect(spy).not.toHaveBeenCalledWith(expect.stringContaining('providers match'));
 
       await fireEvent.changeText(result.getByLabelText('Search providers'), 'open');
-      await waitFor(() => expect(spy).toHaveBeenCalledWith('1 of 2 providers match'), {
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('1 of 2 providers matches'), {
         timeout: 3000,
       });
     } finally {
@@ -816,6 +903,31 @@ describe('capture protection unavailable', () => {
     await waitFor(() => expect(result.getByLabelText('Hide the provider key')).toBeTruthy());
     await waitFor(() => expect(enable).toHaveBeenCalled());
   });
+
+  it('restores focus to the secret field after the reveal toggle (#0)', async () => {
+    // The Sheet's secure gate blanks the body and remounts the Modal on
+    // reveal, recreating the secret TextInput — without a restore, a user
+    // who tapped Show mid-typing loses keyboard focus (and the caret) to
+    // the body. The toggle snapshots the focused field and the post-commit
+    // effect refocuses the recreated input.
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchProviders: PROVIDER_CATALOGUE });
+      const result = await renderScreen(<ByokScreen />);
+      await openCreateForm(result);
+      await typeSecret(result);
+      await fireEvent(result.getByTestId('byok-secret'), 'onFocus');
+      focusSpy.mockClear();
+
+      await fireEvent.press(result.getByLabelText('Show the provider key'));
+      await waitFor(() => expect(result.getByLabelText('Hide the provider key')).toBeTruthy());
+      await waitFor(() => expect(focusSpy).toHaveBeenCalled());
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
 });
 
 describe('the workspace-scope error waits for a submit attempt (#4)', () => {
@@ -1026,9 +1138,11 @@ describe('row memoization', () => {
 
     await fireEvent.press(result.getByLabelText(/Disable Work laptop/));
     // The toggle runs its whole optimistic-flip/settle cycle behind the
-    // two pending flips; the refetched fixture reads "Disable" again.
+    // two pending flips; the settled cache write leaves the toggled row
+    // reading "Enable" while the untouched row still reads "Disable".
     await waitFor(() => expect(mockedOpenrouter.updateByokCredential).toHaveBeenCalled());
-    await waitFor(() => expect(result.getAllByLabelText(/^Disable /)).toHaveLength(2));
+    await waitFor(() => expect(result.getByLabelText(/^Enable Work laptop/)).toBeTruthy());
+    expect(result.getAllByLabelText(/^Disable /)).toHaveLength(1);
 
     expect(result.getByLabelText(/Disable CI runner, Anthropic/).props.onPress).toBe(disableBefore);
   });
@@ -1230,10 +1344,733 @@ describe('an extra-page toggle failure reconciles instead of asserting (#6)', ()
     );
     await fireEvent.press(result.getAllByText('Disable')[1] as never);
 
-    await waitFor(() => expect(result.getByText(/could not be confirmed/)).toBeTruthy());
+    // Row-gone pinned copy (#10): no previous state is on screen to point
+    // at — the credential was dropped with the extras.
+    await waitFor(() => expect(result.getByText(/no longer shown/)).toBeTruthy());
+    expect(result.queryByText(/still shows the previous state/)).toBeNull();
     // The extra row is dropped so it converges via refetch/Load more,
     // rather than holding a locally-rolled-back state as truth.
     await waitFor(() => expect(result.queryByText('CI runner')).toBeNull());
     expect(result.getByLabelText('Retry')).toBeTruthy();
+  });
+
+  it('restores the row on Retry and only then applies the toggle (#10)', async () => {
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) =>
+        params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+
+    givenApiFailure(
+      'updateByokCredential',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    await fireEvent.press(result.getAllByText('Disable')[1] as never);
+    await waitFor(() => expect(result.queryByText('CI runner')).toBeNull());
+    expect(result.getByText(/no longer shown/)).toBeTruthy();
+
+    // Retry now succeeds: the restore walk re-fetches the extra page, the
+    // row reappears, and the replayed toggle leaves it reading Enable.
+    (mockedOpenrouter.updateByokCredential as jest.Mock).mockResolvedValue({
+      ...ANTHROPIC,
+      disabled: true,
+    });
+    await fireEvent.press(result.getByLabelText('Retry'));
+    await waitFor(() => expect(result.getByLabelText(/^Enable CI runner/)).toBeTruthy());
+    expect(result.queryByText(/no longer shown/)).toBeNull();
+  });
+});
+
+describe('production-pass pins', () => {
+  const STRONG_BORDERS = ['#2A3336', '#C9C9CE'];
+  const SELECTED_FILLS = ['#1C2A0B', '#EEF3DB'];
+
+  function flattenedStyle(nodeStyle: unknown, state: object = { pressed: false }): object {
+    const resolved =
+      typeof nodeStyle === 'function' ? (nodeStyle as (s: object) => unknown)(state) : nodeStyle;
+    return StyleSheet.flatten((resolved ?? {}) as never) as Record<string, unknown>;
+  }
+
+  function walkStyles(root: unknown): Record<string, unknown>[] {
+    const out: Record<string, unknown>[] = [];
+    walk(root, (node) => {
+      const style = (node.props as { style?: unknown } | undefined)?.style;
+      if (style) {
+        try {
+          out.push(flattenedStyle(style) as Record<string, unknown>);
+        } catch {
+          // Style functions needing richer state are skipped.
+        }
+      }
+    });
+    return out;
+  }
+
+  it('keeps sheet action bases at the Keys widths so 360dp stays one line (#0)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    const cancelStyle = (result.getByLabelText('Cancel').props as { style?: unknown }).style;
+    expect(flattenedStyle(cancelStyle)).toMatchObject({});
+    const bases = walkStyles(result.root)
+      .map((style) => style.flexBasis)
+      .filter((value) => typeof value === 'number');
+    expect(bases).toContain(112);
+    expect(bases).toContain(168);
+    expect(bases).not.toContain(132);
+    expect(bases).not.toContain(200);
+  });
+
+  it('replaces the form with the discard confirmation instead of stacking (#1)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await typeSecret(result);
+
+    await fireEvent.press(
+      result.getByTestId('byok-create-sheet-scrim', { includeHiddenElements: true })
+    );
+    await waitFor(() =>
+      expect(result.getByText('Discard changes to this credential?')).toBeTruthy()
+    );
+    // The form is unmounted while confirming: no live Add, no editable field.
+    expect(result.queryByTestId('byok-secret')).toBeNull();
+    expect(result.queryByLabelText('Add credential')).toBeNull();
+
+    await fireEvent.press(result.getByText('Keep editing'));
+    await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
+    expect((result.getByTestId('byok-secret').props as { value?: string }).value).toBe(
+      'sk-proj-test'
+    );
+  });
+
+  it('drops the Select word from provider rows and borders the picker well (#2/#5)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    // Filter pill: the unselected pill carries the strong border.
+    const unselected = result.getByLabelText('OpenAI, 1 credential');
+    const pillStyle = flattenedStyle((unselected.props as { style?: unknown }).style) as Record<
+      string,
+      unknown
+    >;
+    expect(STRONG_BORDERS).toContain(pillStyle.borderColor);
+
+    await fireEvent.press(result.getByText('Add a credential'));
+    await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+    // Chevron alone affords picking; no competing "Select" tap word.
+    expect(result.queryByText('Select')).toBeNull();
+    const wellStyles = walkStyles(result.root);
+    expect(
+      wellStyles.some(
+        (style) => STRONG_BORDERS.includes(style.borderColor as string) && style.borderWidth != null
+      )
+    ).toBe(true);
+  });
+
+  it('shows card-shaped skeletons while the first page loads (#3)', async () => {
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      () => new Promise(() => {})
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getAllByTestId('byok-card-skeleton')).toHaveLength(2));
+    const first = result.getAllByTestId('byok-card-skeleton')[0];
+    if (!first) throw new Error('No card skeleton rendered');
+    const style = flattenedStyle((first.props as { style?: unknown }).style) as Record<
+      string,
+      unknown
+    >;
+    expect(Number(style.minHeight)).toBeGreaterThanOrEqual(200);
+  });
+
+  it('expands the full allowed-models list sighted (#6)', async () => {
+    givenApi({
+      fetchByokCredentials: {
+        data: [
+          {
+            ...RESTRICTED,
+            allowed_models: ['m/one', 'm/two', 'm/three', 'm/four'],
+          },
+        ],
+        totalCount: 1,
+      },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('+2 more')).toBeTruthy());
+    expect(result.queryByText(/m\/four/)).toBeNull();
+    await fireEvent.press(result.getByText('+2 more'));
+    await waitFor(() => expect(result.getByText('Show less')).toBeTruthy());
+    expect(result.getByText(/m\/one, m\/two, m\/three, m\/four/)).toBeTruthy();
+  });
+
+  it('does not assert a zero count when the first load fails uncached (#7)', async () => {
+    givenApiFailure(
+      'fetchByokCredentials',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+    expect(result.queryByText(/^0 credentials/)).toBeNull();
+    expect(
+      result.getByText('Could not load credentials — the account total is not known yet')
+    ).toBeTruthy();
+  });
+
+  it('disables the Workspace scope on a loaded-empty roster (#8)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      fetchWorkspaces: [],
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await waitFor(() => expect(result.getByText(/This account has no workspaces/)).toBeTruthy());
+    const workspaceOption = result.getByLabelText('Workspace');
+    expect(workspaceOption.props.accessibilityState).toMatchObject({ disabled: true });
+    expect(workspaceOption.props.accessibilityHint).toBe('This account has no workspaces');
+  });
+
+  it('blocks submit when the picked workspace is deleted from the roster (#8)', async () => {
+    const beta = { id: 'ws_2', name: 'Beta workspace', slug: 'beta' };
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      fetchWorkspaces: [WORKSPACE],
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await typeSecret(result);
+    await waitFor(() => expect(result.getByLabelText('Workspace')).toBeTruthy());
+    await fireEvent.press(result.getByLabelText('Workspace'));
+    await waitFor(() => expect(result.getByText('Alpha workspace')).toBeTruthy());
+    await fireEvent.press(result.getByText('Alpha workspace'));
+    await waitFor(() => expect(result.getByText('Selected')).toBeTruthy());
+
+    // The roster refetches while the sheet is open; ws_1 is gone.
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockResolvedValue([beta]);
+    const client = harnessQueryClients[harnessQueryClients.length - 1];
+    await act(async () => {
+      await client?.refetchQueries({ queryKey: ['workspaces', 'management', 1], exact: true });
+    });
+    await waitFor(() => expect(result.getByText('Beta workspace')).toBeTruthy());
+    expect(result.queryByText('Alpha workspace')).toBeNull();
+
+    // The dead id must not submit: Add surfaces the choice error instead.
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(result.getByText(/Choose the workspace/)).toBeTruthy());
+    expect(mockedOpenrouter.createByokCredential).not.toHaveBeenCalled();
+
+    await fireEvent.press(result.getByText('Beta workspace'));
+    await waitFor(() => expect(result.queryByText(/Choose the workspace/)).toBeNull());
+  });
+
+  it('submits a workspace-scoped create with workspace_id (#27)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      fetchWorkspaces: [WORKSPACE],
+      createByokCredential: { ...OPENAI, workspace_id: 'ws_1' },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await typeSecret(result);
+    await waitFor(() =>
+      expect(
+        result.getByText('Global means every workspace on the account can use this key.')
+      ).toBeTruthy()
+    );
+    await fireEvent.press(result.getByLabelText('Workspace'));
+    await waitFor(() => expect(result.getByText('Alpha workspace')).toBeTruthy());
+    await fireEvent.press(result.getByText('Alpha workspace'));
+    await waitFor(() => expect(result.getByText('Selected')).toBeTruthy());
+    // Selected workspace row carries the selected fill (#5).
+    const radio = result
+      .getAllByRole('radio')
+      .find(
+        (node) =>
+          (node.props as { accessibilityLabel?: string }).accessibilityLabel === 'Alpha workspace'
+      );
+    expect(radio).toBeTruthy();
+    const radioStyle = flattenedStyle((radio?.props as { style?: unknown }).style) as Record<
+      string,
+      unknown
+    >;
+    expect(SELECTED_FILLS).toContain(radioStyle.backgroundColor);
+
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+    expect((mockedOpenrouter.createByokCredential as jest.Mock).mock.calls[0][0]).toMatchObject({
+      provider: 'openai',
+      key: 'sk-proj-test',
+      workspace_id: 'ws_1',
+    });
+  });
+
+  it('states disabled scope and no-routing consequence in the delete sheet (#9)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [{ ...OPENAI, disabled: true }], totalCount: 1 },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await pressDelete(result, 0);
+    await waitFor(() =>
+      expect(result.getByText('Disabled — no workspace can currently use it')).toBeTruthy()
+    );
+    expect(result.getByText('Deleting a disabled credential changes no routing')).toBeTruthy();
+    expect(result.queryByText('Requests will route via OpenRouter credit')).toBeNull();
+  });
+
+  it('uses singular grammar in the qualified unrestricted title (#11)', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 40 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() =>
+      expect(result.getByText('1 of the credentials shown has no allowlist')).toBeTruthy()
+    );
+  });
+
+  it('latches secondary reads behind the credentials settle (#12)', async () => {
+    let resolveCredentials: (value: unknown) => void = () => {};
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCredentials = resolve as (value: unknown) => void;
+        })
+    );
+    (mockedOpenrouter.fetchProviders as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockClear();
+    const result = await renderScreen(<ByokScreen />);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(mockedOpenrouter.fetchProviders).not.toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchWorkspaces).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveCredentials({ data: [OPENAI], totalCount: 1 });
+    });
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await waitFor(() => expect(mockedOpenrouter.fetchProviders).toHaveBeenCalled());
+  });
+
+  it('stamps merged freshness from the older extras fetch (#13)', async () => {
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) =>
+        params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+    expect(result.queryByText(/some rows loaded earlier/)).toBeNull();
+
+    // Let the extras clock tick behind, then refetch page 1 alone (the
+    // foreground-refetch shape that used to advance the stamp over extras).
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    const client = harnessQueryClients[harnessQueryClients.length - 1];
+    await act(async () => {
+      await client?.refetchQueries({ queryKey: ['byok', 'management', 1], exact: true });
+    });
+    await waitFor(() => expect(result.getByText(/some rows loaded earlier/)).toBeTruthy());
+    expect(result.getByText('CI runner')).toBeTruthy();
+  });
+
+  it('clears pinned toggle failure when the credential is deleted (#14)', async () => {
+    const serverRows = [{ ...OPENAI }];
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(async () => ({
+      data: serverRows.map((row) => ({ ...row })),
+      totalCount: serverRows.length,
+    }));
+    (mockedOpenrouter.deleteByokCredential as jest.Mock).mockImplementation(async () => {
+      serverRows.length = 0;
+      return {};
+    });
+    givenApiFailure(
+      'updateByokCredential',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Disable'));
+    await waitFor(() => expect(result.getByText("Couldn't change this credential")).toBeTruthy());
+
+    await pressDelete(result, 0);
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await fireEvent.press(result.getByText('Delete permanently'));
+    await waitFor(() => expect(result.queryByText('Work laptop')).toBeNull());
+    expect(result.queryByText("Couldn't change this credential")).toBeNull();
+  });
+
+  it('resets the provider picker cap on close (#15)', async () => {
+    const catalogue = Array.from({ length: 25 }, (_, index) => ({
+      slug: `p${index}`,
+      name: `Provider ${index}`,
+    }));
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: catalogue,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Add a credential'));
+    await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+    await fireEvent.press(result.getByText('Show more providers (5 more)'));
+    await waitFor(() => expect(result.queryByText(/Show more providers/)).toBeNull());
+
+    await pressHardwareBack(result);
+    await waitFor(() => expect(result.queryByText('Choose a provider')).toBeNull());
+    await fireEvent.press(result.getByText('Add a credential'));
+    await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+    expect(result.getByText('Show more providers (5 more)')).toBeTruthy();
+  });
+
+  it('caps the workspace picker at the provider page size until Show more (#14)', async () => {
+    const roster = Array.from({ length: 25 }, (_, index) => ({
+      id: `ws_${index + 1}`,
+      name: `Workspace ${index + 1}`,
+      slug: `workspace-${index + 1}`,
+    }));
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      fetchWorkspaces: roster,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await fireEvent.press(result.getByLabelText('Workspace'));
+    await waitFor(() => expect(result.getByText('Workspace 1')).toBeTruthy());
+    // Only the first page-size slice mounts; the rest sit behind Show more
+    // instead of remounting every row per form keystroke.
+    expect(result.getByText('Workspace 20')).toBeTruthy();
+    expect(result.queryByText('Workspace 21')).toBeNull();
+    expect(result.queryByText('Workspace 25')).toBeNull();
+
+    await fireEvent.press(result.getByText('Show more workspaces (5 more)'));
+    await waitFor(() => expect(result.getByText('Workspace 25')).toBeTruthy());
+    expect(result.queryByText(/Show more workspaces/)).toBeNull();
+  });
+
+  it('renders the checking-error retry instead of the Management gate (#16)', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: null,
+        hydrated: true,
+        error: new ApiError({ kind: 'server', message: 'Credential check failed.' }),
+      });
+    });
+    await waitFor(() => expect(result.getByText('Credential check failed.')).toBeTruthy());
+    expect(result.getByLabelText('Try again')).toBeTruthy();
+    expect(result.queryByText(/needs a Management key/)).toBeNull();
+  });
+
+  it('shows a cached providers refetch failure as a PartialNotice (#18)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText(/OpenAI · sk-/)).toBeTruthy());
+    (mockedOpenrouter.fetchProviders as jest.Mock).mockRejectedValue(
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const client = harnessQueryClients[harnessQueryClients.length - 1];
+    await act(async () => {
+      await client?.refetchQueries({ queryKey: ['providers', 'public'], exact: true });
+    });
+    await waitFor(() =>
+      expect(
+        result.getByText('Provider names failed to refresh — showing cached names')
+      ).toBeTruthy()
+    );
+    expect(result.getByText(/OpenAI · sk-/)).toBeTruthy();
+  });
+
+  it('distinguishes three simultaneous PartialNotice retries by name (#15)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      fetchWorkspaces: [WORKSPACE],
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText(/OpenAI · sk-/)).toBeTruthy());
+
+    // Fail every cached read's refetch: credentials, workspace names and
+    // provider names each keep their cached data and raise one notice.
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockRejectedValue(failure);
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockRejectedValue(failure);
+    (mockedOpenrouter.fetchProviders as jest.Mock).mockRejectedValue(failure);
+    const client = harnessQueryClients[harnessQueryClients.length - 1];
+    await act(async () => {
+      await client?.refetchQueries({ queryKey: ['byok', 'management', 1], exact: true });
+      await client?.refetchQueries({ queryKey: ['workspaces', 'management', 1], exact: true });
+      await client?.refetchQueries({ queryKey: ['providers', 'public'], exact: true });
+    });
+
+    // One "Retry" per read, but rotor/buttons lists must never present
+    // three identical buttons that re-run three different reads.
+    await waitFor(() => expect(result.getByLabelText('Retry credentials')).toBeTruthy());
+    expect(result.getByLabelText('Retry workspace names')).toBeTruthy();
+    expect(result.getByLabelText('Retry provider names')).toBeTruthy();
+    // Cached content survives all three failures.
+    expect(result.getByText(/OpenAI · sk-/)).toBeTruthy();
+  });
+
+  it('blocks Add and warns after an ambiguous create failure (#19)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({
+        fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+        fetchProviders: PROVIDER_CATALOGUE,
+      });
+      givenApiFailure(
+        'createByokCredential',
+        new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+      );
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      await openCreateForm(result);
+      await typeSecret(result);
+      await fireEvent.press(result.getByLabelText('Add credential'));
+      await waitFor(() =>
+        expect(result.getByText('This credential may already have been created')).toBeTruthy()
+      );
+      expect(submitDisabled(result)).toBe(true);
+      expect(spy).toHaveBeenCalledWith(expect.stringContaining('may already have been created'));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('gates Add on the server-named Retry-After wait (#20)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    (mockedOpenrouter.createByokCredential as jest.Mock).mockImplementation(async () => {
+      throw new ApiError({
+        kind: 'rate_limited',
+        message: 'Slow down.',
+        retryAfterMs: 1200,
+      });
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await typeSecret(result);
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(result.getByText('Slow down.')).toBeTruthy());
+    expect(submitDisabled(result)).toBe(true);
+    await waitFor(() => expect(submitDisabled(result)).toBe(false), { timeout: 5000 });
+  });
+
+  it('bounded the secret at the state layer with a too-long error (#26)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await fireEvent.changeText(result.getByTestId('byok-secret'), 'x'.repeat(9000));
+    const field = result.getByTestId('byok-secret');
+    expect(((field.props as { value?: string }).value ?? '').length).toBe(8192);
+    expect(result.getByText(/too long to be a provider key/)).toBeTruthy();
+    expect(submitDisabled(result)).toBe(true);
+  });
+
+  it('clears a pasted secret from the clipboard across an epoch remount (#25)', async () => {
+    clipboardMock.getStringAsync.mockImplementation(async () => 'sk-proj-test');
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await typeSecret(result);
+
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockResolvedValue({
+      data: [{ ...OPENAI, id: 'bk_9', name: 'Other account credential' }],
+      totalCount: 1,
+    });
+    await act(async () => {
+      useCredentialStore.setState({ epoch: 9 });
+    });
+    await waitFor(() => expect(result.getByText('Other account credential')).toBeTruthy());
+    // The unmount cleanup / registry wipe blanks the stranded paste.
+    await waitFor(() => expect(clipboardMock.setStringAsync).toHaveBeenCalledWith(''));
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+  });
+
+  it('disables Cancel while a create is in flight and announces blocked back (#23)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({
+        fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+        fetchProviders: PROVIDER_CATALOGUE,
+      });
+      let resolveCreate: (value: unknown) => void = () => {};
+      (mockedOpenrouter.createByokCredential as jest.Mock).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveCreate = resolve as (value: unknown) => void;
+          })
+      );
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      await openCreateForm(result);
+      await typeSecret(result);
+      await fireEvent.press(result.getByLabelText('Add credential'));
+      await waitFor(() =>
+        expect(result.getByLabelText('Cancel').props.accessibilityState).toMatchObject({
+          disabled: true,
+        })
+      );
+      await pressHardwareBack(result);
+      expect(spy).toHaveBeenCalledWith('Please wait — still being sent');
+      await act(async () => {
+        resolveCreate(OPENAI);
+      });
+      await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('moves focus into the form step after picking a provider (#24)', async () => {
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    try {
+      givenApi({
+        fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+        fetchProviders: PROVIDER_CATALOGUE,
+      });
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      await fireEvent.press(result.getByText('Add a credential'));
+      await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+      focusSpy.mockClear();
+      if (Platform.OS === 'ios') {
+        await fireEvent.press(result.getByText('OpenAI'));
+        await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
+        await waitFor(() => expect(focusSpy).toHaveBeenCalled());
+      }
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
+});
+
+describe('web announcements and paused retries', () => {
+  const originalOS = Platform.OS;
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    onlineManager.setOnline(true);
+  });
+
+  it('exposes aria-checked and one roving tab stop on filter pills (#21)', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    // Mirror the models suite: this renderer surfaces the web
+    // `aria-checked` spread on the role node (falling back to the checked
+    // accessibility state), and keyboard events drive selection by hand.
+    const all = result.getByRole('radio', { name: 'All providers, 2 credentials' });
+    const openai = result.getByRole('radio', { name: 'OpenAI, 1 credential' });
+    const ariaChecked = (node: { props: Record<string, unknown> }) =>
+      node.props['aria-checked'] ??
+      (node.props.accessibilityState as { checked?: boolean; selected?: boolean } | undefined)
+        ?.checked ??
+      (node.props.accessibilityState as { selected?: boolean } | undefined)?.selected;
+    expect(all.props.tabIndex).toBe(0);
+    expect(openai.props.tabIndex).toBe(-1);
+    expect(ariaChecked(all)).toBe(true);
+    expect(ariaChecked(openai)).toBe(false);
+
+    const key = (node: unknown, k: string) =>
+      fireEvent(node as never, 'onKeyDown', { key: k, repeat: false, preventDefault: jest.fn() });
+    await key(all, 'ArrowRight');
+    // Pills sort by display name: Anthropic follows All.
+    await waitFor(() =>
+      expect(ariaChecked(result.getByRole('radio', { name: 'Anthropic, 1 credential' }))).toBe(true)
+    );
+    expect(result.queryByText('Work laptop')).toBeNull();
+    await key(result.getByRole('radio', { name: 'All providers, 2 credentials' }), ' ');
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+  });
+
+  it('mirrors confirmations into the web live region (#22)', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    const serverRows = [{ ...OPENAI }];
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(async () => ({
+      data: serverRows.map((row) => ({ ...row })),
+      totalCount: serverRows.length,
+    }));
+    (mockedOpenrouter.deleteByokCredential as jest.Mock).mockImplementation(async () => {
+      serverRows.length = 0;
+      return {};
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await pressDelete(result, 0);
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await fireEvent.press(result.getByText('Delete permanently'));
+    await waitFor(() =>
+      expect(result.getByTestId('byok-live-region').props.children).toBe('Deleted Work laptop')
+    );
+  });
+
+  it('marks the offline retry busy while the query is paused (#17)', async () => {
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      () => new Promise(() => {})
+    );
+    onlineManager.setOnline(false);
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+    await waitFor(() =>
+      expect(result.getByLabelText('Try again').props.accessibilityState).toMatchObject({
+        disabled: true,
+      })
+    );
   });
 });

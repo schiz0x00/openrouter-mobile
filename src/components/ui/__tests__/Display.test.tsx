@@ -18,9 +18,10 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { SymbolView } from 'expo-symbols';
 import React from 'react';
-import { AccessibilityInfo, I18nManager, Platform, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Dimensions, I18nManager, Platform, StyleSheet } from 'react-native';
 
 import * as Clipboard from 'expo-clipboard';
+import * as Haptics from 'expo-haptics';
 
 import {
   Chip,
@@ -35,6 +36,7 @@ import {
 } from '@/components/ui';
 import { Text } from '@/components/ui/Text';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
+import { formatPercent } from '@/lib/format/numbers';
 import { clearCopiedSecretNow, resetClipboardSecretRegistry } from '@/lib/storage/clipboardSecret';
 import type { Theme } from '@/theme/tokens';
 import { expectDeclaredMinTouchTargetWidth } from '@/testing/screen';
@@ -62,6 +64,17 @@ function renderInTheme(element: React.ReactElement) {
 
 function flatStyleOf(node: { props: { style?: unknown } }): Record<string, unknown> {
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
+}
+
+/**
+ * A token line height at the test env's font scale — the same scaling the
+ * reserved slots apply via `useWindowDimensions` (the env's `fontScale`
+ * is 2, not 1, so raw token heights would assert the wrong reserve).
+ */
+function scaled(lineHeight: number): number {
+  const fontScale = Dimensions.get('window').fontScale;
+  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  return lineHeight * scale;
 }
 
 /**
@@ -442,6 +455,63 @@ describe('Stat', () => {
     expect(screen.queryByText(' ', { includeHiddenElements: true })).toBeNull();
     expect(screen.getByText(/20\.0%/)).toBeTruthy();
   });
+
+  it('reserves the two-line label height only when asked (grid alignment)', async () => {
+    const { rerender } = await renderInTheme(<Stat label="Cost per request" value="$0.42" />);
+    // Standalone default: no reserve, no dead height at 1x.
+    expect(flatStyleOf(screen.getByText('Cost per request')).minHeight).toBeUndefined();
+
+    await rerender(
+      <ThemeProvider>
+        <Stat label="Cost per request" value="$0.42" reserveLabelLines />
+      </ThemeProvider>
+    );
+    // Two overline lines at the env font scale, so a wrapping label and
+    // a one-line label hold their values on the same row.
+    expect(flatStyleOf(screen.getByText('Cost per request')).minHeight).toBe(
+      scaled(capturedTheme?.type.overline.lineHeight ?? 0) * 2
+    );
+  });
+
+  it('reserves an invisible detail block when detail-less, and holds real details to it', async () => {
+    const { rerender } = await renderInTheme(<Stat label="Requests" value="100" />);
+    // Default: no detail, no placeholder — the tile simply ends.
+    expect(screen.queryByText(' ', { includeHiddenElements: true })).toBeNull();
+
+    // Grid context: a detail-less tile reserves the full detail block
+    // (caption lineHeight × detailLines), hidden from AT like the
+    // delta slot, so the card bottom does not ragged by one line.
+    await rerender(
+      <ThemeProvider>
+        <Stat label="Requests" value="100" reserveDetailSlot />
+      </ThemeProvider>
+    );
+    const slot = screen.getByText(' ', { includeHiddenElements: true });
+    expect(slot.props.accessibilityElementsHidden).toBe(true);
+    expect(flatStyleOf(slot).minHeight).toBe(
+      scaled(capturedTheme?.type.caption.lineHeight ?? 0) * 2
+    );
+    expect(flatStyleOf(slot).marginTop).toBe(2);
+
+    // A real detail in the same grid context is held to the identical
+    // reserved height, so one-line and detail-less tiles share a bottom.
+    await rerender(
+      <ThemeProvider>
+        <Stat label="Reasoning share" value="12%" detail="of 1K output" reserveDetailSlot />
+      </ThemeProvider>
+    );
+    expect(flatStyleOf(screen.getByText('of 1K output')).minHeight).toBe(
+      scaled(capturedTheme?.type.caption.lineHeight ?? 0) * 2
+    );
+    expect(screen.queryByText(' ', { includeHiddenElements: true })).toBeNull();
+  });
+
+  it('scales the reserved detail block by detailLines', async () => {
+    await renderInTheme(<Stat label="Today" value="$1.00" reserveDetailSlot detailLines={1} />);
+    expect(flatStyleOf(screen.getByText(' ', { includeHiddenElements: true })).minHeight).toBe(
+      scaled(capturedTheme?.type.caption.lineHeight ?? 0)
+    );
+  });
 });
 
 describe('Delta', () => {
@@ -458,6 +528,46 @@ describe('Delta', () => {
     expect(style.color).not.toBe(capturedTheme?.colors.danger);
     expect(style.color).not.toBe(capturedTheme?.colors.success);
   });
+
+  // The falling/flat branches: a sign error in `rising === higherIsBetter`
+  // or a flat arrow rendering "0.1%" for a <0.1% change shipped silently
+  // while only rising ratios were pinned. Each row pins glyph, colour and
+  // the spoken label together (the formatter itself is pinned in
+  // lib/format tests; here it only supplies the expected figure string).
+  it.each([
+    // ratio, higherIsBetter, tone, arrow, expected colour key
+    [0.2, true, 'semantic', '↑', 'success'],
+    [-0.2, true, 'semantic', '↓', 'danger'],
+    [-0.2, false, 'semantic', '↓', 'success'],
+    [0.2, false, 'semantic', '↑', 'danger'],
+    [-0.2, true, 'neutral', '↓', 'textTertiary'],
+    [0, true, 'semantic', '→', 'textTertiary'],
+    [0.0005, true, 'semantic', '→', 'textTertiary'],
+    [-0.0005, false, 'semantic', '→', 'textTertiary'],
+    [0.0005, false, 'neutral', '→', 'textTertiary'],
+  ] as const)(
+    'ratio %s higherIsBetter=%s tone=%s renders %s in %s with matching label',
+    async (ratio, higherIsBetter, tone, arrow, colorKey) => {
+      await renderInTheme(<Delta ratio={ratio} higherIsBetter={higherIsBetter} tone={tone} />);
+      const node = screen.getByText(new RegExp(`^${arrow} `));
+      const expectedPercent = formatPercent(Math.abs(ratio));
+      expect(flatStyleOf(node).color).toBe(capturedTheme?.colors[colorKey]);
+      expect(node.props.accessibilityLabel).toBe(
+        `${arrow} ${expectedPercent} versus the previous period`
+      );
+      expect(screen.getByText(`${arrow} ${expectedPercent}`)).toBeTruthy();
+    }
+  );
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    'renders a non-finite ratio %s as a tertiary dash with no spoken label',
+    async (ratio) => {
+      await renderInTheme(<Delta ratio={ratio} />);
+      const dash = screen.getByText('—');
+      expect(flatStyleOf(dash).color).toBe(capturedTheme?.colors.textTertiary);
+      expect(dash.props.accessibilityLabel).toBeUndefined();
+    }
+  );
 });
 
 describe('Chip', () => {
@@ -490,6 +600,31 @@ describe('Chip', () => {
     await renderInTheme(<Chip label="US" tone="accent" selected onPress={() => {}} />);
     const chip = screen.getByLabelText('US');
     expect(chip.props.accessibilityState).toMatchObject({ selected: true });
+  });
+
+  it('announces a custom accessibilityLabel while the visible label stays short', async () => {
+    await renderInTheme(
+      <Chip label="US" accessibilityLabel="Data region US" selected={false} onPress={jest.fn()} />
+    );
+    // The guardrails region toggle: spoken name carries the context the
+    // two-letter pill cannot, and Voice Control matches the spoken name.
+    const chip = screen.getByRole('checkbox', { name: 'Data region US' });
+    expect(chip.props.accessibilityLabel).toBe('Data region US');
+    expect(screen.getByText('US')).toBeTruthy();
+    expect(screen.queryByLabelText('US')).toBeNull();
+  });
+
+  it('caps the pill at its card width and ellipsises a long label on one line', async () => {
+    const longLabel = 'A very long region label that must not overflow its card';
+    await renderInTheme(<Chip label={longLabel} />);
+    const labelNode = screen.getByText(longLabel);
+    expect(labelNode.props.numberOfLines).toBe(1);
+    expect(labelNode.props.ellipsizeMode).toBe('tail');
+    const flat = flatStyleOf(labelNode);
+    expect(flat.flexShrink).toBe(1);
+    expect(flat.minWidth).toBe(0);
+    const pill = flatStyleOf(labelNode.parent as unknown as { props: { style?: unknown } });
+    expect(pill.maxWidth).toBe('100%');
   });
 
   /** Whether the rendered instance tree carries a SymbolView check glyph. */
@@ -620,6 +755,126 @@ describe('Chip', () => {
     expect(pill.backgroundColor).toBe(capturedTheme?.colors.surfacePressed);
     expect(pill.backgroundColor).not.toBe(capturedTheme?.colors.infoSubtle);
   });
+
+  /**
+   * The pressed pill fill per tone, read off the rendered pill `View`.
+   * The expected tokens are the per-tone fills whose contrast against the
+   * unchanged label colour is ≥4.5:1 in both themes (light binding:
+   * accent/selectedSubtle 4.62, success/surfacePressed 4.68, warning
+   * 5.12, danger 4.91, info 4.94, neutral·management/track 6.09) — the
+   * values the old 0.72 opacity wash destroyed (2.8–3.5:1).
+   */
+  const pressedPillBg = (label: string) =>
+    flatStyleOf(screen.getByText(label).parent as unknown as { props: { style?: unknown } })
+      .backgroundColor;
+
+  function pillStyle(label: string) {
+    return flatStyleOf(screen.getByText(label).parent as unknown as { props: { style?: unknown } });
+  }
+
+  it.each([
+    ['accent', 'selectedSubtle'],
+    ['success', 'surfacePressed'],
+    ['warning', 'surfacePressed'],
+    ['danger', 'surfacePressed'],
+    ['info', 'surfacePressed'],
+    ['neutral', 'track'],
+    ['management', 'track'],
+  ] as const)(
+    'pressing a %s chip swaps the pill fill (never opacity) to its verified pressed token',
+    async (tone, pressedKey) => {
+      const onPress = jest.fn();
+      await renderInTheme(<Chip label="X" tone={tone} onPress={onPress} />);
+      const chip = screen.getByRole('button', { name: 'X' });
+      const baseBg = pressedPillBg('X');
+      // No opacity on the outer control in any state (house rule): the
+      // rendered (resolved) style carries no opacity key before or during
+      // the press.
+      expect(flatStyleOf(chip).opacity).toBeUndefined();
+      expect(pillStyle('X').opacity).toBeUndefined();
+
+      fireEvent(chip, 'pressIn');
+      await waitFor(() => expect(pressedPillBg('X')).toBe(capturedTheme?.colors[pressedKey]));
+      expect(pressedPillBg('X')).not.toBe(baseBg);
+      expect(flatStyleOf(screen.getByRole('button', { name: 'X' })).opacity).toBeUndefined();
+      expect(pillStyle('X').opacity).toBeUndefined();
+
+      fireEvent(chip, 'pressOut');
+      await waitFor(() => expect(pressedPillBg('X')).toBe(baseBg));
+    }
+  );
+
+  it('hovering a chip on web takes the same verified pressed fill', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      await renderInTheme(<Chip label="US" tone="accent" selected={false} onPress={() => {}} />);
+      const chip = screen.getByRole('checkbox', { name: 'US' });
+      fireEvent(chip, 'hoverIn');
+      await waitFor(() => expect(pressedPillBg('US')).toBe(capturedTheme?.colors.selectedSubtle));
+      fireEvent(chip, 'hoverOut');
+      await waitFor(() => expect(pressedPillBg('US')).toBe(capturedTheme?.colors.accentSubtle));
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('gives a pressable chip a real 44pt box on web (RNW ignores hitSlop)', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      await renderInTheme(<Chip label="US" tone="neutral" selected={false} onPress={() => {}} />);
+      const chip = screen.getByRole('checkbox', { name: 'US' });
+      // hitSlop alone was a real ~22px target on web; the Pressable now
+      // carries minHeight 44 itself and drops the slop.
+      expect(chip.props.hitSlop).toBe(0);
+      const flat = flatStyleOf(chip);
+      expect(flat.minHeight).toBe(44);
+      expect(flat.justifyContent).toBe('center');
+      expect(flat.minWidth).toBe(44);
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('owns its selection haptic on tap, on web Space, and never while disabled', async () => {
+    const originalOS = Platform.OS;
+    const selection = Haptics.selectionAsync as jest.Mock;
+    const onPress = jest.fn();
+    await renderInTheme(<Chip label="US" tone="accent" selected={false} onPress={onPress} />);
+    selection.mockClear();
+    await fireEvent.press(screen.getByRole('checkbox', { name: 'US' }));
+    expect(onPress).toHaveBeenCalledTimes(1);
+    expect(selection).toHaveBeenCalledTimes(1);
+
+    // The hand-wired web Space path routes through the same handler.
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const webPress = jest.fn();
+      await renderInTheme(<Chip label="EU" tone="accent" selected={false} onPress={webPress} />);
+      selection.mockClear();
+      const chip = screen.getByRole('checkbox', { name: 'EU' });
+      await fireEvent(chip as never, 'onKeyDown', {
+        key: ' ',
+        repeat: false,
+        preventDefault: jest.fn(),
+      });
+      expect(webPress).toHaveBeenCalledTimes(1);
+      // The haptics wrapper itself no-ops on web by design, so the Space
+      // path routes through handlePress (proven by the call above) without
+      // reaching the native module.
+      expect(selection).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+
+    const disabledPress = jest.fn();
+    await renderInTheme(<Chip label="CA" selected={false} disabled onPress={disabledPress} />);
+    selection.mockClear();
+    await fireEvent.press(screen.getByRole('checkbox', { name: 'CA' }));
+    expect(disabledPress).not.toHaveBeenCalled();
+    expect(selection).not.toHaveBeenCalled();
+  });
 });
 
 describe('SectionHeader', () => {
@@ -639,6 +894,25 @@ describe('SectionHeader', () => {
     expect(
       flatStyleOf(header.parent as unknown as { props: { style?: unknown } }).marginBottom
     ).toBe(capturedTheme?.spacing.sm);
+  });
+
+  it('forwards titleRef to the header title Text so focus can target it', async () => {
+    const titleRef = React.createRef<React.ComponentRef<typeof Text>>();
+    await renderInTheme(<SectionHeader title="Spend by model" scope="30D" titleRef={titleRef} />);
+    expect(titleRef.current).not.toBeNull();
+    // The ref lands on the header-role title node itself, not a sibling:
+    // a screen moving AT focus to its heading after e.g. a refresh must
+    // land on the element heading navigation stops at.
+    expect(screen.getByRole('header')).toBeTruthy();
+    expect(
+      (titleRef.current as unknown as { props: { accessibilityLabel?: string } }).props
+        .accessibilityLabel
+    ).toBe('Spend by model, 30D');
+  });
+
+  it('renders without a titleRef (the ref is purely additive)', async () => {
+    await renderInTheme(<SectionHeader title="Spend by model" />);
+    expect(screen.getByRole('header').props.accessibilityLabel).toBe('Spend by model');
   });
 });
 
@@ -756,5 +1030,189 @@ describe('MoneyDisplay exact copy', () => {
     await fireEvent.press(target);
     expect(screen.getByLabelText('$1,234.50')).toBeTruthy();
     expect(screen.getByText('$1,234.50')).toBeTruthy();
+  });
+
+  it('reserves the copied message height in the caption slot so copying never shifts layout', async () => {
+    resetClipboardSecretRegistry();
+    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    try {
+      await renderInTheme(<MoneyDisplay amount={1234.5} caption="Credits balance" />);
+      const slot = screen.getByTestId('money-display-caption-slot');
+      const lineHeight = scaled(capturedTheme?.type.caption.lineHeight ?? 0);
+      // Before measurement: one reserved line (the old behaviour).
+      expect(flatStyleOf(slot).minHeight).toBe(lineHeight);
+
+      // The hidden measurer reports the copied confirmation wrapping to
+      // three lines at the slot width.
+      const expected = `Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`;
+      const measurer = screen.getByText(expected, { includeHiddenElements: true });
+      await fireEvent(measurer, 'onTextLayout', {
+        nativeEvent: { lines: [{}, {}, {}] },
+      });
+      await waitFor(() => expect(flatStyleOf(slot).minHeight).toBe(lineHeight * 3));
+
+      // Copying swaps the words in; the reserved height does not move.
+      fireEvent(screen.getByLabelText('$1.23K'), 'longPress');
+      await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
+      expect(screen.getByText(expected)).toBeTruthy();
+      expect(flatStyleOf(slot).minHeight).toBe(lineHeight * 3);
+    } finally {
+      setString.mockRestore();
+      resetClipboardSecretRegistry();
+    }
+  });
+
+  it('fires a success haptic when the copy completes, and none on the figure toggle', async () => {
+    resetClipboardSecretRegistry();
+    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    const success = Haptics.notificationAsync as jest.Mock;
+    try {
+      await renderInTheme(<MoneyDisplay amount={1234.5} />);
+      success.mockClear();
+      // Toggle press: silent — no completion to celebrate.
+      await fireEvent.press(screen.getByLabelText('$1.23K'));
+      expect(success).not.toHaveBeenCalled();
+
+      fireEvent(screen.getByLabelText('$1,234.50'), 'longPress');
+      await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
+      await waitFor(() => expect(success).toHaveBeenCalledWith('success'));
+    } finally {
+      setString.mockRestore();
+      resetClipboardSecretRegistry();
+    }
+  });
+
+  it('renders no visible copy button on native (long-press + action carry it)', async () => {
+    await renderInTheme(<MoneyDisplay amount={12.4} />);
+    expect(screen.queryByTestId('money-display-copy-exact')).toBeNull();
+  });
+
+  it('on web, offers a visible copy button that copies the exact amount', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    resetClipboardSecretRegistry();
+    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    try {
+      await renderInTheme(<MoneyDisplay amount={1234.5} caption="Credits balance" />);
+      const copyButton = screen.getByTestId('money-display-copy-exact');
+      expect(screen.getByLabelText('Copy exact amount')).toBeTruthy();
+      await fireEvent.press(copyButton);
+      await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
+      // The identical full confirmation text/announcement as native.
+      expect(screen.getByText(`Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`)).toBeTruthy();
+    } finally {
+      setString.mockRestore();
+      resetClipboardSecretRegistry();
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('on web, activation copies when formats match and toggles when they differ (Enter + Space)', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    resetClipboardSecretRegistry();
+    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    try {
+      // No toggle available (compact === exact): the figure's own
+      // activation is the copy — Enter via `onPress`, Space via the
+      // hand-wired key handler. The label says so; the hint RNW would
+      // drop is not set.
+      const { rerender } = await renderInTheme(<MoneyDisplay amount={12.4} />);
+      const figure = screen.getByLabelText('$12.40, copy exact amount');
+      expect(figure.props.accessibilityHint).toBeUndefined();
+      await fireEvent.press(figure);
+      await waitFor(() => expect(setString).toHaveBeenCalledWith('$12.40'));
+
+      setString.mockClear();
+      const spacePreventDefault = jest.fn();
+      await fireEvent(figure as never, 'onKeyDown', {
+        key: ' ',
+        repeat: false,
+        preventDefault: spacePreventDefault,
+      });
+      await waitFor(() => expect(setString).toHaveBeenCalledWith('$12.40'));
+      expect(spacePreventDefault).toHaveBeenCalledTimes(1);
+
+      // Formats differ: activation toggles, and Space must not copy.
+      await rerender(
+        <ThemeProvider>
+          <MoneyDisplay amount={1234.5} />
+        </ThemeProvider>
+      );
+      const togglingFigure = screen.getByLabelText('$1.23K');
+      setString.mockClear();
+      await fireEvent(togglingFigure as never, 'onKeyDown', {
+        key: ' ',
+        repeat: false,
+        preventDefault: jest.fn(),
+      });
+      expect(screen.getByLabelText('$1,234.50')).toBeTruthy();
+      expect(setString).not.toHaveBeenCalled();
+    } finally {
+      setString.mockRestore();
+      resetClipboardSecretRegistry();
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  /**
+   * The composite `Pressable`'s style callback for the pressable wrapping
+   * `host`: RNTL's tree is host-only, so walk the fiber chain above the
+   * host node (the same `unstable_fiber` fallback RNTL's own `fireEvent`
+   * uses to reach composite handlers) to the nearest `Pressable` fiber
+   * carrying a function style. Needed because RN's native `Pressable`
+   * passes only `{pressed}` to its style callback — `hovered`/`focused`
+   * are supplied by react-native-web at runtime, so the callback itself
+   * is the contract under test here.
+   */
+  function pressableStyleOf(host: unknown) {
+    type Fiber = {
+      type?: unknown;
+      memoizedProps?: Record<string, unknown>;
+      return?: Fiber | null;
+    };
+    let fiber = (host as { unstable_fiber?: Fiber }).unstable_fiber;
+    while (fiber) {
+      if (
+        typeof fiber.type === 'function' &&
+        (fiber.type as { name?: string }).name === 'Pressable' &&
+        typeof fiber.memoizedProps?.style === 'function'
+      ) {
+        return fiber.memoizedProps.style as (state: {
+          pressed: boolean;
+          hovered?: boolean;
+          focused?: boolean;
+        }) => unknown;
+      }
+      fiber = fiber.return ?? undefined;
+    }
+    return null;
+  }
+
+  it('takes the surfacePressed wash on hover as well as press, and neither at idle', async () => {
+    await renderInTheme(<MoneyDisplay amount={12.4} />);
+    const styleFn = pressableStyleOf(screen.getByLabelText('$12.40'));
+    expect(styleFn).not.toBeNull();
+    const flatFor = (state: { pressed: boolean; hovered?: boolean }) =>
+      (StyleSheet.flatten(styleFn!(state) as never) ?? {}) as Record<string, unknown>;
+
+    const hovered = flatFor({ pressed: false, hovered: true });
+    expect(hovered.backgroundColor).toBe(capturedTheme?.colors.surfacePressed);
+    expect(hovered.borderRadius).toBe(capturedTheme?.radius.sm);
+
+    const pressed = flatFor({ pressed: true, hovered: false });
+    expect(pressed.backgroundColor).toBe(capturedTheme?.colors.surfacePressed);
+
+    const idle = flatFor({ pressed: false, hovered: false });
+    expect(idle.backgroundColor).toBeUndefined();
+  });
+
+  it('never washes a non-inspectable (null) figure on hover or press', async () => {
+    await renderInTheme(<MoneyDisplay amount={null} />);
+    const styleFn = pressableStyleOf(screen.getByText('—'));
+    expect(styleFn).not.toBeNull();
+    const flat = (StyleSheet.flatten(styleFn!({ pressed: true, hovered: true }) as never) ??
+      {}) as Record<string, unknown>;
+    expect(flat.backgroundColor).toBeUndefined();
   });
 });

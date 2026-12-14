@@ -35,6 +35,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import ConnectScreen from '../connect';
 import { ApiError } from '../../lib/api/errors';
 import { clearCopiedSecretNow, rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
+import * as vault from '../../lib/storage/vault';
 import { useCredentialStore } from '../../state/credential';
 import {
   givenCredential,
@@ -46,6 +47,56 @@ import {
   waitFor,
 } from '../../testing/screen';
 import { ThemeProvider } from '../../theme/ThemeProvider';
+
+// Local expo-router mock (the keyDetail/android-suite pattern): the shared
+// stub in jest.setup.ts has no `useNavigation`, which left Connect's
+// beforeRemove back guard inert here — and with it any way to raise the
+// discard/busy sheets the returnFocus assertions below depend on. The
+// handler is captured on registration and re-invoked on dispatch, exactly
+// as real navigation re-enters it after Discard allows the removal once.
+type BeforeRemoveHandler = (event: {
+  preventDefault: () => void;
+  data: { action: unknown };
+}) => void;
+let mockBeforeRemoveHandler: BeforeRemoveHandler | null = null;
+const mockNavigation = {
+  addListener: jest.fn((_event: string, handler: BeforeRemoveHandler) => {
+    mockBeforeRemoveHandler = handler;
+    return () => {
+      if (mockBeforeRemoveHandler === handler) mockBeforeRemoveHandler = null;
+    };
+  }),
+  dispatch: jest.fn((action: unknown) => {
+    mockBeforeRemoveHandler?.({ preventDefault: jest.fn(), data: { action } });
+  }),
+};
+
+jest.mock('expo-router', () => {
+  const React = require('react');
+  const { getSearchParams } = require('../../testing/routerParams');
+  const { getIsFocused } = require('../../testing/routerFocus');
+  const router = {
+    push: jest.fn(),
+    back: jest.fn(),
+    replace: jest.fn(),
+    dismiss: jest.fn(),
+    canGoBack: jest.fn(() => true),
+  };
+  return {
+    router,
+    useRouter: () => router,
+    useLocalSearchParams: () => getSearchParams(),
+    useIsFocused: () => getIsFocused(),
+    useFocusEffect: (effect: () => void | (() => void)) => {
+      const focused = getIsFocused();
+      React.useEffect(() => (focused ? effect() : undefined), [effect, focused]);
+    },
+    useNavigation: () => mockNavigation,
+    Link: ({ children }: { children: unknown }) =>
+      React.createElement(React.Fragment, null, children),
+    Stack: { Screen: () => null },
+  };
+});
 
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
@@ -60,6 +111,20 @@ jest.mock('expo-clipboard', () => ({
 jest.mock('../../lib/storage/clipboardSecret', () => ({
   rememberCopiedSecret: jest.fn(),
   clearCopiedSecretNow: jest.fn(async () => true),
+}));
+
+// Connect imports the shared ref-counted capture guard from
+// `lib/screenCapture` (#10 — directly, not via the root layout, so this
+// suite no longer pulls in the layout's provider tree). The guard's
+// module graph still touches NetInfo-bound code at load, whose real
+// native state crashes this suite's environment, so — as in
+// rootLayout.test.tsx — mock it inertly: no events, connected on fetch.
+jest.mock('@react-native-community/netinfo', () => ({
+  __esModule: true,
+  default: {
+    addEventListener: jest.fn(() => () => undefined),
+    fetch: jest.fn(async () => ({ isConnected: true, isInternetReachable: true })),
+  },
 }));
 
 const clipboard = Clipboard as unknown as {
@@ -120,6 +185,9 @@ function flattenedColor(node: { props: { style?: unknown } }): string | undefine
 
 beforeEach(() => {
   resetApi();
+  mockBeforeRemoveHandler = null;
+  mockNavigation.addListener.mockClear();
+  mockNavigation.dispatch.mockClear();
   useCredentialStore.setState({ connect: REAL_CONNECT });
   setCanGoBack(true);
   clipboard.getStringAsync.mockClear();
@@ -218,6 +286,39 @@ describe('key-type rows', () => {
     expect(
       result.getByText(
         'OpenRouter decides the key type from the key you paste — selecting a row below only changes this guidance.'
+      )
+    ).toBeTruthy();
+  });
+
+  it('keeps the tier-decides caption with the WHICH KEY rows, not in the preamble (#1)', async () => {
+    // The caption describes rows not yet reached from the preamble; standing
+    // above the field it pushed Connect below the keyboard on small phones.
+    // It now precedes the rows it describes, below WHICH KEY DO YOU HAVE?.
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const tree = JSON.stringify(result.toJSON());
+    const captionAt = tree.indexOf('OpenRouter decides the key type');
+    expect(captionAt).toBeGreaterThan(tree.indexOf('WHICH KEY DO YOU HAVE?'));
+    expect(captionAt).toBeLessThan(tree.indexOf('Regular inference key'));
+    // And the preamble above the field is title + verdict only.
+    expect(tree.indexOf('Connect an OpenRouter account')).toBeLessThan(
+      tree.indexOf('An inference key for completions')
+    );
+    expect(tree.indexOf('An inference key for completions')).toBeLessThan(
+      tree.indexOf('PASTE A KEY')
+    );
+  });
+
+  it('names the deciding powers in the Why-this-matters detail for both tiers (#6)', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.press(result.getByLabelText('Why this matters'));
+    // Regular: the cannot side names the headline Management-only powers.
+    expect(result.getByText(/BYOK provider credentials, workspace budgets/)).toBeTruthy();
+    expect(result.getByText(/organization members or guardrails/)).toBeTruthy();
+
+    await fireEvent.press(result.getByTestId('key-tier-management'));
+    expect(
+      result.getByText(
+        /BYOK provider credentials, workspace budgets, organization members and guardrails/
       )
     ).toBeTruthy();
   });
@@ -474,7 +575,14 @@ describe('first-run layout and success announcement (items 37/38)', () => {
       // iOS moves focus; other platforms announce. Never both.
       const total = focusSpy.mock.calls.length + announceSpy.mock.calls.length;
       expect(total).toBe(1);
-      expect(result.queryAllByLabelText('Connected')).toHaveLength(0);
+      // No wrapper element carries a 'Connected — <tier>' label grouping the
+      // card: focus targets the inner heading node alone, so the chip,
+      // next-step line and storage copy stay reachable reader stops.
+      expect(result.queryAllByLabelText(/Connected —/)).toHaveLength(0);
+      expect(result.getByText('Connected').props.accessibilityRole).toBe('header');
+      expect(
+        result.getByText('The key is stored on this device only and is never shown in full again.')
+      ).toBeTruthy();
     } finally {
       focusSpy.mockRestore();
       announceSpy.mockRestore();
@@ -495,6 +603,30 @@ describe('first-run layout and success announcement (items 37/38)', () => {
     await fireEvent.changeText(field, VALID_KEY + 'x');
     expect(allow).not.toHaveBeenCalled();
   });
+
+  it('releases capture protection when unmounted during the async engage (#10)', async () => {
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    const allow = ScreenCapture.allowScreenCaptureAsync as jest.Mock;
+    let resolveEngage: () => void = () => {};
+    prevent.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveEngage = () => resolve();
+        })
+    );
+    allow.mockClear();
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+    await fireEvent.press(result.getByLabelText('Show'));
+    // Back out while the engage is still in flight: the hold must be
+    // released the moment it lands, not stranded app-wide.
+    await act(async () => {
+      result.unmount();
+    });
+    resolveEngage();
+    await waitFor(() => expect(allow).toHaveBeenCalled());
+    prevent.mockImplementation(async () => undefined);
+  });
 });
 
 describe('capture protection unavailable', () => {
@@ -513,7 +645,7 @@ describe('capture protection unavailable', () => {
 });
 
 describe('prominent pre-entry disclosure', () => {
-  const DESTINATION = 'sent only to openrouter.ai to verify it';
+  const DESTINATION = 'openrouter.ai to verify';
   it('states destination/storage above the field on a first run', async () => {
     const result = await renderScreen(<ConnectScreen />, { tier: null });
     const tree = JSON.stringify(result.toJSON());
@@ -533,16 +665,201 @@ describe('prominent pre-entry disclosure', () => {
     const result = await renderScreen(<ConnectScreen />, { tier: null });
     const tree = JSON.stringify(result.toJSON());
     expect(tree.indexOf('PASTE A KEY')).toBeLessThan(
-      tree.indexOf('can create and delete every key')
+      tree.indexOf('can create, edit and delete every key')
     );
-    expect(tree.indexOf('can create and delete every key')).toBeLessThan(tree.indexOf('sk-or-v1-'));
+    expect(tree.indexOf('can create, edit and delete every key')).toBeLessThan(
+      tree.indexOf('sk-or-v1-')
+    );
   });
 
   it('surfaces the Management consequence above the field once that row is tapped', async () => {
     const result = await renderScreen(<ConnectScreen />, { tier: null });
     await fireEvent.press(result.getByTestId('key-tier-management'));
     const tree = JSON.stringify(result.toJSON());
-    expect(tree.indexOf('can create and delete every key')).toBeLessThan(tree.indexOf('sk-or-v1-'));
+    expect(tree.indexOf('can create, edit and delete every key')).toBeLessThan(
+      tree.indexOf('sk-or-v1-')
+    );
+  });
+
+  it('renders the Management consequence exactly once (above the field, not under GET A KEY) (#4)', async () => {
+    setSearchParams({ intent: 'management' });
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const tree = JSON.stringify(result.toJSON());
+    expect(tree.split('can create, edit and delete every key')).toHaveLength(2);
+  });
+});
+
+describe('ephemeral-storage (web) wording', () => {
+  // `isEphemeralStorage()` is a module-level Platform fact in the vault
+  // (web has no SecureStore backend), so flipping `Platform.OS` after
+  // import cannot reach the branch — spy on the vault export the screen
+  // reads at render time instead, and restore it in `finally`.
+  it('discloses memory-only storage above the field, not device storage', async () => {
+    const spy = jest.spyOn(vault, 'isEphemeralStorage').mockReturnValue(true);
+    try {
+      const result = await renderScreen(<ConnectScreen />, { tier: null });
+      expect(
+        result.getByText(
+          'Only to openrouter.ai to verify; stored only in memory for this browsing session — any script on this origin could read it.'
+        )
+      ).toBeTruthy();
+      expect(result.queryByText('Only to openrouter.ai to verify; stored here.')).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('says memory-only storage on the success notice, not "on this device"', async () => {
+    const spy = jest.spyOn(vault, 'isEphemeralStorage').mockReturnValue(true);
+    try {
+      givenConnect('regular');
+      const result = await renderScreen(<ConnectScreen />, { tier: null });
+      await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+      await fireEvent.press(result.getByLabelText('Connect'));
+      await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
+      expect(
+        result.getByText(
+          'Stored only in memory for this browsing session — any script on this origin could read it. It is never shown in full again.'
+        )
+      ).toBeTruthy();
+      expect(
+        result.queryByText(
+          'The key is stored on this device only and is never shown in full again.'
+        )
+      ).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('sheet return focus', () => {
+  // Both back-guard sheets are raised by navigation (beforeRemove), never
+  // by a button press, so their `returnFocus` invoker is the screen's
+  // primary action — the Connect button both sheets were guarding. The
+  // assertions are effect-level (the Sheet.test.tsx pattern): raise the
+  // sheet through the captured beforeRemove handler, fire the Modal's
+  // onDismiss (the moment Sheet restores focus), and check the iOS focus
+  // move lands on the Connect-labelled button.
+  type TreeNode = {
+    props?: Record<string, unknown>;
+    children?: unknown[];
+  };
+  const walkTree = (node: unknown, visit: (node: TreeNode) => void): void => {
+    if (!node || typeof node !== 'object') return;
+    const current = node as TreeNode;
+    visit(current);
+    (Array.isArray(current.children) ? current.children : []).forEach((child) =>
+      walkTree(child, visit)
+    );
+  };
+  const fireModalDismissFor = (root: unknown, sheetTestID: string): void => {
+    const holder: { node: TreeNode | null } = { node: null };
+    walkTree(root, (node) => {
+      if (
+        !holder.node &&
+        node.props?.testID === sheetTestID &&
+        typeof node.props?.onDismiss === 'function' &&
+        'visible' in (node.props ?? {})
+      ) {
+        holder.node = node;
+      }
+    });
+    expect(holder.node).not.toBeNull();
+    (holder.node?.props?.onDismiss as (() => void) | undefined)?.();
+  };
+  const raiseBackGuardSheet = async (): Promise<void> => {
+    await waitFor(() => expect(mockBeforeRemoveHandler).not.toBeNull());
+    await act(async () => {
+      mockBeforeRemoveHandler?.({
+        preventDefault: jest.fn(),
+        data: { action: { type: 'GO_BACK' } },
+      });
+    });
+  };
+  const originalOS = Platform.OS;
+  const setPlatformOS = (os: string): void => {
+    Object.defineProperty(Platform, 'OS', { value: os, configurable: true });
+  };
+
+  afterEach(() => {
+    setPlatformOS(originalOS);
+  });
+
+  it('returns focus to Connect when the discard sheet dismisses', async () => {
+    setPlatformOS('ios');
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderScreen(<ConnectScreen />, { tier: null });
+      await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+      await raiseBackGuardSheet();
+      await waitFor(() => expect(result.getByText('Discard the pasted key?')).toBeTruthy());
+
+      focusSpy.mockClear();
+      await act(async () => {
+        fireModalDismissFor(result.root, 'connect-discard-sheet');
+      });
+      expect(focusSpy).toHaveBeenCalled();
+      const calls = focusSpy.mock.calls;
+      const target = calls[calls.length - 1]?.[0] as {
+        props?: { accessibilityLabel?: unknown };
+      } | null;
+      expect(target?.props?.accessibilityLabel).toBe('Connect');
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
+
+  it('returns focus to Connect when the busy sheet dismisses', async () => {
+    setPlatformOS('ios');
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => undefined);
+    let finishConnect: () => void = () => {};
+    try {
+      const pending = new Promise<void>((resolve) => {
+        finishConnect = () => {
+          useCredentialStore.setState({
+            status: 'connected',
+            profile: { label: 'sk-or-v1-test…test', tier: 'regular', userId: 'user_1' },
+            error: null,
+          });
+          resolve();
+        };
+      });
+      useCredentialStore.setState({
+        connect: jest.fn(() => pending) as unknown as (secret: string) => Promise<void>,
+      });
+      const result = await renderScreen(<ConnectScreen />, { tier: null });
+      await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+      await fireEvent.press(result.getByLabelText('Connect'));
+      await waitFor(() =>
+        expect(result.getByLabelText('Show').props.accessibilityState).toMatchObject({
+          disabled: true,
+        })
+      );
+      await raiseBackGuardSheet();
+      await waitFor(() => expect(result.getByText('Still connecting…')).toBeTruthy());
+
+      focusSpy.mockClear();
+      await act(async () => {
+        fireModalDismissFor(result.root, 'connect-busy-sheet');
+      });
+      expect(focusSpy).toHaveBeenCalled();
+      const calls = focusSpy.mock.calls;
+      const target = calls[calls.length - 1]?.[0] as {
+        props?: { accessibilityLabel?: unknown };
+      } | null;
+      expect(target?.props?.accessibilityLabel).toBe('Connect');
+
+      finishConnect();
+      await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
+    } finally {
+      finishConnect();
+      focusSpy.mockRestore();
+    }
   });
 });
 
@@ -844,6 +1161,44 @@ describe('rejection path — a typo costs only a retry', () => {
     expect(
       second.queryByText('The copied key could not be cleared from the clipboard.')
     ).toBeNull();
+  });
+
+  it('offers no Try again for a seeded retryable error while the field is empty (#11)', async () => {
+    // An unconditional retry would fire onConnect with an empty secret and
+    // replace the seeded explanation with 'Paste a key first.'.
+    const seededError = new ApiError({
+      kind: 'unknown',
+      message: 'The copied key could not be cleared from the clipboard.',
+      retryable: true,
+    });
+    useCredentialStore.setState({
+      status: 'disconnected',
+      profile: null,
+      hydrated: true,
+      epoch: 1,
+      error: seededError,
+      connect: REAL_CONNECT,
+    });
+    const result = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>
+            <ConnectScreen />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>
+    );
+
+    expect(
+      result.getByText('The copied key could not be cleared from the clipboard.')
+    ).toBeTruthy();
+    expect(result.queryByLabelText('Try again')).toBeNull();
+    expect(result.queryByText('Paste a key first.')).toBeNull();
   });
 
   it('an empty clipboard read leaves typed contents untouched', async () => {

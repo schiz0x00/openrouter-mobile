@@ -69,7 +69,18 @@ export interface ThemeColors {
   onAccent: string;
   /** Very low-alpha accent wash for selected rows and chips. */
   accentSubtle: string;
-  /** Slightly stronger accent wash. */
+  /**
+   * Slightly stronger accent wash. **Intentional trap, kept with no
+   * production reader:** `accent` text on `accentMuted` measures 4.24:1 in
+   * light — under the 4.5:1 floor for text — so this token exists in the
+   * palette only as the named value `tokens.test.ts` pins *below* that
+   * floor, recording the measured failure so a future palette tweak argues
+   * with a number instead of silently reusing it as a text ground or a
+   * selected/pressed wash. Selection and pressed washes use
+   * `selectedSubtle` (pinned at >= 4.5:1 under `accent`), never this. Its
+   * value is duplicated by `tabIndicatorActive`, which carries the same fill
+   * under the tab bar's own name.
+   */
   accentMuted: string;
   /**
    * Fill for a selected control (a selected segmented option, a selected row).
@@ -119,12 +130,6 @@ export interface ThemeColors {
  * zero line.
  */
 export interface ChartColors {
-  /**
-   * The inset well a chart is drawn into. Deliberately **one step off the
-   * card**, so a chart reads as a well rather than a rectangle painted on a
-   * card.
-   */
-  surface: string;
   /** The page plane behind the chart. */
   plane: string;
   /** Horizontal gridlines. */
@@ -132,7 +137,7 @@ export interface ChartColors {
   /**
    * The zero line / the plot's bottom edge. One step stronger than a gridline —
    * and, unlike a gridline, held to the 3:1 non-text floor against every ground
-   * a chart can sit on (`plane`, `colors.surface`, `chart.surface`), because it
+   * a chart can sit on (`plane`, `colors.surface`), because it
    * is the rule every other value is judged against. Still below `axisLabel`
    * ink, so the hierarchy gridline < baseline < axis < data survives. The
    * donut's unfilled track reuses this ink for the same reason.
@@ -249,10 +254,8 @@ export const Motion = {
   duration: {
     fast: 120,
     base: 200,
-    slow: 320,
   },
   easing: {
-    standard: [0.2, 0, 0, 1],
     easeOut: [0.16, 1, 0.3, 1],
     easeInOut: [0.42, 0, 0.58, 1],
   },
@@ -535,13 +538,14 @@ const lightColors: ThemeColors = {
  *
  * `plane` is the page ground the chart sits on — the same value as
  * `colors.background` in both themes, duplicated here so a chart never reaches
- * across into the UI palette for it. `surface` is the one value with no current
- * reader: it is the inset well a screen paints *around* a chart, and shipping a
- * chart without a well painted is a layout decision, not a token decision.
+ * across into the UI palette for it. There is deliberately no inset-well
+ * token for charts: it had no reader, and a well painted around a
+ * chart is a layout decision a screen makes with the UI surfaces, not a
+ * second chart ground to pin contrast against.
  *
  * The baseline is the one deliberate exception to the quiet chart furniture:
- * it alone is pinned at >= 3:1 against `plane`, `colors.surface` and
- * `chart.surface` (see `tokens.test.ts`), because on the low-end target in
+ * it alone is pinned at >= 3:1 against `plane` and `colors.surface`
+ * (see `tokens.test.ts`), because on the low-end target in
  * sunlight a 1.4–1.6:1 zero line is effectively invisible — and it is the
  * floor every bar is judged against. The gridline deliberately stays quiet:
  * each one is labelled, and four 3:1 ruled lines would compete with the data
@@ -549,10 +553,9 @@ const lightColors: ThemeColors = {
  * grounds, so gridline < baseline < axis < data survives.
  */
 const darkChart: ChartColors = {
-  surface: '#0B1114',
   plane: '#03080A',
   gridline: '#162126',
-  // 3.78:1 on `plane`, 3.67:1 on `colors.surface`, 3.57:1 on `chart.surface`
+  // 3.78:1 on `plane`, 3.67:1 on `colors.surface`
   // (was #2A363C: 1.62:1 on `plane`).
   baseline: '#5C6E75',
   axisLabel: '#788186',
@@ -561,10 +564,9 @@ const darkChart: ChartColors = {
 };
 
 const lightChart: ChartColors = {
-  surface: '#FFFFFF',
   plane: '#FCFCFE',
   gridline: '#ECECEF',
-  // 3.17:1 on `plane`, 3.25:1 on `chart.surface`/`colors.surface` (white)
+  // 3.17:1 on `plane`, 3.25:1 on `colors.surface` (white)
   // (was #D4D4D8: 1.44:1 on `plane`).
   baseline: '#8E8E96',
   axisLabel: '#6B7280',
@@ -574,7 +576,7 @@ const lightChart: ChartColors = {
 
 /**
  * Elevation levels. Light does the separation with shadow — the old palette
- * had `surface === surfaceElevated === chart.surface === #FFFFFF` on a
+ * had `surface === surfaceElevated === #FFFFFF` on a
  * `#FCFCFE` ground (1.02:1), so a card or sheet was only ever a hairline.
  * Dark is all zeros on purpose: a shadow on `#03080A` separates nothing, and
  * faking it would only cost a compositing layer on the low-end target. Dark

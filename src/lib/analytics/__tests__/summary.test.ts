@@ -12,13 +12,12 @@
  */
 
 import {
-  projectDailySpend,
   summarizeActivity,
   summarizeBalance,
   summarizeKeyHeadroom,
   summarizeKeyUsage,
-  summarizeLatency,
   summarizeRows,
+  validCalendarDay,
 } from '../summary';
 
 describe('summarizeKeyUsage: the cap meter measures the reset window', () => {
@@ -264,7 +263,10 @@ describe('spendFree / hasActivity / spendIsZero', () => {
     const summary = summarizeRows([]);
     expect(summary.spendFree).toBe(false);
     expect(summary.hasActivity).toBe(false);
-    expect(summary.spendIsZero).toBe(true);
+    // No spend column was reported at all: zero spend is unavailable,
+    // not a measured $0 (the absent column folds to `totalCost === 0`).
+    expect(summary.spendIsZero).toBe(false);
+    expect(summary.hasSpend).toBe(false);
   });
 
   it('does not call paying activity free', () => {
@@ -279,12 +281,22 @@ describe('spendFree / hasActivity / spendIsZero', () => {
     expect(summary.hasActivity).toBe(true);
     expect(summary.isEmpty).toBe(false);
     expect(summary.spendFree).toBe(false);
-    expect(summary.spendIsZero).toBe(true);
+    // No spend column reported: not a measured zero spend either.
+    expect(summary.spendIsZero).toBe(false);
+    expect(summary.hasSpend).toBe(false);
+    expect(summary.spendReported).toBe(false);
   });
 
   it('names free activity in the activity rollup too', () => {
     const summary = summarizeActivity([
-      { date: '2026-09-27', usage: 0, requests: 12, prompt_tokens: 100, completion_tokens: 50 },
+      {
+        date: '2026-09-27',
+        usage: 0,
+        byok_usage_inference: 0,
+        requests: 12,
+        prompt_tokens: 100,
+        completion_tokens: 50,
+      },
     ] as never[]);
     expect(summary.spendFree).toBe(true);
     expect(summary.hasActivity).toBe(true);
@@ -292,6 +304,52 @@ describe('spendFree / hasActivity / spendIsZero', () => {
     // The rollup's ranked rows carry the share shim too.
     expect(summary.topModels[0]?.hasShare).toBe(false);
     expect(summary.topModels[0]?.share).toBe(0);
+  });
+
+  it('does not call BYOK-only activity free (credit $0 beside BYOK spend)', () => {
+    // Every row reported credit usage of exactly 0, but BYOK inference was
+    // spent: the net credit total is still 0, yet the requests were not
+    // free. The old `totalCost === 0` gate read this window as free spend.
+    const summary = summarizeActivity([
+      { date: '2026-09-27', usage: 0, byok_usage_inference: 4.5, requests: 12 },
+    ] as never[]);
+    expect(summary.totalCost).toBe(0);
+    expect(summary.byokCost).toBe(4.5);
+    expect(summary.spendFree).toBe(false);
+    expect(summary.hasActivity).toBe(true);
+  });
+
+  it('does not call a +5/−5 refund offset free activity', () => {
+    // Spend and a refund net to exactly 0, but real money moved: the window
+    // is measured zero-*net*, not free. `spendIsZero` keeps its net meaning;
+    // only the per-row `spendFree` gate refuses the "all free" claim.
+    const summary = summarizeActivity([
+      { date: '2026-09-27', usage: 5, byok_usage_inference: 0, requests: 3 },
+      { date: '2026-09-27', usage: -5, byok_usage_inference: 0, requests: 2 },
+    ] as never[]);
+    expect(summary.totalCost).toBe(0);
+    expect(summary.spendIsZero).toBe(true);
+    expect(summary.spendFree).toBe(false);
+    expect(summary.hasActivity).toBe(true);
+  });
+
+  it('does not call activity with unreported usage free', () => {
+    // No row reported `usage` at all: unreported spend is unavailable, not
+    // a measured free request — the absent column folds to `totalCost 0`.
+    const unreported = summarizeActivity([
+      { date: '2026-09-27', usage: null, byok_usage_inference: 0, requests: 12 },
+    ] as never[]);
+    expect(unreported.requests).toBe(12);
+    expect(unreported.spendFree).toBe(false);
+    expect(unreported.spendIsZero).toBe(false);
+
+    // Mixed: one measured-zero row beside one unreported row is still not
+    // *every* request measured free.
+    const mixed = summarizeActivity([
+      { date: '2026-09-27', usage: 0, byok_usage_inference: 0, requests: 5 },
+      { date: '2026-09-27', usage: null, byok_usage_inference: 0, requests: 5 },
+    ] as never[]);
+    expect(mixed.spendFree).toBe(false);
   });
 
   it('counts a token-only activity rollup as activity, not empty', () => {
@@ -349,8 +407,20 @@ describe('reasoningShare: unreported is unavailable, not 0%', () => {
 describe('summarizeKeyUsage over a missing response', () => {
   it('returns the same shape as an empty key object', () => {
     expect(summarizeKeyUsage(null)).toEqual(summarizeKeyUsage(undefined));
-    expect(summarizeKeyUsage(null).usage).toBe(0);
+    // Unreported lifetime usage is unavailable (null), never a coerced $0.00
+    // hero — the downstream MoneyDisplay/formatMoney dash a null.
+    expect(summarizeKeyUsage(null).usage).toBeNull();
+    expect(summarizeKeyUsage(null).byokUsage).toBeNull();
     expect(summarizeKeyUsage(null).limitUsed).toBeNull();
+    expect(summarizeKeyUsage(null).windowedSpend).toBeNull();
+  });
+
+  it('keeps a reported zero lifetime usage as a measured zero', () => {
+    const summary = summarizeKeyUsage({ usage: 0, byok_usage: 0, limit: 10 });
+    expect(summary.usage).toBe(0);
+    expect(summary.byokUsage).toBe(0);
+    expect(summary.windowedSpend).toBe(0);
+    expect(summary.limitUsed).toBe(0);
   });
 });
 
@@ -362,6 +432,7 @@ describe('summarizeActivity zero-spend ranking (item 6)', () => {
         model: 'a/model',
         provider_name: 'P1',
         usage: 0,
+        byok_usage_inference: 0,
         requests: 10,
         prompt_tokens: 100,
         completion_tokens: 50,
@@ -371,6 +442,7 @@ describe('summarizeActivity zero-spend ranking (item 6)', () => {
         model: 'b/model',
         provider_name: 'P2',
         usage: 0,
+        byok_usage_inference: 0,
         requests: 99,
         prompt_tokens: 10,
         completion_tokens: 10,
@@ -380,6 +452,7 @@ describe('summarizeActivity zero-spend ranking (item 6)', () => {
         model: 'c/model',
         provider_name: 'P1',
         usage: 0,
+        byok_usage_inference: 0,
         requests: 5,
         prompt_tokens: 1000,
         completion_tokens: 0,
@@ -414,9 +487,16 @@ describe('summarizeActivity active days and distinct counts', () => {
     ] as never[]);
     expect(summary.distinctModels).toBe(1);
     expect(summary.distinctProviders).toBe(1);
-    // The sentinel rows still contribute to totals and rankings.
+    // The sentinel rows still contribute to totals and rankings — missing,
+    // blank and whitespace-only names are ONE 'unknown' group ($2 + $3),
+    // not a blank bar of its own beside it.
     expect(summary.totalCost).toBe(6);
-    expect(summary.topModels.find((m) => m.key === 'unknown')?.value).toBe(2);
+    const unknownModel = summary.topModels.find((m) => m.key === 'unknown');
+    expect(unknownModel?.value).toBe(5);
+    expect(unknownModel?.label).toBe('Model not reported');
+    expect(summary.topProviders.find((p) => p.key === 'unknown')?.label).toBe(
+      'Provider not reported'
+    );
   });
 
   it('reports zero distinct models/providers when every row lacks them', () => {
@@ -445,20 +525,32 @@ describe('windowedSpend: the cap caption numerator', () => {
   it('falls back to usage only when no remaining figure was reported', () => {
     expect(summarizeKeyUsage({ usage: 7, limit: 10 }).windowedSpend).toBe(7);
   });
-});
-
-describe('retained helpers: projectDailySpend / summarizeLatency', () => {
-  it('projects only after 3h elapsed and never below zero input', () => {
-    expect(projectDailySpend(10, new Date('2026-01-01T02:00:00Z'))).toBeNull();
-    expect(projectDailySpend(12, new Date('2026-01-01T12:00:00Z'))).toBe(24);
-    expect(projectDailySpend(0, new Date('2026-01-01T12:00:00Z'))).toBe(0);
+  it('clamps a negative limit_remaining (in-flight overshoot) at the cap', () => {
+    // `limit - (-5) = 15` against a $10 cap must not caption "$15.00 of
+    // $10.00" beside a full meter; the numerator clamps like `limitUsed`.
+    const s = summarizeKeyUsage({ usage: 3, limit: 10, limit_remaining: -5 });
+    expect(s.windowedSpend).toBe(10);
+    expect(s.limitUsed).toBe(1);
   });
-  it('summarizes latency percentiles and ignores non-finite/negative samples', () => {
-    const s = summarizeLatency([100, 200, 300, Number.NaN, -5]);
-    expect(s.p50).toBe(200);
-    expect(s.p95).toBe(300);
-    expect(s.mean).toBe(200);
-    expect(summarizeLatency([]).p50).toBeNull();
+  it('clamps the lifetime-usage fallback at the cap too', () => {
+    const s = summarizeKeyUsage({ usage: 25, limit: 10 });
+    expect(s.windowedSpend).toBe(10);
+    expect(s.limitUsed).toBe(1);
+  });
+  it('stays null for a capped key with neither remaining nor usage reported', () => {
+    // The both-null shape: unknown consumption is unavailable, not a
+    // measured "$0.00 / 0% of cap" (and not the coerced former usage of 0).
+    for (const input of [
+      { usage: null, byok_usage: null, limit: 10, limit_remaining: null },
+      { limit: 10 },
+    ]) {
+      const s = summarizeKeyUsage(input);
+      expect(s.usage).toBeNull();
+      expect(s.windowedSpend).toBeNull();
+      expect(s.spentInWindow).toBeNull();
+      expect(s.limitUsed).toBeNull();
+      expect(s.isUncapped).toBe(false);
+    }
   });
 });
 
@@ -485,5 +577,195 @@ describe('negative (refund) values in ranked shares', () => {
     expect(s.topModels.find((m) => m.key === 'a')?.share).toBe(1);
     expect(s.topModels.find((m) => m.key === 'a')?.hasShare).toBe(true);
     expect(s.totalCost).toBe(-50);
+  });
+});
+
+describe('unreported spend/tokens are unavailable, not measured zeros', () => {
+  it('does not read an absent spend column as $0.00-per-request/free', () => {
+    // Requests and prompt tokens only: the meta-omitted-spend shape. The
+    // folded `totalCost` stays 0 for summing, but every derived verdict
+    // that would assert it measured must stay unavailable.
+    const s = summarizeRows([{ request_count: 5, tokens_prompt: 10 }]);
+    expect(s.totalCost).toBe(0);
+    expect(s.hasSpend).toBe(false);
+    expect(s.spendReported).toBe(false);
+    expect(s.costPerRequest).toBeNull();
+    expect(s.spendFree).toBe(false);
+    expect(s.spendIsZero).toBe(false);
+    // Prompt-only is half-reported: not a token total either.
+    expect(s.hasTokens).toBe(false);
+    expect(s.tokensReported).toBe(false);
+    expect(s.tokensPerRequest).toBeNull();
+  });
+
+  it('reports tokens once BOTH sides were reported, still without spend', () => {
+    const s = summarizeRows([{ request_count: 5, tokens_prompt: 10, tokens_completion: 5 }]);
+    expect(s.hasTokens).toBe(true);
+    expect(s.tokensPerRequest).toBe(3);
+    expect(s.hasSpend).toBe(false);
+    expect(s.costPerRequest).toBeNull();
+    expect(s.spendFree).toBe(false);
+  });
+
+  it('keeps a reported zero spend measured: $0.00 per request, free', () => {
+    const s = summarizeRows([
+      { total_usage: 0, request_count: 4, tokens_prompt: 10, tokens_completion: 10 },
+    ]);
+    expect(s.hasSpend).toBe(true);
+    expect(s.costPerRequest).toBe(0);
+    expect(s.spendFree).toBe(true);
+    expect(s.spendIsZero).toBe(true);
+    expect(s.tokensPerRequest).toBe(5);
+  });
+
+  it('mirrors the presence rule in the activity rollup', () => {
+    const unreported = summarizeActivity([
+      { date: '2026-09-27', requests: 5, prompt_tokens: 10 },
+    ] as never[]);
+    expect(unreported.hasSpend).toBe(false);
+    expect(unreported.costPerRequest).toBeNull();
+    expect(unreported.spendFree).toBe(false);
+    expect(unreported.spendIsZero).toBe(false);
+    expect(unreported.hasTokens).toBe(false);
+    expect(unreported.tokensPerRequest).toBeNull();
+
+    const reportedZero = summarizeActivity([
+      {
+        date: '2026-09-27',
+        usage: 0,
+        byok_usage_inference: 0,
+        requests: 2,
+        prompt_tokens: 10,
+        completion_tokens: 10,
+      },
+    ] as never[]);
+    expect(reportedZero.hasSpend).toBe(true);
+    expect(reportedZero.spendFree).toBe(true);
+    expect(reportedZero.costPerRequest).toBe(0);
+    expect(reportedZero.hasTokens).toBe(true);
+    expect(reportedZero.tokensPerRequest).toBe(10);
+  });
+});
+
+describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel', () => {
+  it('merges padded and unpadded spellings of one model/provider', () => {
+    const s = summarizeActivity([
+      { date: '2026-09-27', model: ' a/model ', provider_name: ' P1 ', usage: 2, requests: 1 },
+      { date: '2026-09-27', model: 'a/model', provider_name: 'P1', usage: 1, requests: 1 },
+    ] as never[]);
+    expect(s.distinctModels).toBe(1);
+    expect(s.distinctProviders).toBe(1);
+    expect(s.topModels).toHaveLength(1);
+    expect(s.topModels[0]?.key).toBe('a/model');
+    expect(s.topModels[0]?.value).toBe(3);
+  });
+
+  it('strips bidi/controls and caps an unbounded model string at 256cp', () => {
+    const hostile = 'openai/‮gpt\u0007\u0085-5';
+    const long = 'a'.repeat(300);
+    const s = summarizeActivity([
+      { date: '2026-09-27', model: hostile, provider_name: 'P1', usage: 2, requests: 1 },
+      { date: '2026-09-27', model: long, provider_name: 'P1', usage: 1, requests: 1 },
+    ] as never[]);
+    const keys = s.topModels.map((m) => m.key);
+    expect(keys).toContain('openai/gpt-5');
+    expect(keys[1]).toHaveLength(256);
+    for (const item of s.topModels) {
+      expect(item.key).not.toMatch(/[\u0000-\u001F\u007F-\u009F‪-‮]/);
+      expect(item.label).not.toMatch(/[\u0000-\u001F\u007F-\u009F‪-‮]/);
+    }
+  });
+
+  it('strips the full prose invisible set rows.ts strips, not only bidi/C0-C1', () => {
+    // `summary`'s CONTROL_RE must match `readString`'s prose set: ZWSP,
+    // WORD JOINER + invisible operators, SOFT HYPHEN, ALM, MONGOLIAN VOWEL
+    // SEPARATOR, combining enclosing marks and the Unicode tags all vanish,
+    // so a name carrying only spoofers groups with its clean spelling.
+    const spoofed = 'openai/​gpt­-5⁠⁡؜᠎⃐\u{E0067}';
+    const s = summarizeActivity([
+      { date: '2026-09-27', model: spoofed, provider_name: 'P1', usage: 2, requests: 1 },
+      { date: '2026-09-27', model: 'openai/gpt-5', provider_name: 'P1', usage: 1, requests: 1 },
+    ] as never[]);
+    expect(s.distinctModels).toBe(1);
+    expect(s.topModels).toHaveLength(1);
+    expect(s.topModels[0]?.key).toBe('openai/gpt-5');
+    expect(s.topModels[0]?.value).toBe(3);
+  });
+
+  it('labels the sentinel as not-reported instead of a named entity', () => {
+    const s = summarizeActivity([{ usage: 1, requests: 1 } as never]);
+    expect(s.topModels[0]?.key).toBe('unknown');
+    expect(s.topModels[0]?.label).toBe('Model not reported');
+    expect(s.topProviders[0]?.key).toBe('unknown');
+    expect(s.topProviders[0]?.label).toBe('Provider not reported');
+  });
+
+  it('renames a real __other__ group that collides with the folded tail', () => {
+    const rows = [
+      { date: '2026-09-27', model: '__other__', provider_name: 'P1', usage: 100, requests: 1 },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        date: '2026-09-27',
+        model: `m/${i}`,
+        provider_name: 'P1',
+        usage: 90 - i,
+        requests: 1,
+      })),
+    ];
+    const s = summarizeActivity(rows as never[]);
+    const keys = s.topModels.map((m) => m.key);
+    // Exactly one folded tail keeps the sentinel key; the real group moved.
+    expect(keys.filter((k) => k === '__other__')).toHaveLength(1);
+    expect(keys).toContain('__other__#name');
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(s.topModels.find((m) => m.key === '__other__#name')?.value).toBe(100);
+  });
+
+  it('names the folded tail like every other fold: "Other · N more"', () => {
+    const rows = Array.from({ length: 10 }, (_, i) => ({
+      date: '2026-09-27',
+      model: `m/${i}`,
+      provider_name: 'P1',
+      usage: 10 - i,
+      requests: 1,
+    }));
+    const s = summarizeActivity(rows as never[]);
+    const tail = s.topModels.find((m) => m.key === '__other__');
+    // Top 8 kept, the two smallest folded under the shared fold name (the
+    // same one `collapseRanked` and the donut carry) — never a bare "2 more".
+    expect(tail?.label).toBe('Other · 2 more');
+    expect(tail?.value).toBe(3);
+  });
+
+  it('counts only strict calendar days as active days', () => {
+    const s = summarizeActivity([
+      { date: '2026-09-28', usage: 1, requests: 1 },
+      { date: '2026-09-28T12:00:00.000Z', usage: 1, requests: 1 },
+      { date: '2026-09-28garbage', usage: 1, requests: 1 },
+      { date: '2026-02-30', usage: 1, requests: 1 },
+      { date: '2026-09-29T00:00:00.000Z', usage: 1, requests: 1 },
+      { date: 'unknown', usage: 1, requests: 1 },
+    ] as never[]);
+    // 28th (bare + ISO spellings of the same day) and 29th only.
+    expect(s.activeDays).toBe(2);
+  });
+});
+
+describe('validCalendarDay: strict calendar round-trip', () => {
+  it('accepts real days bare or as ISO timestamps, padded or not', () => {
+    expect(validCalendarDay('2026-09-28')).toBe('2026-09-28');
+    expect(validCalendarDay(' 2026-09-28 ')).toBe('2026-09-28');
+    expect(validCalendarDay('2026-09-28T00:00:00.000Z')).toBe('2026-09-28');
+    expect(validCalendarDay('2024-02-29')).toBe('2024-02-29');
+  });
+
+  it('rejects impossible, suffixed and shapeless dates', () => {
+    expect(validCalendarDay('2026-02-29')).toBeNull(); // 2026 is not a leap year
+    expect(validCalendarDay('2026-02-30')).toBeNull();
+    expect(validCalendarDay('2026-09-28garbage')).toBeNull();
+    expect(validCalendarDay('2026-9-28')).toBeNull();
+    expect(validCalendarDay('unknown')).toBeNull();
+    expect(validCalendarDay('')).toBeNull();
+    expect(validCalendarDay(null)).toBeNull();
+    expect(validCalendarDay(undefined)).toBeNull();
   });
 });

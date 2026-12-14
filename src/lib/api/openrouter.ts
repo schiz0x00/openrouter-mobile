@@ -240,9 +240,25 @@ export async function fetchActivity(
  * `offset`, `limit` and `output_modalities` and therefore can never back a
  * search UI.
  */
+/**
+ * Deadline for the two large-payload reads (`fetchModels`, `fetchGenerationContent`),
+ * triple the default per-attempt timeout. The catalog is ~1MB: at 300kbps it
+ * needs ~27s of body transfer, past the 20s default on every attempt, and a
+ * timeout is never auto-retried — so on a slow link the models tab could never
+ * load at all, however many times the user retried. 60s still bounds a genuine
+ * hang; it just stops the deadline, rather than the connection, deciding.
+ */
+const LARGE_PAYLOAD_TIMEOUT_MS = 60_000;
+
 export async function fetchModels(signal?: AbortSignal): Promise<Model[]> {
   const res = await requestTyped(
-    { path: '/models', auth: false, query: { output_modalities: 'all' }, signal },
+    {
+      path: '/models',
+      auth: false,
+      query: { output_modalities: 'all' },
+      signal,
+      timeoutMs: LARGE_PAYLOAD_TIMEOUT_MS,
+    },
     modelListSchema
   );
   return res.data;
@@ -290,7 +306,8 @@ export async function fetchModelEndpoints(
  * Whether a model id (or a provider routing tag, which has the same
  * `author/slug`-plus-dots shape) is safe to fetch with, echo, copy, and build
  * URLs from: a bounded plain identifier — never whitespace/control/BiDi/
- * backslash/`%`/`#`/`?`, and no empty or dot segments. This is the one shared
+ * zero-width or other format characters, backslash/`%`/`#`/`?`, and no empty
+ * or dot segments. This is the one shared
  * validity check: `encodeModelId` (hence `fetchModel`/`fetchModelEndpoints`)
  * enforces it before any request is built, and the model screen's decode and
  * provider-tag sanitising, plus `modelPageUrl` in `capabilities.ts`, are
@@ -300,7 +317,11 @@ export async function fetchModelEndpoints(
  */
 export function isSafeIdentifier(value: string): boolean {
   if (!value || value.length > 256) return false;
-  if (/[\s\u0000-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\\%#?]/.test(value))
+  // U+200B\u2013U+200F (zero-width space/joiners + LRM/RLM) and U+2060\u2013U+206F
+  // (word joiner + deprecated format chars) are contiguous ranges: a set
+  // naming only the BiDi members (200E/200F, 2066\u20132069) let invisible
+  // format characters ride through every surface that shares this check.
+  if (/[\s\u0000-\u001F\u007F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\\%#?]/.test(value))
     return false;
   return value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
 }
@@ -345,7 +366,10 @@ export async function fetchGenerationContent(
   signal?: AbortSignal
 ): Promise<GenerationContent> {
   const res = await requestTyped(
-    { path: '/generation/content', query: { id }, signal },
+    // Large stored payloads get the same extended deadline as the catalog
+    // (see `LARGE_PAYLOAD_TIMEOUT_MS`): a slow link must not make a big
+    // generation's content unreadable on every retry.
+    { path: '/generation/content', query: { id }, signal, timeoutMs: LARGE_PAYLOAD_TIMEOUT_MS },
     generationContentSchema
   );
   return res.data;
@@ -409,8 +433,9 @@ export async function fetchAllApiKeys(signal?: AbortSignal): Promise<ApiKey[]> {
       data: await fetchApiKeys({ offset, includeDisabled: true }, signal),
       totalCount: null,
     }),
-    noProgressMessage: 'The key list did not page consistently, so every key could not be read.',
-    overflowMessage: 'The key list has more entries than one read can page through.',
+    noProgressMessage: 'Every key could not be read, so the full list is unavailable.',
+    overflowMessage:
+      'There are more keys than can be read at once, so the full list is unavailable.',
   });
   return res.data;
 }
@@ -913,9 +938,9 @@ export async function fetchAllOrganizationMembers(
       row.id ??
       `__noid_${indexInPage}:${(row.email ?? '').toLowerCase()}|${row.first_name ?? ''}|${row.last_name ?? ''}|${row.role ?? ''}`,
     fetchPage: (offset) => fetchOrganizationMembers({ offset, limit: 100 }, signal),
-    noProgressMessage:
-      'The member list did not page consistently, so the full roster is unavailable.',
-    overflowMessage: 'The member list has more entries than one read can page through.',
+    noProgressMessage: 'Every member could not be read, so the full roster is unavailable.',
+    overflowMessage:
+      'There are more members than can be read at once, so the full roster is unavailable.',
   });
 }
 
@@ -944,7 +969,7 @@ export async function fetchByokCredentials(
     },
     byokCredentialListSchema
   );
-  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
+  return { data: res.data, totalCount: sanitizeTotalCount(res.total_count) };
 }
 
 export interface CreateByokInput {
@@ -1066,7 +1091,7 @@ export async function fetchWorkspaces(
     { path: '/workspaces', query: { offset: query.offset, limit: query.limit }, signal: sig },
     workspaceListSchema
   );
-  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
+  return { data: res.data, totalCount: sanitizeTotalCount(res.total_count) };
 }
 
 /**
@@ -1158,7 +1183,7 @@ export async function deleteWorkspaceBudget(
     throw new ApiError({
       kind: 'bad_request',
       message: 'OpenRouter did not confirm that the budget was removed.',
-      remedy: 'Try again. If it persists, edit the workspace at openrouter.ai.',
+      remedy: 'Try again. If it persists, edit the workspace at openrouter.ai/workspaces.',
     });
   }
 }
@@ -1189,7 +1214,7 @@ export async function fetchGuardrails(
     },
     guardrailListSchema
   );
-  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
+  return { data: res.data, totalCount: sanitizeTotalCount(res.total_count) };
 }
 
 /** `GET /api/v1/guardrails/{id}` — **Management key required.** */
@@ -1329,7 +1354,9 @@ export async function deleteGuardrail(id: string, signal?: AbortSignal): Promise
     throw new ApiError({
       kind: 'bad_request',
       message: 'OpenRouter did not confirm that the guardrail was deleted.',
-      remedy: 'Try again. If it persists, delete it at openrouter.ai.',
+      // No web path is named: none is verified for guardrail deletion, and a
+      // bare-domain remedy strands the user on the homepage re-navigating.
+      remedy: 'Try again. If it persists, contact OpenRouter support for help removing it.',
     });
   }
 }
@@ -1364,9 +1391,9 @@ async function collectAssignmentPages<T>(
     identityOf: (row) => identityOf(row),
     fetchPage,
     noProgressMessage:
-      'The assignment list did not page consistently, so its counts are unavailable.',
+      'Every guardrail assignment could not be read, so assignment counts are unavailable.',
     overflowMessage:
-      'The assignment list has more entries than one read can page through, so its counts are unavailable.',
+      'There are more guardrail assignments than can be read at once, so assignment counts are unavailable.',
   });
 }
 

@@ -50,7 +50,7 @@ installation IDs), which this app never touches.
 | Lab logos load from `openrouter.ai` only (device-side): hosted icons at `/images/icons/…`, favicons and provider logo/favicon URLs through `https://openrouter.ai/api/frontend/v1/image-proxy`, which retrieves them upstream from Google's `t0.gstatic.com/faviconV2` or proxies the public source directly — in every case using only a lab's public logo/favicon URL (https only) | `src/lib/catalog/vendorLogos.ts` + `src/components/VendorLogo.tsx` (`expo-image`, `User-Agent: OpenRouterMobile/1.0`, no `Authorization` header). No API key or account data is sent on a logo request, and the logo/favicon URL is public catalog data, not user data — so logos add **no** data type to this form |
 | Release merged-manifest permissions are `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT` and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` | `android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml` (re-verified 2026-12-13). All normal/install-time; none prompts at runtime. `USE_BIOMETRIC`/`USE_FINGERPRINT` are declared by merged libraries — the app never invokes a biometric prompt. `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES`, `WRITE_EXTERNAL_STORAGE` are blocked in `app.json` and absent from the release merged manifest |
 | Only credential-free public data is persisted to disk: the `models` catalog and `providers` (incl. provider icons) queries, plus the logo image cache | `src/lib/storage/queryCache.ts` — an allow-list predicate on query keys; balances, spend and the key list are never written |
-| The user's OpenRouter API key is sent there as a bearer token | `src/lib/api/client.ts:519`, `headers.Authorization = \`Bearer ${secret}\`` |
+| The user's OpenRouter API key is sent there as a bearer token | `headers.Authorization = \`Bearer ${secret}\`` in `attempt()`, `src/lib/api/client.ts` line 572 |
 | The key is stored in the Android Keystore | `src/lib/storage/vault.ts:345-351` — `expo-secure-store` `setItemAsync`, with `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` |
 | The Keystore entry is excluded from backup | `app.json` sets `configureAndroidBackup: true`; the plugin writes `secure_store_backup_rules.xml` / `secure_store_data_extraction_rules.xml`, both of which contain `<exclude domain="sharedpref" path="SecureStore"/>` |
 | Theme preference goes to AsyncStorage and stays on the device | `src/theme/ThemeProvider.tsx:18` — key `or.theme.v1`. Never transmitted. |
@@ -152,8 +152,9 @@ on-disk public catalog and logo caches, and any clipboard copy of the key
 (`clearAllLocalData()` in `src/lib/storage/clearAll.ts`), reporting per-surface success.
 **Settings → Disconnect** is the narrower one: it removes the keychain entry and the stored
 profile (`clearCredential()` in `src/lib/storage/vault.ts`), any clipboard copy of the key, and
-the in-memory account cache — but it leaves the theme preference, `or.appVisibility.v1`, and
-the on-disk public catalog/logo caches in place; the full wipe above removes those too.
+the in-memory account cache — and resets the marketplace-visibility preference
+(or.appVisibility.v1) to off, but it leaves the theme preference and the
+on-disk public catalog/logo caches in place; the full wipe above removes those too.
 Neither is in the DATA section of the Settings screen; DATA holds "Refresh account data".
 
 Both are *deleting local data*, not a *deletion request mechanism*, and neither can reach the

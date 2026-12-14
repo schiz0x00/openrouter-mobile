@@ -8,6 +8,8 @@
  */
 
 import {
+  GENERATION_ID_MAX_LENGTH,
+  activitySchema,
   analyticsQuerySchema,
   apiKeyListSchema,
   byokCredentialListSchema,
@@ -27,13 +29,18 @@ import {
   modelListSchema,
   modelPricingSchema,
   organizationMemberListSchema,
+  organizationMemberSchema,
   providerListSchema,
   modelEndpointsEnvelopeSchema,
   zdrEndpointListSchema,
   workspaceBudgetSchema,
   workspaceBudgetListSchema,
+  validGenerationId,
   workspaceListSchema,
+  workspaceSchema,
 } from '../schemas';
+import { GENERATION_ID_MAX_LENGTH as ACTIVITY_GENERATION_ID_MAX_LENGTH } from '../../../app/activity-generation-id';
+import { ApiError } from '../errors';
 import {
   assignKeysToGuardrail,
   assignMembersToGuardrail,
@@ -42,18 +49,21 @@ import {
   createGuardrail,
   deleteApiKey,
   deleteByokCredential,
+  deleteGuardrail,
   deleteWorkspaceBudget,
   fetchActivity,
   fetchAllApiKeys,
   fetchAllKeyAssignments,
   fetchAllMemberAssignments,
   fetchAllOrganizationMembers,
+  fetchAnalyticsMeta,
   fetchApiKey,
   fetchApiKeys,
   fetchByokCredentials,
   fetchCredits,
   fetchGeneration,
   fetchGenerationContent,
+  fetchGuardrails,
   fetchKeyInfo,
   fetchModel,
   fetchModelEndpoints,
@@ -366,13 +376,46 @@ describe('byokCredentialSchema secret stripping', () => {
     expect(parsed.data).not.toHaveProperty('token');
     expect(parsed.data).not.toHaveProperty('password');
     expect(JSON.stringify(parsed.data)).not.toContain('sk-upstream-plaintext-secret');
-    // Forward compatibility survives: unknown non-secret fields pass through.
+    // Allowlist pick: only the schema's known keys survive — a future field,
+    // secret-shaped or not, is dropped by default on a credential record.
     expect(parsed.data).toMatchObject({
       id: 'b1',
       provider: 'openai',
       label: 'sk-…1234',
-      future_forward_compat_field: 'kept',
     });
+    expect(parsed.data).not.toHaveProperty('future_forward_compat_field');
+  });
+
+  it('drops every denylist-bypass name and nested secret-shaped fields', async () => {
+    // The old exact-match denylist was bypassed by plural/compound names
+    // normalising outside the set, and was shallow (top-level only). The
+    // allowlist pick drops them all, nested or not.
+    const parsed = byokCredentialSchema.safeParse({
+      id: 'b1',
+      api_keys: ['sk-a'],
+      apiKeys: 'sk-b',
+      key_value: 'sk-c',
+      keys: 'sk-d',
+      secrets: 'sk-e',
+      tokens: 'sk-f',
+      upstream_key: 'sk-g',
+      encrypted_key: 'sk-h',
+      key_material: 'sk-i',
+      provider_api_key: 'sk-j',
+      secret_value: 'sk-k',
+      access_key: 'sk-l',
+      value: 'sk-m',
+      auth: 'sk-n',
+      metadata: { api_key: 'sk-o', nested: { token: 'sk-p' } },
+      allowed_api_key_hashes: ['hash1'],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const json = JSON.stringify(parsed.data);
+    expect(json).not.toContain('sk-');
+    expect(parsed.data).not.toHaveProperty('metadata');
+    // The public hash list is a declared field and survives.
+    expect(parsed.data.allowed_api_key_hashes).toEqual(['hash1']);
   });
 });
 
@@ -611,12 +654,16 @@ describe('unavailable quantities', () => {
     expect(parsed.data.data.usage).toBe(4.5);
   });
 
-  it('fails a malformed required count rather than inventing a row count', () => {
-    expect(
-      keyInfoSchema.safeParse({
-        data: { free_model_daily_requests: { limit: 'not-a-number', used: 0, remaining: 0 } },
-      }).success
-    ).toBe(false);
+  it('degrades a malformed free-tier quota to unavailable instead of failing /key', () => {
+    // The quota is display-only: one drifted figure must not brick
+    // connect/verify for a valid key. The whole quota becomes null — still
+    // never an invented 0 — while the rest of /key parses.
+    const parsed = keyInfoSchema.safeParse({
+      data: { free_model_daily_requests: { limit: 'not-a-number', used: 0, remaining: 0 } },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.free_model_daily_requests).toBeNull();
   });
 
   it('treats a whitespace-only numeric string as unavailable, not a confident 0', () => {
@@ -645,24 +692,24 @@ describe('unavailable quantities', () => {
     expect(parsed.data.data.limit).toBe(0);
   });
 
-  it('fails a whitespace-only required number rather than coercing it to 0', () => {
-    // `numericRequired` backing a free-tier quota and a workspace budget:
-    // a blank limit must fail parsing, never become a reported 0.
-    for (const blank of [' ', '  ']) {
-      expect(freeModelQuotaSchema.safeParse({ limit: blank, used: 0, remaining: 0 }).success).toBe(
-        false
-      );
+  it('fails a whitespace-only required budget limit rather than coercing it to 0', () => {
+    // `numericRequired` backing a workspace budget: a blank limit must fail
+    // parsing, never become a reported 0 — a budget is a containment figure,
+    // so its failure stays visible. The free-tier quota instead degrades to
+    // unavailable (null) inside /key, per the drift test above.
+    for (const blank of [' ', '  ', '']) {
       expect(workspaceBudgetSchema.safeParse({ limit_usd: blank }).success).toBe(false);
       expect(
-        keyInfoSchema.safeParse({
-          data: { free_model_daily_requests: { limit: blank, used: 0, remaining: 0 } },
-        }).success
-      ).toBe(false);
+        freeModelQuotaSchema.safeParse({ limit: blank, used: 0, remaining: 0 }).data
+      ).toBeNull();
+      const parsed = keyInfoSchema.safeParse({
+        data: { free_model_daily_requests: { limit: blank, used: 0, remaining: 0 } },
+      });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) {
+        expect(parsed.data.data.free_model_daily_requests).toBeNull();
+      }
     }
-    // The empty string fails here too: it was a 0 for the same reason.
-    expect(freeModelQuotaSchema.safeParse({ limit: '', used: 0, remaining: 0 }).success).toBe(
-      false
-    );
   });
 
   it('still parses genuine padded required numbers', () => {
@@ -1159,6 +1206,32 @@ describe('list fetchers thread totalCount additively', () => {
     interceptFetch({ data: [{ id: 'b1', provider: 'openai' }], total_count: null });
     await expect(fetchByokCredentials()).resolves.toMatchObject({ totalCount: null });
   });
+
+  // A 200 envelope that omits `data` is "server said nothing usable", not a
+  // genuine empty roster: the list schemas require `data`, so the fetchers
+  // surface a parse ApiError instead of coercing the absence to `[]` and
+  // rendering "no credentials/workspaces/guardrails" on a surface where a
+  // false empty is the dangerous direction.
+  it('fetchByokCredentials throws a parse error on a missing-data envelope', async () => {
+    interceptFetch({ total_count: 3 });
+    const error = (await fetchByokCredentials().catch((e: unknown) => e)) as ApiError;
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.kind).toBe('parse');
+  });
+
+  it('fetchWorkspaces throws a parse error on a missing-data envelope', async () => {
+    interceptFetch({ total_count: 3 });
+    const error = (await fetchWorkspaces().catch((e: unknown) => e)) as ApiError;
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.kind).toBe('parse');
+  });
+
+  it('fetchGuardrails throws a parse error on a missing-data envelope', async () => {
+    interceptFetch({ total_count: 3 });
+    const error = (await fetchGuardrails().catch((e: unknown) => e)) as ApiError;
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.kind).toBe('parse');
+  });
 });
 
 /* ---------------------------------------------------- bulk assignment paging -- */
@@ -1462,11 +1535,24 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
     expect(calls[0]!.url).toContain('/keys/h%201');
   });
 
-  it('deleteApiKey is a DELETE and unwraps {deleted:true}', async () => {
-    const calls = interceptFetch({ deleted: true });
-    await expect(deleteApiKey('h1')).resolves.toBeUndefined();
+  it('deleteApiKey is a DELETE confirmed only by {deleted:true} on the encoded path', async () => {
+    let calls = interceptFetch({ deleted: true });
+    await expect(deleteApiKey('h 1')).resolves.toBeUndefined();
     expect(methodOf(calls[0]!)).toBe('DELETE');
-    expect(calls[0]!.url).toContain('/keys/h1');
+    expect(calls[0]!.url).toContain('/keys/h%201');
+
+    // A bare 2xx or a refusal-shaped body must not read as a confirmed
+    // irreversible deletion.
+    interceptFetch({});
+    await expect(deleteApiKey('h1')).rejects.toMatchObject({ kind: 'bad_request' });
+    interceptFetch({ deleted: false });
+    await expect(deleteApiKey('h1')).rejects.toMatchObject({ kind: 'bad_request' });
+    calls = interceptFetch({});
+    await expect(deleteApiKey('h1')).rejects.toMatchObject({
+      kind: 'bad_request',
+      remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/keys.',
+    });
+    expect(calls).toHaveLength(1);
   });
 
   it('deleteByokCredential is a DELETE confirmed only by {deleted:true}', async () => {
@@ -1541,8 +1627,40 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
     expect(sentBody(calls[0]!)).toEqual({ limit_usd: 9 });
 
     calls = interceptFetch({ deleted: true });
-    await deleteWorkspaceBudget('w1', 'monthly');
+    await deleteWorkspaceBudget('w 1', 'monthly');
     expect(methodOf(calls[0]!)).toBe('DELETE');
+    expect(calls[0]!.url).toContain('/workspaces/w%201/budgets/monthly');
+
+    // Only a confirmed {deleted:true} counts as the cap being removed; the
+    // remedy must name the verified workspaces page, not the bare homepage.
+    interceptFetch({});
+    await expect(deleteWorkspaceBudget('w1', 'monthly')).rejects.toMatchObject({
+      kind: 'bad_request',
+      remedy: 'Try again. If it persists, edit the workspace at openrouter.ai/workspaces.',
+    });
+    interceptFetch({ deleted: false });
+    await expect(deleteWorkspaceBudget('w1', 'monthly')).rejects.toMatchObject({
+      kind: 'bad_request',
+    });
+  });
+
+  it('deleteGuardrail is a DELETE confirmed only by {deleted:true} on the encoded path', async () => {
+    const calls = interceptFetch({ deleted: true });
+    await expect(deleteGuardrail('g 1')).resolves.toBeUndefined();
+    expect(methodOf(calls[0]!)).toBe('DELETE');
+    expect(calls[0]!.url).toContain('/guardrails/g%201');
+    expect(headersOf(calls[0]!).Authorization).toMatch(/^Bearer /);
+
+    // A bare 2xx or a refusal-shaped body must not read as a confirmed
+    // irreversible deletion, and the remedy must not promise a web deletion
+    // path (none is verified) or strand the user at the bare homepage.
+    interceptFetch({});
+    await expect(deleteGuardrail('g1')).rejects.toMatchObject({
+      kind: 'bad_request',
+      remedy: 'Try again. If it persists, contact OpenRouter support for help removing it.',
+    });
+    interceptFetch({ deleted: false });
+    await expect(deleteGuardrail('g1')).rejects.toMatchObject({ kind: 'bad_request' });
   });
 
   it('guardrail assignment writes POST the documented bodies', async () => {
@@ -1572,6 +1690,104 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
     expect(calls[0]!.url).toContain('offset=5');
     expect(calls[0]!.url).toContain('limit=10');
   });
+
+  it('fetchAnalyticsMeta is an authenticated GET on /analytics/meta', async () => {
+    const calls = interceptFetch({
+      data: {
+        dimensions: [{ name: 'model', display_label: 'Model' }],
+        metrics: [{ name: 'total_usage' }],
+        granularities: [{ name: 'day' }],
+        operators: [{ name: '=' }],
+      },
+    });
+    const meta = await fetchAnalyticsMeta();
+    expect(meta.dimensions).toEqual([{ name: 'model', display_label: 'Model' }]);
+    expect(calls[0]!.url).toContain('/analytics/meta');
+    expect(methodOf(calls[0]!)).toBe('GET');
+    expect(headersOf(calls[0]!).Authorization).toMatch(/^Bearer /);
+  });
+
+  it('fetchGuardrails sends offset/limit/workspace_id only when given, and sanitizes bad totals', async () => {
+    let calls = interceptFetch({
+      data: [{ id: 'g1', name: 'Policy' }],
+      total_count: 7,
+    });
+    await expect(
+      fetchGuardrails({ offset: 5, limit: 10, workspaceId: 'w1' })
+    ).resolves.toMatchObject({ totalCount: 7 });
+    expect(calls[0]!.url).toContain('/guardrails?offset=5&limit=10&workspace_id=w1');
+    expect(headersOf(calls[0]!).Authorization).toMatch(/^Bearer /);
+
+    // No params: no query string at all, and a negative total is unknown (null),
+    // never a walk target a truncated list could trivially satisfy.
+    calls = interceptFetch({ data: [], total_count: -3 });
+    await expect(fetchGuardrails()).resolves.toEqual({ data: [], totalCount: null });
+    expect(calls[0]!.url).toContain('/guardrails');
+    expect(calls[0]!.url).not.toContain('?');
+
+    // A fractional total is likewise unusable as a count.
+    calls = interceptFetch({ data: [], total_count: 2.5 });
+    await expect(fetchGuardrails()).resolves.toEqual({ data: [], totalCount: null });
+  });
+
+  it('fetchModels does not abort a slow catalog download at the 20s default deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      (globalThis as { fetch: unknown }).fetch = (_url: string, init: RequestInit) => {
+        capturedSignal = init.signal as AbortSignal;
+        return new Promise((_resolve, reject) => {
+          capturedSignal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      };
+      const pending = fetchModels().catch((e: unknown) => e);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(capturedSignal).toBeDefined();
+      jest.advanceTimersByTime(20_000);
+      expect(capturedSignal!.aborted).toBe(false);
+      jest.advanceTimersByTime(40_001);
+      await expect(pending).resolves.toMatchObject({ kind: 'timeout' });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('fetchGenerationContent does not abort a slow large payload at the 20s default deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      (globalThis as { fetch: unknown }).fetch = (_url: string, init: RequestInit) => {
+        capturedSignal = init.signal as AbortSignal;
+        return new Promise((_resolve, reject) => {
+          capturedSignal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      };
+      const pending = fetchGenerationContent('gen-1').catch((e: unknown) => e);
+      // The authenticated path pins the credential first; let that settle.
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(capturedSignal).toBeDefined();
+      jest.advanceTimersByTime(20_000);
+      expect(capturedSignal!.aborted).toBe(false);
+      jest.advanceTimersByTime(40_001);
+      await expect(pending).resolves.toMatchObject({ kind: 'timeout' });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('fetch-all walkers page to completion', () => {
@@ -1597,5 +1813,607 @@ describe('fetch-all walkers page to completion', () => {
     expect(res.totalCount).toBe(3);
     expect(calls[1]!.url).toContain('offset=2');
     expect(calls[1]!.url).toContain('limit=100');
+  });
+});
+
+/* ------------------------------------------- display-string sanitisation -- */
+
+describe('display-string sanitisation at the schema boundary', () => {
+  const BIDI = '\u202eevil\u202c';
+  const CONTROL = 'a\u0007b';
+  const LONG = 'x'.repeat(600);
+
+  it('sanitises the /key label: blank becomes undefined so the mask fallback fires', () => {
+    for (const blank of ['', '   ']) {
+      const parsed = keyInfoSchema.safeParse({ data: { label: blank } });
+      expect(parsed.success).toBe(true);
+      if (!parsed.success) continue;
+      expect(parsed.data.data.label).toBeUndefined();
+    }
+    const labelled = keyInfoSchema.safeParse({ data: { label: ` ${BIDI} ${CONTROL} ` } });
+    expect(labelled.success).toBe(true);
+    if (labelled.success) {
+      expect(labelled.data.data.label).not.toContain('\u202e');
+      expect(labelled.data.data.label).not.toContain('\u0007');
+      expect(labelled.data.data.label).toBe('evil ab');
+    }
+    const long = keyInfoSchema.safeParse({ data: { label: LONG } });
+    expect(long.success).toBe(true);
+    if (long.success) expect([...(long.data.data.label ?? '')]).toHaveLength(256);
+    // Explicit null (server said none) stays distinct from blank.
+    const nulled = keyInfoSchema.safeParse({ data: { label: null } });
+    expect(nulled.success).toBe(true);
+    if (nulled.success) expect(nulled.data.data.label).toBeNull();
+  });
+
+  it('sanitises api key name and label (controls, bidi, length)', () => {
+    const parsed = apiKeyListSchema.safeParse({
+      data: [{ hash: 'h', name: ` ${BIDI}key `, label: CONTROL }],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const key = parsed.data.data[0]!;
+    expect(key.name).toBe('evilkey');
+    expect(key.label).toBe('ab');
+  });
+
+  it('sanitises member and workspace display strings', () => {
+    const member = organizationMemberSchema.safeParse({
+      id: 'u1',
+      first_name: ` ${BIDI}Ada `,
+      email: ' a@b.c ',
+      role: '',
+    });
+    expect(member.success).toBe(true);
+    if (member.success) {
+      expect(member.data.first_name).toBe('evilAda');
+      expect(member.data.email).toBe('a@b.c');
+      expect(member.data.role).toBeUndefined();
+    }
+    const workspace = workspaceSchema.safeParse({
+      id: 'w1',
+      name: ` ${BIDI}Prod `,
+      slug: ` ${CONTROL}slug `,
+    });
+    expect(workspace.success).toBe(true);
+    if (workspace.success) {
+      expect(workspace.data.name).toBe('evilProd');
+      expect(workspace.data.slug).toBe('abslug');
+    }
+  });
+
+  it('gives a blank workspace/guardrail name an honest Untitled placeholder', () => {
+    const workspace = workspaceListSchema.safeParse({ data: [{ id: 'w1', name: '  ' }] });
+    expect(workspace.success).toBe(true);
+    if (workspace.success) expect(workspace.data.data[0]?.name).toBe('Untitled');
+
+    const guardrail = guardrailListSchema.safeParse({
+      data: [{ id: 'g1', name: '' }],
+      total_count: 1,
+    });
+    expect(guardrail.success).toBe(true);
+    if (guardrail.success) expect(guardrail.data.data[0]?.name).toBe('Untitled');
+  });
+
+  it('trims provider slugs and drops blank-slug rows alone', () => {
+    const parsed = providerListSchema.safeParse({
+      data: [{ slug: ' openai ' }, { slug: '  ' }, { slug: '' }, { slug: 'anthropic' }],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.map((p) => p.slug)).toEqual(['openai', 'anthropic']);
+    expect(frontendProviderListSchema.safeParse({ data: [{ slug: ' ' }] }).data?.data).toEqual([]);
+  });
+});
+
+/* ------------------------------------- string arrays normalised (blanks) -- */
+
+describe('string-array normalisation', () => {
+  it('drops blank elements and dedupes, preserving order and the [] vs null line', () => {
+    const parsed = modelDetailSchema.safeParse({
+      data: {
+        id: 'a/b',
+        architecture: { input_modalities: [''], output_modalities: ['text', ' text ', 'image'] },
+        supported_parameters: [' temperature ', '', 'temperature', 'tools', 'tools'],
+        reasoning: { default_effort: ' ', supported_efforts: ['low', '', 'low', 'high'] },
+        canonical_slug: ' ',
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const model = parsed.data.data;
+    // `['']` becomes [] — a stated-but-empty list, so the screen can say
+    // "not stated" instead of rendering a blank "Input: " row.
+    expect(model.architecture?.input_modalities).toEqual([]);
+    expect(model.architecture?.output_modalities).toEqual(['text', 'image']);
+    expect(model.supported_parameters).toEqual(['temperature', 'tools']);
+    expect(model.reasoning?.supported_efforts).toEqual(['low', 'high']);
+    expect(model.reasoning?.default_effort).toBeUndefined();
+    expect(model.canonical_slug).toBeUndefined();
+  });
+
+  it('dedupes override utc_days so a blank cannot fabricate "Every day"', () => {
+    const parsed = modelPricingSchema.safeParse({
+      prompt: '0.1',
+      overrides: [
+        {
+          prompt: '0.2',
+          utc_days: ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', ''],
+        },
+        { prompt: '0.3', utc_days: ['monday', 'monday', ' '] },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.overrides?.[0]?.utc_days).toHaveLength(6);
+    expect(parsed.data.overrides?.[1]?.utc_days).toEqual(['monday']);
+  });
+
+  it('turns blank tokenizer/instruct_type into undefined', () => {
+    const parsed = modelDetailSchema.safeParse({
+      data: { id: 'a/b', architecture: { tokenizer: ' ', instruct_type: '' } },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.architecture?.tokenizer).toBeUndefined();
+    expect(parsed.data.data.architecture?.instruct_type).toBeUndefined();
+  });
+});
+
+/* ------------------------------------------------ generation content input -- */
+
+describe('generationContentSchema input discrimination', () => {
+  it.each([{ blob: 'x' }, 'hello', {}, 42, ['a']])(
+    'parses an unrecognised input shape (%j) beside readable output/error',
+    (input) => {
+      const parsed = generationContentSchema.safeParse({
+        data: { input, output: { completion: 'done' }, error: null },
+      });
+      expect(parsed.success).toBe(true);
+      if (!parsed.success) return;
+      expect(parsed.data.data.input).toEqual(input);
+      expect(parsed.data.data.output?.completion).toBe('done');
+    }
+  );
+
+  it('still parses the recognised prompt/messages shapes verbatim', () => {
+    for (const input of [{ prompt: 'hi' }, { messages: [{ role: 'user' }] }]) {
+      const parsed = generationContentSchema.safeParse({ data: { input } });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.data.input).toEqual(input);
+    }
+  });
+});
+
+/* ------------------------------------- activity/generation per-field drift -- */
+
+describe('activity and generation per-field isolation', () => {
+  it('degrades one drifted Activity field to null and keeps the row and its neighbours', () => {
+    const parsed = activitySchema.safeParse({
+      data: [
+        { date: '2026-09-28', model: 'a/b', usage: 1.5, requests: 3 },
+        { date: '2026-09-28', model: 42, usage: true, requests: { n: 1 } },
+        { date: '2026-09-27', model: 'c/d', usage: 2, provider_name: 7 },
+        'not-a-row',
+        null,
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data).toHaveLength(3);
+    expect(parsed.data.data[0]?.usage).toBe(1.5);
+    expect(parsed.data.data[1]?.model).toBeNull();
+    expect(parsed.data.data[1]?.usage).toBeNull();
+    expect(parsed.data.data[1]?.requests).toBeNull();
+    expect(parsed.data.data[2]?.provider_name).toBeNull();
+    expect(parsed.data.data[2]?.usage).toBe(2);
+  });
+
+  it('keeps a generation readable when provider responses and scalars drift', () => {
+    const parsed = generationSchema.safeParse({
+      data: {
+        id: 'gen-1',
+        usage: false,
+        model: 9,
+        is_byok: 'true',
+        total_cost: '1.25',
+        provider_responses: [
+          { status: 200, is_byok: 'true', latency: {}, provider_name: 'OpenAI' },
+          'junk',
+          { status: '503', is_byok: 'sometimes' },
+        ],
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const gen = parsed.data.data;
+    expect(gen.usage).toBeNull();
+    expect(gen.model).toBeNull();
+    expect(gen.is_byok).toBe(true);
+    expect(gen.total_cost).toBe(1.25);
+    expect(gen.provider_responses).toHaveLength(2);
+    expect(gen.provider_responses?.[0]?.is_byok).toBe(true);
+    expect(gen.provider_responses?.[0]?.latency).toBeNull();
+    expect(gen.provider_responses?.[1]?.status).toBe(503);
+    expect(gen.provider_responses?.[1]?.is_byok).toBeNull();
+  });
+});
+
+/* ------------------------------------------- /key drift fail-soft (item 10) -- */
+
+describe('keyInfoSchema display-field drift', () => {
+  it('parses despite a drifted quota, string booleans, a numeric region and a numeric cadence', () => {
+    const parsed = keyInfoSchema.safeParse({
+      data: {
+        label: 'mine',
+        is_management_key: 'true',
+        is_free_tier: 'yes',
+        include_byok_in_limit: 1,
+        allowed_data_regions: ['us', 42, ' us '],
+        limit_reset: 42,
+        free_model_daily_requests: { limit: 10, used: 1 },
+        expires_at: 123,
+        usage: { amount: 1 },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const info = parsed.data.data;
+    expect(info.is_management_key).toBe(true);
+    expect(info.is_free_tier).toBeNull();
+    expect(info.include_byok_in_limit).toBeNull();
+    expect(info.allowed_data_regions).toEqual(['us']);
+    expect(info.limit_reset).toBeNull();
+    expect(info.free_model_daily_requests).toBeNull();
+    expect(info.expires_at).toBeNull();
+    expect(info.usage).toBeNull();
+    expect(info.label).toBe('mine');
+  });
+});
+
+/* --------------------------------------------- secret strip: apiKey/member -- */
+
+describe('secret-shaped stripping on account records', () => {
+  it('strips apiKey record secrets recursively but keeps public hashes and siblings', () => {
+    const parsed = apiKeyListSchema.safeParse({
+      data: [
+        {
+          hash: 'h1',
+          name: 'ci',
+          key: 'sk-or-v1-SECRET',
+          upstream_key: 'sk-up',
+          api_key_value: 'sk-val',
+          allowed_api_key_hashes: ['hh'],
+          metadata: { api_key: 'sk-nested', keep_me: 'yes', deep: [{ token: 'sk-deep' }] },
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const json = JSON.stringify(parsed.data);
+    expect(json).not.toContain('sk-or-v1-SECRET');
+    expect(json).not.toContain('sk-up');
+    expect(json).not.toContain('sk-val');
+    expect(json).not.toContain('sk-nested');
+    expect(json).not.toContain('sk-deep');
+    const row = parsed.data.data[0] as unknown as Record<string, unknown>;
+    expect(row.allowed_api_key_hashes).toEqual(['hh']);
+    expect(row.metadata).toMatchObject({ keep_me: 'yes', deep: [{}] });
+    expect(row).not.toHaveProperty('key');
+  });
+
+  it('keeps the one-time created key while stripping secrets inside its data record', () => {
+    const parsed = createdApiKeySchema.safeParse({
+      key: 'sk-or-v1-ONETIME',
+      data: { hash: 'h', name: 'ci', token: 'sk-inside', nested: { secret: 'sk-deep' } },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.key).toBe('sk-or-v1-ONETIME');
+    // The flattening puts the record's fields beside `key` on one object.
+    expect(JSON.stringify(parsed.data)).not.toContain('sk-inside');
+    expect(JSON.stringify(parsed.data)).not.toContain('sk-deep');
+  });
+
+  it('strips secret-shaped extras from member, workspace and budget records', () => {
+    const member = organizationMemberSchema.safeParse({
+      id: 'u1',
+      email: 'a@b.c',
+      invite_token: 'tok-1',
+      reset_secret: 'tok-2',
+    });
+    expect(member.success).toBe(true);
+    if (member.success) {
+      expect(JSON.stringify(member.data)).not.toContain('tok-1');
+      expect(member.data).toMatchObject({ id: 'u1', email: 'a@b.c' });
+    }
+
+    const workspace = workspaceSchema.safeParse({
+      id: 'w1',
+      name: 'Prod',
+      api_key: 'sk-ws',
+      io_logging_api_key_ids: [1, 2],
+    });
+    expect(workspace.success).toBe(true);
+    if (workspace.success) {
+      expect(JSON.stringify(workspace.data)).not.toContain('sk-ws');
+      // A declared public-id list is not key material and survives.
+      expect(workspace.data.io_logging_api_key_ids).toEqual([1, 2]);
+    }
+
+    const budget = workspaceBudgetSchema.safeParse({
+      id: 'b1',
+      limit_usd: 10,
+      client_secret: 'shh',
+    });
+    expect(budget.success).toBe(true);
+    if (budget.success) expect(JSON.stringify(budget.data)).not.toContain('shh');
+  });
+});
+
+/* ------------------------------------------- account-list id handling -- */
+
+describe('workspace/member id handling', () => {
+  it('coerces numeric workspace and member ids to strings', () => {
+    const workspace = workspaceListSchema.safeParse({ data: [{ id: 7, name: 'Seven' }] });
+    expect(workspace.success).toBe(true);
+    if (workspace.success) expect(workspace.data.data[0]?.id).toBe('7');
+
+    const member = organizationMemberSchema.safeParse({ id: 42, email: 'a@b.c' });
+    expect(member.success).toBe(true);
+    if (member.success) expect(member.data.id).toBe('42');
+  });
+
+  it('fails a blank workspace id honestly (whole-list error beats a permanent skeleton)', () => {
+    expect(workspaceListSchema.safeParse({ data: [{ id: '  ', name: 'Blank' }] }).success).toBe(
+      false
+    );
+    expect(workspaceListSchema.safeParse({ data: [{ id: '', name: 'Blank' }] }).success).toBe(
+      false
+    );
+  });
+
+  it('maps a blank member id to the id-less path (null)', () => {
+    for (const id of ['', '   ']) {
+      const member = organizationMemberSchema.safeParse({ id, email: 'a@b.c' });
+      expect(member.success).toBe(true);
+      if (member.success) expect(member.data.id).toBeNull();
+    }
+  });
+
+  it('keeps budgets strict: one bad budget still fails visibly', () => {
+    expect(
+      workspaceBudgetListSchema.safeParse({
+        data: [
+          { id: 'b1', limit_usd: 10 },
+          { id: 'b2', limit_usd: 'not-a-number' },
+        ],
+      }).success
+    ).toBe(false);
+  });
+});
+
+/* --------------------------------------------- missing data is not empty -- */
+
+describe('list envelopes require data', () => {
+  it.each([
+    ['byok', byokCredentialListSchema],
+    ['workspaces', workspaceListSchema],
+    ['guardrails', guardrailListSchema],
+  ])('%s fails when data is missing or null instead of reading as empty', (_name, schema) => {
+    expect(schema.safeParse({ total_count: 1 }).success).toBe(false);
+    expect(schema.safeParse({}).success).toBe(false);
+    expect(schema.safeParse({ data: null, total_count: 0 }).success).toBe(false);
+    // A genuine empty roster still parses.
+    expect(schema.safeParse({ data: [], total_count: 0 }).success).toBe(true);
+  });
+});
+
+/* --------------------------------- generation id (shared rule, spillover) -- */
+
+describe('validGenerationId / GENERATION_ID_MAX_LENGTH (shared)', () => {
+  it('is the bound the Activity lookup re-exports, so the two cannot drift', () => {
+    expect(GENERATION_ID_MAX_LENGTH).toBe(128);
+    expect(ACTIVITY_GENERATION_ID_MAX_LENGTH).toBe(GENERATION_ID_MAX_LENGTH);
+  });
+
+  it('trims and accepts gen- ids at and under the bound', () => {
+    expect(validGenerationId('gen-1')).toBe('gen-1');
+    expect(validGenerationId('  gen-AbC_123-xyz  ')).toBe('gen-AbC_123-xyz');
+    const atBound = `gen-${'a'.repeat(GENERATION_ID_MAX_LENGTH - 4)}`;
+    expect(atBound).toHaveLength(GENERATION_ID_MAX_LENGTH);
+    expect(validGenerationId(atBound)).toBe(atBound);
+  });
+
+  it.each([
+    ['empty', ''],
+    ['whitespace only', '   '],
+    ['a bare prefix', 'gen-'],
+    ['a non-gen id', 'oxygen-123'],
+    ['an id with interior whitespace', 'gen-ab cd'],
+    ['an id with a control', 'gen-ab\u0007cd'],
+    ['one past the bound', `gen-${'a'.repeat(GENERATION_ID_MAX_LENGTH - 3)}`],
+    ['null', null],
+    ['undefined', undefined],
+  ])('rejects %s', (_label, value) => {
+    expect(validGenerationId(value as string | null | undefined)).toBeNull();
+  });
+});
+
+describe('generationSchema id field', () => {
+  it('trims a padded valid id', () => {
+    const parsed = generationSchema.safeParse({ data: { id: '  gen-abc123  ' } });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.data.id).toBe('gen-abc123');
+  });
+
+  it.each([
+    ['empty', ''],
+    ['whitespace only', '   '],
+    ['a non-gen id', 'not-a-generation'],
+    ['over-long', `gen-${'a'.repeat(200)}`],
+    ['a numeric id', 42],
+  ])('rejects a server id that is %s instead of handing it to screens verbatim', (_label, id) => {
+    expect(generationSchema.safeParse({ data: { id } }).success).toBe(false);
+  });
+});
+
+/* --------------------------- generation/activity text sanitised at boundary -- */
+
+describe('generation and activity text fields', () => {
+  const SPOOFED = ' ‮evil​⁠ model­ ';
+
+  it('strips controls/BiDi/format chars and trims generation text fields', () => {
+    const parsed = generationSchema.safeParse({
+      data: {
+        id: 'gen-1',
+        model: SPOOFED,
+        finish_reason: ' stop؜ ',
+        provider_responses: [{ status: 200, model_permaslug: ' a/b⃐ ' }],
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.model).toBe('evil model');
+    expect(parsed.data.data.finish_reason).toBe('stop');
+    expect(parsed.data.data.provider_responses?.[0]?.model_permaslug).toBe('a/b');
+  });
+
+  it('turns a blank generation text field into undefined (unsaid), not a blank string', () => {
+    const parsed = generationSchema.safeParse({ data: { id: 'gen-1', model: '   ' } });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.data.model).toBeUndefined();
+  });
+
+  it('caps generation text at 256 code points without splitting a surrogate pair', () => {
+    const parsed = generationSchema.safeParse({
+      data: { id: 'gen-1', model: '\u{1F600}'.repeat(300) },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect([...(parsed.data.data.model ?? '')]).toHaveLength(256);
+  });
+
+  it('sanitises Activity model and date like provider_name, blank becoming undefined', () => {
+    const parsed = activitySchema.safeParse({
+      data: [
+        { date: ' 2026-09-28 ', model: SPOOFED, usage: 1 },
+        { date: '  ', model: '', usage: 2 },
+        { date: '2026-09-27', model: 'x'.repeat(600), usage: 3 },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const rows = parsed.data.data;
+    expect(rows[0]?.model).toBe('evil model');
+    expect(rows[0]?.date).toBe('2026-09-28');
+    // Blank becomes undefined so summarizeActivity's `?? 'unknown'` lands.
+    expect(rows[1]?.model).toBeUndefined();
+    expect(rows[1]?.date).toBeUndefined();
+    expect([...(rows[2]?.model ?? '')]).toHaveLength(256);
+  });
+});
+
+/* --------------------------------- machine strings: '' is null, not a value -- */
+
+describe('strOrNull machine-string coercion', () => {
+  it("coerces '' (and whitespace-only) ids to null so empty ids never reach clients", () => {
+    for (const blank of ['', '   ']) {
+      const info = keyInfoSchema.safeParse({ data: { creator_user_id: blank } });
+      expect(info.success).toBe(true);
+      if (info.success) expect(info.data.data.creator_user_id).toBeNull();
+    }
+    // Explicit null and missing stay as they were.
+    expect(
+      keyInfoSchema.safeParse({ data: { creator_user_id: null } }).data?.data.creator_user_id
+    ).toBeNull();
+    expect(keyInfoSchema.safeParse({ data: {} }).data?.data.creator_user_id).toBeUndefined();
+  });
+
+  it('strips spoofing characters from and trims machine strings (hashes, ids)', () => {
+    const parsed = apiKeyListSchema.safeParse({
+      data: [{ hash: ' ‮h​1 ' }],
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.data[0]?.hash).toBe('h1');
+  });
+
+  it('keeps a long multi-line model description verbatim (prose is not single-line display)', () => {
+    const description = `${'A vendor model. '.repeat(40)}\nSecond paragraph.`;
+    const parsed = modelDetailSchema.safeParse({ data: { id: 'a/b', description } });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.description).toBe(description);
+    expect(parsed.data.data.description?.length).toBeGreaterThan(256);
+    const blank = modelDetailSchema.safeParse({ data: { id: 'a/b', description: '' } });
+    expect(blank.success).toBe(true);
+    if (blank.success) expect(blank.data.data.description).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------- model id safety -- */
+
+describe('modelSchema id field', () => {
+  it('trims a padded valid id and keeps dotted/colon variants', () => {
+    const parsed = modelListSchema.safeParse({
+      data: [{ id: ' openai/gpt-4o:free ' }, { id: 'amazon/nova-lite-1.0' }],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.map((m) => m.id)).toEqual([
+      'openai/gpt-4o:free',
+      'amazon/nova-lite-1.0',
+    ]);
+  });
+
+  it('drops unsafe catalog rows alone instead of handing them to clipboard/URL sinks', () => {
+    const parsed = modelListSchema.safeParse({
+      data: [
+        { id: 'openai/gpt-good' },
+        { id: 'a b/c' },
+        { id: 'amazon%2Fnova-lite' },
+        { id: 'a/../b' },
+        { id: 'a‮b/c' },
+        { id: 'a'.repeat(257) },
+        { id: '' },
+        { id: 'anthropic/claude-good' },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.map((m) => m.id)).toEqual(['openai/gpt-good', 'anthropic/claude-good']);
+  });
+
+  it('rejects an unsafe id on the detail route rather than rendering it verbatim', () => {
+    expect(modelDetailSchema.safeParse({ data: { id: 'a/../b' } }).success).toBe(false);
+    expect(modelDetailSchema.safeParse({ data: { id: 'a b/c' } }).success).toBe(false);
+  });
+});
+
+/* ------------------------------------- display strip set + bounded scan -- */
+
+describe('display-string strip set and bounded cap', () => {
+  it('strips the extended prose set rows.ts strips (ZWSP, word joiner, tags, enclosing marks)', () => {
+    const spoofed = 'a​b⁠c­d؜e᠎f⃐g\u{E0001}h\u{E0020}i';
+    const parsed = keyInfoSchema.safeParse({ data: { label: spoofed } });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.data.label).toBe('abcdefghi');
+  });
+
+  it('caps an oversized display string by early-break scan, trimming a long leading run', () => {
+    const parsed = keyInfoSchema.safeParse({
+      data: { label: `${' '.repeat(5000)}${'a'.repeat(500)}` },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.label).toBe('a'.repeat(256));
+  });
+
+  it('end-trims a long value that fits the cap only after its trailing run', () => {
+    const parsed = keyInfoSchema.safeParse({
+      data: { label: `${'a'.repeat(200)}${' '.repeat(5000)}` },
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.data.label).toBe('a'.repeat(200));
   });
 });

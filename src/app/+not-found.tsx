@@ -9,8 +9,8 @@
  * the root layout suppresses the stack title for this route to match.
  */
 
-import { useRouter } from 'expo-router';
-import React, { useRef } from 'react';
+import { useIsFocused, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useRef } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { Button, EmptyState, Screen, Text } from '../components/ui';
@@ -21,10 +21,48 @@ export default function NotFoundScreen() {
   const router = useRouter();
 
   const firedRef = useRef(false);
+  const firedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Mirror the models open-lock: the latch guards the fast double-tap, but
+  // it must not outlive a navigation that never landed. Clear it when this
+  // screen regains focus, and failsafe on a timer in case the dispatched
+  // action was interrupted (a cancelled predictive-back pop, a `dismissTo`
+  // with no '/' in a warm-foreign stack) — the timeout is the operative
+  // part here, since this screen never loses focus while it stays up.
+  // Without a re-arm the sole recovery CTA would render enabled-looking
+  // while every tap silently returned.
+  const isFocused = useIsFocused();
+  useEffect(() => {
+    if (!isFocused) return;
+    firedRef.current = false;
+    if (firedTimerRef.current) {
+      clearTimeout(firedTimerRef.current);
+      firedTimerRef.current = null;
+    }
+  }, [isFocused]);
+  useEffect(
+    () => () => {
+      if (firedTimerRef.current) clearTimeout(firedTimerRef.current);
+    },
+    []
+  );
+
+  const goToOverview = useCallback(() => {
+    if (firedRef.current) return;
+    firedRef.current = true;
+    if (firedTimerRef.current) clearTimeout(firedTimerRef.current);
+    firedTimerRef.current = setTimeout(() => {
+      firedRef.current = false;
+      firedTimerRef.current = null;
+    }, 1500);
+    if (router.canGoBack()) router.dismissTo('/');
+    else router.replace('/');
+  }, [router]);
+
   return (
     <Screen testID="not-found" contentStyle={{ flexGrow: 1, justifyContent: 'center' }}>
-      <View style={[styles.block, { paddingHorizontal: theme.spacing.lg }]}>
-        <Text variant="overline" tone="tertiary">
+      <View style={styles.block}>
+        <Text variant="overline" tone="tertiary" center>
           404
         </Text>
         <EmptyState
@@ -42,16 +80,7 @@ export default function NotFoundScreen() {
             the existing Overview route instead of duplicating it. Cold
             start on a broken deep link, where no '/' exists below:
             `replace` swaps this screen for Overview, so Back exits. */}
-        <Button
-          label="Back to Overview"
-          block
-          onPress={() => {
-            if (firedRef.current) return;
-            firedRef.current = true;
-            if (router.canGoBack()) router.dismissTo('/');
-            else router.replace('/');
-          }}
-        />
+        <Button label="Back to Overview" block onPress={goToOverview} />
         <Text variant="micro" tone="tertiary" center style={{ marginTop: theme.spacing.lg }}>
           If you followed a link from elsewhere, it may have expired — Overview is the way back.
         </Text>

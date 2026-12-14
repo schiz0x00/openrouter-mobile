@@ -108,7 +108,13 @@ describe('hairline', () => {
 
 describe('motion, press and elevation tokens', () => {
   it('pins the shared durations and press scale', () => {
-    expect(Motion.duration).toEqual({ fast: 120, base: 200, slow: 320 });
+    // No `slow` duration and no `standard` easing: both were defined and
+    // pinned here while consumed nowhere (only fast/base and
+    // easeOut/easeInOut have production readers), so they were deleted
+    // rather than kept as inviting dead surface.
+    expect(Motion.duration).toEqual({ fast: 120, base: 200 });
+    expect(Motion.easing).not.toHaveProperty('standard');
+    expect(Object.keys(Motion.easing).sort()).toEqual(['easeInOut', 'easeOut']);
     expect(Press).toEqual({ scale: 0.97, opacity: 0.72 });
     expect(Motion.press).toBe(Press);
     for (const theme of [darkTheme, lightTheme]) {
@@ -210,6 +216,9 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
 });
 
 describe('focused-tab wash that must not come back', () => {
+  // `accentMuted` has no production reader on purpose (see its definition
+  // in tokens.ts): this pin is its only job — recording that it must never
+  // be reused as a text ground or selected wash in light.
   it('keeps light accentMuted below 4.5:1 under accent text', () => {
     // This is the measured failure the web pill's pressed/hover wash had:
     // `accent` on `accentMuted` is 4.24:1 in light, under the 4.5:1 floor
@@ -244,13 +253,22 @@ describe('series palette', () => {
 });
 
 describe('chart baseline and gridline', () => {
+  it('has no chart inset-well token with no reader', () => {
+    // `chart.surface` was defined and pinned as a contrast ground while no
+    // production code read it (Screen deliberately grounds on
+    // `chart.plane`). It was deleted with its pin; the baseline stays
+    // pinned against the real grounds below.
+    for (const theme of [darkTheme, lightTheme]) {
+      expect(theme.chart).not.toHaveProperty('surface');
+    }
+  });
+
   it('keeps the baseline at the 3:1 non-text floor on every chart ground', () => {
     // The zero line is the floor every value is judged against, and the
     // donut's unfilled track reuses this ink — so it is pinned against the
-    // plane, the UI surface and the chart's own surface, not the plane alone
-    // (in dark the chart surface is the lightest ground and under-pins it).
+    // plane and the UI surface, not the plane alone.
     for (const theme of [darkTheme, lightTheme]) {
-      const grounds = [theme.chart.plane, theme.colors.surface, theme.chart.surface];
+      const grounds = [theme.chart.plane, theme.colors.surface];
       for (const ground of grounds) {
         expect(contrast(theme.chart.baseline, ground)).toBeGreaterThanOrEqual(3);
       }

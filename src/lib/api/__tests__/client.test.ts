@@ -8,7 +8,17 @@
  * screen's chain alive for a second and a half.
  */
 
-import { attempt, MAX_RESPONSE_BODY_BYTES, parseBody, parseRetryAfter, request } from '../client';
+import { z } from 'zod';
+
+import {
+  attempt,
+  MAX_RESPONSE_BODY_BYTES,
+  parseBody,
+  parseRetryAfter,
+  request,
+  requestTyped,
+  setAppVisibility,
+} from '../client';
 import {
   API_MAX_ATTEMPTS,
   ApiError,
@@ -80,6 +90,12 @@ function abortError(): Error {
 beforeEach(async () => {
   stubFetch();
   await saveCredential(SECRET, PROFILE);
+});
+
+afterEach(() => {
+  // The visibility flag is module-global with no other reset seam: a test
+  // that turns it on must not leak `hidden` into later suites in this worker.
+  setAppVisibility(false);
 });
 
 describe('parseRetryAfter', () => {
@@ -581,6 +597,178 @@ describe('attempt: authenticated requests never leave the OpenRouter API origin'
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe('https://openrouter.ai/models');
     expect(calls[0]?.headers.authorization).toBeUndefined();
+  });
+});
+
+describe('attempt: a 2xx error envelope is a bad_request with our headline, the server text as remedy', () => {
+  // Recorded live: 200 `{success:false, error:{name:'ZodError', message:'[…json…]'}}`.
+  // The server text must not become the title-sized headline, and the remedy
+  // must not promise a "try again" no retry button backs (`bad_request` is
+  // never retryable).
+  it('keeps a short own headline and truncates the server text into the remedy at a word boundary', async () => {
+    const { queue } = stubFetch();
+    const serverText = `[\n  {\n    "code": "invalid_type",\n    "path": ["id"],\n    "message": "Expected string, received a very long detail about the request identifier that was supplied by the caller"\n  }\n]`;
+    queue({
+      status: 200,
+      body: { success: false, error: { name: 'ZodError', code: 400, message: serverText } },
+    });
+
+    const error = (await attempt({ path: '/generation' }).catch((e: unknown) => e)) as ApiError;
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.kind).toBe('bad_request');
+    expect(error.retryable).toBe(false);
+    expect(error.message).toBe('OpenRouter rejected the request.');
+    expect(error.message.length).toBeLessThan(40);
+    expect(error.code).toBe(400);
+    // The remedy is the (single-lined) server detail, word-boundary capped,
+    // with no retry promise pinned behind a button that never renders.
+    expect(error.remedy).toBeDefined();
+    expect(error.remedy!.length).toBeLessThanOrEqual(110);
+    expect(error.remedy).toContain('[ { "code": "invalid_type"');
+    expect(error.remedy).not.toMatch(/try again/i);
+    expect(error.remedy!.endsWith('…')).toBe(true);
+    // Word-boundary: the char before the ellipsis closes a whole word, and
+    // the truncated remedy is a prefix (not a mid-word slice) of the detail.
+    const singleLined = serverText.replace(/\s+/g, ' ').trim();
+    expect(singleLined.startsWith(error.remedy!.slice(0, -1))).toBe(true);
+  });
+
+  it('keeps a short server message whole in the remedy', async () => {
+    const { queue } = stubFetch();
+    queue({
+      status: 200,
+      body: { success: false, error: { message: 'id is required' } },
+    });
+
+    const error = (await attempt({ path: '/generation' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.message).toBe('OpenRouter rejected the request.');
+    expect(error.remedy).toBe('id is required');
+    expect(error.code).toBeUndefined();
+  });
+
+  it('strips C1 and BiDi controls from the server text it renders as the remedy', async () => {
+    const { queue } = stubFetch();
+    // C1 NEL between the first words, LRM, RLO and PDI/BOM interleaved: none
+    // of the boundary set may survive into the rendered announcement, where
+    // BiDi overrides could reorder the refusal the user reads.
+    queue({
+      status: 200,
+      body: {
+        success: false,
+        error: { message: 'id\u0085is\u200erequired\u202enow\u2069\ufeff' },
+      },
+    });
+
+    const error = (await attempt({ path: '/generation' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.message).toBe('OpenRouter rejected the request.');
+    expect(error.remedy).toBe('id is required now');
+    expect(error.remedy).not.toMatch(/[\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/);
+  });
+
+  it('validates the envelope code instead of casting it', async () => {
+    const { queue } = stubFetch();
+    queue({
+      status: 200,
+      body: { success: false, error: { message: 'bad', code: { nested: true } } },
+    });
+    const objectCoded = (await attempt({ path: '/generation' }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+    expect(objectCoded.code).toBeUndefined();
+
+    queue({
+      status: 200,
+      body: { success: false, error: { message: 'bad', code: 'invalid_id' } },
+    });
+    const stringCoded = (await attempt({ path: '/generation' }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+    expect(stringCoded.code).toBe('invalid_id');
+  });
+
+  it('passes a success:true body and a messageless failure envelope through untouched', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 200, body: { success: true, data: { total_credits: 5 } } });
+    await expect(attempt({ path: '/credits' })).resolves.toEqual({
+      success: true,
+      data: { total_credits: 5 },
+    });
+    queue({ status: 200, body: { success: false } });
+    await expect(attempt({ path: '/credits' })).resolves.toEqual({ success: false });
+  });
+});
+
+describe('attempt: public (auth:false) refusals get neutral unauthenticated copy', () => {
+  it('answers a 401 with no credential presented as a request refusal, not a rejected key', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 401, body: { error: { message: 'unauthorized' } } });
+
+    const error = (await attempt({ path: '/models', auth: false }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.kind).toBe('unauthorized');
+    expect(error.authenticated).toBe(false);
+    expect(error.message).toBe('OpenRouter did not accept this request.');
+  });
+
+  it('answers a 403 with no credential presented neutrally, and an authenticated 401 still blames the key', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 403, body: { error: { message: 'forbidden' } } });
+    const publicError = (await attempt({ path: '/providers', auth: false }).catch(
+      (e: unknown) => e
+    )) as ApiError;
+    expect(publicError.kind).toBe('forbidden');
+    expect(publicError.authenticated).toBe(false);
+    expect(publicError.message).toBe('OpenRouter did not allow this request.');
+
+    queue({ status: 401, body: { error: { message: 'unauthorized' } } });
+    const authedError = (await attempt({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+    expect(authedError.kind).toBe('unauthorized');
+    expect(authedError.authenticated).toBe(true);
+    expect(authedError.message).toBe('OpenRouter did not accept this key.');
+  });
+});
+
+describe('requestTyped: a schema failure surfaces as a parse ApiError, never a raw ZodError', () => {
+  it('maps a malformed 200 body to kind parse', async () => {
+    const { calls, queue } = stubFetch();
+    queue({ status: 200, body: { value: 123 } });
+
+    const error = (await requestTyped(
+      { path: '/credits' },
+      z.looseObject({ value: z.string() })
+    ).catch((e: unknown) => e)) as ApiError;
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.kind).toBe('parse');
+    expect(error.message).toBe('OpenRouter returned a response this app could not read.');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('returns the parsed data on a valid body', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 200, body: { value: 'ok', extra: 1 } });
+
+    await expect(
+      requestTyped({ path: '/credits' }, z.looseObject({ value: z.string() }))
+    ).resolves.toEqual({ value: 'ok', extra: 1 });
+  });
+});
+
+describe('attempt: the app-visibility preference reaches the header', () => {
+  it('sends X-OpenRouter-App-Visibility: hidden only while the preference is on', async () => {
+    const { calls, queue } = stubFetch();
+
+    queue({ status: 200, body: { data: [] } });
+    await attempt({ path: '/models', auth: false });
+    expect(calls[0]?.headers['x-openrouter-app-visibility']).toBeUndefined();
+
+    setAppVisibility(true);
+    queue({ status: 200, body: { data: [] } });
+    await attempt({ path: '/models', auth: false });
+    expect(calls[1]?.headers['x-openrouter-app-visibility']).toBe('hidden');
   });
 });
 

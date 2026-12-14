@@ -154,24 +154,52 @@ export function ScreenTitle({
   );
 }
 
-export interface ScreenProps {
+interface ScreenBaseProps {
   children: React.ReactNode;
   /** Enables the scroll container. Off for screens that own their own list. */
   scroll?: boolean;
-  onRefresh?: () => void;
   refreshing?: boolean;
   /**
-   * The `RefreshControl`'s title — §6.9 requires it to state the data's age
-   * ("Updated 3m ago"), so the screen that owns the freshness stamp passes its
-   * own `formatLastUpdated` result here. Left unset rather than defaulted: a
-   * component that hardcodes the string cannot know how old the data is, and
-   * "Updated just now" printed next to a three-hour-old cache is worse than no
-   * title at all.
+   * `true` while a pull would be a no-op — any query this screen would
+   * re-read (or the credential read behind it) is inside its Retry-After
+   * cooldown (`retryAfterRemainingMs > 0`). The caller's in-handler gate
+   * stays the correctness layer; this only stops the controls inviting the
+   * pull in the first place: the web Refresh pill renders disabled (with
+   * matching `accessibilityState`) and the native `RefreshControl` is not
+   * enabled, instead of both offering a refresh that will be refused.
    */
-  refreshTitle?: string;
+  refreshDisabled?: boolean;
   contentStyle?: StyleProp<ViewStyle>;
   testID?: string;
 }
+
+/**
+ * §6.9 requires the `RefreshControl`'s title to state the data's age
+ * ("Updated 3m ago"), so a screen that wires `onRefresh` must *also* pass
+ * `refreshTitle` explicitly — its own `formatLastUpdated` result, or
+ * `undefined` when no successful read has landed yet (the Activity
+ * pattern). The discriminated union makes the omission a compile error
+ * instead of a silently blank pull title: when the prop was merely
+ * optional, most data screens omitted it and only Overview/Activity/
+ * Settings showed an age on iOS pull-to-refresh (and in the web Refresh
+ * accessible name), while Usage/Models/Keys/BYOK/Guardrails showed none —
+ * the same control telling different truths per tab. A component that
+ * hardcodes the string cannot know how old the data is, and "Updated just
+ * now" next to a three-hour-old cache is worse than no title at all, which
+ * is why `undefined` stays the honest value for "no timestamp yet" — but
+ * it must now be written, so every refreshable screen has visibly decided.
+ */
+export type ScreenProps = ScreenBaseProps &
+  (
+    | {
+        onRefresh: (() => void) | undefined;
+        refreshTitle: string | undefined;
+      }
+    | {
+        onRefresh?: undefined;
+        refreshTitle?: undefined;
+      }
+  );
 
 /**
  * The standard screen body: the insets the chrome leaves to the screen, the
@@ -204,12 +232,29 @@ function GatedWhenBlurred({ children }: { children: React.ReactNode }) {
   const focused = useIsFocused() ?? true;
   const epoch = useCredentialEpoch();
   // The epoch this tab last rendered *focused* at, tracked as state (the
-  // render-phase adjust below) rather than a ref read during render. It only
-  // advances while focused, so a credential change that lands while blurred
-  // reads as `epochChanged` until the tab is next focused.
+  // render-phase adjust below) rather than a ref read during render. It
+  // advances while focused, and — once, after the release commit — when a
+  // blurred epoch change has been let through (the effect below), so a
+  // credential change that lands while blurred reads as `epochChanged` for
+  // exactly one release render, not until focus and not forever.
   const [epochAtFocus, setEpochAtFocus] = React.useState(epoch);
   if (focused && epochAtFocus !== epoch) setEpochAtFocus(epoch);
   const epochChanged = epoch !== epochAtFocus;
+  // Advance past the change *after* the release commit, so the bypass below
+  // frees the held tree exactly once. Without this, `epochChanged` stayed
+  // true for the rest of the blurred tab's life: `ThemeGate` received
+  // `focused={true}` permanently, the theme freeze never re-engaged, and a
+  // later theme flip repainted the whole blurred tree immediately (the
+  // ~4s / 68-frame repaint `ThemeGate` exists to prevent) instead of
+  // deferring to focus. The effect runs only after the commit in which
+  // `focused || epochChanged` let the gate sync its held element to the
+  // post-change children, so the next render holds *that* tree — stale
+  // pre-change account data is still released, and ordinary blurred
+  // updates after it are held again until focus.
+  React.useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- post-commit advance by design: a render-phase advance would cancel the bypass before `ThemeGate` ever commits the released tree, and the `epochChanged` guard makes this one-shot per epoch change, not a cascade
+    if (!focused && epochChanged) setEpochAtFocus(epoch);
+  }, [focused, epochChanged, epoch]);
   // The epoch bypass: `ThemeGate` otherwise holds a blurred tab's last
   // element tree until focus or a theme change — never on a credential
   // change. Disconnect navigates away (unmounting the tabs), but the
@@ -229,6 +274,7 @@ function ScreenBody({
   scroll = true,
   onRefresh,
   refreshing = false,
+  refreshDisabled = false,
   refreshTitle,
   contentStyle,
   testID,
@@ -266,26 +312,45 @@ function ScreenBody({
       <Pressable
         testID="screen-web-refresh"
         onPress={onRefresh}
-        disabled={refreshing}
+        disabled={refreshing || refreshDisabled}
         accessibilityRole="button"
         accessibilityLabel={
           refreshing
             ? `Refreshing${refreshTitle ? `, ${refreshTitle}` : ''}`
             : `Refresh${refreshTitle ? `, ${refreshTitle}` : ''}`
         }
-        accessibilityState={{ disabled: refreshing, busy: refreshing }}
-        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+        accessibilityState={{ disabled: refreshing || refreshDisabled, busy: refreshing }}
+        style={({
+          pressed,
+          hovered,
+          focused,
+        }: {
+          pressed: boolean;
+          hovered?: boolean;
+          focused?: boolean;
+        }) => [
           styles.webRefresh,
           {
             minHeight: 44,
             paddingHorizontal: theme.spacing.lg,
             borderRadius: theme.radius.pill,
-            backgroundColor: theme.colors.surfaceElevated,
+            // Hover takes the same pressed wash as a press (the house
+            // `pressed || hovered` rule), and strengthens the border —
+            // gated on *both* disabled reasons, so a pill that is busy or
+            // inside its Retry-After wait never washes as if it invited a
+            // pull it would refuse.
+            backgroundColor:
+              (pressed || hovered) && !refreshing && !refreshDisabled
+                ? theme.colors.surfacePressed
+                : theme.colors.surfaceElevated,
             borderWidth: theme.hairline,
-            borderColor: theme.colors.border,
+            borderColor:
+              hovered && !refreshing && !refreshDisabled
+                ? theme.colors.borderStrong
+                : theme.colors.border,
           },
-          pressed && !refreshing ? { opacity: theme.press.opacity } : null,
-          focused && !refreshing
+          pressed && !refreshing && !refreshDisabled ? { opacity: theme.press.opacity } : null,
+          focused && !refreshing && !refreshDisabled
             ? {
                 outlineColor: theme.colors.accent,
                 outlineWidth: 2,
@@ -294,7 +359,7 @@ function ScreenBody({
             : null,
         ]}
       >
-        <Text variant="captionStrong" tone={refreshing ? 'disabled' : 'accent'}>
+        <Text variant="captionStrong" tone={refreshing || refreshDisabled ? 'disabled' : 'accent'}>
           {refreshing ? 'Refreshing…' : 'Refresh'}
         </Text>
       </Pressable>
@@ -401,6 +466,7 @@ function ScreenBody({
             <RefreshControl
               refreshing={refreshing}
               onRefresh={onRefresh}
+              enabled={!refreshDisabled}
               // `textTertiary`, never the accent — §6.9 says so explicitly: a
               // brand-bright spinner on a refresh the user already triggered
               // reads as an error state.

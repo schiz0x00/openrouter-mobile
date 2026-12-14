@@ -20,7 +20,7 @@
  */
 
 import React, { memo, useCallback, useMemo, useRef, type ReactNode } from 'react';
-import { I18nManager, PixelRatio, Pressable, StyleSheet, View } from 'react-native';
+import { I18nManager, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -30,10 +30,10 @@ import Animated, {
 
 import type { RankedItem } from '../../lib/analytics/series';
 import { easeOut } from '../../theme/motion';
-import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { useTabFocused } from '../../hooks/useTabWarm';
 import { Text } from '../ui/Text';
-import { Icon } from '../ui/Icon';
+import { RowChevron } from '../ui/Icon';
 
 const AnimatedView = Animated.createAnimatedComponent(View);
 
@@ -46,9 +46,12 @@ export interface RankedBarsProps {
   onPressItem?: (item: RankedItem) => void;
   /**
    * Whether a row is a press target, when `onPressItem` is supplied.
-   * Defaults to `key !== '__other__'`: the synthetic folded tail is not an
-   * entity a caller can navigate to, so it must never render as a button
-   * with a press state and no effect (charts#7). A caller with stricter
+   * Defaults to `key !== '__other__' && key !== 'unknown'`: the synthetic
+   * folded tail and the `unknown` sentinel (missing data, e.g. an unreported
+   * model or provider) are not entities a caller can navigate to, so neither
+   * must ever render as a button with a press state and no effect
+   * (charts#7). A renamed real group (`__other__#name`) matches neither
+   * check and stays pressable. A caller with stricter
    * rules (model rows only, say) passes its own predicate; non-pressable
    * rows inside an interactive list render as one grouped accessible node
    * (never a hinted pseudo-button), so they are a single screen-reader stop
@@ -118,7 +121,13 @@ const BAR_HEIGHT = 8;
  */
 const VALUE_COLUMN_WIDTH = 84;
 
-/** The synthetic folded-tail key `buildRanked` emits for the collapsed rest. */
+/**
+ * Synthetic keys demoted like the folded tail: `__other__`, the key
+ * `buildRanked` emits for the collapsed rest, and the producers' `'unknown'`
+ * sentinel for missing data. A real group literally named `__other__` is
+ * renamed upstream to `__other__#name`, which deliberately matches neither
+ * check and keeps full-strength tone and pressability.
+ */
 const OTHER_KEY = '__other__';
 
 /** A detail segment that is nothing but a formatted percent, e.g. `0%`, `12%`. */
@@ -212,6 +221,18 @@ export const RankedBars = memo(function RankedBars({
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const focused = useTabFocused();
+  // The entrance gate reaches rows through one stable ref object, written
+  // during render (the `VendorLogo`/`ToggleRow` precedent) so a row effect
+  // reading it in the same commit sees the current value. Passing the gate
+  // as a boolean prop instead put it in `rankedBarPropsEqual`: every tab
+  // switch flipped `animate` on every row, busting each row's memo and
+  // re-executing row bodies (leading logos included) to change nothing
+  // visual once entrances have settled. The ref identity never changes, so
+  // a focus flip re-renders only this cheap parent shell and the memoised
+  // rows bail out; a row reads the gate only when its effect next runs (a
+  // ratio change), which is the only moment it can matter.
+  const animateRef = useRef(!reduceMotion && focused);
+  animateRef.current = !reduceMotion && focused;
 
   const rows = useMemo(() => items.slice(0, maxRows), [items, maxRows]);
   const max = useMemo(
@@ -235,6 +256,10 @@ export const RankedBars = memo(function RankedBars({
       const now = Date.now();
       if (now - lastPressRef.current < 600) return;
       lastPressRef.current = now;
+      // House press language (`ListRow`/`Button`): a selection haptic on the
+      // accepted press — after the double-tap lock, so a swallowed repeat
+      // tap ticks nothing.
+      void haptics.selection();
       onPressItem?.(item);
     },
     [onPressItem]
@@ -272,11 +297,12 @@ export const RankedBars = memo(function RankedBars({
    * colours re-flow on every re-sort, so "orange is Anthropic" for thirty
    * seconds and "orange is Meta" the moment the user changes the range. A
    * single-series ranking is slot 1 for every row. The folded `__other__`
-   * tail is muted to the tertiary ink, since it is an aggregate, not an
-   * entity either.
+   * tail — and the `'unknown'` sentinel for missing data — is muted to the
+   * tertiary ink, since neither is an entity.
    */
   const seriesColor = color ?? theme.series[0] ?? theme.colors.accent;
-  const pressablePredicate = isItemPressable ?? ((item: RankedItem) => item.key !== OTHER_KEY);
+  const pressablePredicate =
+    isItemPressable ?? ((item: RankedItem) => item.key !== OTHER_KEY && item.key !== 'unknown');
 
   // Probe only: whether *any* row renders a leading slot decides the spacer
   // rows without one reserve. The element itself is created inside the row
@@ -295,7 +321,7 @@ export const RankedBars = memo(function RankedBars({
   const body = (
     <>
       {rows.map((item, index) => {
-        const isOther = item.key === OTHER_KEY;
+        const isOther = item.key === OTHER_KEY || item.key === 'unknown';
         return (
           <RankedBar
             key={item.key}
@@ -313,7 +339,7 @@ export const RankedBars = memo(function RankedBars({
             accessibilityHint={accessibilityHint}
             pressable={onPressItem !== undefined && pressablePredicate(item)}
             onPressItem={handlePressItem}
-            animate={!reduceMotion && focused}
+            animateRef={animateRef}
           />
         );
       })}
@@ -357,7 +383,14 @@ interface RankedBarOwnProps {
   pressable: boolean;
   /** The parent's single stable, press-locked handler — no per-row closure. */
   onPressItem?: (item: RankedItem) => void;
-  animate: boolean;
+  /**
+   * The parent's stable entrance-gate ref (`!reduceMotion && focused`),
+   * read inside the row effect — never compared in the memo equality and
+   * never a render input, so a focus flip cannot bust the row memo. The
+   * single exception is the mount-time shared-value seed, which reads it
+   * once, before the row's first commit exists.
+   */
+  animateRef: { readonly current: boolean };
 }
 
 /**
@@ -366,9 +399,17 @@ interface RankedBarOwnProps {
  * rows compare field-by-field and the leading slot by its renderer's
  * identity. A `true` here means the visible row — label, value, detail,
  * bar ratio inputs, leading logo — is identical, so skipping the render
- * cannot stale anything.
+ * cannot stale anything. Font scale is deliberately absent: the leaf's
+ * `useWindowDimensions` subscription re-renders it on a Dynamic Type
+ * change past this equality, which is exactly how the value column
+ * refreshes mid-session.
  */
 function rankedBarPropsEqual(prev: RankedBarOwnProps, next: RankedBarOwnProps): boolean {
+  // `animateRef` is deliberately absent: it is one stable object for the
+  // list's whole life, so comparing it could only ever say "equal" — and
+  // the boolean gate it replaced flipped on every tab switch, which is
+  // exactly what busting announced. An equality that cannot vary is not
+  // an equality.
   return (
     rankedItemEqual(prev.item, next.item) &&
     Object.is(prev.max, next.max) &&
@@ -383,8 +424,7 @@ function rankedBarPropsEqual(prev: RankedBarOwnProps, next: RankedBarOwnProps): 
     prev.interactive === next.interactive &&
     prev.accessibilityHint === next.accessibilityHint &&
     prev.pressable === next.pressable &&
-    prev.onPressItem === next.onPressItem &&
-    prev.animate === next.animate
+    prev.onPressItem === next.onPressItem
   );
 }
 
@@ -403,10 +443,10 @@ const RankedBar = memo(function RankedBar({
   accessibilityHint,
   pressable,
   onPressItem,
-  animate,
+  animateRef,
 }: RankedBarOwnProps) {
   const theme = useTheme();
-  const isOther = item.key === OTHER_KEY;
+  const isOther = item.key === OTHER_KEY || item.key === 'unknown';
   // A zero max means every item is zero. There is no magnitude to encode, so
   // the row collapses to a compact label/value line with **no track at all** —
   // the old full-width empty pill read as a 100% bar encoding nothing, twelve
@@ -417,7 +457,7 @@ const RankedBar = memo(function RankedBar({
     showTrack && Number.isFinite(item.value) && Number.isFinite(max) && max > 0
       ? Math.max(0, Math.min(1, item.value / max))
       : 0;
-  const progress = useSharedValue(animate ? 0 : ratio);
+  const progress = useSharedValue(animateRef.current ? 0 : ratio);
   // The index stagger is a first-mount entrance only: replaying it on every
   // ratio change (range/metric switch) made in-memory switches wipe in for
   // half a second precisely while the user was comparing shapes
@@ -425,14 +465,21 @@ const RankedBar = memo(function RankedBar({
   const hasAnimatedRef = useRef(false);
 
   React.useEffect(() => {
+    const animate = animateRef.current;
     if (!animate) {
       progress.value = ratio;
       hasAnimatedRef.current = true;
       return;
     }
     if (progress.value === ratio) {
-      // Animate flip (e.g. reduceMotion resolved) after the bar already sits
-      // at its ratio: do not schedule a redundant withTiming.
+      // The bar already sits at its ratio — but a delayed entrance armed at
+      // mount may still be pending behind `progress.value` (it reads the
+      // pre-delay value, which is exactly why this branch was taken).
+      // Assigning the current ratio cancels that pending/delayed animation;
+      // returning without it let the stale mount-ratio timing fire anyway,
+      // painting the old magnitude beside the new label until the next
+      // ratio change.
+      progress.value = ratio;
       hasAnimatedRef.current = true;
       return;
     }
@@ -445,7 +492,7 @@ const RankedBar = memo(function RankedBar({
       return;
     }
     progress.value = withTiming(ratio, { duration: 420, easing: easeOut(theme) });
-  }, [ratio, index, animate, progress, theme]);
+  }, [ratio, index, animateRef, progress, theme]);
 
   const fillStyle = useAnimatedStyle(() => ({
     transform: [{ scaleX: progress.value }],
@@ -458,8 +505,11 @@ const RankedBar = memo(function RankedBar({
   // as `anthropic/claude-…` shows its author and its tail at any Dynamic
   // Type size instead of being permanently ellipsised into the single line
   // a 360dp row and the scaled value column left it. Short labels still
-  // occupy one line — `numberOfLines` is a cap, not a height.
-  const fontScaleRaw = PixelRatio.getFontScale();
+  // occupy one line — `numberOfLines` is a cap, not a height. The scale is
+  // read through `useWindowDimensions`, not a one-shot `PixelRatio` read:
+  // the hook subscription inside this memoised leaf forces its own
+  // re-render on a Dynamic Type change, past `rankedBarPropsEqual`.
+  const { fontScale: fontScaleRaw } = useWindowDimensions();
   const fontScale = Number.isFinite(fontScaleRaw) ? Math.min(2, Math.max(1, fontScaleRaw)) : 1;
   const valueColumnWidth = VALUE_COLUMN_WIDTH * Math.min(1.3, fontScale);
   const leadingNode = renderLeading?.(item);
@@ -495,11 +545,19 @@ const RankedBar = memo(function RankedBar({
             },
           ]}
         >
+          {/* The value may wrap to two lines (the reserved `minHeight`
+              above already scales to hold value+detail at full Dynamic
+              Type, and a wrapped value grows the column past that floor):
+              a long figure — a revalued request count, a large exact
+              amount — must never tail-ellipsise into a wrong primary
+              number. The 1.3 glyph cap matches the column-width cap, so
+              the pair grows together instead of glyphs outrunning width. */}
           <Text
             variant="captionStrong"
             tone={isOther ? 'tertiary' : 'primary'}
             tabular
-            numberOfLines={1}
+            numberOfLines={2}
+            maxFontSizeMultiplier={1.3}
             style={styles.valueText}
           >
             {formatValue(item.value)}
@@ -511,6 +569,7 @@ const RankedBar = memo(function RankedBar({
               tabular
               numberOfLines={1}
               ellipsizeMode="middle"
+              maxFontSizeMultiplier={1.3}
               style={styles.detail}
             >
               {detail}
@@ -519,7 +578,7 @@ const RankedBar = memo(function RankedBar({
         </View>
         {pressable ? (
           <View style={styles.chevronSlot}>
-            <Icon name="chevron" size={16} tone="tertiary" />
+            <RowChevron size={16} tone="tertiary" />
           </View>
         ) : reserveChevron ? (
           <View style={styles.chevronSlot} />
@@ -580,9 +639,24 @@ const RankedBar = memo(function RankedBar({
       // touch floor for the trackless all-zero case where the content alone
       // is only ~36pt. Min-height rather than `hitSlop`, because hitSlop
       // enlarges the touch area but not the frame a screen reader announces.
-      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
         styles.tappable,
-        pressed ? styles.pressed : null,
+        // House press language (`ListRow`/`Button`): pressed and web-hover
+        // fill `surfacePressed` rather than dimming the whole row to 0.6
+        // opacity — opacity washed the secondary label to ~2.9:1 during
+        // the press, under AA. A fill communicates press without touching
+        // any text colour.
+        pressed || hovered
+          ? { backgroundColor: theme.colors.surfacePressed, borderRadius: theme.radius.sm }
+          : null,
         focused
           ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
           : null,
@@ -614,5 +688,4 @@ const styles = StyleSheet.create({
   rowContent: { paddingVertical: 6 },
   leadingSpacer: { width: 20, marginEnd: 8 },
   tappable: { justifyContent: 'center', minHeight: 44 },
-  pressed: { opacity: 0.6 },
 });

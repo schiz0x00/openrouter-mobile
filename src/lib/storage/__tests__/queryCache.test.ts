@@ -552,7 +552,9 @@ describe('restorePublicQueryCache', () => {
 
     const target = clientWith([]);
     await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
-    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+    expect(target.getQueryData(queryKeys.models())).toEqual([
+      expect.objectContaining({ id: 'openai/gpt' }),
+    ]);
     expect(target.getQueryData(queryKeys.providerIcons())).toEqual([{ slug: 'openai' }]);
   });
 
@@ -566,7 +568,9 @@ describe('restorePublicQueryCache', () => {
 
     const target = clientWith([]);
     await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
-    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+    expect(target.getQueryData(queryKeys.models())).toEqual([
+      expect.objectContaining({ id: 'openai/gpt' }),
+    ]);
     expect(target.getQueryData(queryKeys.providerIcons())).toEqual([{ slug: 'openai' }]);
     // Migrated: the legacy file is gone so it can never shadow a bucket file.
     expect(fs.__store.has(LEGACY_URI)).toBe(false);
@@ -610,7 +614,9 @@ describe('restorePublicQueryCache', () => {
 
     const target = clientWith([]);
     await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
-    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+    expect(target.getQueryData(queryKeys.models())).toEqual([
+      expect.objectContaining({ id: 'openai/gpt' }),
+    ]);
     expect(target.getQueryData(queryKeys.providerIcons())).toEqual([{ slug: 'openai' }]);
     expect(target.getQueryData(['providers', 'public'])).toEqual([{ slug: 'openai' }]);
     expect(target.getQueryData(queryKeys.credits('management', 1))).toBeUndefined();
@@ -687,7 +693,9 @@ describe('restorePublicQueryCache', () => {
     const target = clientWith([]);
     // The catalog still hydrates in memory for this launch…
     await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
-    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+    expect(target.getQueryData(queryKeys.models())).toEqual([
+      expect.objectContaining({ id: 'openai/gpt' }),
+    ]);
     // …but the fallback survives, so the next launch can retry the migration
     // instead of cold-downloading a catalog that was right there.
     expect(fs.__store.has(LEGACY_URI)).toBe(true);
@@ -711,7 +719,9 @@ describe('restorePublicQueryCache', () => {
 
     held.release();
     await expect(restoring).resolves.toBe(true);
-    expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+    expect(target.getQueryData(queryKeys.models())).toEqual([
+      expect.objectContaining({ id: 'openai/gpt' }),
+    ]);
   });
 
   it('hydrates at the bounded deferral when interactions never finish', async () => {
@@ -732,7 +742,9 @@ describe('restorePublicQueryCache', () => {
 
       await jest.advanceTimersByTimeAsync(PERSIST_MAX_DEFERRAL_MS);
       await expect(restoring).resolves.toBe(true);
-      expect(target.getQueryData(queryKeys.models())).toEqual([{ id: 'openai/gpt' }]);
+      expect(target.getQueryData(queryKeys.models())).toEqual([
+        expect.objectContaining({ id: 'openai/gpt' }),
+      ]);
       expect(held.cancels[0]).toHaveBeenCalled();
     } finally {
       jest.clearAllTimers();
@@ -759,5 +771,120 @@ describe('restorePublicQueryCache', () => {
     await expect(restoring).resolves.toBe(false);
     expect(target.getQueryData(queryKeys.models())).toBeUndefined();
     expect(fs.__store.has(MODELS_URI)).toBe(false);
+  });
+
+  it('revalidates restored rows: malformed catalog rows drop, good rows survive', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([
+      {
+        key: queryKeys.models(),
+        data: [null, { id: 123 }, { id: 'openai/gpt' }, 'junk'],
+      },
+    ]);
+    fs.__store.set(
+      MODELS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'models')
+    );
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
+    const restored = target.getQueryData(queryKeys.models()) as { id: unknown }[];
+    expect(restored.map((m) => m.id)).toEqual(['openai/gpt']);
+  });
+
+  it('drops a bucket whose catalog envelope is not an array instead of hydrating it', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([{ key: queryKeys.models(), data: {} }]);
+    fs.__store.set(
+      MODELS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'models')
+    );
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(false);
+    expect(target.getQueryData(queryKeys.models())).toBeUndefined();
+  });
+
+  it('normalises a negative stored price and wrong-typed containers instead of rendering -$1,000,000', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([
+      {
+        key: queryKeys.models(),
+        data: [
+          {
+            id: 'openai/gpt',
+            architecture: { input_modalities: 'text', output_modalities: [1, 'text'] },
+            pricing: {
+              prompt: -1,
+              completion: '0.5',
+              overrides: [{ utc_days: 5, prompt: 1 }],
+            },
+          },
+        ],
+      },
+    ]);
+    fs.__store.set(
+      MODELS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'models')
+    );
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
+    const restored = target.getQueryData(queryKeys.models()) as [
+      {
+        pricing: {
+          prompt: unknown;
+          completion: unknown;
+          overrides: { utc_days: unknown }[] | null;
+        } | null;
+        architecture: { input_modalities: unknown; output_modalities: unknown } | null;
+      },
+    ];
+    expect(restored).toHaveLength(1);
+    expect(restored[0]?.pricing?.prompt).toBeNull();
+    expect(restored[0]?.pricing?.completion).toBe(0.5);
+    expect(restored[0]?.pricing?.overrides?.[0]?.utc_days).toBeNull();
+    expect(restored[0]?.architecture?.input_modalities).toBeNull();
+    expect(restored[0]?.architecture?.output_modalities).toEqual(['text']);
+  });
+
+  it('revalidates provider rows: non-string slugs and names drop alone', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([
+      {
+        key: queryKeys.providerIcons(),
+        data: [{ slug: 42 }, { slug: 'openai', displayName: { name: 'x' } }, { slug: 'anthropic' }],
+      },
+      { key: ['providers', 'public'], data: [{ slug: { bad: true } }, { slug: 'openai' }] },
+    ]);
+    fs.__store.set(
+      PROVIDERS_URI,
+      storedPayload(source, (q) => q.queryKey[0] === 'providers')
+    );
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(true);
+    expect(
+      (target.getQueryData(queryKeys.providerIcons()) as { slug: unknown }[]).map((p) => p.slug)
+    ).toEqual(['anthropic']);
+    expect(
+      (target.getQueryData(['providers', 'public']) as { slug: unknown }[]).map((p) => p.slug)
+    ).toEqual(['openai']);
+  });
+
+  it('does not hydrate a restored query that is not a success payload', async () => {
+    const { qc, fs } = freshQueryCache();
+    const source = clientWith([{ key: queryKeys.models(), data: [{ id: 'openai/gpt' }] }]);
+    const payload = JSON.parse(storedPayload(source, (q) => q.queryKey[0] === 'models')) as {
+      state: { queries: { state: { status: string } }[] };
+    };
+    const firstQuery = payload.state.queries[0];
+    if (!firstQuery) throw new Error('expected one stored query');
+    firstQuery.state.status = 'pending';
+    fs.__store.set(MODELS_URI, JSON.stringify(payload));
+
+    const target = clientWith([]);
+    await expect(qc.restorePublicQueryCache(target)).resolves.toBe(false);
+    expect(target.getQueryData(queryKeys.models())).toBeUndefined();
   });
 });

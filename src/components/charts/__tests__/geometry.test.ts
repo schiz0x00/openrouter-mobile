@@ -15,10 +15,13 @@ import {
   countDomainMaxFor,
   countTicksFor,
   domainMaxFor,
+  linearPath,
+  linearPathWithGaps,
   linearScale,
   nearestIndex,
   niceTicks,
   selectTickIndices,
+  timeScale,
 } from '../geometry';
 
 /** The `M x y` start point of an arc path, as written. */
@@ -155,6 +158,103 @@ describe('linearScale', () => {
     expect(scale(0)).toBe(100);
     expect(scale(10)).toBe(0);
     expect(scale(2.5)).toBe(75);
+  });
+});
+
+describe('timeScale', () => {
+  it('includes both domain endpoints and emits targetCount + 1 ticks', () => {
+    // The contract the x-axis rests on: the first and last buckets are always
+    // labelled, even where a nice-tick walk would skip the ends.
+    const scale = timeScale([0, 100], [0, 500]);
+    expect(scale.ticks).toEqual([0, 25, 50, 75, 100]);
+    expect(scale.ticks).toHaveLength(5);
+    expect(scale.domain).toEqual([0, 100]);
+    expect(scale.range).toEqual([0, 500]);
+    expect(scale(0)).toBe(0);
+    expect(scale(50)).toBe(250);
+    expect(scale(100)).toBe(500);
+  });
+
+  it('honours a custom targetCount, including a single interval', () => {
+    expect(timeScale([1000, 2000], [0, 100], 2).ticks).toEqual([1000, 1500, 2000]);
+    expect(timeScale([1000, 2000], [0, 100], 1).ticks).toEqual([1000, 2000]);
+    // Millisecond timestamps on a divisible span end exactly on the domain.
+    const t0 = Date.parse('2026-09-21T00:00:00.000Z');
+    const t1 = t0 + 7 * 86_400_000;
+    const ticks = timeScale([t0, t1], [0, 700], 7).ticks;
+    expect(ticks).toHaveLength(8);
+    expect(ticks[0]).toBe(t0);
+    expect(ticks[ticks.length - 1]).toBe(t1);
+  });
+
+  it('keeps every tick at the single endpoint for a zero-span domain', () => {
+    const scale = timeScale([5, 5], [0, 100]);
+    expect(scale.ticks).toEqual([5, 5, 5, 5, 5]);
+    // Zero span still maps through the linear midpoint, never NaN.
+    expect(scale(5)).toBe(50);
+  });
+});
+
+describe('linearPath', () => {
+  it('returns an empty path for no points', () => {
+    expect(linearPath([])).toBe('');
+  });
+
+  it('draws a single point as a bare moveto', () => {
+    expect(linearPath([{ x: 4, y: 2 }])).toBe('M 4 2');
+  });
+
+  it('joins points with lineto commands and rounds coordinates to 2dp', () => {
+    // Every time-series line is this string: one `M`, then an `L` per point,
+    // each coordinate re-rounded (`Number(n.toFixed(2))`, so trailing zeros
+    // collapse: `20.5`, not `20.50`).
+    expect(
+      linearPath([
+        { x: 1.234, y: 5.678 },
+        { x: 10, y: 20.5 },
+        { x: -3.456, y: 0 },
+      ])
+    ).toBe('M 1.23 5.68 L 10 20.5 L -3.46 0');
+  });
+});
+
+describe('linearPathWithGaps', () => {
+  it('breaks the path at a null gap: a new M sub-path per measured run', () => {
+    expect(
+      linearPathWithGaps([
+        { x: 10, y: 20 },
+        { x: 20, y: 10 },
+        null,
+        { x: 30, y: 30 },
+        { x: 40, y: 20 },
+      ])
+    ).toBe('M 10 20 L 20 10 M 30 30 L 40 20');
+  });
+
+  it('returns an empty path for empty and all-null inputs', () => {
+    expect(linearPathWithGaps([])).toBe('');
+    expect(linearPathWithGaps([null, null, null])).toBe('');
+  });
+
+  it('ignores leading, trailing and consecutive nulls', () => {
+    expect(linearPathWithGaps([null, { x: 1, y: 2 }, null, null, { x: 3, y: 4 }, null])).toBe(
+      'M 1 2 M 3 4'
+    );
+  });
+
+  it('draws an isolated measured point as a bare moveto, like linearPath', () => {
+    expect(linearPathWithGaps([null, { x: 5, y: 6 }, null])).toBe('M 5 6');
+    expect(linearPathWithGaps([{ x: 5, y: 6 }])).toBe('M 5 6');
+  });
+
+  it('is byte-identical to linearPath when there are no gaps', () => {
+    const points = [
+      { x: 1.234, y: 5.678 },
+      { x: 10, y: 20.5 },
+      { x: -3.456, y: 0 },
+    ];
+    expect(linearPathWithGaps(points)).toBe(linearPath(points));
+    expect(linearPathWithGaps(points)).toBe('M 1.23 5.68 L 10 20.5 L -3.46 0');
   });
 });
 

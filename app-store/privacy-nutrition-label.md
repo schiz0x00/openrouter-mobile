@@ -138,7 +138,8 @@ The credential profile is the row that makes the "Identifiers → User ID" answe
 honest one: `creator_user_id` comes back on `GET /api/v1/key` and is written to
 `or.credentialProfile.v1`, where it stays — it is never sent anywhere. What is sent
 on every authenticated request is the API key itself (`Authorization: Bearer …`,
-`src/lib/api/client.ts:519`), from which OpenRouter derives the account server-side.
+`attempt()` in `src/lib/api/client.ts` line 578), from which OpenRouter derives the
+account server-side.
 
 The theme and marketplace-visibility preferences are not account data and are not
 declared — the visibility preference's only transmission is the literal `hidden` header
@@ -147,18 +148,18 @@ analytics, generation detail) are held in the in-memory TanStack Query cache onl
 one persisted slice is credential-free public data — the `models` catalog and
 `providers` (incl. provider icons) queries, allow-listed in
 `src/lib/storage/queryCache.ts`; nothing account-derived is ever written to disk.
-Disconnect leaves the theme preference, this marketplace-visibility preference and the
-public catalog/logo caches in place, and only the full wipe removes them: Settings →
-Disconnect resets the marketplace-visibility preference to off (so a `hidden` choice
-made under one account is not inherited by the next account connected on this device),
-and Settings → Privacy → Delete all local data sweeps every `or.*` key — theme and
+Settings → Disconnect leaves the theme preference and the public catalog/logo caches
+in place, and resets the marketplace-visibility preference to off (so a `hidden` choice
+made under one account is not inherited by the next account connected on this device);
+Settings → Privacy → Delete all local data sweeps every `or.*` key — theme and
 `or.appVisibility.v1` included — together with the public catalog files and the lab-logo
 image cache.
 
 ### What is transmitted
 
 Two fixed attribution headers, none of which contains information about the user, plus
-the user's own API key on authenticated account requests. `src/lib/api/client.ts:61-64`:
+the user's own API key on authenticated account requests. `ATTRIBUTION_HEADERS` in
+`src/lib/api/client.ts` lines 62-65:
 
 ```
 HTTP-Referer:       https://openrouter.ai/settings/keys
@@ -169,9 +170,9 @@ These are OpenRouter's public app-ranking attribution fields. They are set to co
 build time; there is no per-user value, and they are not read from device state. One
 further header is conditional, not constant: `X-OpenRouter-App-Visibility: hidden` is
 sent only when the user turns on the marketplace-visibility toggle in Settings
-(`src/lib/api/client.ts:421`). The connect/verify probe (`probeKey` in
-`src/state/credential.ts`) is the one exception to the pair above: it sends no
-attribution headers at all, only `Accept` and `Authorization`.
+(`appHiddenFromMarketplace` in `attempt()` in `src/lib/api/client.ts` line 480). Sent on API
+requests — account, public catalog and the connect check; logo loads send neither
+header.
 
 Logo requests are separate and carry none of the above: no `Authorization` header and no
 attribution headers, only `User-Agent: OpenRouterMobile/1.0`. A favicon lookup sends the
@@ -210,17 +211,36 @@ against the same binary. The manifest declares:
 `NSPrivacyAccessedAPICategoryActiveKeyboards` is **not** declared: there is no call site
 of `UITextInputMode.activeInputModes` anywhere in the app or its dependencies.
 
-`NSPrivacyCollectedDataTypes` is empty and `NSPrivacyTracking` is `false`.
+`NSPrivacyCollectedDataTypes` declares **two** data types in the shipped
+`assets/PrivacyInfo.xcprivacy`, and `NSPrivacyTracking` is `false`:
 
-**One thing a reviewer will notice, and it is not a contradiction.** The privacy
-manifest's `NSPrivacyCollectedDataTypes` is empty while the App Privacy label declares
-one data type. These are different instruments: the manifest describes what the binary
-*collects from the person using the device* for Apple's required-reason and tracking
-analysis, and OpenRouter is the account holder; the App Store Connect label describes
-what *the developer* collects. The manifest is also the more conservative of the two
-statements, so a discrepancy in that direction cannot be read as an under-declaration.
-**Do not "fix" the manifest to match the label** — adding a collected-data type there
-would assert that the developer receives the data, which is false.
+| `NSPrivacyCollectedDataType` | Linked | Tracking | Purpose |
+| --- | --- | --- | --- |
+| `NSPrivacyCollectedDataTypeCredentials` (the OpenRouter API key the user pastes in) | Yes | No | App Functionality |
+| `NSPrivacyCollectedDataTypeUserID` (the OpenRouter account user id) | Yes | No | App Functionality |
+
+**One thing a reviewer will notice, and which direction it runs matters.** The shipped
+privacy manifest declares **two** collected data types (Credentials and User ID) while
+this App Privacy label declares **one** (Identifiers → User ID) — so, on this point, the
+manifest is the *more* inclusive of the two statements, not the less. An earlier draft
+of this section claimed the manifest's list was empty and instructed the publisher not
+to "fix" the manifest to match the label; that was backwards against the shipped plist
+and has been removed. These are different instruments — the manifest describes what the
+binary collects for Apple's required-reason and tracking analysis, and OpenRouter is the
+account holder; the App Store Connect label describes what *the developer* collects —
+but App Review cross-checks the two against the same binary, so the mismatch must be
+described as it is, not smoothed over.
+
+**Decision recorded (2026-12-14): the shipped manifest is the source of truth and its
+two declarations stay.** The publisher must close the remaining gap deliberately at the
+next App Store Connect filing — either declare Credentials in the label as well (keeping
+the manifest as shipped), or, if App Store Connect offers no Credentials category to
+declare, narrow the manifest to User ID only in the same change set as this file,
+`privacy-policy.md`, `play-data-safety.md` and `app-store-review-notes.md`. Until that
+election is made in App Store Connect, do not strip a type from the manifest on its own:
+an undocumented, one-sided edit is exactly how the manifest and the label came to
+disagree in the first place. The current direction (manifest declares more than the
+label) over-declares rather than under-declares, which is the safe side to be wrong on.
 
 ---
 

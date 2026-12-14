@@ -1,5 +1,6 @@
 import {
   buildProviderIconMap,
+  initialsForVendor,
   normalizeVendor,
   vendorLogoCandidates,
   type ProviderIconMap,
@@ -20,6 +21,61 @@ describe('normalizeVendor', () => {
     expect(normalizeVendor('AionLabs')).toBe('aionlabs');
     expect(normalizeVendor('~aion-labs')).toBe('aionlabs');
     expect(normalizeVendor('  Meta-Llama ')).toBe('metallama');
+  });
+
+  it('keeps fully non-ASCII names instead of collapsing them to an empty key', () => {
+    // CJK/Arabic/Cyrillic provider names stripped to '' on both the build
+    // and lookup side under the old [^a-z0-9] class, so no spelling resolved.
+    expect(normalizeVendor('中文实验室')).toBe('中文实验室');
+    expect(normalizeVendor('مختبر النماذج')).toBe('مختبرالنماذج');
+    expect(normalizeVendor('Лаборатория')).toBe('лаборатория');
+    expect(normalizeVendor('~  Café-Labs ')).toBe('cafélabs');
+  });
+
+  it('keys composed and decomposed spellings identically (NFC)', () => {
+    expect(normalizeVendor('Café Labs')).toBe(normalizeVendor('Café Labs'));
+  });
+
+  it('coerces a non-string name to no key instead of throwing', () => {
+    // A malformed provider record must never throw `name.trim is not a
+    // function` in every VendorLogo reading the map.
+    for (const bad of [42, null, undefined, {}, [], true]) {
+      expect(() => normalizeVendor(bad as unknown as string)).not.toThrow();
+      expect(normalizeVendor(bad as unknown as string)).toBe('');
+    }
+    expect(vendorLogoCandidates(42 as unknown as string)).toEqual([]);
+  });
+});
+
+describe('initialsForVendor', () => {
+  it('derives initials from a fully non-ASCII name instead of ?', () => {
+    expect(initialsForVendor('中文实验室')).toBe('中');
+    expect(initialsForVendor('مختبر النماذج')).toBe('ما');
+    expect(initialsForVendor('Лаборатория ИИ')).toBe('ЛИ');
+  });
+
+  it('keeps the ASCII behaviour: variant prefix stripped, two parts, upper-cased', () => {
+    expect(initialsForVendor('~aion-labs')).toBe('AL');
+    expect(initialsForVendor('anthropic')).toBe('A');
+    expect(initialsForVendor('🚀 lab')).toBe('L');
+  });
+
+  it('falls back to the first grapheme of the label when no letter/number part exists', () => {
+    expect(initialsForVendor('🚀')).toBe('🚀');
+    expect(initialsForVendor('☀ sunshine')).toBe('S');
+  });
+
+  it('reserves ? for a genuinely empty label', () => {
+    expect(initialsForVendor('')).toBe('?');
+    expect(initialsForVendor('   ')).toBe('?');
+    expect(initialsForVendor('~')).toBe('?');
+  });
+
+  it('coerces a non-string label to ? instead of throwing', () => {
+    for (const bad of [42, null, undefined, {}]) {
+      expect(() => initialsForVendor(bad as unknown as string)).not.toThrow();
+      expect(initialsForVendor(bad as unknown as string)).toBe('?');
+    }
   });
 });
 
@@ -121,6 +177,43 @@ describe('buildProviderIconMap', () => {
     expect(buildProviderIconMap(providers)).not.toBe(icons);
   });
 
+  it('resolves a fully non-ASCII provider name from the live list', () => {
+    // Build and lookup share `normalizeVendor`; with the ASCII-only class
+    // both keyed '' and the provider's icon was recorded under no key.
+    const map = buildProviderIconMap([
+      { slug: 'unknown-slug', displayName: '中文实验室', icon: { url: '/images/icons/CJK.svg' } },
+    ]);
+    expect(vendorLogoCandidates('中文实验室', map)).toEqual([
+      'https://openrouter.ai/images/icons/CJK.svg',
+    ]);
+  });
+
+  it('skips rows whose slug/displayName/name is not a string instead of throwing', () => {
+    // One malformed record must not blank every logo: the bad spellings are
+    // skipped (no '' key, no throw) and a well-formed sibling still records.
+    const bad = [
+      { slug: 42, displayName: 'Numeric Slug', name: 'NumericSlug', icon: { url: '/i/N.svg' } },
+      {
+        slug: 'object-name',
+        displayName: { en: 'Object' },
+        name: ['Array'],
+        icon: { url: '/i/O.svg' },
+      },
+      { slug: 'good-lab', displayName: 'Good Lab', icon: { url: '/images/icons/Good.svg' } },
+    ] as unknown as typeof providers;
+    let map: ReturnType<typeof buildProviderIconMap> | undefined;
+    expect(() => {
+      map = buildProviderIconMap(bad);
+    }).not.toThrow();
+    expect(Object.hasOwn(map ?? {}, '')).toBe(false);
+    // Only the non-string spellings are skipped: the numeric-slug row's
+    // string displayName/name still record, and the object/array spellings
+    // of the second row add no keys while its string slug does.
+    expect(map?.['numericslug']).toBe('/i/N.svg');
+    expect(map?.['objectname']).toBe('/i/O.svg');
+    expect(map?.['goodlab']).toBe('/images/icons/Good.svg');
+  });
+
   it('prefers the author table for a lab, and the live list for a provider', () => {
     expect(vendorLogoUrl('aion-labs', icons, 'author')).toContain('image-proxy');
     expect(vendorLogoUrl('AionLabs', icons, 'provider')).toBe(
@@ -188,6 +281,91 @@ describe('icon URL hardening', () => {
       newlab: 'https://openrouter.ai/faviconV2?url=https://newlab.ai&size=256',
     };
     expect(vendorLogoCandidates('new-lab', icons)[0]).toContain('size=128');
+  });
+
+  it('rejects whitespace-only and empty icon URLs instead of treating them as the homepage', () => {
+    expect(vendorLogoCandidates('new-lab', { newlab: ' ' }, 'provider')).toEqual([]);
+    expect(vendorLogoCandidates('new-lab', { newlab: '' }, 'provider')).toEqual([]);
+    expect(vendorLogoCandidates('new-lab', { newlab: '  \n\t ' }, 'provider')).toEqual([]);
+    // Not recorded by the map build either: a truthy ' ' must not become a
+    // provider's recorded icon.
+    const map = buildProviderIconMap([{ slug: 'blank-lab', icon: { url: ' ' } }]);
+    expect(Object.hasOwn(map, 'blanklab')).toBe(false);
+    expect(vendorLogoCandidates('blank-lab', map, 'provider')).toEqual([]);
+  });
+
+  it('rejects a double-nested proxy whose innermost target is private', () => {
+    // The unwrap-one-layer hole: the outer layer is first-party, the middle
+    // layer is another proxy, and only the innermost target is the
+    // link-local metadata address. Validating one layer and short-circuiting
+    // first-party inners accepted this live.
+    const innermost = encodeURIComponent('http://169.254.169.254/latest/meta-data');
+    const middle = encodeURIComponent(
+      `https://openrouter.ai/api/frontend/v1/image-proxy?url=${innermost}`
+    );
+    const outer = `https://openrouter.ai/api/frontend/v1/image-proxy?url=${middle}`;
+    expect(vendorLogoCandidates('new-lab', { newlab: outer })).toEqual([]);
+    // The same shape ending at a legitimate public target still validates.
+    const goodInnermost = encodeURIComponent('https://cdn.example.com/icon.png');
+    const goodMiddle = encodeURIComponent(
+      `https://openrouter.ai/api/frontend/v1/image-proxy?url=${goodInnermost}`
+    );
+    const goodOuter = `https://openrouter.ai/api/frontend/v1/image-proxy?url=${goodMiddle}`;
+    const [goodCandidate] = vendorLogoCandidates('new-lab', { newlab: goodOuter });
+    expect(goodCandidate).toContain('/image-proxy?url=');
+  });
+
+  it('rejects nesting past the bound even when the innermost target is public', () => {
+    const wrap = (target: string): string =>
+      `https://openrouter.ai/api/frontend/v1/image-proxy?url=${encodeURIComponent(target)}`;
+    let url = 'https://cdn.example.com/icon.png';
+    for (let i = 0; i < 5; i += 1) url = wrap(url);
+    expect(vendorLogoCandidates('new-lab', { newlab: url })).toEqual([]);
+  });
+
+  it('validates the faviconV2 inner url= target, not just its size', () => {
+    // The gstatic `url=` parameter is the actual fetch target. A private or
+    // plaintext inner must reject whether the favicon URL arrives bare,
+    // proxied, or nested inside a first-party proxy URL.
+    for (const bad of [
+      'https://t0.gstatic.com/faviconV2?url=http://169.254.169.254/latest/meta-data&size=256',
+      'https://t0.gstatic.com/faviconV2?url=https://127.0.0.1/icon.png&size=256',
+      'https://t0.gstatic.com/faviconV2?url=http://example.com/icon.png&size=256',
+    ]) {
+      expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
+      const proxied = `https://openrouter.ai/api/frontend/v1/image-proxy?url=${encodeURIComponent(bad)}`;
+      expect(vendorLogoCandidates('new-lab', { newlab: proxied })).toEqual([]);
+    }
+    // A public https inner still validates, with the size rewritten.
+    const [candidate] = vendorLogoCandidates(
+      'new-lab',
+      { newlab: 'https://t0.gstatic.com/faviconV2?url=https://newlab.ai&size=256' },
+      'provider'
+    );
+    expect(candidate).toContain('/image-proxy?url=');
+    expect(decodeURIComponent(candidate!.split('url=')[1]!)).toContain('size=128');
+  });
+
+  it('rejects single-label and metadata hostnames', () => {
+    for (const bad of [
+      'https://metadata.google/icon.png',
+      'https://instance-data/icon.png',
+      'https://instance-data.example.com/icon.png',
+      'https://metadata/icon.png',
+      'https://intranet/icon.png',
+    ]) {
+      expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
+    }
+    // As a nested proxy target and as a favicon inner target, too.
+    const nested = `https://openrouter.ai/api/frontend/v1/image-proxy?url=${encodeURIComponent(
+      'https://metadata.google/computeMetadata/v1/'
+    )}`;
+    expect(vendorLogoCandidates('new-lab', { newlab: nested })).toEqual([]);
+    expect(
+      vendorLogoCandidates('new-lab', {
+        newlab: 'https://t0.gstatic.com/faviconV2?url=https://metadata.google/&size=128',
+      })
+    ).toEqual([]);
   });
 
   it('validates the nested target of an image-proxy URL', () => {

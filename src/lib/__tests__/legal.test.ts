@@ -77,8 +77,30 @@ describe('DATA_SUMMARY', () => {
 
   it('qualifies balance and activity by key tier instead of asserting them for everyone', () => {
     expect(DATA_SUMMARY).toContain(
-      'With a Management key the app reads your balance, usage and activity; with a regular key it reads only that key’s usage and limits'
+      'With a regular key the app reads that key’s usage and limits, the public catalog and endpoints, and a single generation record you look up by id'
     );
+    expect(DATA_SUMMARY).toContain(
+      'With a Management key it additionally reads your account balance, usage, activity and analytics'
+    );
+  });
+
+  it('discloses the stored generation content a regular key can read, with no false "only" clause', () => {
+    // Both tiers hold `generation.detail` (capabilities REGULAR/MANAGEMENT):
+    // a looked-up generation carries its stored prompt/completion when
+    // Input & Output Logging was on, so "reads only that key's usage and
+    // limits, plus the public catalog" understated the most sensitive read.
+    expect(DATA_SUMMARY).toContain('including its stored prompt and completion content');
+    expect(DATA_SUMMARY).toContain('Input & Output Logging on when the request ran');
+    expect(DATA_SUMMARY).not.toContain('reads only that key’s usage and limits');
+    expect(DATA_SUMMARY).not.toContain('plus the public catalog');
+  });
+
+  it('enumerates the Management-key reads beyond balance and activity', () => {
+    expect(DATA_SUMMARY).toContain('the list of keys on the account');
+    expect(DATA_SUMMARY).toContain('BYOK credential metadata');
+    expect(DATA_SUMMARY).toContain('workspaces and their budgets');
+    expect(DATA_SUMMARY).toContain('organization members');
+    expect(DATA_SUMMARY).toContain('guardrails and their assignments');
   });
 });
 
@@ -87,6 +109,10 @@ describe('buildDataSummary platform branches', () => {
     const native = buildDataSummary(false);
     expect(native).toContain('secure keystore (iOS Keychain / Android Keystore)');
     expect(native).not.toContain('browsing session only');
+    // The sessionStorage SHA-256 comparator is a web-only artifact; the
+    // native build never writes it, so the disclosure must not claim it.
+    expect(native).not.toContain('sessionStorage');
+    expect(native).not.toContain('SHA-256');
   });
 
   it('says memory-only on web, where the vault cannot persist', () => {
@@ -95,9 +121,40 @@ describe('buildDataSummary platform branches', () => {
     expect(web).toContain('the web build has no secure store');
     expect(web).not.toContain('Keychain');
     expect(web).not.toContain('Android Keystore');
-    // The tier and store disclosures are platform-independent.
-    expect(web).toContain('With a Management key the app reads your balance');
-    expect(web).toContain('public model catalog and provider logos are cached');
+    // The tier disclosure is platform-independent.
+    expect(web).toContain('With a Management key it additionally reads your account balance');
+    // The profile/public-cache half is not: on web the vault refuses to
+    // persist the label, type and account id (memory mirror only, legacy
+    // stored profile swept) and the public catalog/logos are memory-only
+    // too, while theme/visibility preferences really are stored via
+    // AsyncStorage.
+    expect(web).toContain(
+      'The key’s label, type and account id are kept in memory for this session only on the web'
+    );
+    expect(web).toContain(
+      'your theme and marketplace-visibility choices are stored on this device'
+    );
+    expect(web).toContain(
+      'The public model catalog and provider logos are kept in memory only on the web — no account data.'
+    );
+    expect(web).not.toContain('label, type and account id are stored in this app’s storage');
+    expect(web).not.toContain('stored alongside them');
+    expect(web).not.toContain('provider logos are cached');
+    // The one credential-derived item ever written on web: a one-way
+    // SHA-256 hash of a copied key (never the key itself) in sessionStorage,
+    // kept only so the clipboard copy can be cleared after a reload, and
+    // deleted when the copy is cleared or all local data is deleted.
+    expect(web).toContain('SHA-256');
+    expect(web).toContain('sessionStorage');
+    expect(web).toContain('never the key itself');
+    expect(web).toContain('deleted when the copy is cleared or when all local data is deleted');
+  });
+
+  it('claims a persisted profile only where the vault writes one (native)', () => {
+    const native = buildDataSummary(false);
+    expect(native).toContain('label, type and account id are stored in this app’s storage');
+    expect(native).toContain('marketplace-visibility choices are stored alongside them');
+    expect(native).not.toContain('never written to this device’s storage');
   });
 });
 
@@ -119,6 +176,31 @@ describe('legalUrls (configured-domain branch)', () => {
       privacy: 'https://example.com/privacy',
       terms: 'https://example.com/terms',
     });
+  });
+
+  it('normalises pasted schemes, trailing slashes and paths to the bare hostname', () => {
+    // The realistic developer mistake: pasting the hosted URL (scheme and
+    // all) into LEGAL_DOMAIN used to yield `https://https://…//privacy`.
+    const expected = {
+      privacy: 'https://example.com/privacy',
+      terms: 'https://example.com/terms',
+    };
+    expect(legalUrls('https://example.com/')).toEqual(expected);
+    expect(legalUrls('example.com/')).toEqual(expected);
+    expect(legalUrls('http://example.com')).toEqual(expected);
+    expect(legalUrls('https://example.com/privacy')).toEqual(expected);
+    expect(legalUrls('  HTTPS://Example.COM/terms  ')).toEqual(expected);
+  });
+
+  it('returns empty URLs (the in-app fallback) for anything that is not a bare hostname', () => {
+    const empty = { privacy: '', terms: '' };
+    expect(legalUrls('not a domain')).toEqual(empty);
+    expect(legalUrls('garbage-with-spaces')).toEqual(empty);
+    expect(legalUrls('exam ple.com')).toEqual(empty);
+    expect(legalUrls('https://https://example.com')).toEqual(empty);
+    expect(legalUrls('https://')).toEqual(empty);
+    expect(legalUrls('example.com:8080')).toEqual(empty);
+    expect(legalUrls('127.0.0.1')).toEqual(empty);
   });
 
   it('returns empty URLs while no domain is configured', () => {
@@ -163,6 +245,34 @@ describe('hosted privacy policy (app-store/privacy-policy.md)', () => {
     // claiming it sent neither was false of the shipped probe.
     expect(section3).not.toContain('sends neither attribution header');
     expect(section3).toContain('The connect/verify probe sends the same two');
+  });
+
+  it('discloses provider-list icon URLs proxied like favicons, in step with DATA_SUMMARY', () => {
+    // The hosted policy used to claim the only other recipient was Google's
+    // favicon service, reached only with a homepage URL — while the app also
+    // sends arbitrary public https lab/provider icon URLs from OpenRouter's
+    // provider list through the same image-proxy. Pin the widened disclosure
+    // in the short version and §3/§5/§9 so the four documents (in-app
+    // summary, hosted policy, nutrition label, Data Safety) cannot drift
+    // independently again.
+    const shortVersion = section('## The short version', '## 1.');
+    const section3 = section('## 3.', '## 4.');
+    const section5 = section('## 5.', '## 6.');
+    const section9 = section('## 9.', '## 10.');
+    for (const text of [shortVersion, section3, section5, section9]) {
+      expect(text).toContain('public https lab/provider icon URLs from OpenRouter');
+      expect(text).toContain('public https icon URLs are proxied');
+      expect(text).toContain('literal-IP, localhost and private-network targets');
+      expect(text).toContain('rejected by the app before fetching');
+    }
+    expect(shortVersion).toContain('No account data or API key is sent on a logo request');
+    expect(section3).toContain("Google's faviconV2 service on `t0.gstatic.com`");
+    expect(section3).toContain("using only the lab's public homepage URL");
+    expect(section5).not.toContain(
+      "The one other recipient of anything from this app is Google's favicon service"
+    );
+    expect(section9).toContain("Google's `t0.gstatic.com` faviconV2 service");
+    expect(section9).toContain("using only a lab's public homepage URL");
   });
 
   it('lists the clipboard, catalog, logo cache and visibility reset in the §6 complete wipe', () => {

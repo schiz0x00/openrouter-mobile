@@ -61,20 +61,46 @@
  *     measure holds even though ScrollView content-container sizing is not
  *     something to lean `alignSelf`/`maxWidth` on.
  *   - `secure` sheets (a raw secret is about to be revealed inside them):
- *     the primitive awaits `preventScreenCaptureAsync()` and then REMOUNTS
+ *     the primitive acquires a hold on the shared ref-counted
+ *     screen-capture guard (`lib/screenCapture`, which awaits
+ *     `preventScreenCaptureAsync()` before resolving) and then REMOUNTS
  *     the `Modal` (epoch key). RN's Android `ReactModalHostView` samples
  *     `FLAG_SECURE` on the activity window only when the dialog is created,
  *     and `preventScreenCaptureAsync` only sets that activity flag — a
  *     dialog that already exists (the create form, opened long before the
  *     reveal) never picks it up, so screenshots captured the plaintext
  *     dialog window despite the activity flag being set. Remounting after
- *     the flag is set makes the new dialog sample it. The remount loses
- *     ScrollView scroll — acceptable precisely because `secure` flips at a
- *     form→reveal swap. `enableAppSwitcherProtectionAsync` is also engaged
- *     while secure (iOS recents blur; on Android `FLAG_SECURE` already
- *     covers the recents snapshot). Release on cleanup is idempotent
- *     (`clearFlags` / flag clear), so a caller that also prevents/allows
- *     around its reveal does not fight the primitive.
+ *     the flag is set makes the new dialog sample it. Three things keep
+ *     that remount from hurting the user who is mid-reveal:
+ *       · **No plaintext frame in the old dialog.** While `secure` is set
+ *         but engagement (prevent + remount) has not landed, the body
+ *         renders *nothing* — the caller's reveal commits in the same
+ *         render that flips `secure`, and without the gate that commit
+ *         paints the secret inside the still-unprotected window for at
+ *         least one frame.
+ *       · **No focus/announcement theft.** The remount's `onShow` is a
+ *         second presentation of a sheet the user is already inside, so
+ *         the header focus/announce move fires only for the *first*
+ *         presentation of each showing; a caller's own post-reveal move
+ *         (keys announces + focuses its warning) is never overridden or
+ *         doubled by the remount.
+ *       · **Scroll survives.** The body ScrollView's offset is tracked
+ *         continuously and restored into the remounted ScrollView, so an
+ *         in-place Show/Hide toggle on a long form does not jump home.
+ *     The epoch resets in the Modal `onDismiss` wrapper (not on the
+ *     `visible` flip, which would interrupt the slide-out), so the
+ *     *next* presentation of a long-lived sheet slides again instead of
+ *     losing its animation forever after the first reveal.
+ *     Engagement goes through that same ref-counted guard:
+ *     `preventScreenCaptureAsync` (Android `FLAG_SECURE`; iOS secure
+ *     canvas) and the iOS app-switcher blur engage with the first hold
+ *     and are torn down only when the last hold goes, so this sheet's
+ *     release on cleanup can never clear protection still owed to a
+ *     stacked money-route or secret hold (or theirs under this sheet),
+ *     and a cleanup landing before engagement resolves releases the
+ *     moment the hold arrives instead of leaking it. A failed engage
+ *     still remounts (harmless) and lets the caller's own
+ *     blocked/unblocked copy carry the disclosure.
  *
  * Web focus-trap note: RNW's `ModalFocusTrap` `focus()`s the FIRST element
  * in DOM order that accepts programmatic focus — `tabIndex={-1}` elements
@@ -85,8 +111,7 @@
  * web `aria-hidden` (`accessibilityElementsHidden` is not mapped by RNW).
  */
 
-import * as ScreenCapture from 'expo-screen-capture';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, type RefObject } from 'react';
 import {
   AccessibilityInfo,
   KeyboardAvoidingView,
@@ -97,14 +122,18 @@ import {
   StyleSheet,
   View,
   findNodeHandle,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { acquireScreenCaptureProtection } from '../../lib/screenCapture';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import type { Theme } from '../../theme/tokens';
 import { IconButton } from './Button';
 import { Icon } from './Icon';
+import { announce } from './States';
 import { Text } from './Text';
 
 export interface SheetProps {
@@ -122,8 +151,10 @@ export interface SheetProps {
    * hardware/predictive back, web Escape) while `dismissible` is false.
    * Dismissal stays blocked; this only surfaces the attempt (typically an
    * announcement that a mutation is still pending) instead of swallowing
-   * the press silently. Falls back to a no-op when unset, and is ignored
-   * while `dismissible` is true.
+   * the press silently. When unset, Sheet announces a generic
+   * still-in-progress message itself (throttled, so a held/repeated back
+   * cannot spam the announcer), and the same handler backs the Close
+   * button while blocked. Ignored while `dismissible` is true.
    */
   onBlockedBack?: () => void;
   /**
@@ -131,8 +162,23 @@ export interface SheetProps {
    * finished and the underlying screen is presented again). The moment to
    * return accessibility focus to the row that invoked the sheet — doing
    * it from the close handler races the still-presented dialog window.
+   * Chained *after* `returnFocus` (see below), so a caller handler that
+   * consumes/clears its own invoker ref cannot starve the focus return.
    */
   onDismiss?: () => void;
+  /**
+   * Where accessibility focus returns when the sheet finishes dismissing:
+   * the invoker (button/row) that opened it, held in a ref the caller
+   * already maintains for the invoker. Applied in the Modal `onDismiss`
+   * wrapper, before `onDismiss`: iOS moves focus
+   * (`setAccessibilityFocus`), Android announces `label` (the iOS-only
+   * focus stub cannot move TalkBack focus), web announces `label` and
+   * best-effort DOM-focuses the target. Without this, dismissing a sheet
+   * drops VoiceOver at the first element of the underlying screen and
+   * the user re-traverses from the top. `label` should name the invoker
+   * as its own accessibility label reads (e.g. "Create key").
+   */
+  returnFocus?: { ref: RefObject<unknown>; label?: string };
   /**
    * When false the scrim, the X and the Android back button stop dismissing.
    * Used while a mutation is in flight, where a dismissal would drop the only
@@ -150,12 +196,27 @@ export interface SheetProps {
    * screen-capture protection in the primitive and remounts the Modal
    * after the platform flag is set, so the Android dialog window itself
    * is created `FLAG_SECURE` (see the module note). Flip it together with
-   * the form→reveal swap; the remount resets body scroll by design.
+   * the form→reveal swap. While engagement is pending the body renders
+   * nothing (no plaintext frame in the old, unprotected dialog); the
+   * remount restores body scroll and does not re-fire the header
+   * focus/announce move.
    */
   secure?: boolean;
 }
 
-const noop = () => {};
+/**
+ * The default blocked-dismissal announcement (`!dismissible` and no
+ * caller `onBlockedBack`): the press must *say* something — hardware
+ * back / Escape / a Close tap during a pending mutation otherwise reads
+ * exactly like a hung sheet. Generic on purpose; callers that know what
+ * is pending (`Saving the cap…`, `Still connecting…`) pass `onBlockedBack`
+ * with the specific copy. Routed through `announce` (States) so web —
+ * where `announceForAccessibility` is an empty stub and Escape would
+ * otherwise stay silent — speaks via the live region too.
+ */
+const BLOCKED_BACK_MESSAGE = 'Still finishing — wait for it to complete';
+/** Minimum gap between repeated blocked-back announcements. */
+const BLOCKED_BACK_ANNOUNCE_THROTTLE_MS = 2_000;
 
 /**
  * The sheet's elevation token (light: a real shadow + Android elevation;
@@ -172,6 +233,7 @@ export function Sheet({
   onBackRequest,
   onBlockedBack,
   onDismiss,
+  returnFocus,
   dismissible = true,
   title,
   subtitle,
@@ -185,26 +247,65 @@ export function Sheet({
   const insets = useSafeAreaInsets();
   // Bumped once capture protection engages so the Modal remounts and its
   // Android dialog is recreated sampling `FLAG_SECURE` (module note).
+  // Reset to 0 in the Modal `onDismiss` wrapper (below) — never on the
+  // `visible` flip, which would kill the slide-out mid-animation — so a
+  // later presentation of a long-lived sheet slides again instead of
+  // inheriting `animationType: 'none'` forever after its first reveal.
   const [secureEpoch, setSecureEpoch] = useState(0);
+  // True only between engagement landing (prevent awaited + epoch bumped,
+  // in the same commit, so the new dialog is created after the activity
+  // flag is set) and the next `secure`/`visible` drop. While `secure` is
+  // set and this is false the body renders nothing: the caller's reveal
+  // commits in the very render that flips `secure`, and rendering it in
+  // the still-unprotected dialog — even for one frame before the remount
+  // lands — puts plaintext on screen where a screenshot/recording can
+  // catch it (module note).
+  const [secureEngaged, setSecureEngaged] = useState(false);
+  // Adjust-during-render (React's prev-props pattern): dropping `secure`
+  // or hiding must disengage *in the same commit*, or a later re-show
+  // within this mount would render revealed children (stale `true`)
+  // into a fresh dialog before the re-engagement bump lands.
+  const [prevSecureVisible, setPrevSecureVisible] = useState({ secure, visible });
+  if (prevSecureVisible.secure !== secure || prevSecureVisible.visible !== visible) {
+    setPrevSecureVisible({ secure, visible });
+    if (!secure || !visible) setSecureEngaged(false);
+  }
 
   useEffect(() => {
     if (!secure || !visible) return;
     let cancelled = false;
+    let release: (() => void) | null = null;
     void (async () => {
       try {
-        await ScreenCapture.preventScreenCaptureAsync();
+        release = await acquireScreenCaptureProtection();
       } catch {
+        release = null;
         // Protection unavailable: still remount (harmless) and let the
         // caller's own blocked/unblocked copy carry the disclosure.
       }
-      if (cancelled) return;
+      if (cancelled) {
+        // Cleanup landed while the engage was in flight: hand the hold
+        // straight back instead of leaking it, and never bump the epoch
+        // into a sheet that is already gone.
+        release?.();
+        return;
+      }
+      // One commit: epoch bump (remount into a dialog that now samples
+      // the flag just set) + engaged (body may finally render). The
+      // guard engages the iOS app-switcher blur with its first hold
+      // (inside the acquire above), so there is no separate
+      // app-switcher call here to pair — or to leak.
       setSecureEpoch((epoch) => epoch + 1);
-      await ScreenCapture.enableAppSwitcherProtectionAsync().catch(() => {});
+      setSecureEngaged(true);
     })();
     return () => {
       cancelled = true;
-      void ScreenCapture.disableAppSwitcherProtectionAsync().catch(() => {});
-      void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
+      // Release only this sheet's hold. The guard tears the platform
+      // flags down (app-switcher blur, then `allow…`) when the last
+      // stacked hold goes, so this cleanup can never clear protection
+      // still owed to an underlying money-route/secret surface — and
+      // never fires a platform release for an engage that never landed.
+      release?.();
     };
   }, [secure, visible]);
   // The title/subtitle group — a real accessibility element (`accessible`
@@ -236,7 +337,93 @@ export function Sheet({
     }
   };
 
-  const handleBack = !dismissible ? (onBlockedBack ?? noop) : (onBackRequest ?? onRequestClose);
+  // Whether the header move already fired for this showing. The secure
+  // remount presents a *second* Modal `onShow` for the same showing;
+  // re-firing there steals focus back to the title (iOS) or double-
+  // announces title+subtitle (Android) over whatever the caller — or
+  // the user's own navigation inside the sheet — did after the reveal.
+  // Reset when the sheet hides (effect below + `handleDismiss`), so each
+  // fresh presentation focuses exactly once. If engagement lands before
+  // the first `onShow` at all, the flag is still false and the remount's
+  // `onShow` performs the one legitimate move.
+  const headerFocusedRef = useRef(false);
+  useEffect(() => {
+    if (!visible) headerFocusedRef.current = false;
+  }, [visible]);
+
+  const handleShow = () => {
+    if (headerFocusedRef.current) return;
+    headerFocusedRef.current = true;
+    focusTitle();
+  };
+
+  // Return focus to the invoker on dismiss (the `returnFocus` prop):
+  // iOS moves VoiceOver focus, Android announces the invoker's label
+  // (`setAccessibilityFocus` is an iOS-only stub there), web announces
+  // and best-effort DOM-focuses. Mirrors the workspaces budget-editor
+  // pattern this generalises.
+  const restoreReturnFocus = () => {
+    const target = returnFocus?.ref.current;
+    if (target == null) return;
+    if (Platform.OS === 'ios') {
+      const node = findNodeHandle(target as never) ?? target;
+      AccessibilityInfo.setAccessibilityFocus(node as never);
+    } else {
+      if (returnFocus?.label) announce(returnFocus.label);
+      if (Platform.OS === 'web') {
+        try {
+          const node = findNodeHandle(target as never) as unknown as {
+            focus?: () => void;
+          } | null;
+          node?.focus?.();
+        } catch {
+          // Native announcer already ran; DOM focus is best-effort here.
+        }
+      }
+    }
+  };
+
+  // Body scroll tracking for the secure remount: the remounted
+  // ScrollView starts at the top, and an in-place reveal toggle on a
+  // long form must not teleport the user back there. Offset is captured
+  // continuously and restored after the epoch bump (effect below);
+  // reset on dismiss so a later presentation starts at the top as usual.
+  const bodyScrollRef = useRef<ScrollView>(null);
+  const bodyScrollOffsetRef = useRef(0);
+  const handleBodyScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    bodyScrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+  };
+  useEffect(() => {
+    if (secureEpoch > 0 && visible) {
+      bodyScrollRef.current?.scrollTo({ y: bodyScrollOffsetRef.current, animated: false });
+    }
+  }, [secureEpoch, visible]);
+
+  // Modal `onDismiss` wrapper (fires after dismissal completes — the
+  // underlying screen is presented again, so focus moves are safe here
+  // and the secure epoch can reset without disturbing the slide-out).
+  const handleDismiss = () => {
+    setSecureEpoch(0);
+    setSecureEngaged(false);
+    headerFocusedRef.current = false;
+    bodyScrollOffsetRef.current = 0;
+    restoreReturnFocus();
+    onDismiss?.();
+  };
+
+  // Blocked dismissal (mutation in flight): announce, throttled, when the
+  // caller supplies no handler, so back/Escape/Close never reads as a
+  // hang. A caller handler keeps its specific copy and fires per press.
+  const lastBlockedBackAtRef = useRef(0);
+  const announceBlockedBack = () => {
+    const now = Date.now();
+    if (now - lastBlockedBackAtRef.current < BLOCKED_BACK_ANNOUNCE_THROTTLE_MS) return;
+    lastBlockedBackAtRef.current = now;
+    announce(BLOCKED_BACK_MESSAGE);
+  };
+  const handleBlockedBack = onBlockedBack ?? announceBlockedBack;
+
+  const handleBack = !dismissible ? handleBlockedBack : (onBackRequest ?? onRequestClose);
 
   return (
     <Modal
@@ -249,8 +436,8 @@ export function Sheet({
       statusBarTranslucent
       navigationBarTranslucent
       onRequestClose={handleBack}
-      onShow={focusTitle}
-      onDismiss={onDismiss}
+      onShow={handleShow}
+      onDismiss={handleDismiss}
       testID={testID}
     >
       <View style={styles.root}>
@@ -298,12 +485,25 @@ export function Sheet({
                   </Text>
                 ) : null}
               </View>
-              <IconButton label="Close" onPress={onRequestClose} disabled={!dismissible}>
+              {/* While `!dismissible` the X stays *enabled-but-intercepted*
+                  (routed to the blocked handler, with a hint saying why):
+                  a truly disabled button receives no press at all, so the
+                  tap would be silent and indistinguishable from a hang.
+                  The trade is the disabled look/state — the hint carries
+                  the explanation assistive tech would have read from it. */}
+              <IconButton
+                label="Close"
+                accessibilityHint={!dismissible ? 'Still in progress — please wait' : undefined}
+                onPress={!dismissible ? handleBlockedBack : onRequestClose}
+              >
                 <Icon name="close" size={18} />
               </IconButton>
             </View>
             <ScrollView
               key={resetKey}
+              ref={bodyScrollRef}
+              onScroll={handleBodyScroll}
+              scrollEventThrottle={16}
               style={styles.body}
               contentContainerStyle={{ paddingBottom: theme.spacing.xs }}
               keyboardShouldPersistTaps="handled"
@@ -312,7 +512,12 @@ export function Sheet({
               {/* Inner measure wrapper: the panel cap bounds the header, this
                   bounds the body at the same 640 pt (`Screen` parity) without
                   relying on content-container `alignSelf`/`maxWidth`. */}
-              <View style={[styles.bodyInner, { gap: theme.spacing.lg }]}>{children}</View>
+              <View style={[styles.bodyInner, { gap: theme.spacing.lg }]}>
+                {/* Secure gate (module note): no revealed children at all
+                    until prevent + remount have landed, so no plaintext
+                    frame can paint inside the old unprotected dialog. */}
+                {secure && !secureEngaged ? null : children}
+              </View>
             </ScrollView>
           </View>
         </KeyboardAvoidingView>

@@ -28,8 +28,8 @@ import {
   QueryClient,
   QueryClientProvider,
 } from '@tanstack/react-query';
-import { Stack, usePathname } from 'expo-router';
-import * as ScreenCapture from 'expo-screen-capture';
+import { Stack, router, usePathname } from 'expo-router';
+import Head from 'expo-router/head';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -39,12 +39,16 @@ import {
   findNodeHandle,
   InteractionManager,
   Platform,
+  Pressable,
+  Text,
   View,
+  useColorScheme,
 } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { isApiError, shouldRetryQuery } from '../lib/api/errors';
+import { acquireScreenCaptureProtection, useScreenCaptureProtection } from '../lib/screenCapture';
 import { clearIfExpired } from '../lib/storage/clipboardSecret';
 import {
   PERSIST_MAX_DEFERRAL_MS,
@@ -63,6 +67,7 @@ import {
   useTheme,
 } from '../theme/ThemeProvider';
 import { announce } from '../components/ui/States';
+import { themes } from '../theme/tokens';
 
 /**
  * The splash is pinned here, before the first render, so the user never sees a
@@ -212,144 +217,202 @@ export function createQueryClient(): QueryClient {
 
 /**
  * Routes whose visible content is account money: the Overview hero (exact
- * balance, per-key spend and limits) and the Usage tab (per-key spend and
- * identifiers). Native capture protection (`FLAG_SECURE` via
- * `expo-screen-capture`, the same primitive the secret-reveal surfaces in
- * connect/byok/keys/generation already use) is engaged at the root for
- * exactly these paths. This is the *strong* half of the protection: the
- * operating system blanks the app-switcher/recents thumbnail and refuses
- * screenshots/recordings while it is engaged. The JS `backgroundCovered`
- * view below remains only as a backstop — on its own it races the OS
- * snapshot and must never be the claim made for recents protection.
+ * balance, per-key spend and limits), the Usage tab (per-key spend and
+ * identifiers), the Keys tab (account total and per-key spend), Key detail
+ * (usage, limit remaining), Activity (the 30-day spend rollup plus its
+ * generation-id lookup) and Workspaces (the per-workspace cap amounts — the
+ * same kind of dollar figure as a per-key limit). Members joins them for a
+ * different reason: it is the one screen listing *other people's* email
+ * addresses, and a screenshot or recents thumbnail of the roster exposes
+ * third parties who never consented to that capture. The same figures
+ * cannot be protected on one route and capturable on the next, so the
+ * predicate is by figure, not by tab.
+ * The public catalog (`/models`, `/model/…`) stays exempt — it is public
+ * data, and `FLAG_SECURE` there would only block legitimate sharing of it.
+ *
+ * Native capture protection is engaged at the root for exactly these
+ * paths, through the shared ref-counted guard in `lib/screenCapture`
+ * (which also engages the iOS app-switcher blur — `prevent…` alone blanks
+ * iOS screenshots/recordings but not the recents thumbnail). This is the
+ * *strong* half of the protection: the operating system blanks the
+ * app-switcher/recents thumbnail and refuses screenshots/recordings while
+ * it is engaged. The JS `backgroundCovered` view below remains only as a
+ * backstop — on its own it races the OS snapshot and must never be the
+ * claim made for recents protection.
  *
  * Kept in the root layout rather than on each tab screen so the engage /
  * release pairing lives in one place: navigating to any other route
  * releases it (and those screens then manage their own reveal-only
- * protection), navigating back re-engages it. Both halves engage through
- * the shared ref-counted guard below, so neither side's release can clear
- * the flag while the other side still holds it.
+ * protection through the same guard), navigating back re-engages it.
  */
 export function isScreenCaptureProtectedPath(pathname: string | null): boolean {
-  return pathname === '/' || pathname === '/usage';
-}
-
-/**
- * The shared, ref-counted screen-capture guard (#15).
- *
- * `expo-screen-capture`'s flag is device-wide, not per-screen: one
- * `allowScreenCaptureAsync()` clears it for everybody. The secret surfaces
- * stack — a revealed key on Keys with a pushed generation detail (or a
- * connect/byok sheet) on top of it — so the top screen's cleanup used to
- * undo the underlying screen's `preventScreenCaptureAsync()` and leave the
- * revealed secret capturable while it was still on screen underneath.
- * Routing every engage/release (the money routes above, and the
- * reveal-only surfaces in keys/connect/byok/generation) through this one
- * counter makes the platform `allow` fire only when the last hold goes.
- *
- * `acquireScreenCaptureProtection` increments the count synchronously and
- * resolves with that hold's idempotent `release` once the platform flag is
- * actually set: a caller joining an engage already in flight awaits the
- * same flight, so awaiting acquire before revealing plaintext never races
- * the flag. A failed engage drops the hold and rejects, so the caller can
- * say protection is unavailable instead of claiming it. Platform calls are
- * serialised through one queue, so a release landing while its engage is
- * still in flight — and a fresh acquire landing while that release is
- * still queued — can never overtake each other.
- */
-let screenCaptureHoldCount = 0;
-let screenCaptureEngaged = false;
-let screenCaptureEngageInFlight: Promise<void> | null = null;
-let screenCapturePlatformQueue: Promise<void> = Promise.resolve();
-
-function enqueueScreenCapturePlatformOp(op: () => Promise<void>): Promise<void> {
-  const run = screenCapturePlatformQueue.then(op, op);
-  screenCapturePlatformQueue = run.then(
-    () => undefined,
-    () => undefined
-  );
-  return run;
-}
-
-function disengageScreenCaptureIfIdle(): void {
-  if (screenCaptureHoldCount > 0 || !screenCaptureEngaged) return;
-  screenCaptureEngaged = false;
-  void enqueueScreenCapturePlatformOp(() => ScreenCapture.allowScreenCaptureAsync()).catch(
-    () => {}
-  );
-}
-
-export function acquireScreenCaptureProtection(): Promise<() => void> {
-  // Web has no native capture flag to set (the JS background cover is the
-  // web story); resolving with a noop release keeps one code path.
-  if (Platform.OS === 'web') return Promise.resolve(() => {});
-  screenCaptureHoldCount += 1;
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    screenCaptureHoldCount -= 1;
-    disengageScreenCaptureIfIdle();
-  };
-  if (!screenCaptureEngaged && screenCaptureEngageInFlight === null) {
-    const flight = enqueueScreenCapturePlatformOp(async () => {
-      await ScreenCapture.preventScreenCaptureAsync();
-      screenCaptureEngaged = true;
-    });
-    screenCaptureEngageInFlight = flight;
-    const clearFlight = () => {
-      if (screenCaptureEngageInFlight === flight) screenCaptureEngageInFlight = null;
-    };
-    flight.then(clearFlight, clearFlight);
-  }
-  const flight = screenCaptureEngageInFlight;
-  if (flight === null) return Promise.resolve(release);
-  return flight.then(
-    () => {
-      // Every hold may have been released while the engage was in flight;
-      // this is the first moment the flag exists to be cleared.
-      disengageScreenCaptureIfIdle();
-      return release;
-    },
-    (error: unknown) => {
-      // The engage never landed: drop this hold (no platform `allow` —
-      // there is nothing to undo) and let the caller surface the failure.
-      release();
-      throw error;
-    }
+  if (pathname === null) return false;
+  return (
+    pathname === '/' ||
+    pathname === '/usage' ||
+    pathname === '/activity' ||
+    pathname === '/keys' ||
+    pathname === '/members' ||
+    pathname === '/workspaces' ||
+    pathname.startsWith('/key/')
   );
 }
 
 /**
- * Effect form of the guard for screens whose reveal state already drives an
- * effect (connect/byok/generation): engages while `active`, releases on
- * cleanup — including a cleanup that lands while the engage is still in
- * flight, which releases the moment the hold resolves. Engagement failure
- * is swallowed: the toggle handlers that await `acquire…` before flipping
- * reveal own the honest "protection unavailable" copy, and this backstop
- * must not double-report it.
+ * The guard itself lives in `lib/screenCapture.ts` — outside this layout so
+ * `Sheet` and the secret screens can hold through the same counter without
+ * importing the root layout and its provider tree. Re-exported here under
+ * the names the root-layout suites pin, so both spellings stay one counter
+ * over one module.
  */
-export function useScreenCaptureProtection(active: boolean): void {
+export { acquireScreenCaptureProtection, useScreenCaptureProtection };
+
+/**
+ * Root error boundary — Expo Router wraps this layout's routes in its `Try`
+ * boundary only because this export exists; without it, a render throw in
+ * any screen unmounted the whole tree onto a permanent launch screen (the
+ * splash hides only from an effect inside the navigator the throw just
+ * took down) or a blank web page, and a persisted throwing datum (a
+ * restored public catalog a formatter chokes on) bricked every relaunch
+ * with no recovery short of clearing app data.
+ *
+ * The fallback therefore depends on *nothing* the failing tree provided:
+ * no `useTheme`/`useQueryClient` (their providers unmount with the
+ * children) — palette and type come straight from `theme/tokens`, keyed
+ * off the OS colour scheme. It hides the splash from its own mount effect,
+ * so even a first-render throw cannot strand the launch screen. Recovery
+ * is offered both ways: retry re-renders the tree as-is (right for a
+ * transient throw), and "Back to Overview" first replaces the route with
+ * `/` — navigation state lives outside this boundary — then retries, so a
+ * throw pinned to one detail route does not have to be re-entered to
+ * escape. The thrown error itself is never rendered: its message can
+ * carry identifiers from the datum that threw.
+ */
+export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<void> | void }) {
+  const colorScheme = useColorScheme();
+  const theme = themes[colorScheme === 'dark' ? 'dark' : 'light'];
+
   useEffect(() => {
-    if (!active) return;
-    let release: (() => void) | null = null;
-    let cancelled = false;
-    void acquireScreenCaptureProtection()
-      .then((rel) => {
-        if (cancelled) rel();
-        else release = rel;
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      release?.();
-    };
-  }, [active]);
+    void SplashScreen.hideAsync().catch(() => {
+      // Already hidden, or unsupported on this platform.
+    });
+  }, []);
+
+  const runRetry = () => {
+    try {
+      const result = retry() as Promise<void> | undefined;
+      result?.catch(() => {});
+    } catch {
+      // The retry's re-render throws back into the boundary, which is
+      // exactly where the user already is.
+    }
+  };
+  const goHome = () => {
+    try {
+      router.replace('/');
+    } catch {
+      // No navigation container to replace into (the tree itself is down);
+      // the retry below still re-renders whatever route is current.
+    }
+    runRetry();
+  };
+
+  return (
+    <View
+      testID="root-error-boundary"
+      style={{
+        flex: 1,
+        backgroundColor: theme.colors.background,
+        justifyContent: 'center',
+        paddingHorizontal: theme.spacing.xl,
+        paddingVertical: theme.spacing.xxxl,
+        gap: theme.spacing.lg,
+      }}
+    >
+      <Text
+        accessibilityRole="header"
+        style={{
+          color: theme.colors.text,
+          fontSize: theme.type.title3.fontSize,
+          lineHeight: theme.type.title3.lineHeight,
+          fontWeight: theme.type.title3.fontWeight,
+        }}
+      >
+        Something went wrong
+      </Text>
+      <Text
+        style={{
+          color: theme.colors.textSecondary,
+          fontSize: theme.type.body.fontSize,
+          lineHeight: theme.type.body.lineHeight,
+        }}
+      >
+        This screen couldn’t be shown. Try again, or head back to Overview — your key and everything
+        else in the app are untouched.
+      </Text>
+      <Pressable
+        testID="root-error-retry"
+        accessibilityRole="button"
+        accessibilityLabel="Try again"
+        onPress={runRetry}
+        style={{
+          backgroundColor: theme.colors.accent,
+          borderRadius: theme.radius.pill,
+          paddingVertical: theme.spacing.md,
+          paddingHorizontal: theme.spacing.xl,
+          alignSelf: 'flex-start',
+        }}
+      >
+        <Text
+          style={{
+            color: theme.colors.onAccent,
+            fontSize: theme.type.bodyStrong.fontSize,
+            lineHeight: theme.type.bodyStrong.lineHeight,
+            fontWeight: theme.type.bodyStrong.fontWeight,
+          }}
+        >
+          Try again
+        </Text>
+      </Pressable>
+      <Pressable
+        testID="root-error-home"
+        accessibilityRole="button"
+        accessibilityLabel="Back to Overview"
+        onPress={goHome}
+        style={{
+          borderColor: theme.colors.borderStrong,
+          borderWidth: theme.hairline,
+          borderRadius: theme.radius.pill,
+          paddingVertical: theme.spacing.md,
+          paddingHorizontal: theme.spacing.xl,
+          alignSelf: 'flex-start',
+        }}
+      >
+        <Text
+          style={{
+            color: theme.colors.text,
+            fontSize: theme.type.bodyStrong.fontSize,
+            lineHeight: theme.type.bodyStrong.lineHeight,
+            fontWeight: theme.type.bodyStrong.fontWeight,
+          }}
+        >
+          Back to Overview
+        </Text>
+      </Pressable>
+    </View>
+  );
 }
 
 function RootNavigator() {
   const theme = useTheme();
+  // Unknown (`null`) counts as active, matching `useTabWarm`'s
+  // `getAppActiveSnapshot`: the app simply starting up may fire no AppState
+  // transition at all, so treating the initial unknown as backgrounded
+  // could strand the first frame behind this opaque cover forever.
   const [backgroundCovered, setBackgroundCovered] = useState(
-    () => Platform.OS !== 'web' && AppState.currentState !== 'active'
+    () =>
+      Platform.OS !== 'web' &&
+      (AppState.currentState === 'background' || AppState.currentState === 'inactive')
   );
   useEffect(() => {
     if (Platform.OS === 'web') {
@@ -358,7 +421,7 @@ function RootNavigator() {
       return () => document.removeEventListener('visibilitychange', onVisibility);
     }
     const sub = AppState.addEventListener('change', (state) => {
-      setBackgroundCovered(state !== 'active');
+      setBackgroundCovered(state === 'background' || state === 'inactive');
     });
     return () => sub.remove();
   }, []);
@@ -386,9 +449,11 @@ function RootNavigator() {
       })
       .catch(() => {
         if (!cancelled) {
-          announce(
-            'Screen-capture protection is unavailable, so balances on this screen can be captured.'
-          );
+          // Neutral wording on purpose: these routes show figures (spend,
+          // limits, totals, cap amounts) — and Members shows other people's
+          // email addresses, no figure at all — so neither "balances" nor
+          // "figures" names what is at risk on every protected route.
+          announce('Screen-capture protection is unavailable, so this screen can be captured.');
         }
       });
     return () => {
@@ -408,26 +473,31 @@ function RootNavigator() {
     void hydrate();
   }, [hydrate]);
 
-  // The connected → invalid transition, announced once (#16). The whole
-  // screen swaps under the user when a stored key is rejected mid-session
-  // (a foreground re-verify, a 401 probe), and the element holding
-  // assistive-technology focus is usually among the things unmounting — so
-  // the rejection is spoken and, on iOS, focus is moved to the transition's
-  // heading rather than dropped at the top of the new screen. The
-  // previous-status ref follows `FreshnessNote`'s pattern: seeded `null` so
-  // the opening status only records (a cold launch that never reaches
-  // `connected` — `checking` → `invalid` on a first probe — is not a
-  // rejection of anything the user saw working, and stays unannounced).
+  // Entering `invalid` from a verify-origin rejection, announced once
+  // (#16). The whole screen swaps under the user when a stored key is
+  // rejected — mid-session (a foreground re-verify, a 401 probe) or on a
+  // cold launch's first probe (`checking` → `invalid`, where the stored
+  // key the user returned to is refused before anything rendered) — and
+  // the element holding assistive-technology focus is usually among the
+  // things unmounting, so the rejection is spoken and, on iOS, focus is
+  // moved to the transition's heading rather than dropped at the top of
+  // the new screen. Which rejections this announcer owns is the store's
+  // `invalidOrigin`: only `'verify'` fires here; a `'connect'`-origin
+  // rejection stays silent because the Connect screen surfaces that throw
+  // itself. The previous-status ref follows `FreshnessNote`'s pattern:
+  // seeded `null` so a mount that is already `invalid` only records.
   // Platform split, per `Sheet`/`connect`: iOS moves focus (VoiceOver
   // speaks the heading it lands on), Android/web announce — never both on
   // one platform, which double-speaks.
   const credentialStatus = useCredentialStore((s) => s.status);
+  const invalidOrigin = useCredentialStore((s) => s.invalidOrigin);
   const prevStatusRef = useRef<ConnectionStatus | null>(null);
   const invalidHeadingRef = useRef<View>(null);
   useEffect(() => {
     const prev = prevStatusRef.current;
     prevStatusRef.current = credentialStatus;
-    if (prev === null || prev !== 'connected' || credentialStatus !== 'invalid') return;
+    if (prev === null || prev === 'invalid' || credentialStatus !== 'invalid') return;
+    if (invalidOrigin !== 'verify') return;
     if (Platform.OS === 'ios') {
       // The heading rendered below for exactly this state: the screens'
       // own "That key was rejected" headings are per-surface nodes the root
@@ -439,7 +509,7 @@ function RootNavigator() {
     } else {
       announce('That key was rejected. OpenRouter no longer accepts the stored key.');
     }
-  }, [credentialStatus]);
+  }, [credentialStatus, invalidOrigin]);
 
   // Read once, before any screen can send a request. The preference lives in
   // app storage and is pushed into the API client by the store, so a session
@@ -453,6 +523,14 @@ function RootNavigator() {
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
       <StatusBar style={theme.name === 'dark' ? 'light' : 'dark'} />
+      {/* Web document title on every route: the raw helmet `<title>` is the
+          SDK 57 form (`Head.Title` no longer exists in expo-router/head);
+          native Head shims ignore children. Without this the exported head
+          carries helmet's empty title slot first, so every page's tab and
+          history entry read blank. */}
+      <Head>
+        <title>OpenRouter Mobile</title>
+      </Head>
       <Stack
         screenOptions={{
           headerStyle: { backgroundColor: theme.colors.background },

@@ -10,13 +10,16 @@
  * only ever appeared where it was wrong.
  */
 
+import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../capabilities';
 import {
   ApiError,
+  UNAUTHORIZED_REMEDY_BOTH_PAGES,
   errorFromResponse,
   retryAfterRemainingMs,
   retryAfterWaitRemedy,
   toApiError,
   withRetryAfter,
+  withUnauthorizedTierRemedy,
 } from '../errors';
 
 describe('generic 403 (kind `forbidden`)', () => {
@@ -67,11 +70,138 @@ describe('401 from a presented key', () => {
       const error = errorFromResponse(401, { error: { code: 401, message: serverMessage } });
       expect(error.kind).toBe('unauthorized');
       expect(error.message).toBe('OpenRouter did not accept this key.');
-      expect(error.remedy).toBe(
-        'Check the key, or create a new one at openrouter.ai/settings/keys.'
-      );
+      // Tier-blind by default: the classifier does not know which page the
+      // rejected key belongs on, so the remedy names both pages and carries
+      // no link — a tappable inference-keys link under a revoked Management
+      // key silently downgraded its reader out of Management capabilities.
+      expect(error.remedy).toBe(UNAUTHORIZED_REMEDY_BOTH_PAGES);
+      expect(error.remedy).toMatch(/API Keys/);
+      expect(error.remedy).toMatch(/Management Keys/);
+      expect(error.remedyUrl).toBeNull();
       expect(error.retryable).toBe(false);
     }
+  });
+
+  it('stamps the tier remedy when the credential layer knows the stored tier', () => {
+    const rejected = errorFromResponse(401, { error: { code: 401, message: 'Unauthorized' } });
+
+    const management = withUnauthorizedTierRemedy(rejected, 'management');
+    expect(management.remedy).toBe(
+      'Check the key, or create a new one at openrouter.ai/settings/management-keys.'
+    );
+    expect(management.remedyUrl).toBe(MANAGEMENT_KEYS_URL);
+    expect(management.message).toBe('OpenRouter did not accept this key.');
+    expect(management.retryable).toBe(false);
+
+    const regular = withUnauthorizedTierRemedy(rejected, 'regular');
+    expect(regular.remedy).toBe(
+      'Check the key, or create a new one at openrouter.ai/settings/keys.'
+    );
+    expect(regular.remedyUrl).toBe(KEYS_URL);
+
+    // Connect-probe candidate: tier unknown until the probe answers, so the
+    // neutral both-pages remedy with no link.
+    for (const tier of [null, undefined] as const) {
+      const neutral = withUnauthorizedTierRemedy(rejected, tier);
+      expect(neutral.remedy).toBe(UNAUTHORIZED_REMEDY_BOTH_PAGES);
+      expect(neutral.remedyUrl).toBeNull();
+    }
+  });
+
+  it('passes a non-401 error through the tier rebuild unchanged', () => {
+    const refused = errorFromResponse(403, { error: { code: 403, message: 'Forbidden' } });
+    expect(withUnauthorizedTierRemedy(refused, 'management')).toBe(refused);
+  });
+});
+
+describe('401/403 from a request that carried no credential', () => {
+  it('answers a key-less 401 with neutral copy — no key is blamed', () => {
+    const error = errorFromResponse(
+      401,
+      { error: { code: 401, message: 'Unauthorized' } },
+      undefined,
+      { authenticated: false }
+    );
+    expect(error.kind).toBe('unauthorized');
+    expect(error.message).toBe('OpenRouter did not accept this request.');
+    expect(error.message).not.toMatch(/key/i);
+    expect(error.remedy).toBe('Try again shortly.');
+    expect(error.remedyUrl).toBeNull();
+    expect(error.authenticated).toBe(false);
+    // A WAF/edge refusal can clear; the manual retry affordances arm on
+    // `retryable` even though the auto-retry gates exclude this kind.
+    expect(error.retryable).toBe(true);
+  });
+
+  it('answers a key-less 403 with neutral copy — the public-catalog WAF case', () => {
+    const error = errorFromResponse(
+      403,
+      { error: { code: 403, message: 'Forbidden' } },
+      undefined,
+      { authenticated: false }
+    );
+    expect(error.kind).toBe('forbidden');
+    expect(error.message).toBe('OpenRouter did not allow this request.');
+    expect(error.message).not.toMatch(/key/i);
+    expect(error.remedyUrl).toBeNull();
+    expect(error.authenticated).toBe(false);
+    expect(error.retryable).toBe(true);
+  });
+
+  it('keeps key-blaming copy when the transport says a key was presented', () => {
+    const error = errorFromResponse(
+      403,
+      { error: { code: 403, message: 'Forbidden' } },
+      undefined,
+      { authenticated: true }
+    );
+    expect(error.message).toBe('Your key is not allowed to perform this operation.');
+    expect(error.authenticated).toBe(true);
+    expect(error.retryable).toBe(false);
+  });
+
+  it('preserves the unauthenticated stamp and remedyUrl through a Retry-After rebuild', () => {
+    const refused = errorFromResponse(
+      401,
+      { error: { code: 401, message: 'Unauthorized' } },
+      undefined,
+      { authenticated: false }
+    );
+    const rebuilt = withRetryAfter(refused, 2_000, 0);
+    expect(rebuilt.authenticated).toBe(false);
+    expect(rebuilt.remedyUrl).toBeNull();
+    expect(rebuilt.remedy).toBe('Try again shortly.');
+  });
+});
+
+describe('unknown errors', () => {
+  it('remedies context-free "Try again." — no pull-to-refresh that sheets lack', () => {
+    // The unknown remedy also renders inside Sheets (compact `ErrorState`
+    // beside a mutation's own primary action) and on Connect, where no
+    // pull gesture exists; advising one there is unactionable.
+    const error = new ApiError({ kind: 'unknown', message: 'This could not be loaded.' });
+    expect(error.remedy).toBe('Try again.');
+    expect(error.remedy).not.toMatch(/pull/i);
+  });
+});
+
+describe('offline classification of transport phrasings', () => {
+  it.each([
+    'Network request failed',
+    'Failed to fetch',
+    'fetch failed',
+    'Load failed',
+    'NetworkError when attempting to fetch resource.',
+    'The Internet connection appears to be offline.',
+    'Your internet connection is down',
+  ])('maps %j to offline, never unknown', (message) => {
+    const error = toApiError(new TypeError(message));
+    expect(error.kind).toBe('offline');
+    expect(error.message).toBe('Could not reach OpenRouter.');
+  });
+
+  it('still maps a non-transport Error to unknown', () => {
+    expect(toApiError(new TypeError('Cannot read properties of undefined')).kind).toBe('unknown');
   });
 });
 
@@ -159,6 +289,29 @@ describe('Retry-After carried on the error', () => {
     expect(retryAfterWaitRemedy(1_000)).toBe('Wait 1 second before trying again.');
     expect(retryAfterWaitRemedy(1_500)).toBe('Wait 2 seconds before trying again.');
     expect(retryAfterWaitRemedy(60_000)).toBe('Wait 60 seconds before trying again.');
+  });
+});
+
+describe('envelope code validation (non-2xx path)', () => {
+  it('keeps a finite numeric code and a non-empty string code', () => {
+    expect(errorFromResponse(404, { error: { code: 404, message: 'Not found' } }).code).toBe(404);
+    expect(errorFromResponse(404, { error: { code: 'not_found', message: 'x' } }).code).toBe(
+      'not_found'
+    );
+    // Top-level (no nested `error`) envelope validates the same way.
+    expect(errorFromResponse(404, { code: 404, message: 'Not found' }).code).toBe(404);
+  });
+
+  it('drops every other wire code instead of casting it into ApiError.code', () => {
+    // An object/array/boolean/NaN/Infinity/empty-string `code` is not a
+    // `number | string`: smuggling it through lied about classification
+    // downstream exactly as the 2xx-envelope path in `client.ts` once did.
+    for (const code of [{}, [], true, null, Number.NaN, Infinity, ''] as const) {
+      const nested = errorFromResponse(400, { error: { code, message: 'Bad shape' } });
+      expect(nested.code).toBeUndefined();
+      const outer = errorFromResponse(400, { code, message: 'Bad shape' });
+      expect(outer.code).toBeUndefined();
+    }
   });
 });
 

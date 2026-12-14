@@ -32,6 +32,7 @@
 import { onlineManager } from '@tanstack/react-query';
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
+import * as ExpoRouter from 'expo-router';
 import React from 'react';
 import { AccessibilityInfo } from 'react-native';
 
@@ -97,6 +98,12 @@ describe('the request lookup', () => {
     );
     expect(routerMock.push).not.toHaveBeenCalled();
 
+    // One CTA per state: a not_found error is non-retryable, so the
+    // ErrorState renders no retry of its own and "Open request" (the
+    // same-id re-read) is the single live action — it stays enabled.
+    expect(result.queryByLabelText('Try again')).toBeNull();
+    expect(result.getByLabelText('Open request').props.accessibilityState?.disabled).toBe(false);
+
     // The id is unchanged — the user's second press is "try that again", and
     // this time OpenRouter has it.
     givenApi({ fetchGeneration: { id: 'gen-1' } });
@@ -106,6 +113,25 @@ describe('the request lookup', () => {
       expect(routerMock.push).toHaveBeenCalledWith({
         pathname: '/generation/[id]',
         params: { id: 'gen-1' },
+      })
+    );
+  });
+
+  it('navigates with the submitted id when the server echoes a malformed one', async () => {
+    // Server-id discipline (#2), mirroring the detail screen: the returned
+    // `data.id` is trusted only when it is itself a valid generation id.
+    // A garbage echo must not replace the id the user submitted and the
+    // query actually fetched — the detail screen would reject it.
+    givenApi({ fetchGeneration: { id: '  not-a-generation-id  ' } });
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(field, 'gen-submitted1');
+    await fireEvent.press(result.getByLabelText('Open request'));
+
+    await waitFor(() =>
+      expect(routerMock.push).toHaveBeenCalledWith({
+        pathname: '/generation/[id]',
+        params: { id: 'gen-submitted1' },
       })
     );
   });
@@ -275,6 +301,11 @@ describe('the request lookup', () => {
     );
     expect(result.getByText('Nothing was opened.')).toBeTruthy();
     expect(result.queryByText(/id was not found, or this key cannot see it/)).toBeNull();
+    // A server error IS retryable, so the ErrorState renders its retry —
+    // and "Open request" disables, leaving exactly one CTA for the retry
+    // instead of two stacked same-action buttons at different widths.
+    expect(result.getByLabelText('Try again')).toBeTruthy();
+    expect(result.getByLabelText('Open request').props.accessibilityState?.disabled).toBe(true);
   });
 
   it('still extracts an id from surrounding prose at a word boundary', async () => {
@@ -311,6 +342,122 @@ describe('the request lookup', () => {
     const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
     expect(fetchGeneration).not.toHaveBeenCalled();
     expect(routerMock.push).not.toHaveBeenCalled();
+  });
+
+  it('refuses an over-long gen-… id locally instead of fetching what the detail screen rejects', async () => {
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => result.getByLabelText('Generation ID'));
+
+    // 204 chars: past the detail screen's 128 bound, so fetching it could
+    // only earn a generic not-found for what is a shape problem.
+    await fireEvent.changeText(result.getByLabelText('Generation ID'), `gen-${'a'.repeat(200)}`);
+    await fireEvent.press(result.getByLabelText('Open request'));
+
+    await waitFor(() =>
+      expect(
+        result.getByText(
+          'That gen-… id is longer than a generation id can be (max 128 characters). Paste the complete id exactly as in the response header or Logs dashboard.'
+        )
+      ).toBeTruthy()
+    );
+    expect(mockedOpenrouter.fetchGeneration).not.toHaveBeenCalled();
+    expect(routerMock.push).not.toHaveBeenCalled();
+  });
+
+  it('a manually pasted API key is never retained in the plaintext field', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const result = await renderScreen(<ActivityScreen />);
+      const field = await waitFor(() => result.getByLabelText('Generation ID'));
+
+      // Long-press/hardware paste bypasses the Paste button's extraction:
+      // the bulk change is intercepted, the field cleared, and the secret
+      // echoed nowhere (field, error text, or announcement).
+      await fireEvent.changeText(field, 'sk-or-v1-abcdef1234567890');
+      await waitFor(() => expect(field.props.value).toBe(''));
+      expect(result.queryByText(/sk-or-v1/)).toBeNull();
+      expect(spy).toHaveBeenCalledWith(
+        'That looks like an API key, not a generation id — nothing was pasted.'
+      );
+      expect(spy.mock.calls.some((call) => String(call[0]).includes('sk-or-v1'))).toBe(false);
+      expect(mockedOpenrouter.fetchGeneration).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces a successful Paste and keeps focus in the field', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      clipboard.getStringAsync.mockResolvedValue('gen-pasted1');
+      const result = await renderScreen(<ActivityScreen />);
+      const field = await waitFor(() => result.getByLabelText('Generation ID'));
+      const focusable = field as unknown as { focus?: () => void };
+      const focusSpy =
+        typeof focusable.focus === 'function' ? jest.spyOn(field as never, 'focus') : null;
+
+      await fireEvent.press(result.getByLabelText('Paste'));
+
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith('Generation ID pasted — press Open request')
+      );
+      await waitFor(() =>
+        expect(result.getByLabelText('Generation ID').props.value).toBe('gen-pasted1')
+      );
+      // The Paste control unmounts for Clear on the first character; the
+      // success path refocuses the input instead of stranding focus.
+      if (focusSpy) expect(focusSpy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps the trailing slot at one fixed width across the Paste/Clear swap', async () => {
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => result.getByLabelText('Generation ID'));
+
+    const slotMinWidth = (start: unknown): number | null => {
+      let node = start as { props?: { style?: unknown }; parent?: unknown } | null;
+      while (node) {
+        const style = node.props?.style as Record<string, unknown> | undefined;
+        if (style && typeof style.minWidth === 'number') return style.minWidth;
+        node = node.parent as typeof node;
+      }
+      return null;
+    };
+
+    // Empty: Paste sits in the fixed slot. Non-empty: Clear sits in the
+    // same slot, so the flex:1 input never resizes on the first keystroke.
+    expect(slotMinWidth(result.getByLabelText('Paste'))).toBe(64);
+    await fireEvent.changeText(result.getByLabelText('Generation ID'), 'g');
+    expect(slotMinWidth(result.getByLabelText('Clear generation ID'))).toBe(64);
+  });
+
+  it('extracts ids delimited by backticks or brackets, not just URL punctuation', async () => {
+    givenApi({ fetchGeneration: { id: 'gen-ticked1' } });
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+
+    await fireEvent.changeText(field, '`gen-ticked1`');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(
+        (mockedOpenrouter.fetchGeneration as unknown as jest.Mock).mock.calls.map((c) => c[0])
+      ).toContain('gen-ticked1')
+    );
+
+    givenApi({ fetchGeneration: { id: 'gen-bracket1' } });
+    await fireEvent.changeText(result.getByLabelText('Generation ID'), '[gen-bracket1]');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(
+        (mockedOpenrouter.fetchGeneration as unknown as jest.Mock).mock.calls.map((c) => c[0])
+      ).toContain('gen-bracket1')
+    );
   });
 
   it('editing a failed id clears its stale error immediately', async () => {
@@ -352,7 +499,9 @@ describe('the 30-day rollup', () => {
     givenApi({ fetchActivity: [DATED] });
     const result = await renderScreen(<ActivityScreen />);
 
-    await waitFor(() => expect(result.getByText('Last 30 completed days')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Spend')).toBeTruthy());
+    // ('Last 30 completed days' alone is not a settled signal anymore: the
+    // heading renders outside the skeleton pulse while pending.)
 
     // Spend is the featured hero stat: its own full-width row above the grid.
     expect(result.getByTestId('activity-spend-stat').props.style).toMatchObject({
@@ -399,7 +548,9 @@ describe('the 30-day rollup', () => {
   it('announces each By-day row as one stop with its figures, and hints the model rows', async () => {
     givenApi({ fetchActivity: [DATED] });
     const result = await renderScreen(<ActivityScreen />);
-    await waitFor(() => expect(result.getByText('Last 30 completed days')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Spend')).toBeTruthy());
+    // ('Last 30 completed days' alone is not a settled signal anymore: the
+    // heading renders outside the skeleton pulse while pending.)
 
     // Date + requests + tokens + cost are a single accessible node, with the
     // units spelled out (the visible row abbreviates them away).
@@ -445,17 +596,22 @@ describe('the 30-day rollup', () => {
     const result = await renderScreen(<ActivityScreen />);
 
     await waitFor(() => expect(result.getByLabelText('Loading')).toBeTruthy());
-    // The skeleton stands in for the hero/grid/day-rows: none of the settled
-    // section chrome is rendered underneath it.
-    expect(result.queryByText('Last 30 completed days')).toBeNull();
+    // The skeleton stands in for the hero/grid/day-rows: no settled figures
+    // underneath it ("Spend" overline, day rows) — but the real section
+    // headings render OUTSIDE the pulses, so heading navigation reaches
+    // them during loading exactly as it does on Overview.
     expect(result.queryByText('Spend')).toBeNull();
-    expect(result.queryByText('By day')).toBeNull();
+    const headingTitles = result.getAllByRole('header').map((h) => h.props.children);
+    expect(headingTitles).toContain('Last 30 completed days');
+    expect(headingTitles).toContain('By day');
   });
 
   it('pull-to-refresh refetches the rollup with a freshness title', async () => {
     givenApi({ fetchActivity: [DATED] });
     const result = await renderScreen(<ActivityScreen />);
-    await waitFor(() => expect(result.getByText('Last 30 completed days')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Spend')).toBeTruthy());
+    // ('Last 30 completed days' alone is not a settled signal anymore: the
+    // heading renders outside the skeleton pulse while pending.)
 
     const fetchActivity = mockedOpenrouter.fetchActivity as unknown as jest.Mock;
     const calls = fetchActivity.mock.calls.length;
@@ -613,6 +769,48 @@ describe('rollup honesty regressions', () => {
     expect(result.queryAllByText('$0.00')).toHaveLength(1);
   });
 
+  it('does not call a BYOK-only window free: credit $0 beside a BYOK row is not "all free"', async () => {
+    givenApi({ fetchActivity: [{ ...DATED, usage: 0, byok_usage_inference: 4.5 }] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('BYOK spend')).toBeTruthy());
+
+    expect(result.queryByText('All requests free in this window')).toBeNull();
+    // The hero states the measured credit fact in words instead, and the
+    // BYOK row below keeps the combined picture honest.
+    expect(result.getByText('No OpenRouter credit spend')).toBeTruthy();
+    expect(result.getAllByText('$4.50').length).toBeGreaterThan(0);
+    // By day keeps its cost column (the window was not re-valued as free).
+    expect(result.getByText('3 req · 150 tok')).toBeTruthy();
+  });
+
+  it('does not print a measured $0.00 hero when spend was never reported', async () => {
+    givenApi({ fetchActivity: [{ ...DATED, usage: null }] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Spend')).toBeTruthy());
+
+    expect(result.queryByText('All requests free in this window')).toBeNull();
+    expect(result.getByText('OpenRouter credit spend not reported')).toBeTruthy();
+    // The Cost-per-request tile and the By-day row also refuse the folded
+    // zero: dash on screen, "spend not reported" in the row's label.
+    expect(result.getByText('Spend not reported')).toBeTruthy();
+    expect(result.getByLabelText(/spend not reported/)).toBeTruthy();
+  });
+
+  it('does not call a refund-offset window free: +$5/−$5 nets $0 but was not all-free', async () => {
+    givenApi({
+      fetchActivity: [
+        { ...DATED, usage: 5 },
+        { ...DATED, date: '2026-10-02', usage: -5, requests: 1 },
+      ],
+    });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Spend by model')).toBeTruthy());
+
+    expect(result.queryByText('All requests free in this window')).toBeNull();
+    expect(result.getAllByText('$5.00').length).toBeGreaterThan(0);
+    expect(result.getAllByText('-$5.00').length).toBeGreaterThan(0);
+  });
+
   it('keeps money bars (and no "all $0" claim) for a negative/refund window', async () => {
     givenApi({ fetchActivity: [{ ...DATED, usage: -5 }] });
     const result = await renderScreen(<ActivityScreen />);
@@ -650,6 +848,24 @@ describe('rollup honesty regressions', () => {
     expect(result.queryByText('—')).toBeNull();
   });
 
+  it('buckets garbage dates with the undated rows instead of minting phantom days', async () => {
+    // Strict calendar validation (#4): a suffixed or impossible date must
+    // not become its own "day" beside the real one — both bad rows fold
+    // into the single undated bucket and the header count stays honest.
+    givenApi({
+      fetchActivity: [
+        DATED,
+        { ...DATED, date: '2026-10-01garbage', usage: 0.5, requests: 1 },
+        { ...DATED, date: '2026-02-30', usage: 0.25, requests: 1 },
+      ],
+    });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('1 day · 1 undated')).toBeTruthy());
+    expect(result.getByText('Date not reported')).toBeTruthy();
+    expect(result.queryByText(/garbage/)).toBeNull();
+    expect(result.queryByText(/Feb 30|2026-02-30/)).toBeNull();
+  });
+
   it('renders slash-less model rows plain (no button), and omits phantom counts', async () => {
     givenApi({
       fetchActivity: [
@@ -660,12 +876,12 @@ describe('rollup honesty regressions', () => {
     const result = await renderScreen(<ActivityScreen />);
     await waitFor(() => expect(result.getByText('Spend by model')).toBeTruthy());
 
-    // The real model row navigates; the 'unknown' sentinel row must not
-    // render as a dead button with a chevron.
+    // The real model row navigates; the 'Model not reported' sentinel row
+    // must not render as a dead button with a chevron.
     expect(result.queryByRole('button', { name: /gpt-4o/ })).toBeTruthy();
-    expect(result.queryByRole('button', { name: /^Unknown,/ })).toBeNull();
+    expect(result.queryByRole('button', { name: /^Model not reported,/ })).toBeNull();
 
-    // The unknown sentinel is excluded from the distinct counts, so the
+    // The unreported-model sentinel is excluded from the distinct counts, so the
     // footnote states the one real model/provider instead of "0 … ran".
     expect(result.queryByText(/0 models across 0 providers/)).toBeNull();
     expect(result.getByText(/1 model across 1 provider ran in the window/)).toBeTruthy();
@@ -779,7 +995,7 @@ describe('credential pending and invalid states', () => {
     expect(result.queryByText('That key was rejected')).toBeNull();
   });
 
-  it('shows the credential error with a retry that re-verifies while pending', async () => {
+  it('shows the settled checking credential error with a retry that re-verifies', async () => {
     const originalVerify = useCredentialStore.getState().verify;
     const verifyMock = jest.fn(async () => 'failed' as const);
     useCredentialStore.setState({ verify: verifyMock });
@@ -787,10 +1003,15 @@ describe('credential pending and invalid states', () => {
       const result = await renderScreen(<ActivityScreen />, { tier: null, hydrated: false });
       await waitFor(() => expect(result.getAllByLabelText('Loading').length).toBeGreaterThan(0));
 
-      // Still unhydrated (pending), but the probe has answered with an error:
-      // the ErrorState branch, not the skeleton and not the no-key copy.
+      // The probe has settled into `checking` with a retained error — IS
+      // pending (`useCredentialPending` includes checking-with-no-profile,
+      // retained error included), but the screen checks the retry branch
+      // first: the ErrorState, not the skeleton and not the false
+      // "No account connected" fallthrough.
       await act(async () => {
         useCredentialStore.setState({
+          status: 'checking',
+          hydrated: true,
           error: new ApiError({ kind: 'offline', message: 'You are offline.' }),
         });
       });
@@ -939,9 +1160,11 @@ describe('lookup branches', () => {
       expect(result.getByText('That generation id is not on this account.')).toBeTruthy()
     );
 
-    // Same-id second press goes through the refetch-token path; hold that
-    // refetch in flight, then edit the field (which bumps the token and
-    // clears the submitted lookup) before it answers.
+    // Same-id second press goes through the refetch-token path (a
+    // non-retryable error renders no ErrorState retry, so "Open request"
+    // is the one live CTA); hold that refetch in flight, then edit the
+    // field (which bumps the token and clears the submitted lookup)
+    // before it answers.
     let resolveFetch: (value: { id: string }) => void = () => {};
     const pending = new Promise<{ id: string }>((resolve) => {
       resolveFetch = resolve;
@@ -966,6 +1189,59 @@ describe('lookup branches', () => {
 
     expect(routerMock.push).not.toHaveBeenCalled();
   });
+
+  it('delivers a lookup that completes while blurred on refocus, instead of dropping it', async () => {
+    // Spy on the raw mock exports (what the screen's import reads), not this
+    // file's interop namespace copy.
+    const focusSpy = jest.spyOn(
+      jest.requireMock('expo-router') as typeof ExpoRouter,
+      'useIsFocused'
+    );
+    try {
+      let resolveFetch: (value: { id: string }) => void = () => {};
+      const pending = new Promise<{ id: string }>((resolve) => {
+        resolveFetch = resolve;
+      });
+      const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
+      fetchGeneration.mockImplementationOnce(() => pending);
+
+      const result = await renderScreen(<ActivityScreen />);
+      const field = await waitFor(() => result.getByLabelText('Generation ID'));
+      await fireEvent.changeText(field, 'gen-1');
+      await fireEvent.press(result.getByLabelText('Open request'));
+      await waitFor(() => expect(fetchGeneration).toHaveBeenCalledTimes(1));
+
+      // Activity blurs (tab switch / model row tap) while the fetch is in
+      // flight; the answer must not consume the navigation latch here…
+      focusSpy.mockReturnValue(false);
+      await act(async () => {
+        resolveFetch({ id: 'gen-1' });
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(routerMock.push).not.toHaveBeenCalled();
+
+      // …so refocusing delivers it. The online toggle re-renders the
+      // lookup through its own subscription (the stub's focus value carries
+      // no subscription of its own, unlike React Navigation's hook).
+      focusSpy.mockReturnValue(true);
+      await act(async () => {
+        onlineManager.setOnline(false);
+      });
+      await act(async () => {
+        onlineManager.setOnline(true);
+      });
+      await waitFor(() =>
+        expect(routerMock.push).toHaveBeenCalledWith({
+          pathname: '/generation/[id]',
+          params: { id: 'gen-1' },
+        })
+      );
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
 });
 
 /* --------------------------- retained-error PartialNotice (#20) -- */
@@ -974,7 +1250,9 @@ describe('retained rollup on a failed refresh', () => {
   it('keeps the settled rollup and shows a PartialNotice when a refresh fails, then recovers on Retry', async () => {
     givenApi({ fetchActivity: [DATED] });
     const result = await renderScreen(<ActivityScreen />);
-    await waitFor(() => expect(result.getByText('Last 30 completed days')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Spend')).toBeTruthy());
+    // ('Last 30 completed days' alone is not a settled signal anymore: the
+    // heading renders outside the skeleton pulse while pending.)
 
     const fetchActivity = mockedOpenrouter.fetchActivity as unknown as jest.Mock;
     fetchActivity.mockRejectedValueOnce(
@@ -996,7 +1274,7 @@ describe('retained rollup on a failed refresh', () => {
     expect(result.queryByText('OpenRouter returned a server error.')).toBeNull();
 
     const callsBeforeRetry = fetchActivity.mock.calls.length;
-    await fireEvent.press(result.getByLabelText('Retry'));
+    await fireEvent.press(result.getByLabelText(/(?:^|— )Retry$/));
     await waitFor(() => expect(fetchActivity.mock.calls.length).toBeGreaterThan(callsBeforeRetry));
     await waitFor(() => expect(result.queryByText("Couldn't refresh")).toBeNull());
     expect(result.getByText('Last 30 completed days')).toBeTruthy();
@@ -1020,7 +1298,7 @@ describe('retained rollup on a failed refresh', () => {
     ).toBeTruthy();
 
     // Retrying from the notice re-reads and clears it.
-    await fireEvent.press(result.getByLabelText('Retry'));
+    await fireEvent.press(result.getByLabelText(/(?:^|— )Retry$/));
     await waitFor(() => expect(result.queryByText("Couldn't refresh")).toBeNull());
     expect(result.queryByText(/last loaded result, and it may be out of date/)).toBeNull();
   });
@@ -1043,7 +1321,7 @@ describe('model row navigation', () => {
     );
   });
 
-  it('renders the folded "N more" tail as a plain stop and never navigates to it', async () => {
+  it('renders the folded "Other · N more" tail as a plain stop and never navigates to it', async () => {
     const rows = Array.from({ length: 10 }, (_, i) => ({
       ...DATED,
       model: `openai/model-${i}`,
@@ -1067,16 +1345,18 @@ describe('model row navigation', () => {
 
     // The folded tail (the two smallest models) is one grouped, inert stop:
     // no button role, no hint, no press handler — nothing to navigate with.
-    expect(result.getByText('2 more')).toBeTruthy();
-    expect(result.queryByRole('button', { name: /2 more/ })).toBeNull();
-    const tail = result.getByLabelText(/2 more, \$3\.00, 5%/);
+    // Its label is the shared fold name (`Other · N more`), matching
+    // `collapseRanked` and the donut — never a bare "2 more".
+    expect(result.getByText('Other · 2 more')).toBeTruthy();
+    expect(result.queryByRole('button', { name: /Other · 2 more/ })).toBeNull();
+    const tail = result.getByLabelText(/Other · 2 more, \$3\.00, 5%/);
     expect(tail.props.accessible).toBe(true);
     expect(tail.props.accessibilityRole).toBeUndefined();
     expect((tail.props as { onPress?: unknown }).onPress).toBeUndefined();
     expect(routerMock.push).not.toHaveBeenCalled();
   });
 
-  it('renders a slash-less (unknown) model row plain, with no navigation from it', async () => {
+  it('renders a slash-less (unreported) model row plain, with no navigation from it', async () => {
     givenApi({
       fetchActivity: [
         DATED,
@@ -1086,11 +1366,11 @@ describe('model row navigation', () => {
     const result = await renderScreen(<ActivityScreen />);
     await waitFor(() => expect(result.getByText('Spend by model')).toBeTruthy());
 
-    const inert = result.getByLabelText('unknown, $0.5000, 25%');
+    const inert = result.getByLabelText('Model not reported, $0.5000, 25%');
     expect(inert.props.accessible).toBe(true);
     expect(inert.props.accessibilityRole).toBeUndefined();
     expect((inert.props as { onPress?: unknown }).onPress).toBeUndefined();
-    expect(result.queryByRole('button', { name: /unknown/ })).toBeNull();
+    expect(result.queryByRole('button', { name: /^Model not reported,/ })).toBeNull();
     expect(routerMock.push).not.toHaveBeenCalled();
   });
 });

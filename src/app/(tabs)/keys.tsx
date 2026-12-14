@@ -30,10 +30,9 @@
  * same key.
  */
 
-import { openExternal } from '../../lib/external';
+import { openExternalOrSay } from '../../lib/external';
 import * as Clipboard from 'expo-clipboard';
-import { router } from 'expo-router';
-import * as ScreenCapture from 'expo-screen-capture';
+import { router, useIsFocused } from 'expo-router';
 import React, {
   memo,
   useCallback,
@@ -51,7 +50,9 @@ import {
   Pressable,
   RefreshControl,
   StyleSheet,
+  useWindowDimensions,
   View,
+  type TextInput,
 } from 'react-native';
 
 import { FreshnessNote } from '../../components/FreshnessNote';
@@ -101,13 +102,14 @@ import {
   useApiKeys,
   useCreateApiKey,
 } from '../../hooks/queries';
+import { acquireScreenCaptureProtection } from '../../lib/screenCapture';
 import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
 import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import { summarizeKeyHeadroom, summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
 import { ApiError } from '../../lib/api/errors';
 import type { ApiKey, CreatedApiKey } from '../../lib/api/schemas';
-import { formatTimestamp } from '../../lib/format/dates';
+import { formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
 import {
   useCan,
@@ -171,6 +173,33 @@ function chunkKeyForDisplay(key: string, chunkSize = 24): string {
 }
 
 /**
+ * Chars per revealed line for the actual window/font scale, clamped [8, 24].
+ * The old fixed 24 wrapped mid-chunk at fontScale >= ~1.3 (24 mono chars at
+ * 13pt ≈ 0.6em each exceed the ~236dp a 360dp sheet leaves), corrupting the
+ * hand-copy grouping exactly when copy failed. Available width subtracts the
+ * real layout tokens from the sheet's capped width: sheet padding (lg x2),
+ * outer Surface padding (md x2), inner field padding (md x2), the 36dp eye
+ * button and the field gap (sm). `0.6 * fontSize` is the mono advance the
+ * 24-char rule was sized from.
+ */
+function revealedChunkSize(
+  windowWidth: number,
+  fontScale: number,
+  spacing: { lg: number; md: number; sm: number },
+  monoFontSize: number
+): number {
+  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  const sheetWidth = Math.min(
+    Number.isFinite(windowWidth) && windowWidth > 0 ? windowWidth : 360,
+    640
+  );
+  const chrome = spacing.lg * 2 + spacing.md * 4 + 36 + spacing.sm;
+  const charWidth = 0.6 * monoFontSize * scale;
+  const fits = Math.floor(Math.max(0, sheetWidth - chrome) / charWidth);
+  return Math.min(24, Math.max(8, fits));
+}
+
+/**
  * The one conditional disclosure for a copied key, spoken and shown alike —
  * a screen-reader user must never hear a stronger promise than a sighted
  * user reads. The auto-clear is compare-then-clear while the app runs: it
@@ -193,12 +222,27 @@ function copiedKeyDisclosure(): string {
     return 'Key copied. The clipboard may not clear automatically on web — clear it manually after pasting; keyboard history may retain a copy.';
   }
   if (Platform.OS === 'ios') {
-    return `Key copied — ${CLIPBOARD_AUTOCLEAR_CLAIM}; it may sync to nearby devices via Universal Clipboard, and keyboard history may retain a copy.`;
+    return `Key copied — ${CLIPBOARD_AUTOCLEAR_CLAIM}; it may sync to nearby devices via Universal Clipboard, and keyboard history may retain a copy. It may not clear if you close the app sooner.`;
   }
   return `Key copied — ${CLIPBOARD_AUTOCLEAR_CLAIM}; Android may show a clipboard preview of the key, and keyboard history may still retain it. It may not clear if you close the app sooner.`;
 }
 
 type KeyFilter = 'all' | 'uncapped' | 'disabled';
+
+/**
+ * Web-only permanently mounted polite live region (connect.tsx precedent):
+ * RNW's `announceForAccessibility` is an empty stub, so web announcements
+ * ride this sr-only node's text changes instead. Null on native, where
+ * `announce()` speaks — one mechanism per platform, never both.
+ */
+function KeysLiveRegion({ message, testID }: { message: string; testID: string }) {
+  if (Platform.OS !== 'web') return null;
+  return (
+    <Text accessibilityLiveRegion="polite" style={styles.srOnly} testID={testID}>
+      {message}
+    </Text>
+  );
+}
 
 /* ------------------------------------------------------------- key row -- */
 
@@ -292,8 +336,11 @@ const KeyRow = memo(function KeyRow({
   // value tone carry the state, and fading the whole card multiplied every
   // text colour toward the ground, under contrast minimums.
   if (!manageable || !hash) {
+    // No card chrome: a bordered, shadowed card identical to the tappable
+    // twin invites a tap that does nothing. `plain` (no fill, border or
+    // elevation) is visibly not a button; the subtitle carries the job.
     return (
-      <Surface level="base">
+      <Surface level="plain" bordered={false} radius={0}>
         <View accessible accessibilityLabel={accessibilityLabel}>
           {row}
         </View>
@@ -332,31 +379,102 @@ function FilterPills({
   truncated?: boolean;
 }) {
   const theme = useTheme();
+  // Segmented's web radio pattern, ported (not imported: the pill track
+  // design and dynamic count labels differ): one roving tab stop (the
+  // selected pill), aria-checked, Arrow/Home/End/Space selection with focus
+  // following, and a hover fill. Without this every pill was a tab stop,
+  // Space scrolled the page, and RNW dropped `accessibilityState.selected`
+  // so screen readers announced radios with no checked state.
+  const pillRefs = useRef<({ focus?: () => void } | null)[]>([]);
+  const selectedIndex = FILTER_OPTIONS.findIndex((option) => option.value === value);
+  const tabStopIndex = selectedIndex >= 0 ? selectedIndex : 0;
+  const selectAt = useCallback(
+    (i: number) => {
+      const option = FILTER_OPTIONS[i];
+      if (!option) return;
+      void haptics.selection();
+      onChange(option.value);
+      if (Platform.OS === 'web') pillRefs.current[i]?.focus?.();
+    },
+    [onChange]
+  );
+  const neighbourIndex = useCallback((from: number, direction: 1 | -1): number => {
+    const len = FILTER_OPTIONS.length;
+    return (((from + direction) % len) + len) % len;
+  }, []);
   return (
     <View style={styles.filterRow} accessibilityRole="radiogroup" accessibilityLabel="Filter keys">
-      {FILTER_OPTIONS.map((option) => {
+      {FILTER_OPTIONS.map((option, i) => {
         const selected = option.value === value;
+        const tabbable = i === tabStopIndex;
         return (
           <Pressable
             key={option.value}
+            ref={(r) => {
+              pillRefs.current[i] = r;
+            }}
             onPress={() => {
               void haptics.selection();
               onChange(option.value);
             }}
             accessibilityRole="radio"
+            {...(Platform.OS === 'web'
+              ? ({
+                  tabIndex: tabbable ? 0 : -1,
+                  'aria-checked': selected,
+                  onKeyDown: (e: {
+                    key: string;
+                    preventDefault?: () => void;
+                    repeat?: boolean;
+                  }) => {
+                    if (e.repeat) return;
+                    if (e.key === ' ') {
+                      e.preventDefault?.();
+                      void haptics.selection();
+                      onChange(option.value);
+                    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                      e.preventDefault?.();
+                      selectAt(neighbourIndex(i, 1));
+                    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                      e.preventDefault?.();
+                      selectAt(neighbourIndex(i, -1));
+                    } else if (e.key === 'Home') {
+                      e.preventDefault?.();
+                      selectAt(0);
+                    } else if (e.key === 'End') {
+                      e.preventDefault?.();
+                      selectAt(FILTER_OPTIONS.length - 1);
+                    }
+                  },
+                } as Record<string, unknown>)
+              : null)}
             accessibilityState={{ selected }}
             accessibilityLabel={`${option.label}, ${counts[option.value]}${truncated ? '+' : ''} ${
               counts[option.value] === 1 ? 'key' : 'keys'
             }`}
-            style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+            style={({
+              pressed,
+              hovered,
+              focused,
+            }: {
+              pressed: boolean;
+              hovered?: boolean;
+              focused?: boolean;
+            }) => [
               styles.filterPill,
               {
                 borderRadius: theme.radius.pill,
                 borderWidth: theme.hairline,
-                borderColor: selected ? theme.colors.accent : theme.colors.border,
+                // Unselected pills rest on borderStrong: plain `border` over
+                // surfaceSunken was ~1.17-1.24:1, invisible in sunlight.
+                borderColor: selected ? theme.colors.accent : theme.colors.borderStrong,
                 backgroundColor: selected ? theme.colors.accentSubtle : theme.colors.surfaceSunken,
               },
-              pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+              pressed
+                ? { backgroundColor: theme.colors.surfacePressed }
+                : hovered && !selected
+                  ? { backgroundColor: theme.colors.surfacePressed }
+                  : null,
               focused
                 ? {
                     outlineColor: theme.colors.accent,
@@ -434,8 +552,35 @@ function expiresAtForPreset(preset: ExpiryPreset, now: Date = new Date()): strin
  * resets the create mutation, because the response body — the only other place
  * the string exists — is cached there until the mutation is reset.
  */
-function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+function CreateKeySheet({
+  visible,
+  onClose,
+  invokerRef,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  /** The Create invoker (header/empty-state button), for the Sheet's
+   *  return-focus on dismiss. */
+  invokerRef: React.RefObject<unknown>;
+}) {
   const theme = useTheme();
+  const { width: windowWidth, fontScale } = useWindowDimensions();
+  // Web speech: RNW's announceForAccessibility is an empty stub, so every
+  // announcement here also sets the permanently mounted sr-only live region
+  // below (outside the Sheet, so resetKey remounts cannot replace the node
+  // mid-announcement). Native keeps announce() only — the region is null
+  // there, so nothing double-speaks. Mirrors connect.tsx.
+  const [liveMessage, setLiveMessage] = useState('');
+  const say = useCallback((msg: string) => {
+    setLiveMessage(msg);
+    announce(msg);
+  }, []);
+  const chunkSize = revealedChunkSize(
+    windowWidth,
+    fontScale,
+    theme.spacing,
+    theme.type.mono.fontSize
+  );
   const tier = useCredentialTier();
   const createKey = useCreateApiKey(tier);
 
@@ -493,26 +638,39 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   // API, and a platform that cannot block capture must not also break key
   // creation — it just must not claim otherwise.
   const [captureBlocked, setCaptureBlocked] = useState(false);
-  // Engaged synchronously in `onSuccess` *before* the prevent await, so an
-  // unmount landing inside that await (or any later unmount while the reveal
-  // is up) still releases the device-wide block instead of leaving
-  // `FLAG_SECURE` engaged until the app restarts. The ref — not the
-  // `created` state, which commits only after the await — is the source of
-  // truth for "we engaged it and have not released it".
-  const captureEngagedRef = useRef(false);
+  // Held through the shared ref-counted guard (`lib/screenCapture`), never
+  // direct prevent/allow: the platform flag is device-wide, so a direct
+  // `allowScreenCaptureAsync` here would clear `FLAG_SECURE` under any
+  // stacked holder (the root money-route hold, the secure Sheet's own
+  // engage). The connect.tsx toggleReveal pattern: `captureRequestedRef`
+  // is set synchronously in `onSuccess` *before* the acquire await and the
+  // release fn lives in `captureReleaseRef`, so an unmount landing inside
+  // that await releases the moment the hold resolves instead of stranding
+  // the block — or setting state on a gone sheet. `mountedRef` is the
+  // synchronous half of the same guard.
+  const mountedRef = useRef(true);
+  const captureRequestedRef = useRef(false);
+  const captureReleaseRef = useRef<(() => void) | null>(null);
   const releaseScreenCapture = useCallback(() => {
-    if (!captureEngagedRef.current) return;
-    captureEngagedRef.current = false;
-    void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
+    captureRequestedRef.current = false;
+    const release = captureReleaseRef.current;
+    captureReleaseRef.current = null;
+    release?.();
   }, []);
-  // Unmount cleanup: unconditional (guarded by the ref), registered from
-  // first mount — unlike the old `[created]` cleanup, it exists even while
-  // `preventScreenCaptureAsync()` is still in flight.
-  useEffect(() => () => releaseScreenCapture(), [releaseScreenCapture]);
+  // Unmount cleanup: registered from first mount, so it exists even while
+  // `acquireScreenCaptureProtection()` is still in flight — it clears the
+  // requested flag synchronously, and the await's continuation then
+  // releases instead of storing.
   useEffect(() => {
-    if (!created) return;
-    return () => releaseScreenCapture();
-  }, [created, releaseScreenCapture]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      captureRequestedRef.current = false;
+      const release = captureReleaseRef.current;
+      captureReleaseRef.current = null;
+      release?.();
+    };
+  }, []);
 
   const parsedCap = useMemo(() => parseAmountInput(capText), [capText]);
 
@@ -523,8 +681,13 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
         : null
       : null;
 
-  const canSubmit =
-    name.trim().length > 0 && capError === null && !createKey.isPending && !revealPending;
+  // Every form control is disabled while the POST (or the screen-capture
+  // engage that precedes the reveal) is in flight: an edit landing then
+  // would be silently discarded by the reveal, which restates only the
+  // minted key — so a mid-flight cap/kind change could differ from the key
+  // actually created while the form appeared to accept it.
+  const formDisabled = createKey.isPending || revealPending;
+  const canSubmit = name.trim().length > 0 && capError === null && !formDisabled;
 
   const resetForm = useCallback(() => {
     setName('');
@@ -573,15 +736,15 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
   // scrim, which route through `onRequestClose`) remain the explicit ways out.
   const handleBackRequest = useCallback(() => {
     if (created) {
-      announce('This key is shown once. Use “I have saved it” to close.');
+      say('This key is shown once. Use “I have saved it” to close.');
       return;
     }
-    if (createKey.isPending || revealPending) {
-      announce('Please wait while your key is being created.');
-      return;
-    }
+    // The pending branch that lived here was dead code: while `dismissible`
+    // is false the Sheet routes back to `onBlockedBack`, never here. That
+    // prop (below) now carries the wait announcement; this handler only
+    // serves the dismissible states.
     handleClose();
-  }, [created, handleClose, createKey.isPending, revealPending]);
+  }, [created, handleClose, say]);
 
   const handleCreate = useCallback(() => {
     if (!canSubmit) return;
@@ -595,7 +758,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       {
         onError: (err) => {
           if (isAmbiguousCreateFailure(err as ApiError)) {
-            announce(
+            say(
               'This key may already have been created. Close this sheet and check the key list before creating another.'
             );
           }
@@ -605,20 +768,28 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
           // Announce before the reveal renders: the form swaps for the
           // shown-once reveal in place, and a screen-reader user who pressed
           // Create would otherwise hear nothing about the key now on screen.
-          announce('Key created. It is shown once — it cannot be retrieved again.');
+          say('Key created. It is shown once — it cannot be retrieved again.');
           void (async () => {
             let blocked = false;
-            // Synchronous, before the await: if this sheet unmounts while the
-            // platform call is in flight, the unmount cleanup releases the
-            // block instead of stranding it device-wide.
-            captureEngagedRef.current = true;
+            // Synchronous, before the await (connect's toggleReveal refs):
+            // if this sheet unmounts while the engage is in flight, the
+            // unmount cleanup clears the flag and the continuation below
+            // releases the hold instead of storing it — no stranded
+            // `FLAG_SECURE`, no state on a gone sheet.
+            captureRequestedRef.current = true;
             try {
-              await ScreenCapture.preventScreenCaptureAsync();
+              const release = await acquireScreenCaptureProtection();
+              if (!mountedRef.current || !captureRequestedRef.current) {
+                release();
+                return;
+              }
+              captureReleaseRef.current = release;
               blocked = true;
             } catch {
               blocked = false;
-              captureEngagedRef.current = false;
+              captureRequestedRef.current = false;
             }
+            if (!mountedRef.current) return;
             setCaptureBlocked(blocked);
             setCreated(result);
             setRevealPending(false);
@@ -629,7 +800,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
         },
       }
     );
-  }, [canSubmit, capMode, createKey, expiry, name, parsedCap, reset]);
+  }, [canSubmit, capMode, createKey, expiry, name, parsedCap, reset, say]);
 
   const handleCopy = useCallback(() => {
     if (!created) return;
@@ -651,7 +822,7 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
         // (survives this sheet closing, sweeps on foreground, wiped on
         // disconnect) — no component-local duplicate.
         rememberCopiedSecret(created.key);
-        announce(copiedKeyDisclosure());
+        say(copiedKeyDisclosure());
         setCopied(true);
         setCopyFailed(false);
         void haptics.light();
@@ -661,50 +832,54 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
       .catch(() => {
         // The copy is the only exit for a key that is about to be shown for the
         // last time, so a swallowed failure is the worst possible outcome.
-        announce(
+        say(
           'Copy failed. Reveal the key with the Show the key button, then read it above and copy it by hand before closing — it will not be shown again.'
         );
         setCopied(false);
         setCopyFailed(true);
       });
-  }, [created]);
+  }, [created, say]);
 
   const createError = createKey.error ? (createKey.error as ApiError) : null;
 
   return (
-    <Sheet
-      visible={visible}
-      onRequestClose={handleClose}
-      onBackRequest={handleBackRequest}
-      dismissible={!createKey.isPending && !revealPending}
-      resetKey={created ? 'revealed' : 'form'}
-      secure={created != null}
-      title={created ? 'Your new key' : 'Create a key'}
-      subtitle={
-        created
-          ? 'Shown once. It cannot be retrieved again.'
-          : 'OpenRouter, via this Management key'
-      }
-    >
-      {created ? (
-        <View style={{ gap: theme.spacing.lg }}>
-          <Notice
-            tone="warning"
-            title="This is the only time the key will ever be displayed"
-            body="OpenRouter does not store a retrievable copy. Put it into your password manager or secret store now — do not paste it into a shared document, a chat, or a git repository. If you dismiss this screen without saving it, the key is gone and you will have to delete it and create another."
-          />
+    <>
+      <KeysLiveRegion message={liveMessage} testID="create-key-live-region" />
+      <Sheet
+        visible={visible}
+        onRequestClose={handleClose}
+        onBlockedBack={() => say('Please wait while your key is being created.')}
+        onBackRequest={handleBackRequest}
+        dismissible={!createKey.isPending && !revealPending}
+        returnFocus={{ ref: invokerRef, label: 'Create key' }}
+        resetKey={created ? 'revealed' : 'form'}
+        secure={created != null}
+        title={created ? 'Your new key' : 'Create a key'}
+        subtitle={
+          created
+            ? 'Shown once. It cannot be retrieved again.'
+            : 'OpenRouter, via this Management key'
+        }
+      >
+        {created ? (
+          <View style={{ gap: theme.spacing.lg }}>
+            <Notice
+              tone="warning"
+              title="This is the only time the key will ever be displayed"
+              body="OpenRouter does not store a retrievable copy. Put it into your password manager or secret store now — do not paste it into a shared document, a chat, or a git repository. If you dismiss this screen without saving it, the key is gone and you will have to delete it and create another."
+            />
 
-          <Surface level="sunken" padding={theme.spacing.md} style={{ gap: theme.spacing.md }}>
-            <Text
-              ref={revealRef as never}
-              variant="overline"
-              tone="tertiary"
-              accessibilityRole="header"
-              accessibilityLabel="New key. Shown once — it cannot be retrieved again."
-            >
-              New key
-            </Text>
-            {/*
+            <Surface level="sunken" padding={theme.spacing.md} style={{ gap: theme.spacing.md }}>
+              <Text
+                ref={revealRef as never}
+                variant="overline"
+                tone="tertiary"
+                accessibilityRole="header"
+                accessibilityLabel="New key. Shown once — it cannot be retrieved again."
+              >
+                New key
+              </Text>
+              {/*
               The revealed key is a non-selectable, display-chunked Text —
               never a TextInput. A single-line field clipped most of a
               ~73-char key off-screen (no manual-copy fallback), and a
@@ -713,96 +888,113 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
               Chunked lines make the whole key readable/transcribable by
               hand; the Copy button (raw key) is the only clipboard exit.
             */}
-            <View
-              style={[
-                styles.revealedKeyField,
-                {
-                  borderColor: theme.colors.border,
-                  borderRadius: theme.radius.sm,
-                  backgroundColor: theme.colors.surfaceSunken,
-                  paddingHorizontal: theme.spacing.md,
-                  paddingVertical: theme.spacing.sm,
-                  gap: theme.spacing.sm,
-                },
-              ]}
-            >
-              <View style={styles.revealedKeyTextWrap}>
-                {revealed ? (
-                  <Text
-                    variant="mono"
-                    selectable={false}
-                    testID="created-key-value"
-                    accessibilityLabel={`The new API key: ${created.key}`}
-                    accessibilityHint="Visible. Activate the Hide the key button to mask it again. Use Copy key to copy it."
-                  >
-                    {chunkKeyForDisplay(created.key)}
-                  </Text>
-                ) : (
-                  <Text
-                    variant="mono"
-                    selectable={false}
-                    testID="created-key-masked"
-                    accessibilityLabel="The new API key, hidden"
-                    accessibilityHint="Hidden. Activate the Show the key button to read it."
-                  >
-                    {'••••••••••••••••••••••••'}
-                  </Text>
-                )}
-                <Text variant="caption" tone="tertiary">
-                  {revealed
-                    ? 'Visible. Activate Hide the key to mask it again.'
-                    : 'Hidden. Activate Show the key to read it.'}
-                </Text>
-              </View>
-              <IconButton
-                label={revealed ? 'Hide the key' : 'Show the key'}
-                size={36}
-                onPress={() => setRevealed((value) => !value)}
+              <View
+                style={[
+                  styles.revealedKeyField,
+                  {
+                    // One tonal step against the sunken outer Surface, at house
+                    // hairline weight but borderStrong so the edge survives
+                    // the thinner stroke (plain `border` on `surface` folds).
+                    borderWidth: theme.hairline,
+                    borderColor: theme.colors.borderStrong,
+                    borderRadius: theme.radius.sm,
+                    backgroundColor: theme.colors.surface,
+                    paddingHorizontal: theme.spacing.md,
+                    paddingVertical: theme.spacing.sm,
+                    gap: theme.spacing.sm,
+                  },
+                ]}
               >
-                <Icon name={revealed ? 'eye-off' : 'eye'} size={18} tone="tertiary" />
-              </IconButton>
-            </View>
+                <View style={styles.revealedKeyTextWrap}>
+                  {revealed ? (
+                    <Text
+                      variant="mono"
+                      selectable={false}
+                      testID="created-key-value"
+                      accessibilityLabel={`The new API key: ${created.key}`}
+                      accessibilityHint="Visible. Activate the Hide the key button to mask it again. Use Copy key to copy it."
+                    >
+                      {chunkKeyForDisplay(created.key, chunkSize)}
+                    </Text>
+                  ) : (
+                    <Text
+                      variant="mono"
+                      selectable={false}
+                      testID="created-key-masked"
+                      accessibilityLabel="The new API key, hidden"
+                      accessibilityHint="Hidden. Activate the Show the key button to read it."
+                    >
+                      {'•'.repeat(chunkSize)}
+                    </Text>
+                  )}
+                  <Text variant="caption" tone="tertiary">
+                    {revealed
+                      ? 'Visible. Activate Hide the key to mask it again.'
+                      : 'Hidden. Activate Show the key to read it.'}
+                  </Text>
+                </View>
+                <IconButton
+                  label={revealed ? 'Hide the key' : 'Show the key'}
+                  size={36}
+                  onPress={() => setRevealed((value) => !value)}
+                >
+                  <Icon name={revealed ? 'eye-off' : 'eye'} size={18} tone="tertiary" />
+                </IconButton>
+              </View>
 
-            <Text variant="caption" tone="tertiary">
-              {[
-                created.name ?? name,
-                formatTimestamp(created.created_at) === '—'
-                  ? null
-                  : formatTimestamp(created.created_at),
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </Text>
-
-            <View style={styles.sheetActions}>
-              <Button
-                label={copied ? 'Copied' : 'Copy key'}
-                variant="secondary"
-                onPress={handleCopy}
-                leading={<Icon name="copy" size={16} />}
-                style={styles.sheetButton}
-              />
-              <Button
-                label="I've saved it"
-                onPress={handleClose}
-                style={styles.sheetButton}
-                accessibilityHint="Closes this sheet and permanently discards the key from this screen"
-              />
-            </View>
-
-            {copyFailed ? (
-              // The copy is the only exit this screen offers, so a failure is
-              // not a quiet inconvenience — the user has to be told now, while
-              // the key is still readable.
-              <Text variant="caption" tone="danger">
-                The clipboard refused the copy. Reveal the key with Show the key, then read it above
-                and copy it by hand before dismissing this screen — it will not be shown again.
-              </Text>
-            ) : copied ? (
               <Text variant="caption" tone="tertiary">
-                {copiedKeyDisclosure()}
+                {[
+                  created.name ?? name,
+                  formatTimestamp(created.created_at) === '—'
+                    ? null
+                    : formatTimestamp(created.created_at),
+                  // The minted cap/reset restated from the server record:
+                  // the form is disabled while the POST is in flight, so it
+                  // cannot disagree, and the reveal confirms what was made.
+                  created.limit === null || created.limit === undefined
+                    ? 'No spend cap'
+                    : `${formatMoney(created.limit)} cap`,
+                  typeof created.limit_reset === 'string' && created.limit_reset.length > 0
+                    ? `resets ${created.limit_reset}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </Text>
-            ) : (
+
+              <View style={styles.sheetActions}>
+                <Button
+                  label={copied ? 'Copied' : 'Copy key'}
+                  variant="secondary"
+                  onPress={handleCopy}
+                  leading={<Icon name="copy" size={16} />}
+                  style={styles.sheetButton}
+                />
+                <Button
+                  label="I've saved it"
+                  onPress={handleClose}
+                  style={styles.sheetButton}
+                  accessibilityHint="Closes this sheet and permanently discards the key from this screen"
+                />
+              </View>
+
+              {/* Copy feedback and the capture warning stack independently: the
+                screenshot caveat must stay up while the plaintext is up, not
+                vanish behind the (2.2s or indefinite) copy result. */}
+              {copyFailed ? (
+                // The copy is the only exit this screen offers, so a failure is
+                // not a quiet inconvenience — the user has to be told now, while
+                // the key is still readable.
+                <Text variant="caption" tone="danger">
+                  The clipboard refused the copy. Reveal the key with Show the key, then read it
+                  above and copy it by hand before dismissing this screen — it will not be shown
+                  again.
+                </Text>
+              ) : copied ? (
+                <Text variant="caption" tone="tertiary">
+                  {copiedKeyDisclosure()}
+                </Text>
+              ) : null}
               <Text variant="caption" tone="tertiary">
                 {captureBlocked
                   ? 'Screen capture is blocked while this key is on screen.'
@@ -810,160 +1002,176 @@ function CreateKeySheet({ visible, onClose }: { visible: boolean; onClose: () =>
                     ? 'On web, screenshots are not blocked — save this key somewhere private.'
                     : 'Screen capture could not be blocked on this device — save this key somewhere private.'}
               </Text>
-            )}
-          </Surface>
-        </View>
-      ) : (
-        <View style={{ gap: theme.spacing.lg }}>
-          <Notice
-            tone="warning"
-            title="You will only see this key once"
-            body="OpenRouter returns the raw key exactly once, at the moment it is created. This app shows it on this screen and stores it nowhere on this device — not in the keychain, not on disk, not in a log. It is discarded when this sheet closes. If you lose it, you must delete the key and create another."
-          />
-
-          <TextField
-            label="Name"
-            autoCapitalize="words"
-            value={name}
-            onChangeText={setName}
-            placeholder="What this key is for"
-            returnKeyType="next"
-            hint="A short description of what this key is used for"
-            testID="create-key-name"
-          />
-
-          <View style={{ gap: theme.spacing.xs }}>
-            <Text variant="overline" tone="tertiary">
-              Spend cap
-            </Text>
-            <Segmented
-              options={CAP_MODE_OPTIONS}
-              value={capMode}
-              onChange={(next) => {
-                setCapMode(next);
-                if (next === 'uncapped') announce('Warning: This key can spend the entire balance');
-              }}
-              accessibilityLabel="Spend cap"
+            </Surface>
+          </View>
+        ) : (
+          <View style={{ gap: theme.spacing.lg }}>
+            <Notice
+              tone="warning"
+              title="You will only see this key once"
+              body="OpenRouter returns the raw key exactly once, at the moment it is created. This app shows it on this screen and does not save it to this device — not in the keychain, not on disk, not in a log. If you copy it, the app holds it in memory only for up to about a minute solely to clear the clipboard, then discards it. If you lose it, you must delete the key and create another."
             />
-            {capMode === 'uncapped' ? (
-              <View
-                style={styles.warningRow}
-                accessible
-                accessibilityLabel="Warning: This key can spend the entire balance"
-              >
-                <Icon name="warning" size={16} color={theme.colors.warning} />
-                <Text variant="caption" tone="secondary" style={styles.warningText}>
-                  This key can spend the entire balance
+
+            <TextField
+              label="Name"
+              disabled={formDisabled}
+              autoCapitalize="words"
+              value={name}
+              onChangeText={setName}
+              placeholder="What this key is for"
+              returnKeyType="next"
+              hint="A short description of what this key is used for"
+              testID="create-key-name"
+            />
+
+            <View style={{ gap: theme.spacing.xs }}>
+              <Text variant="overline" tone="tertiary">
+                Spend cap
+              </Text>
+              <Segmented
+                options={CAP_MODE_OPTIONS}
+                disabled={formDisabled}
+                value={capMode}
+                onChange={(next) => {
+                  setCapMode(next);
+                  if (next === 'uncapped') say('Warning: This key can spend the entire balance');
+                }}
+                accessibilityLabel="Spend cap"
+              />
+              {capMode === 'uncapped' ? (
+                <View
+                  style={styles.warningRow}
+                  accessible
+                  accessibilityLabel="Warning: This key can spend the entire balance"
+                >
+                  <Icon name="warning" size={16} color={theme.colors.warning} />
+                  <Text variant="caption" tone="secondary" style={styles.warningText}>
+                    This key can spend the entire balance
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            {capMode === 'capped' ? (
+              <TextField
+                label="Cap amount (USD)"
+                disabled={formDisabled}
+                hint="Caps how much of your OpenRouter credits this key can spend before OpenRouter starts rejecting it. Leave uncapped only if the key's blast radius is genuinely bounded elsewhere."
+                error={capError}
+                value={capText}
+                onChangeText={setCapText}
+                placeholder="e.g. 25"
+                keyboardType="decimal-pad"
+                leading={
+                  <Text
+                    variant="bodyStrong"
+                    tone="tertiary"
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
+                  >
+                    $
+                  </Text>
+                }
+                testID="create-key-cap"
+                footer={
+                  // Always-mounted slot at caption height (PreviousWindowNote
+                  // precedent): the exact-figure echo appears/disappears with
+                  // parse validity without shifting Reset/Save mid-typing.
+                  <Text
+                    variant="caption"
+                    tone="tertiary"
+                    style={{ minHeight: theme.type.caption.lineHeight }}
+                  >
+                    {parsedCap !== null ? '= ' + formatMoney(parsedCap, { compact: false }) : ''}
+                  </Text>
+                }
+              />
+            ) : null}
+
+            {capMode === 'capped' ? (
+              <View style={{ gap: theme.spacing.xs }}>
+                <Text variant="overline" tone="tertiary">
+                  Reset period
+                </Text>
+                <Segmented
+                  options={RESET_OPTIONS}
+                  disabled={formDisabled}
+                  value={reset}
+                  onChange={setReset}
+                  accessibilityLabel="Cap reset period"
+                />
+                <Text variant="caption" tone="tertiary">
+                  {resetCaption(reset)}
                 </Text>
               </View>
             ) : null}
-          </View>
 
-          {capMode === 'capped' ? (
-            <TextField
-              accessibilityLabel="Spend cap in US dollars"
-              hint="Caps how much this key can spend before OpenRouter starts rejecting it. Leave uncapped only if the key's blast radius is genuinely bounded elsewhere."
-              error={capError}
-              value={capText}
-              onChangeText={setCapText}
-              placeholder="e.g. 25"
-              keyboardType="decimal-pad"
-              leading={
-                <Text
-                  variant="bodyStrong"
-                  tone="tertiary"
-                  accessibilityElementsHidden
-                  importantForAccessibility="no-hide-descendants"
-                >
-                  $
-                </Text>
-              }
-              testID="create-key-cap"
-              footer={
-                parsedCap !== null ? (
-                  <Text variant="caption" tone="tertiary">
-                    {'= ' + formatMoney(parsedCap, { compact: false })}
-                  </Text>
-                ) : null
-              }
-            />
-          ) : null}
-
-          {capMode === 'capped' ? (
             <View style={{ gap: theme.spacing.xs }}>
               <Text variant="overline" tone="tertiary">
-                Reset period
+                Expiry
               </Text>
               <Segmented
-                options={RESET_OPTIONS}
-                value={reset}
-                onChange={setReset}
-                accessibilityLabel="Cap reset period"
+                options={EXPIRY_OPTIONS}
+                disabled={formDisabled}
+                value={expiry}
+                onChange={setExpiry}
+                accessibilityLabel="Key expiry"
               />
               <Text variant="caption" tone="tertiary">
-                {resetCaption(reset)}
+                After expiry the key stops working. Expiry cannot be changed once the key is
+                created.
               </Text>
             </View>
-          ) : null}
 
-          <View style={{ gap: theme.spacing.xs }}>
-            <Text variant="overline" tone="tertiary">
-              Expiry
-            </Text>
-            <Segmented
-              options={EXPIRY_OPTIONS}
-              value={expiry}
-              onChange={setExpiry}
-              accessibilityLabel="Key expiry"
-            />
-            <Text variant="caption" tone="tertiary">
-              After expiry the key stops working. Expiry cannot be changed once the key is created.
-            </Text>
-          </View>
+            {createError && isAmbiguousCreateFailure(createError) ? (
+              <Notice
+                tone="danger"
+                alert
+                title="This key may already have been created"
+                body="The request failed ambiguously, so a live key with this name may already exist even though its secret was never shown. Close this sheet and check the key list (and openrouter.ai/settings/keys) for a new key with this name before creating another — a landed-but-unseen key is live and its secret can never be shown again."
+              />
+            ) : null}
+            {/* No generic ErrorState under the ambiguous-create Notice: its
+              "try again" remedy would directly contradict the check-the-list
+              instruction above and risk a duplicate live key. */}
+            {createError && !isAmbiguousCreateFailure(createError) ? (
+              <ErrorState error={createError} compact />
+            ) : null}
 
-          {createError && isAmbiguousCreateFailure(createError) ? (
-            <Notice
-              tone="danger"
-              alert
-              title="This key may already have been created"
-              body="The request failed ambiguously, so a live key with this name may already exist even though its secret was never shown. Close this sheet and check the key list (and openrouter.ai/settings/keys) for a new key with this name before creating another — a landed-but-unseen key is live and its secret can never be shown again."
-            />
-          ) : null}
-          {createError ? <ErrorState error={createError} compact /> : null}
-
-          <View style={styles.sheetActions}>
-            <Button
-              label="Cancel"
-              variant="ghost"
-              disabled={createKey.isPending || revealPending}
-              accessibilityHint={
-                createKey.isPending || revealPending
-                  ? 'Please wait while your key is being created'
-                  : undefined
-              }
-              onPress={handleClose}
-              style={styles.sheetButton}
-            />
-            <Button
-              label="Create key"
-              onPress={handleCreate}
-              accessibilityHint={
-                name.trim().length === 0
-                  ? 'Enter a key name to create it'
-                  : capError
-                    ? 'Fix the cap amount above to create this key'
+            <View style={styles.sheetActions}>
+              <Button
+                label="Cancel"
+                variant="ghost"
+                disabled={createKey.isPending || revealPending}
+                accessibilityHint={
+                  createKey.isPending || revealPending
+                    ? 'Please wait while your key is being created'
                     : undefined
-              }
-              loading={createKey.isPending || revealPending}
-              disabled={!canSubmit}
-              style={[styles.sheetButton, styles.sheetButtonWide]}
-              leading={<Icon name="add" size={16} />}
-              testID="create-key-submit"
-            />
+                }
+                onPress={handleClose}
+                style={styles.sheetButton}
+              />
+              <Button
+                label="Create key"
+                onPress={handleCreate}
+                accessibilityHint={
+                  name.trim().length === 0
+                    ? 'Enter a key name to create it'
+                    : capError
+                      ? 'Fix the cap amount above to create this key'
+                      : undefined
+                }
+                loading={createKey.isPending || revealPending}
+                disabled={!canSubmit}
+                style={[styles.sheetButton, styles.sheetButtonWide]}
+                leading={<Icon name="add" size={16} />}
+                testID="create-key-submit"
+              />
+            </View>
           </View>
-        </View>
-      )}
-    </Sheet>
+        )}
+      </Sheet>
+    </>
   );
 }
 
@@ -1001,6 +1209,30 @@ export default function KeysScreen() {
   const credentialHasProfile = useCredentialStore((s) => s.profile !== null);
   const credentialVerifying = useIsRevalidating();
   const verifyCredential = useCredentialStore((s) => s.verify);
+  // Web speech via a permanently mounted live region in every branch below;
+  // native rides announce() only (connect.tsx precedent).
+  const [liveMessage, setLiveMessage] = useState('');
+  const say = useCallback((msg: string) => {
+    setLiveMessage(msg);
+    announce(msg);
+  }, []);
+  // Checking-state probe retry latch (Overview/Usage precedent): the store's
+  // isRevalidating only covers probes against a connected credential, so a
+  // retry from checking+error showed no busy state for up to its full probe.
+  const credentialRetryInFlightRef = useRef(false);
+  const [credentialRetrying, setCredentialRetrying] = useState(false);
+  const retryCredential = useCallback(async () => {
+    if (credentialRetryInFlightRef.current) return;
+    credentialRetryInFlightRef.current = true;
+    setCredentialRetrying(true);
+    try {
+      await verifyCredential();
+    } finally {
+      credentialRetryInFlightRef.current = false;
+      setCredentialRetrying(false);
+    }
+  }, [verifyCredential]);
+  const credentialBusy = credentialRetrying || credentialVerifying;
   const epoch = useCredentialEpoch();
   const warm = useTabWarm(7_000);
   const query = useApiKeys(tier, canManage && warm);
@@ -1020,6 +1252,11 @@ export default function KeysScreen() {
   }, [queryClient, query, canManage, warm]);
   const online = useIsOnline();
   const [creating, setCreating] = useState(false);
+  // The Create invoker, held for the create Sheet's return-focus on
+  // dismiss (both invokers share it — the header button and the
+  // loaded-empty CTA are never mounted together: the header is
+  // suppressed exactly when the empty state carries the sole CTA).
+  const createInvokerRef = useRef<View>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<KeyFilter>('all');
   const deferredSearch = useDeferredValue(search);
@@ -1042,10 +1279,23 @@ export default function KeysScreen() {
     [scrollToTop]
   );
 
+  // Clearing search unmounts the focused clear IconButton (it only exists
+  // while the query is non-empty), so focus must land back on the input —
+  // Models precedent, both clears below.
+  const searchInputRef = useRef<TextInput>(null);
+  const focusSearchInput = useCallback(() => {
+    searchInputRef.current?.focus();
+    if (Platform.OS === 'ios') {
+      const node = searchInputRef.current ? findNodeHandle(searchInputRef.current) : null;
+      if ((node ?? searchInputRef.current) != null)
+        AccessibilityInfo.setAccessibilityFocus((node ?? searchInputRef.current) as never);
+    }
+  }, []);
   const clearSearch = useCallback(() => {
     setSearch('');
     scrollToTop();
-  }, [scrollToTop]);
+    focusSearchInput();
+  }, [scrollToTop, focusSearchInput]);
 
   // Settled (deferred) search changes also land at the top; mount does not.
   const previousNeedleRef = useRef(needle);
@@ -1115,7 +1365,7 @@ export default function KeysScreen() {
     if (query.isPending || query.isError) return;
     if (filter === 'all' && needle.length === 0) return;
     const id = setTimeout(() => {
-      announce(
+      say(
         `${visible.length} of ${keys.length}${possiblyTruncated ? '+' : ''} ${keys.length === 1 ? 'key' : 'keys'} shown`
       );
     }, 350);
@@ -1128,11 +1378,61 @@ export default function KeysScreen() {
     query.isPending,
     query.isError,
     possiblyTruncated,
+    say,
   ]);
 
+  // Double-tap guards (Models precedent): on a slow device the first tap's
+  // transition can lag well past 600ms, so a timestamp window either lets
+  // the duplicate stack anyway or blocks a deliberate re-tap after coming
+  // back. Each lock is set synchronously before its push, cleared when
+  // this tab regains focus (the user has returned, so a new tap is
+  // deliberate), and failsafes on a 1500ms timeout in case the push never
+  // navigates. Timers are cleared on unmount so none outlives the screen.
+  const isFocused = useIsFocused();
+  const openKeyLockRef = useRef(false);
+  const openKeyLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const connectLockRef = useRef(false);
+  const connectLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (!isFocused) return;
+    openKeyLockRef.current = false;
+    if (openKeyLockTimerRef.current) {
+      clearTimeout(openKeyLockTimerRef.current);
+      openKeyLockTimerRef.current = null;
+    }
+    connectLockRef.current = false;
+    if (connectLockTimerRef.current) {
+      clearTimeout(connectLockTimerRef.current);
+      connectLockTimerRef.current = null;
+    }
+  }, [isFocused]);
+  useEffect(
+    () => () => {
+      if (openKeyLockTimerRef.current) clearTimeout(openKeyLockTimerRef.current);
+      if (connectLockTimerRef.current) clearTimeout(connectLockTimerRef.current);
+    },
+    []
+  );
   const openKey = useCallback((hash: string) => {
     if (!hash) return;
+    if (openKeyLockRef.current) return;
+    openKeyLockRef.current = true;
+    if (openKeyLockTimerRef.current) clearTimeout(openKeyLockTimerRef.current);
+    openKeyLockTimerRef.current = setTimeout(() => {
+      openKeyLockRef.current = false;
+      openKeyLockTimerRef.current = null;
+    }, 1500);
     router.push({ pathname: '/key/[hash]', params: { hash } });
+  }, []);
+  const openConnect = useCallback(() => {
+    if (connectLockRef.current) return;
+    connectLockRef.current = true;
+    if (connectLockTimerRef.current) clearTimeout(connectLockTimerRef.current);
+    connectLockTimerRef.current = setTimeout(() => {
+      connectLockRef.current = false;
+      connectLockTimerRef.current = null;
+    }, 1500);
+    router.push({ pathname: '/connect', params: { intent: 'management' } });
   }, []);
 
   const renderItem = useCallback(
@@ -1148,13 +1448,23 @@ export default function KeysScreen() {
       const capPercent = formatPercent(summary.limitUsed, { decimals: 0 });
 
       const createdLabel = formatTimestamp(item.created_at);
+      const spendValue = formatMoney(item.usage);
+      // Capped with neither `limit_remaining` nor `usage` reported: the
+      // percent is `null`, and `formatPercent(null)` would paint a bare
+      // `— of cap` / `— of a $50 cap`. The honest statement is that the
+      // spend itself is unreported (carried once, by the cap segment).
+      const capSpendUnreported = capped && summary.limitUsed === null;
       const accessibilityLabel = [
         title,
         item.disabled === true ? 'disabled' : null,
-        item.usage === null || item.usage === undefined
+        capSpendUnreported || item.usage === null || item.usage === undefined
           ? 'spend unreported'
-          : `${formatMoney(item.usage)} spent`,
-        capped ? `${capPercent} of a ${formatMoney(item.limit)} cap` : 'no spend cap',
+          : `${spendValue} spent`,
+        capSpendUnreported
+          ? null
+          : capped
+            ? `${capPercent} of a ${formatMoney(item.limit)} cap`
+            : 'no spend cap',
         createdLabel === '—' ? null : `created ${createdLabel}`,
         manageable ? null : 'not manageable in this app',
       ]
@@ -1166,15 +1476,17 @@ export default function KeysScreen() {
           title={title}
           subtitle={
             manageable
-              ? formatTimestamp(item.created_at) === '—'
+              ? createdLabel === '—'
                 ? (item.label ?? 'No label')
-                : `${item.label ?? 'No label'} · ${formatTimestamp(item.created_at)}`
+                : `${item.label ?? 'No label'} · ${createdLabel}`
               : 'Manage this key at openrouter.ai/settings/keys'
           }
-          value={formatMoney(item.usage)}
-          detail={capped ? `${capPercent} of cap` : undefined}
+          value={spendValue}
+          detail={
+            capSpendUnreported ? 'spend unreported' : capped ? `${capPercent} of cap` : undefined
+          }
           meterValue={summary.limitUsed}
-          meterCaption={capped ? capMeterCaption(item) : undefined}
+          meterCaption={capped ? capMeterCaption(summary) : undefined}
           capped={capped}
           disabledKey={item.disabled === true}
           manageable={manageable}
@@ -1193,27 +1505,37 @@ export default function KeysScreen() {
   // key revoked — swaps the screen behind it without unmounting the sheet:
   // the in-flight POST still delivers its secret, the reveal stays on
   // screen, and the capture block stays owned by a live component.
-  const createSheet = <CreateKeySheet visible={creating} onClose={() => setCreating(false)} />;
+  const createSheet = (
+    <CreateKeySheet
+      visible={creating}
+      onClose={() => setCreating(false)}
+      invokerRef={createInvokerRef}
+    />
+  );
 
-  // Probe failed with nothing persisted: `useCredentialPending` is false
-  // once an error is retained (the selector excludes the error case), so
-  // this branch keys off the raw checking/no-profile/error triple — the
-  // settings pattern — instead of pending forever behind a skeleton.
+  // Probe failed with nothing persisted. The pending selector includes
+  // the settled checking+error shape (checking with no profile), so this
+  // raw-triple branch is checked BEFORE the pending skeleton branch below
+  // — that ordering is what renders this ErrorState instead of a skeleton
+  // forever; busy during retries is carried by `credentialBusy`
+  // (isRevalidating plus the retry latch).
   if (credentialStatus === 'checking' && !credentialHasProfile && credentialError) {
     return (
       <>
         <Screen
           testID="keys-screen"
-          onRefresh={() => void verifyCredential()}
-          refreshing={credentialVerifying}
+          onRefresh={() => void retryCredential()}
+          refreshing={credentialBusy}
+          refreshTitle={undefined}
         >
           <ScreenTitle title="API keys" />
           <ErrorState
             error={credentialError}
-            onRetry={() => void verifyCredential()}
-            busy={credentialVerifying}
+            onRetry={() => void retryCredential()}
+            busy={credentialBusy}
           />
         </Screen>
+        <KeysLiveRegion message={liveMessage} testID="keys-live-region" />
         {createSheet}
       </>
     );
@@ -1225,6 +1547,7 @@ export default function KeysScreen() {
           <ScreenTitle title="API keys" />
           <KeysCardSkeleton />
         </Screen>
+        <KeysLiveRegion message={liveMessage} testID="keys-live-region" />
         {createSheet}
       </>
     );
@@ -1245,17 +1568,10 @@ export default function KeysScreen() {
                 ? 'OpenRouter did not accept the stored key. Connect a different Management key to manage keys.'
                 : 'Connect an OpenRouter Management key to create, edit and delete API keys.'
             }
-            primaryAction={
-              <Button
-                label="Connect a key"
-                block
-                onPress={() =>
-                  router.push({ pathname: '/connect', params: { intent: 'management' } })
-                }
-              />
-            }
+            primaryAction={<Button label="Connect a key" block onPress={openConnect} />}
           />
         </Screen>
+        <KeysLiveRegion message={liveMessage} testID="keys-live-region" />
         {createSheet}
       </>
     );
@@ -1267,6 +1583,7 @@ export default function KeysScreen() {
           <ScreenTitle title="API keys" />
           <ManagementGate capability="keys.manage" />
         </Screen>
+        <KeysLiveRegion message={liveMessage} testID="keys-live-region" />
         {createSheet}
       </>
     );
@@ -1290,12 +1607,13 @@ export default function KeysScreen() {
   const headerSummary = headerSummaryParts.join(' · ');
 
   const filtering = filter !== 'all' || needle.length > 0;
-  // Loaded-empty: the EmptyState below carries the sole primary CTA.
+  // Loaded-empty: the EmptyState below carries the sole primary CTA. A
+  // first-load failure likewise suppresses it: the pinned full-width Create
+  // would outrank the ErrorState's retry, the only action that fixes the
+  // state. Retained-data refetch errors keep Create (keys exist).
   const showHeaderCreate = !(
-    !query.isPending &&
-    !(query.isError && !query.data) &&
-    !filtering &&
-    keys.length === 0
+    (!query.isPending && !(query.isError && !query.data) && !filtering && keys.length === 0) ||
+    (query.isError && !query.data)
   );
 
   return (
@@ -1305,6 +1623,7 @@ export default function KeysScreen() {
         testID="keys-screen"
         onRefresh={() => void handleRefresh()}
         refreshing={manualRefreshing || (query.isRefetching && !query.isPending)}
+        refreshTitle={query.dataUpdatedAt > 0 ? formatLastUpdated(query.dataUpdatedAt) : undefined}
       >
         {/* Pinned above the list, outside it: over up to 100 rows a create
           button inside the list header scrolls away with the title. The
@@ -1326,6 +1645,7 @@ export default function KeysScreen() {
           />
           {showHeaderCreate ? (
             <Button
+              ref={createInvokerRef}
               label="Create key"
               block
               onPress={() => setCreating(true)}
@@ -1341,6 +1661,7 @@ export default function KeysScreen() {
             <View style={{ gap: theme.spacing.md }}>
               <TextField
                 variant="search"
+                inputRef={searchInputRef}
                 accessibilityLabel="Search keys by name or label"
                 value={search}
                 onChangeText={setSearch}
@@ -1383,7 +1704,7 @@ export default function KeysScreen() {
           // by design, and a constant would be wrong for one of them.
           initialNumToRender={6}
           maxToRenderPerBatch={5}
-          windowSize={5}
+          windowSize={3}
           removeClippedSubviews
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
@@ -1424,10 +1745,24 @@ export default function KeysScreen() {
                   accessibilityLabel={`${uncappedCount} ${
                     uncappedCount === 1 ? 'key uncapped' : 'keys uncapped'
                   } — set a cap. Show uncapped keys`}
-                  style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+                  style={({
+                    pressed,
+                    hovered,
+                    focused,
+                  }: {
+                    pressed: boolean;
+                    hovered?: boolean;
+                    focused?: boolean;
+                  }) => [
                     styles.warningRow,
-                    { minHeight: 44 },
-                    pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+                    // Permanent radius: the pressed fill must not paint a
+                    // square slab while the focus outline is rounded.
+                    { minHeight: 44, borderRadius: theme.radius.sm },
+                    pressed
+                      ? { backgroundColor: theme.colors.surfacePressed }
+                      : hovered
+                        ? { backgroundColor: theme.colors.surfacePressed }
+                        : null,
                     focused
                       ? {
                           outlineColor: theme.colors.accent,
@@ -1461,7 +1796,7 @@ export default function KeysScreen() {
               <ErrorState
                 error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                 onRetry={() => void handleRefresh()}
-                busy={query.isFetching || manualRefreshing}
+                busy={query.isFetching || manualRefreshing || query.fetchStatus === 'paused'}
               />
             ) : query.isPending ? (
               <KeysCardSkeleton />
@@ -1469,7 +1804,7 @@ export default function KeysScreen() {
               <ErrorState
                 error={query.error as ApiError}
                 onRetry={() => void handleRefresh()}
-                busy={query.isFetching || manualRefreshing}
+                busy={query.isFetching || manualRefreshing || query.fetchStatus === 'paused'}
               />
             ) : filtering ? (
               <EmptyState
@@ -1500,6 +1835,7 @@ export default function KeysScreen() {
                       setSearch('');
                       setFilter('all');
                       scrollToTop();
+                      focusSearchInput();
                     }}
                   />
                 }
@@ -1510,6 +1846,7 @@ export default function KeysScreen() {
                 body="Keys you create on openrouter.ai, or from this tab, appear here with their spend and limits. Creating one is the fastest way to scope a project to its own budget."
                 action={
                   <Button
+                    ref={createInvokerRef}
                     label="Create key"
                     onPress={() => setCreating(true)}
                     leading={<Icon name="add" size={16} />}
@@ -1529,7 +1866,9 @@ export default function KeysScreen() {
                   label="Open key settings"
                   variant="secondary"
                   size="sm"
-                  onPress={() => openExternal(KEYS_URL)}
+                  onPress={() =>
+                    void openExternalOrSay(KEYS_URL, say, 'openrouter.ai/settings/keys')
+                  }
                   leading={<Icon name="external" size={14} />}
                   style={{ alignSelf: 'flex-start' }}
                 />
@@ -1538,6 +1877,7 @@ export default function KeysScreen() {
           }
         />
       </Screen>
+      <KeysLiveRegion message={liveMessage} testID="keys-live-region" />
       {createSheet}
     </>
   );
@@ -1557,7 +1897,6 @@ const styles = StyleSheet.create({
   revealedKeyField: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    borderWidth: 1,
     minHeight: 48,
   },
   revealedKeyTextWrap: { flex: 1, minWidth: 0, gap: Spacing.xs },
@@ -1592,4 +1931,15 @@ const styles = StyleSheet.create({
   header: { paddingTop: Spacing.sm, paddingBottom: Spacing.md, gap: Spacing.md },
   separator: { height: Spacing.sm },
   footer: { paddingTop: Spacing.lg, gap: Spacing.sm, paddingBottom: Spacing.sm },
+  // Visually hidden but in the accessibility tree (never display:none): the
+  // web polite live region's clipped box, mirroring ui/TextField.
+  srOnly: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    left: -9999,
+    top: 0,
+    opacity: 0,
+    overflow: 'hidden',
+  },
 });

@@ -23,10 +23,19 @@ import {
   parseBody,
   parseRetryAfter,
 } from '../lib/api/client';
-import { ApiError, errorFromResponse, toApiError } from '../lib/api/errors';
+import {
+  ApiError,
+  errorFromResponse,
+  toApiError,
+  withUnauthorizedTierRemedy,
+} from '../lib/api/errors';
 import { fetchKeyInfo } from '../lib/api/openrouter';
 import { keyInfoSchema, type KeyInfo } from '../lib/api/schemas';
 import { clearCopiedSecretNow } from '../lib/storage/clipboardSecret';
+import {
+  claimCredentialSupersession,
+  credentialSuperseded,
+} from '../lib/storage/credentialSupersession';
 import {
   clearCredential,
   isEphemeralStorage,
@@ -84,11 +93,27 @@ interface CredentialQueryClientLike extends QueryCacheLike {
     queryKey: readonly unknown[];
     queryFn: (context: { signal?: AbortSignal }) => Promise<unknown>;
     staleTime?: number;
+    networkMode?: 'online' | 'always' | 'offlineFirst';
   }) => Promise<unknown>;
   removeQueries?: (filters?: {
     predicate?: (query: { queryKey: readonly unknown[] }) => boolean;
   }) => void | Promise<unknown>;
   getMutationCache?: () => { getAll(): unknown[]; clear?: () => void };
+  /** Minimal query-state read, for paused-fetch detection in the probe. */
+  getQueryState?: (queryKey: readonly unknown[]) => { fetchStatus?: string } | undefined;
+  // `unknown[]` here, not `QueryCacheEntryLike[]`: the base `QueryCacheLike`
+  // (in `clearAll`) types `getAll()` that way, and this extension must stay
+  // assignable from it. `keyInfoQueryPaused` casts the entries it reads.
+  getQueryCache?: () => {
+    getAll(): unknown[];
+    subscribe?: (listener: () => void) => () => void;
+  };
+}
+
+/** The slice of a TanStack query-cache entry the paused probe cares about. */
+interface QueryCacheEntryLike {
+  queryKey?: readonly unknown[];
+  state?: { fetchStatus?: string };
 }
 
 /** The extended view of the handed-over client, or null before `RootLayout`. */
@@ -106,19 +131,21 @@ function extendedQueryClient(): CredentialQueryClientLike | null {
  * Without it, an in-flight `GET /api/v1/key` for an old key can repopulate a
  * profile the user just signed out of, overwrite a key they just connected, or
  * — worst — delete the new key because the *old* key's 401 came back late.
+ *
+ * The counter itself lives in `lib/storage/credentialSupersession.ts`, shared
+ * with the wipe: `clearAllLocalData` (`lib/storage/clearAll.ts`) claims it
+ * synchronously at wipe start, so a connect/verify that started *before* the
+ * wipe fails every resumption check below (`superseded(mine)` after its
+ * probe, after dropping the account cache, after saving / before
+ * `persistProfile`) instead of resurrecting the key or profile behind the
+ * wipe's keychain clear. The aliases keep every existing check unchanged.
  */
-let epoch = 0;
 
 /** Claims the next token. Call at the top of an operation, before any await. */
-function claimEpoch(): number {
-  epoch += 1;
-  return epoch;
-}
+const claimEpoch = claimCredentialSupersession;
 
 /** True when a newer operation has taken over since `mine` was claimed. */
-function superseded(mine: number): boolean {
-  return epoch !== mine;
-}
+const superseded = credentialSuperseded;
 
 /**
  * Connects in flight right now.
@@ -219,6 +246,45 @@ function seedKeyInfo(tier: CredentialTier, epoch: number, info: KeyInfo): void {
   }
 }
 
+/** Sentinel raced against the cache fetch: the key-info query paused offline. */
+const CACHE_PROBE_PAUSED = Symbol('cacheProbePaused');
+
+function queryKeyEquals(a: readonly unknown[], b: readonly unknown[]): boolean {
+  return a.length === b.length && a.every((part, index) => Object.is(part, b[index]));
+}
+
+/**
+ * Whether the key-info query for `queryKey` currently reports
+ * `fetchStatus: 'paused'`.
+ *
+ * While offline TanStack pauses the retryer instead of running it, and a
+ * paused fetch's promise settles only on reconnect — potentially never in
+ * this session. Reading the state directly (rather than awaiting the fetch)
+ * is the only way to learn that synchronously; the cache-wide scan covers
+ * clients/test doubles that expose `getQueryCache` but not `getQueryState`.
+ */
+function keyInfoQueryPaused(
+  client: CredentialQueryClientLike,
+  queryKey: readonly unknown[]
+): boolean {
+  try {
+    if (client.getQueryState?.(queryKey)?.fetchStatus === 'paused') return true;
+  } catch {
+    // A client whose state read throws is treated as "not known paused".
+  }
+  try {
+    const entries = (client.getQueryCache?.().getAll() ?? []) as QueryCacheEntryLike[];
+    return entries.some(
+      (entry) =>
+        entry?.state?.fetchStatus === 'paused' &&
+        Array.isArray(entry.queryKey) &&
+        queryKeyEquals(entry.queryKey, queryKey)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Probes `GET /key` *through* the query cache when the tier is already known.
  *
@@ -233,17 +299,66 @@ function seedKeyInfo(tier: CredentialTier, epoch: number, info: KeyInfo): void {
  * bare `probeKey` made a single attempt — acceptable, and pinned by test.
  *
  * Returns null when no cache client can do this (pre-layout, test doubles),
- * leaving the caller on the bare `probeKey` path.
+ * leaving the caller on the bare `probeKey` path — and also when the key-info
+ * query is paused (offline), for the reason given inline below.
  */
 async function probeKeyViaCache(tier: CredentialTier, epoch: number): Promise<KeyInfo | null> {
   const client = extendedQueryClient();
   if (!client || typeof client.fetchQuery !== 'function') return null;
-  const info = await client.fetchQuery({
-    queryKey: queryKeys.keyInfo(tier, epoch),
-    queryFn: ({ signal }) => fetchKeyInfo(signal),
-    staleTime: 0,
+  const queryKey = queryKeys.keyInfo(tier, epoch);
+  // Paused *before* we ask for the fetch: `fetchQuery` joining an
+  // already-paused fetch returns that paused promise (it never reaches the
+  // point of applying new options, so `networkMode: 'always'` cannot rescue
+  // the joined case). Returning null here sends the caller down the bare
+  // `probeKey` path, which fails fast offline instead of hanging `verify()`
+  // — and its `isRevalidating` flag and every awaiter — for the whole
+  // offline period.
+  if (keyInfoQueryPaused(client, queryKey)) return null;
+  // Watch for the query pausing *mid-flight* (the device went offline after
+  // the fetch started), mirroring `settleOrPaused` in `hooks/queries.ts`:
+  // subscribe first, then let the race below settle the probe either way.
+  let resolvePaused: ((value: typeof CACHE_PROBE_PAUSED) => void) | null = null;
+  const pausedPromise = new Promise<typeof CACHE_PROBE_PAUSED>((resolve) => {
+    resolvePaused = resolve;
   });
-  return info as KeyInfo;
+  const checkPaused = () => {
+    if (keyInfoQueryPaused(client, queryKey)) resolvePaused?.(CACHE_PROBE_PAUSED);
+  };
+  let unsubscribe: (() => void) | null = null;
+  try {
+    unsubscribe = client.getQueryCache?.().subscribe?.(() => checkPaused()) ?? null;
+  } catch {
+    unsubscribe = null;
+  }
+  checkPaused();
+  try {
+    const fetchPromise = client.fetchQuery({
+      queryKey,
+      queryFn: ({ signal }) => fetchKeyInfo(signal),
+      staleTime: 0,
+      // Run even while `onlineManager` reports offline: without this the
+      // query pauses and its promise settles only on reconnect — potentially
+      // never in this session — hanging `verify()` and its `isRevalidating`
+      // flag. With it the queryFn runs and fails honestly through the
+      // client's bounded attempts. (The already-paused joining case above is
+      // the exception `networkMode` cannot rescue, which is why it returns
+      // null for the bare probe instead.)
+      networkMode: 'always',
+    }) as Promise<unknown>;
+    // If the paused branch wins the race below, this promise is abandoned
+    // and settles whenever the device reconnects. The catch keeps that late
+    // settlement from surfacing as an unhandled rejection.
+    void fetchPromise.catch(() => undefined);
+    const info = await Promise.race([fetchPromise, pausedPromise]);
+    if (info === CACHE_PROBE_PAUSED) return null;
+    return info as KeyInfo;
+  } finally {
+    try {
+      unsubscribe?.();
+    } catch {
+      // Unsubscribing is bookkeeping; never let it mask the probe result.
+    }
+  }
 }
 
 /**
@@ -263,6 +378,30 @@ export type ConnectionStatus =
   /** The stored key was rejected. */
   | 'invalid';
 
+/**
+ * Which operation last moved the store into `'invalid'`.
+ *
+ * The root layout announces a rejection and moves assistive-technology focus
+ * for `verify()`-driven transitions only — including the cold-launch
+ * `checking → invalid` first probe, whose user is sitting on the loading
+ * skeleton that is about to unmount. A `connect()`-driven rejection is the
+ * Connect screen's own announcement (it surfaces the thrown error itself),
+ * so the root must stay silent for those or the rejection is spoken twice.
+ */
+export type InvalidOrigin = 'verify' | 'connect' | null;
+
+/** The store error a failed clipboard clear during disconnect leaves behind. */
+const CLIPBOARD_CLEAR_ERROR_MESSAGE = 'The copied key could not be cleared from the clipboard.';
+
+function clipboardClearError(): ApiError {
+  return new ApiError({
+    kind: 'unknown',
+    message: CLIPBOARD_CLEAR_ERROR_MESSAGE,
+    remedy: 'Copy something else to replace the stored key on the clipboard.',
+    retryable: true,
+  });
+}
+
 interface CredentialState {
   status: ConnectionStatus;
   profile: CredentialProfile | null;
@@ -280,7 +419,16 @@ interface CredentialState {
   lastVerifiedAt: number | null;
 
   /**
-   * A `verify()` is in flight against an **already-connected** credential.
+   * Which operation last entered `'invalid'` (see `InvalidOrigin`). Read by
+   * the root layout's rejection announcement; `null` unless the current
+   * settled verdict is a rejection.
+   */
+  invalidOrigin: InvalidOrigin;
+
+  /**
+   * A `verify()` probe is in flight — against an already-connected credential
+   * *or* a first check still in `'checking'`/`'invalid'` with a retained
+   * error.
    *
    * This exists so a re-verify can have a progress affordance without moving
    * `status`. `status` is the gate every screen reads (`useIsConnected`), so
@@ -288,8 +436,12 @@ interface CredentialState {
    * the length of the probe — up to the full 20s deadline, on a key that was
    * working a moment earlier. Spec §5.3: *never blank a screen*.
    *
-   * `false` for the first check after launch, where `'checking'` is the honest
-   * status and there is nothing on screen to preserve.
+   * It is set for checking/invalid probes too: those screens render their
+   * retryable ErrorState from the retained error while a retry runs, and
+   * `busy={isRevalidating}` is the only thing standing between the user and
+   * repeat taps that each supersede the probe being waited on and restart
+   * its 20s deadline. The ownership-guarded `finally` in `verify()` clears
+   * it, so a superseded call never switches off its replacement's spinner.
    */
   isRevalidating: boolean;
 
@@ -323,6 +475,17 @@ interface CredentialState {
    * if sign-out succeeded.
    */
   disconnect: () => Promise<boolean>;
+  /**
+   * Re-runs the clipboard clear a `disconnect()` reported as failed (`status`
+   * `'disconnected'` with the clipboard error). `verify()` cannot be that
+   * retry — it returns `'skipped'` for a disconnected store — so wiring a
+   * retry button there to `verify()` made it a permanent no-op. Resolves
+   * whether the copied secret is now off the clipboard; on success the
+   * clipboard error is cleared, on failure a fresh copy of it is left in
+   * place. Only ever touches the error while still disconnected under that
+   * same clipboard error, so it cannot clobber a newer credential state.
+   */
+  retryClipboardClear: () => Promise<boolean>;
   clearError: () => void;
 }
 
@@ -332,6 +495,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
   hydrated: false,
   error: null,
   lastVerifiedAt: null,
+  invalidOrigin: null,
   isRevalidating: false,
   ephemeral: isEphemeralStorage(),
   epoch: 0,
@@ -366,6 +530,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
           status: loadedProfile ? 'connected' : 'checking',
           profile: loadedProfile,
           hydrated: true,
+          invalidOrigin: null,
           isRevalidating: false,
           lastVerifiedAt: loadedProfile?.verifiedAt ?? null,
           error: new ApiError({
@@ -390,6 +555,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         status: 'disconnected',
         profile: null,
         hydrated: true,
+        invalidOrigin: null,
         isRevalidating: false,
         error: null,
       });
@@ -409,6 +575,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         status: 'connected',
         profile,
         hydrated: true,
+        invalidOrigin: null,
         isRevalidating: true,
         lastVerifiedAt: profile.verifiedAt ?? null,
       });
@@ -421,11 +588,27 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
   connect: async (secret) => {
     const mine = claimEpoch();
     connectsInFlight += 1;
+    // Set only by the failure path below, read by the `finally`: the launch
+    // hydration was still in flight when this connect claimed its token, so
+    // superseding it left `hydrated` false — and the placeholder status it
+    // would have replaced may not describe the vault at all.
+    let rehydrateAfterFailure = false;
     // Captured *before* line below overwrites the status. A rejected candidate
     // must not disown a working credential that is still in the keychain.
     const previousStatus = get().status;
     const hadConnection = get().profile !== null;
-    set({ status: 'checking', error: null, isRevalidating: false });
+    // Mirror `verify()`'s never-blank rule: replacing a key that is already
+    // connected keeps the live session on screen for the whole probe (up to
+    // the 20s deadline), with `isRevalidating` carrying the busy state —
+    // blanking it to `'checking'` dropped every tab behind Connect into a
+    // skeleton (or a definitive disconnected EmptyState) for a probe that
+    // usually confirms or restores the very same session. Only a first
+    // connect, with nothing on screen to preserve, reports `'checking'`.
+    if (hadConnection) {
+      set({ isRevalidating: true });
+    } else {
+      set({ status: 'checking', error: null, isRevalidating: false });
+    }
     try {
       // Verify *before* persisting, so a typo never lands in the keychain.
       const info = await probeKey(secret);
@@ -435,8 +618,13 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       // rethrows it untouched while superseded, so no store state is written.
       if (superseded(mine))
         throw new ApiError({ kind: 'cancelled', message: 'The request was cancelled.' }); // the user disconnected while we probed
+      // Defensive label guard: `keyInfoSchema` already yields `undefined`
+      // for a blank fresh label, but a nullish-only fallback would persist a
+      // whitespace-only label from any non-schema source. Trim, and mask
+      // when nothing non-blank remains.
+      const trimmedLabel = info.label?.trim();
       const profile: CredentialProfile = {
-        label: info.label ?? maskSecret(secret),
+        label: trimmedLabel ? trimmedLabel : maskSecret(secret),
         tier: info.is_management_key ? 'management' : 'regular',
         userId: info.creator_user_id ?? null,
         verifiedAt: Date.now(),
@@ -468,6 +656,11 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         // setting the flag) leaves `hydrated` false — and every gated
         // screen on its skeleton — for the whole session.
         hydrated: true,
+        invalidOrigin: null,
+        // Explicit now that the start-set only clears the flag on the
+        // no-connection path: a replacement probe that kept the session
+        // must hand the busy state back.
+        isRevalidating: false,
         error: null,
         epoch: nextEpoch,
         lastVerifiedAt: profile.verifiedAt ?? null,
@@ -480,25 +673,68 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
               message: 'Secure store unavailable. Try again.',
               retryable: true,
             })
-          : toApiError(err);
+          : // Candidate tier unknown (the probe is what would reveal it): a
+            // 401 gets the neutral both-pages remedy with no link, never a
+            // guess at which class the rejected paste belonged to.
+            withUnauthorizedTierRemedy(toApiError(err), null);
+      // A superseded connect writes nothing — including the busy flag: the
+      // newer connect/disconnect owns `isRevalidating` now, exactly as a
+      // superseded verify's `finally` leaves it to its replacement.
       if (superseded(mine)) throw error;
-      if (!error.isAuthFailure && !hadConnection) {
+      // Captured before the restore sets below mark the store hydrated: if
+      // the launch hydrate never settled (this connect superseded it), the
+      // restored `previousStatus` is its pre-hydration placeholder, not a
+      // verdict about the vault. The `finally` re-runs `hydrate()` after
+      // this failure settles so the store ends up describing whatever is
+      // actually stored. The candidate-rejection branch is excluded: it
+      // already settles `invalid` + hydrated, and a later foreground
+      // `verify()` re-probes whatever the vault holds from there.
+      const transportFirstConnect = !error.isAuthFailure && !hadConnection;
+      rehydrateAfterFailure = !get().hydrated && (transportFirstConnect || hadConnection);
+      if (transportFirstConnect) {
         // Transport failure on a first connect is inconclusive, not a
         // rejection: restore the previous status and let the throw surface.
-        set({ status: previousStatus, error: null });
+        // `hydrated: true` settles the placeholder even when no stored
+        // secret turns up; the re-hydrate above corrects it if one does.
+        set({ status: previousStatus, error: null, isRevalidating: false, hydrated: true });
       } else if (hadConnection) {
         // The stored credential was never probed and is untouched. Keep
         // describing the key that is actually in the vault. Writing this
         // rejection into the store would resurface it as a spurious
         // "that key was rejected" the next time the connect screen opens while
         // a working key is live — connect.tsx surfaces the throw itself.
-        set({ status: previousStatus === 'checking' ? 'connected' : previousStatus, error: null });
+        // (`hydrated` is already true on this branch — a profile implies a
+        // settled hydrate — and setting it again is harmless.)
+        set({
+          status: previousStatus === 'checking' ? 'connected' : previousStatus,
+          error: null,
+          isRevalidating: false,
+          hydrated: true,
+        });
       } else {
-        set({ status: 'invalid', profile: null, hydrated: true, error, lastVerifiedAt: null });
+        set({
+          status: 'invalid',
+          profile: null,
+          hydrated: true,
+          invalidOrigin: 'connect',
+          isRevalidating: false,
+          error,
+          lastVerifiedAt: null,
+        });
       }
       throw error;
     } finally {
       connectsInFlight -= 1;
+      if (rehydrateAfterFailure) {
+        // After the decrement, so the re-hydrate's own `verify()` is not
+        // skipped as "a connect owns the credential". Fire-and-forget: the
+        // connect's throw has already told the user what happened, and the
+        // re-hydrate settles the store from vault truth behind it. It claims
+        // a fresh token, so a user connect landing meanwhile supersedes it.
+        void get()
+          .hydrate()
+          .catch(() => undefined);
+      }
     }
   },
 
@@ -534,21 +770,43 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     const revalidating = get().status === 'connected';
     // Retain any existing error during the probe: outcomes below each write
     // their own error, and clearing here collapsed ErrorState to skeleton.
-    set(revalidating ? { isRevalidating: true } : { status: 'checking' });
+    // `isRevalidating` is set in *both* branches: the checking/invalid retry
+    // screens pass it as their ErrorState `busy`, and leaving it false there
+    // kept "Try again" idle/enabled for the whole probe — each repeat tap
+    // claimed a fresh supersession token, discarded the probe being waited
+    // on and restarted its 20s deadline, starvable indefinitely on a slow
+    // network. The ownership-guarded `finally` below clears the flag only
+    // for the call that still owns the store, so a superseded probe never
+    // switches off its replacement's spinner.
+    set(revalidating ? { isRevalidating: true } : { status: 'checking', isRevalidating: true });
+    // The stored profile's tier, once read below: a 401 from the probe is
+    // rebuilt with *that class's* remedy/link in the catch (management keys
+    // belong on the management-keys page, not the inference-keys page). Null
+    // until the tier is known, so an earlier failure stays tier-neutral.
+    let probeTier: CredentialTier | null = null;
     try {
       const secret = await loadCredential();
       if (superseded(mine)) return 'skipped';
       if (!secret) {
         if (wasInvalid) {
           // Restore the rejection explanation a foreground verify would
-          // otherwise silently degrade to a bare 'disconnected'.
+          // otherwise silently degrade to a bare 'disconnected'. The origin
+          // is deliberately preserved (the set omits it): this restores the
+          // rejection that was already there, it is not a new one for the
+          // root announcer to speak.
           await removeStoredProfileBestEffort();
           if (superseded(mine)) return 'skipped';
           set({ status: 'invalid', profile: null, hydrated: true, error: previousError });
         } else {
           await removeStoredProfileBestEffort();
           if (superseded(mine)) return 'skipped';
-          set({ status: 'disconnected', profile: null, hydrated: true, error: null });
+          set({
+            status: 'disconnected',
+            profile: null,
+            hydrated: true,
+            invalidOrigin: null,
+            error: null,
+          });
         }
         return 'skipped';
       }
@@ -556,6 +814,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       // `useKeyInfo` fetch is joined, not duplicated (see probeKeyViaCache).
       // Without one (no stored profile yet) the bare probe is the only path.
       const knownTier = get().profile?.tier ?? null;
+      probeTier = knownTier;
       const info =
         knownTier !== null
           ? ((await probeKeyViaCache(knownTier, get().epoch)) ?? (await probeKey(secret)))
@@ -563,8 +822,15 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       if (superseded(mine)) return 'skipped';
       const previous = get().profile;
       const verifiedAt = Date.now();
+      // Defensive label guard (see `connect`): trim the fresh label, keep a
+      // non-blank stored one, and mask only when neither survives — a
+      // whitespace-only label from any non-schema source must not persist.
+      const trimmedLabel = info.label?.trim();
+      const previousLabel = previous?.label?.trim();
       const refreshed: CredentialProfile = {
-        label: info.label ?? previous?.label ?? maskSecret(secret),
+        // `||`, not `??`: a blank source trims to `''`, which is not
+        // nullish — only a falsy chain falls through to the mask.
+        label: trimmedLabel || previousLabel || maskSecret(secret),
         tier: info.is_management_key ? 'management' : 'regular',
         userId: info.creator_user_id ?? previous?.userId ?? null,
         verifiedAt,
@@ -599,6 +865,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         status: 'connected',
         profile: unchanged ? previous : refreshed,
         hydrated: true,
+        invalidOrigin: null,
         error: null,
         lastVerifiedAt: verifiedAt,
       });
@@ -615,7 +882,11 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
               message: 'Secure store unavailable. Try again.',
               retryable: true,
             })
-          : toApiError(err);
+          : // A 401 is rebuilt for the class that was actually rejected: the
+            // stored profile's tier (when read) decides which keys page the
+            // remedy names and links, instead of silently downgrading a
+            // rejected Management key to inference-key advice.
+            withUnauthorizedTierRemedy(toApiError(err), probeTier);
       if (superseded(mine)) return 'skipped';
       // A rejected key is terminal: clear it so the app does not keep
       // presenting screens it can no longer load. It is the *only* outcome
@@ -640,6 +911,13 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
           status: 'invalid',
           profile: null,
           hydrated: true,
+          // Stamped here and nowhere else in `verify()`: the root layout
+          // announces (and focuses) exactly the rejections this probe
+          // produced — connected→invalid mid-session and the cold-launch
+          // checking→invalid first probe alike. A connect-driven rejection
+          // stamps `'connect'` instead, keeping the announcement solely
+          // with the Connect screen that surfaces the throw.
+          invalidOrigin: 'verify',
           error,
           epoch: get().epoch + 1,
           lastVerifiedAt: null,
@@ -690,9 +968,22 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         error: new ApiError({
           kind: 'unknown',
           message: 'The key could not be removed from this device. It may still be stored here.',
-          remedy: 'Use Delete all local data in Settings, or revoke the key at openrouter.ai.',
+          // Tier-specific keys page (the retained profile is still in the
+          // store on this branch — it is not cleared here): a Management key
+          // is revoked under Management Keys, a regular key under API Keys.
+          remedy:
+            get().profile?.tier === 'management'
+              ? 'Use Delete all local data in Settings, or revoke the key at openrouter.ai/settings/management-keys.'
+              : 'Use Delete all local data in Settings, or revoke the key at openrouter.ai/settings/keys.',
           retryable: true,
         }),
+        // This disconnect claimed the supersession token, so an in-flight
+        // verify it interrupted will never clear the flag it set (its
+        // `finally` is ownership-guarded). Clearing it here — synchronously,
+        // right after the superseded check above, where no newer verify can
+        // own it yet — keeps every screen's busy spinner from sticking on
+        // until some later probe happens to run.
+        isRevalidating: false,
       });
       return false;
     }
@@ -710,19 +1001,29 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       // Surface a failed clipboard clear via the store error rather than
       // discarding it: disconnect has no other result channel, and a copied
       // key left pasteable must not be silently reported as wiped.
-      error: clipboardCleared
-        ? null
-        : new ApiError({
-            kind: 'unknown',
-            message: 'The copied key could not be cleared from the clipboard.',
-            remedy: 'Copy something else to replace the stored key on the clipboard.',
-            retryable: true,
-          }),
+      error: clipboardCleared ? null : clipboardClearError(),
+      invalidOrigin: null,
       isRevalidating: false,
       epoch: get().epoch + 1,
       lastVerifiedAt: null,
     });
     return true;
+  },
+
+  retryClipboardClear: async () => {
+    const cleared = await clearCopiedSecretNow().catch(() => false);
+    const current = get();
+    // Only ever rewrite the error while the store is still describing the
+    // disconnected-with-clipboard-error state this retry is for. A connect
+    // landing meanwhile (new profile, new error) must not have its state
+    // cleared or overwritten by this late clipboard verdict.
+    if (
+      current.status === 'disconnected' &&
+      current.error?.message === CLIPBOARD_CLEAR_ERROR_MESSAGE
+    ) {
+      set({ error: cleared ? null : clipboardClearError() });
+    }
+    return cleared;
   },
 
   clearError: () => set({ error: null }),
@@ -813,7 +1114,9 @@ async function probeKey(secret: string): Promise<KeyInfo> {
       throw errorFromResponse(
         response.status,
         body,
-        parseRetryAfter(response.headers?.get?.('retry-after') ?? null)
+        parseRetryAfter(response.headers?.get?.('retry-after') ?? null),
+        // The probe by construction presents the candidate/stored key.
+        { authenticated: true }
       );
 
     const parsed = keyInfoSchema.safeParse(body);
@@ -864,17 +1167,20 @@ export function useIsConnected(): boolean {
  * disconnected/gated state. (Item 32.)
  *
  * A *settled* checking state — a retained retryable error with no profile —
- * is NOT pending: the probe already answered inconclusively, and treating it
- * as pending left gated screens on a perpetual skeleton with no retry
- * (offline first launch). Screens render their checking+error ErrorState
- * (retry → `verify()`) from that shape instead. The error is retained while
- * a retry probe runs, so this stays false during the retry too, with the
- * busy state carried by `useIsRevalidating`/the retry button.
+ * IS pending by this selector, deliberately: excluding the error case made
+ * the settled shape unreachable for every screen that gates its retryable
+ * ErrorState on `pending && error` (BYOK, Guardrails, Activity, Key
+ * detail), so after a failed first probe those screens fell through to a
+ * tier gate or a definitive "Connect a key" state with no error and no
+ * retry. With the error included, `pending && error` is exactly their
+ * ErrorState gate, and `pending && !error` is the bare skeleton. Screens
+ * that key off the raw checking/no-profile/error triple first are
+ * unaffected (that branch still wins). The error is retained while a retry
+ * probe runs, so pending stays true during the retry too, with the busy
+ * state carried by `useIsRevalidating`/the retry button.
  */
 export function useCredentialPending(): boolean {
-  return useCredentialStore(
-    (s) => !s.hydrated || (s.status === 'checking' && s.profile === null && s.error === null)
-  );
+  return useCredentialStore((s) => !s.hydrated || (s.status === 'checking' && s.profile === null));
 }
 
 /** The credential error (probe failure), for checking-state retry UI. */

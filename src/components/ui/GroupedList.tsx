@@ -70,8 +70,12 @@ export interface RowGroupProps {
  * The card elevation lives on an outer wrapper, not on the clipping
  * surface: a shadow spread on the same view as `overflow: 'hidden'` is
  * clipped by that view's own bounds, so the light-theme card shadow would
- * never paint. The outer view carries the caller's `style` and
- * `theme.elevation.card`; the inner view keeps the surface/border/radius/
+ * never paint. The outer view carries the caller's `style`,
+ * `theme.elevation.card` and the card radius (before the caller's style, so
+ * a caller radius still wins): elevation is cast from the outer view's
+ * bounds, so without the radius the light-theme shadow would be
+ * square-cornered and peek into the inner surface's rounded corner cut-outs
+ * as a faint square halo. The inner view keeps the surface/border/radius/
  * clipping and the rows.
  */
 export function RowGroup({ children, density = 'comfortable', style, testID }: RowGroupProps) {
@@ -80,7 +84,10 @@ export function RowGroup({ children, density = 'comfortable', style, testID }: R
 
   return (
     <GroupedDensityContext.Provider value={density}>
-      <View testID={testID} style={[theme.elevation.card, style]}>
+      <View
+        testID={testID}
+        style={[theme.elevation.card, { borderRadius: theme.radius.md }, style]}
+      >
         <View
           style={{
             backgroundColor: theme.colors.surface,

@@ -11,10 +11,13 @@
 This app has no server, and the person who made it never receives any of your data.
 It talks to one service — `openrouter.ai` — using a credential you supply yourself, and
 it keeps that credential in your device's own keychain. Lab logos also load from
-`openrouter.ai` (hosted icons directly, and favicons through its `image-proxy`, which
-retrieves them from Google's `t0.gstatic.com` faviconV2 service); no account data or API
-key is sent on a logo request. There is no analytics, no crash reporting, no advertising,
-and no tracking of any kind.
+`openrouter.ai`: hosted icons directly, favicons through its `image-proxy` (which
+retrieves them from Google's `t0.gstatic.com` faviconV2 service using only a lab's
+public homepage URL), and public https lab/provider icon URLs from OpenRouter's
+provider list through the same proxy. Only public https icon URLs are proxied —
+literal-IP, localhost and private-network targets are rejected by the app before
+fetching. No account data or API key is sent on a logo request. There is no analytics,
+no crash reporting, no advertising, and no tracking of any kind.
 
 ---
 
@@ -82,8 +85,13 @@ Lab logos are the one other request. Hosted icons are fetched from
 `https://openrouter.ai/images/icons/…` directly; a lab's favicon is fetched through
 OpenRouter's image-proxy (`https://openrouter.ai/api/frontend/v1/image-proxy`), which
 retrieves it from Google's faviconV2 service on `t0.gstatic.com` using only the lab's
-public homepage URL. Logo requests carry no `Authorization` header — only a `User-Agent`
-naming the app — so no account data or API key is sent to a logo host.
+public homepage URL. The same proxy also fetches public https lab/provider icon URLs
+from OpenRouter's provider list, retrieving those images from the provider hosts
+that serve them. Only public https icon URLs are proxied — literal-IP, localhost
+and private-network targets are rejected by the app before fetching. The device
+itself still contacts only `openrouter.ai` for logos; the retrievals above happen
+server-side at the proxy. Logo requests carry no `Authorization` header — only a
+`User-Agent` naming the app — so no account data or API key is sent to a logo host.
 
 Every authenticated account request sends your OpenRouter API key in the
 `Authorization` header, because that is how OpenRouter authenticates you. Two kinds of
@@ -125,7 +133,7 @@ All local. Account-derived items are the first two rows; the preferences below t
 | What | Where | Notes |
 | --- | --- | --- |
 | Your OpenRouter API key | iOS Keychain / Android Keystore, via the system secure store | The only secret. Marked *this device only*, so it is readable only while your device is unlocked and is not carried over by a backup to another device. |
-| A redacted key label, key type, and your OpenRouter account id | On-device app storage (`AsyncStorage`) | For example `sk-or-v1-au7…890`, whether it is a regular or a Management key, and the account id OpenRouter reports. No secret material. This is the account identifier the app's store listing declares. |
+| A redacted key label, key type, and your OpenRouter account id | On-device app storage (`AsyncStorage`) | For example `sk-or-v1-au7…890`, whether it is a regular or a Management key, and the account id OpenRouter reports. No secret material. This is the account identifier the app's store listing declares. Native builds only: the web build holds this profile in memory for the browsing session and never writes it to storage (theme and marketplace-visibility preferences are stored on web). |
 | Your light / dark / system theme choice | On-device app storage (`AsyncStorage`, key `or.theme.v1`) | Not account data, and not declared. |
 | Your marketplace-visibility choice (whether newly created apps are hidden from OpenRouter's marketplace) | On-device app storage (`AsyncStorage`, key `or.appVisibility.v1`, storing the literal `hidden` when on) | Not account data. This is the one preference that is ever transmitted: when on, account and public API requests send `X-OpenRouter-App-Visibility: hidden` (see section 3). It is not declared as collected data because the value itself never identifies you, and no third party receives it. |
 | The public model catalog and provider-icon list | On-device app files, plus the image cache for lab logos | Credential-free public data (`GET /api/v1/models` needs no key), kept so the catalog opens instantly on the next launch. Nothing account-derived is written there, and the in-app wipe removes it. |
@@ -142,7 +150,11 @@ platform keychain and by the device lock, nothing more.
 **The web build is different, on purpose.** If you run the web version in a browser,
 there is no system keychain available, so the app refuses to persist your key at all and
 holds it in memory for that browsing session only. It does not fall back to
-`localStorage`, because any script on the page could read that.
+`localStorage`, because any script on the page could read that. The one credential-derived
+item ever written in the web build is not the key: when you copy your key, the app stores a
+one-way SHA-256 hash of it (never the key itself) in sessionStorage, solely so the
+clipboard copy can still be cleared after a page reload once its 60-second deadline passes.
+The hash is deleted when the clipboard copy is cleared and when you delete all local data.
 
 ## 5. Third parties
 
@@ -151,10 +163,13 @@ anything from this app. There are none in it.
 
 OpenRouter is the one service your account data reaches. It is a service **you** chose and
 already have an account with, not a third party the developer added to the app. The
-developer has no relationship with, and no visibility into, that traffic. The one other
-recipient of anything from this app is Google's favicon service (`t0.gstatic.com`),
-reached only through OpenRouter's image-proxy and only with a lab's public homepage URL —
-no user data is sent to it.
+developer has no relationship with, and no visibility into, that traffic. The other
+recipients of anything from this app are reached only through OpenRouter's
+image-proxy, server-side: Google's favicon service (`t0.gstatic.com`), only with a
+lab's public homepage URL, and the provider hosts serving public https lab/provider
+icon URLs from OpenRouter's provider list — only public https icon URLs are proxied,
+and literal-IP, localhost and private-network targets are rejected by the app before
+fetching. No user data is sent to any of them.
 
 ## 6. How to delete your data
 
@@ -224,7 +239,11 @@ The API key is stored in the platform's secure store (iOS Keychain / Android
 Keystore) and never written to app storage, a log line, or a URL. It is held in memory
 only for the life of the app process. Every request the app makes goes to `openrouter.ai`
 over HTTPS; favicon images are retrieved by its image-proxy from Google's `t0.gstatic.com`
-faviconV2 service, and no API key or account data is sent on a logo request.
+faviconV2 service (using only a lab's public homepage URL), and public https
+lab/provider icon URLs from OpenRouter's provider list are proxied the same way —
+only public https icon URLs are proxied, with literal-IP, localhost and
+private-network targets rejected by the app before fetching. No API key or account
+data is sent on a logo request.
 
 Two further facts, because a security section that only reassures is not a security
 section. There is no biometric prompt: the key is protected by the keychain and the

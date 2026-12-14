@@ -13,7 +13,7 @@
  */
 
 import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
-import { PixelRatio, Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 import Svg, { Circle, Path } from 'react-native-svg';
@@ -21,10 +21,10 @@ import Svg, { Circle, Path } from 'react-native-svg';
 import type { RankedItem } from '../../lib/analytics/series';
 import { formatExact, formatPercent } from '../../lib/format/numbers';
 import { easeOut } from '../../theme/motion';
-import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { useTabFocused } from '../../hooks/useTabWarm';
 import { Text } from '../ui/Text';
-import { Icon } from '../ui/Icon';
+import { RowChevron } from '../ui/Icon';
 import { arcPath } from './geometry';
 
 // react-native-svg elements do not accept an animated `style` prop, so the
@@ -82,15 +82,22 @@ export interface DonutChartProps {
    */
   legend?: boolean;
   /**
-   * Makes legend rows pressable (the folded row stays inert).
-   * Receives the slice's `key`, so a model row can route to its detail the
-   * same way the ranked bars below it do.
+   * Makes legend rows pressable. Only model-id keys — those containing '/'
+   * — route: the folded row and slash-less keys such as `unknown` stay
+   * inert, mirroring Usage's `openModelByKey` guard. Receives the slice's
+   * `key`, so a model row can route to its detail the same way the ranked
+   * bars below it do.
    */
   onPressItem?: (key: string) => void;
   accessibilityHint?: string;
 }
 
-export const DonutChart = memo(function DonutChart({
+interface DonutChartInnerProps extends DonutChartProps {
+  /** Tab focus at mount — stable for the inner's whole life (see wrapper). */
+  focusedAtMount: boolean;
+}
+
+const DonutChartInner = memo(function DonutChartInner({
   items,
   size = 168,
   thickness = 22,
@@ -102,10 +109,16 @@ export const DonutChart = memo(function DonutChart({
   legend = false,
   onPressItem,
   accessibilityHint,
-}: DonutChartProps) {
+  focusedAtMount,
+}: DonutChartInnerProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
-  const focused = useTabFocused();
+  // Font scale via subscription, not a one-shot `PixelRatio.getFontScale()`
+  // read: this component is memoised with stable props, so a mid-session
+  // Dynamic Type change (which alters no prop) would bail out and leave the
+  // centre/legend geometry stale. A hook subscription inside the memo
+  // component re-renders it directly, past the bail-out.
+  const { fontScale: windowFontScale } = useWindowDimensions();
 
   // Colour follows the entity, not the rank (charts#6): slots are assigned
   // over the displayed keys sorted alphabetically, so a slice keeps its hue
@@ -147,7 +160,7 @@ export const DonutChart = memo(function DonutChart({
   // during render (the adjust-state pattern `TimeSeriesChart` uses) and let
   // the base Svg draw the slices — no unseen 560ms UI-thread animation, and
   // the overlay is never mounted.
-  if ((reduceMotion || !focused) && !entranceDone) {
+  if ((reduceMotion || !focusedAtMount) && !entranceDone) {
     setEntranceDone(true);
   }
   React.useEffect(() => {
@@ -189,17 +202,22 @@ export const DonutChart = memo(function DonutChart({
   // (a11y-platform#3) — see `MAX_CENTRE_FONT_SCALE`. The Text below sets
   // `allowFontScaling={false}` so RN does not multiply this already-scaled
   // size by the full system scale a second time.
-  const centreScale = cappedCentreFontScale(PixelRatio.getFontScale());
-  const rawFontScale = PixelRatio.getFontScale();
-  const legendFontScale = Number.isFinite(rawFontScale)
-    ? Math.min(2, Math.max(1, rawFontScale))
-    : 1;
+  const centreScale = cappedCentreFontScale(windowFontScale);
   const lastPressRef = useRef(0);
   const handleLegendPress = useCallback(
     (key: string) => {
+      // Mirror Usage's `openModelByKey` guard: folded sentinels and
+      // slash-less keys (`unknown` is not a model id) never route.
+      // Validated *before* the latch, so a no-op press never arms it
+      // against a real model press landing within the same 600ms.
+      if (isFoldedKey(key) || !key.includes('/')) return;
       const now = Date.now();
       if (now - lastPressRef.current < 600) return;
       lastPressRef.current = now;
+      // House press language (`ListRow`/`Button`, RankedBars): a selection
+      // haptic on the accepted press — after the double-tap lock, so a
+      // swallowed repeat tap ticks nothing.
+      void haptics.selection();
       onPressItem?.(key);
     },
     [onPressItem]
@@ -216,9 +234,178 @@ export const DonutChart = memo(function DonutChart({
       })
       .join(', ');
     const exclusion = hasNegatives ? ' (negative values excluded)' : '';
-    const totalText = `Total ${formatExact(total)}${exclusion}`;
+    // The spoken total noun follows the visible centre label: Usage passes
+    // 'partial total' when the breakdown is truncated, and an unqualified
+    // "Total $X" would contradict that centre directly above it. Special-case
+    // the partial wording rather than blindly capitalising the label (which
+    // would also speak the lowercase 'total' variant as-is).
+    const totalNoun =
+      centerLabel != null && /partial/i.test(centerLabel) ? 'Partial total' : 'Total';
+    const totalText = `${totalNoun} ${formatExact(total)}${exclusion}`;
     return `Spend by ${slices.length} ${slices.length === 1 ? 'category' : 'categories'}: ${parts}. ${totalText}`;
-  }, [slices, total, hasNegatives]);
+  }, [slices, total, hasNegatives, centerLabel]);
+
+  // A single non-zero slice is a full ring: drawing a 2π arc degenerates.
+  const single = slices.length === 1;
+
+  // One slice description, two homes over the component's life (charts#12):
+  // while the entrance plays it lives in the temporary AnimatedView overlay
+  // below; once the entrance settles (`entranceDone`) the overlay unmounts
+  // and these same elements render directly in the base track Svg, so a
+  // mounted donut retains one Svg surface, not two. The slices are solid
+  // fills/strokes (no gradient to relocate into the base Svg's `Defs`).
+  // Memoised on its geometry/colour inputs only, so a tab-focus flip (which
+  // re-renders just the cheap outer wrapper — see `DonutChart` below) or an
+  // unrelated re-render never redoes the per-slice arc trig.
+  const sliceElements = useMemo(
+    () =>
+      single ? (
+        <Circle
+          cx={cx}
+          cy={cy}
+          r={(outer + inner) / 2}
+          stroke={slices[0]?.color ?? colors?.[0] ?? theme.colors.accent}
+          strokeWidth={thickness}
+          // Butt, not round: a round cap on a closed ring draws a
+          // semicircular knob at the seam point (charts#9).
+          strokeLinecap="butt"
+          fill="none"
+        />
+      ) : (
+        slices.map((slice) => (
+          <Path
+            key={slice.key}
+            d={arcPath(cx, cy, outer, inner, slice.startAngle, slice.endAngle, SLICE_INSET_POINTS)}
+            fill={slice.color ?? theme.colors.accent}
+          />
+        ))
+      ),
+    [single, slices, cx, cy, outer, inner, thickness, colors, theme.colors.accent]
+  );
+
+  // Legend rows memoised on the same terms: a tab-focus flip rebuilds
+  // neither the arcs above nor these rows. Computed unconditionally (even
+  // when `legend` is off) so hook order stays stable; mounted only when
+  // the legend is asked for.
+  const legendRows = useMemo(
+    () =>
+      slices.map((slice) => {
+        const isRest = isFoldedKey(slice.key);
+        // Only model-id keys route (mirroring Usage's `openModelByKey`):
+        // folded sentinels and slash-less keys such as `unknown` stay inert
+        // rows — visible and announced, but neither pressable nor chevroned.
+        const isPressable = !isRest && slice.key.includes('/');
+        const shareText = slice.hasShare === false ? undefined : formatPercent(slice.share);
+        const exact = formatExact(slice.value);
+        const row = (
+          <>
+            <View style={styles.legendDotSlot}>
+              <View
+                style={[
+                  styles.legendDot,
+                  { backgroundColor: slice.color ?? theme.colors.textTertiary },
+                ]}
+              />
+            </View>
+            <Text
+              variant="caption"
+              tone={isRest ? 'tertiary' : 'secondary'}
+              numberOfLines={2}
+              ellipsizeMode="middle"
+              maxFontSizeMultiplier={1.3}
+              style={styles.legendLabel}
+            >
+              {slice.label}
+            </Text>
+            {shareText ? (
+              <Text
+                variant="caption"
+                tone="tertiary"
+                tabular
+                numberOfLines={1}
+                maxFontSizeMultiplier={1.3}
+              >
+                {shareText}
+              </Text>
+            ) : null}
+            {/* Exact money wraps to two lines rather than
+                tail-ellipsising: the label pays for the width,
+                never the number itself. */}
+            <Text
+              variant="captionStrong"
+              tone={isRest ? 'tertiary' : 'primary'}
+              tabular
+              numberOfLines={2}
+              maxFontSizeMultiplier={1.3}
+              style={styles.legendValue}
+            >
+              {exact}
+            </Text>
+            {onPressItem ? (
+              <View style={styles.legendChevronSlot}>
+                {isPressable ? <RowChevron size={16} tone="tertiary" /> : null}
+              </View>
+            ) : null}
+          </>
+        );
+        if (!isPressable) {
+          if (onPressItem) {
+            return (
+              <View
+                key={slice.key}
+                accessible
+                accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
+                style={[styles.legendRow, styles.legendRowPressable]}
+              >
+                {row}
+              </View>
+            );
+          }
+          return (
+            <View key={slice.key} style={styles.legendRow}>
+              {row}
+            </View>
+          );
+        }
+        return (
+          <Pressable
+            key={slice.key}
+            onPress={() => handleLegendPress(slice.key)}
+            accessibilityRole="button"
+            accessibilityHint={accessibilityHint ?? 'Opens details'}
+            accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
+            style={({
+              pressed,
+              hovered,
+              focused,
+            }: {
+              pressed: boolean;
+              hovered?: boolean;
+              focused?: boolean;
+            }) => [
+              styles.legendRow,
+              styles.legendRowPressable,
+              pressed || hovered
+                ? {
+                    backgroundColor: theme.colors.surfacePressed,
+                    borderRadius: theme.radius.sm,
+                  }
+                : null,
+              focused
+                ? {
+                    outlineColor: theme.colors.accent,
+                    outlineWidth: 2,
+                    outlineStyle: 'solid' as const,
+                  }
+                : null,
+            ]}
+          >
+            {row}
+          </Pressable>
+        );
+      }),
+    [slices, theme, onPressItem, accessibilityHint, handleLegendPress]
+  );
 
   // `slices` is already filtered to positive values, so a non-empty list with
   // a zero total would mean a rounding artefact rather than spend. Refusing to
@@ -233,37 +420,6 @@ export const DonutChart = memo(function DonutChart({
       </View>
     );
   }
-
-  // A single non-zero slice is a full ring: drawing a 2π arc degenerates.
-  const single = slices.length === 1;
-
-  // One slice description, two homes over the component's life (charts#12):
-  // while the entrance plays it lives in the temporary AnimatedView overlay
-  // below; once the entrance settles (`entranceDone`) the overlay unmounts
-  // and these same elements render directly in the base track Svg, so a
-  // mounted donut retains one Svg surface, not two. The slices are solid
-  // fills/strokes (no gradient to relocate into the base Svg's `Defs`).
-  const sliceElements = single ? (
-    <Circle
-      cx={cx}
-      cy={cy}
-      r={(outer + inner) / 2}
-      stroke={slices[0]?.color ?? colors?.[0] ?? theme.colors.accent}
-      strokeWidth={thickness}
-      // Butt, not round: a round cap on a closed ring draws a
-      // semicircular knob at the seam point (charts#9).
-      strokeLinecap="butt"
-      fill="none"
-    />
-  ) : (
-    slices.map((slice) => (
-      <Path
-        key={slice.key}
-        d={arcPath(cx, cy, outer, inner, slice.startAngle, slice.endAngle, SLICE_INSET_POINTS)}
-        fill={slice.color ?? theme.colors.accent}
-      />
-    ))
-  );
 
   return (
     <>
@@ -335,96 +491,23 @@ export const DonutChart = memo(function DonutChart({
         ) : null}
       </View>
 
-      {legend ? (
-        <View style={styles.legend}>
-          {slices.map((slice) => {
-            const isRest = isFoldedKey(slice.key);
-            const shareText = slice.hasShare === false ? undefined : formatPercent(slice.share);
-            const exact = formatExact(slice.value);
-            const row = (
-              <>
-                <View
-                  style={[
-                    styles.legendDot,
-                    { backgroundColor: slice.color ?? theme.colors.textTertiary },
-                  ]}
-                />
-                <Text
-                  variant="caption"
-                  tone={isRest ? 'tertiary' : 'secondary'}
-                  numberOfLines={legendFontScale > 1.3 ? 2 : 1}
-                  style={styles.legendLabel}
-                >
-                  {slice.label}
-                </Text>
-                {shareText ? (
-                  <Text variant="caption" tone="tertiary" tabular numberOfLines={1}>
-                    {shareText}
-                  </Text>
-                ) : null}
-                <Text
-                  variant="captionStrong"
-                  tone={isRest ? 'tertiary' : 'primary'}
-                  tabular
-                  numberOfLines={1}
-                  style={[styles.legendValue, { minWidth: 72 * legendFontScale }]}
-                >
-                  {exact}
-                </Text>
-                {onPressItem ? (
-                  <View style={styles.legendChevronSlot}>
-                    {!isRest ? <Icon name="chevron" size={16} tone="tertiary" /> : null}
-                  </View>
-                ) : null}
-              </>
-            );
-            if (isRest || !onPressItem) {
-              if (onPressItem) {
-                return (
-                  <View
-                    key={slice.key}
-                    accessible
-                    accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
-                    style={[styles.legendRow, styles.legendRowPressable]}
-                  >
-                    {row}
-                  </View>
-                );
-              }
-              return (
-                <View key={slice.key} style={styles.legendRow}>
-                  {row}
-                </View>
-              );
-            }
-            return (
-              <Pressable
-                key={slice.key}
-                onPress={() => handleLegendPress(slice.key)}
-                accessibilityRole="button"
-                accessibilityHint={accessibilityHint ?? 'Opens details'}
-                accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
-                style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
-                  styles.legendRow,
-                  styles.legendRowPressable,
-                  pressed ? styles.legendPressed : null,
-                  focused
-                    ? {
-                        outlineColor: theme.colors.accent,
-                        outlineWidth: 2,
-                        outlineStyle: 'solid' as const,
-                      }
-                    : null,
-                ]}
-              >
-                {row}
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : null}
+      {legend ? <View style={styles.legend}>{legendRows}</View> : null}
     </>
   );
+});
+
+/**
+ * The exported donut: a thin wrapper that owns the tab-focus subscription,
+ * so a focus flip re-renders only this shell. Mount-time focus is captured
+ * once (`focusedAtMount`) and handed to the memoised inner as a stable
+ * boolean — the inner's entrance latch reads only that mount value, so
+ * flipping tabs never rebuilds the slices or legend rows under a mounted
+ * donut, and a blurred mount still settles without animating.
+ */
+export const DonutChart = memo(function DonutChart(props: DonutChartProps) {
+  const focused = useTabFocused();
+  const [focusedAtMount] = useState(() => focused);
+  return <DonutChartInner {...props} focusedAtMount={focusedAtMount} />;
 });
 
 interface Slice extends RankedItem {
@@ -457,10 +540,14 @@ function isFoldedKey(key: string): boolean {
  * `text-tertiary`, not a generated 9th hue". Two things follow from that and
  * both used to be wrong here. The row was labelled `"4 more"`, which names a
  * count rather than the category the reader is looking for — you cannot ask
- * "how much is Other?" of a row called "4 more". And it took `colors[i]` off
- * the end of the categorical array, so the eighth real series and the
- * aggregate shared a hue, which is the same "colour follows the entity"
- * failure as striping a ranked list.
+ * "how much is Other?" of a row called "4 more". It is now labelled
+ * `"Other · 4 more"`: the same name the ranked-bars fold carries (its
+ * producers label their tail identically), with the count appended so the
+ * donut's fold (beyond 6) and the bars' fold (beyond 8) read as the same
+ * category at different thresholds rather than two contradictory tails. And
+ * it took `colors[i]` off the end of the categorical array, so the eighth
+ * real series and the aggregate shared a hue, which is the same "colour
+ * follows the entity" failure as striping a ranked list.
  *
  * The fold still carries the tail's own value, so no spend is dropped — it is
  * moved from N unlabelled arcs into one honestly-labelled row.
@@ -470,6 +557,47 @@ function isFoldedKey(key: string): boolean {
  * centre figure and the ring can never describe different totals
  * (charts#11).
  */
+/** The `N` in a producer fold label (`"4 more"`, `"Other · 4 more"`), or null. */
+function foldedCountFromLabel(label: string): number | null {
+  const match = /(\d+)\s+more\b/.exec(label);
+  if (!match?.[1]) return null;
+  const count = Number.parseInt(match[1], 10);
+  return Number.isFinite(count) && count > 0 ? count : null;
+}
+
+/** The one fold label: category name plus how many entities it aggregates. */
+function foldedLabel(count: number | null): string {
+  return count != null && count > 0 ? `Other · ${count} more` : 'Other';
+}
+
+/**
+ * How many entities a tail row stands for: one for a real row, the parsed
+ * count for a producer's already-folded row (falling back to 1 — the row
+ * itself — when its label carries no count).
+ */
+function entityCountOf(item: RankedItem): number {
+  return isFoldedKey(item.key) ? (foldedCountFromLabel(item.label) ?? 1) : 1;
+}
+
+/**
+ * The slice cap after sanitising `maxSlices` and bounding it by the palette.
+ *
+ * Sanitising mirrors `sanitizeLimit` in `lib/analytics/series`: `NaN` and
+ * `+Infinity` mean "no cap", negatives behave as `0`, fractions truncate.
+ * The palette bound is the never-cycle invariant (§6.4, `theme/tokens`):
+ * slots are assigned in fixed order and never wrapped, so a `maxSlices`
+ * past the palette length folds the overflow into the neutral Other instead
+ * of reusing a hue for a distinct entity. An empty palette assigns no
+ * colours at all, so it imposes no bound.
+ */
+export function effectiveDonutMaxSlices(maxSlices: number, paletteLength: number): number {
+  const cap =
+    Number.isNaN(maxSlices) || maxSlices === Number.POSITIVE_INFINITY
+      ? Number.POSITIVE_INFINITY
+      : Math.max(0, Math.trunc(maxSlices));
+  return paletteLength > 0 ? Math.min(cap, paletteLength) : cap;
+}
+
 function prepareSlices(
   items: readonly RankedItem[],
   maxSlices: number,
@@ -479,8 +607,9 @@ function prepareSlices(
   const withValue = items.filter((i) => Number.isFinite(i.value) && i.value > 0);
   if (withValue.length === 0) return [];
 
-  const head = withValue.slice(0, maxSlices);
-  const tail = withValue.slice(maxSlices);
+  const cap = effectiveDonutMaxSlices(maxSlices, palette.length);
+  const head = withValue.slice(0, cap);
+  const tail = withValue.slice(cap);
   const total = withValue.reduce((s, i) => s + i.value, 0);
 
   const rawFinal: RankedItem[] =
@@ -489,7 +618,7 @@ function prepareSlices(
           ...head,
           {
             key: OTHER_KEY,
-            label: 'Other',
+            label: foldedLabel(tail.reduce((s, i) => s + entityCountOf(i), 0)),
             value: tail.reduce((s, i) => s + i.value, 0),
             share: 0,
             hasShare: false,
@@ -511,15 +640,25 @@ function prepareSlices(
   // shares even though the filtered ring is positive and fully shareable.
   const merged: RankedItem[] = [];
   let folded: RankedItem | null = null;
+  // Entity count behind the fold, recovered from each constituent's label
+  // (`"Other · 4 more"` on our own fold, the producer's `"4 more"` /
+  // `"Other · 4 more"` on theirs). A constituent with no parseable count
+  // makes the total unknowable, and the label falls back to plain "Other"
+  // rather than inventing one.
+  let foldedCount: number | null = null;
   for (const item of rawFinal) {
     if (isFoldedKey(item.key)) {
+      const count = foldedCountFromLabel(item.label);
       if (!folded) {
-        folded = { ...item, key: OTHER_KEY, label: 'Other' };
+        foldedCount = count;
+        folded = { ...item, key: OTHER_KEY, label: foldedLabel(count) };
         merged.push(folded);
       } else {
         folded.value += item.value;
         folded.requestCount += item.requestCount;
         folded.tokens += item.tokens;
+        foldedCount = foldedCount != null && count != null ? foldedCount + count : null;
+        folded.label = foldedLabel(foldedCount);
       }
     } else {
       merged.push(item);
@@ -550,8 +689,11 @@ function prepareSlices(
       slice.color = otherColor;
     } else {
       const slot = slotByKey.get(item.key);
-      if (slot !== undefined && palette.length > 0) {
-        slice.color = palette[slot % palette.length];
+      // No modulo: `effectiveDonutMaxSlices` already bounded the head to the
+      // palette length, so a slot past the end cannot occur — and wrapping
+      // would silently give two distinct entities one hue.
+      if (slot !== undefined && slot < palette.length) {
+        slice.color = palette[slot];
       }
     }
     angle += sweep;
@@ -571,12 +713,19 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 28,
   },
-  legend: { gap: 6, marginTop: 12, alignSelf: 'stretch' },
-  legendChevronSlot: { width: 20, alignItems: 'flex-end', flexShrink: 0 },
+  // Capped centrally at 480pt and centred: on tablet/web the legend keeps a
+  // readable measure instead of stretching label-to-value across the column.
+  legend: { gap: 6, marginTop: 12, alignSelf: 'center', width: '100%', maxWidth: 480 },
+  // Column edges shared with the ranked bars below on Usage: the label
+  // starts 28pt in (20pt dot slot + the row's 8pt gap, matching the bars'
+  // 20pt leading slot + 8pt margin) and the value column ends 20pt from the
+  // trailing edge (the chevron slot's -8 start margin cancels the row gap
+  // before it, leaving the slot's 20pt — the bars' 4pt margin + 16pt icon).
+  legendChevronSlot: { width: 20, marginStart: -8, alignItems: 'flex-end', flexShrink: 0 },
   legendRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 24 },
   legendRowPressable: { minHeight: 44 },
-  legendPressed: { opacity: 0.6 },
+  legendDotSlot: { width: 20, alignItems: 'center', flexShrink: 0 },
   legendDot: { width: 10, height: 10, borderRadius: 5, flexShrink: 0 },
   legendLabel: { flex: 1 },
-  legendValue: { minWidth: 72, textAlign: 'right' },
+  legendValue: { flexShrink: 0, textAlign: 'right' },
 });

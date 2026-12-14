@@ -927,7 +927,17 @@ describe('round-5 honesty pins', () => {
       await fireEvent.press(screen.getByText('Show last 90 days'));
 
       await waitFor(() => expect(focusSpy).toHaveBeenCalled());
-      expect(announceSpy).toHaveBeenCalledWith('Showing last 90 days');
+      // Exact announce sequence: the remedy's own announce, then the
+      // range-switch settle announce — and no generic "Showing previous
+      // window while the new range loads" in between (the suppression ref,
+      // set by the remedy press, was consumed-and-skipped by the
+      // range-switch effect before it could announce). The settle text's
+      // day count is window-anchored, so it is matched by shape.
+      await waitFor(() => expect(announceSpy.mock.calls.length).toBe(2), { timeout: 5_000 });
+      const announced = announceSpy.mock.calls.map(([message]) => String(message));
+      expect(announced).toHaveLength(2);
+      expect(announced[0]).toBe('Showing last 90 days');
+      expect(announced[1]).toMatch(/^Now showing the Last \d+ days trend$/);
     } finally {
       focusSpy.mockRestore();
       announceSpy.mockRestore();
@@ -1174,11 +1184,14 @@ describe('spillover fixes', () => {
   });
 
   it('speaks a flat trend as "Level." in the chart label, via the shared trendWord', async () => {
-    // First-half sum 30 (3 × $10) vs second-half sum 30 (4 × $7.50): flat.
+    // Per-bucket mean 10 in both halves (3 + 4 buckets): flat. Every bucket
+    // is $10, so the per-bucket means of both halves are equal and the trend
+    // is flat (`trendDirection` judges per-bucket means, not sums — a
+    // 3-vs-4-half split with equal sums is still trending down).
     routeAnalytics({
       stats: (input) => {
         const start = new Date(input.timeRange!.start).getTime();
-        return [10, 10, 10, 7.5, 7.5, 7.5, 7.5].map((total, i) => ({
+        return [10, 10, 10, 10, 10, 10, 10].map((total, i) => ({
           date__day: new Date(start + i * 86_400_000).toISOString(),
           total_usage: total,
           request_count: 10,
@@ -1192,5 +1205,524 @@ describe('spillover fixes', () => {
 
     await waitFor(() => expect(screen.queryAllByLabelText(/Level\./).length).toBeGreaterThan(0));
     expect(screen.queryAllByLabelText(/Trending flat/).length).toBe(0);
+  });
+});
+
+/**
+ * Fix-10 pins: unreported spend is never asserted as a measured $0/free in
+ * the ranking, the below-fold reads latch behind the hero read, a failed
+ * range switch retains the previous window, pulls honour Retry-After,
+ * partial-offline heroes say so instead of pulsing, remedy rows surface a
+ * dead browser, and the remaining copy/tone honesty items.
+ */
+describe('fix-10 ranking honesty, latch, retention and remedies', () => {
+  it('ranks by tokens without claiming $0 when the ranking spend column is absent', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 12.5,
+          request_count: 7,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+      ],
+      models: () => [
+        {
+          model: 'anthropic/claude-sonnet-4.5',
+          // No total_usage column: spend was not reported for this ranking.
+          request_count: 10,
+          tokens_prompt: 3_000_000_000,
+          tokens_completion: 0,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByText('Spend not reported — ranked by tokens')).toBeTruthy()
+    );
+    expect(screen.queryByText('Ranked by tokens — no spend in this window')).toBeNull();
+    expect(screen.getAllByText('3B').length).toBeGreaterThan(0);
+  });
+
+  it('falls back to requests when spend and tokens are both unreported/all-zero', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 22,
+          tokens_prompt: 0,
+          tokens_completion: 0,
+        },
+      ],
+      models: () => [
+        {
+          model: 'anthropic/claude-sonnet-4.5',
+          total_usage: 0,
+          request_count: 17,
+        },
+        {
+          model: 'openai/gpt-x',
+          total_usage: 0,
+          request_count: 9,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByText('Ranked by requests — no spend in this window')).toBeTruthy()
+    );
+    expect(screen.getAllByText('17').length).toBeGreaterThan(0);
+    expect(screen.queryByText(/0 tok/)).toBeNull();
+    expect(screen.queryByText(/Ranked by tokens/)).toBeNull();
+  });
+
+  it('says reasoning was not reported — not "no output tokens" — when completion tokens exist', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 5,
+          request_count: 5,
+          tokens_prompt: 100,
+          tokens_completion: 100,
+          // No reasoning_tokens column.
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('Reasoning not reported')).toBeTruthy());
+    expect(screen.queryByText('No output tokens')).toBeNull();
+  });
+
+  it('escalates the free-model meter tone at exhaustion and drops the cap reference on an uncapped key', async () => {
+    givenApi({
+      fetchCredits: { total_credits: 20, total_usage: 1 },
+      fetchKeyInfo: {
+        ...KEY_FIXTURE,
+        limit: null,
+        limit_remaining: null,
+        is_free_tier: false,
+        free_model_daily_requests: { limit: 50, remaining: 0, used: 50 },
+      },
+    });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('0 of 50 left')).toBeTruthy());
+    expect(screen.getByText('Free models draw on a separate daily allowance.')).toBeTruthy();
+    expect(screen.queryByText(/not on the spend cap above/)).toBeNull();
+    // Hero meter (5% used, accent) and free-model meter (100% used): the
+    // exhausted meter must not render in the healthy accent colour.
+    const fills = screen.getAllByTestId('progress-fill');
+    expect(fills).toHaveLength(2);
+    const flat = (node: (typeof fills)[number]) =>
+      StyleSheet.flatten(node.props.style as never) as Record<string, unknown>;
+    const heroFill = flat(fills[0]!);
+    const freeFill = flat(fills[1]!);
+    expect(freeFill.backgroundColor).not.toBe(heroFill.backgroundColor);
+    expect(freeFill.backgroundColor).not.toBe('#C8FF00');
+    expect(freeFill.transform).toEqual([{ scaleX: 1 }]);
+  });
+
+  it('holds the previous-window and top-models reads until the hero read settles', async () => {
+    analyticsCalls.length = 0;
+    (mockedOpenrouter.fetchProviderIcons as jest.Mock).mockClear();
+    let releaseHero: (rows: Record<string, unknown>[]) => void = () => undefined;
+    const heroRows = new Promise<Record<string, unknown>[]>((resolve) => {
+      releaseHero = resolve;
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (input: AnalyticsInput) => {
+        analyticsCalls.push({
+          metrics: [...input.metrics],
+          dimensions: input.dimensions ? [...input.dimensions] : undefined,
+          timeRange: input.timeRange,
+          granularity: input.granularity,
+          limit: input.limit,
+          groupLimit: input.groupLimit,
+          orderBy: input.orderBy ? { ...input.orderBy } : undefined,
+        });
+        if (input.dimensions?.includes('model')) return response([]);
+        if (input.timeRange?.start !== currentWindowStart()) return response([]);
+        return response(await heroRows);
+      }
+    );
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText('$19.00 of $20.00 used')).toBeTruthy());
+
+    // The hero could paint, but neither below-fold read has fired yet.
+    expect(analyticsCalls).toHaveLength(1);
+    expect(analyticsCalls[0]?.dimensions).toBeUndefined();
+    // A management key can render logos, so the icons read is enabled.
+    expect(mockedOpenrouter.fetchProviderIcons).toHaveBeenCalled();
+
+    releaseHero([
+      {
+        date__day: currentWindowStart(),
+        total_usage: 12.5,
+        request_count: 7,
+        tokens_prompt: 100,
+        tokens_completion: 50,
+      },
+    ]);
+    await waitFor(() =>
+      expect(analyticsCalls.some((call) => call.dimensions?.includes('model'))).toBe(true)
+    );
+    expect(
+      analyticsCalls.some(
+        (call) => call.dimensions === undefined && call.timeRange?.start !== currentWindowStart()
+      )
+    ).toBe(true);
+  });
+
+  it('does not fetch provider icons for a regular key that can never render a logo', async () => {
+    routeAnalytics({});
+    (mockedOpenrouter.fetchProviderIcons as jest.Mock).mockClear();
+
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
+
+    await waitFor(() =>
+      expect(screen.getByText('Spend on this key — not your account balance')).toBeTruthy()
+    );
+    expect(mockedOpenrouter.fetchProviderIcons).not.toHaveBeenCalled();
+  });
+
+  it('keeps the previous window on screen when the range switch fails', async () => {
+    const fundedRow = (input: AnalyticsInput) => ({
+      date__day: input.timeRange!.start,
+      total_usage: 12.5,
+      request_count: 7,
+      tokens_prompt: 100,
+      tokens_completion: 50,
+    });
+    routeAnalytics({ stats: (input) => [fundedRow(input)] });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    const start30d = toApiTimestamp(buildTimeRange('30d').start);
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (input: AnalyticsInput) => {
+        if (input.dimensions?.includes('model')) return response([]);
+        if (input.timeRange?.start === start30d) {
+          throw new ApiError({ kind: 'server', message: 'New window unavailable.' });
+        }
+        return response([fundedRow(input)]);
+      }
+    );
+    try {
+      await fireEvent.press(screen.getByText('30D'));
+      await waitFor(() => {
+        expect(screen.getByText(/\$12\.50 total/)).toBeTruthy();
+        expect(
+          screen.getAllByText('Previous window', { includeHiddenElements: true }).length
+        ).toBeGreaterThan(0);
+      });
+      // The retained window renders under its own label, not as the new
+      // window's error — and the settle must not announce the new range.
+      expect(screen.queryByText('New window unavailable.')).toBeNull();
+      const announced = announceSpy.mock.calls.map(([message]) => String(message));
+      expect(announced.some((message) => /^Now showing/.test(message))).toBe(false);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('does not refetch a Retry-After-waiting query on pull-to-refresh', async () => {
+    routeAnalytics({});
+    (mockedOpenrouter.fetchCredits as jest.Mock).mockRejectedValue(
+      new ApiError({ kind: 'server', message: 'Too many requests.', retryAfterMs: 60_000 })
+    );
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText('Too many requests.')).toBeTruthy());
+    await act(async () => {});
+    (mockedOpenrouter.fetchCredits as jest.Mock).mockClear();
+
+    const root = screen.getByTestId('overview-screen');
+    const control = (
+      root.props as {
+        refreshControl?: { props: { onRefresh?: () => void } };
+      }
+    ).refreshControl;
+    control?.props.onRefresh?.();
+    await act(async () => {});
+
+    expect(mockedOpenrouter.fetchCredits).not.toHaveBeenCalled();
+  });
+
+  it('does not re-probe the credential on pull while its Retry-After wait runs', async () => {
+    await renderScreen(<OverviewScreen />, { tier: null });
+    await waitFor(() => expect(screen.getByText('No account connected')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+
+    const originalVerify = useCredentialStore.getState().verify;
+    const verifyMock = jest.fn(async () => 'failed' as const);
+    try {
+      await act(async () => {
+        useCredentialStore.setState({
+          status: 'checking',
+          profile: null,
+          isRevalidating: false,
+          verify: verifyMock as never,
+          error: new ApiError({
+            kind: 'server',
+            message: 'Could not reach OpenRouter.',
+            retryAfterMs: 60_000,
+          }),
+        });
+      });
+      await waitFor(() => expect(screen.getByText('Could not reach OpenRouter.')).toBeTruthy());
+
+      const root = screen.getByTestId('overview-checking');
+      const control = (
+        root.props as {
+          refreshControl?: { props: { onRefresh?: () => void } };
+        }
+      ).refreshControl;
+      control?.props.onRefresh?.();
+      await act(async () => {});
+
+      expect(verifyMock).not.toHaveBeenCalled();
+    } finally {
+      useCredentialStore.setState({ verify: originalVerify });
+    }
+  });
+
+  it('shows an offline retry for a paused balance read instead of pulsing forever', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 12.5,
+          request_count: 7,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+      ],
+    });
+    (mockedOpenrouter.fetchCredits as jest.Mock).mockImplementation(
+      () => new Promise<never>(() => undefined)
+    );
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy(), {
+      timeout: 5_000,
+    });
+
+    onlineManager.setOnline(false);
+    try {
+      await waitFor(() =>
+        expect(screen.getAllByText('You are offline.').length).toBeGreaterThan(0)
+      );
+      expect(screen.queryByLabelText('Loading balance')).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await act(async () => {});
+  });
+
+  it('shows an offline retry for Key limits while /key is paused beside settled siblings', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 12.5,
+          request_count: 7,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+      ],
+    });
+    (mockedOpenrouter.fetchKeyInfo as jest.Mock).mockImplementation(
+      () => new Promise<never>(() => undefined)
+    );
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy(), {
+      timeout: 5_000,
+    });
+
+    onlineManager.setOnline(false);
+    try {
+      await waitFor(() =>
+        expect(screen.getAllByText('You are offline.').length).toBeGreaterThan(0)
+      );
+      expect(screen.queryByLabelText('Loading key limits')).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await act(async () => {});
+  });
+
+  it('stacks no duplicate connect screen on a rapid double-tap', async () => {
+    await renderScreen(<OverviewScreen />, { tier: null });
+    const action = await waitFor(() => screen.getByText('Connect a key'));
+    (routerMock.push as jest.Mock).mockClear();
+
+    await fireEvent.press(action);
+    await fireEvent.press(action);
+
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith('/connect');
+  });
+
+  it('names the address when no browser handles the Add-credits remedy', async () => {
+    givenApi({ fetchCredits: { total_credits: 20, total_usage: 20.48 } });
+    routeAnalytics({});
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(false);
+    try {
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() => expect(screen.getByText('$20.48 of $20.00 used')).toBeTruthy());
+      await fireEvent.press(screen.getByText('Add credits at openrouter.ai/settings/credits'));
+      await waitFor(() => expect(screen.getByText("Couldn't open your browser")).toBeTruthy());
+      expect(screen.getByText(/Go to openrouter\.ai\/settings\/credits yourself\./)).toBeTruthy();
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('shows the peak and trend in the visible chart caption, not only in its a11y label', async () => {
+    routeAnalytics({
+      stats: (input) => {
+        const start = new Date(input.timeRange!.start).getTime();
+        return [10, 20, 10, 5, 5, 5, 5].map((total, i) => ({
+          date__day: new Date(start + i * 86_400_000).toISOString(),
+          total_usage: total,
+          request_count: 10,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        }));
+      },
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    const caption = await waitFor(() => screen.getByText(/\$60\.00 total/));
+    const captionText = String(caption.props.children);
+    expect(captionText).toContain('peak $20.00 on');
+    expect(captionText).toContain('Trending down');
+  });
+
+  it('omits the peak date when the displayed peak is tied across buckets', async () => {
+    routeAnalytics({
+      stats: (input) => {
+        const start = new Date(input.timeRange!.start).getTime();
+        return [20, 20, 5, 5, 5, 5, 5].map((total, i) => ({
+          date__day: new Date(start + i * 86_400_000).toISOString(),
+          total_usage: total,
+          request_count: 10,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        }));
+      },
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    const caption = await waitFor(() => screen.getByText(/\$65\.00 total/));
+    const captionText = String(caption.props.children);
+    // Two buckets print the $20.00 peak, so neither day is "the" peak day:
+    // the figure stays, the on-date clause goes — in both sentences.
+    expect(captionText).toContain('peak $20.00');
+    expect(captionText).not.toContain('peak $20.00 on');
+    expect(screen.queryAllByLabelText(/Peak \$20\.00\./).length).toBeGreaterThan(0);
+    expect(screen.queryAllByLabelText(/Peak \$20\.00 on/).length).toBe(0);
+  });
+
+  it('dashes Requests when unreported and Tokens when the pair is half-reported', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 12.5,
+          tokens_prompt: 100,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText('Requests')).toBeTruthy());
+
+    // The Stat root's host Texts in order: [label, value, delta/reserve,
+    // detail/reserve]. The value is the second child of the ancestor whose
+    // first child is the label itself.
+    const statValue = (label: string): unknown => {
+      let node = screen.getByText(label).parent;
+      for (let depth = 0; depth < 4 && node; depth += 1) {
+        const kids = node.children ?? [];
+        const [first, second] = kids;
+        if (
+          first &&
+          second &&
+          typeof first !== 'string' &&
+          first.props?.children === label &&
+          typeof second !== 'string'
+        ) {
+          return second.props?.children;
+        }
+        node = node.parent;
+      }
+      return undefined;
+    };
+    // No request_count column anywhere: a folded 0 would invent activity.
+    expect(statValue('Requests')).toBe('—');
+    // Prompt tokens without completion tokens: half a sum is not a total.
+    expect(statValue('Tokens')).toBe('—');
+    // Reported spend still prints beside the dashes.
+    expect(screen.getByText(/\$12\.50 total/)).toBeTruthy();
+  });
+
+  it('hides the Key limits lifetime figure when usage is null (unreported)', async () => {
+    givenApi({ fetchKeyInfo: { ...KEY_FIXTURE, usage: null } });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    const label = await waitFor(() => screen.getByText(KEY_FIXTURE.label));
+    // The spread row carries only the key label: an unreported lifetime
+    // figure renders nothing beside it, never a dashed placeholder.
+    expect(label.parent?.children).toHaveLength(1);
+  });
+
+  it('headlines a net-credit trimmed period as a credit, not as spend', async () => {
+    useAnalyticsRangeStore.setState({ overviewRange: '90d' });
+    const currentStart = toApiTimestamp(buildTimeRange('90d').start);
+    const trailingDayIso = new Date(buildTimeRange('90d').end.getTime() - 86_400_000).toISOString();
+    routeAnalytics({
+      stats: (input) =>
+        input.timeRange?.start === currentStart
+          ? [
+              {
+                date__day: trailingDayIso,
+                total_usage: -5,
+                request_count: 3,
+                tokens_prompt: 100,
+                tokens_completion: 0,
+              },
+            ]
+          : [],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(
+      () => expect(screen.getByText('Current week to date shows a credit')).toBeTruthy(),
+      { timeout: 5_000 }
+    );
+    expect(screen.getByText(/-\$5\.00 in the current partial week/)).toBeTruthy();
+    expect(screen.queryByText('Current week to date shows spend')).toBeNull();
   });
 });

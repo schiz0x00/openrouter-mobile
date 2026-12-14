@@ -12,7 +12,7 @@
  *     data — which is exactly the defect these tests exist to hold down.
  */
 
-import { AccessibilityInfo, I18nManager, Platform } from 'react-native';
+import { AccessibilityInfo, Dimensions, I18nManager, Platform, StyleSheet } from 'react-native';
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { RenderResult } from '@testing-library/react-native';
@@ -21,10 +21,18 @@ import React from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { formatDurationAxis } from '../../../lib/format/numbers';
+import { darkTheme, lightTheme } from '../../../theme/tokens';
 import { ThemeProvider } from '../../../theme/ThemeProvider';
-import { renderScreen } from '../../../testing/screen';
+import { renderScreen, setIsFocused } from '../../../testing/screen';
 import {
+  acceptTapInspection,
+  areaPathWithGaps,
   chartDomainMax,
+  chartLineColor,
+  contiguousSegments,
+  isolatedPoints,
+  linearPathWithGaps,
+  readoutMinHeight,
   resolveScrubIndex,
   scrubTupleKey,
   tickLabelBox,
@@ -44,7 +52,7 @@ function timestamps(count: number): number[] {
 
 /** Renders a measured chart: the axis only exists after a layout pass. */
 async function renderChart(
-  values: number[],
+  values: readonly (number | null)[],
   props: Partial<TimeSeriesChartProps> = {}
 ): Promise<RenderResult> {
   const result = await renderScreen(
@@ -96,6 +104,57 @@ function textOf(node: { children: unknown[]; props?: { content?: unknown } }): s
       })
       .join('')
   );
+}
+
+/**
+ * The chart reads its font scale from `useWindowDimensions`, whose value is
+ * `Dimensions.get('window')` and whose subscription `Dimensions.set` drives
+ * — the same lever the DonutChart suite uses. (The old one-shot
+ * `PixelRatio.getFontScale()` spy no longer reaches the chart.)
+ */
+function setWindowFontScale(fontScale: number) {
+  const win = { width: 360, height: 800, scale: 2, fontScale };
+  Dimensions.set({ window: win, screen: win } as never);
+}
+
+/**
+ * The x tick labels with their box widths. The tick axis is hidden from
+ * assistive tech as one container, so text queries skip it — walk the host
+ * tree under that container instead (same approach as the `Jan 5` check in
+ * the a11y-hidden test above).
+ */
+function tickLabels(result: RenderResult): { text: string; width: number }[] {
+  const hidden = result.root?.queryAll((n) => n.props?.accessibilityElementsHidden === true) ?? [];
+  const axis = hidden.find((node) => /AM|PM/.test(textOf(node)));
+  if (!axis) return [];
+  const out: { text: string; width: number }[] = [];
+  const walk = (node: {
+    children: unknown[];
+    props?: Record<string, unknown>;
+    type?: unknown;
+  }): void => {
+    for (const child of node.children) {
+      if (!child || typeof child !== 'object') continue;
+      const c = child as typeof node;
+      if (typeof c.type === 'string') {
+        const text = textOf(c);
+        if (text) {
+          out.push({
+            text,
+            width: Number(
+              (StyleSheet.flatten(c.props?.style as never) as { width?: number } | undefined)?.width
+            ),
+          });
+          // Nested text hosts repeat the same string; the outer host (the
+          // one carrying the tick-box style) is the label.
+          continue;
+        }
+      }
+      walk(c);
+    }
+  };
+  walk(axis);
+  return out;
 }
 
 describe('the y-axis', () => {
@@ -257,11 +316,19 @@ describe('the adjustable plot (a11y-platform#0)', () => {
     try {
       const result = await renderChart([0.4, 0, 1.2, 0.6]);
       const plot = result.getByRole('adjustable');
+      // Web speaks the bucket from `aria-valuetext` (RNW maps the slider
+      // value to it and drops the `accessibilityValue` object): parked on
+      // the peak it already reads `Jan 7: $1.20`, never a bare index.
+      expect(plot.props['aria-valuetext']).toBe('Jan 7: $1.20');
+      expect(plot.props['aria-valuenow']).toBe(2);
       // Peak is index 2 (Jan 7): ArrowRight increments to index 3, RTL or not.
       await act(async () => {
         await fireEvent(plot, 'onKeyDown', { key: 'ArrowRight', preventDefault: jest.fn() });
       });
-      expect(announce).toHaveBeenCalledWith('Jan 8: $0.6000');
+      // The manual announce is a react-native-web no-op and must not fire on
+      // web at all — `aria-valuetext` carries the bucket instead.
+      expect(announce).not.toHaveBeenCalled();
+      expect(result.getByRole('adjustable').props['aria-valuetext']).toBe('Jan 8: $0.6000');
       expect(result.getByRole('adjustable').props.accessibilityValue).toMatchObject({ now: 3 });
       // ArrowLeft decrements back to the peak.
       await act(async () => {
@@ -270,6 +337,7 @@ describe('the adjustable plot (a11y-platform#0)', () => {
           preventDefault: jest.fn(),
         });
       });
+      expect(result.getByRole('adjustable').props['aria-valuetext']).toBe('Jan 7: $1.20');
       expect(result.getByRole('adjustable').props.accessibilityValue).toMatchObject({ now: 2 });
     } finally {
       announce.mockRestore();
@@ -431,6 +499,78 @@ describe('pure scrub/domain helpers (charts#5/#8/#13/#16/#17)', () => {
       tickLabelBox({ index: 9, tickIndices, x: 312, width: 320, labelWidth: 48 * 1.3 })
     ).toEqual({ left: 312 - 48 * 1.3, align: 'right' });
   });
+
+  it('defaults the line to series slot 1, the brand hue — not the drifted light accent', () => {
+    // Light drift: accent #5C7500 vs slot 1 #617d00 — the line must match
+    // the ranked bars / donut slice beside it, which use slot 1.
+    expect(chartLineColor(undefined, lightTheme.series, lightTheme.colors.accent)).toBe(
+      lightTheme.series[0]
+    );
+    expect(chartLineColor(undefined, lightTheme.series, lightTheme.colors.accent)).toBe('#617d00');
+    // Dark proves slot 1 and accent are one brand hue there.
+    expect(darkTheme.series[0]).toBe(darkTheme.colors.accent);
+    // Explicit caller colour wins; an empty palette falls back to the accent.
+    expect(chartLineColor('#123456', lightTheme.series, lightTheme.colors.accent)).toBe('#123456');
+    expect(chartLineColor(undefined, [], lightTheme.colors.accent)).toBe(lightTheme.colors.accent);
+  });
+
+  it('reserves a scaled one-line readout height, floored at the original reserve', () => {
+    expect(readoutMinHeight(1)).toBe(22);
+    expect(readoutMinHeight(2)).toBe(36);
+    expect(readoutMinHeight(3)).toBe(54);
+    // Below 1x the floor keeps the pre-existing reserve.
+    expect(readoutMinHeight(0.85)).toBe(22);
+  });
+
+  it('accepts only stationary, single-touch, non-pan-adjacent releases as taps', () => {
+    const base = { panActive: false };
+    const start = { x: 100, y: 50, timestamp: 100, numberOfTouches: 1 };
+    // Stationary (<=8pt either axis) and quick: a tap.
+    expect(acceptTapInspection({ ...base, start, end: { x: 108, y: 50, timestamp: 200 } })).toBe(
+      true
+    );
+    expect(acceptTapInspection({ ...base, start, end: { x: 100, y: 58, timestamp: 200 } })).toBe(
+      true
+    );
+    // Moved past 8pt — the vertical scroll that failed through to the
+    // ScrollView, or a pan drag ending back on the plot.
+    expect(acceptTapInspection({ ...base, start, end: { x: 109, y: 50, timestamp: 200 } })).toBe(
+      false
+    );
+    expect(acceptTapInspection({ ...base, start, end: { x: 100, y: 120, timestamp: 200 } })).toBe(
+      false
+    );
+    // Held past the tap duration.
+    expect(acceptTapInspection({ ...base, start, end: { x: 100, y: 50, timestamp: 601 } })).toBe(
+      false
+    );
+    // Multi-touch at either end.
+    expect(
+      acceptTapInspection({
+        ...base,
+        start: { ...start, numberOfTouches: 2 },
+        end: { x: 100, y: 50, timestamp: 200 },
+      })
+    ).toBe(false);
+    expect(
+      acceptTapInspection({
+        ...base,
+        start,
+        end: { x: 100, y: 50, timestamp: 200, numberOfTouches: 2 },
+      })
+    ).toBe(false);
+    // A pan owning the plot (active, through its fade-out) owns the release.
+    expect(
+      acceptTapInspection({
+        ...base,
+        panActive: true,
+        start,
+        end: { x: 100, y: 50, timestamp: 200 },
+      })
+    ).toBe(false);
+    // No start sample (synthetic end): accepted when no pan is in flight.
+    expect(acceptTapInspection({ ...base, start: null, end: { x: 300, y: 50 } })).toBe(true);
+  });
 });
 
 describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () => {
@@ -490,6 +630,86 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
     expect(hidden.some((node) => textOf(node).includes('Jan 5'))).toBe(true);
   });
 
+  it('hides tick axis and Y labels from web assistive tech with aria-hidden', async () => {
+    // RNW ignores `accessibilityElementsHidden`, so on web the same
+    // subtrees need the `aria-hidden` spread — SVG `<text>` Y labels are
+    // otherwise plain DOM stops beside the summary/adjustable value.
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      const webHidden = result.root?.queryAll((n) => n.props?.['aria-hidden'] === true) ?? [];
+      expect(webHidden.some((node) => textOf(node).includes('Jan 5'))).toBe(true);
+      // The memoised plot's wrapper carries the Y tick labels ($1.5 top rule).
+      expect(webHidden.some((node) => textOf(node).includes('$1.5'))).toBe(true);
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('draws the series in series slot 1, matching the ranked bars beside it', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6]);
+    // react-native-svg folds the stroke into a brush payload (ARGB number);
+    // the line is the 2pt-stroke path.
+    const line = hosts(result, 'RNSVGPath').find((p) => p.props.strokeWidth === 2);
+    const payload = line?.props.stroke?.payload;
+    expect(typeof payload).toBe('number');
+    const hex = `#${(Number(payload) & 0xffffff).toString(16).padStart(6, '0')}`;
+    // Whichever resolved theme the harness mounts, slot 1 is the brand hue
+    // (the light-drift exact values are pinned on `chartLineColor` above).
+    expect([
+      (lightTheme.series[0] ?? '').toLowerCase(),
+      (darkTheme.series[0] ?? '').toLowerCase(),
+    ]).toContain(hex);
+  });
+
+  it('keeps the readout one line high at 2x Dynamic Type, ellipsizing the label', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    try {
+      await act(async () => {
+        setWindowFontScale(2);
+      });
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      await act(async () => {
+        await fireEvent(result.getByRole('adjustable'), 'accessibilityAction', {
+          nativeEvent: { actionName: 'increment' },
+        });
+      });
+      const value = result.getByText('$0.6000');
+      expect(value.props.numberOfLines).toBe(1);
+      const label = result.getByText('Jan 8');
+      expect(label.props.numberOfLines).toBe(1);
+      expect(label.props.ellipsizeMode).toBe('middle');
+      // The readout container reserves the scaled caption line (18 * 2),
+      // so rest and scrub heights are identical and the plot cannot jump.
+      const containerStyle = StyleSheet.flatten(value.parent?.props.style);
+      expect(containerStyle.minHeight).toBe(36);
+      // The y-axis text takes the same subscribed scale, capped at 1.3x.
+      const yLabels = hosts(result, 'RNSVGText');
+      expect(yLabels.length).toBeGreaterThan(0);
+      for (const yLabel of yLabels) {
+        expect(Number(yLabel.props.font?.fontSize)).toBeCloseTo(11 * 1.3);
+      }
+
+      // Same props, no parent re-render: only the `useWindowDimensions`
+      // subscription inside the memoised chart/leaf can pick this up — a
+      // one-shot PixelRatio read would leave both stale behind the memo.
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      const refreshed = StyleSheet.flatten(result.getByText('$0.6000').parent?.props.style);
+      expect(refreshed.minHeight).toBe(22);
+      for (const yLabel of hosts(result, 'RNSVGText')) {
+        expect(Number(yLabel.props.font?.fontSize)).toBe(11);
+      }
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
+  });
+
   it('prints no fabricated positive tick for an all-refund window', async () => {
     const result = await renderChart([-1, -2, -0.5]);
     const labels = hosts(result, 'RNSVGText').map(textOf);
@@ -515,6 +735,59 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
     // The handle's scrubX snap is not observable in the Reanimated mock
     // (the memoised plot correctly bails out of the tap re-render; the
     // handle follows scrubX on the UI thread in production).
+  });
+
+  it('ignores a release far from its press — a vertical scroll starting on the chart', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6]);
+    const plot = result.getByRole('adjustable');
+    // Press at the far right, drag vertically (the pan fails this through
+    // to the ScrollView), release still on the plot: no tap inspection,
+    // no flashed crosshair/readout mid-scroll.
+    await act(async () => {
+      await fireEvent(plot, 'touchStart', {
+        nativeEvent: { locationX: 300, locationY: 60, timestamp: 1000, numberOfTouches: 1 },
+      });
+    });
+    await act(async () => {
+      await fireEvent(plot, 'touchEnd', {
+        nativeEvent: { locationX: 300, locationY: 160, timestamp: 1200, numberOfTouches: 1 },
+      });
+    });
+    expect(result.queryByText('$0.6000')).toBeNull();
+    expect(result.getByText('4 days')).toBeTruthy();
+    expect(result.getByRole('adjustable').props.accessibilityValue).toMatchObject({ now: 2 });
+  });
+
+  it('accepts a near-stationary tap and ignores a multi-touch release', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6]);
+    const plot = result.getByRole('adjustable');
+    await act(async () => {
+      await fireEvent(plot, 'touchStart', {
+        nativeEvent: { locationX: 298, locationY: 60, timestamp: 1000, numberOfTouches: 1 },
+      });
+    });
+    await act(async () => {
+      await fireEvent(plot, 'touchEnd', {
+        nativeEvent: { locationX: 302, locationY: 64, timestamp: 1150, numberOfTouches: 1 },
+      });
+    });
+    expect(result.getByText('$0.6000')).toBeTruthy();
+
+    // A second finger coming down voids the tap even at the same point.
+    const multi = await renderChart([0.4, 0, 1.2, 0.6]);
+    const multiPlot = multi.getByRole('adjustable');
+    await act(async () => {
+      await fireEvent(multiPlot, 'touchStart', {
+        nativeEvent: { locationX: 300, locationY: 60, timestamp: 1000, numberOfTouches: 2 },
+      });
+    });
+    await act(async () => {
+      await fireEvent(multiPlot, 'touchEnd', {
+        nativeEvent: { locationX: 300, locationY: 60, timestamp: 1100, numberOfTouches: 2 },
+      });
+    });
+    expect(multi.queryByText('$0.6000')).toBeNull();
+    expect(multi.getByText('4 days')).toBeTruthy();
   });
 
   it('clears a stale scrub when the window tuple changes, keeps it on same-window refetch', async () => {
@@ -577,5 +850,283 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
     } finally {
       Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
     }
+  });
+});
+
+describe('unmeasured buckets (null gaps)', () => {
+  it('splits points into contiguous measured runs for the gap path helpers', () => {
+    const points = [
+      { x: 0, y: 10 },
+      { x: 10, y: 5 },
+      null,
+      { x: 30, y: 0 },
+      null,
+      null,
+      { x: 60, y: 8 },
+    ];
+    expect(contiguousSegments(points)).toEqual([
+      [
+        { x: 0, y: 10 },
+        { x: 10, y: 5 },
+      ],
+      [{ x: 30, y: 0 }],
+      [{ x: 60, y: 8 }],
+    ]);
+    // The line breaks and restarts at each gap — never bridging across it.
+    expect(linearPathWithGaps(points)).toBe('M 0 10 L 10 5 M 30 0 M 60 8');
+    // Area fills only the run that can hold an area (>= 2 points).
+    expect(areaPathWithGaps(points, 20)).toBe('M 0 10 L 10 5 L 10 20 L 0 20 Z');
+    // Runs of one are the dots.
+    expect(isolatedPoints(points)).toEqual([
+      { x: 30, y: 0 },
+      { x: 60, y: 8 },
+    ]);
+    // No gaps: the plain polyline, unchanged.
+    expect(
+      linearPathWithGaps([
+        { x: 0, y: 1 },
+        { x: 5, y: 2 },
+      ])
+    ).toBe('M 0 1 L 5 2');
+    expect(linearPathWithGaps([null, null])).toBe('');
+    expect(areaPathWithGaps([null, { x: 1, y: 2 }], 9)).toBe('');
+  });
+
+  it('breaks the line at gaps, fills only contiguous runs, and dots isolated buckets', async () => {
+    // Blurred mount settles the reveal instantly, so the base Svg alone draws.
+    setIsFocused(false);
+    const result = await renderChart([0.4, null, 1.2, 0.6, null, 0.9]);
+
+    const paths = hosts(result, 'RNSVGPath');
+    const line = paths.find((p) => p.props.strokeWidth === 2);
+    expect(line).toBeTruthy();
+    // Three measured runs: [0.4], [1.2, 0.6], [0.9] — three sub-paths.
+    expect(String(line?.props.d).match(/\bM\b/g)).toHaveLength(3);
+    // The area is the only closed (`Z`) path — its gradient fill arrives as
+    // a brush payload, not the literal `url(#tsFill)` string.
+    const area = paths.find((p) => String(p.props.d).includes('Z'));
+    expect(area).toBeTruthy();
+    // Only the two-point run holds an area.
+    expect(String(area?.props.d).match(/\bM\b/g)).toHaveLength(1);
+    expect(String(area?.props.d)).toContain('Z');
+    // The two marooned buckets are dots, not invisible movetos.
+    const dots = hosts(result, 'RNSVGCircle').filter((c) => c.props.r === 3.5);
+    expect(dots).toHaveLength(2);
+  });
+
+  it('dots a lone measured bucket between unmeasured ones, with no area', async () => {
+    setIsFocused(false);
+    const result = await renderChart([null, 0.75, null]);
+
+    const dots = hosts(result, 'RNSVGCircle').filter((c) => c.props.r === 3.5);
+    expect(dots).toHaveLength(1);
+    // No run of two, so no closed gradient area is drawn across the gaps.
+    expect(hosts(result, 'RNSVGPath').some((p) => String(p.props.d).includes('Z'))).toBe(false);
+    expect(result.getByLabelText(/peak \$0\.7500 on Jan 6/)).toBeTruthy();
+  });
+
+  it('treats an all-unmeasured series as no data, not as zeros', async () => {
+    setIsFocused(false);
+    const result = await renderChart([null, null, null]);
+
+    expect(hosts(result, 'RNSVGText')).toHaveLength(0);
+    expect(hosts(result, 'RNSVGCircle').filter((c) => c.props.r === 3.5)).toHaveLength(0);
+    expect(hosts(result, 'RNSVGPath').some((p) => p.props.strokeWidth === 2)).toBe(false);
+    expect(result.getByLabelText('No activity recorded in this period')).toBeTruthy();
+  });
+
+  it('reads an unmeasured bucket as an em dash everywhere a value is spoken', async () => {
+    const formatValue = jest.fn((v: number) => `$${v.toFixed(2)}`);
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderChart([0.4, null, 1.2, 0.6], { formatValue });
+      // Peak is index 2 (Jan 7): decrement steps onto the unmeasured bucket.
+      await act(async () => {
+        await fireEvent(result.getByRole('adjustable'), 'accessibilityAction', {
+          nativeEvent: { actionName: 'decrement' },
+        });
+      });
+      expect(announce).toHaveBeenLastCalledWith('Jan 6: —');
+      expect(result.getByText('—')).toBeTruthy();
+      expect(result.getByRole('adjustable').props.accessibilityValue.text).toBe('Jan 6: —');
+      // The gap is never passed through the value formatter as a number.
+      expect(formatValue.mock.calls.some(([v]) => (v as unknown) === null)).toBe(false);
+    } finally {
+      announce.mockRestore();
+    }
+  });
+});
+
+describe('peak clause in the screen-reader summary', () => {
+  it('names the peak date for a unique day peak, in the readout form', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6]);
+    expect(
+      result.getByLabelText('Spend over 4 periods, total $2.20, peak $1.20 on Jan 7')
+    ).toBeTruthy();
+  });
+
+  it('omits the date when the displayed peak ties across buckets', async () => {
+    const result = await renderChart([1.2, 0.5, 1.2]);
+    // Two buckets display $1.20: "on Jan 5" would arbitrarily crown the first.
+    expect(result.getByLabelText('Spend over 3 periods, total $2.90, peak $1.20')).toBeTruthy();
+    expect(result.queryByLabelText(/peak \$1\.20 on/)).toBeNull();
+  });
+
+  it('omits the date when sub-cent buckets tie at the formatted bound', async () => {
+    const result = await renderChart([0.0012, 0.0013, 0]);
+    // Both leading buckets format as `<$0.01` — a displayed tie, so no date.
+    expect(result.queryByLabelText(/peak <\$0\.01 on/)).toBeNull();
+    expect(result.getByLabelText(/peak <\$0\.01/)).toBeTruthy();
+  });
+
+  it('says "in week of …" for a weekly peak', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6], { granularity: 'week' });
+    expect(result.getByLabelText(/peak \$1\.20 in week of Jan 7/)).toBeTruthy();
+  });
+
+  it('carries the UTC offset for an hourly peak, so a repeated hour is distinct', async () => {
+    const hour = 60 * 60 * 1000;
+    const result = await renderScreen(
+      <TimeSeriesChart
+        timestamps={timestamps(4).map((t, i) => START + i * hour)}
+        values={[0.4, 0, 1.2, 0.6]}
+        granularity="hour"
+      />
+    );
+    expect(result.getByLabelText(/peak \$1\.20 on .*GMT[+-]\d+/)).toBeTruthy();
+  });
+});
+
+describe('hour axis ticks at the fall-back repeat', () => {
+  const HOUR = 60 * 60 * 1000;
+
+  async function renderHourChart(buckets: number): Promise<RenderResult> {
+    // Count kind keeps the y gutter at its 40pt floor, so the tick budget at
+    // 320pt wide is deterministic: maxLabels = floor(268 / (48 + 16)) = 4.
+    const result = await renderScreen(
+      <TimeSeriesChart
+        timestamps={Array.from({ length: buckets }, (_, i) => START + i * HOUR)}
+        values={Array.from({ length: buckets }, (_, i) => (i === 2 ? 2 : 1))}
+        granularity="hour"
+        valueKind="count"
+      />
+    );
+    await act(async () => {
+      await fireEvent(result.getByTestId('time-series-chart'), 'layout', {
+        nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 180 } },
+      });
+    });
+    return result;
+  }
+
+  it('offsets colliding tick labels and widens their box to fit', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    try {
+      // Pin 1x: the tick budget (and therefore which buckets are labelled)
+      // is a function of the subscribed font scale.
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      // 48 hourly buckets at 4 labels: stride 12 selects buckets 0, 12, 24,
+      // 36 (+47) — buckets 24/36 repeat the local clock times of 0/12 one
+      // day later, the hermetic stand-in for a fall-back repeated hour (see
+      // dates.test), so all four colliding labels gain the UTC offset.
+      const result = await renderHourChart(48);
+      const labels = tickLabels(result);
+      const offset = labels.filter((l) => /GMT[+-]\d+/.test(l.text));
+      expect(offset).toHaveLength(4);
+      expect(new Set(offset.map((l) => l.text)).size).toBe(2);
+      // `1:00 PM GMT-11`-style labels are far wider than the 48pt base box;
+      // the tick box must have been widened to the longest label or the
+      // offset suffix clips.
+      for (const tick of offset) {
+        expect(tick.width).toBeGreaterThan(48);
+      }
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
+  });
+
+  it('keeps plain short hour ticks when no label collides', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    try {
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      const result = await renderHourChart(24);
+      const labels = tickLabels(result);
+      expect(labels.length).toBeGreaterThan(0);
+      // No collision in the selected set: no offset suffix is spent.
+      expect(labels.some((l) => /GMT[+-]\d+/.test(l.text))).toBe(false);
+      // The box fits the longest *plain* label (`12:00 PM`, 8 chars) — and
+      // stays well under the offset-label width above.
+      for (const tick of labels) {
+        expect(tick.width).toBeGreaterThanOrEqual(48);
+        expect(tick.width).toBeLessThan(80);
+      }
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
+  });
+});
+
+describe('focusedAtMount reveal latch (wrapper-owned focus subscription)', () => {
+  it('settles instantly, with no reveal animation, on a blurred mount', async () => {
+    const reanimated = jest.requireMock('react-native-reanimated') as Record<string, unknown>;
+    const reanimatedMock = reanimated as { withTiming: (...args: unknown[]) => unknown };
+    const originalWithTiming = reanimatedMock.withTiming;
+    const timingSpy = jest.fn((...args: unknown[]) => originalWithTiming(...args));
+    reanimatedMock.withTiming = timingSpy;
+    setIsFocused(false);
+    try {
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      // No 520ms wipe was ever started, and no overlay is mounted: the base
+      // Svg drew the settled series itself.
+      expect(timingSpy).not.toHaveBeenCalled();
+      expect(hosts(result, 'RNSVGClipPath')).toHaveLength(0);
+      expect(hosts(result, 'RNSVGPath').some((p) => p.props.strokeWidth === 2)).toBe(true);
+    } finally {
+      reanimatedMock.withTiming = originalWithTiming;
+    }
+  });
+
+  it('does not settle an in-flight reveal when the tab blurs after mount', async () => {
+    const result = await renderChart([0.4, 0, 1.2, 0.6]);
+    // Focused mount: the reveal overlay is playing.
+    expect(hosts(result, 'RNSVGClipPath')).toHaveLength(1);
+
+    setIsFocused(false);
+    await act(async () => {
+      result.rerender(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 47, left: 0, right: 0, bottom: 34 },
+          }}
+        >
+          <QueryClientProvider client={new QueryClient()}>
+            <ThemeProvider>
+              <TimeSeriesChart
+                timestamps={timestamps(4)}
+                values={[0.4, 0, 1.2, 0.6]}
+                granularity="day"
+              />
+            </ThemeProvider>
+          </QueryClientProvider>
+        </SafeAreaProvider>
+      );
+    });
+    // The latch reads only the mount-time focus: the blur does not settle
+    // the reveal mid-flight (and the memoised inner never re-rendered —
+    // only the wrapper shell saw the flip).
+    expect(hosts(result, 'RNSVGClipPath')).toHaveLength(1);
   });
 });

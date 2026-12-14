@@ -65,11 +65,13 @@ function freshVault(platformOS?: 'ios' | 'android' | 'web'): {
   vault: VaultModule;
   secure: SecureStoreDouble;
   storage: AsyncStorageDouble;
+  suppressWrites: () => void;
 } {
   const out = {} as {
     vault: VaultModule;
     secure: SecureStoreDouble;
     storage: AsyncStorageDouble;
+    suppressWrites: () => void;
   };
   jest.isolateModules(() => {
     if (platformOS) {
@@ -81,9 +83,37 @@ function freshVault(platformOS?: 'ios' | 'android' | 'web'): {
     out.vault = require('../vault') as VaultModule;
     out.secure = require('expo-secure-store') as SecureStoreDouble;
     out.storage = require('@react-native-async-storage/async-storage') as AsyncStorageDouble;
+    // The suppression instance this vault imported inside the isolate —
+    // suppression is process-lifetime state, so only this instance's
+    // `suppressAppStorageWrites` gates this vault's writes.
+    out.suppressWrites = (
+      require('../storageWriteSuppression') as typeof import('../storageWriteSuppression')
+    ).suppressAppStorageWrites;
   });
   out.secure.__store.clear();
   out.storage.__store.clear();
+  // Restore the store-backed defaults (and drop any persistent implementation
+  // a previous test installed, e.g. `mockRejectedValue`): the mock modules
+  // are shared across isolates, so without this one test's stub leaks into
+  // the next test's vault.
+  out.secure.getItemAsync
+    .mockReset()
+    .mockImplementation(async (key: string) => out.secure.__store.get(key) ?? null);
+  out.secure.setItemAsync.mockReset().mockImplementation(async (key: string, value: string) => {
+    out.secure.__store.set(key, value);
+  });
+  out.secure.deleteItemAsync.mockReset().mockImplementation(async (key: string) => {
+    out.secure.__store.delete(key);
+  });
+  out.storage.getItem
+    .mockReset()
+    .mockImplementation(async (key: string) => out.storage.__store.get(key) ?? null);
+  out.storage.setItem.mockReset().mockImplementation(async (key: string, value: string) => {
+    out.storage.__store.set(key, value);
+  });
+  out.storage.removeItem.mockReset().mockImplementation(async (key: string) => {
+    out.storage.__store.delete(key);
+  });
   return out;
 }
 
@@ -106,7 +136,7 @@ describe('mutations apply in request order', () => {
 
     expect(order).toEqual(['delete', 'set']);
     expect(secure.__store.get(SECRET_STORAGE_KEY)).toBe(KEY_B);
-    expect(vault.peekCredential()).toBe(KEY_B);
+    expect(await vault.loadCredential()).toBe(KEY_B);
   });
 
   it('runs a clear requested after a save, so a sign-out cannot be overtaken', async () => {
@@ -131,16 +161,23 @@ describe('mutations apply in request order', () => {
     await settle();
 
     // The delete has not run: it is queued behind the write that is still
-    // holding the Keychain. Nothing has been published to the mirror either.
+    // holding the Keychain. Nothing has been published either: a read started
+    // now waits for both queued mutations instead of being handed a secret.
     expect(order).toEqual(['set']);
-    expect(vault.peekCredential()).toBeNull();
+    const probing = vault.loadCredential();
+    let probeSettled = false;
+    void probing.then(() => {
+      probeSettled = true;
+    });
+    await settle();
+    expect(probeSettled).toBe(false);
 
     write.resolve();
     await Promise.all([saving, clearing]);
 
     expect(order).toEqual(['set', 'delete']);
     expect(secure.__store.has(SECRET_STORAGE_KEY)).toBe(false);
-    expect(vault.peekCredential()).toBeNull();
+    expect(await probing).toBeNull();
     expect(await vault.loadCredential()).toBeNull();
   });
 
@@ -162,7 +199,7 @@ describe('mutations apply in request order', () => {
     // Without the queue B is written first, A lands after, and the app is left
     // authenticated as A while the store describes B.
     expect(secure.__store.get(SECRET_STORAGE_KEY)).toBe(KEY_B);
-    expect(vault.peekCredential()).toBe(KEY_B);
+    expect(await vault.loadCredential()).toBe(KEY_B);
     expect(vault.loadProfile()).resolves.toMatchObject({ userId: 'user-b' });
   });
 });
@@ -178,7 +215,6 @@ describe('a wipe that reported success cannot be undone by a read in flight', ()
 
     const loading = vault.loadCredential();
     await vault.clearCredential();
-    expect(vault.peekCredential()).toBeNull();
 
     // The read hands back the value it had already seen. Publishing it here is
     // exactly the bug: the wipe said success, and the app keeps authenticating
@@ -186,7 +222,7 @@ describe('a wipe that reported success cannot be undone by a read in flight', ()
     read.resolve(KEY_A);
 
     expect(await loading).toBeNull();
-    expect(vault.peekCredential()).toBeNull();
+    expect(await vault.loadCredential()).toBeNull();
     expect(secure.__store.has(SECRET_STORAGE_KEY)).toBe(false);
   });
 
@@ -220,7 +256,7 @@ describe('a wipe that reported success cannot be undone by a read in flight', ()
     // request built from this answer must be built on the current credential,
     // not on the one the read happened to observe.
     expect(await loading).toBe(KEY_B);
-    expect(vault.peekCredential()).toBe(KEY_B);
+    expect(await vault.loadCredential()).toBe(KEY_B);
   });
 });
 
@@ -228,7 +264,7 @@ describe('read-your-writes while a mutation is still pending', () => {
   it('a read during a slow save waits and returns the NEW secret, never the old mirror', async () => {
     const { vault, secure } = freshVault();
     await vault.saveCredential(KEY_A, PROFILE_A);
-    expect(vault.peekCredential()).toBe(KEY_A);
+    expect(await vault.loadCredential()).toBe(KEY_A);
 
     const write = defer<void>();
     secure.setItemAsync.mockImplementationOnce(async (key: string, value: string) => {
@@ -247,12 +283,11 @@ describe('read-your-writes while a mutation is still pending', () => {
     });
     await settle();
     expect(settled).toBe(false);
-    expect(vault.peekCredential()).toBe(KEY_A);
 
     write.resolve();
     await saving;
     expect(await loading).toBe(KEY_B);
-    expect(vault.peekCredential()).toBe(KEY_B);
+    expect(await vault.loadCredential()).toBe(KEY_B);
   });
 
   it('a read during a disconnect queued behind a slow save returns null, not the old secret', async () => {
@@ -274,7 +309,7 @@ describe('read-your-writes while a mutation is still pending', () => {
     write.resolve();
     await Promise.all([saving, clearing]);
     expect(await loading).toBeNull();
-    expect(vault.peekCredential()).toBeNull();
+    expect(await vault.loadCredential()).toBeNull();
     expect(secure.__store.has(SECRET_STORAGE_KEY)).toBe(false);
   });
 
@@ -323,6 +358,54 @@ describe('stored profile validation', () => {
     expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
   });
 
+  it('drops and clears a legacy blank label instead of rendering it', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(PROFILE_STORAGE_KEY, JSON.stringify({ label: '', tier: 'regular' }));
+
+    expect(await vault.loadProfile()).toBeNull();
+    expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+  });
+
+  it('drops a label that is blank after stripping invisibles', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: ' \u0000\u202E ', tier: 'management' })
+    );
+
+    expect(await vault.loadProfile()).toBeNull();
+    expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+  });
+
+  it('strips controls/bidi from the stored label and trims it', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: '  ab\u202Ecd\u200F  ', tier: 'regular', userId: 'u' })
+    );
+
+    expect(await vault.loadProfile()).toMatchObject({ label: 'abcd', tier: 'regular' });
+  });
+
+  it('caps the stored label at 256 code points', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: '😀'.repeat(300), tier: 'regular' })
+    );
+
+    const profile = await vault.loadProfile();
+    expect([...(profile?.label ?? '')]).toHaveLength(256);
+  });
+
+  it('sanitises the label on persist, so storage never holds the raw value', async () => {
+    const { vault, storage } = freshVault();
+    await vault.persistProfile({ ...PROFILE_A, label: '  ab\u202Ecd  ' });
+
+    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe('abcd');
+    expect(await vault.loadProfile()).toMatchObject({ label: 'abcd' });
+  });
+
   it('keeps a valid profile and degrades malformed metadata to absent', async () => {
     const { vault, storage } = freshVault();
     storage.__store.set(
@@ -337,6 +420,90 @@ describe('stored profile validation', () => {
       verifiedAt: undefined,
     });
   });
+
+  it('drops a far-future verifiedAt but keeps the profile (clock skew)', async () => {
+    const { vault, storage } = freshVault();
+    // A clock set ahead at connect/backup, then corrected: this timestamp is
+    // an hour in the future. Kept, it would seed `lastVerifiedAt` in the
+    // future, pin the foreground recency guard "fresh" for the whole skew
+    // (negative delta), and never be re-persisted over. Degrading it to
+    // absent keeps label/tier and lets the next probe write an honest time.
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({
+        label: 'l',
+        tier: 'regular',
+        userId: 'u',
+        verifiedAt: Date.now() + 3_600_000,
+      })
+    );
+
+    expect(await vault.loadProfile()).toEqual({
+      label: 'l',
+      tier: 'regular',
+      userId: 'u',
+      verifiedAt: undefined,
+    });
+  });
+
+  it('drops a negative verifiedAt but keeps the profile', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: 'l', tier: 'regular', userId: 'u', verifiedAt: -60_000 })
+    );
+
+    expect(await vault.loadProfile()).toEqual({
+      label: 'l',
+      tier: 'regular',
+      userId: 'u',
+      verifiedAt: undefined,
+    });
+  });
+
+  it('drops a non-finite verifiedAt (NaN/Infinity round-trip as null)', async () => {
+    const { vault, storage } = freshVault();
+    // NaN/Infinity cannot survive JSON — `JSON.stringify` writes them as
+    // `null` — so the stored form of a non-finite value is `null` here, and
+    // a raw non-JSON token (`NaN`) fails the parse outright below.
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      '{"label":"l","tier":"regular","userId":"u","verifiedAt":null}'
+    );
+
+    expect(await vault.loadProfile()).toMatchObject({ label: 'l', verifiedAt: undefined });
+
+    const again = freshVault();
+    again.storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      '{"label":"l","tier":"regular","userId":"u","verifiedAt":NaN}'
+    );
+    expect(await again.vault.loadProfile()).toBeNull();
+    expect(again.storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+  });
+
+  it('keeps a verifiedAt within the small clock-skew allowance and in the past', async () => {
+    const { vault, storage } = freshVault();
+    const soon = Date.now() + 60_000;
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: 'l', tier: 'regular', userId: 'u', verifiedAt: soon })
+    );
+
+    expect(await vault.loadProfile()).toMatchObject({ verifiedAt: soon });
+  });
+
+  it('never persists a future/negative verifiedAt handed to save/persist', async () => {
+    const { vault, storage } = freshVault();
+    await vault.saveCredential(KEY_A, { ...PROFILE_A, verifiedAt: Date.now() + 3_600_000 });
+    expect(await vault.loadProfile()).toMatchObject({ verifiedAt: undefined });
+    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}')).not.toHaveProperty(
+      'verifiedAt'
+    );
+
+    await vault.persistProfile({ ...PROFILE_A, verifiedAt: -1 });
+    expect(await vault.loadProfile()).toMatchObject({ verifiedAt: undefined });
+  });
 });
 
 describe('persistProfile', () => {
@@ -349,7 +516,7 @@ describe('persistProfile', () => {
 
     expect(secure.setItemAsync.mock.calls.length).toBe(writesAfterSave);
     expect(await vault.loadProfile()).toMatchObject({ label: 'renamed', verifiedAt: 123 });
-    expect(vault.peekCredential()).toBe(KEY_A);
+    expect(await vault.loadCredential()).toBe(KEY_A);
   });
 
   it('a disconnect requested after persistProfile still removes the profile', async () => {
@@ -362,6 +529,41 @@ describe('persistProfile', () => {
 
     expect(await vault.loadProfile()).toBeNull();
     expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+  });
+});
+
+describe('post-wipe storage-write suppression', () => {
+  it('a suppressed persistProfile updates the mirror but never writes storage', async () => {
+    const { vault, storage, suppressWrites } = freshVault();
+    await vault.saveCredential(KEY_A, PROFILE_A);
+    const writesAfterSave = storage.setItem.mock.calls.length;
+
+    suppressWrites();
+    await vault.persistProfile({ ...PROFILE_A, label: 'renamed-after-wipe' });
+
+    // No queued write resurrects the profile key after a wipe sweep...
+    expect(storage.setItem).toHaveBeenCalledTimes(writesAfterSave);
+    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe(
+      PROFILE_A.label
+    );
+    // ...but the in-memory mirror still serves this session.
+    expect(await vault.loadProfile()).toMatchObject({ label: 'renamed-after-wipe' });
+  });
+});
+
+describe('credential supersession primitives re-exported from the vault', () => {
+  it('claims, reads and checks the shared token', () => {
+    const { vault } = freshVault();
+    const first = vault.claimCredentialSupersession();
+    expect(vault.currentCredentialSupersession()).toBe(first);
+    expect(vault.isCredentialSupersessionCurrent(first)).toBe(true);
+    expect(vault.credentialSuperseded(first)).toBe(false);
+
+    const second = vault.claimCredentialSupersession();
+    expect(second).toBeGreaterThan(first);
+    expect(vault.isCredentialSupersessionCurrent(first)).toBe(false);
+    expect(vault.credentialSuperseded(first)).toBe(true);
+    expect(vault.isCredentialSupersessionCurrent(second)).toBe(true);
   });
 });
 
@@ -391,7 +593,7 @@ describe('the web build holds the credential in memory only', () => {
     await vault.saveCredential(KEY_A, PROFILE_A);
 
     // The session can use the key…
-    expect(vault.peekCredential()).toBe(KEY_A);
+    expect(await vault.loadCredential()).toBe(KEY_A);
     // …and nothing was asked to keep it on disk. That is the whole reason
     // this check exists: web has no secure store, and the alternative on the
     // origin is a store any script on it could read.
@@ -412,5 +614,152 @@ describe('a transient keychain read failure is not "no credential"', () => {
   it('still resolves null for a genuine absence', async () => {
     const { vault } = freshVault();
     await expect(vault.loadCredential()).resolves.toBeNull();
+  });
+});
+
+describe('concurrent launch reads share one native call', () => {
+  it('primeVault + a hydrate read issue a single keychain and storage read', async () => {
+    const { vault, secure, storage } = freshVault();
+    secure.__store.set(SECRET_STORAGE_KEY, KEY_A);
+    storage.__store.set(PROFILE_STORAGE_KEY, JSON.stringify(PROFILE_A));
+
+    const secretRead = defer<string | null>();
+    const profileRead = defer<string | null>();
+    secure.getItemAsync.mockImplementationOnce(() => secretRead.promise);
+    storage.getItem.mockImplementationOnce(() => profileRead.promise);
+
+    // primeVault fires both reads at import time; hydrate's reads arrive
+    // before either has resolved, when the mirrors are still empty. Without
+    // sharing, each pair would pay two native round trips.
+    vault.primeVault();
+    const loading = vault.loadCredential();
+    const loadingProfile = vault.loadProfile();
+
+    expect(secure.getItemAsync).toHaveBeenCalledTimes(1);
+    expect(storage.getItem).toHaveBeenCalledTimes(1);
+
+    secretRead.resolve(KEY_A);
+    profileRead.resolve(JSON.stringify(PROFILE_A));
+
+    expect(await loading).toBe(KEY_A);
+    expect(await loadingProfile).toMatchObject({ userId: 'user-a' });
+    expect(secure.getItemAsync).toHaveBeenCalledTimes(1);
+    expect(storage.getItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears the shared read on settle so a later null result re-reads', async () => {
+    const { vault, secure } = freshVault();
+    const read = defer<string | null>();
+    secure.getItemAsync.mockImplementationOnce(() => read.promise);
+
+    const first = vault.loadCredential();
+    const joined = vault.loadCredential();
+    expect(secure.getItemAsync).toHaveBeenCalledTimes(1);
+
+    read.resolve(null);
+    expect(await first).toBeNull();
+    expect(await joined).toBeNull();
+
+    // `null` publishes nothing to the mirror, so the next read must go back
+    // to the keychain — the settled shared entry must not be rejoined.
+    expect(await vault.loadCredential()).toBeNull();
+    expect(secure.getItemAsync).toHaveBeenCalledTimes(2);
+  });
+
+  it('a caller joining a pre-wipe read cannot publish the wiped secret', async () => {
+    const { vault, secure } = freshVault();
+    secure.__store.set(SECRET_STORAGE_KEY, KEY_A);
+
+    const read = defer<string | null>();
+    secure.getItemAsync.mockImplementationOnce(() => read.promise);
+
+    const first = vault.loadCredential();
+    await vault.clearCredential();
+
+    // This caller joins the read that started *before* the wipe. Comparing
+    // against its own start generation would publish KEY_A over the wipe;
+    // comparing against the read's start generation makes it stale.
+    const joined = vault.loadCredential();
+    expect(secure.getItemAsync).toHaveBeenCalledTimes(1);
+
+    read.resolve(KEY_A);
+    expect(await first).toBeNull();
+    expect(await joined).toBeNull();
+    expect(await vault.loadCredential()).toBeNull();
+    expect(secure.__store.has(SECRET_STORAGE_KEY)).toBe(false);
+  });
+});
+
+describe('a hung native vault operation is deadline-bounded', () => {
+  const never = () => new Promise<never>(() => {});
+
+  it('a hung keychain read rejects VaultReadUnavailable instead of hanging hydrate', async () => {
+    jest.useFakeTimers();
+    try {
+      const { vault, secure } = freshVault();
+      secure.getItemAsync.mockImplementationOnce(() => never());
+
+      const loading = vault.loadCredential();
+      const assertion = expect(loading).rejects.toBeInstanceOf(vault.VaultReadUnavailable);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await assertion;
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a hung profile read resolves null instead of hanging launch', async () => {
+    jest.useFakeTimers();
+    try {
+      const { vault, storage } = freshVault();
+      storage.getItem.mockImplementationOnce(() => never());
+
+      const loading = vault.loadProfile();
+      await jest.advanceTimersByTimeAsync(5_000);
+      await expect(loading).resolves.toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a hung save rejects, does not commit the mirror, and the queue advances', async () => {
+    jest.useFakeTimers();
+    try {
+      const { vault, secure } = freshVault();
+      secure.setItemAsync.mockImplementationOnce(() => never());
+
+      const saving = vault.saveCredential(KEY_A, PROFILE_A);
+      const assertion = expect(saving).rejects.toThrow(/timed out/i);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await assertion;
+
+      jest.useRealTimers();
+      // The mirror was not committed on the unconfirmed write…
+      expect(await vault.loadCredential()).toBeNull();
+      // …and the serialised queue is not wedged behind the abandoned write.
+      await vault.saveCredential(KEY_B, PROFILE_B);
+      expect(await vault.loadCredential()).toBe(KEY_B);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a hung delete reports keychainCleared=false and the queue advances', async () => {
+    const { vault, secure } = freshVault();
+    await vault.saveCredential(KEY_A, PROFILE_A);
+
+    jest.useFakeTimers();
+    try {
+      secure.deleteItemAsync.mockImplementationOnce(() => never());
+      const clearing = vault.clearCredential();
+      await jest.advanceTimersByTimeAsync(5_000);
+      await expect(clearing).resolves.toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+
+    // A later mutation is not queued behind the abandoned delete forever.
+    await vault.saveCredential(KEY_B, PROFILE_B);
+    expect(await vault.loadCredential()).toBe(KEY_B);
   });
 });

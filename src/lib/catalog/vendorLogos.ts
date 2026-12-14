@@ -177,13 +177,67 @@ export interface ProviderIconRecord {
 /**
  * One spelling for a lab: lower-case, alphanumerics only, variant prefix
  * (`~`) dropped. `AionLabs`, `aion-labs` and `~aion-labs` all become `aionlabs`.
+ *
+ * The character class is Unicode-aware (`\p{L}`/`\p{N}` with the `u` flag),
+ * not ASCII `[a-z0-9]`: a provider whose display name is entirely non-ASCII
+ * (CJK, Arabic, Cyrillic, …) used to normalise to `''` on *both* the build
+ * and lookup side, so no spelling could ever resolve and the tile fell back
+ * to `'?'` initials. NFC first, so a composed `é` and a decomposed
+ * `e` + combining accent — the same name arriving from two sources — key
+ * identically instead of differing by a stripped combining mark.
  */
 export function normalizeVendor(name: string): string {
+  // Runtime defence: a numeric/object slug from a malformed provider record
+  // must normalise to no key, never throw `name.trim is not a function` in
+  // every VendorLogo that reads the map.
+  if (typeof name !== 'string') return '';
   return name
     .trim()
     .replace(/^~/, '')
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
+    .replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+/**
+ * The first grapheme cluster of a string: `Intl.Segmenter` where the runtime
+ * has it (a ZWJ emoji sequence or a combining sequence stays whole), falling
+ * back to the first code point, which is never a lone UTF-16 surrogate.
+ */
+function firstGrapheme(value: string): string {
+  if (!value) return '';
+  try {
+    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+    for (const part of segmenter.segment(value)) return part.segment;
+    return '';
+  } catch {
+    return Array.from(value)[0] ?? '';
+  }
+}
+
+/**
+ * Two-letter monogram for a vendor slug/name, for the initials tile.
+ *
+ * Mirrors `normalizeVendor`'s Unicode-aware alphabet: the label splits on
+ * every run of non-letter/non-number characters, so a fully non-ASCII name
+ * (`中文实验室`, an Arabic or Cyrillic provider name) yields its leading
+ * letters instead of splitting away to nothing. When no letter/number part
+ * exists at all (an emoji-led or punctuation-only label), the fallback is
+ * the first grapheme of the trimmed label — still a real initial, where
+ * `'?'` is reserved for a genuinely empty label.
+ */
+export function initialsForVendor(label: string): string {
+  // Same runtime defence as `normalizeVendor`: a non-string label is an
+  // empty one (`'?'` below), not a throw.
+  const clean = (typeof label === 'string' ? label : '').trim().replace(/^~/, '').normalize('NFC');
+  const initials = clean
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => firstGrapheme(part).toUpperCase())
+    .join('');
+  if (initials) return initials;
+  return firstGrapheme(clean).toUpperCase() || '?';
 }
 
 /** A favicon-service URL for a site, routed through openrouter.ai's proxy. */
@@ -197,7 +251,11 @@ function proxiedFavicon(siteUrl: string): string {
  * fetching it server-side would be a cleartext leg a network attacker could
  * use to substitute a lab mark. Literal IPs (dotted, integer and hex forms),
  * IPv6 literals, `localhost` and `.local`/`.internal` names are rejected so
- * the proxy can never be aimed at an internal address.
+ * the proxy can never be aimed at an internal address. The hostname must be
+ * a dotted FQDN: a single-label name (`instance-data`, `metadata`) is a
+ * resolver-relative name that can resolve link-locally, and the cloud
+ * metadata spellings (`metadata.google`, `instance-data.*`) are denied
+ * outright — they are dotted or not, they are never a lab's icon host.
  */
 function isPublicHttpsUrl(parsed: URL): boolean {
   if (parsed.protocol !== 'https:') return false;
@@ -208,17 +266,48 @@ function isPublicHttpsUrl(parsed: URL): boolean {
   if (host.includes(':') || host.startsWith('[')) return false;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
   if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/.test(host)) return false;
+  const labels = host.split('.');
+  if (labels.length < 2) return false;
+  if (labels[0] === 'metadata' && labels[1] === 'google') return false;
+  if ((labels[0] ?? '').startsWith('instance-data')) return false;
   return true;
 }
 
+/** How many nested `url=` layers a logo URL may carry and still validate. */
+const MAX_PROXY_NESTING = 3;
+
 /**
- * Validates (and favicon-size-normalises) the inner URL of an image-proxy URL
- * in place. Returns `false` when the nested target is not a public `https:`
- * URL, so a proxied `http://169.254.169.254/…` can never ride through inside
- * an otherwise-first-party proxy URL.
+ * Validates one layer of a logo URL, recursively, normalising the favicon
+ * size in place. Returns `false` when *any* layer is not a public `https:`
+ * URL (or an `https:` first-party URL), so the layer the proxy will actually
+ * fetch is always the layer that was checked.
+ *
+ * The recursion is the fix for the unwrap-one-layer hole: validation used to
+ * inspect a single inner URL and short-circuit any first-party inner, so a
+ * double-nested proxy (`image-proxy?url=<image-proxy?url=<http://169.…>>`)
+ * validated live, and a `faviconV2` URL's own `url=` parameter — the actual
+ * Google fetch target — was never inspected at all, only its size rewritten.
+ * Now every `url=` layer is followed (bounded by `MAX_PROXY_NESTING`):
+ * an `image-proxy` layer's inner target, and a `faviconV2` layer's inner
+ * target, must each validate in their own right. A layer failing — private,
+ * literal-IP, single-label/metadata host, plaintext, credentials, odd port,
+ * unparseable, or nested past the bound — rejects the whole URL.
  */
-function normalizeNestedProxyUrl(parsed: URL): boolean {
-  if (!parsed.pathname.includes('image-proxy')) return true;
+function validateIconUrlLayer(parsed: URL, depth: number): boolean {
+  if (depth > MAX_PROXY_NESTING) return false;
+  const isFirstParty = parsed.hostname === 'openrouter.ai';
+  if (isFirstParty) {
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port !== '' && parsed.port !== '443') return false;
+  } else if (!isPublicHttpsUrl(parsed)) {
+    return false;
+  }
+  const isFavicon = parsed.pathname.includes('faviconV2');
+  if (isFavicon && (isFirstParty || parsed.hostname === 't0.gstatic.com')) {
+    parsed.searchParams.set('size', '128');
+  }
+  if (!isFavicon && !parsed.pathname.includes('image-proxy')) return true;
   const innerRaw = parsed.searchParams.get('url');
   if (!innerRaw) return true;
   if (innerRaw.length > 2048) return false;
@@ -228,14 +317,7 @@ function normalizeNestedProxyUrl(parsed: URL): boolean {
   } catch {
     return false;
   }
-  const innerIsFirstParty = inner.hostname === 'openrouter.ai';
-  if (!isPublicHttpsUrl(inner) && !innerIsFirstParty) return false;
-  if (innerIsFirstParty && inner.protocol !== 'https:') return false;
-  if (innerIsFirstParty && (inner.username || inner.password)) return false;
-  if (innerIsFirstParty && inner.port !== '' && inner.port !== '443') return false;
-  if (inner.hostname === 't0.gstatic.com' && inner.pathname.includes('faviconV2')) {
-    inner.searchParams.set('size', '128');
-  }
+  if (!validateIconUrlLayer(inner, depth + 1)) return false;
   parsed.searchParams.set('url', inner.href);
   return true;
 }
@@ -248,26 +330,21 @@ function normalizeNestedProxyUrl(parsed: URL): boolean {
  * hostile provider record cannot hand the proxy an unbounded URL.
  */
 function candidatesForIconUrl(url: string): string[] {
-  if (typeof url !== 'string' || url.length > 2048) return [];
+  if (typeof url !== 'string') return [];
+  // Trimmed first, emptiness second: an all-whitespace `icon.url` used to
+  // parse as `new URL('', origin)` — the openrouter.ai homepage as a
+  // first-party "icon" — and burn a homepage-HTML load (and the initials
+  // fallback behind it) on a URL that never named an image.
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 2048) return [];
   let parsed: URL;
   try {
-    parsed = new URL(url.trim(), OPENROUTER_ORIGIN);
+    parsed = new URL(trimmed, OPENROUTER_ORIGIN);
   } catch {
     return [];
   }
-  const isFirstParty = parsed.hostname === 'openrouter.ai';
-  if (!isFirstParty && !isPublicHttpsUrl(parsed)) return [];
-  if (isFirstParty && parsed.protocol !== 'https:') return [];
-  if (isFirstParty && (parsed.username || parsed.password)) return [];
-  if (isFirstParty && parsed.port !== '' && parsed.port !== '443') return [];
-  if (!normalizeNestedProxyUrl(parsed)) return [];
-  if (isFirstParty) {
-    if (parsed.pathname.includes('faviconV2')) parsed.searchParams.set('size', '128');
-    return [parsed.href];
-  }
-  if (parsed.hostname === 't0.gstatic.com' && parsed.pathname.includes('faviconV2')) {
-    parsed.searchParams.set('size', '128');
-  }
+  if (!validateIconUrlLayer(parsed, 0)) return [];
+  if (parsed.hostname === 'openrouter.ai') return [parsed.href];
   return [`${IMAGE_PROXY}${encodeURIComponent(parsed.href)}`];
 }
 
@@ -301,19 +378,25 @@ export function buildProviderIconMap(providers: readonly ProviderIconRecord[]): 
   if (providers === cachedProviders && cachedIconMap !== null) return cachedIconMap;
   const map: Record<string, string> = Object.create(null) as Record<string, string>;
   const put = (spelling: string | null | undefined, url: string, overwrite = false) => {
-    if (!spelling) return;
+    // A numeric/object slug, display name or name skips its row instead of
+    // throwing inside `normalizeVendor` — one malformed provider record
+    // must not blank every logo on screen.
+    if (typeof spelling !== 'string' || !spelling) return;
     const key = normalizeVendor(spelling);
     if (key && (overwrite || !Object.hasOwn(map, key))) map[key] = url;
   };
+  // Whitespace-only icon URLs are rejected here as well as in
+  // `candidatesForIconUrl`: a truthy `' '` used to be recorded as a provider's
+  // icon and only fail later, after the homepage-as-image load.
   for (const provider of providers) {
     const url = provider.icon?.url;
-    if (typeof url === 'string' && url) put(provider.slug, url);
+    if (typeof url === 'string' && url.trim()) put(provider.slug, url.trim());
   }
   for (const provider of providers) {
     const url = provider.icon?.url;
-    if (typeof url !== 'string' || !url) continue;
-    put(provider.displayName, url);
-    put(provider.name, url);
+    if (typeof url !== 'string' || !url.trim()) continue;
+    put(provider.displayName, url.trim());
+    put(provider.name, url.trim());
   }
   cachedProviders = providers;
   cachedIconMap = map;

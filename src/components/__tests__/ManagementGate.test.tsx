@@ -5,9 +5,11 @@
  * an external page on openrouter.ai and `paste` is this app's key entry, and
  * the gate shipped for a while with the *second* handler on three screens
  * doing the *first* action's job — a copy-paste that reads as correct in the
- * source. These assertions are what stop that from coming back, and they are
- * on the wired component rather than on `GatedState`, because `GatedState`
- * itself only knows that it was handed two callbacks.
+ * source. These assertions are what stop that from coming back, and they pin
+ * the wired gate itself — it is the only implementation of this surface now
+ * (there is no separate unwired gate primitive underneath it whose two
+ * callbacks could be asserted instead), so a swapped handler fails here
+ * directly.
  *
  * The composition assertions pin the `NoKeyState` re-implementation: the
  * gate is the shared left-aligned bordered card (capability title as the one
@@ -18,12 +20,12 @@
  * one docs link and one Create/Paste row.
  */
 
-import { fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, Linking, StyleSheet } from 'react-native';
+import { Dimensions, Linking, Platform, StyleSheet } from 'react-native';
 
 import { areManagementGatePropsEqual, ManagementGate } from '@/components/ManagementGate';
-import { TypeScale } from '@/theme/tokens';
+import { TypeScale, themes } from '@/theme/tokens';
 import {
   MANAGEMENT_KEYS_DOCS_URL,
   MANAGEMENT_KEYS_URL,
@@ -31,6 +33,39 @@ import {
   MANAGEMENT_REQUIRED_STATE,
 } from '@/lib/api/capabilities';
 import { renderScreen, routerMock } from '@/testing/screen';
+
+// The shared expo-router stub in `jest.setup.ts` predates the gate's
+// `useFocusEffect` reset (it stubs only the hooks screens used when it was
+// written), so this suite — the one that renders the gate and pins the
+// Paste guard — carries its own stub with the focus effect added: run the
+// callback on mount, as a focused screen would, and on each new callback
+// identity. The spillover to `jest.setup.ts` (adding the same export
+// there) is recorded with this fix; until it lands, every other suite
+// rendering the gate needs it too.
+jest.mock('expo-router', () => {
+  const ReactForMock = require('react') as typeof import('react');
+  const { getSearchParams } =
+    require('../../testing/routerParams') as typeof import('../../testing/routerParams');
+  const router = {
+    push: jest.fn(),
+    back: jest.fn(),
+    replace: jest.fn(),
+    dismiss: jest.fn(),
+    canGoBack: jest.fn(() => true),
+  };
+  return {
+    router,
+    useRouter: () => router,
+    useLocalSearchParams: () => getSearchParams(),
+    useIsFocused: () => true,
+    useFocusEffect: (effect: () => void | (() => void)) => {
+      ReactForMock.useEffect(() => effect(), [effect]);
+    },
+    Link: ({ children }: { children: unknown }) =>
+      ReactForMock.createElement(ReactForMock.Fragment, null, children as React.ReactNode),
+    Stack: { Screen: () => null },
+  };
+});
 
 describe('ManagementGate', () => {
   it('opens OpenRouter’s Management-key page for "Create a management key"', async () => {
@@ -233,6 +268,160 @@ describe('ManagementGate', () => {
     expect(openURL).toHaveBeenCalledWith(MANAGEMENT_KEYS_DOCS_URL);
     expect(routerMock.push).not.toHaveBeenCalled();
     openURL.mockRestore();
+  });
+
+  it('carries the external glyph on Create, tinted with the primary label ink', async () => {
+    const result = await renderScreen(<ManagementGate capability="analytics.query" />, {
+      tier: 'regular',
+    });
+
+    // Sighted parity for the accessibility hint: Create leaves for
+    // openrouter.ai while Paste stays in-app, so Create carries the
+    // external glyph. On the accent fill it must take the label's
+    // `onAccent` ink, not the default secondary tone.
+    const tints: unknown[] = [];
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const props = (node as { props?: Record<string, unknown> }).props;
+      if (props && 'tintColor' in props) tints.push(props.tintColor);
+      const children = (node as { children?: unknown[] }).children;
+      if (Array.isArray(children)) children.forEach(walk);
+    };
+    walk(result.root);
+    expect(
+      tints.some((t) => t === themes.dark.colors.onAccent || t === themes.light.colors.onAccent)
+    ).toBe(true);
+  });
+
+  it('leads the secondary slot with the failure Notice, above the docs link', async () => {
+    const openURL = jest.spyOn(Linking, 'openURL').mockRejectedValue(new Error('no handler'));
+    try {
+      const result = await renderScreen(<ManagementGate capability="analytics.query" />, {
+        tier: 'regular',
+      });
+
+      await fireEvent.press(
+        screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey)
+      );
+      await waitFor(() => expect(screen.getByText("Couldn't open your browser")).toBeTruthy());
+
+      // Document order: the Notice sits directly under the primary pair
+      // (after Paste) and before the docs link, so a failed Create tap
+      // explains itself beside the buttons instead of ~120pt below them,
+      // past the second button and the link, on a stacked phone.
+      const texts: string[] = [];
+      const walk = (node: unknown): void => {
+        if (!node || typeof node !== 'object') return;
+        const children = (node as { children?: unknown[] }).children;
+        if (!Array.isArray(children)) return;
+        for (const child of children) {
+          if (typeof child === 'string') texts.push(child);
+          else walk(child);
+        }
+      };
+      walk(result.root);
+      const pasteAt = texts.indexOf(MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey);
+      const noticeAt = texts.indexOf("Couldn't open your browser");
+      const docsAt = texts.indexOf('How Management keys work');
+      expect(pasteAt).toBeGreaterThan(-1);
+      expect(noticeAt).toBeGreaterThan(pasteAt);
+      expect(docsAt).toBeGreaterThan(noticeAt);
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('fires one browser open for taps while an external open is in flight, then re-arms', async () => {
+    let resolveOpen: (opened: boolean) => void = () => undefined;
+    const openURL = jest.spyOn(Linking, 'openURL').mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveOpen = resolve;
+        })
+    );
+    try {
+      await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
+      const create = screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey);
+
+      // Double-tap Create, then tap the docs link, all before the first
+      // open settles: one `openURL` — the pending guard drops the rest
+      // instead of stacking browser intents/choosers (Android) or racing
+      // a slow failure over a later success.
+      await fireEvent.press(create);
+      await fireEvent.press(create);
+      await fireEvent.press(screen.getByText('How Management keys work'));
+      expect(openURL).toHaveBeenCalledTimes(1);
+      expect(openURL).toHaveBeenCalledWith(MANAGEMENT_KEYS_URL);
+
+      // Once the open settles the guard re-arms: a fresh tap opens again.
+      await act(async () => {
+        resolveOpen(true);
+      });
+      await fireEvent.press(create);
+      expect(openURL).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        resolveOpen(true);
+      });
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('decides stack-vs-row from the capped effective width, the platform threshold, and measured layout', async () => {
+    const spyOnWindow = (width: number, fontScale: number) =>
+      jest
+        .spyOn(Dimensions, 'get')
+        .mockImplementation(() => ({ width, height: 800, scale: 2, fontScale }) as never);
+    const actionsStyle = () =>
+      StyleSheet.flatten(
+        screen.getByTestId('management-gate-primary-actions').props.style as never
+      ) as unknown as Record<string, unknown>;
+    const fireLayout = async (width: number) => {
+      await fireEvent(screen.getByTestId('management-gate-primary-actions'), 'layout', {
+        nativeEvent: { layout: { width, height: 36, x: 0, y: 0 } },
+      });
+    };
+
+    // Web renders the pair at `md`, whose labels need ~484pt at 1.0x: a
+    // 500px window (436pt inner) stacks even though the old native-`sm`
+    // 366pt calibration chose the row and orphaned "Paste…". A 768px
+    // window's capped inner width (576pt) still holds the web pair.
+    const platform = Platform as unknown as { OS: string };
+    const originalOS = platform.OS;
+    let spy = spyOnWindow(500, 1);
+    platform.OS = 'web';
+    try {
+      await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
+      expect(actionsStyle().flexDirection).toBe('column');
+
+      spy.mockRestore();
+      spy = spyOnWindow(768, 1);
+      await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
+      expect(actionsStyle().flexDirection).toBe('row');
+    } finally {
+      platform.OS = originalOS;
+      spy.mockRestore();
+    }
+
+    // Capped column: a 1024pt window at 2.0x type credits the pair only
+    // with the 576pt inner width the 640pt cap leaves, which cannot hold
+    // the pair at that scale — stacked, where raw window width chose row.
+    spy = spyOnWindow(1024, 2);
+    await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
+    expect(actionsStyle().flexDirection).toBe('column');
+    spy.mockRestore();
+
+    // Measured layout overrides the window fallback: a wide window whose
+    // card actually lands narrow (deeper nesting) stacks, and a measured
+    // width that holds the pair rows again.
+    spy = spyOnWindow(768, 1);
+    await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
+    expect(actionsStyle().flexDirection).toBe('row');
+    await fireLayout(320);
+    expect(actionsStyle().flexDirection).toBe('column');
+    await fireLayout(700);
+    expect(actionsStyle().flexDirection).toBe('row');
+    spy.mockRestore();
   });
 });
 

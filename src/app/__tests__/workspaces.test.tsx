@@ -26,7 +26,8 @@
  *     when there is no cap to remove.
  *   - When the server-reported total runs past the page held, a shortfall
  *     notice says so and the counts are labelled "of those shown"; a null
- *     total asserts nothing.
+ *     total is unproven, so the counts are labelled "loaded" and Load more
+ *     stays offered as the discovery path.
  *   - a field that cannot be parsed as an amount must say so, because the Save
  *     button beside it is disabled and a disabled button explains nothing.
  *   - a failed removal must not be rendered above the *next* interval's editor;
@@ -443,10 +444,10 @@ describe('a zero cap reported by the server', () => {
     givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, limit_usd: 0 }] });
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result);
-    // Every uncapped interval reads "No limit", so this asserts on the count
-    // rather than a single match — and on the *absence* of a zero-dollar cap,
-    // which is the specific misreading being defended.
-    await waitFor(() => expect(result.getAllByText('No limit')).toHaveLength(3));
+    // Every uncapped interval reads "No spend cap", so this asserts on the
+    // count rather than a single match — and on the *absence* of a
+    // zero-dollar cap, which is the specific misreading being defended.
+    await waitFor(() => expect(result.getAllByText('No spend cap')).toHaveLength(3));
     expect(result.queryByText('$0.00')).toBeNull();
   });
 });
@@ -514,16 +515,22 @@ describe('a paged workspace list', () => {
     expect(result.getAllByText(/of those shown/).length).toBeGreaterThan(0);
   });
 
-  it('asserts no total when the route reports none', async () => {
+  it('asserts no total when the route reports none, qualifying counts to those loaded', async () => {
     givenApi({
       fetchWorkspaces: { data: [WORKSPACE], totalCount: null },
       fetchWorkspaceBudgets: [],
     });
     const result = await renderScreen(<WorkspacesScreen />);
 
-    await waitFor(() => expect(result.getByText('1 workspace')).toBeTruthy());
+    // The total is unknown/unproven, so the summary is qualified to those
+    // loaded — never a bare count asserting a complete roster.
+    await waitFor(() => expect(result.getByText('1 workspace loaded')).toBeTruthy());
     expect(result.queryByText(/Showing 1 of/)).toBeNull();
     expect(result.queryByText(/of those shown/)).toBeNull();
+    // The header names the discovery path, and the footer exposes it while
+    // the held page is non-empty.
+    expect(result.getByText(/Tap Load more workspaces below/)).toBeTruthy();
+    expect(result.getByText('Load more workspaces')).toBeTruthy();
   });
 });
 
@@ -619,9 +626,10 @@ describe('an unknown future reset cadence', () => {
     await expandCard(result);
 
     await waitFor(() => expect(result.getByText('Yearly')).toBeTruthy());
-    // Every uncapped interval (the three known plus yearly) reads "No limit"
-    // with no Open chip, and yearly does not count toward the header.
-    expect(result.getAllByText('No limit')).toHaveLength(4);
+    // Every uncapped interval (the three known plus yearly) reads
+    // "No spend cap" with no Open chip, and yearly does not count toward
+    // the header.
+    expect(result.getAllByText('No spend cap')).toHaveLength(4);
     expect(result.queryByText('Open')).toBeNull();
     expect(result.getByText('No caps')).toBeTruthy();
   });
@@ -1154,9 +1162,10 @@ describe('credential checking states (#11)', () => {
   it('shows a retryable error for a settled checking failure, and the skeleton while checking without one', async () => {
     const result = await renderScreen(<WorkspacesScreen />, { tier: null });
 
-    // Settled `checking` + retained error: `useCredentialPending` is false
-    // here, so a pending-gated error branch is dead — this must render the
-    // retryable error, never a perpetual skeleton or the no-account copy.
+    // Settled `checking` + retained error: the selector includes this as
+    // pending, so the raw checking+error branch must run before the
+    // pending/status skeleton branch — this must render the retryable
+    // error, never a perpetual skeleton or the no-account copy.
     const failure = new ApiError({ kind: 'offline', message: 'You are offline.' });
     await act(async () => {
       useCredentialStore.setState({
@@ -1250,5 +1259,329 @@ describe('load-more credential and wipe guards (#14)', () => {
       await new Promise((r) => setTimeout(r, 0));
     });
     expect(result.queryByText('Staging')).toBeNull();
+  });
+});
+
+describe('round-6 pinned branches (credential invalid, logging/BYOK matrix)', () => {
+  it('shows the rejected-key headline for an invalid credential', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'invalid',
+        profile: null,
+        hydrated: true,
+        error: null,
+      });
+    });
+    await waitFor(() => expect(result.getByText('That key was rejected')).toBeTruthy());
+    expect(result.getByText(/did not accept the stored key/)).toBeTruthy();
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
+  });
+
+  it('states that logging off stores no text', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, is_observability_io_logging_enabled: false }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(result.getByText(/Prompt and completion text is not stored/)).toBeTruthy()
+    );
+  });
+
+  it('states that unreported logging may or may not store text', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, is_observability_io_logging_enabled: null }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(result.getByText(/did not report the logging setting/)).toBeTruthy()
+    );
+  });
+
+  it('does not claim universal storage when the sample rate is unreported', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, io_logging_sampling_rate: null }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(
+        result.getByText(/did not report a sample rate, so some or all requests may be stored/)
+      ).toBeTruthy()
+    );
+    expect(result.queryByText(/stores the prompt and completion text of requests made/)).toBeNull();
+  });
+
+  it.each([
+    [0.5, '50.0%'],
+    [50, '50.0%'],
+  ])('reads a %s sample rate on either wire scale as %s stored', async (rate, label) => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, io_logging_sampling_rate: rate }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText(/text of 50\.0% of requests/)).toBeTruthy());
+    expect(result.getByText(label)).toBeTruthy();
+  });
+
+  it('clamps an impossible >100% sample rate and flags the anomaly', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, io_logging_sampling_rate: 150 }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getAllByText(/outside 0–100%/).length).toBeGreaterThan(0));
+    expect(result.getByText('100.0%')).toBeTruthy();
+    expect(result.queryByText(/150/)).toBeNull();
+  });
+
+  it('qualifies the BYOK-unknown flag body and editor hint/intro', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, include_byok_in_budgets: null }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(result.getByText(/may or may not cover your own provider key traffic/)).toBeTruthy()
+    );
+    const row = await waitFor(() => result.getByTestId('budget-monthly'));
+    await fireEvent.press(row);
+    await waitFor(() => expect(result.getByTestId('budget-input-monthly')).toBeTruthy());
+    expect(result.getByText(/if your own provider keys count against this cap/)).toBeTruthy();
+    expect(result.getByText(/may not cover them/)).toBeTruthy();
+  });
+
+  it('qualifies the editor hint when BYOK spend is not counted', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, include_byok_in_budgets: false }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await openEditor('Monthly');
+    expect(
+      result.getByText(
+        'What Production can spend per month before OpenRouter starts refusing requests that do not use your own provider keys'
+      )
+    ).toBeTruthy();
+  });
+});
+
+describe('round-6 editor seeding and dirty state', () => {
+  it('seeds an exponent-form cap as plain decimal text with no phantom error', async () => {
+    givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, limit_usd: 1e21 }] });
+    const result = await openEditor('Monthly');
+    expect(result.getByTestId('budget-input-monthly').props.value).toBe('1000000000000000000000');
+    expect(result.queryByText(/That is not an amount/)).toBeNull();
+  });
+
+  it('seeds a negative cap visibly without an error, keeping Remove cap', async () => {
+    givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, limit_usd: -500 }] });
+    const result = await openEditor('Monthly');
+    expect(result.getByTestId('budget-input-monthly').props.value).toBe('-500');
+    expect(result.queryByText(/That is not an amount/)).toBeNull();
+    expect(result.getByTestId('budget-request-clear-monthly')).toBeTruthy();
+  });
+
+  it('does not ask to discard when the retype is numerically the seeded cap', async () => {
+    givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP }] });
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, '500.0');
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
+    expect(result.queryByText(/Discard changes\?/)).toBeNull();
+  });
+
+  it('puts the discard focus target on a header-role heading carrying the body', async () => {
+    givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP }] });
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.type(field, '250');
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    const heading = await waitFor(() =>
+      result.getByLabelText(
+        'Discard changes? The amount you typed has not been saved. Closing now throws it away and leaves the monthly cap exactly as it was.'
+      )
+    );
+    expect(heading.props.accessibilityRole).toBe('header');
+  });
+});
+
+describe('round-6 list integrity', () => {
+  it('does not assert zero workspaces when the first load fails', async () => {
+    givenApiFailure(
+      'fetchWorkspaces',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Workspaces not loaded yet')).toBeTruthy());
+    expect(result.queryByText('0 workspaces')).toBeNull();
+  });
+
+  it('dedupes duplicate ids within page 1 keep-first', async () => {
+    givenApi({
+      fetchWorkspaces: { data: [WORKSPACE, WORKSPACE], totalCount: 2 },
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getAllByTestId('workspace-expand-w1')).toHaveLength(1));
+  });
+
+  it('groups a Default row into one accessible stop carrying its subtitle', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, default_text_model: 'openai/gpt-5' }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(
+        result.getByLabelText(
+          'Default text model, The model a request gets when it does not name one itself., openai/gpt-5'
+        )
+      ).toBeTruthy()
+    );
+  });
+
+  it('restores loaded pages when a pull-refresh refetch fails', async () => {
+    const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params && typeof params === 'object' && 'offset' in params && params.offset === 1
+          ? { data: [second], totalCount: 2 }
+          : { data: [WORKSPACE], totalCount: 2 }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockRejectedValue(
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      list.props.refreshControl.props.onRefresh();
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    // Page 1 never advanced, so the loaded second page is restored.
+    expect(result.getByText('Staging')).toBeTruthy();
+  });
+
+  it('names the BYOK-excluded count with a noun at one workspace', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, include_byok_in_budgets: false }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() =>
+      expect(
+        result.getByText(/1 workspace not counting your own provider keys toward its budgets/)
+      ).toBeTruthy()
+    );
+  });
+
+  it('does not claim a set cap for a zero-limit lifetime or unknown cadence', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [
+        { ...MONTHLY_CAP, reset_interval: null, limit_usd: 0 },
+        { ...MONTHLY_CAP, id: 'b2', reset_interval: 'yearly', limit_usd: 0 },
+      ],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText(/no amount is reported here/)).toBeTruthy());
+    expect(result.getByText(/No cap was reported at this interval/)).toBeTruthy();
+  });
+});
+
+/* ------------- spillover: blank names, unknown totals, load-more announce (#3/#9) -- */
+
+describe('a blank workspace name (spillover #2)', () => {
+  it('falls back to the slug in the card header and the budget editor copy', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, name: '   ' }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    // The card title is the slug, never a blank line.
+    await waitFor(() => expect(result.getByText('production')).toBeTruthy());
+
+    const row = await waitFor(() => result.getByTestId('budget-monthly'));
+    await fireEvent.press(row);
+    await waitFor(() => expect(result.getByTestId('budget-input-monthly')).toBeTruthy());
+    // The editor copy names the workspace by the same fallback.
+    expect(result.getByText(/The most production can spend/)).toBeTruthy();
+  });
+
+  it('falls back to the id when both name and slug are blank', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, name: '', slug: null }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    // Title and slug line both show the id rather than rendering blank.
+    await waitFor(() => expect(result.getAllByText('w1').length).toBeGreaterThan(0));
+  });
+});
+
+describe('load-more announcement (spillover #9)', () => {
+  it('announces Showing N of M when the total is known', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+      (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+        async (params: { offset?: number }) =>
+          params?.offset === 1
+            ? { data: [second], totalCount: 2 }
+            : { data: [WORKSPACE], totalCount: 2 }
+      );
+      const result = await renderScreen(<WorkspacesScreen />);
+      await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+      await fireEvent.press(result.getByText('Load more workspaces'));
+      await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('Showing 2 of 2 workspaces'));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces N workspaces shown when no total is reported', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+      (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+        async (params: { offset?: number }) =>
+          params?.offset === 1
+            ? { data: [second], totalCount: null }
+            : { data: [WORKSPACE], totalCount: null }
+      );
+      const result = await renderScreen(<WorkspacesScreen />);
+      // Footer discovery exists even though the route reported no total.
+      await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+      await fireEvent.press(result.getByText('Load more workspaces'));
+      await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('2 workspaces shown'));
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

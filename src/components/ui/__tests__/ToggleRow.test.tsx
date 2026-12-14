@@ -98,6 +98,20 @@ describe('ToggleRow', () => {
     expect(style.minHeight).toBe(44);
   });
 
+  it('clips the inset pressed fill to rounded corners; a non-inset row stays square', async () => {
+    await renderInTheme(
+      <>
+        <ToggleRow label="Plain" value={false} onToggle={jest.fn()} testID="plain-toggle" />
+        <ToggleRow label="Inset" inset value={false} onToggle={jest.fn()} testID="inset-toggle" />
+      </>
+    );
+    const eitherRadius = [themes.light.radius.md, themes.dark.radius.md];
+    const insetStyle = flatten(screen.getByTestId('inset-toggle'));
+    expect(eitherRadius).toContain(insetStyle.borderRadius);
+    const plainStyle = flatten(screen.getByTestId('plain-toggle'));
+    expect(plainStyle.borderRadius).toBeUndefined();
+  });
+
   it('toggles with a selection haptic fired inside the primitive', async () => {
     const onToggle = jest.fn();
     await renderInTheme(

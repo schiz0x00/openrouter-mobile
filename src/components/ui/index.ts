@@ -36,7 +36,6 @@ export {
   InlineLink,
   EmptyState,
   ErrorState,
-  GatedState,
   NoKeyState,
   NO_KEY_HEADLINES,
   Disclosure,

@@ -26,6 +26,7 @@
 
 import {
   compactNumber,
+  decimalSeed,
   formatCap,
   formatDuration,
   formatDurationAxis,
@@ -37,7 +38,6 @@ import {
   formatPercentValue,
   formatPricePer1M,
   formatRate,
-  formatThroughput,
   formatTickValue,
   formatTokens,
   parseAmountInput,
@@ -105,6 +105,18 @@ describe('formatMoney', () => {
     expect(formatMoney(1.5)).toBe('$1.50');
     expect(formatMoney(12.3456)).toBe('$12.35');
     expect(formatMoney(999.994)).toBe('$999.99');
+  });
+
+  it('promotes to 2 dp on the rounded magnitude at the $1 seam', () => {
+    // [0.99995, 1) at 4 dp is '$1.0000' beside the '$1.00' at exactly 1 —
+    // deciding the band on the unrounded value flipped precision across a
+    // seam where the displayed dollar does not change.
+    expect(formatMoney(0.99995)).toBe('$1.00');
+    expect(formatMoney(0.99999)).toBe('$1.00');
+    expect(formatMoney(-0.99995)).toBe('-$1.00');
+    expect(formatMoney(1)).toBe('$1.00');
+    // Just below the seam the 4 dp form still stands.
+    expect(formatMoney(0.99994)).toBe('$0.9999');
   });
 
   it('compacts on the rounded magnitude at the $1K seam', () => {
@@ -343,6 +355,18 @@ describe('formatPricePer1M', () => {
     expect(formatPricePer1M(1250)).toBe('$1,250');
   });
 
+  it('names a huge finite price exponentially instead of expanding every digit', () => {
+    // The finite-only price field admits 1e308, which grouped formatting
+    // expanded to a 309-digit integer in a narrow fact slot — while the
+    // prompt/completion prices of the same magnitude declined to
+    // "Not priced" via their Infinity guard.
+    expect(formatPricePer1M(1e308)).toBe('$1e+308');
+    expect(formatPricePer1M(-1e308)).toBe('-$1e+308');
+    expect(formatPricePer1M(1e21)).toBe('$1e+21');
+    // Below the seam the grouped form stands.
+    expect(formatPricePer1M(1250)).toBe('$1,250');
+  });
+
   it('renders a dash for absent or non-finite prices, never NaN', () => {
     expect(formatPricePer1M(null)).toBe('—');
     expect(formatPricePer1M(undefined)).toBe('—');
@@ -444,6 +468,17 @@ describe('formatTokens', () => {
     expect(formatTokens(1234.6, false)).toBe('1,235');
   });
 
+  it('compacts on the rounded magnitude at the 1,000 seam', () => {
+    // 999.6 rounds to the integer 1,000, so it takes the compact form
+    // beside 1000 ('1K') — deciding on the raw value rendered '1,000'
+    // exact against '1K' compact for the same displayed quantity.
+    expect(formatTokens(999.6)).toBe('1K');
+    expect(formatTokens(1000)).toBe('1K');
+    expect(formatTokens(-999.6)).toBe('-1K');
+    // Just below the seam it stays exact.
+    expect(formatTokens(999.4)).toBe('999');
+  });
+
   it('rounds fractional token counts below the compact threshold', () => {
     expect(formatTokens(123.6)).toBe('124');
     expect(formatTokens(Number.NaN)).toBe('—');
@@ -519,6 +554,18 @@ describe('formatPercent', () => {
     expect(formatPercent(9.99)).toBe('999%');
   });
 
+  it('promotes to 1 dp on the rounded magnitude at the 1% seam', () => {
+    // 0.996% at 2 dp is '1.00%' beside the '1.0%' at exactly 1% — deciding
+    // the 2 dp band on the unrounded value flipped precision where the
+    // displayed percent does not change.
+    expect(formatPercent(0.00996)).toBe('1.0%');
+    expect(formatPercent(0.009999)).toBe('1.0%');
+    expect(formatPercent(0.01)).toBe('1.0%');
+    expect(formatPercent(-0.00996)).toBe('-1.0%');
+    // Just below the seam the 2 dp form still stands.
+    expect(formatPercent(0.00994)).toBe('0.99%');
+  });
+
   it('renders 0 dp once the 1 dp value rounds up to 100%', () => {
     // 99.95% at 1 dp is "100.0%" beside the "100%" at exactly 100 — equal
     // magnitudes at different precisions. Decide on the rounded magnitude.
@@ -567,6 +614,16 @@ describe('formatDuration', () => {
     expect(formatDuration(840)).toBe('840 ms');
   });
 
+  it('bounds a positive sub-half-millisecond latency instead of a false zero', () => {
+    // Rounding 0.4 ms to whole milliseconds printed '0 ms' — visible and
+    // a11y alike — for a positive measurement. The bound names it; exact
+    // zero stays '0 ms', and 0.5 ms rounds up to a real '1 ms'.
+    expect(formatDuration(0.4)).toBe('<1 ms');
+    expect(formatDuration(-0.4)).toBe('-<1 ms');
+    expect(formatDuration(0)).toBe('0 ms');
+    expect(formatDuration(0.5)).toBe('1 ms');
+  });
+
   it('renders seconds with precision that suits the magnitude', () => {
     expect(formatDuration(1500)).toBe('1.5 s');
     expect(formatDuration(42_000)).toBe('42 s');
@@ -600,30 +657,34 @@ describe('formatDuration', () => {
   });
 });
 
-describe('formatThroughput', () => {
-  it('refuses to divide by a non-positive window', () => {
-    expect(formatThroughput(10, 0)).toBe('—');
-    expect(formatThroughput(10, -1)).toBe('—');
+describe('decimalSeed', () => {
+  it('expands exponent forms into plain decimal text the amount parser accepts', () => {
+    // `String(1e21)` / `String(1e-7)` are exponent forms `parseAmountInput`
+    // refuses; seeding them verbatim opened a cap editor with Save silently
+    // disabled. The seed — and the placeholder built from it — must be the
+    // expanded digits.
+    expect(decimalSeed(1e21)).toBe('1000000000000000000000');
+    expect(decimalSeed(1e-7)).toBe('0.0000001');
+    expect(decimalSeed(1.5e-7)).toBe('0.00000015');
+    expect(parseAmountInput(decimalSeed(1e21))).toBe(1e21);
+    expect(parseAmountInput(decimalSeed(1e-7))).toBe(1e-7);
   });
 
-  it('renders a dash for a non-finite count, not a false <1/hr bound', () => {
-    // A NaN count used to fall through every band to `<1/hr` — a bound
-    // presented as a measurement.
-    expect(formatThroughput(Number.NaN, 60)).toBe('—');
-    expect(formatThroughput(Number.POSITIVE_INFINITY, 60)).toBe('—');
-    expect(formatThroughput(10, Number.NaN)).toBe('—');
-    // The division itself overflowing is unavailable too, not `Infinity/s`.
-    expect(formatThroughput(1e308, 1e-300)).toBe('—');
+  it('preserves the sign and leaves plain decimals untouched', () => {
+    expect(decimalSeed(-500)).toBe('-500');
+    expect(decimalSeed(-1e-7)).toBe('-0.0000001');
+    expect(decimalSeed(-1.5e3)).toBe('-1500');
+    expect(decimalSeed(500)).toBe('500');
+    expect(decimalSeed(12.5)).toBe('12.5');
+    expect(decimalSeed(0)).toBe('0');
   });
 
-  it('scales the unit to the rate', () => {
-    expect(formatThroughput(600, 60)).toBe('10/s');
-    expect(formatThroughput(300, 60)).toBe('5.0/s');
-    expect(formatThroughput(60, 60)).toBe('1.0/s');
-    expect(formatThroughput(30, 3600)).toBe('30/hr');
-    // A daily-average rate must never round to a false zero.
-    expect(formatThroughput(1, 86400)).toBe('<1/hr');
-    expect(formatThroughput(60, 86400)).toBe('2.5/hr');
+  it('returns a non-finite value verbatim rather than a false zero', () => {
+    // No decimal text exists for these; the parser rejects the literal
+    // visibly instead of the field seeding a confident `0`.
+    expect(decimalSeed(Number.NaN)).toBe('NaN');
+    expect(decimalSeed(Number.POSITIVE_INFINITY)).toBe('Infinity');
+    expect(parseAmountInput(decimalSeed(Number.NaN))).toBeNull();
   });
 });
 
@@ -652,15 +713,29 @@ describe('formatRate', () => {
     expect(formatRate(0, 'tok/s')).toBe('0.0 tok/s');
     expect(formatRate(null, 'tok/s')).toBe('—');
   });
+
+  it('drops the decimal on the rounded magnitude at the 10 tok/s seam', () => {
+    // 9.96 at 1 dp is '10.0 tok/s' beside the '10 tok/s' at exactly 10 —
+    // deciding precision on the unrounded value flipped it across the seam.
+    expect(formatRate(9.96, 'tok/s')).toBe('10 tok/s');
+    expect(formatRate(9.99, 'tok/s')).toBe('10 tok/s');
+    expect(formatRate(10, 'tok/s')).toBe('10 tok/s');
+    expect(formatRate(-9.96, 'tok/s')).toBe('-10 tok/s');
+    // Just below the seam the 1 dp form still stands.
+    expect(formatRate(9.94, 'tok/s')).toBe('9.9 tok/s');
+  });
 });
 
 describe('formatCap', () => {
   it('reads a zero cap as no cap, not as a cap that has been hit', () => {
     // Every OpenRouter write route stores `0` to mean "cleared", so a zero row
     // is an uncapped budget. `$0.00` would assert the opposite.
-    expect(formatCap(0)).toBe('No limit');
-    expect(formatCap(null)).toBe('No limit');
-    expect(formatCap(undefined)).toBe('No limit');
+    // The one standing wording (`NO_SPEND_CAP_LABEL`): a statement value,
+    // so never the shorter editor label "No limit" or a card-local
+    // translation like "Uncapped" for the same state.
+    expect(formatCap(0)).toBe('No spend cap');
+    expect(formatCap(null)).toBe('No spend cap');
+    expect(formatCap(undefined)).toBe('No spend cap');
   });
 
   it('renders a real amount as money', () => {

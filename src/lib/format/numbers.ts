@@ -170,8 +170,10 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
   }
 
   // Zero is not a sub-cent value; it is zero. Four places up to a dollar
-  // because that is where LLM pricing lives; two above it.
-  const fractionDigits = abs === 0 || abs >= 1 ? 2 : 4;
+  // because that is where LLM pricing lives; two above it. Decide on the
+  // *rounded* magnitude: [0.99995, 1) at 4 dp is "$1.0000" beside the "$1.00"
+  // one cent higher — a different precision for the same displayed dollar.
+  const fractionDigits = abs === 0 || abs >= 1 || Math.round(abs * 10000) / 10000 >= 1 ? 2 : 4;
   return `${sign}${symbol}${grouped(abs, fractionDigits, fractionDigits)}${unit}`;
 }
 
@@ -244,6 +246,12 @@ export function formatPricePer1M(value: number | null | undefined): string {
   const sign = value < 0 ? '-' : '';
   const abs = Math.abs(value);
   if (abs === 0) return '$0';
+  // A finite huge price (the finite-only price field admits 1e308) would
+  // otherwise expand to a 309-digit grouped integer in a fact slot, beside
+  // prompt/completion prices of the same magnitude that decline to "Not
+  // priced" via their own guard. Name the magnitude exponentially instead,
+  // as the tiny branch below does.
+  if (abs >= 1e21) return `${sign}$${trimmedExponential(abs, false)}`;
   const text = grouped(abs, 0, 10);
   // A positive rate below 1e-10 would round to a false "$0" at 10 dp; name
   // its magnitude exponentially instead, as `formatExact` does.
@@ -260,6 +268,18 @@ export function formatPricePer1M(value: number | null | undefined): string {
  * Above 100 the third digit is dropped for width, exactly as before: `15K`, not
  * `15.00K`.
  */
+/**
+ * Compact suffix thresholds, largest first. Module-level rather than built
+ * per call: `compactNumber` runs on chart axes and list rows, and allocating
+ * this table on every invocation is pure churn for a constant.
+ */
+const COMPACT_UNITS: readonly (readonly [number, string])[] = [
+  [1e12, 'T'],
+  [1e9, 'B'],
+  [1e6, 'M'],
+  [1e3, 'K'],
+];
+
 export function compactNumber(value: number): string {
   // A non-finite value used to fall through every branch to `String(value)`,
   // putting the literal text "NaN" on a chart axis. Unavailable is a dash,
@@ -267,14 +287,8 @@ export function compactNumber(value: number): string {
   if (!Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
   if (abs < 1000) return String(value);
-  const units: [number, string][] = [
-    [1e12, 'T'],
-    [1e9, 'B'],
-    [1e6, 'M'],
-    [1e3, 'K'],
-  ];
-  for (let index = 0; index < units.length; index += 1) {
-    const [threshold, suffix] = units[index]!;
+  for (let index = 0; index < COMPACT_UNITS.length; index += 1) {
+    const [threshold, suffix] = COMPACT_UNITS[index]!;
     if (abs >= threshold) {
       const scaled = value / threshold;
       // `Number(...)` after the rounding is what drops the padding zeros: it is
@@ -287,7 +301,7 @@ export function compactNumber(value: number): string {
       // reads. One promotion step fixes the whole family (999.999M, 999.999B),
       // and the loop keeps `1e15`-and-up on the largest unit that exists rather
       // than inventing a suffix.
-      const larger = units[index - 1];
+      const larger = COMPACT_UNITS[index - 1];
       if (Math.abs(rounded) >= 1000 && larger) {
         const promoted = value / larger[0];
         const promotedDigits = Math.abs(promoted) < 100 ? 2 : 0;
@@ -320,7 +334,11 @@ export function formatTokens(value: number | null | undefined, compact = true): 
   // collision is accepted 3-significant-figure rounding (see numbers.test.ts);
   // pass `compact:false` where an exact figure <10k is the point.
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  if (compact && Math.abs(value) >= 1000) return compactNumber(value);
+  // Decide exact-vs-compact on the *rounded* value: 999.6 rounds to the
+  // integer 1,000, so it belongs in the compact band beside 1000 ('1K'),
+  // not exact-formatted as '1,000' the large side of its own seam.
+  const rounded = Math.round(value);
+  if (compact && Math.abs(rounded) >= 1000) return compactNumber(rounded);
   return formatInteger(value);
 }
 
@@ -378,7 +396,10 @@ export function formatPercent(
   // unsigned turns a 3% *drop* into what reads as a tiny positive.
   if (abs > 0 && abs < 0.01) return `${pct < 0 ? '-' : sign}<0.01%`;
   if (abs === 0) return `${sign}0%`;
-  if (abs < 1) return `${sign}${pct.toFixed(2)}%`;
+  // Rounded-magnitude seam: [0.995, 1)% at 2 dp is "1.00%" beside the "1.0%"
+  // one step higher. Decide on the rounded value and let the promoted
+  // figure fall through to the 1 dp band below.
+  if (abs < 1 && Math.round(abs * 100) / 100 < 1) return `${sign}${pct.toFixed(2)}%`;
   if (abs < 100) {
     // Rounded-magnitude seam: 99.96% at 1 dp is "100.0%", a different width
     // and precision from the "100%" one cent of percent higher. Decide on the
@@ -475,6 +496,22 @@ export type TickKind = 'money' | 'count' | 'tokens' | 'duration';
  * unusable `max` falls back to the kind's everyday default (cents for
  * money, integers otherwise) rather than throwing.
  */
+/**
+ * The uncapped decimal places a money axis over `[0, domain]` needs: one
+ * guard digit past the place the (rough, four-to-a-domain) step occupies, so
+ * neighbouring ticks can never round together. Shared by
+ * `tickDecimalsForMax` (which clamps the result for fixed notation) and
+ * `formatMoneyAxis` (which must see the uncapped count to know when fixed
+ * notation can name no more places at all) — one formula, two consumers,
+ * rather than a copy that can drift from the clamped one.
+ */
+function moneyPlaces(domain: number): number {
+  const step = domain / 4;
+  if (step >= 10) return 0;
+  if (step >= 1) return 1;
+  return Math.ceil(-Math.log10(step)) + 1;
+}
+
 export function tickDecimalsForMax(max: number, kind: TickKind = 'count'): number {
   if (kind === 'count' || kind === 'tokens') return 0;
   if (!Number.isFinite(max) || max <= 0) return kind === 'money' ? 2 : 0;
@@ -483,11 +520,7 @@ export function tickDecimalsForMax(max: number, kind: TickKind = 'count'): numbe
     if (absMax < 1000) return 0;
     return absMax < 60_000 ? 1 : 0;
   }
-  const step = absMax / 4;
-  if (step >= 10) return 0;
-  if (step >= 1) return 1;
-  const places = Math.ceil(-Math.log10(step)) + 1;
-  return Math.min(12, Math.max(0, places));
+  return Math.min(12, Math.max(0, moneyPlaces(absMax)));
 }
 
 /**
@@ -513,20 +546,15 @@ export function formatMoneyAxis(value: number | null | undefined, domainMax?: nu
     domainMax !== undefined && Number.isFinite(domainMax) && Math.abs(domainMax) > 0
       ? Math.abs(domainMax)
       : abs;
-  // The *uncapped* places this domain needs: `tickDecimalsForMax` clamps to
-  // 12, and past that clamp two neighbouring ticks below ~1e-11 dollars
-  // round (at 12 dp) up into the next tick's label — duplicates on the axis,
+  // The *uncapped* places this domain needs: fixed notation clamps to 12,
+  // and past that clamp two neighbouring ticks below ~1e-11 dollars round
+  // (at 12 dp) up into the next tick's label — duplicates on the axis,
   // which is the failure this formatter exists to prevent. When the domain
   // needs more places than fixed notation can name, name the magnitude
   // exponentially for the whole domain instead of clamping into collisions.
-  const uncappedPlaces = ((): number => {
-    const step = domain / 4;
-    if (step >= 10) return 0;
-    if (step >= 1) return 1;
-    return Math.ceil(-Math.log10(step)) + 1;
-  })();
+  const uncappedPlaces = moneyPlaces(domain);
   if (uncappedPlaces > 12) return `${sign}$${trimmedExponential(abs, false)}`;
-  const places = tickDecimalsForMax(domain, 'money');
+  const places = Math.min(12, uncappedPlaces);
   const text = grouped(abs, 0, places);
   // A tick too small for its domain's places would round to a false "$0";
   // with the guard digit in `tickDecimalsForMax` this needs a domain vastly
@@ -566,6 +594,10 @@ export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
   const sign = ms < 0 ? '-' : '';
   const absMs = Math.abs(ms);
+  // A positive sub-half-millisecond measurement must not round to a false
+  // "0 ms" (the latency twin of `formatRate`'s bound): name the bound and
+  // keep exact zero as "0 ms" below.
+  if (absMs > 0 && absMs < 0.5) return `${sign}<1 ms`;
   const roundedMs = Math.round(absMs);
   if (roundedMs < 1000) return `${sign}${roundedMs} ms`;
   const totalSeconds = Math.round(absMs / 1000);
@@ -587,25 +619,6 @@ export function formatDuration(ms: number | null | undefined): string {
   return `${sign}${hours} h ${String(minutes).padStart(2, '0')} m`;
 }
 
-/** Requests-per-second, from a count and a window in seconds. */
-export function formatThroughput(count: number, windowSeconds: number): string {
-  // A non-finite (or negative) count used to sail through to the `<1/hr`
-  // bound — a false measurement presented as a floor. Unavailable is a dash.
-  if (!Number.isFinite(count) || count < 0) return '—';
-  if (!Number.isFinite(windowSeconds) || windowSeconds <= 0) return '—';
-  const perSecond = count / windowSeconds;
-  // An extreme count/window pair can overflow the division to Infinity,
-  // which `toFixed` would print literally as the rate.
-  if (!Number.isFinite(perSecond)) return '—';
-  if (perSecond >= 1) return `${perSecond.toFixed(perSecond < 10 ? 1 : 0)}/s`;
-  const perMinute = perSecond * 60;
-  if (perMinute >= 1) return `${perMinute.toFixed(perMinute < 10 ? 1 : 0)}/min`;
-  const perHour = perMinute * 60;
-  if (perHour >= 1) return `${perHour.toFixed(perHour < 10 ? 1 : 0)}/hr`;
-  // Below one per hour, rounding to "0/hr" would be a false zero.
-  return '<1/hr';
-}
-
 /**
  * A rate with a unit, e.g. `42.5 tok/s` or `12.0 tps`.
  *
@@ -616,14 +629,18 @@ export function formatRate(value: number | null | undefined, unit: string): stri
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
   if (abs > 0 && abs < 0.05) return `${value < 0 ? '-' : ''}<0.1 ${unit}`;
-  return `${value.toFixed(abs < 10 ? 1 : 0)} ${unit}`;
+  // Decide precision on the *rounded* value: 9.96 at 1 dp is "10.0" beside
+  // the "10" at exactly 10 — same figure, different precision across the seam.
+  const places = Math.round(abs * 10) / 10 >= 10 ? 0 : 1;
+  return `${value.toFixed(places)} ${unit}`;
 }
 
 /**
  * A spend cap, as a label.
  *
- * `0` renders as "No limit", and that is a **defensive** reading rather than a
- * claim about the write routes: `limit` is documented as `number | null` with
+ * `0` renders as `NO_SPEND_CAP_LABEL` ("No spend cap"), and that is a
+ * **defensive** reading rather than a claim about the write routes: `limit`
+ * is documented as `number | null` with
  * `null` meaning unlimited `[credits-billing §limits]`, and every write route in
  * this client refuses `0` (`PUT limit_usd` requires `> 0`; a cap is cleared with
  * `DELETE`), so the app cannot itself produce a zero cap. A row that arrives
@@ -633,9 +650,41 @@ export function formatRate(value: number | null | undefined, unit: string): stri
  * "no cap", and both render the same way.
  */
 export function formatCap(limitUsd: number | null | undefined): string {
-  if (limitUsd === null || limitUsd === undefined) return 'No limit';
-  if (limitUsd === 0) return 'No limit';
+  if (limitUsd === null || limitUsd === undefined) return NO_SPEND_CAP_LABEL;
+  if (limitUsd === 0) return NO_SPEND_CAP_LABEL;
   return formatMoney(limitUsd);
+}
+
+/**
+ * A stored amount as editable plain-decimal text, for seeding a cap field
+ * (and as that field's placeholder). `String(1e-7)` is `'1e-7'` and
+ * `String(1e21)` is `'1e+21'` — exponent forms {@link parseAmountInput}
+ * rightly refuses, so seeding them verbatim opened the editor with a
+ * silently disabled Save and an error that stayed hidden until touched.
+ * Expanding the exponent (sign preserved) keeps sub-cent and very large
+ * caps editable, and is shared by the seed, the placeholder and the dirty
+ * comparison so the three can never drift apart — this is the one home for
+ * what used to be three local copies (workspaces, key form, guardrails).
+ *
+ * A non-finite value has no decimal text: `String(value)` is returned
+ * verbatim so the parser rejects it visibly, rather than seeding a false
+ * `0` that reads as a real amount.
+ */
+export function decimalSeed(value: number): string {
+  const raw = String(value);
+  if (!/[eE]/.test(raw) || !Number.isFinite(value)) return raw;
+  const [mantissaPart, exponentPart] = raw.split(/[eE]/);
+  const exponent = Number.parseInt(exponentPart ?? '0', 10);
+  const negative = mantissaPart?.startsWith('-') ?? false;
+  const mantissa = (mantissaPart ?? '').replace('-', '');
+  const [intPart, fracPart = ''] = mantissa.split('.');
+  const digits = `${intPart ?? ''}${fracPart}`;
+  const point = (intPart?.length ?? 0) + exponent;
+  let expanded: string;
+  if (point <= 0) expanded = `0.${'0'.repeat(-point)}${digits}`;
+  else if (point >= digits.length) expanded = `${digits}${'0'.repeat(point - digits.length)}`;
+  else expanded = `${digits.slice(0, point)}.${digits.slice(point)}`;
+  return negative ? `-${expanded}` : expanded;
 }
 
 /**

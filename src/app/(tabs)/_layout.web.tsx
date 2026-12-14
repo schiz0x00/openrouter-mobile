@@ -99,6 +99,14 @@ interface TabPillProps extends ViewProps {
   href?: string;
   onPress?: (event: GestureResponderEvent) => void;
   label: string;
+  /**
+   * Below-480px tight padding, decided once by the layout (the single
+   * `useWindowDimensions` subscription owned there) and passed down, so
+   * five pills do not each subscribe to window resizes — mobile browsers
+   * fire resize continuously while scrolling, which re-rendered every
+   * pill on every scroll tick.
+   */
+  dense?: boolean;
 }
 
 /**
@@ -113,11 +121,10 @@ type WebPressState = PressableStateCallbackType & {
 };
 
 const TabPill = forwardRef<View, TabPillProps>(function TabPill(
-  { isFocused = false, href, onPress, label, style, ...rest },
+  { isFocused = false, href, onPress, label, dense = false, style, ...rest },
   ref
 ) {
   const theme = useTheme();
-  const { width } = useWindowDimensions();
   // Hover and press read as the next step of the same wash the selected pill
   // uses, so affordance never introduces a colour the bar does not own. The
   // focused step is `selectedSubtle`, not `accentMuted`: the label stays
@@ -136,7 +143,7 @@ const TabPill = forwardRef<View, TabPillProps>(function TabPill(
       style={({ pressed, hovered, focused }: WebPressState) => [
         style,
         styles.trigger,
-        { paddingHorizontal: width < 480 ? Spacing.md : Spacing.xl },
+        { paddingHorizontal: dense ? Spacing.md : Spacing.xl },
         isFocused ? { backgroundColor: theme.colors.accentSubtle } : null,
         hovered && !pressed ? { backgroundColor: activeWash } : null,
         pressed ? { backgroundColor: activeWash } : null,
@@ -169,6 +176,10 @@ export default function WebTabsLayout() {
   const theme = useTheme();
   const pathname = usePathname();
   const insets = useSafeAreaInsets();
+  // The one window-dimensions subscription for the whole bar: its only use
+  // is the pills' dense-padding bit, passed down as `dense` below.
+  const { width } = useWindowDimensions();
+  const dense = width < 480;
 
   /**
    * The pill scrolls horizontally on narrow screens, and the active tab is
@@ -214,7 +225,7 @@ export default function WebTabsLayout() {
         >
           {TABS.map((tab) => (
             <TabTrigger key={tab.name} name={tab.name} href={tab.href} asChild>
-              <TabPill label={tab.label} />
+              <TabPill label={tab.label} dense={dense} />
             </TabTrigger>
           ))}
         </TabList>

@@ -16,7 +16,7 @@
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { AccessibilityInfo, Platform, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Platform, StyleSheet, type TextInput } from 'react-native';
 
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
@@ -31,7 +31,7 @@ function flatten(node: { props: { style?: unknown } }): Record<string, unknown> 
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
 }
 
-const eitherBorder = [themes.light.colors.border, themes.dark.colors.border];
+const eitherBorderStrong = [themes.light.colors.borderStrong, themes.dark.colors.borderStrong];
 const eitherAccent = [themes.light.colors.accent, themes.dark.colors.accent];
 const eitherDanger = [themes.light.colors.danger, themes.dark.colors.danger];
 const eitherWarning = [themes.light.colors.warning, themes.dark.colors.warning];
@@ -57,7 +57,9 @@ describe('TextField focus and error chrome', () => {
     const input = screen.getByTestId('field');
     const row = () => flatten(input.parent as never);
 
-    expect(eitherBorder).toContain(row().borderColor);
+    // Resting (non-search) border is borderStrong, matching the search
+    // variant's rest state — never the paler `border` token.
+    expect(eitherBorderStrong).toContain(row().borderColor);
     expect(row().minHeight).toBe(themes.light.spacing.huge);
     expect(row().height).toBeUndefined();
 
@@ -65,7 +67,7 @@ describe('TextField focus and error chrome', () => {
     expect(eitherAccent).toContain(row().borderColor);
 
     await fireEvent(input, 'blur');
-    expect(eitherBorder).toContain(row().borderColor);
+    expect(eitherBorderStrong).toContain(row().borderColor);
   });
 
   it('danger border wins over focus while an error stands', async () => {
@@ -131,6 +133,33 @@ describe('TextField focus and error chrome', () => {
     expect(eitherTertiary).toContain(input.props.placeholderTextColor);
     expect(eitherAccent).toContain(input.props.selectionColor);
     expect(eitherAccent).toContain(input.props.cursorColor);
+  });
+
+  it('forwards controlled selection and onSelectionChange to the input (BYOK caret restore)', async () => {
+    const onSelectionChange = jest.fn();
+    await renderInTheme(
+      <TextField
+        label="API key"
+        value="sk-or-1234"
+        onChangeText={jest.fn()}
+        placeholder="sk-or-…"
+        selection={{ start: 4, end: 4 }}
+        onSelectionChange={onSelectionChange}
+        testID="field"
+      />
+    );
+    const input = screen.getByTestId('field');
+    expect(input.props.selection).toEqual({ start: 4, end: 4 });
+
+    await fireEvent(input, 'selectionChange', {
+      nativeEvent: { selection: { start: 3, end: 5 } },
+    });
+    expect(onSelectionChange).toHaveBeenCalledTimes(1);
+    expect(onSelectionChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        nativeEvent: expect.objectContaining({ selection: { start: 3, end: 5 } }),
+      })
+    );
   });
 
   it('uses the visible label as the accessibility label and composes hint+error into the hint', async () => {
@@ -260,6 +289,46 @@ describe('TextField variants', () => {
     );
     await fireEvent.press(screen.getByLabelText('Clear text'));
     expect(onClear).toHaveBeenCalledTimes(1);
+  });
+
+  it('refocuses the input after clear, because the clear button unmounts (#24)', async () => {
+    const onClear = jest.fn();
+    const setFocusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    const inputRef = React.createRef<TextInput>();
+    try {
+      await renderInTheme(
+        <TextField
+          variant="search"
+          accessibilityLabel="Search providers"
+          value="openai"
+          onChangeText={jest.fn()}
+          placeholder="Search name or id"
+          onClear={onClear}
+          inputRef={inputRef}
+          testID="search"
+        />
+      );
+      // The caller ref still lands on the host instance (it attaches
+      // directly when given), and its `focus` can be observed for the
+      // refocus call.
+      expect(inputRef.current).not.toBeNull();
+      const focusSpy = jest.fn();
+      (inputRef.current as unknown as { focus: () => void }).focus = focusSpy;
+
+      await fireEvent.press(screen.getByLabelText('Clear text'));
+      expect(onClear).toHaveBeenCalledTimes(1);
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(focusSpy.mock.invocationCallOrder[0]).toBeGreaterThan(
+        onClear.mock.invocationCallOrder[0] ?? 0
+      );
+      if (Platform.OS === 'ios') {
+        expect(setFocusSpy).toHaveBeenCalled();
+      }
+    } finally {
+      setFocusSpy.mockRestore();
+    }
   });
 
   it('search variant shows a hairline accent border only while focused', async () => {
@@ -426,6 +495,159 @@ describe('TextField variants', () => {
       />
     );
     expect(screen.getByTestId('name').props.autoCapitalize).toBe('words');
+  });
+});
+
+describe('TextField trailing-button height', () => {
+  const rowOf = (testID: string) => flatten(screen.getByTestId(testID).parent as never);
+
+  it('keeps the search field at the 48 floor when the clear button mounts on the first character', async () => {
+    const onClear = jest.fn();
+    const search = (value: string) => (
+      <ThemeProvider>
+        <TextField
+          variant="search"
+          accessibilityLabel="Search models"
+          value={value}
+          onChangeText={jest.fn()}
+          placeholder="Search name or id"
+          onClear={onClear}
+          testID="search"
+        />
+      </ThemeProvider>
+    );
+    const { rerender } = await renderInTheme(search(''));
+    // No clear button yet: full vertical padding, 48 floor.
+    expect(rowOf('search').minHeight).toBe(themes.light.spacing.huge);
+    expect(rowOf('search').paddingVertical).toBe(themes.light.spacing.sm);
+    expect(screen.queryByLabelText('Clear text')).toBeNull();
+
+    await rerender(search('a'));
+    // Clear button (36 native / 44 web) mounted: padding drops to xxs so
+    // content + padding no longer exceeds the 48 floor — the pinned
+    // controls below the search field do not jump on the first keystroke.
+    expect(screen.getByLabelText('Clear text')).toBeTruthy();
+    expect(rowOf('search').minHeight).toBe(themes.light.spacing.huge);
+    expect(rowOf('search').paddingVertical).toBe(themes.light.spacing.xxs);
+  });
+
+  it('gives a secure-toggle field the same 48 floor as a plain sibling field', async () => {
+    await renderInTheme(
+      <ThemeProvider>
+        <TextField
+          label="Provider key"
+          secure
+          onSecureToggle={jest.fn()}
+          value="secret"
+          onChangeText={jest.fn()}
+          placeholder="Paste key"
+          testID="secret"
+        />
+      </ThemeProvider>
+    );
+    // Toggle field: xxs padding compensates the 36/44 button box.
+    expect(rowOf('secret').minHeight).toBe(themes.light.spacing.huge);
+    expect(rowOf('secret').paddingVertical).toBe(themes.light.spacing.xxs);
+  });
+
+  it('restores full padding — still at the 48 floor — when disabled hides the toggle', async () => {
+    await renderInTheme(
+      <ThemeProvider>
+        <TextField
+          label="Provider key"
+          secure
+          disabled
+          onSecureToggle={jest.fn()}
+          value="secret"
+          onChangeText={jest.fn()}
+          placeholder="Paste key"
+          testID="secret"
+        />
+      </ThemeProvider>
+    );
+    // Connect's field shrinks while busy only if the enabled state is
+    // taller; with the compensating padding both states sit on the floor.
+    expect(screen.queryByLabelText('Show text')).toBeNull();
+    expect(rowOf('secret').minHeight).toBe(themes.light.spacing.huge);
+    expect(rowOf('secret').paddingVertical).toBe(themes.light.spacing.sm);
+  });
+
+  it('keeps full padding on a plain field with no trailing button', async () => {
+    await renderInTheme(field());
+    expect(rowOf('field').minHeight).toBe(themes.light.spacing.huge);
+    expect(rowOf('field').paddingVertical).toBe(themes.light.spacing.sm);
+  });
+});
+
+describe('TextField web semantics', () => {
+  function withWebOS<T>(run: () => Promise<T>): Promise<T> {
+    const platform = Platform as unknown as { OS: string };
+    const original = platform.OS;
+    platform.OS = 'web';
+    return run().finally(() => {
+      platform.OS = original;
+    });
+  }
+
+  it('associates the rendered error text via aria-invalid + aria-describedby on web', async () => {
+    await withWebOS(async () => {
+      await renderInTheme(field('Invalid key'));
+      const input = screen.getByTestId('field');
+      expect(input.props['aria-invalid']).toBe(true);
+      // The visible error text and the sr-only live region both carry the
+      // string on web; only the visible one carries the description id.
+      const errorId = screen
+        .getAllByText('Invalid key')
+        .map((node) => node.props.nativeID)
+        .find(Boolean);
+      expect(errorId).toBeTruthy();
+      expect(input.props['aria-describedby']).toBe(errorId);
+    });
+  });
+
+  it('points aria-describedby at the hint when no error stands on web', async () => {
+    await withWebOS(async () => {
+      await renderInTheme(field(null));
+      const input = screen.getByTestId('field');
+      expect(input.props['aria-invalid']).toBe(false);
+      const hintId = screen.getByText('Paste the key').props.nativeID;
+      expect(hintId).toBeTruthy();
+      expect(input.props['aria-describedby']).toBe(hintId);
+    });
+  });
+
+  it('marks a disabled field aria-disabled and removes it from the tab order on web', async () => {
+    await withWebOS(async () => {
+      await renderInTheme(
+        <TextField
+          label="API key"
+          disabled
+          value=""
+          onChangeText={jest.fn()}
+          placeholder="sk-or-…"
+          testID="field"
+        />
+      );
+      const input = screen.getByTestId('field');
+      expect(input.props['aria-disabled']).toBe(true);
+      expect(input.props.tabIndex).toBe(-1);
+      // editable={false} is kept (native parity); web gets the state too,
+      // instead of a focusable read-only edit box.
+      expect(input.props.editable).toBe(false);
+      expect(input.props['aria-describedby']).toBeUndefined();
+    });
+  });
+
+  it('passes no web aria substitutes on native', async () => {
+    await renderInTheme(field('Invalid key'));
+    const input = screen.getByTestId('field');
+    expect(input.props['aria-invalid']).toBeUndefined();
+    expect(input.props['aria-describedby']).toBeUndefined();
+    expect(input.props['aria-disabled']).toBeUndefined();
+    expect(input.props.tabIndex).toBeUndefined();
+    // Native keeps the hint composition instead.
+    expect(input.props.accessibilityHint).toContain('Invalid key');
+    expect(input.props.accessibilityState).toEqual({ disabled: false });
   });
 });
 

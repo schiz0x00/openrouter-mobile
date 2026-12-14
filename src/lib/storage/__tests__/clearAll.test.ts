@@ -25,7 +25,14 @@ import {
   PERSISTED_STORAGE_KEYS,
   subscribeWipeGeneration,
 } from '../clearAll';
-import { loadCredential, loadProfile, peekCredential, saveCredential } from '../vault';
+import {
+  claimCredentialSupersession,
+  credentialSuperseded,
+  currentCredentialSupersession,
+  isCredentialSupersessionCurrent,
+} from '../credentialSupersession';
+import { isAppStorageWriteSuppressed } from '../storageWriteSuppression';
+import { loadCredential, loadProfile, saveCredential } from '../vault';
 
 jest.mock('expo-clipboard', () => {
   const state = { current: '' };
@@ -142,7 +149,6 @@ describe('clearAllLocalData', () => {
     // The secret is gone from the keychain, from memory, and from every
     // accessor the app could use to recover it.
     expect(secure.size).toBe(0);
-    expect(peekCredential()).toBeNull();
     expect(await loadCredential()).toBeNull();
     expect(await loadProfile()).toBeNull();
 
@@ -319,6 +325,72 @@ describe('clearAllLocalData', () => {
     unsubscribeLater();
   });
 
+  it('claims the credential supersession token and storage-write suppression synchronously at wipe start', async () => {
+    // Both claims must land before the wipe's first await settles: an
+    // in-flight connect/verify resuming after either claim must already see
+    // itself superseded, and a preference write already in flight must find
+    // the suppression set. Asserted here without awaiting the wipe — the
+    // stub's `cancelQueries` hangs until released below, so anything not yet
+    // claimed by this line cannot be a later step either.
+    let releaseCancel!: (value: unknown) => void;
+    const cancelPromise = new Promise<unknown>((resolve) => {
+      releaseCancel = resolve;
+    });
+    const stub = {
+      cancelQueries: jest.fn(() => cancelPromise),
+      clear: jest.fn(),
+      getQueryCache: () => ({ getAll: () => [] }),
+      getMutationCache: () => ({ getAll: () => [] }),
+    };
+
+    const tokenBefore = currentCredentialSupersession();
+    const wiping = clearAllLocalData(stub);
+    expect(currentCredentialSupersession()).toBe(tokenBefore + 1);
+    expect(isCredentialSupersessionCurrent(tokenBefore)).toBe(false);
+    expect(credentialSuperseded(tokenBefore)).toBe(true);
+    expect(isAppStorageWriteSuppressed()).toBe(true);
+
+    releaseCancel(undefined);
+    const result = await wiping;
+    expect(result.ok).toBe(true);
+  });
+
+  it('sweeps a namespaced key that lands during the wipe settle, via re-enumeration', async () => {
+    // The baseline inventory runs before `cancelQueries`; a theme write
+    // landing during the settle (the window the old snapshot-only sweep
+    // missed) must still be swept and reported — the sweep re-enumerates
+    // and unions. (A write landing after the `multiRemove` itself is the
+    // suppression half of the fix, claimed synchronously above.)
+    const { async: asyncStorage } = rawStores();
+    const stub = {
+      cancelQueries: jest.fn(async () => {
+        asyncStorage.set('or.theme.v1', 'dark');
+        return undefined;
+      }),
+      clear: jest.fn(),
+      getQueryCache: () => ({ getAll: () => [] }),
+      getMutationCache: () => ({ getAll: () => [] }),
+    };
+
+    const result = await clearAllLocalData(stub);
+
+    expect(asyncStorage.has('or.theme.v1')).toBe(false);
+    expect(result.storageKeysRemoved).toContain('or.theme.v1');
+    expect(result.ok).toBe(true);
+  });
+
+  it('the wipe token supersedes a token claimed before the wipe (connect-resume shape)', () => {
+    // Mirrors the credential store's resume check: claim before the wipe,
+    // wipe claims after, the pre-wipe token no longer reads current — which
+    // is what stops a pre-wipe connect from reaching `saveCredential` and a
+    // pre-wipe verify from reaching `persistProfile` after the wipe.
+    const mine = claimCredentialSupersession();
+    expect(isCredentialSupersessionCurrent(mine)).toBe(true);
+    claimCredentialSupersession(); // the wipe's synchronous claim
+    expect(isCredentialSupersessionCurrent(mine)).toBe(false);
+    expect(credentialSuperseded(mine)).toBe(true);
+  });
+
   it('works with nothing stored — the control must not require a key', async () => {
     // A user who has already disconnected must still be able to run this.
     const client = makeClient();
@@ -427,5 +499,47 @@ describe('wipe with a registered clipboard secret', () => {
     // Registration survived the failed wipe for a later retry.
     clip.getStringAsync.mockResolvedValue(RAW_KEY);
     resetClipboardSecretRegistry();
+  });
+
+  it('drops the persisted clipboard comparator even when the clipboard clear fails', async () => {
+    // The SHA-256 comparator in sessionStorage is credential-derived data
+    // at rest: "delete all" must drop it regardless of the clipboard
+    // outcome, while still reporting the clipboard failure honestly. The
+    // in-memory registration is untouched, so a later retry can still work.
+    const clip = Clipboard as unknown as {
+      __state: { current: string };
+      getStringAsync: jest.Mock;
+    };
+    const backing = new Map<string, string>();
+    const globals = globalThis as { sessionStorage?: unknown };
+    const savedStorage = globals.sessionStorage;
+    globals.sessionStorage = {
+      getItem: (key: string) => backing.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        backing.set(key, value);
+      },
+      removeItem: (key: string) => {
+        backing.delete(key);
+      },
+    };
+    try {
+      clip.__state.current = RAW_KEY;
+      rememberCopiedSecret(RAW_KEY);
+      // Let any fire-and-forget comparator persist land, then seed the
+      // stored comparator exactly as a reload-surviving entry would sit.
+      await new Promise((r) => setTimeout(r, 0));
+      backing.set(
+        'openrouter.clipboard-secret-comparator',
+        JSON.stringify({ hash: 'a'.repeat(64), deadline: Date.now() + 60_000 })
+      );
+      clip.getStringAsync.mockRejectedValueOnce(new Error('clipboard busy'));
+      const result = await clearAllLocalData(new QueryClient());
+      expect(result.ok).toBe(false);
+      expect(result.errors.join(' ')).toMatch(/clipboard/i);
+      expect(backing.size).toBe(0);
+    } finally {
+      resetClipboardSecretRegistry();
+      globals.sessionStorage = savedStorage;
+    }
   });
 });

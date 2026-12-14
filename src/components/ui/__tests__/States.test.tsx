@@ -13,12 +13,11 @@
  *   - the stale line turns into an alert past 15 minutes, and does not before
  *     that. A stale figure nobody can see the age of is the failure the rule
  *     exists to prevent.
- *   - `GatedState` always offers *both* routes out, with the spec's labels, and
- *     its copy comes from the capability so two screens cannot word the same
- *     403 differently.
+ *   - the gated onboarding surface is `ManagementGate` alone (there is no
+ *     second, unwired gate primitive here to drift from it).
  */
 
-import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import {
   AccessibilityInfo,
@@ -37,7 +36,6 @@ import {
   EmptyState,
   ErrorState,
   FreshnessLine,
-  GatedState,
   InlineLink,
   NoKeyState,
   Notice,
@@ -55,15 +53,25 @@ import {
   isOfflinePending,
 } from '@/components/ui';
 import { ApiError } from '@/lib/api/errors';
-import {
-  CREDITS_URL,
-  MANAGEMENT_KEYS_DOCS_URL,
-  MANAGEMENT_KEYS_URL,
-  MANAGEMENT_REQUIRED_COPY,
-  MANAGEMENT_REQUIRED_STATE,
-} from '@/lib/api/capabilities';
+import { CREDITS_URL, KEYS_URL, MANAGEMENT_KEYS_URL } from '@/lib/api/capabilities';
+import * as Haptics from 'expo-haptics';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 import type { Theme } from '@/theme/tokens';
+
+// `ErrorState`'s Retry-After tick is gated on tab focus + app-active (the
+// `SkeletonPulse`/`RefreshLine` precedent). The router stub reports every
+// screen focused and there is no app-state driver in this suite, so the two
+// signals are mocked behind mutable flags the gating test flips.
+let mockTabFocused = true;
+let mockAppActive = true;
+jest.mock('../../../hooks/useTabWarm', () => ({
+  useTabFocused: () => mockTabFocused,
+  useIsAppActive: () => mockAppActive,
+}));
+beforeEach(() => {
+  mockTabFocused = true;
+  mockAppActive = true;
+});
 
 let capturedTheme: Theme | null = null;
 
@@ -134,6 +142,18 @@ function resolvedStyleOf(node: { props: { style?: unknown } }): Record<string, u
   return (StyleSheet.flatten(resolved as never) ?? {}) as Record<string, unknown>;
 }
 
+type TreeNode = { props?: Record<string, unknown>; children?: unknown[]; type?: unknown };
+
+/** Depth-first walk of the test-renderer tree (the removed findAllByType API). */
+function walkTree(node: unknown, visit: (node: TreeNode) => void): void {
+  if (!node || typeof node !== 'object') return;
+  const current = node as TreeNode;
+  visit(current);
+  (Array.isArray(current.children) ? current.children : []).forEach((child) =>
+    walkTree(child, visit)
+  );
+}
+
 /** Run `run` with `Platform.OS` overridden, restoring it afterwards. */
 async function withPlatformOS(os: string, run: () => Promise<void>): Promise<void> {
   const originalOS = Platform.OS;
@@ -147,6 +167,16 @@ async function withPlatformOS(os: string, run: () => Promise<void>): Promise<voi
 
 /** A fixed "now" so nothing in this file depends on the wall clock. */
 const NOW = 1_757_000_000_000;
+
+/**
+ * The font scale the placeholder scaling multiplies by, read the same way
+ * the components read it. (The RN jest preset's default window fontScale is
+ * not 1, so raw-token expectations must scale by whatever it currently is.)
+ */
+function windowFontScale(): number {
+  const fontScale = Dimensions.get('window').fontScale;
+  return Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+}
 
 describe('FreshnessLine', () => {
   it('says how old the data is when it is current', async () => {
@@ -169,7 +199,7 @@ describe('FreshnessLine', () => {
     await renderInTheme(
       <FreshnessLine state={{ kind: 'stale', updatedAt: NOW - 60_000 }} now={NOW} />
     );
-    // §6.9: "switches to `warning` past 15 min". At 1 min it is a plain
+    // §6.9: "switches to `warning` past 15 min". At 1m it is a plain
     // footnote, not something that should interrupt a screen reader.
     expect(screen.queryByRole('alert')).toBeNull();
   });
@@ -250,14 +280,51 @@ describe('PartialNotice', () => {
   it('offers the retry beside the sentence when it can retry', async () => {
     const onRetry = jest.fn();
     await renderInTheme(<PartialNotice failedCount={4} noun="model" onRetry={onRetry} />);
-    await fireEvent.press(screen.getByLabelText('Retry'));
+    // The visible text stays "Retry", but the accessible name is derived
+    // from the notice sentence so several notices on one screen are
+    // distinguishable in a buttons list.
+    expect(screen.getByText('Retry')).toBeTruthy();
+    await fireEvent.press(screen.getByLabelText('4 models failed to load — Retry'));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
   it('does not offer a retry that cannot work', async () => {
     await renderInTheme(<PartialNotice failedCount={2} noun="model" />);
-    expect(screen.queryByLabelText('Retry')).toBeNull();
+    expect(screen.queryByLabelText(/Retry/)).toBeNull();
+    expect(screen.queryByText('Retry')).toBeNull();
   });
+
+  it('names the retry specifically when the caller supplies the name', async () => {
+    const onRetry = jest.fn();
+    await renderInTheme(
+      <PartialNotice
+        failedCount={1}
+        phrase="Workspace names failed to load — scopes shown as not loaded yet"
+        onRetry={onRetry}
+        retryAccessibilityLabel="Retry workspace names"
+      />
+    );
+    await fireEvent.press(screen.getByLabelText('Retry workspace names'));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['busy', { busy: true }],
+    ['paused', { paused: true }],
+    ['disabled', { disabled: true }],
+  ] as const)(
+    'disables the retry while %s (a paused read must not look tappable)',
+    async (_label, flags) => {
+      const onRetry = jest.fn();
+      await renderInTheme(
+        <PartialNotice failedCount={1} noun="refresh" onRetry={onRetry} {...flags} />
+      );
+      const retry = screen.getByLabelText("Couldn't refresh — Retry");
+      expect(retry.props.accessibilityState).toMatchObject({ disabled: true });
+      await fireEvent.press(retry);
+      expect(onRetry).not.toHaveBeenCalled();
+    }
+  );
 
   // Collective nouns are processes and lists, not countable items: the count
   // template rendered "1 refresh failed to load" on every such surface.
@@ -311,6 +378,28 @@ describe('RefreshLine', () => {
           style.backgroundColor === capturedTheme?.colors.accent && style.width === '33.33%'
       )
     ).toBe(true);
+    // Faded at the pass ends so the loop reset is not a hard teleport: at
+    // rest (sweep 0) the segment starts transparent.
+    expect(styles.some((style) => style.width === '33.33%' && style.opacity === 0)).toBe(true);
+  });
+
+  it('anchors the sweep at the inline-start (right) edge in RTL', async () => {
+    const original = I18nManager.isRTL;
+    I18nManager.isRTL = true;
+    try {
+      const rendered = await renderInTheme(<RefreshLine />);
+      const styles = styleNodesOf(rendered.toJSON() as StyleNode);
+      // The travelling third carries no `left` and is pinned `right: 0` — in
+      // RTL it sweeps right-to-left with the reading direction instead of
+      // always left-to-right physically.
+      expect(
+        styles.some(
+          (style) => style.width === '33.33%' && style.right === 0 && style.left === undefined
+        )
+      ).toBe(true);
+    } finally {
+      I18nManager.isRTL = original;
+    }
   });
 });
 
@@ -319,8 +408,11 @@ describe('PreviousWindowNote', () => {
     await renderInTheme(<PreviousWindowNote />);
     const note = screen.getByText('Showing previous window');
     expect(note).toBeTruthy();
-    // The fixed-height slot: the footnote line box, reserved either way.
-    expect(flatStyleOf(note).minHeight).toBe(capturedTheme?.type.footnote.lineHeight);
+    // The fixed-height slot: the footnote line box scaled by the user's
+    // type size, reserved either way.
+    expect(flatStyleOf(note).minHeight).toBe(
+      (capturedTheme?.type.footnote.lineHeight ?? 0) * windowFontScale()
+    );
     expect(flatStyleOf(note).fontWeight).toBe(capturedTheme?.type.footnote.fontWeight);
   });
 
@@ -328,134 +420,25 @@ describe('PreviousWindowNote', () => {
     const rendered = await renderInTheme(<PreviousWindowNote visible={false} />);
     expect(screen.queryByText('Showing previous window')).toBeNull();
     const styles = styleNodesOf(rendered.toJSON() as StyleNode);
-    expect(
-      styles.some((style) => style.minHeight === capturedTheme?.type.footnote.lineHeight)
-    ).toBe(true);
-  });
-});
-
-describe('GatedState', () => {
-  const actions = { onCreateManagementKey: jest.fn(), onPasteKey: jest.fn() };
-
-  beforeEach(() => {
-    actions.onCreateManagementKey.mockClear();
-    actions.onPasteKey.mockClear();
+    const expected = (capturedTheme?.type.footnote.lineHeight ?? 0) * windowFontScale();
+    expect(styles.some((style) => style.minHeight === expected)).toBe(true);
   });
 
-  it('renders both §6.9 actions with the spec\u2019s labels', async () => {
-    await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
-    expect(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey)).toBeTruthy();
-    expect(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey)).toBeTruthy();
-  });
-
-  it('wires each action to its own destination', async () => {
-    await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
-    await fireEvent.press(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey));
-    expect(actions.onCreateManagementKey).toHaveBeenCalledTimes(1);
-    expect(actions.onPasteKey).not.toHaveBeenCalled();
-
-    await fireEvent.press(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey));
-    expect(actions.onPasteKey).toHaveBeenCalledTimes(1);
-  });
-
-  it('opens the Management-key docs, and says that is where it goes', async () => {
-    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
-    await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
-    await fireEvent.press(screen.getByRole('link'));
-    expect(openURL).toHaveBeenCalledWith(MANAGEMENT_KEYS_DOCS_URL);
-    openURL.mockRestore();
-  });
-
-  it('reads as an onboarding state, not an error', async () => {
-    await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
-    // §6.9, quoted, and *not* an error: no `alert` role, no "Try again", and
-    // the words the spec names for this exact case. The title carries that
-    // headline; the body deliberately does not repeat it as an opening
-    // sentence (see `MANAGEMENT_REQUIRED_COPY['analytics.query']` in
-    // capabilities.ts), so the old "...needs a management key." sentence
-    // must not reappear as body copy.
-    expect(screen.getByText('Usage analytics needs a Management key')).toBeTruthy();
-    expect(screen.getByText(MANAGEMENT_REQUIRED_COPY['analytics.query'].body)).toBeTruthy();
-    expect(screen.queryByText(/Usage analytics needs a management key\./)).toBeNull();
-    expect(screen.queryByRole('alert')).toBeNull();
-    expect(screen.queryByText('Try again')).toBeNull();
-  });
-
-  it('uses the copy for the capability it was given', async () => {
-    await renderInTheme(<GatedState capability="byok.manage" {...actions} />);
-    // BYOK and key management are different capabilities with different copy.
-    // Rendering the generic `keys.manage` wording here was a real defect: the
-    // card explained a screen the user was not on.
-    expect(screen.getByText(MANAGEMENT_REQUIRED_COPY['byok.manage'].title)).toBeTruthy();
-    expect(screen.queryByText(MANAGEMENT_REQUIRED_COPY['keys.manage'].title)).toBeNull();
-  });
-
-  it('gives both actions an accessibility hint naming their destination', async () => {
-    await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
-    // Mirrors `ManagementGate`: Create said where it goes while Paste said
-    // nothing, so a screen-reader user heard two labels with no consequence
-    // attached to either.
-    expect(
-      screen.getByRole('button', { name: MANAGEMENT_REQUIRED_STATE.actions.createManagementKey })
-        .props.accessibilityHint
-    ).toBe('Opens openrouter.ai in your browser to create a new Management key');
-    expect(
-      screen.getByRole('button', { name: MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey })
-        .props.accessibilityHint
-    ).toBe('Opens the connect screen to paste an existing Management key');
-  });
-
-  // The pair's responsive stack mirrors `ManagementGate`'s: the two `sm`
-  // labels need ~366pt of card-inner width, so below it the pair stacks
-  // full-width instead of wrapping 'Paste…' onto a ragged second line.
-  const mockWindow = (width: number, fontScale: number) =>
-    jest
+  it('scales the reserved slot by fontScale, so large type does not shift a full line', async () => {
+    const spy = jest
       .spyOn(Dimensions, 'get')
-      .mockImplementation(() => ({ width, height: 800, scale: 2, fontScale }) as never);
-  const actionsStyle = () =>
-    StyleSheet.flatten(
-      screen.getByTestId('gated-state-primary-actions').props.style as never
-    ) as unknown as Record<string, unknown>;
-
-  it('stacks the Create/Paste pair full-width on a phone', async () => {
-    const spy = mockWindow(360, 1);
+      .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 3 }) as never);
     try {
-      await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
-      expect(actionsStyle().flexDirection).toBe('column');
-      expect(actionsStyle().alignItems).toBe('stretch');
+      const rendered = await renderInTheme(<PreviousWindowNote visible={false} />);
+      const styles = styleNodesOf(rendered.toJSON() as StyleNode);
+      const expected = (capturedTheme?.type.footnote.lineHeight ?? 0) * 3;
+      expect(styles.some((style) => style.minHeight === expected)).toBe(true);
+      expect(
+        styles.some((style) => style.minHeight === capturedTheme?.type.footnote.lineHeight)
+      ).toBe(false);
     } finally {
       spy.mockRestore();
     }
-  });
-
-  it('keeps the pair side-by-side on a wide viewport', async () => {
-    const spy = mockWindow(768, 1);
-    try {
-      await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
-      expect(actionsStyle().flexDirection).toBe('row');
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  it('stacks the pair at large type even on a wide viewport', async () => {
-    const spy = mockWindow(768, 2);
-    try {
-      await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
-      expect(actionsStyle().flexDirection).toBe('column');
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  it('takes the real 44pt `md` box on web, where hitSlop cannot expand the target', async () => {
-    await withPlatformOS('web', async () => {
-      await renderInTheme(<GatedState capability="analytics.query" {...actions} />);
-      const paste = screen.getByRole('button', {
-        name: MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey,
-      });
-      expect(resolvedStyleOf(paste).minHeight).toBe(44);
-    });
   });
 });
 
@@ -609,6 +592,46 @@ describe('ErrorState', () => {
     spy.mockRestore();
   });
 
+  it('re-announces the same message when a busy retry settles back onto it', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const error = new ApiError({
+      kind: 'server',
+      message: 'The server refused the query.',
+      retryable: true,
+    });
+    const other = new ApiError({
+      kind: 'server',
+      message: 'A different refusal.',
+      retryable: true,
+    });
+    const view = (err: ApiError, busy: boolean) => (
+      <ThemeProvider>
+        <ErrorState error={err} onRetry={() => {}} busy={busy} />
+      </ThemeProvider>
+    );
+    const rendered = await render(view(error, false));
+    expect(spy).not.toHaveBeenCalled();
+    // The retry goes in flight: still nothing to announce.
+    await rendered.rerender(view(error, true));
+    expect(spy).not.toHaveBeenCalled();
+    // …and settles back onto the identical message — a failed retry that a
+    // message compare alone would leave silent.
+    await rendered.rerender(view(error, false));
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith('The server refused the query.');
+    // A quiet rerender with neither transition stays silent.
+    await rendered.rerender(view(error, false));
+    expect(spy).toHaveBeenCalledTimes(1);
+    // A changed message ending a busy read announces once, not twice.
+    await rendered.rerender(view(error, true));
+    await rendered.rerender(view(other, false));
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenLastCalledWith('A different refusal.');
+    spy.mockRestore();
+  });
+
   it('names the Retry-After wait (rounded up, never understated) and disables retry', async () => {
     jest.useFakeTimers();
     try {
@@ -620,11 +643,11 @@ describe('ErrorState', () => {
         retryAfterMs: 90_000,
       });
       await renderInTheme(<ErrorState error={error} onRetry={onRetry} />);
-      // 90s must read as "2 min" (rounded up), never formatCountdown's
-      // floored "1 min" — and the generic "wait a moment" remedy is gone.
-      expect(screen.getByText('Wait about 2 min before trying again.')).toBeTruthy();
+      // 90s must read as "2m" (rounded up), never formatCountdown's
+      // floored "1m" — and the generic "wait a moment" remedy is gone.
+      expect(screen.getByText('Wait about 2m before trying again.')).toBeTruthy();
       expect(screen.queryByText('Wait a moment before retrying.')).toBeNull();
-      const button = screen.getByLabelText('Try again in 2 min');
+      const button = screen.getByLabelText('Try again in 2m');
       expect(button.props.accessibilityState).toMatchObject({ disabled: true });
       await fireEvent.press(button);
       expect(onRetry).not.toHaveBeenCalled();
@@ -668,8 +691,12 @@ describe('ErrorState', () => {
       // deadline, not restart the full 90s.
       jest.setSystemTime(Date.now() + 30_000);
       await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
-      expect(screen.getByLabelText('Try again in 1 min')).toBeTruthy();
-      expect(screen.queryByLabelText('Try again in 2 min')).toBeNull();
+      expect(screen.getByLabelText('Try again in 1m')).toBeTruthy();
+      expect(screen.queryByLabelText('Try again in 2m')).toBeNull();
+      // The prose agrees with the button: it states the wait *remaining*
+      // (60s → "1m"), not the error's original full 90s ("2m").
+      expect(screen.getByText('Wait about 1m before trying again.')).toBeTruthy();
+      expect(screen.queryByText('Wait about 2m before trying again.')).toBeNull();
 
       // …and it runs out 60s later, not a restarted 90s.
       await act(async () => {
@@ -691,17 +718,20 @@ describe('ErrorState', () => {
         retryAfterMs: 90_000,
       });
       await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
-      expect(screen.getByLabelText('Try again in 2 min')).toBeTruthy();
+      expect(screen.getByLabelText('Try again in 2m')).toBeTruthy();
 
-      // The clock jumps 30s (device slept, NTP step) without the interval
-      // firing per second: one tick must land on the deadline's remaining
-      // wait (~59s), where a decrementing counter would still read ~89s.
+      // The clock jumps 30s (device slept, NTP step) without any tick
+      // firing: the next wake (the adaptive minute-boundary timer, shifted
+      // with the clock) lands 30s of timer-time later, at which point the
+      // deadline's remaining wait is ~29s — where a decrementing counter
+      // that only aged by ticks fired would still read ~59s.
       jest.setSystemTime(Date.now() + 30_000);
       await act(async () => {
-        jest.advanceTimersByTime(1_000);
+        jest.advanceTimersByTime(31_000);
       });
-      expect(screen.queryByLabelText('Try again in 2 min')).toBeNull();
-      expect(screen.getByLabelText(/Try again in (59|60)s/)).toBeTruthy();
+      expect(screen.queryByLabelText('Try again in 2m')).toBeNull();
+      expect(screen.queryByLabelText(/Try again in (59|60)s/)).toBeNull();
+      expect(screen.getByLabelText(/Try again in (29|30)s/)).toBeTruthy();
     } finally {
       jest.useRealTimers();
     }
@@ -719,7 +749,7 @@ describe('ErrorState', () => {
     // The remedy names the same wait `waitLabel` already names; printing
     // both says the wait twice.
     expect(screen.queryByText('Wait 60 seconds before trying again.')).toBeNull();
-    expect(screen.getByText('Wait about 1 min before trying again.')).toBeTruthy();
+    expect(screen.getByText('Wait about 1m before trying again.')).toBeTruthy();
   });
 
   it('still renders a non-wait remedy beside the wait label', async () => {
@@ -732,7 +762,7 @@ describe('ErrorState', () => {
     });
     await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
     expect(screen.getByText('Too many requests — give the key a breath.')).toBeTruthy();
-    expect(screen.getByText('Wait about 1 min before trying again.')).toBeTruthy();
+    expect(screen.getByText('Wait about 1m before trying again.')).toBeTruthy();
   });
 
   it('renders a tappable opener for a URL remedy instead of dead text', async () => {
@@ -763,6 +793,55 @@ describe('ErrorState', () => {
     openURL.mockRestore();
   });
 
+  it('prefers the error’s carried remedyUrl — the tier-aware page — over the kind', async () => {
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+    try {
+      // A tier-known 401 carries the page its credential tier uses; the kind
+      // alone (`unauthorized`) must not substitute the inference-keys page
+      // for a Management key (or vice versa).
+      const error = new ApiError({
+        kind: 'unauthorized',
+        message: 'That key was rejected.',
+        remedyUrl: KEYS_URL,
+      });
+      await renderInTheme(<ErrorState error={error} />);
+      await fireEvent.press(screen.getByRole('link', { name: 'openrouter.ai/settings/keys' }));
+      expect(openURL).toHaveBeenCalledWith(KEYS_URL);
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('renders no opener for a tier-blind 401, whose remedy names two pages', async () => {
+    // The default `unauthorized` remedy carries `remedyUrl: null`: guessing
+    // either page is wrong for the other credential class.
+    const error = new ApiError({
+      kind: 'unauthorized',
+      message: 'That key was rejected.',
+    });
+    await renderInTheme(<ErrorState error={error} />);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText('openrouter.ai/settings/keys')).toBeNull();
+    expect(screen.queryByText('openrouter.ai/settings/management-keys')).toBeNull();
+  });
+
+  it('renders no opener for an unauthenticated error with no carried remedyUrl', async () => {
+    // The kind alone would derive the credits opener; an unauthenticated
+    // error must not send a reader with no usable credential to fix their
+    // balance. (Constructed as a bare shape: the `ApiError` constructor's
+    // kind defaults always fill `remedyUrl`, so `undefined` + unauthenticated
+    // is only reachable this way — the guard is what `remedyLinkFor` owns.)
+    const error = {
+      kind: 'insufficient_credits',
+      message: 'Your OpenRouter account is out of credits.',
+      retryable: false,
+      authenticated: false,
+      remedyUrl: undefined,
+    } as unknown as ApiError;
+    await renderInTheme(<ErrorState error={error} />);
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
   it('lets a caller’s remedyAction replace the built-in opener', async () => {
     const error = new ApiError({
       kind: 'insufficient_credits',
@@ -776,6 +855,93 @@ describe('ErrorState', () => {
     );
     expect(screen.getByText('Open credits page')).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'openrouter.ai/settings/credits' })).toBeNull();
+  });
+
+  it('retires the wait prose at expiry and does not resurrect the server wait remedy', async () => {
+    jest.useFakeTimers();
+    try {
+      const error = new ApiError({
+        kind: 'rate_limited',
+        message: 'OpenRouter is rate limiting this key.',
+        retryable: true,
+        retryAfterMs: 60_000,
+        remedy: 'Wait 60 seconds before trying again.',
+      });
+      await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
+      expect(screen.getByText('Wait about 1m before trying again.')).toBeTruthy();
+      expect(screen.queryByText('Wait 60 seconds before trying again.')).toBeNull();
+
+      await act(async () => {
+        jest.advanceTimersByTime(60_000);
+      });
+      // Both wait statements retire together: no stale "Wait about…" prose,
+      // and the suppressed server remedy must not reappear above the
+      // now-enabled button (suppression keys on the wait's presence).
+      expect(screen.queryByText(/Wait about/)).toBeNull();
+      expect(screen.queryByText('Wait 60 seconds before trying again.')).toBeNull();
+      expect(screen.getByLabelText('Try again')).toBeTruthy();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not tick while blurred, and snaps to the deadline on refocus', async () => {
+    jest.useFakeTimers();
+    try {
+      mockTabFocused = false;
+      const error = new ApiError({
+        kind: 'rate_limited',
+        message: 'OpenRouter is rate limiting this key.',
+        retryable: true,
+        retryAfterMs: 30_000,
+      });
+      const makeTree = () => (
+        <ThemeProvider>
+          <ErrorState error={error} onRetry={() => {}} />
+        </ThemeProvider>
+      );
+      const rendered = await render(makeTree());
+      expect(screen.getByLabelText('Try again in 30s')).toBeTruthy();
+
+      // 10s pass while blurred: no timer runs, the (invisible) label is
+      // not aged by ticks nobody fired.
+      await act(async () => {
+        jest.advanceTimersByTime(10_000);
+      });
+      expect(screen.getByLabelText('Try again in 30s')).toBeTruthy();
+
+      // Refocus snaps recomputed from the deadline: 20s actually remain.
+      // (A fresh element — rerendering the identical element object bails
+      // out before the focus hook re-reads.)
+      mockTabFocused = true;
+      await rendered.rerender(makeTree());
+      expect(screen.getByLabelText('Try again in 20s')).toBeTruthy();
+    } finally {
+      mockTabFocused = true;
+      jest.useRealTimers();
+    }
+  });
+
+  it('says so when no browser handles a remedy URL, naming the address to type', async () => {
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(false);
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const error = new ApiError({
+        kind: 'insufficient_credits',
+        message: 'Your OpenRouter account is out of credits.',
+      });
+      await renderInTheme(<ErrorState error={error} />);
+      await fireEvent.press(screen.getByRole('link', { name: 'openrouter.ai/settings/credits' }));
+      expect(openURL).toHaveBeenCalledWith(CREDITS_URL);
+      expect(announceSpy).toHaveBeenCalledWith(
+        "Couldn't open your browser — go to openrouter.ai/settings/credits yourself."
+      );
+    } finally {
+      openURL.mockRestore();
+      announceSpy.mockRestore();
+    }
   });
 });
 
@@ -832,6 +998,58 @@ describe('Disclosure', () => {
     expect(screen.queryByText('Because the cap protects the whole balance.')).toBeNull();
   });
 
+  it('fires a selection haptic on press — the primitive owns it (ToggleRow contract)', async () => {
+    const selection = Haptics.selectionAsync as jest.Mock;
+    selection.mockClear();
+    await renderInTheme(
+      <Disclosure>
+        <Text>Because the cap protects the whole balance.</Text>
+      </Disclosure>
+    );
+    expect(selection).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
+    expect(selection).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes the pressed fill while pressed, with no opacity dim on the labels', async () => {
+    // The responder grant a real touch drives through Pressability, which
+    // flips the Pressable into its pressed state (the Button.test.tsx
+    // precedent) — the callback's `pressed` is RN-internal, not synthetic.
+    const touchEvent = {
+      persist: () => {},
+      stopPropagation: () => {},
+      preventDefault: () => {},
+      nativeEvent: {
+        timestamp: 1,
+        locationX: 10,
+        locationY: 10,
+        pageX: 10,
+        pageY: 10,
+        target: 1,
+        touches: [],
+        changedTouches: [],
+      },
+    };
+    await renderInTheme(
+      <Disclosure>
+        <Text>Because the cap protects the whole balance.</Text>
+      </Disclosure>
+    );
+    const toggle = () => screen.getByRole('button', { name: 'Why this matters' });
+    // At rest the row is transparent; pressed takes the same
+    // `surfacePressed` fill hover takes — never an opacity dim over the
+    // labels (whose contrast on that fill is pinned in the tokens).
+    await waitFor(() => expect(flatStyleOf(toggle()).backgroundColor).toBe('transparent'));
+    await fireEvent(toggle(), 'responderGrant', touchEvent);
+    await waitFor(() =>
+      expect(flatStyleOf(toggle()).backgroundColor).toBe(capturedTheme?.colors.surfacePressed)
+    );
+    expect(flatStyleOf(toggle()).opacity).toBeUndefined();
+    // No release leg: a responder release after the grant no longer reaches
+    // Pressability in this environment (the Button.test.tsx precedent) —
+    // the rest state above is the release's destination.
+  });
+
   it('mirrors `expanded` as aria-expanded on web, where RNW drops accessibilityState', async () => {
     await withPlatformOS('web', async () => {
       await renderInTheme(
@@ -848,7 +1066,65 @@ describe('Disclosure', () => {
       expect(toggle().props.accessibilityState).toEqual({ expanded: false });
       await fireEvent.press(toggle());
       expect(toggle().props.accessibilityState).toEqual({ expanded: true });
+      // The revealed content is a programmatic-focus landing (tabIndex -1):
+      // focusing it scrolls it into view on web.
+      expect(screen.getByTestId('disclosure-content').props.tabIndex).toBe(-1);
     });
+  });
+
+  it('moves accessibility focus into the revealed content on expand, not on mount', async () => {
+    const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
+    // The RN preset's method is a shared mock fn across tests in this file
+    // (earlier Disclosure presses already landed on it) — count from zero.
+    spy.mockClear();
+    try {
+      await renderInTheme(
+        <Disclosure>
+          <Text>Because the cap protects the whole balance.</Text>
+        </Disclosure>
+      );
+      expect(spy).not.toHaveBeenCalled();
+      await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('does not schedule a no-op chevron animation on mount or an unchanged rerender, only on a flip', async () => {
+    // The `ToggleRow.test.tsx` counting pattern: swap the mock's `withTiming`
+    // for a counting wrapper and restore it in `finally`.
+    const mock = jest.requireMock('react-native-reanimated') as {
+      withTiming: (...args: unknown[]) => unknown;
+    };
+    const original = mock.withTiming;
+    const timingSpy = jest.fn((...args: unknown[]) => original(...args));
+    mock.withTiming = timingSpy;
+    const tree = (open: boolean) => (
+      <ThemeProvider>
+        <Disclosure defaultOpen={open}>
+          <Text>Because the cap protects the whole balance.</Text>
+        </Disclosure>
+      </ThemeProvider>
+    );
+    try {
+      const rendered = await renderInTheme(
+        <Disclosure>
+          <Text>Because the cap protects the whole balance.</Text>
+        </Disclosure>
+      );
+      // Mount seeds the rotation at its final angle: animating to it again
+      // is a full-duration no-op per disclosure (eight warming in Settings).
+      expect(timingSpy).not.toHaveBeenCalled();
+      await rendered.rerender(tree(false));
+      expect(timingSpy).not.toHaveBeenCalled();
+
+      await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
+      expect(timingSpy).toHaveBeenCalledTimes(1);
+      expect(timingSpy).toHaveBeenCalledWith(90, expect.objectContaining({}));
+    } finally {
+      mock.withTiming = original;
+    }
   });
 });
 
@@ -862,6 +1138,48 @@ describe('announce', () => {
     announce('');
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
+  });
+
+  it('writes to a visually-hidden aria-live region on web, where announceForAccessibility is an RNW stub', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const node = {
+      textContent: '',
+      style: { cssText: '' },
+      setAttribute: jest.fn(),
+      attributes: {} as Record<string, string>,
+    };
+    const originalDocument = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        createElement: () => node,
+        body: { appendChild: jest.fn(), contains: () => true },
+        documentElement: { appendChild: jest.fn() },
+      },
+      configurable: true,
+    });
+    try {
+      await withPlatformOS('web', async () => {
+        announce('Daily cap saved');
+        expect(node.textContent).toContain('Daily cap saved');
+        const first = node.textContent;
+        // A repeat of the same message still changes the region's value
+        // (alternated trailing suffix), so it re-announces.
+        announce('Daily cap saved');
+        expect(node.textContent).toContain('Daily cap saved');
+        expect(node.textContent).not.toBe(first);
+      });
+      // No double-speak: the native path is not also called on web.
+      expect(spy).not.toHaveBeenCalled();
+      expect(node.setAttribute).toHaveBeenCalledWith('aria-live', 'polite');
+    } finally {
+      Object.defineProperty(globalThis, 'document', {
+        value: originalDocument,
+        configurable: true,
+      });
+      spy.mockRestore();
+    }
   });
 });
 
@@ -932,6 +1250,43 @@ describe('InlineLink row variant', () => {
     await fireEvent.press(link);
     expect(onPress).toHaveBeenCalledTimes(1);
   });
+
+  it('shows the external glyph before the chevron for a link row, and not for a button row', async () => {
+    // `Icon` reaches the host tree as a `SymbolView` whose `name` prop is the
+    // platform spec object ({ios, android}); collect every glyph name in it.
+    const glyphNamesOf = (tree: { toJSON: () => unknown }) => {
+      const names: string[] = [];
+      walkTree(tree.toJSON(), (node) => {
+        const spec = node.props?.name as { ios?: string; android?: string } | string | undefined;
+        if (typeof spec === 'string') names.push(spec);
+        else if (spec) names.push(spec.ios ?? '', spec.android ?? '');
+      });
+      return names;
+    };
+    const linkTree = await renderInTheme(
+      <InlineLink
+        label="openrouter.ai/settings/credits"
+        role="link"
+        variant="row"
+        onPress={() => {}}
+      />
+    );
+    expect(glyphNamesOf(linkTree)).toContain('arrow.up.right.square');
+    expect(glyphNamesOf(linkTree)).toContain('chevron.right');
+
+    const buttonTree = await renderInTheme(
+      <InlineLink label="Retry" role="button" variant="row" onPress={() => {}} />
+    );
+    expect(glyphNamesOf(buttonTree)).not.toContain('arrow.up.right.square');
+  });
+
+  it('honours an accessibilityLabel override (label-in-name default otherwise)', async () => {
+    await renderInTheme(
+      <InlineLink label="Retry" accessibilityLabel="Retry workspace names" onPress={() => {}} />
+    );
+    expect(screen.getByRole('button', { name: 'Retry workspace names' })).toBeTruthy();
+    expect(screen.getByText('Retry')).toBeTruthy();
+  });
 });
 
 describe('InlineLink inline variant', () => {
@@ -952,6 +1307,75 @@ describe('InlineLink inline variant', () => {
       expect(style.minHeight).toBe(44);
       expect(style.justifyContent).toBe('center');
     });
+  });
+
+  it('takes the hover treatment while pressed — accent-pressed underlined ink, never an opacity dim', async () => {
+    await renderInTheme(<InlineLink label="Retry" onPress={() => {}} />);
+    const link = () => screen.getByRole('button', { name: 'Retry' });
+    const textStyle = () => flatStyleOf(screen.getByText('Retry'));
+    expect(textStyle().color).toBe(capturedTheme?.colors.accent);
+    expect(textStyle().textDecorationLine).toBe('none');
+
+    fireEvent(link(), 'pressIn');
+    // The light accent label under an opacity dim fell to 2.99:1 pressed;
+    // pressed now reads exactly like hover instead.
+    await waitFor(() => expect(textStyle().color).toBe(capturedTheme?.colors.accentPressed));
+    expect(textStyle().textDecorationLine).toBe('underline');
+    expect(resolvedStyleOf(link()).opacity).toBeUndefined();
+
+    fireEvent(link(), 'pressOut');
+    await waitFor(() => expect(textStyle().color).toBe(capturedTheme?.colors.accent));
+    expect(textStyle().textDecorationLine).toBe('none');
+  });
+
+  it('takes the surfacePressed hover wash on web hover, like Button/ListRow', async () => {
+    await renderInTheme(<InlineLink label="Retry" onPress={() => {}} />);
+    const link = () => screen.getByRole('button', { name: 'Retry' });
+    expect(resolvedStyleOf(link()).backgroundColor).toBeUndefined();
+
+    fireEvent(link(), 'hoverIn');
+    await waitFor(() =>
+      expect(resolvedStyleOf(link()).backgroundColor).toBe(capturedTheme?.colors.surfacePressed)
+    );
+    expect(resolvedStyleOf(link()).borderRadius).toBe(capturedTheme?.radius.sm);
+    expect(flatStyleOf(screen.getByText('Retry')).color).toBe(capturedTheme?.colors.accentPressed);
+
+    fireEvent(link(), 'hoverOut');
+    await waitFor(() => expect(resolvedStyleOf(link()).backgroundColor).toBeUndefined());
+  });
+
+  it('shows the external glyph for a link, and not for a button, keeping the label text intact', async () => {
+    const glyphNamesOf = (tree: { toJSON: () => unknown }) => {
+      const names: string[] = [];
+      walkTree(tree.toJSON(), (node) => {
+        const spec = node.props?.name as { ios?: string; android?: string } | string | undefined;
+        if (typeof spec === 'string') names.push(spec);
+        else if (spec) names.push(spec.ios ?? '', spec.android ?? '');
+      });
+      return names;
+    };
+    const linkTree = await renderInTheme(
+      <InlineLink label="How Management keys work" role="link" onPress={() => {}} />
+    );
+    expect(glyphNamesOf(linkTree)).toContain('arrow.up.right.square');
+    // The label stays its own text node, so text queries match exactly as
+    // they did with no glyph beside it.
+    expect(screen.getByText('How Management keys work')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'How Management keys work' })).toBeTruthy();
+
+    const buttonTree = await renderInTheme(<InlineLink label="Retry" onPress={() => {}} />);
+    expect(glyphNamesOf(buttonTree)).not.toContain('arrow.up.right.square');
+  });
+
+  it('renders disabled (announced, inert, disabled ink) when the action cannot run', async () => {
+    const onPress = jest.fn();
+    await renderInTheme(<InlineLink label="Retry" onPress={onPress} disabled />);
+    const link = screen.getByRole('button', { name: 'Retry' });
+    expect(link.props.accessibilityState).toMatchObject({ disabled: true });
+    const textStyle = flatStyleOf(screen.getByText('Retry'));
+    expect(textStyle.color).toBe(capturedTheme?.colors.textDisabled);
+    await fireEvent.press(link);
+    expect(onPress).not.toHaveBeenCalled();
   });
 });
 
@@ -1066,12 +1490,44 @@ describe('SkeletonPulse / SkeletonBars', () => {
     ).toBe(true);
     // ListRow's leading slot is width 36 and Avatar defaults to 36.
     expect(styles.some((style) => style.width === 36 && style.height === 36)).toBe(true);
-    // Title/subtitle blocks are line boxes (body 22 / caption 18), not glyph
-    // heights, so the row does not grow ~24pt when the data lands.
-    expect(styles.some((style) => style.height === capturedTheme?.type.body.lineHeight)).toBe(true);
-    expect(styles.some((style) => style.height === capturedTheme?.type.caption.lineHeight)).toBe(
-      true
-    );
+    // Title/subtitle blocks are line boxes (body 22 / caption 18 at 1x),
+    // scaled by the user's type size like the real texts, so the row does
+    // not grow when the data lands at any Dynamic Type size.
+    const scale = windowFontScale();
+    expect(
+      styles.some((style) => style.height === (capturedTheme?.type.body.lineHeight ?? 0) * scale)
+    ).toBe(true);
+    expect(
+      styles.some((style) => style.height === (capturedTheme?.type.caption.lineHeight ?? 0) * scale)
+    ).toBe(true);
+  });
+
+  it('scales skeleton block heights by fontScale, so large type does not grow on data landing', async () => {
+    const spy = jest
+      .spyOn(Dimensions, 'get')
+      .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 3 }) as never);
+    try {
+      const rendered = await renderInTheme(
+        <>
+          <SkeletonStats count={1} />
+          <SkeletonList rows={1} />
+        </>
+      );
+      const styles = styleNodesOf(rendered.toJSON() as StyleNode);
+      // Real texts scale their line boxes with fontScale; the blocks that
+      // stand in for them must scale too (at 3x: title2 30→90, body 22→66).
+      expect(
+        styles.some((style) => style.height === (capturedTheme?.type.title2.lineHeight ?? 0) * 3)
+      ).toBe(true);
+      expect(
+        styles.some((style) => style.height === (capturedTheme?.type.body.lineHeight ?? 0) * 3)
+      ).toBe(true);
+      expect(styles.some((style) => style.height === capturedTheme?.type.title2.lineHeight)).toBe(
+        false
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -1125,5 +1581,21 @@ describe('ErrorState busy', () => {
     expect(screen.getByText('Try again')).toBeTruthy();
     await fireEvent.press(screen.getByText('Try again'));
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables the retry while paused (offline) without faking a spinner', async () => {
+    const error = new ApiError({
+      kind: 'offline',
+      message: 'You are offline.',
+      retryable: true,
+    });
+    const onRetry = jest.fn();
+    await renderInTheme(<ErrorState error={error} onRetry={onRetry} paused />);
+    const button = screen.getByLabelText('Try again');
+    // Disabled, and *not* busy: a perpetual spinner over a paused read
+    // would misread as "working" while TanStack holds the refetch.
+    expect(button.props.accessibilityState).toMatchObject({ disabled: true, busy: false });
+    await fireEvent.press(button);
+    expect(onRetry).not.toHaveBeenCalled();
   });
 });

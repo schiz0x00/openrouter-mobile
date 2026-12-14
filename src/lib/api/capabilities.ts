@@ -48,7 +48,7 @@ export const WORKSPACES_URL = 'https://openrouter.ai/workspaces';
  */
 function isSafeModelId(modelId: string): boolean {
   if (!modelId || modelId.length > 256) return false;
-  if (/[\s\u0000-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\\%#?]/.test(modelId))
+  if (/[\s\u0000-\u001F\u007F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\\%#?]/.test(modelId))
     return false;
   return modelId
     .split('/')
@@ -157,14 +157,14 @@ export function can(tier: CredentialTier | null | undefined, capability: Capabil
 }
 
 /**
- * Capabilities a `GatedState` can ever be rendered for: the ones whose absence
+ * Capabilities a `ManagementGate` can ever be rendered for: the ones whose absence
  * is fixed by *upgrading the credential*. `key.introspect`, `models.catalog`
  * and `generation.detail` work with any key, and `completions.send` is the
  * mirror case — a Management key lacks it, and no screen would be fixed by
  * asking for a Management key instead.
  *
  * Typing the record this way means a misspelled or newly-added capability is a
- * compile error rather than a `GatedState` that silently renders nothing.
+ * compile error rather than a gate that silently renders nothing.
  */
 export type GatedCapability = Exclude<
   Capability,
@@ -246,7 +246,7 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
  * Keyed by action rather than held in an array because the two are *not*
  * interchangeable: one opens OpenRouter's Management-key page and the other
  * opens this app's key-entry screen, and an array invites a caller to take
- * `actions[0]` for one and `actions[1]` for the other. `GatedState` is the only
+ * `actions[0]` for one and `actions[1]` for the other. `ManagementGate` is the only
  * reader, and it is the only place either string should be used.
  */
 export const MANAGEMENT_REQUIRED_STATE = {

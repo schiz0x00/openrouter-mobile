@@ -100,7 +100,7 @@ async function swapEpoch() {
 
 beforeEach(() => {
   jest.clearAllMocks();
-  useCredentialStore.setState({ epoch: EPOCH_BEFORE });
+  useCredentialStore.setState({ epoch: EPOCH_BEFORE, status: 'connected' });
 });
 
 describe('useUpdateApiKey across a credential swap', () => {
@@ -308,8 +308,8 @@ describe('assignment counts invalidation', () => {
       memberCount: 7,
     });
     // Neither the two full collection walks nor the (count-free) guardrail
-    // list refetch on a tap any more; only this guardrail's assignment
-    // lists are invalidated on settle.
+    // list refetch on a tap any more; only the touched side's assignment
+    // list is invalidated on settle — the sibling walk cannot have changed.
     expect(invalidateCallsWith(client, countsKey)).toHaveLength(0);
     expect(
       invalidateCallsWith(client, queryKeys.guardrails('management', EPOCH_BEFORE))
@@ -322,13 +322,22 @@ describe('assignment counts invalidation', () => {
     ).toHaveLength(1);
     expect(
       invalidateCallsWith(client, guardrailMemberAssignmentsKey('management', 'gr_1', EPOCH_BEFORE))
-    ).toHaveLength(1);
+    ).toHaveLength(0);
   });
 
-  it('a guardrail deletion invalidates the bulk counts query beside the list', async () => {
+  it('a guardrail deletion folds into the cached bulk counts locally, invalidating only the list', async () => {
     const client = makeClient();
     jest.spyOn(client, 'invalidateQueries');
     mockedOpenrouter.deleteGuardrail.mockResolvedValue({} as never);
+    const countsKey = queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE);
+    client.setQueryData(countsKey, {
+      byGuardrailId: {
+        gr_1: { keyCount: 2, memberCount: 3 },
+        gr_2: { keyCount: 1, memberCount: 1 },
+      },
+      keyCount: 3,
+      memberCount: 4,
+    });
 
     const { result } = await renderHook(() => useDeleteGuardrail('management'), {
       wrapper: wrapper(client),
@@ -337,9 +346,15 @@ describe('assignment counts invalidation', () => {
       await result.current.mutateAsync('gr_1');
     });
 
-    expect(
-      invalidateCallsWith(client, queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE))
-    ).toHaveLength(1);
+    // The deleted guardrail's entry is removed and subtracted from the
+    // totals locally; the two account-wide walks are not re-fired to
+    // relearn an absence.
+    expect(client.getQueryData(countsKey)).toEqual({
+      byGuardrailId: { gr_2: { keyCount: 1, memberCount: 1 } },
+      keyCount: 1,
+      memberCount: 1,
+    });
+    expect(invalidateCallsWith(client, countsKey)).toHaveLength(0);
     expect(
       invalidateCallsWith(client, queryKeys.guardrails('management', EPOCH_BEFORE))
     ).toHaveLength(1);
@@ -409,10 +424,11 @@ describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', (
     });
     await flush();
 
-    expect(mockedOpenrouter.assignMembersToGuardrail).toHaveBeenCalledWith('gr_1', [
-      'user_1',
-      'user_2',
-    ]);
+    expect(mockedOpenrouter.assignMembersToGuardrail).toHaveBeenCalledWith(
+      'gr_1',
+      ['user_1', 'user_2'],
+      expect.any(AbortSignal)
+    );
     expect(mockedOpenrouter.assignKeysToGuardrail).not.toHaveBeenCalled();
     expect(client.getQueryData(membersKey(EPOCH_BEFORE))).toEqual({
       data: [
@@ -476,7 +492,11 @@ describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', (
     await act(async () => {
       await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['user_1'] });
     });
-    expect(mockedOpenrouter.unassignMembersFromGuardrail).toHaveBeenCalledWith('gr_1', ['user_1']);
+    expect(mockedOpenrouter.unassignMembersFromGuardrail).toHaveBeenCalledWith(
+      'gr_1',
+      ['user_1'],
+      expect.any(AbortSignal)
+    );
     expect(client.getQueryData(membersKey(EPOCH_BEFORE))).toEqual({ data: [], totalCount: 2 });
     const calls = (key: readonly unknown[]) =>
       invalidateSpy.mock.calls.filter(
@@ -484,10 +504,10 @@ describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', (
       );
     // No guardrail-list or counts refetch on settle any more: the returned
     // delta folds into the cached counts in `onSuccess` (absent here, so a
-    // no-op), and only this guardrail's assignment lists invalidate.
+    // no-op), and only the touched side's assignment list invalidates.
     expect(calls(queryKeys.guardrails('management', EPOCH_BEFORE))).toHaveLength(0);
     expect(calls(queryKeys.guardrailAssignments('management', 'gr_1', EPOCH_BEFORE))).toHaveLength(
-      1
+      0
     );
     expect(calls(membersKey(EPOCH_BEFORE))).toHaveLength(1);
     expect(calls(queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE))).toHaveLength(0);
@@ -514,6 +534,39 @@ describe('settleOrPaused', () => {
         new Promise((resolve) => setTimeout(() => resolve('timed-out'), 500)),
       ])
     ).resolves.toBe('resolved');
+  });
+
+  it('resolves via the cache subscription when a query pauses mid-flight', async () => {
+    // The doc-comment case: the pull started online (fetching, task never
+    // settles) and the connection drops mid-flight. The synchronous check
+    // cannot see it — only the subscription listener can. Deleting the
+    // `subscribe` call must turn this red (the spinner would hang until
+    // reconnect in production).
+    let listener: (() => void) | undefined;
+    const unsubscribe = jest.fn();
+    let fetchStatus = 'fetching';
+    const fakeClient = {
+      getQueryCache: () => ({
+        subscribe: (cb: () => void) => {
+          listener = cb;
+          return unsubscribe;
+        },
+        getAll: () => [{ state: { fetchStatus } }],
+      }),
+    };
+    const never = new Promise(() => undefined);
+    const settling = settleOrPaused(fakeClient as never, [never]).then(() => 'resolved');
+    // Subscription registered synchronously, nothing paused yet.
+    expect(typeof listener).toBe('function');
+    fetchStatus = 'paused';
+    listener?.();
+    await expect(
+      Promise.race([
+        settling,
+        new Promise((resolve) => setTimeout(() => resolve('timed-out'), 500)),
+      ])
+    ).resolves.toBe('resolved');
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 
   it('resolves when tasks settle with nothing paused', async () => {

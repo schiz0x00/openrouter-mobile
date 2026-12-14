@@ -45,11 +45,11 @@
  * reading.
  */
 
-import { openExternal } from '../../lib/external';
+import { openExternalOrSay } from '../../lib/external';
 import { useQueryClient } from '@tanstack/react-query';
 import { router, Stack, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { View } from 'react-native';
+import { Platform, View, type TextStyle } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
 import { FreshnessNote } from '../../components/FreshnessNote';
@@ -100,7 +100,7 @@ import { summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import type { ApiKey, LimitReset } from '../../lib/api/schemas';
-import { expiryState, formatTimestamp } from '../../lib/format/dates';
+import { expiryState, formatLastUpdated, formatTimestamp } from '../../lib/format/dates';
 import { formatMoney, formatPercent, parseAmountInput } from '../../lib/format/numbers';
 import { openRouterKeyUrl } from '../../lib/legal';
 import type { CredentialProfile } from '../../lib/storage/vault';
@@ -190,7 +190,72 @@ interface NavigationLike {
   dispatch?: (action: never) => void;
 }
 
+/**
+ * Web-only permanently mounted polite live region (connect.tsx precedent):
+ * RNW's `announceForAccessibility` is an empty stub, so web announcements
+ * ride this sr-only node's text changes instead. Null on native, where
+ * `announce()` speaks — one mechanism per platform, never both. Mounted in
+ * EVERY return branch of the screen below: an announcement fired in a branch
+ * whose region is not yet mounted (the deleted-key announcement lands just
+ * before `router.back()` unmounts) would set a message no node carries.
+ */
+const liveRegionSrOnly: TextStyle = {
+  position: 'absolute',
+  width: 1,
+  height: 1,
+  left: -9999,
+  top: 0,
+  opacity: 0,
+  overflow: 'hidden',
+};
+
+function KeyDetailLiveRegion({ message }: { message: string }) {
+  if (Platform.OS !== 'web') return null;
+  return (
+    <Text accessibilityLiveRegion="polite" style={liveRegionSrOnly} testID="key-detail-live-region">
+      {message}
+    </Text>
+  );
+}
+
 /* --------------------------------------------------------------- screen -- */
+
+/**
+ * The one loading shape for this screen, shared by the credential-pending
+ * and data-loading branches so the geometry never shifts when the
+ * credential resolves mid-load. It mirrors the real top box for box: the
+ * wrapping chip row (pills), the one-line label, the meter's
+ * caption-over-8dp-track, the freshness line bare on the page, then the
+ * labelled fields at their real height (the TextField block is its
+ * overline + gap + 48dp-minimum row — ~66dp end to end, which the field
+ * bars below reproduce rather than undershooting at 44).
+ */
+function KeyDetailSkeleton() {
+  const theme = useTheme();
+  return (
+    <SkeletonPulse style={{ gap: theme.spacing.md }}>
+      <View style={{ gap: theme.spacing.sm }}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: theme.spacing.sm }}>
+          <Skeleton width={76} height={24} radius={theme.radius.pill} />
+          <Skeleton width={104} height={24} radius={theme.radius.pill} />
+          <Skeleton width={88} height={24} radius={theme.radius.pill} />
+        </View>
+        <Skeleton width="55%" height={theme.type.caption.lineHeight} />
+        <View style={{ gap: theme.spacing.xs }}>
+          <Skeleton width="45%" height={theme.type.caption.lineHeight} />
+          <Skeleton width="100%" height={8} />
+        </View>
+        <Skeleton width="40%" height={theme.type.caption.lineHeight} />
+      </View>
+      {[0, 1].map((i) => (
+        <View key={i} style={{ gap: theme.spacing.xs }}>
+          <Skeleton width="30%" height={theme.type.overline.lineHeight} />
+          <Skeleton width="100%" height={64} radius={theme.radius.sm} />
+        </View>
+      ))}
+    </SkeletonPulse>
+  );
+}
 
 export default function KeyDetailScreen() {
   const theme = useTheme();
@@ -220,10 +285,114 @@ export default function KeyDetailScreen() {
   );
   const navigation = useNavigation() as unknown as NavigationLike | null | undefined;
 
+  // Web speech (connect.tsx precedent): RNW's announceForAccessibility is an
+  // empty stub, so every announcement here also sets the permanently mounted
+  // sr-only live region (`KeyDetailLiveRegion`, present in every return
+  // branch below). Native renders no region, so `say` must not write state
+  // there: the write alone re-rendered the whole screen for an invisible
+  // node, while `announce` speaks immediately on its own. On web, re-sending
+  // the identical string leaves the DOM unchanged and browsers fire no
+  // second announcement, so a repeat clears the region first and re-sets the
+  // message next frame to force a mutation.
+  const [liveMessage, setLiveMessage] = useState('');
+  const liveMessageRef = useRef('');
+  const sayRepeatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (sayRepeatTimerRef.current) clearTimeout(sayRepeatTimerRef.current);
+    },
+    []
+  );
+  const say = useCallback((msg: string) => {
+    if (Platform.OS !== 'web') {
+      announce(msg);
+      return;
+    }
+    announce(msg);
+    if (sayRepeatTimerRef.current) {
+      clearTimeout(sayRepeatTimerRef.current);
+      sayRepeatTimerRef.current = null;
+    }
+    if (msg === liveMessageRef.current) {
+      liveMessageRef.current = '';
+      setLiveMessage('');
+      sayRepeatTimerRef.current = setTimeout(() => {
+        sayRepeatTimerRef.current = null;
+        liveMessageRef.current = msg;
+        setLiveMessage(msg);
+      }, 50);
+      return;
+    }
+    liveMessageRef.current = msg;
+    setLiveMessage(msg);
+  }, []);
+
+  // Busy state for an explicit retry from the checking-error gate below
+  // (usage.tsx precedent). The store's `isRevalidating` only covers a probe
+  // against an *already connected* credential; a first check never sets it,
+  // so keying the retry button off it alone left the button enabled with no
+  // progress while the probe ran — and the next tap claimed a fresh
+  // supersession token over the one in flight.
+  const credentialRetryInFlightRef = useRef(false);
+  const [credentialRetrying, setCredentialRetrying] = useState(false);
+  const retryCredential = useCallback(async () => {
+    if (credentialRetryInFlightRef.current) return;
+    credentialRetryInFlightRef.current = true;
+    setCredentialRetrying(true);
+    try {
+      await verifyCredential();
+    } finally {
+      credentialRetryInFlightRef.current = false;
+      if (mountedRef.current) setCredentialRetrying(false);
+    }
+  }, [verifyCredential]);
+  const credentialBusy = credentialRetrying || credentialVerifying;
+
+  // Timestamp guard for the bare "Back to keys" pops: a double-tap (or a
+  // press that lands while the pop animation is still running) must not pop
+  // twice and strand the user a screen too far back. Timestamp-based rather
+  // than a latch (cf. `discardHandledRef` below): a no-op back at a root
+  // deep link — where there is nothing to pop — must not wedge the guard, so
+  // the window simply expires.
+  const lastBackRef = useRef(0);
+  const handleBackToKeys = useCallback(() => {
+    const now = Date.now();
+    if (now - lastBackRef.current < 600) return;
+    lastBackRef.current = now;
+    router.back();
+  }, []);
+
+  // Sheet `returnFocus` invokers: the Delete button that opens the delete
+  // sheet, and the Save button focus should land on when the discard sheet
+  // closes back into the form ("Keep editing"). Held on wrapper Views —
+  // `Button` takes no ref — which is all `Sheet` needs: it resolves the node
+  // with `findNodeHandle` and speaks the label where focus cannot move.
+  const deleteInvokerRef = useRef<View>(null);
+  const discardInvokerRef = useRef<View>(null);
+
   const params = useLocalSearchParams<{ hash?: string | string[] }>();
   const hash = (Array.isArray(params.hash) ? params.hash[0] : params.hash) ?? '';
+  // A route-param hash is untrusted input — any string can deep-link here.
+  // The documented shape is 64 lowercase hex, but rather than betting the
+  // screen on the server's exact format, origin-fetched traffic (the
+  // per-hash read, the PATCH/DELETE fallback, the external link) is gated
+  // on a conservative charset/length: dots (path normalisation), slashes,
+  // controls and multi-megabyte params never reach a Management-credential
+  // request or a query key. A key matched out of the list keeps its
+  // list-matched bypass (`listed` / `apiKey.hash` below).
+  const hashIsPlausible = /^[A-Za-z0-9_-]{1,128}$/.test(hash);
 
-  const query = useApiKeys(tier, canManage);
+  // The list observer only needs to live while it can still answer. Once
+  // the per-hash read has answered and the key is known to be beyond the
+  // held list page (`listed === null` with detail data in hand), keeping
+  // the list subscribed costs a 5-minute-interval / on-focus / on-tab-return
+  // GET /keys page (up to 100 rows parsed on the JS thread) for the whole
+  // editing session — for a result that cannot change this screen. The
+  // observer is switched off below (render-phase, like the form sync);
+  // a disabled query still returns its cached data, so `listed` keeps
+  // computing, and the cold mount still resolves it before the switch.
+  const [listObserverEnabled, setListObserverEnabled] = useState(true);
+  const query = useApiKeys(tier, canManage && listObserverEnabled);
   const updateKey = useUpdateApiKey(tier);
   const deleteKey = useDeleteApiKey(tier);
 
@@ -240,10 +409,27 @@ export default function KeyDetailScreen() {
    * therefore visible here immediately, from the cache the mutation already
    * invalidated, instead of after a second round trip.
    */
-  const detail = useApiKey(hash, tier, canManage && listed === null && !query.isPending);
+  const detail = useApiKey(
+    hash,
+    tier,
+    canManage && listed === null && !query.isPending && hashIsPlausible
+  );
   const detailNotFoundEarly = detail.error?.kind === 'not_found';
-  const apiKey =
-    listed ?? (detailNotFoundEarly && query.data !== undefined ? null : (detail.data ?? null));
+  // The list has *settled* when it holds data OR has errored. The early-404
+  // ghost guard must use this same test the render branches use: keying it
+  // on `data !== undefined` alone left a hole where the list failed with no
+  // cached data, the per-hash 404 was ignored, and the retained record
+  // rendered as a live, editable form for a key that no longer exists.
+  const listSettled = query.data !== undefined || query.isError;
+  const apiKey = listed ?? (detailNotFoundEarly && listSettled ? null : (detail.data ?? null));
+  // Render-phase list-observer switch (see `listObserverEnabled` above):
+  // off once the per-hash read is the authority, back on if the held list
+  // turns out to contain this key after all.
+  if (listed === null && detail.data !== undefined && listObserverEnabled) {
+    setListObserverEnabled(false);
+  } else if (listed !== null && !listObserverEnabled) {
+    setListObserverEnabled(true);
+  }
   const queryClient = useQueryClient();
   const online = useIsOnline();
 
@@ -269,6 +455,48 @@ export default function KeyDetailScreen() {
   const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /**
+   * The one refresh path for every branch of this screen: pull-to-refresh
+   * on a settled record and every ErrorState retry alike.
+   *
+   * Authority-aware, because refetching a read that cannot change the
+   * screen is wasted work on a $150 phone: the held list when it contains
+   * this key, the per-hash read alone once it has answered for a
+   * beyond-the-page key, and both only while neither has answered. The
+   * `manualRefreshing` latch runs through `settleOrPaused` so an
+   * offline-paused refetch resolves the latch instead of hanging — and
+   * every retry goes through here, so the latch is actually set by the
+   * retries that display it (the error branches previously called
+   * `refetch()` directly while reading a latch only this screen's
+   * pull-to-refresh ever set, so retries showed no busy state at all and
+   * repeat taps restarted the fetch).
+   */
+  const handleRefresh = useCallback(() => {
+    if (manualRefreshing) return;
+    setManualRefreshing(true);
+    const tasks: Promise<unknown>[] = [];
+    if (listed !== null) {
+      tasks.push(query.refetch());
+    } else if (detail.data !== undefined) {
+      tasks.push(detail.refetch());
+    } else {
+      tasks.push(query.refetch());
+      tasks.push(detail.refetch());
+    }
+    void settleOrPaused(queryClient, tasks).finally(() => setManualRefreshing(false));
+  }, [manualRefreshing, listed, query, detail, queryClient]);
+
+  // Busy for the error branches' retry buttons: the latch, any live fetch,
+  // or a fetch paused offline (which `settleOrPaused` resolves instantly,
+  // so without the paused term an offline "Try again" paints no busy state
+  // and invites repeat taps against a dead network).
+  const refreshBusy =
+    manualRefreshing ||
+    query.isFetching ||
+    detail.isFetching ||
+    query.fetchStatus === 'paused' ||
+    detail.fetchStatus === 'paused';
   // Dirty-guard bookkeeping: the removal action we prevented, and the
   // allow-once flag that lets the confirmed dispatch through the same listener.
   const pendingRemoveActionRef = useRef<unknown>(null);
@@ -363,10 +591,14 @@ export default function KeyDetailScreen() {
   // removal (header back, swipe back, hardware back) and confirm the discard
   // instead of silently losing cap edits. On Discard the stored action is
   // dispatched once through the allow flag; on Keep editing the sheet closes
-  // and the user stays put. Subscribed only while dirty, so a clean screen
-  // navigates normally and a successful save (dirty flips false) disarms it.
+  // and the user stays put. Subscribed only while dirty or saving, so a
+  // clean, idle screen navigates normally and a settled save disarms it.
+  // The pending arm matters even when the optimistic cache write has
+  // already made the form read clean: without it the guard unsubscribed
+  // mid-PATCH and the user could pop to the screen underneath, where the
+  // success path would announce "Saved" over whatever is on top.
   useEffect(() => {
-    if (!dirty || !navigation?.addListener) return;
+    if ((!dirty && !updateKey.isPending) || !navigation?.addListener) return;
     return navigation.addListener('beforeRemove', (event) => {
       if (discardAllowedRef.current) {
         discardAllowedRef.current = false;
@@ -374,10 +606,19 @@ export default function KeyDetailScreen() {
         return;
       }
       event.preventDefault();
+      // A save in flight is not discardable: popping now would land on the
+      // screen underneath mid-PATCH, where the success path announces
+      // "Saved" over whatever is on top. Hold the user here until it
+      // settles; the controls are disabled meanwhile (below), so nothing
+      // can change under the in-flight write either.
+      if (updateKey.isPending) {
+        say('Saving…');
+        return;
+      }
       pendingRemoveActionRef.current = event.data?.action ?? null;
       setConfirmingDiscard(true);
     });
-  }, [dirty, navigation]);
+  }, [dirty, navigation, updateKey.isPending, say]);
 
   const handleKeepEditing = useCallback(() => {
     pendingRemoveActionRef.current = null;
@@ -417,10 +658,10 @@ export default function KeyDetailScreen() {
    * from the keys tab still gets a link rather than a bare list. Empty means no
    * usable link, and the row is not rendered.
    */
-  const keyHash = apiKey?.hash ?? hash;
+  const keyHash = apiKey?.hash ?? (hashIsPlausible ? hash : null);
 
   const handleSave = useCallback(() => {
-    const effectiveHash = apiKey?.hash ?? (hash || null);
+    const effectiveHash = apiKey?.hash ?? (hashIsPlausible ? hash || null : null);
     if (!apiKey || !effectiveHash || !canSave) return;
     const input: {
       name?: string;
@@ -450,7 +691,7 @@ export default function KeyDetailScreen() {
         onSuccess: (updated) => {
           if (updated) syncForm(updated as ApiKey);
           void haptics.success();
-          announce('Saved. OpenRouter applied the change to this key.');
+          say('Saved. OpenRouter applied the change to this key.');
           setSavedAt(Date.now());
           if (savedTimer.current) clearTimeout(savedTimer.current);
           savedTimer.current = setTimeout(() => setSavedAt(null), 2600);
@@ -471,7 +712,9 @@ export default function KeyDetailScreen() {
     keyDisabled,
     updateKey,
     hash,
+    hashIsPlausible,
     syncForm,
+    say,
   ]);
 
   /* ------------------------------------------------------------ delete -- */
@@ -508,7 +751,6 @@ export default function KeyDetailScreen() {
       hash: string;
     }) => {
       setConfirmingDelete(false);
-      void haptics.success();
       // Deleting the credential this app is holding removes the app's own
       // access. Say so by actually doing it, rather than leaving a stored key
       // that now 401s on the next request.
@@ -524,11 +766,11 @@ export default function KeyDetailScreen() {
           (now.profile?.label ?? null) === captured.label &&
           (now.profile?.tier ?? null) === captured.tier &&
           (now.profile?.userId ?? null) === captured.userId);
-      announce(
-        connected && stillSameCredential ? 'Key deleted. You have been signed out.' : 'Key deleted.'
-      );
       if (connected && stillSameCredential) {
         await disconnect();
+        // Announce only after the disconnect settles: saying "signed out"
+        // before awaiting it told the user the credential was gone even
+        // when the keychain clear then failed and it was still stored.
         // Mirror Settings' onDisconnect: a disconnect that left a store
         // error (e.g. the copied key could not be cleared from the
         // clipboard) is announced here, before navigating back — the Keys
@@ -536,12 +778,23 @@ export default function KeyDetailScreen() {
         // when the credential is still stored (the keychain clear failed
         // and the app is still connected), exactly as Settings stays.
         const after = useCredentialStore.getState();
+        if (after.status !== 'disconnected') {
+          if (after.error) {
+            say(after.error.message);
+            void haptics.warning();
+          }
+          return;
+        }
+        say('Key deleted. You have been signed out.');
+        void haptics.success();
         if (after.error) {
-          announce(after.error.message);
+          say(after.error.message);
           void haptics.warning();
-          if (after.status !== 'disconnected') return;
         }
         queryClient.clear();
+      } else {
+        say('Key deleted.');
+        void haptics.success();
       }
       // The delete has landed; any unsaved edits die with the key, so the dirty
       // guard must not intercept this one removal.
@@ -552,11 +805,11 @@ export default function KeyDetailScreen() {
       // the user has since navigated to).
       if (mountedRef.current && isFocusedRef.current) router.back();
     },
-    [connected, disconnect, queryClient]
+    [connected, disconnect, queryClient, say]
   );
 
   const handleConfirmDelete = useCallback(() => {
-    const effectiveHash = apiKey?.hash ?? (hash || null);
+    const effectiveHash = apiKey?.hash ?? (hashIsPlausible ? hash || null : null);
     if (!apiKey || !effectiveHash || deleteKey.isPending) return;
     const storeNow = useCredentialStore.getState();
     const captured = {
@@ -579,21 +832,31 @@ export default function KeyDetailScreen() {
         if (deleteIsConverged(error)) void afterDelete(captured);
       },
     });
-  }, [apiKey, afterDelete, deleteKey, hash]);
+  }, [apiKey, afterDelete, deleteKey, hash, hashIsPlausible]);
 
   /* ------------------------------------------------------------- render -- */
 
-  if (credentialPending && credentialError) {
+  // Settled retryable-checking: status still 'checking', no profile, the
+  // probe error retained. `useCredentialPending` also reports this settled
+  // checking+error shape as pending (its selector includes it), so this
+  // raw-triple branch deliberately precedes the pending skeleton branch
+  // below: the user gets a retry (and pull-to-refresh) instead of a
+  // skeleton, instead of falling through to the Management gate forever —
+  // no retry, no pull-to-refresh, indefinitely offline at first launch.
+  // Mirror the Keys tab's gate on the raw triple instead.
+  if (credentialStatus === 'checking' && profile === null && credentialError) {
     return (
       <Screen
         testID="key-detail-screen"
-        onRefresh={() => void verifyCredential()}
-        refreshing={credentialVerifying}
+        onRefresh={() => void retryCredential()}
+        refreshing={credentialBusy}
+        refreshTitle={undefined}
       >
+        <KeyDetailLiveRegion message={liveMessage} />
         <ErrorState
           error={credentialError}
-          onRetry={() => void verifyCredential()}
-          busy={credentialVerifying}
+          onRetry={() => void retryCredential()}
+          busy={credentialBusy}
         />
       </Screen>
     );
@@ -601,19 +864,15 @@ export default function KeyDetailScreen() {
   if (credentialPending) {
     return (
       <Screen testID="key-detail-screen">
-        <SkeletonPulse style={{ gap: theme.spacing.md }}>
-          <Skeleton width="55%" height={18} />
-          <Skeleton width="100%" height={64} radius={theme.radius.md} />
-          <Skeleton width="100%" height={44} />
-          <Skeleton width="100%" height={44} />
-          <Skeleton width="80%" height={18} />
-        </SkeletonPulse>
+        <KeyDetailLiveRegion message={liveMessage} />
+        <KeyDetailSkeleton />
       </Screen>
     );
   }
   if (credentialStatus === 'invalid' || credentialStatus === 'disconnected') {
     return (
       <Screen testID="key-detail-screen">
+        <KeyDetailLiveRegion message={liveMessage} />
         <EmptyState
           title={
             credentialStatus === 'invalid'
@@ -625,7 +884,7 @@ export default function KeyDetailScreen() {
               ? 'OpenRouter did not accept the stored key, so this key cannot be shown. Connect a different Management key to continue.'
               : 'Connect a Management key to view and edit API keys.'
           }
-          action={<Button label="Back to keys" variant="secondary" onPress={() => router.back()} />}
+          action={<Button label="Back to keys" variant="secondary" onPress={handleBackToKeys} />}
         />
       </Screen>
     );
@@ -633,6 +892,7 @@ export default function KeyDetailScreen() {
   if (!canManage) {
     return (
       <Screen testID="key-detail-screen">
+        <KeyDetailLiveRegion message={liveMessage} />
         <ManagementGate capability="keys.manage" />
       </Screen>
     );
@@ -656,7 +916,6 @@ export default function KeyDetailScreen() {
   const detailFailed = detail.isError && !detailNotFound;
   const listLoading = query.isPending && query.fetchStatus !== 'idle';
   const detailLoading = detail.isPending && detail.fetchStatus !== 'idle';
-  const listSettled = query.data !== undefined || query.isError;
 
   if (
     !apiKey &&
@@ -664,14 +923,17 @@ export default function KeyDetailScreen() {
     (query.fetchStatus === 'paused' || detail.fetchStatus === 'paused' || !online)
   ) {
     return (
-      <Screen testID="key-detail-screen">
+      <Screen
+        testID="key-detail-screen"
+        onRefresh={handleRefresh}
+        refreshing={manualRefreshing || query.isFetching || detail.isFetching}
+        refreshTitle={undefined}
+      >
+        <KeyDetailLiveRegion message={liveMessage} />
         <ErrorState
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-          onRetry={() => {
-            void detail.refetch();
-            void query.refetch();
-          }}
-          busy={manualRefreshing}
+          onRetry={handleRefresh}
+          busy={refreshBusy}
         />
       </Screen>
     );
@@ -680,12 +942,8 @@ export default function KeyDetailScreen() {
   if (!apiKey && (detailLoading || listLoading)) {
     return (
       <Screen testID="key-detail-screen">
-        <SkeletonPulse style={{ gap: theme.spacing.md }}>
-          <Skeleton width="55%" height={18} />
-          <Skeleton width="100%" height={64} radius={theme.radius.md} />
-          <Skeleton width="100%" height={44} />
-          <Skeleton width="100%" height={44} />
-        </SkeletonPulse>
+        <KeyDetailLiveRegion message={liveMessage} />
+        <KeyDetailSkeleton />
       </Screen>
     );
   }
@@ -693,10 +951,11 @@ export default function KeyDetailScreen() {
   if (!apiKey && detailNotFound && listSettled) {
     return (
       <Screen testID="key-detail-screen">
+        <KeyDetailLiveRegion message={liveMessage} />
         <EmptyState
           title="Key not found"
           body="OpenRouter answered that this key is not on the account. It was deleted, possibly from another device — or it belongs to a different OpenRouter account than the one this app is connected to."
-          action={<Button label="Back to keys" variant="secondary" onPress={() => router.back()} />}
+          action={<Button label="Back to keys" variant="secondary" onPress={handleBackToKeys} />}
         />
       </Screen>
     );
@@ -704,26 +963,45 @@ export default function KeyDetailScreen() {
 
   if (!apiKey && detailFailed) {
     return (
-      <Screen testID="key-detail-screen">
-        <ErrorState
-          error={detail.error as ApiError}
-          onRetry={() => {
-            void detail.refetch();
-            void query.refetch();
-          }}
-          busy={manualRefreshing}
-        />
+      <Screen
+        testID="key-detail-screen"
+        onRefresh={handleRefresh}
+        refreshing={manualRefreshing || query.isFetching || detail.isFetching}
+        refreshTitle={undefined}
+      >
+        <KeyDetailLiveRegion message={liveMessage} />
+        <ErrorState error={detail.error as ApiError} onRetry={handleRefresh} busy={refreshBusy} />
       </Screen>
     );
   }
 
   if (!apiKey && query.isError) {
     return (
+      <Screen
+        testID="key-detail-screen"
+        onRefresh={handleRefresh}
+        refreshing={manualRefreshing || query.isFetching || detail.isFetching}
+        refreshTitle={undefined}
+      >
+        <KeyDetailLiveRegion message={liveMessage} />
+        <ErrorState error={query.error as ApiError} onRetry={handleRefresh} busy={refreshBusy} />
+      </Screen>
+    );
+  }
+
+  // An implausible route hash is a verdict about the parameter, not the
+  // account: no fetch was fired for it (above), and once the list has
+  // settled without containing it there is nothing legitimate left to
+  // resolve — say so plainly instead of implying a lookup happened. A
+  // list-matched record never reaches here (`apiKey` would be set).
+  if (!apiKey && hash && !hashIsPlausible && listSettled) {
+    return (
       <Screen testID="key-detail-screen">
-        <ErrorState
-          error={query.error as ApiError}
-          onRetry={() => void query.refetch()}
-          busy={manualRefreshing}
+        <KeyDetailLiveRegion message={liveMessage} />
+        <EmptyState
+          title="Key not found"
+          body="This link does not carry a recognisable key identifier, so nothing was looked up. Open the key from the Keys tab."
+          action={<Button label="Back to keys" variant="secondary" onPress={handleBackToKeys} />}
         />
       </Screen>
     );
@@ -732,10 +1010,11 @@ export default function KeyDetailScreen() {
   if (!apiKey) {
     return (
       <Screen testID="key-detail-screen">
+        <KeyDetailLiveRegion message={liveMessage} />
         <EmptyState
           title="Key not found"
           body="This screen has no hash to look up, so there is nothing to show. Open the key from the Keys tab."
-          action={<Button label="Back to keys" variant="secondary" onPress={() => router.back()} />}
+          action={<Button label="Back to keys" variant="secondary" onPress={handleBackToKeys} />}
         />
       </Screen>
     );
@@ -772,18 +1051,34 @@ export default function KeyDetailScreen() {
     { title: 'BYOK this month', subtitle: 'Current UTC month', value: apiKey.byok_usage_monthly },
   ].filter((row) => (row.value ?? 0) > 0);
 
+  // The delete sheet's usage sentence, built as four explicit complete
+  // strings (reported/unreported × parseable/unparseable creation date,
+  // the date formatted once): fragment assembly lost the period in one
+  // combination and capitalisation in another, in the last text before an
+  // irreversible delete.
+  const createdLabel = formatTimestamp(apiKey.created_at);
+  const usageReported = apiKey.usage !== null && apiKey.usage !== undefined;
+  const deleteUsageCopy =
+    usageReported && createdLabel !== '—'
+      ? `This key has spent ${formatMoney(apiKey.usage)} since it was created on ${createdLabel}. Usage history stays on the account; only the key itself is removed.`
+      : usageReported
+        ? `This key has spent ${formatMoney(apiKey.usage)}. Usage history stays on the account; only the key itself is removed.`
+        : createdLabel !== '—'
+          ? `Spend for this key was not reported since it was created on ${createdLabel}. Usage history stays on the account; only the key itself is removed.`
+          : 'Spend for this key was not reported. Usage history stays on the account; only the key itself is removed.';
+
   return (
     <Screen
       testID="key-detail-screen"
-      onRefresh={() => {
-        if (manualRefreshing) return;
-        setManualRefreshing(true);
-        const tasks: Promise<unknown>[] = [query.refetch()];
-        if (listed === null) tasks.push(detail.refetch());
-        void settleOrPaused(queryClient, tasks).finally(() => setManualRefreshing(false));
-      }}
+      onRefresh={handleRefresh}
       refreshing={manualRefreshing || query.isRefetching || detail.isRefetching}
+      refreshTitle={
+        (listed !== null ? query.dataUpdatedAt : detail.dataUpdatedAt) > 0
+          ? formatLastUpdated(listed !== null ? query.dataUpdatedAt : detail.dataUpdatedAt)
+          : undefined
+      }
     >
+      <KeyDetailLiveRegion message={liveMessage} />
       <Stack.Screen options={{ title: displayName(apiKey) }} />
 
       {/* ------------------------------------------------------ status strip */}
@@ -829,7 +1124,9 @@ export default function KeyDetailScreen() {
                 : `${formatMoney(apiKey.usage)} spent`
               : apiKey.limit_remaining !== null && apiKey.limit_remaining !== undefined
                 ? `${formatMoney(apiKey.limit_remaining)} remaining`
-                : `${formatPercent(used)} of the cap used`}
+                : used === null
+                  ? 'Spend unreported'
+                  : `${formatPercent(used)} of the cap used`}
           </Text>
         </View>
 
@@ -861,7 +1158,14 @@ export default function KeyDetailScreen() {
         <Notice
           tone="warning"
           title="This key has no spend cap"
-          body="OpenRouter will keep serving requests for it until the account balance runs out. An uncapped key has the largest blast radius on the account — set a cap and a reset period below if this key is not otherwise bounded."
+          // The serving claim is conditional: a disabled or expired key
+          // serves nothing (its chip says so), and the warning must not
+          // assert the opposite of the state beside it.
+          body={
+            isDisabledKey || expiry === 'expired'
+              ? 'If this key is enabled and unexpired, OpenRouter will keep serving requests for it until the account balance runs out. An uncapped key has the largest blast radius on the account — set a cap and a reset period below if this key is not otherwise bounded.'
+              : 'OpenRouter will keep serving requests for it until the account balance runs out. An uncapped key has the largest blast radius on the account — set a cap and a reset period below if this key is not otherwise bounded.'
+          }
         />
       ) : isDisabledKey ? (
         <Notice
@@ -880,7 +1184,20 @@ export default function KeyDetailScreen() {
               <Text variant="captionStrong" tone="warning">
                 Unsaved changes
               </Text>
-            ) : undefined
+            ) : (
+              // Reserved slot at the same height: without it the header
+              // grows a line when "Unsaved changes" appears and every field
+              // below jumps. Hidden from assistive tech while empty.
+              <Text
+                variant="captionStrong"
+                testID="unsaved-changes-placeholder"
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                style={{ minHeight: theme.type.captionStrong.lineHeight }}
+              >
+                {''}
+              </Text>
+            )
           }
         />
 
@@ -894,6 +1211,7 @@ export default function KeyDetailScreen() {
           }}
           placeholder="Name"
           error={nameTouched || dirty ? nameError : null}
+          disabled={updateKey.isPending}
         />
 
         <View style={{ gap: theme.spacing.xs }}>
@@ -906,14 +1224,30 @@ export default function KeyDetailScreen() {
             onChange={(next) => {
               setCapMode(next);
               setCapTouched(true);
-              if (next === 'uncapped') announce('Warning: This key can spend the entire balance');
+              if (next === 'uncapped') say('Warning: This key can spend the entire balance');
             }}
             accessibilityLabel="Spend cap"
+            disabled={updateKey.isPending}
           />
-          {capMode === 'uncapped' ? (
-            <Text variant="caption" tone="warning">
-              No limit — this key can spend the entire balance.
-            </Text>
+          {/* The inline warning repeats the top uncapped notice only when
+              that notice is not already on screen: shown when the user
+              chose No limit this session (`capTouched`), or when the
+              connected notice outranks the uncapped one. A seeded-uncapped
+              key otherwise reads the same alarm twice, contradicting the
+              one-notice hierarchy above. Treatment matches the create
+              screen's: warning icon + secondary text in one accessible
+              group. */}
+          {capMode === 'uncapped' && (capTouched || connected) ? (
+            <View
+              style={{ flexDirection: 'row', alignItems: 'center', gap: theme.spacing.sm }}
+              accessible
+              accessibilityLabel="Warning: This key can spend the entire balance"
+            >
+              <Icon name="warning" size={16} color={theme.colors.warning} />
+              <Text variant="caption" tone="secondary" style={{ flexShrink: 1 }}>
+                This key can spend the entire balance
+              </Text>
+            </View>
           ) : null}
         </View>
 
@@ -938,13 +1272,29 @@ export default function KeyDetailScreen() {
             placeholder="e.g. 25"
             keyboardType="decimal-pad"
             error={capError}
-            hint={`OpenRouter rejects requests once the cap is reached. ${resetCaption(reset)}`}
+            disabled={updateKey.isPending}
+            // An unlisted server cadence reads as "Never" in the picker, and
+            // the generic never-caption ("does not refill automatically")
+            // would then assert a policy the server never set. While the
+            // picker still reads Never over a reported cadence, the hint
+            // carries the cadence verbatim instead (touched or not).
+            hint={`OpenRouter rejects requests once the cap is reached. ${
+              reportedReset && reset === 'never'
+                ? `OpenRouter reports this cap as resetting ${reportedReset}.`
+                : resetCaption(reset)
+            }`}
             footer={
-              parsedCap !== null ? (
-                <Text variant="caption" tone="tertiary">
-                  {'= ' + formatMoney(parsedCap)}
-                </Text>
-              ) : null
+              // Always rendered at caption height (empty when unparseable):
+              // the echo line appearing/disappearing shifted the fields
+              // below it, and the exact (non-compact) figure is the one the
+              // reader compares digit by digit against what they typed.
+              <Text
+                variant="caption"
+                tone="tertiary"
+                style={{ minHeight: theme.type.caption.lineHeight }}
+              >
+                {parsedCap !== null ? '= ' + formatMoney(parsedCap, { compact: false }) : ''}
+              </Text>
             }
           />
         ) : null}
@@ -962,10 +1312,15 @@ export default function KeyDetailScreen() {
                 setResetTouched(true);
               }}
               accessibilityLabel="Cap reset period"
+              disabled={updateKey.isPending}
             />
-            <Text variant="caption" tone="tertiary">
-              {resetCaption(reset)}
-            </Text>
+            {/* Suppressed while the hint above carries the verbatim
+                cadence, so the two statements cannot contradict. */}
+            {reportedReset && reset === 'never' ? null : (
+              <Text variant="caption" tone="tertiary">
+                {resetCaption(reset)}
+              </Text>
+            )}
             {reportedReset && resetTouched && reset === 'never' ? (
               // The server reports a cadence the picker cannot express. Say so
               // rather than letting the selector's "Never" stand in for it.
@@ -987,33 +1342,45 @@ export default function KeyDetailScreen() {
             }}
             tone="danger"
             inset
+            disabled={updateKey.isPending}
           />
         </View>
 
         {saveError ? <ErrorState error={saveError} compact /> : null}
 
-        <Button
-          label="Save changes"
-          block
-          onPress={handleSave}
-          disabled={!canSave}
-          loading={updateKey.isPending}
-          accessibilityHint={
-            !dirty
-              ? 'No changes to save'
-              : nameError
-                ? 'Enter a name to save'
-                : capError
-                  ? 'Fix the cap amount to save'
-                  : 'Applies the name, spend cap, reset period and disabled state to this key'
-          }
-        />
+        <View ref={discardInvokerRef}>
+          <Button
+            label="Save changes"
+            block
+            onPress={handleSave}
+            disabled={!canSave}
+            loading={updateKey.isPending}
+            accessibilityHint={
+              !dirty
+                ? 'No changes to save'
+                : nameError
+                  ? 'Enter a name to save'
+                  : capError
+                    ? 'Fix the cap amount to save'
+                    : 'Applies the name, spend cap, reset period and disabled state to this key'
+            }
+          />
+        </View>
 
-        {savedAt ? (
-          <Text variant="caption" tone="success" center>
-            Saved. OpenRouter applied the change to this key.
-          </Text>
-        ) : null}
+        {/* Always rendered at caption height (empty and AT-hidden while
+            unset) so the confirmation appearing after a save does not push
+            the facts sections below it down the screen. */}
+        <Text
+          variant="caption"
+          tone="success"
+          center
+          testID="saved-confirmation"
+          accessibilityElementsHidden={!savedAt}
+          importantForAccessibility={savedAt ? undefined : 'no-hide-descendants'}
+          style={{ minHeight: theme.type.caption.lineHeight }}
+        >
+          {savedAt ? 'Saved. OpenRouter applied the change to this key.' : ''}
+        </Text>
       </Section>
 
       {/* ------------------------------------------------------------ facts */}
@@ -1070,7 +1437,7 @@ export default function KeyDetailScreen() {
           {uncapped ? null : (
             <ListRow
               title="Include BYOK spend in this cap"
-              subtitle="Counts BYOK spend toward this cap"
+              subtitle="Whether BYOK spend counts toward this cap"
               value={onOff(apiKey.include_byok_in_limit)}
               valueTone={
                 apiKey.include_byok_in_limit === null || apiKey.include_byok_in_limit === undefined
@@ -1090,7 +1457,9 @@ export default function KeyDetailScreen() {
               title="Open this key on openrouter.ai"
               subtitle="Revoke it, or see it in the account's key list"
               navigates
-              onPress={() => openExternal(openRouterKeyUrl(keyHash))}
+              onPress={() =>
+                void openExternalOrSay(openRouterKeyUrl(keyHash), say, openRouterKeyUrl(keyHash))
+              }
               accessibilityHint="Opens this key's page on openrouter.ai in your browser"
             />
           ) : null}
@@ -1108,24 +1477,26 @@ export default function KeyDetailScreen() {
         {/* One surface at a time: while the sheet is open it covers this, so
             the same failure is rendered inside the sheet instead. */}
         {deleteError && !confirmingDelete ? <ErrorState error={deleteError} compact /> : null}
-        <Button
-          label={`Delete ${displayName(apiKey)}`}
-          variant="destructive"
-          block
-          leading={<Icon name="delete" size={16} />}
-          onPress={() => {
-            // A failure from the last attempt is not evidence about this one.
-            deleteKey.reset();
-            setDeleteAcknowledged(false);
-            setConfirmingDelete(true);
-          }}
-          accessibilityHint="Opens a confirmation before permanently deleting this key"
-        />
+        <View ref={deleteInvokerRef}>
+          <Button
+            label={`Delete ${displayName(apiKey)}`}
+            variant="destructive"
+            block
+            leading={<Icon name="delete" size={16} />}
+            onPress={() => {
+              // A failure from the last attempt is not evidence about this one.
+              deleteKey.reset();
+              setDeleteAcknowledged(false);
+              setConfirmingDelete(true);
+            }}
+            accessibilityHint="Opens a confirmation before permanently deleting this key"
+          />
+        </View>
         <Button
           label="Manage keys on openrouter.ai"
           variant="secondary"
           size="sm"
-          onPress={() => openExternal(KEYS_URL)}
+          onPress={() => void openExternalOrSay(KEYS_URL, say, 'openrouter.ai/settings/keys')}
           leading={<Icon name="external" size={14} />}
           style={{ alignSelf: 'flex-start' }}
         />
@@ -1137,9 +1508,10 @@ export default function KeyDetailScreen() {
         onRequestClose={handleCloseDelete}
         onBackRequest={handleCloseDelete}
         onBlockedBack={() =>
-          announce('Deletion in progress — please wait. Use “Keep the key” once it settles.')
+          say('Deletion in progress — please wait. Use “Keep the key” once it settles.')
         }
         dismissible={!deleteKey.isPending}
+        returnFocus={{ ref: deleteInvokerRef, label: `Delete ${displayName(apiKey)}` }}
         title={`Delete ${displayName(apiKey)}?`}
         subtitle="This cannot be undone"
       >
@@ -1169,13 +1541,7 @@ export default function KeyDetailScreen() {
           </>
         ) : null}
         <Text variant="caption" tone="secondary">
-          {apiKey.usage === null || apiKey.usage === undefined
-            ? 'Spend for this key was not reported.'
-            : `This key has spent ${formatMoney(apiKey.usage)}`}{' '}
-          {formatTimestamp(apiKey.created_at) === '—'
-            ? ''
-            : `since it was created on ${formatTimestamp(apiKey.created_at)}. `}
-          Usage history stays on the account; only the key itself is removed.
+          {deleteUsageCopy}
         </Text>
         {/* The failure has to be readable *while the sheet is open* — a message
             rendered behind the modal was invisible, so a failed delete looked
@@ -1215,6 +1581,7 @@ export default function KeyDetailScreen() {
         visible={confirmingDiscard}
         testID="discard-changes-sheet"
         onRequestClose={handleKeepEditing}
+        returnFocus={{ ref: discardInvokerRef, label: 'Save changes' }}
         title="Discard changes to this key?"
         subtitle="Your edits have not been saved"
       >

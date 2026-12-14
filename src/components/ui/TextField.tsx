@@ -19,7 +19,12 @@
  *     clipping inside `height: 48`.
  *   - The hint and error are composed onto the real TextInput's
  *     `accessibilityHint` (the visible label is its accessibility label), so
- *     a screen-reader user hears *why* the field is invalid in place.
+ *     a screen-reader user hears *why* the field is invalid in place. On web
+ *     React Native Web drops `accessibilityHint`/`accessibilityState`, so
+ *     the same facts ride `aria-invalid` + `aria-describedby` (pointing at
+ *     whichever hint/error text renders) and, when disabled, `aria-disabled`
+ *     with `tabIndex: -1` — mirroring the native composition, gated on web
+ *     exactly like ToggleRow/Chip.
  *   - Errors announce on transition only: a ref compares the previous error
  *     string and `announceForAccessibility` fires when it changes to a new
  *     non-empty value — never per keystroke while the same error stands.
@@ -28,15 +33,22 @@
  *     changes text in place on an already-live node and announces; a region
  *     mounted with its content would stay silent (one speech mechanism per
  *     platform, so nothing double-speaks).
+ *   - Clearing returns focus to the input: the clear button takes focus on
+ *     press and then unmounts with the emptied value, which would drop
+ *     focus to the body/next stop (#24 — byok's provider-search local
+ *     refocus, generalised here so every search field gets it). The input
+ *     is re-focused (`focus()`, plus iOS accessibility focus to match the
+ *     models/keys search pattern) after `onClear` fires.
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   Platform,
   StyleSheet,
   TextInput,
   View,
+  findNodeHandle,
   type KeyboardTypeOptions,
   type StyleProp,
   type TextInputProps,
@@ -82,7 +94,11 @@ interface TextFieldBaseProps {
   keyboardType?: KeyboardTypeOptions;
   autoComplete?: TextInputProps['autoComplete'];
   autoCapitalize?: TextInputProps['autoCapitalize'];
-  /** Search variant only: clear button shown while `value` is non-empty. */
+  /**
+   * Search variant only: clear button shown while `value` is non-empty.
+   * After it fires, focus returns to the input (the button unmounts with
+   * the emptied value) — callers never need their own refocus.
+   */
   onClear?: () => void;
   clearAccessibilityLabel?: string;
   disabled?: boolean;
@@ -93,6 +109,16 @@ interface TextFieldBaseProps {
   onBlur?: TextInputProps['onBlur'];
   autoFocus?: boolean;
   maxLength?: number;
+  /**
+   * Controlled caret/selection, forwarded verbatim to the TextInput. Lets a
+   * caller snapshot the caret (via `onSelectionChange`) and restore it after
+   * the input is recreated — BYOK's reveal toggle, whose Sheet secure remount
+   * drops the native caret with the old instance. Supplying `selection`
+   * makes it controlled: the caller must feed selection changes back in or
+   * the caret will not move.
+   */
+  selection?: { start: number; end: number };
+  onSelectionChange?: TextInputProps['onSelectionChange'];
   style?: StyleProp<ViewStyle>;
   testID?: string;
   inputRef?: React.Ref<TextInput>;
@@ -147,6 +173,8 @@ export function TextField(props: TextFieldProps) {
     onBlur,
     autoFocus,
     maxLength,
+    selection,
+    onSelectionChange,
     style,
     testID,
     inputRef,
@@ -158,6 +186,40 @@ export function TextField(props: TextFieldProps) {
     label ?? ('accessibilityLabel' in props ? props.accessibilityLabel : undefined);
   const theme = useTheme();
   const [focused, setFocused] = useState(false);
+
+  // The input ref is chosen, not merged: the caller's `inputRef` attaches
+  // exactly as it did before, and only a caller that passes none gets the
+  // internal handle the clear-refocus below drives. (Merging both into one
+  // callback would mean assigning through the caller's ref object — the
+  // React Compiler immutability rule rightly refuses prop mutation, and
+  // every production caller passes an object ref this reads back.)
+  const internalInputRef = useRef<TextInput>(null);
+  const effectiveInputRef = inputRef ?? internalInputRef;
+
+  // Clearing unmounts the clear button itself (#24): land focus back on the
+  // still-mounted input instead of dropping it to the body. Mirrors the
+  // models/keys search pattern — native focus, plus iOS accessibility
+  // focus so VoiceOver lands on the emptied field too. Best-effort: a
+  // detached/test-renderer node has no focus target.
+  const refocusInput = useCallback(() => {
+    // Read at press time, not render time: a caller object ref is assigned
+    // in the commit phase, after the render that mounted the input.
+    const callerNode =
+      inputRef && typeof inputRef === 'object'
+        ? ((inputRef as { current: TextInput | null }).current ?? null)
+        : null;
+    const node = callerNode ?? internalInputRef.current;
+    if (node == null) return;
+    try {
+      node.focus?.();
+      if (Platform.OS === 'ios') {
+        const target = findNodeHandle(node as never) ?? node;
+        if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+      }
+    } catch {
+      // Focus is best-effort only.
+    }
+  }, [inputRef]);
 
   // Announce the error on string transition only (see the header contract).
   // Seeded from the first-render error: an error already present at mount
@@ -182,7 +244,7 @@ export function TextField(props: TextFieldProps) {
         ? theme.colors.accent
         : isSearch
           ? theme.colors.borderStrong
-          : theme.colors.border;
+          : theme.colors.borderStrong;
   // The search variant rests borderless, but focus (or an error/warning
   // state) must still be *visible* — the models search field is the primary
   // web search control, and a borderless field with no focus indication is
@@ -194,6 +256,26 @@ export function TextField(props: TextFieldProps) {
   const showSecureToggle =
     !trailing && Boolean(onSecureToggle) && !isSearch && !disabled && editable !== false;
   const revealIcon: RevealIconName = secure ? 'eye' : 'eye-off';
+
+  // A trailing IconButton (36 native / 44 web box) taller than the text line
+  // would inflate the row past the 48 floor — the search field growing on
+  // its first keystroke when the clear button mounts, a secure-toggle field
+  // standing permanently taller than its plain siblings, and a disabled
+  // toggle field shrinking back. Dropping the row's vertical padding to
+  // `xxs` while a trailing button renders keeps the row at the 48 floor on
+  // both platforms (native: 36 + 2×2 < 48; web: 44 + 2×2 = 48), so the
+  // field height never moves when the button appears, disappears, or is
+  // suppressed by `disabled`. A caller-supplied `trailing` node counts too:
+  // it renders in the same slot under the same floor.
+  const hasTrailingButton = trailing != null || showSecureToggle || showClear;
+
+  // Web description association (see the header contract): the hint/error
+  // line is the only one of the two that renders, so both branches carry
+  // this one id and `aria-describedby` points at whichever is on screen.
+  // useId's colons are valid in an HTML id but awkward in selectors, so
+  // they are stripped; the input and the text share the sanitized value.
+  const descriptionId = useId().replace(/:/g, '');
+  const describedById = error || hint ? descriptionId : undefined;
 
   const inputTextStyle = {
     flex: 1,
@@ -224,7 +306,7 @@ export function TextField(props: TextFieldProps) {
             borderColor,
             backgroundColor: theme.colors.surfaceSunken,
             paddingHorizontal: theme.spacing.md,
-            paddingVertical: theme.spacing.sm,
+            paddingVertical: hasTrailingButton ? theme.spacing.xxs : theme.spacing.sm,
             gap: theme.spacing.sm,
             alignItems: multiline ? 'flex-start' : 'center',
           },
@@ -233,7 +315,7 @@ export function TextField(props: TextFieldProps) {
         {leading ?? (isSearch ? <Icon name="search" size={18} tone="tertiary" /> : null)}
 
         <TextInput
-          ref={inputRef}
+          ref={effectiveInputRef}
           testID={testID}
           value={value}
           onChangeText={onChangeText}
@@ -250,12 +332,21 @@ export function TextField(props: TextFieldProps) {
           onSubmitEditing={onSubmitEditing}
           autoFocus={autoFocus}
           maxLength={maxLength}
+          selection={selection}
+          onSelectionChange={onSelectionChange}
           autoCapitalize={autoCapitalize}
           autoCorrect={false}
           spellCheck={false}
           accessibilityLabel={accessibilityLabel}
           accessibilityHint={[hint, error].filter(Boolean).join(' ') || undefined}
           accessibilityState={{ disabled }}
+          {...(Platform.OS === 'web'
+            ? ({
+                'aria-invalid': Boolean(error),
+                ...(describedById ? { 'aria-describedby': describedById } : null),
+                ...(disabled ? { 'aria-disabled': true, tabIndex: -1 } : null),
+              } as Record<string, unknown>)
+            : null)}
           onFocus={(event) => {
             setFocused(true);
             onFocus?.(event);
@@ -278,7 +369,14 @@ export function TextField(props: TextFieldProps) {
               <Icon name={revealIcon} size={18} tone="tertiary" />
             </IconButton>
           ) : showClear ? (
-            <IconButton label={clearAccessibilityLabel} size={36} onPress={() => onClear?.()}>
+            <IconButton
+              label={clearAccessibilityLabel}
+              size={36}
+              onPress={() => {
+                onClear?.();
+                refocusInput();
+              }}
+            >
               <Icon name="close" size={16} tone="tertiary" />
             </IconButton>
           ) : null)}
@@ -290,11 +388,11 @@ export function TextField(props: TextFieldProps) {
         </Text>
       ) : null}
       {error ? (
-        <Text variant="caption" tone="danger">
+        <Text variant="caption" tone="danger" nativeID={descriptionId}>
           {error}
         </Text>
       ) : hint ? (
-        <Text variant="caption" tone="tertiary">
+        <Text variant="caption" tone="tertiary" nativeID={descriptionId}>
           {hint}
         </Text>
       ) : null}

@@ -19,10 +19,11 @@
  * client-side only, so it cannot observe a hydration pass at all.
  */
 
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { act } from 'react';
-import { Appearance } from 'react-native';
+import { Appearance, Platform } from 'react-native';
 
-import { ThemeProvider, useTheme } from '../ThemeProvider';
+import { resetStoredThemePreferenceForTests, ThemeProvider, useTheme } from '../ThemeProvider';
 
 // jsdom does not implement the web globals React's DOM server build reads at
 // module scope. Node's are drop-ins, and they have to exist before that module
@@ -145,5 +146,70 @@ describe('the theme hydrates against the palette the server rendered', () => {
       root?.unmount();
     });
     container.remove();
+  });
+
+  it('syncs web theme-color metas and the document background to a forced preference', async () => {
+    // `+html.tsx`'s metas/background are keyed to the OS scheme for the
+    // pre-hydration paint. Once the stored preference (here: forced dark on
+    // a light-OS browser) lands, the provider must rewrite both metas to
+    // the resolved background with their `media` dropped — otherwise the
+    // chrome asserts the opposite theme for the whole session.
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { createRoot } = require('react-dom/client') as typeof import('react-dom/client');
+
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    jest.spyOn(Appearance, 'getColorScheme').mockReturnValue('light');
+    await AsyncStorage.setItem('or.theme.v1', 'dark');
+
+    const metas: HTMLMetaElement[] = [];
+    for (const [media, content] of [
+      ['(prefers-color-scheme: light)', '#FCFCFE'],
+      ['(prefers-color-scheme: dark)', '#03080A'],
+    ] as const) {
+      const meta = document.createElement('meta');
+      meta.setAttribute('name', 'theme-color');
+      meta.setAttribute('media', media);
+      meta.setAttribute('content', content);
+      document.head.appendChild(meta);
+      metas.push(meta);
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    let root: ReturnType<typeof createRoot> | null = null;
+    try {
+      await act(async () => {
+        root = createRoot(container);
+        root.render(
+          <ThemeProvider>
+            <Scheme />
+          </ThemeProvider>
+        );
+      });
+      // The stored-preference read and the chrome effect it triggers are
+      // async; give them their ticks.
+      for (let i = 0; i < 5 && container.textContent !== 'dark'; i++) {
+        await act(async () => {});
+      }
+      expect(container.textContent).toBe('dark');
+      for (const meta of metas) {
+        expect(meta.getAttribute('media')).toBeNull();
+        expect(meta.getAttribute('content')).toBe('#03080A');
+      }
+      expect(document.documentElement.style.backgroundColor).toBe('rgb(3, 8, 10)');
+      expect(document.body.style.backgroundColor).toBe('rgb(3, 8, 10)');
+    } finally {
+      await act(async () => {
+        root?.unmount();
+      });
+      container.remove();
+      for (const meta of metas) meta.remove();
+      document.documentElement.style.backgroundColor = '';
+      document.body.style.backgroundColor = '';
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+      await AsyncStorage.removeItem('or.theme.v1');
+      resetStoredThemePreferenceForTests();
+    }
   });
 });

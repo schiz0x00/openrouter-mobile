@@ -175,6 +175,30 @@ export function linearPath(points: readonly Point[]): string {
   return points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${round(p.x)} ${round(p.y)}`).join(' ');
 }
 
+/**
+ * Straight polyline that breaks at every gap: a `null` point (an unmeasured
+ * bucket) ends the current run, and the next measured point opens a new
+ * `M` sub-path — so no segment ever bridges unreported buckets, as a plain
+ * `linearPath` over the non-null points would. Leading, trailing and
+ * consecutive nulls contribute nothing; an all-null (or empty) input is
+ * `''`. A run of one measured point is a bare `M x y`, exactly as
+ * `linearPath` draws a single point (the plot layer marks isolated points
+ * with dots). With no nulls this is byte-identical to `linearPath`.
+ */
+export function linearPathWithGaps(points: readonly (Point | null)[]): string {
+  const parts: string[] = [];
+  let inRun = false;
+  for (const point of points) {
+    if (point === null) {
+      inRun = false;
+      continue;
+    }
+    parts.push(`${inRun ? 'L' : 'M'} ${round(point.x)} ${round(point.y)}`);
+    inRun = true;
+  }
+  return parts.join(' ');
+}
+
 const round = (n: number) => Number(n.toFixed(2));
 
 /**

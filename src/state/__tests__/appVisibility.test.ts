@@ -39,7 +39,12 @@ beforeEach(() => {
   storageMock.removeItem.mockImplementation(async (k: string) => {
     storageMock.__store.delete(k);
   });
-  useAppVisibilityStore.setState({ hidden: false, hydrated: false, saveFailed: false });
+  useAppVisibilityStore.setState({
+    hidden: false,
+    hydrated: false,
+    saveFailed: false,
+    readFailed: false,
+  });
   setAppVisibility(false);
 });
 
@@ -96,6 +101,9 @@ describe('appVisibility store hydration', () => {
     const failed = useAppVisibilityStore.getState();
     expect(failed.hydrated).toBe(false);
     expect(failed.hidden).toBe(false);
+    // The failure itself is surfaced at once (Settings shows the failed-read
+    // detail before any pull-to-refresh), without locking in `hydrated`.
+    expect(failed.readFailed).toBe(true);
     // Nothing was written back over the (unknown) stored value.
     expect(storageMock.setItem).not.toHaveBeenCalled();
     expect(storageMock.removeItem).not.toHaveBeenCalled();
@@ -103,7 +111,29 @@ describe('appVisibility store hydration', () => {
     // The next hydrate retries and now finds the real stored value.
     storageMock.__store.set(APP_VISIBILITY_KEY, 'hidden');
     await useAppVisibilityStore.getState().hydrate();
-    expect(useAppVisibilityStore.getState()).toMatchObject({ hidden: true, hydrated: true });
+    expect(useAppVisibilityStore.getState()).toMatchObject({
+      hidden: true,
+      hydrated: true,
+      readFailed: false,
+    });
+  });
+
+  it('a toggle after a failed read clears readFailed synchronously', async () => {
+    storageMock.getItem.mockRejectedValueOnce(new Error('storage unavailable'));
+    await useAppVisibilityStore.getState().hydrate();
+    expect(useAppVisibilityStore.getState().readFailed).toBe(true);
+
+    // The user's own newer statement supersedes the failed read: cleared in
+    // the same synchronous step that applies the toggle, before any
+    // save/read-back settles.
+    useAppVisibilityStore.getState().setHidden(true);
+    expect(useAppVisibilityStore.getState()).toMatchObject({
+      hidden: true,
+      hydrated: true,
+      readFailed: false,
+    });
+    await flushSave();
+    expect(useAppVisibilityStore.getState().readFailed).toBe(false);
   });
 
   it('a toggle flipped while a read is in flight wins over the read', async () => {

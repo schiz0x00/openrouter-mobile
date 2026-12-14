@@ -21,6 +21,7 @@
  */
 
 import * as Clipboard from 'expo-clipboard';
+import * as ScreenCapture from 'expo-screen-capture';
 import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
@@ -28,11 +29,14 @@ import { AccessibilityInfo, InteractionManager } from 'react-native';
 
 import GenerationDetailScreen from '../[id]';
 import { ApiError } from '../../../lib/api/errors';
+import { useCredentialStore } from '../../../state/credential';
+import { themes } from '../../../theme/tokens';
 import {
   givenApi,
   givenApiFailure,
   mockedOpenrouter,
   renderScreen,
+  routerMock,
   setSearchParams,
   waitFor,
 } from '../../../testing/screen';
@@ -43,10 +47,36 @@ import {
 
 jest.mock('expo-clipboard', () => ({
   setStringAsync: jest.fn(async () => true),
+  getStringAsync: jest.fn(async () => ''),
+}));
+
+// The screen engages the shared ref-counted capture guard from `_layout`
+// (#18); importing it registers NetInfo/SplashScreen wiring at module
+// scope, so those native modules get the same lightweight doubles the
+// root-layout suite uses.
+jest.mock('expo-screen-capture', () => ({
+  preventScreenCaptureAsync: jest.fn(async () => undefined),
+  allowScreenCaptureAsync: jest.fn(async () => undefined),
+}));
+jest.mock('expo-splash-screen', () => ({
+  preventAutoHideAsync: jest.fn(async () => undefined),
+  hideAsync: jest.fn(async () => undefined),
+}));
+jest.mock('@react-native-community/netinfo', () => ({
+  __esModule: true,
+  default: {
+    addEventListener: jest.fn(() => () => undefined),
+    fetch: jest.fn(async () => ({ isConnected: true, isInternetReachable: true })),
+  },
 }));
 
 const mockedClipboard = Clipboard as unknown as {
   setStringAsync: jest.Mock<Promise<boolean>, [string]>;
+};
+
+const mockedScreenCapture = ScreenCapture as unknown as {
+  preventScreenCaptureAsync: jest.Mock<Promise<void>, []>;
+  allowScreenCaptureAsync: jest.Mock<Promise<void>, []>;
 };
 
 const GEN_ID = 'gen-9f8e7d6c5b4a3210fedcba9876543210';
@@ -360,7 +390,8 @@ describe('cost prose', () => {
     );
     expect(result.queryByText(/`usage`/)).toBeNull();
     expect(result.queryByText(/`tool_calls`/)).toBeNull();
-    expect(result.getByText(/tool_calls and stop map onto/)).toBeTruthy();
+    expect(result.getByText(/Its wording may differ from the normalised value above/)).toBeTruthy();
+    expect(result.queryByText(/tool_calls and stop map onto/)).toBeNull();
     // Absence stays explicit: a null cache discount is a row, not a gap.
     expect(result.getAllByText('Not reported').length).toBeGreaterThan(0);
   });
@@ -459,11 +490,34 @@ describe('header model line and clipboard registration (items 9/43)', () => {
       setStringAsync: jest.Mock;
       getStringAsync: jest.Mock;
     };
-    clip.getStringAsync = jest.fn(async () => GEN_ID);
     const result = await renderGeneration(STORED);
-    await fireEvent.press(result.getByLabelText('Copy generation ID'));
-    await waitFor(() => expect(clip.setStringAsync).toHaveBeenCalledWith(GEN_ID));
+
+    // The generation-ID copy: registered on copy, so a wipe clears it
+    // while it is still the clipboard content.
     clip.getStringAsync.mockResolvedValue(GEN_ID);
+    await fireEvent.press(result.getByLabelText('Copy generation ID'));
+    await waitFor(() => expect(result.getByLabelText('Copy generation ID. Copied')).toBeTruthy());
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(clip.setStringAsync).toHaveBeenCalledWith('');
+    resetClipboardSecretRegistry();
+
+    // The debug-summary copy registers through its own handler (a separate
+    // `rememberCopiedSecret` call site): deleting that registration must
+    // fail here, because the screen promises "debug summary copied —
+    // clipboard clears automatically…" for this copy too. The clipboard
+    // double must answer with the exact summary that was copied, which is
+    // what `clearCopiedSecretNow` compares against the registration.
+    clip.setStringAsync.mockClear();
+    await fireEvent.press(result.getByLabelText('Copy debug summary'));
+    await waitFor(() =>
+      expect(result.getByLabelText('Copy debug summary. Debug summary copied')).toBeTruthy()
+    );
+    expect(clip.setStringAsync).toHaveBeenCalledWith(
+      expect.stringContaining('generation debug summary')
+    );
+    const summary = clip.setStringAsync.mock.calls.at(-1)?.[0] as string;
+    clip.getStringAsync.mockResolvedValue(summary);
+    clip.setStringAsync.mockClear();
     await expect(clearCopiedSecretNow()).resolves.toBe(true);
     expect(clip.setStringAsync).toHaveBeenCalledWith('');
     resetClipboardSecretRegistry();
@@ -533,7 +587,7 @@ describe('cost tri-state (unknown is not "differs")', () => {
     );
   });
 
-  it('shows a zero spread at upstream $0 and three-way wording', async () => {
+  it('treats a non-BYOK upstream $0 as the absent sentinel, not a measured charge (#6)', async () => {
     const gen = {
       ...GENERATION,
       total_cost: 0,
@@ -543,10 +597,31 @@ describe('cost tri-state (unknown is not "differs")', () => {
     };
     const result = await renderWith(gen, STORED);
     await waitFor(() =>
-      expect(result.getByText('Charged cost and upstream cost are the same.')).toBeTruthy()
+      expect(result.getByText('Not reported — only sent for BYOK requests.')).toBeTruthy()
     );
-    expect(result.getByText('Difference')).toBeTruthy();
+    expect(result.queryByText('Difference')).toBeNull();
+    expect(result.queryByText('Charged cost and upstream cost are the same.')).toBeNull();
     expect(result.getByText('No cache discount applied.')).toBeTruthy();
+  });
+
+  it('invents no margin over a $0 sentinel upstream on a paid non-BYOK request (#6)', async () => {
+    const gen = { ...GENERATION, upstream_inference_cost: 0 };
+    const result = await renderWith(gen, STORED);
+    await waitFor(() =>
+      expect(result.getByText('Not reported — only sent for BYOK requests.')).toBeTruthy()
+    );
+    expect(result.queryByText('Difference')).toBeNull();
+  });
+
+  it('bills a BYOK upstream charge to the user’s own key, with no margin wording (#6)', async () => {
+    const gen = { ...GENERATION, is_byok: true };
+    const result = await renderWith(gen, STORED);
+    await waitFor(() =>
+      expect(result.getByText(/provider billed directly to your own provider key/)).toBeTruthy()
+    );
+    expect(result.getByText(/not billed by OpenRouter/)).toBeTruthy();
+    expect(result.queryByText(/OpenRouter margin/)).toBeNull();
+    expect(result.queryByText(/provider charged OpenRouter/)).toBeNull();
   });
 
   it('says "paid less" when the spread is negative', async () => {
@@ -584,7 +659,8 @@ describe('all-null generation still renders honestly', () => {
     expect(result.getByText('Provider not reported')).toBeTruthy();
     expect(result.getByText('No attempt chain reported')).toBeTruthy();
     expect(result.getByLabelText(/Total tokens: Not reported/)).toBeTruthy();
-    expect(result.getByLabelText(/Prompt: Not reported tokens/)).toBeTruthy();
+    expect(result.getByLabelText(/Prompt: Not reported/)).toBeTruthy();
+    expect(result.queryByLabelText(/Prompt: Not reported tokens/)).toBeNull();
   });
 
   it('shows the not-logged verdict and note for a nothing-stored payload', async () => {
@@ -625,7 +701,7 @@ describe('content errors and retained refreshes', () => {
     ).refreshControl;
     refreshControl?.props.onRefresh?.();
     await waitFor(
-      () => expect(result.getByLabelText(/Couldn't refresh the content/)).toBeTruthy(),
+      () => expect(result.getByLabelText("Couldn't refresh the content")).toBeTruthy(),
       {
         timeout: 3000,
       }
@@ -941,17 +1017,39 @@ describe('copy confirmations and screen capture', () => {
     const result = await renderGeneration(STORED);
     await waitFor(() =>
       expect(
-        result.getByText(
-          /Copies you make by long-pressing the stored text below are not registered/
-        )
+        result.getByText(/Copies you make by long-pressing selectable text on this screen/)
       ).toBeTruthy()
     );
+    expect(result.getByText(/any error or raw response, and routing ids below/)).toBeTruthy();
   });
 
   it('does not warn about capture protection when it engages', async () => {
+    mockedScreenCapture.preventScreenCaptureAsync.mockImplementation(async () => undefined);
     const result = await renderGeneration(STORED);
     await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    // The shared guard actually engaged — the absence assertion alone passed
+    // identically when protection never ran (#21).
+    await waitFor(() => expect(mockedScreenCapture.preventScreenCaptureAsync).toHaveBeenCalled());
     expect(result.queryByText(/Screen-capture protection could not be blocked/)).toBeNull();
+  });
+
+  it('warns and announces when capture protection cannot engage (#18/#21)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    mockedScreenCapture.preventScreenCaptureAsync.mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      const result = await renderGeneration(STORED);
+      await waitFor(() =>
+        expect(result.getByText(/Screen-capture protection could not be blocked/)).toBeTruthy()
+      );
+      expect(spy).toHaveBeenCalledWith(
+        'Screen-capture protection could not be blocked on this device — stored content below can be captured.'
+      );
+    } finally {
+      spy.mockRestore();
+      mockedScreenCapture.preventScreenCaptureAsync.mockImplementation(async () => undefined);
+    }
   });
 });
 
@@ -1036,15 +1134,17 @@ describe('paused post-error retry is not idle', () => {
       await fireEvent.press(result.getByLabelText('Try again'));
 
       await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      // One verdict (#1): the offline ErrorState already says it, so the
+      // waiting caption is suppressed — the announcement still lands.
+      expect(
+        result.queryByText(
+          'Waiting for connection — will retry automatically when you are back online.'
+        )
+      ).toBeNull();
       await waitFor(() =>
-        expect(
-          result.getByText(
-            'Waiting for connection — will retry automatically when you are back online.'
-          )
-        ).toBeTruthy()
-      );
-      expect(spy).toHaveBeenCalledWith(
-        'Waiting for connection — will retry automatically when you are back online.'
+        expect(spy).toHaveBeenCalledWith(
+          'Waiting for connection — will retry automatically when you are back online.'
+        )
       );
       // The stale server error is no longer also standing as a second verdict.
       expect(result.queryByText('Boom.')).toBeNull();
@@ -1082,5 +1182,272 @@ describe('clipboard claim consistency and singular units', () => {
     expect(result.getByText('result')).toBeTruthy();
     expect(result.getByText('item')).toBeTruthy();
     expect(result.getByText('items')).toBeTruthy();
+  });
+});
+
+/* ------------------------------------------- round-6 regression pins -- */
+
+describe('credential gates (#7)', () => {
+  it('shows a retryable error while checking with a retained credential error', async () => {
+    givenApi({ fetchGeneration: GENERATION, fetchGenerationContent: STORED });
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: null,
+        error: new ApiError({ kind: 'unknown', message: 'Secure store unavailable. Try again.' }),
+      } as never);
+    });
+    await waitFor(() =>
+      expect(result.getByText('Secure store unavailable. Try again.')).toBeTruthy()
+    );
+    expect(result.queryByText('Connect a key')).toBeNull();
+  });
+
+  it('holds a skeleton while the credential is still checking', async () => {
+    givenApi({ fetchGeneration: GENERATION, fetchGenerationContent: STORED });
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await act(async () => {
+      useCredentialStore.setState({ status: 'checking', profile: null, error: null } as never);
+    });
+    await waitFor(() => expect(result.getAllByLabelText('Loading').length).toBeGreaterThan(0));
+    expect(result.queryByText('Connect a key')).toBeNull();
+    expect(result.queryByText(/Connect an account/)).toBeNull();
+  });
+
+  it('uses the invalid headline and different-key copy for a rejected key', async () => {
+    givenApi({ fetchGeneration: GENERATION, fetchGenerationContent: STORED });
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'invalid',
+        profile: null,
+        error: new ApiError({ kind: 'unauthorized', message: 'Rejected.' }),
+      } as never);
+    });
+    await waitFor(() => expect(result.getByText('That key was rejected')).toBeTruthy());
+    expect(result.getByText(/Connect a different key to read this request/)).toBeTruthy();
+  });
+});
+
+describe('malformed id recovery (#5)', () => {
+  it('offers a Back to Activity action that navigates there', async () => {
+    setSearchParams({ id: 'not-a-gen-id' });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await waitFor(() => expect(result.getByText('That is not a generation id')).toBeTruthy());
+    await fireEvent.press(result.getByLabelText('Back to Activity'));
+    expect(routerMock.push).toHaveBeenCalledWith('/activity');
+  });
+});
+
+describe('offline retained content (#1)', () => {
+  it('keeps retained payload under one paused-refresh line, with no unread verdict', async () => {
+    const result = await renderGeneration(STORED);
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    onlineManager.setOnline(false);
+    try {
+      const scrollView = result.getByTestId('generation-detail');
+      const refreshControl = (
+        scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
+      ).refreshControl;
+      refreshControl?.props.onRefresh?.();
+      await waitFor(() =>
+        expect(
+          result.getByText('Showing last loaded content — refresh paused offline.')
+        ).toBeTruthy()
+      );
+      expect(result.getByText('Say hello')).toBeTruthy();
+      expect(result.queryByText('Content unread — you are offline')).toBeNull();
+      expect(result.queryByText('You are offline.')).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it('warns about long-press copies for a failed generation with no stored payload (#19)', async () => {
+    const result = await renderGeneration(FAILED);
+    await waitFor(() => expect(result.getByText('Provider exploded')).toBeTruthy());
+    expect(result.getByText(/any error or raw response, and routing ids below/)).toBeTruthy();
+  });
+});
+
+describe('server string hygiene (#2)', () => {
+  it('collapses newlines and BiDi controls in metadata and the debug summary', async () => {
+    const evil = 'Evil\nprovider_name: spoofed‮name';
+    const gen = { ...GENERATION, provider_name: evil };
+    const result = await renderWith(gen, STORED);
+    await waitFor(() => expect(result.getByText('Evil provider_name: spoofedname')).toBeTruthy());
+
+    mockedClipboard.setStringAsync.mockClear();
+    await fireEvent.press(result.getByLabelText('Copy debug summary'));
+    await waitFor(() => expect(mockedClipboard.setStringAsync).toHaveBeenCalled());
+    const summary = mockedClipboard.setStringAsync.mock.calls.at(-1)?.[0] as string;
+    const providerLines = summary.split('\n').filter((l) => l.startsWith('provider_name:'));
+    expect(providerLines).toHaveLength(1);
+    expect(providerLines[0]).toContain('Evil provider_name: spoofedname');
+  });
+
+  it('falls back to the route id when the server id is empty', async () => {
+    const gen = { ...GENERATION, id: '' };
+    const result = await renderWith(gen, STORED);
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    expect(result.getByText(GEN_ID)).toBeTruthy();
+    const fetchContent = mockedOpenrouter.fetchGenerationContent as unknown as jest.Mock;
+    expect(fetchContent.mock.calls.length).toBeGreaterThan(0);
+    expect(fetchContent.mock.calls.every((c) => JSON.stringify(c).includes(GEN_ID))).toBe(true);
+  });
+});
+
+describe('bounded JSON honesty (#14/#22)', () => {
+  it('labels a depth-capped total as a lower bound', async () => {
+    let deep: Record<string, unknown> = { leaf: 'x'.repeat(50) };
+    for (let i = 0; i < 12; i += 1) deep = { wrap: deep };
+    const result = await renderWith(GENERATION, {
+      input: deep,
+      output: { completion: 'ok', reasoning: null },
+      error: null,
+    });
+    await waitFor(() => expect(result.getByText(/bounded rendering of at least/)).toBeTruthy());
+  });
+
+  it('counts lone surrogates at their JSON-escaped length', async () => {
+    const blob = `${'A'.repeat(310)}\uD800${'\u0001'.repeat(5)}`;
+    const input = { blob };
+    const expectedTotal = JSON.stringify(input, null, 2).length;
+    const result = await renderWith(GENERATION, {
+      input,
+      output: { completion: 'ok', reasoning: null },
+      error: null,
+    });
+    await waitFor(() =>
+      expect(
+        result.getByText(
+          new RegExp(
+            `Showing a bounded rendering of ${expectedTotal.toLocaleString('en-US')} characters`
+          )
+        )
+      ).toBeTruthy()
+    );
+  });
+});
+
+describe('error section deferral and billing (#9/#12)', () => {
+  it('gates retry history behind the heavy reveal but keeps the error head up front', async () => {
+    let reveal: (() => void) | null = null;
+    const spy = jest
+      .spyOn(InteractionManager, 'runAfterInteractions')
+      .mockImplementation((task) => {
+        reveal = task as () => void;
+        return { cancel: jest.fn() } as never;
+      });
+    try {
+      const previous = Array.from({ length: 12 }, (_, i) => ({
+        code: 500 + i,
+        message: `err-${i}`,
+        provider_name: `Prov${i}`,
+        raw: null,
+      }));
+      const result = await renderWith(GENERATION, {
+        ...FAILED,
+        error: { ...FAILED.error, previous_errors: previous },
+      });
+      await waitFor(() => expect(result.getByText('Provider exploded')).toBeTruthy());
+      expect(result.getByLabelText(/Earlier attempt 1/)).toBeTruthy();
+      expect(result.queryByLabelText(/Earlier attempt 12/)).toBeNull();
+      expect(result.getByText(/rest load when the screen settles/)).toBeTruthy();
+
+      await act(async () => {
+        reveal?.();
+      });
+      await waitFor(() => expect(result.getByLabelText(/Earlier attempt 12/)).toBeTruthy());
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('states the billed amount when the header charge is positive', async () => {
+    const result = await renderWith(GENERATION, FAILED);
+    await waitFor(() => expect(result.getByText(/Billed \$0\.01/)).toBeTruthy());
+    expect(result.getByText(/provider time may already have been spent/)).toBeTruthy();
+  });
+
+  it('omits the billing sentence when no charge is shown', async () => {
+    const gen = { ...GENERATION, total_cost: 0, usage: 0, upstream_inference_cost: null };
+    const result = await renderWith(gen, FAILED);
+    await waitFor(() => expect(result.getByText('Provider exploded')).toBeTruthy());
+    expect(result.queryByText(/Billed \$|may still be billed/)).toBeNull();
+    expect(result.getByText(/OpenAI, status 502/)).toBeTruthy();
+  });
+});
+
+describe('count grammar (#10)', () => {
+  it('keys the waterfall noun on the total, not the failed count', async () => {
+    const gen = {
+      ...GENERATION,
+      provider_responses: [
+        makeAttempt({ id: 'a1', status: 502, provider_name: 'A' }),
+        makeAttempt({ id: 'a2', status: null, provider_name: 'B' }),
+        makeAttempt({ id: 'a3', status: null, provider_name: 'C' }),
+        makeAttempt({ id: 'a4', status: null, provider_name: 'D' }),
+        makeAttempt({ id: 'a5', status: null, provider_name: 'E' }),
+      ],
+    };
+    const result = await renderWith(gen, STORED);
+    await waitFor(() =>
+      expect(
+        result.getByLabelText(
+          'No attempt succeeded. 1 of 5 attempts reported failure; 4 had no reported status.'
+        )
+      ).toBeTruthy()
+    );
+  });
+
+  it('speaks one token as "1 token"', async () => {
+    const gen = { ...GENERATION, tokens_prompt: 1, tokens_completion: 2 };
+    const result = await renderWith(gen, STORED);
+    await waitFor(() => expect(result.getByLabelText('Prompt: 1 token')).toBeTruthy());
+    expect(result.queryByLabelText('Prompt: 1 tokens')).toBeNull();
+  });
+
+  it('singularises the show-more hint and leaves an all-shown status (#10/#16)', async () => {
+    const messages = Array.from({ length: 41 }, (_, i) => ({
+      role: 'user',
+      content: `message-body-${i}`,
+    }));
+    const result = await renderWith(GENERATION, {
+      input: { messages },
+      output: { completion: 'ok', reasoning: null },
+      error: null,
+    });
+    await waitFor(() => expect(result.getByText('message-body-39')).toBeTruthy());
+    const hint = result.getByTestId('show-more-messages').props.accessibilityHint as string;
+    expect(hint).toBe('Shows the next 1 message');
+
+    await fireEvent.press(result.getByTestId('show-more-messages'));
+    await waitFor(() => expect(result.getByText('All 41 messages shown.')).toBeTruthy());
+  });
+});
+
+describe('copied check contrast (#0)', () => {
+  it('tones the copied check with the on-accent ink on the primary button', async () => {
+    const result = await renderGeneration(STORED);
+    await fireEvent.press(result.getByLabelText('Copy debug summary'));
+    await waitFor(() => expect(result.getByText('Copied')).toBeTruthy());
+
+    const tints: unknown[] = [];
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const props = (node as { props?: Record<string, unknown> }).props;
+      if (props && 'tintColor' in props) tints.push(props.tintColor);
+      const children = (node as { children?: unknown[] }).children;
+      if (Array.isArray(children)) children.forEach(walk);
+    };
+    walk(result.root);
+    expect(
+      tints.some((t) => t === themes.dark.colors.onAccent || t === themes.light.colors.onAccent)
+    ).toBe(true);
   });
 });

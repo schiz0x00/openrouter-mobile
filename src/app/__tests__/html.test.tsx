@@ -18,6 +18,22 @@ import { ScrollViewStyleReset } from 'expo-router/html';
 
 import Root from '../+html';
 
+/**
+ * The document-title contract is asserted against the root layout's source,
+ * not this tree: the title is emitted through expo-router's helmet slot in
+ * `RootLayout` (`src/app/_layout.tsx`), which this suite cannot render (it
+ * needs the full router/provider harness). A static `<title>` here would
+ * ride behind helmet's empty title — the slot is emitted first in the
+ * exported head — so the pin lives where the working mechanism is. Same
+ * source-read pattern (and narrow `fs`/`path` declarations) as
+ * `lib/__tests__/legal.test.ts`.
+ */
+declare const __dirname: string;
+declare function require(moduleId: string): unknown;
+
+const fs = require('fs') as { readFileSync: (path: string, encoding: string) => string };
+const nodePath = require('path') as { join: (...parts: string[]) => string };
+
 function propsOf(el: ReactElement): Record<string, unknown> {
   return el.props as Record<string, unknown>;
 }
@@ -72,6 +88,15 @@ describe('+html static document', () => {
       ])
     );
     expect(metaProps('color-scheme')).toEqual([expect.objectContaining({ content: 'light dark' })]);
+  });
+
+  it('gives every web page a non-empty document title via the root layout Head', () => {
+    const layout = fs.readFileSync(nodePath.join(__dirname, '../_layout.tsx'), 'utf8');
+    expect(layout).toContain("from 'expo-router/head'");
+    // SDK 57's `expo-router/head` has no `Head.Title` subcomponent (neither
+    // typed nor at runtime — the native builds are null shims): the helmet
+    // child is the raw `<title>` element.
+    expect(layout).toMatch(/<title>\s*OpenRouter Mobile\s*<\/title>/);
   });
 
   it('paints a scheme-matched document background before hydration', () => {

@@ -122,7 +122,7 @@ describe('wipe-generation guard', () => {
     // clears the cache anyway.
     const wipeResult = await clearAllLocalData(client);
     expect(wipeResult.ok).toBe(false);
-    expect(wipeResult.errors.join(' ')).toMatch(/in-flight/i);
+    expect(wipeResult.errors.join(' ')).toMatch(/still finishing/i);
     expect(client.getQueryCache().getAll()).toHaveLength(0);
 
     // The mutation settles *after* the bound and after the clear. Its

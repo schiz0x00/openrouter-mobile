@@ -23,9 +23,11 @@
  * device while all 849 tests stayed green.
  */
 
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { focusManager, onlineManager } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import * as ScreenCapture from 'expo-screen-capture';
+import * as SplashScreen from 'expo-splash-screen';
 import React from 'react';
 import { AccessibilityInfo, AppState, InteractionManager, Platform } from 'react-native';
 
@@ -34,7 +36,10 @@ import { AccessibilityInfo, AppState, InteractionManager, Platform } from 'react
 // (`AppState.addEventListener('change', …)` → `handleFocus(state ===
 // 'active')`) at import time, so a spy installed afterwards would miss the
 // very registration under test and the callback would be unreachable.
+import * as screenCaptureGuard from '../../lib/screenCapture';
+import { PERSIST_MAX_DEFERRAL_MS } from '../../lib/storage/queryCache';
 import { useCredentialStore } from '../../state/credential';
+import { BOOT_DEADLINE_MS, resetStoredThemePreferenceForTests } from '../../theme/ThemeProvider';
 import { TypeScale, themes } from '../../theme/tokens';
 
 interface CapturedRoute {
@@ -120,6 +125,8 @@ jest.mock('expo-splash-screen', () => ({
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
   allowScreenCaptureAsync: jest.fn(async () => undefined),
+  enableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
+  disableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
 }));
 
 function setRootPathname(pathname: string | null): void {
@@ -385,6 +392,43 @@ describe('query-client retry wiring and background cover (items 44/42)', () => {
       ).toHaveLength(0)
     );
   });
+
+  it('does not cover the first frame when the initial AppState is unknown (null)', async () => {
+    // `null` is a real native state before the first AppState event, and an
+    // app that simply starts active may never fire one — initializing the
+    // cover to `currentState !== 'active'` mounted the opaque cover over
+    // the launch frame with nothing queued to clear it. Unknown counts as
+    // active here, exactly as `useTabWarm`'s snapshot treats it.
+    const appState = AppState as unknown as { currentState: string | null };
+    const originalState = appState.currentState;
+    appState.currentState = null;
+    try {
+      await renderRoot();
+      expect(
+        screen.queryAllByTestId('background-cover', { includeHiddenElements: true })
+      ).toHaveLength(0);
+
+      // The cover still engages on a real backgrounding after launch.
+      await act(async () => {
+        fireAppState('background');
+      });
+      await waitFor(() =>
+        expect(
+          screen.queryAllByTestId('background-cover', { includeHiddenElements: true }).length
+        ).toBeGreaterThan(0)
+      );
+      await act(async () => {
+        fireAppState('active');
+      });
+      await waitFor(() =>
+        expect(
+          screen.queryAllByTestId('background-cover', { includeHiddenElements: true })
+        ).toHaveLength(0)
+      );
+    } finally {
+      appState.currentState = originalState;
+    }
+  });
 });
 
 describe('auth-failure credential probe', () => {
@@ -520,27 +564,51 @@ describe('auth-failure credential probe', () => {
 });
 
 describe('web foreground sweep, capture protection and deferred restore', () => {
-  it('classifies only the money routes for native capture protection', () => {
+  it('classifies every route showing account money for native capture protection', () => {
     const layout = require('../_layout') as typeof import('../_layout');
+    // Overview (balance/per-key spend), Usage (per-key spend), Keys (total +
+    // per-key spend), Key detail (usage/limit remaining), Activity (the
+    // 30-day rollup + lookup) and Workspaces (cap amounts): the same figures
+    // protected on one route were capturable on the others while the
+    // predicate was `/` + `/usage` only. Members is protected for the email
+    // roster — third parties' addresses, capturable in recents while every
+    // money figure was blanked.
     expect(layout.isScreenCaptureProtectedPath('/')).toBe(true);
     expect(layout.isScreenCaptureProtectedPath('/usage')).toBe(true);
+    expect(layout.isScreenCaptureProtectedPath('/activity')).toBe(true);
+    expect(layout.isScreenCaptureProtectedPath('/keys')).toBe(true);
+    expect(layout.isScreenCaptureProtectedPath('/key/abc123')).toBe(true);
+    expect(layout.isScreenCaptureProtectedPath('/members')).toBe(true);
+    expect(layout.isScreenCaptureProtectedPath('/workspaces')).toBe(true);
+    // The public catalog stays exempt, as do the reveal-only surfaces (they
+    // hold through the guard themselves) and near-miss prefixes.
     expect(layout.isScreenCaptureProtectedPath('/models')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath('/keys')).toBe(false);
+    expect(layout.isScreenCaptureProtectedPath('/model/openai/gpt-5')).toBe(false);
+    expect(layout.isScreenCaptureProtectedPath('/keys-export')).toBe(false);
+    expect(layout.isScreenCaptureProtectedPath('/key')).toBe(false);
     expect(layout.isScreenCaptureProtectedPath('/connect')).toBe(false);
+    expect(layout.isScreenCaptureProtectedPath('/generation/abc')).toBe(false);
     expect(layout.isScreenCaptureProtectedPath(null)).toBe(false);
   });
 
   it('engages FLAG_SECURE on a protected route and not on an unprotected one', async () => {
     const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    const enable = ScreenCapture.enableAppSwitcherProtectionAsync as jest.Mock;
     prevent.mockClear();
+    enable.mockClear();
     setRootPathname('/usage');
     await renderRoot();
     expect(prevent).toHaveBeenCalledTimes(1);
+    // iOS recents blur rides the same first hold (jest's platform is ios);
+    // `prevent…` alone would leave the app-switcher thumbnail exposed.
+    expect(enable).toHaveBeenCalledTimes(1);
 
     prevent.mockClear();
+    enable.mockClear();
     setRootPathname('/models');
     await renderRoot();
     expect(prevent).not.toHaveBeenCalled();
+    expect(enable).not.toHaveBeenCalled();
     setRootPathname('/');
   });
 
@@ -569,9 +637,17 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
       }),
       removeEventListener: jest.fn(),
     };
+    const windowListeners = new Map<string, (() => void)[]>();
     const globals = globalThis as unknown as Record<string, unknown>;
     globals.document = fakeDocument;
-    globals.window = { addEventListener: jest.fn(), removeEventListener: jest.fn() };
+    globals.window = {
+      addEventListener: jest.fn((event: string, callback: () => void) => {
+        const list = windowListeners.get(event) ?? [];
+        list.push(callback);
+        windowListeners.set(event, list);
+      }),
+      removeEventListener: jest.fn(),
+    };
     const verifySpy = jest
       .spyOn(useCredentialStore.getState(), 'verify')
       .mockResolvedValue('verified');
@@ -594,12 +670,93 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
       });
       expect(verifySpy).not.toHaveBeenCalled();
       fakeDocument.hidden = false;
+
+      // The window-focus arm of the same sweep: a web tab regaining focus
+      // without a visibilitychange (alt-tab back into a visible tab) must
+      // sweep too — retrieving and firing the captured callback is what
+      // pins the registration, which a bare `jest.fn()` window never did.
+      const focusCallbacks = windowListeners.get('focus') ?? [];
+      expect(focusCallbacks.length).toBeGreaterThan(0);
+      verifySpy.mockClear();
+      await act(async () => {
+        focusCallbacks.forEach((callback) => callback());
+      });
+      expect(verifySpy).toHaveBeenCalledWith({ source: 'foreground' });
     } finally {
       platform.OS = originalOS;
       verifySpy.mockRestore();
       // The document/window stubs intentionally stay installed: the
       // setup cleanup unmounts this tree after the test, and the web
       // effect cleanups reach `document`/`window` at unmount time.
+    }
+  });
+
+  it('announces capture failure in neutral screen wording, never as a balance or figure claim', async () => {
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(async () => true);
+    prevent.mockClear();
+    prevent.mockImplementationOnce(async () => {
+      throw new Error('capture unavailable');
+    });
+    setRootPathname('/usage');
+    try {
+      await renderRoot();
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          'Screen-capture protection is unavailable, so this screen can be captured.'
+        )
+      );
+      // "Balances" misnamed screens/tiers with no balance (per-key spend
+      // captions, no-key prompts, Usage); "figures" misnames Members, whose
+      // roster is email addresses. The protected set now spans both, so the
+      // claim is about the screen itself.
+      expect(announceSpy).not.toHaveBeenCalledWith(
+        'Screen-capture protection is unavailable, so balances on this screen can be captured.'
+      );
+      expect(announceSpy).not.toHaveBeenCalledWith(
+        'Screen-capture protection is unavailable, so figures on this screen can be captured.'
+      );
+    } finally {
+      announceSpy.mockRestore();
+      prevent.mockImplementation(async () => undefined);
+      setRootPathname('/');
+    }
+  });
+
+  it('never engages or announces capture protection on web', async () => {
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    const platform = Platform as unknown as { OS: string };
+    const originalOS = platform.OS;
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(async () => true);
+    const globals = globalThis as unknown as Record<string, unknown>;
+    globals.document = {
+      hidden: false,
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+    };
+    globals.window = { addEventListener: jest.fn(), removeEventListener: jest.fn() };
+    prevent.mockClear();
+    platform.OS = 'web';
+    setRootPathname('/usage');
+    try {
+      await renderRoot();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      // Web acquire is a noop resolve: there is no native flag to fail, so
+      // the failure announcement must not fire there either.
+      expect(prevent).not.toHaveBeenCalled();
+      expect(announceSpy).not.toHaveBeenCalledWith(
+        'Screen-capture protection is unavailable, so this screen can be captured.'
+      );
+    } finally {
+      platform.OS = originalOS;
+      announceSpy.mockRestore();
+      setRootPathname('/');
     }
   });
 });
@@ -609,6 +766,8 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
   const { useScreenCaptureProtection } = layout;
   const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
   const allow = ScreenCapture.allowScreenCaptureAsync as jest.Mock;
+  const enable = ScreenCapture.enableAppSwitcherProtectionAsync as jest.Mock;
+  const disable = ScreenCapture.disableAppSwitcherProtectionAsync as jest.Mock;
 
   function CaptureProbe() {
     useScreenCaptureProtection(true);
@@ -638,8 +797,12 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
   beforeEach(() => {
     prevent.mockImplementation(async () => undefined);
     allow.mockImplementation(async () => undefined);
+    enable.mockImplementation(async () => undefined);
+    disable.mockImplementation(async () => undefined);
     prevent.mockClear();
     allow.mockClear();
+    enable.mockClear();
+    disable.mockClear();
     setRootPathname('/models');
   });
 
@@ -650,25 +813,144 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
     await flushTicks();
     prevent.mockImplementation(async () => undefined);
     allow.mockImplementation(async () => undefined);
+    enable.mockImplementation(async () => undefined);
+    disable.mockImplementation(async () => undefined);
     setRootPathname('/');
+  });
+
+  it('re-exports the lib guard from the root layout (one counter, one module)', () => {
+    // connect/generation import the guard from `_layout`; Sheet and the
+    // remaining secret surfaces import `lib/screenCapture`. Both spellings
+    // must be the same functions over the same module state, or the counts
+    // split into two guards that clear each other's flags.
+    expect(layout.acquireScreenCaptureProtection).toBe(
+      screenCaptureGuard.acquireScreenCaptureProtection
+    );
+    expect(layout.useScreenCaptureProtection).toBe(screenCaptureGuard.useScreenCaptureProtection);
   });
 
   it('allows capture only when the last stacked hold is released', async () => {
     const releaseA = await layout.acquireScreenCaptureProtection();
     const releaseB = await layout.acquireScreenCaptureProtection();
-    // Two stacked secret surfaces, one platform engage.
+    // Two stacked secret surfaces, one platform engage — including the iOS
+    // app-switcher blur, engaged with the first hold.
     expect(prevent).toHaveBeenCalledTimes(1);
+    expect(enable).toHaveBeenCalledTimes(1);
 
-    // The top screen unmounting must not clear the flag under the revealed
-    // secret still on screen underneath it.
+    // The top screen unmounting must not clear the flag (or the recents
+    // blur) under the revealed secret still on screen underneath it.
     releaseA();
     await flushTicks();
     expect(allow).not.toHaveBeenCalled();
+    expect(disable).not.toHaveBeenCalled();
 
     releaseB();
     releaseB();
     await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
     expect(prevent).toHaveBeenCalledTimes(1);
+    expect(disable).toHaveBeenCalledTimes(1);
+    // Blur comes off before capture is re-allowed, never the reverse gap.
+    expect(disable.mock.invocationCallOrder[0] as number).toBeLessThan(
+      allow.mock.invocationCallOrder[0] as number
+    );
+  });
+
+  it('keeps the hold when only the app-switcher blur fails to engage', async () => {
+    enable.mockImplementationOnce(async () => {
+      throw new Error('app-switcher protection unavailable');
+    });
+    // Screenshots/recordings stay blocked by the engaged `prevent…`; the
+    // failed blur must not drop the hold or reject into the reveal path.
+    const release = await layout.acquireScreenCaptureProtection();
+    expect(prevent).toHaveBeenCalledTimes(1);
+    expect(enable).toHaveBeenCalledTimes(1);
+
+    release();
+    await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
+    // Nothing was ever blurred, so there is nothing to un-blur.
+    expect(disable).not.toHaveBeenCalled();
+  });
+
+  it('hands joiners their release only after the app-switcher flight lands', async () => {
+    const gate = deferred();
+    enable.mockImplementationOnce(() => gate.promise);
+    let aResolved = false;
+    const holdA = layout.acquireScreenCaptureProtection().then((release) => {
+      aResolved = true;
+      return release;
+    });
+    await flushTicks();
+    expect(prevent).toHaveBeenCalledTimes(1);
+    expect(enable).toHaveBeenCalledTimes(1);
+    // Awaiting acquire before revealing must cover the recents blur too,
+    // not just the screenshot flag that landed first.
+    expect(aResolved).toBe(false);
+
+    gate.resolve();
+    const releaseA = await holdA;
+    releaseA();
+    await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
+    expect(disable).toHaveBeenCalledTimes(1);
+  });
+
+  it('never engages app-switcher protection off iOS', async () => {
+    const platform = Platform as unknown as { OS: string };
+    const originalOS = platform.OS;
+    platform.OS = 'android';
+    try {
+      const release = await layout.acquireScreenCaptureProtection();
+      expect(prevent).toHaveBeenCalledTimes(1);
+      // Android recents are already blanked by FLAG_SECURE, and the native
+      // blur API does not exist there — calling it would only throw.
+      expect(enable).not.toHaveBeenCalled();
+      release();
+      await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
+      expect(disable).not.toHaveBeenCalled();
+    } finally {
+      platform.OS = originalOS;
+    }
+  });
+
+  it('keeps money-route protection when a stacked secret surface unmounts', async () => {
+    // Integration shape production actually stacks: the root layout's hold
+    // on a money route underneath a reveal surface's own hold. Neither
+    // release may clear the platform flags under the other. One harness
+    // tree toggled by rerender (never a manual `unmount()` mid-suite, which
+    // poisons later RNTL renders in this file); the setup cleanup unmounts
+    // it after the test, as every other render here relies on.
+    const RootLayout = require('../_layout') as typeof import('../_layout');
+    function StackedHarness({ probeOn }: { probeOn: boolean }) {
+      return (
+        <>
+          <RootLayout.default />
+          {probeOn ? <CaptureProbe /> : null}
+        </>
+      );
+    }
+    setRootPathname('/usage');
+    const view = await render(<StackedHarness probeOn={false} />);
+    await waitFor(() => expect(prevent).toHaveBeenCalledTimes(1));
+    expect(enable).toHaveBeenCalledTimes(1);
+
+    await view.rerender(<StackedHarness probeOn />);
+    await flushTicks();
+    // The stacked hold joins the engaged flight — no second platform call.
+    expect(prevent).toHaveBeenCalledTimes(1);
+    expect(enable).toHaveBeenCalledTimes(1);
+
+    // The reveal surface leaves: its release must not clear the flags
+    // under the money route still holding its own.
+    await view.rerender(<StackedHarness probeOn={false} />);
+    await flushTicks();
+    expect(allow).not.toHaveBeenCalled();
+    expect(disable).not.toHaveBeenCalled();
+
+    // Leaving the money route for an unprotected one releases the last
+    // hold, and only then do the platform flags come off.
+    setRootPathname('/models');
+    await view.rerender(<StackedHarness probeOn={false} />);
+    await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
+    expect(disable).toHaveBeenCalledTimes(1);
   });
 
   it('hands a joiner its release only after the in-flight engage lands', async () => {
@@ -741,19 +1023,27 @@ describe('credential rejection announcement (#16)', () => {
   let announceSpy: jest.SpyInstance;
   let focusSpy: jest.SpyInstance;
   let previousStatus: ReturnType<typeof useCredentialStore.getState>['status'];
+  let previousInvalidOrigin: ReturnType<typeof useCredentialStore.getState>['invalidOrigin'];
 
   function rejectedAnnouncements(): number {
     return announceSpy.mock.calls.filter((call) => call[0] === REJECTED_MESSAGE).length;
   }
 
-  async function setStatus(status: typeof previousStatus): Promise<void> {
+  // Drives status and origin together: the announcer fires only for a
+  // `'verify'`-origin entry into invalid, so a status-only drive (origin
+  // left at whatever a prior hydrate stamped) would pin nothing.
+  async function setStatus(
+    status: typeof previousStatus,
+    invalidOrigin: typeof previousInvalidOrigin = null
+  ): Promise<void> {
     await act(async () => {
-      useCredentialStore.setState({ status });
+      useCredentialStore.setState({ status, invalidOrigin });
     });
   }
 
   beforeEach(() => {
     previousStatus = useCredentialStore.getState().status;
+    previousInvalidOrigin = useCredentialStore.getState().invalidOrigin;
     announceSpy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(async () => true);
@@ -764,26 +1054,49 @@ describe('credential rejection announcement (#16)', () => {
   afterEach(async () => {
     announceSpy.mockRestore();
     focusSpy.mockRestore();
-    await setStatus(previousStatus);
+    await setStatus(previousStatus, previousInvalidOrigin);
     setRootPathname('/');
   });
 
-  it('stays silent on a cold launch that never connected, then announces a real rejection once on iOS', async () => {
+  it('announces verify-origin entries into invalid once on iOS — cold launch included, never connect-origin', async () => {
     const originalOS = platform.OS;
     platform.OS = 'ios';
     try {
-      await setStatus('disconnected');
+      // Mounted already invalid: the seeded-null previous status only
+      // records, so mounting straight into the rejected state is silent.
+      await setStatus('invalid', 'verify');
       await renderRoot();
       await act(async () => {
         await Promise.resolve();
       });
+      announceSpy.mockClear();
+      focusSpy.mockClear();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(rejectedAnnouncements()).toBe(0);
+      expect(focusSpy).not.toHaveBeenCalled();
 
-      // Cold launch: checking → invalid was never a working session, so
-      // there is no rejection to announce (and nothing to focus).
+      // Cold-launch first probe: checking → invalid with origin 'verify'
+      // is a rejection of the stored key the user returned to — announced
+      // (focused) exactly once, even though `connected` never rendered.
       await setStatus('checking');
       announceSpy.mockClear();
       focusSpy.mockClear();
-      await setStatus('invalid');
+      await setStatus('invalid', 'verify');
+      await waitFor(() => expect(focusSpy).toHaveBeenCalled());
+      expect(rejectedAnnouncements()).toBe(0);
+      expect(
+        screen.queryAllByTestId('credential-invalid-heading', { includeHiddenElements: true })
+          .length
+      ).toBeGreaterThan(0);
+
+      // Connect-origin: the Connect screen surfaces that throw itself, so
+      // the root announcer stays silent (no focus move, no announcement).
+      await setStatus('connected');
+      announceSpy.mockClear();
+      focusSpy.mockClear();
+      await setStatus('invalid', 'connect');
       await act(async () => {
         await Promise.resolve();
       });
@@ -795,24 +1108,20 @@ describe('credential rejection announcement (#16)', () => {
       await setStatus('connected');
       announceSpy.mockClear();
       focusSpy.mockClear();
-      await setStatus('invalid');
+      await setStatus('invalid', 'verify');
       await waitFor(() => expect(focusSpy).toHaveBeenCalled());
       expect(rejectedAnnouncements()).toBe(0);
-      expect(
-        screen.queryAllByTestId('credential-invalid-heading', { includeHiddenElements: true })
-          .length
-      ).toBeGreaterThan(0);
 
       // Staying invalid does not re-announce; a fresh connected → invalid
       // transition does (once per transition).
       const focusesAfterFirst = focusSpy.mock.calls.length;
-      await setStatus('invalid');
+      await setStatus('invalid', 'verify');
       await act(async () => {
         await Promise.resolve();
       });
       expect(focusSpy.mock.calls.length).toBe(focusesAfterFirst);
       await setStatus('connected');
-      await setStatus('invalid');
+      await setStatus('invalid', 'verify');
       await waitFor(() => expect(focusSpy.mock.calls.length).toBeGreaterThan(focusesAfterFirst));
     } finally {
       platform.OS = originalOS;
@@ -828,10 +1137,22 @@ describe('credential rejection announcement (#16)', () => {
       await act(async () => {
         await Promise.resolve();
       });
+      // Connect-origin rejections are announced by the Connect screen that
+      // surfaces the throw — never here.
       await setStatus('connected');
       announceSpy.mockClear();
       focusSpy.mockClear();
-      await setStatus('invalid');
+      await setStatus('invalid', 'connect');
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(rejectedAnnouncements()).toBe(0);
+      expect(focusSpy).not.toHaveBeenCalled();
+
+      await setStatus('connected');
+      announceSpy.mockClear();
+      focusSpy.mockClear();
+      await setStatus('invalid', 'verify');
       await waitFor(() => expect(rejectedAnnouncements()).toBeGreaterThan(0));
       expect(focusSpy).not.toHaveBeenCalled();
       // The focus heading is iOS-only; Android gets the announcement.
@@ -842,5 +1163,304 @@ describe('credential rejection announcement (#16)', () => {
     } finally {
       platform.OS = originalOS;
     }
+  });
+});
+
+describe('root ErrorBoundary', () => {
+  const layout = require('../_layout') as typeof import('../_layout');
+
+  it('is exported from the root layout so Expo Router wraps the routes in Try', () => {
+    // `fromImport` in expo-router only installs its boundary when the layout
+    // module exports one; without this export a render throw blanked the
+    // whole app with no recovery surface at all.
+    expect(typeof layout.ErrorBoundary).toBe('function');
+  });
+
+  it('renders provider-free recovery copy, hides the splash, retries, and can go home', async () => {
+    const { ErrorBoundary } = layout;
+    const retry = jest.fn(async () => undefined);
+    const hide = SplashScreen.hideAsync as jest.Mock;
+    hide.mockClear();
+    const replace = (require('expo-router') as { router: { replace: jest.Mock } }).router.replace;
+    replace.mockClear();
+
+    // Rendered bare — no ThemeProvider, QueryClientProvider or SafeArea —
+    // exactly the state of the tree when the boundary replaces it. Any
+    // provider hook here would throw inside the fallback itself.
+    await render(<ErrorBoundary error={new Error('catalog exploded for key abc')} retry={retry} />);
+
+    expect(screen.getByTestId('root-error-boundary')).toBeTruthy();
+    expect(screen.getByText('Something went wrong')).toBeTruthy();
+    // The thrown message (which can carry identifiers from the bad datum)
+    // is never put on screen.
+    expect(screen.queryByText(/catalog exploded/)).toBeNull();
+    // A first-render throw never reaches the navigator's splash-hide
+    // effect, so the fallback hides the launch screen itself.
+    await waitFor(() => expect(hide).toHaveBeenCalled());
+
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('root-error-retry'));
+    });
+    expect(retry).toHaveBeenCalledTimes(1);
+
+    // "Back to Overview" leaves the throwing route first (navigation lives
+    // outside the boundary), then retries into the fresh tree.
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('root-error-home'));
+    });
+    expect(replace).toHaveBeenCalledWith('/');
+    expect(retry).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('root safety arms (foreground reconnect, restore deferral, boot gate)', () => {
+  const layout = require('../_layout') as typeof import('../_layout');
+  const errors = require('../../lib/api/errors') as typeof import('../../lib/api/errors');
+  const queryCacheModule =
+    require('../../lib/storage/queryCache') as typeof import('../../lib/storage/queryCache');
+
+  async function flushMicrotasks(): Promise<void> {
+    await act(async () => {
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    });
+  }
+
+  describe('onlineManager reconnect arm', () => {
+    let verifySpy: jest.SpyInstance;
+    let previousStatus: ReturnType<typeof useCredentialStore.getState>['status'];
+    let previousError: ReturnType<typeof useCredentialStore.getState>['error'];
+
+    beforeEach(() => {
+      const state = useCredentialStore.getState();
+      previousStatus = state.status;
+      previousError = state.error;
+      verifySpy = jest.spyOn(state, 'verify').mockResolvedValue('verified');
+    });
+
+    afterEach(async () => {
+      verifySpy.mockRestore();
+      await act(async () => {
+        useCredentialStore.setState({ status: previousStatus, error: previousError });
+      });
+      // onlineManager is a process singleton: never leak an offline state
+      // into the next suite sharing this worker.
+      onlineManager.setOnline(true);
+    });
+
+    async function toggleOnline(): Promise<void> {
+      await act(async () => {
+        onlineManager.setOnline(false);
+        onlineManager.setOnline(true);
+      });
+    }
+
+    it('re-verifies a retryable checking credential when connectivity returns', async () => {
+      setRootPathname('/models');
+      await renderRoot();
+      await act(async () => {
+        useCredentialStore.setState({
+          status: 'checking',
+          error: new errors.ApiError({ kind: 'offline', message: 'offline' }),
+        });
+      });
+
+      verifySpy.mockClear();
+      await toggleOnline();
+      expect(verifySpy).toHaveBeenCalledTimes(1);
+      expect(verifySpy.mock.calls[0][0]).toBeUndefined();
+
+      // A non-retryable failure is terminal for this arm: reconnecting must
+      // not re-probe a credential the server definitively refused to parse.
+      await act(async () => {
+        useCredentialStore.setState({
+          error: new errors.ApiError({ kind: 'parse', message: 'bad payload' }),
+        });
+      });
+      verifySpy.mockClear();
+      await toggleOnline();
+      expect(verifySpy).not.toHaveBeenCalled();
+
+      // A connected credential with a retained error needs no reconnect
+      // probe either — the arm is for the stuck-checking state only.
+      await act(async () => {
+        useCredentialStore.setState({
+          status: 'connected',
+          error: new errors.ApiError({ kind: 'offline', message: 'offline' }),
+        });
+      });
+      verifySpy.mockClear();
+      await toggleOnline();
+      expect(verifySpy).not.toHaveBeenCalled();
+      setRootPathname('/');
+    });
+  });
+
+  describe('catalog restore deferral', () => {
+    interface CapturedRestore {
+      tasks: (() => void)[];
+      cancel: jest.Mock;
+      restoreSpy: jest.SpyInstance;
+      interactionSpy: jest.SpyInstance;
+    }
+
+    function captureRestore(): CapturedRestore {
+      const tasks: (() => void)[] = [];
+      const cancel = jest.fn();
+      const interactionSpy = jest
+        .spyOn(InteractionManager, 'runAfterInteractions')
+        .mockImplementation(((task: () => void) => {
+          tasks.push(task);
+          return { cancel };
+        }) as unknown as typeof InteractionManager.runAfterInteractions);
+      const restoreSpy = jest
+        .spyOn(queryCacheModule, 'restorePublicQueryCache')
+        .mockResolvedValue(false);
+      return { tasks, cancel, restoreSpy, interactionSpy };
+    }
+
+    function lastCapturedTask(captured: CapturedRestore): () => void {
+      const task = captured.tasks[captured.tasks.length - 1];
+      if (!task) throw new Error('no deferred restore task was captured');
+      return task;
+    }
+
+    function releaseCapture(captured: CapturedRestore): void {
+      captured.interactionSpy.mockRestore();
+      captured.restoreSpy.mockRestore();
+    }
+
+    function resetCaptureStore(): void {
+      (globalThis as unknown as { __rootLayoutCapture?: CapturedStack }).__rootLayoutCapture = {
+        routes: [],
+      };
+    }
+
+    it('does not start the restore until interactions finish, and only once', async () => {
+      const captured = captureRestore();
+      setRootPathname('/models');
+      try {
+        await renderRoot();
+        expect(captured.tasks.length).toBeGreaterThan(0);
+        expect(captured.restoreSpy).not.toHaveBeenCalled();
+
+        const task = lastCapturedTask(captured);
+        await act(async () => {
+          task();
+        });
+        await waitFor(() => expect(captured.restoreSpy).toHaveBeenCalledTimes(1));
+
+        // A second firing of the same deferred task is a no-op: the
+        // effect's started latch is the only guard against a double parse.
+        await act(async () => {
+          task();
+        });
+        await flushMicrotasks();
+        expect(captured.restoreSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        releaseCapture(captured);
+        setRootPathname('/');
+      }
+    });
+
+    it('bounds the deferral: the deadline cancels the wait and restores anyway', async () => {
+      const captured = captureRestore();
+      jest.useFakeTimers();
+      setRootPathname('/models');
+      resetCaptureStore();
+      try {
+        await render(<layout.default />);
+        await flushMicrotasks();
+        expect(captured.tasks.length).toBeGreaterThan(0);
+        expect(captured.restoreSpy).not.toHaveBeenCalled();
+
+        await act(async () => {
+          jest.advanceTimersByTime(PERSIST_MAX_DEFERRAL_MS);
+        });
+        await flushMicrotasks();
+        // The interaction handle is cancelled (not left to fire a second
+        // restore later) and the restore ran at the bound.
+        expect(captured.cancel).toHaveBeenCalled();
+        expect(captured.restoreSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+        releaseCapture(captured);
+        setRootPathname('/');
+      }
+    });
+
+    it('cancels the deferred restore on unmount and never restores afterwards', async () => {
+      const captured = captureRestore();
+      setRootPathname('/models');
+      resetCaptureStore();
+      // Unmount by rerendering the layout out of the tree (its effects
+      // clean up exactly as on a real unmount) rather than calling
+      // `view.unmount()` — a manual unmount of a root-layout tree here
+      // poisons later RNTL renders in this file.
+      function Harness({ mounted }: { mounted: boolean }) {
+        return mounted ? <layout.default /> : null;
+      }
+      try {
+        const view = await render(<Harness mounted />);
+        await flushMicrotasks();
+        expect(captured.tasks.length).toBeGreaterThan(0);
+        expect(captured.restoreSpy).not.toHaveBeenCalled();
+
+        await view.rerender(<Harness mounted={false} />);
+        await flushMicrotasks();
+        expect(captured.cancel).toHaveBeenCalled();
+
+        // Firing the captured task after unmount (the worker-hang shape
+        // the cleanup comment exists to prevent) must not hydrate a
+        // client nobody owns any more.
+        const task = lastCapturedTask(captured);
+        await act(async () => {
+          task();
+        });
+        await flushMicrotasks();
+        expect(captured.restoreSpy).not.toHaveBeenCalled();
+      } finally {
+        releaseCapture(captured);
+        setRootPathname('/');
+      }
+    });
+  });
+
+  describe('root boot gate', () => {
+    it('withholds the navigator until the theme read settles or BOOT_DEADLINE_MS passes', async () => {
+      // Hang only the theme-preference read; every other storage read
+      // answers normally. The reset seam re-arms the lazy promise so the
+      // hang is what this mount consumes.
+      const getItemSpy = jest
+        .spyOn(AsyncStorage, 'getItem')
+        .mockImplementation((key: string) =>
+          key === 'or.theme.v1' ? new Promise<string | null>(() => {}) : Promise.resolve(null)
+        );
+      resetStoredThemePreferenceForTests();
+      jest.useFakeTimers();
+      setRootPathname('/models');
+      (globalThis as unknown as { __rootLayoutCapture?: CapturedStack }).__rootLayoutCapture = {
+        routes: [],
+      };
+      try {
+        await render(<layout.default />);
+        await flushMicrotasks();
+        // RootNavigator (and therefore the Stack) is withheld behind the
+        // gate while the read hangs — the splash is the first frame.
+        expect(capture().routes).toHaveLength(0);
+
+        await act(async () => {
+          jest.advanceTimersByTime(BOOT_DEADLINE_MS);
+        });
+        await flushMicrotasks();
+        expect(capture().routes.length).toBeGreaterThan(0);
+      } finally {
+        jest.useRealTimers();
+        getItemSpy.mockRestore();
+        // Re-arm a fresh lazy read against the restored storage mock so
+        // later mounts in this process settle instead of hanging.
+        resetStoredThemePreferenceForTests();
+        setRootPathname('/');
+      }
+    });
   });
 });

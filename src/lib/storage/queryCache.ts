@@ -42,6 +42,8 @@ import {
 } from 'expo-file-system/legacy';
 import { AppState, InteractionManager } from 'react-native';
 
+import { frontendProviderListSchema, modelListSchema, providerListSchema } from '../api/schemas';
+
 /** Bumped when the stored shape or the set of persisted keys changes. */
 const VERSION = 1;
 
@@ -121,13 +123,42 @@ export function isPublicQueryKey(key: readonly unknown[]): boolean {
   return false;
 }
 /**
+ * Revalidates one restored payload against the same per-row schema the live
+ * read used (`isolateRows` inside the list schemas): a bare stored array is
+ * wrapped as `{ data }` for the envelope schema, malformed rows drop alone,
+ * and a non-array envelope (or a query whose data is not a success payload
+ * at all) fails the query rather than hydrating unchecked. Without this a
+ * legacy/cross-version/backup file — any valid JSON naming an allowed key —
+ * bypassed every live guard: `[null]` crashed the catalog on `model.id`,
+ * a numeric `id` crashed `id.split`, non-string pricing/modalities crashed
+ * or rendered `-$1,000,000`, and (offline, with no refetch able to overwrite
+ * it) every launch repeated the crash until the 7-day expiry.
+ */
+function validatedRestoredData(
+  queryKey: readonly unknown[],
+  data: unknown
+): { ok: true; data: unknown } | { ok: false } {
+  const schema =
+    queryKey[0] === 'models'
+      ? modelListSchema
+      : queryKey[1] === 'icons'
+        ? frontendProviderListSchema
+        : providerListSchema;
+  const parsed = schema.safeParse({ data });
+  return parsed.success ? { ok: true, data: parsed.data.data } : { ok: false };
+}
+
+/**
  * The restore-side counterpart of the write allow-list: keep only the exact
  * public keys for this bucket (or, for the legacy single file, either
  * bucket's keys), drop queries stamped in the future beyond a small clock
- * skew (TanStack would otherwise treat them as fresh indefinitely), and
- * drop any stored mutations — `hydrate()` would happily restore those too,
- * and nothing this app persists ever has one. `null` means the stored
- * shape is not a dehydrated cache at all.
+ * skew (TanStack would otherwise treat them as fresh indefinitely), drop
+ * any stored mutations — `hydrate()` would happily restore those too, and
+ * nothing this app persists ever has one — and revalidate every payload
+ * (see `validatedRestoredData`), hydrating the schema-normalised copy.
+ * `null` means the stored shape is not a dehydrated cache at all; a bucket
+ * whose queries all fail validation hydrates nothing (`parseAndHydrate`
+ * treats the empty result as a miss).
  */
 function filterRestorableState(state: unknown, bucket: PersistBucket | 'legacy'): unknown {
   if (typeof state !== 'object' || state === null) return null;
@@ -142,13 +173,22 @@ function filterRestorableState(state: unknown, bucket: PersistBucket | 'legacy')
       (a) => Array.isArray(key) && key.length === a.length && a.every((v, i) => key[i] === v)
     );
   const now = Date.now();
-  const queries = s.queries.filter((q) => {
-    const query = q as { queryKey?: unknown; state?: { dataUpdatedAt?: unknown } };
-    if (!matches(query.queryKey)) return false;
+  const queries: unknown[] = [];
+  for (const q of s.queries) {
+    const query = q as {
+      queryKey?: unknown;
+      state?: { dataUpdatedAt?: unknown; status?: unknown; data?: unknown };
+    };
+    if (!matches(query.queryKey)) continue;
     const updated = query.state?.dataUpdatedAt;
-    if (typeof updated === 'number' && updated > now + CLOCK_SKEW_MS) return false;
-    return true;
-  });
+    if (typeof updated === 'number' && updated > now + CLOCK_SKEW_MS) continue;
+    const queryState = query.state;
+    if (typeof queryState !== 'object' || queryState === null) continue;
+    if (queryState.status !== 'success') continue;
+    const validated = validatedRestoredData(query.queryKey as readonly unknown[], queryState.data);
+    if (!validated.ok) continue;
+    queries.push({ ...query, state: { ...queryState, data: validated.data } });
+  }
   return { ...s, mutations: [], queries };
 }
 

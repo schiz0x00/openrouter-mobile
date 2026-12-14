@@ -27,9 +27,11 @@ the service. They are not an assertion of connection to or endorsement by OpenRo
 
 ## 2. You supply your own credential; the Developer has no account on your behalf
 
-2.1 The App has **no sign-up, no account, and no backend**. It cannot function until you
-paste in an OpenRouter API key that **you** create and own on your own OpenRouter account.
-The Developer has no account, no key, and no access to your OpenRouter account.
+2.1 The App has **no sign-up, no account, and no backend**. Its account features require
+you to paste in an OpenRouter API key that **you** create and own on your own OpenRouter
+account; browsing the public model catalog (the Models list, model detail, and
+provider/lab logos) works with no key at all, and connecting a key is optional. The
+Developer has no account, no key, and no access to your OpenRouter account.
 
 2.2 You are solely responsible for the security of your API key. Treat a Management
 key as you would a password for your entire OpenRouter account, and treat a
@@ -155,9 +157,9 @@ profile, every cached account figure, any copies of the key on the clipboard, yo
 marketplace-visibility preference, the cached public catalog and cached logos, and
 your theme preference (which resets to System), and reports exactly what it could and
 could not remove. Use it before deleting the App, particularly on iOS.
-**Settings → Disconnect** does the same for the key and the cached data, leaving your
-theme and marketplace-visibility preferences and the credential-free public
-catalog/logo caches; use the full wipe to remove those too.
+**Settings → Disconnect** does the same for the key and the cached data and resets your
+marketplace-visibility preference to off, leaving your theme preference and the
+credential-free public catalog/logo caches; use the full wipe to remove those too.
 
 ## 8. Third-party services and links
 

@@ -79,24 +79,25 @@ import {
   updateGuardrail,
   upsertWorkspaceBudget,
 } from '../lib/api/openrouter';
-import type {
-  ActivityItem,
-  AnalyticsMeta,
-  AnalyticsRow,
-  ApiKey as ApiKeyRecord,
-  ByokCredential,
-  CreatedApiKey,
-  FrontendProvider,
-  Generation,
-  GenerationContent,
-  Guardrail,
-  KeyAssignment,
-  MemberAssignment,
-  Model,
-  ModelEndpoint,
-  OrganizationMember,
-  Workspace,
-  WorkspaceBudget,
+import {
+  type ActivityItem,
+  type AnalyticsMeta,
+  type AnalyticsRow,
+  type ApiKey as ApiKeyRecord,
+  type ByokCredential,
+  type CreatedApiKey,
+  type FrontendProvider,
+  type Generation,
+  type GenerationContent,
+  type Guardrail,
+  type KeyAssignment,
+  type MemberAssignment,
+  type Model,
+  type ModelEndpoint,
+  type OrganizationMember,
+  validGenerationId,
+  type Workspace,
+  type WorkspaceBudget,
 } from '../lib/api/schemas';
 import { adaptRows, METRICS } from '../lib/analytics/rows';
 import { buildTimeSeries, type Series } from '../lib/analytics/series';
@@ -116,7 +117,7 @@ import {
 import type { CredentialTier } from '../lib/storage/vault';
 import { useCredentialEpoch, useCredentialStore } from '../state/credential';
 import { queryKeys } from './queryKeys';
-import { useTabFocused } from './useTabWarm';
+import { useIsAppActive, useTabFocused } from './useTabWarm';
 
 export { queryKeys } from './queryKeys';
 export { useTabFocused };
@@ -312,6 +313,10 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
     // foreground and writes the answer under this key (`seedKeyInfo`), so a
     // focus refetch here was the same request a second time, racing the probe.
     refetchOnWindowFocus: false,
+    // Reconnect is focus-gated for the same reason: a blurred Overview must
+    // not fire `GET /key` (against a just-restored connection) while nobody
+    // is looking; the tab-return hook below covers the return.
+    refetchOnReconnect: focused,
     // No `retry` override. Setting one replaces the whole predicate from
     // `createQueryClient`, and the narrower one this used to carry re-tried
     // 404, 403-per-record, parse failures and — the real one — a 429 that
@@ -422,7 +427,13 @@ function msUntilNextBucket(range: RangeKey, now: Date): number {
  */
 export function useNowBucket(range: RangeKey, enabled = true): Date {
   const focused = useTabFocused();
-  const effectiveEnabled = enabled && focused;
+  // Navigation focus does not change when the app is backgrounded, so a
+  // focused-but-backgrounded tab would still roll its bucket (and fire the
+  // new key's analytics fetches) for nobody. Park the timer while
+  // backgrounded too; the render-phase re-bucket on re-enable below already
+  // recomputes the parked bucket, so nothing is lost.
+  const appActive = useIsAppActive();
+  const effectiveEnabled = enabled && focused && appActive;
   const [bucket, setBucket] = useState<Date>(() => nowBucketStart(range));
   const [previousRange, setPreviousRange] = useState(range);
   const [wasEnabled, setWasEnabled] = useState(effectiveEnabled);
@@ -842,9 +853,14 @@ export function useModel(modelId: string | null) {
     enabled: Boolean(modelId),
     queryFn: ({ signal }) => fetchModel(modelId as string, signal),
     staleTime: 60 * 60_000,
-    gcTime: 5 * 60_000,
+    // gcTime must outlive staleTime: a 5-minute gc beside a 60-minute
+    // staleTime deleted the retained record halfway through the window the
+    // freshness promise says is still valid (offline revisit showed a
+    // skeleton instead of the record viewed minutes ago).
+    gcTime: 60 * 60_000,
     // Public record (see `useModels`): no foreground refetch.
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     initialData: listed?.model,
     initialDataUpdatedAt: listed?.updatedAt,
     // Instant paint while no detail record exists yet (the seed-arrival
@@ -865,6 +881,12 @@ export function useModel(modelId: string | null) {
     if (!modelId || !listed) return;
     const state = client.getQueryState(queryKeys.model(modelId));
     if (!state || listed.updatedAt <= state.dataUpdatedAt) return;
+    // Cancel any in-flight detail fetch first: it snapshots pre-refresh
+    // state, and if it resolved after this seed it would stamp a *later*
+    // `dataUpdatedAt` with the older record — after which the guard above
+    // (`listed.updatedAt <= state.dataUpdatedAt`) would permanently block
+    // the newer catalog record from re-seeding.
+    void client.cancelQueries({ queryKey: queryKeys.model(modelId) });
     client.setQueryData(queryKeys.model(modelId), listed.model, {
       updatedAt: listed.updatedAt,
     });
@@ -873,17 +895,27 @@ export function useModel(modelId: string | null) {
 }
 
 export function useModelEndpoints(modelId: string | null) {
-  return useQuery<ModelEndpoint[], ApiError>({
+  const focused = useTabFocused();
+  const endpointsEnabled = Boolean(modelId);
+  const query = useQuery<ModelEndpoint[], ApiError>({
     queryKey: queryKeys.modelEndpoints(modelId ?? ''),
-    enabled: Boolean(modelId),
+    enabled: endpointsEnabled,
     queryFn: ({ signal }) => fetchModelEndpoints(modelId as string, signal),
     staleTime: 60 * 60_000,
-    gcTime: 5 * 60_000,
+    // gcTime must outlive staleTime (see `useModel`): 5m beside a 60m
+    // staleTime deleted retained data the freshness promise covers.
+    gcTime: 60 * 60_000,
     // Unlike the ~1MB catalog this payload is small, and endpoint lists
     // churn as providers come and go — so foreground refetch is on; the 60m
-    // staleTime is what keeps it from becoming a refetch storm.
-    refetchOnWindowFocus: true,
+    // staleTime is what keeps it from becoming a refetch storm. Focus-gated
+    // like every stack-screen sibling: a covered screen refetching on any
+    // foreground/reconnect only made it visibly jump on uncover, and the
+    // tab-return hook below covers the return.
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
   });
+  useRefetchOnTabReturn(query, 60 * 60_000, endpointsEnabled);
+  return query;
 }
 
 /* ---------------------------------------------------------- generations -- */
@@ -897,7 +929,9 @@ export function useGeneration(id: string | null) {
     enabled: genEnabled,
     queryFn: ({ signal }) => fetchGeneration(id as string, signal),
     staleTime: 10 * 60_000,
-    gcTime: 5 * 60_000,
+    // No gcTime override: the client's 30-minute default outlives the
+    // 10-minute staleTime. A 5-minute gc deleted the retained record
+    // halfway through the freshness window (offline revisit → skeleton).
     refetchOnWindowFocus: focused,
     refetchOnReconnect: focused,
     // No `retry` override. This hook used to carry `retry: 1` gated on a
@@ -912,19 +946,50 @@ export function useGeneration(id: string | null) {
 }
 
 export function useGenerationContent(id: string | null) {
+  const client = useQueryClient();
   const epoch = useCredentialEpoch();
   const focused = useTabFocused();
-  const contentEnabled = Boolean(id);
+  // Defense in depth (#2): the generation screen already passes a
+  // `validGenerationId`-validated id, but the hook trims/re-validates
+  // internally so no caller can key (or fetch) content under `''`, a
+  // whitespace-padded duplicate of a real id, or a malformed/mismatched
+  // id. The trimmed valid id is the only form that reaches both the
+  // query key and `fetchGenerationContent`.
+  const validId = validGenerationId(id);
+  const contentEnabled = validId !== null;
+  const thisKey = queryKeys.generationContent(validId ?? '', epoch);
   const query = useQuery<GenerationContent, ApiError>({
-    queryKey: queryKeys.generationContent(id ?? '', epoch),
+    queryKey: thisKey,
     enabled: contentEnabled,
-    queryFn: ({ signal }) => fetchGenerationContent(id as string, signal),
+    queryFn: async ({ signal }) => {
+      const content = await fetchGenerationContent(validId as string, signal);
+      // Bound the *count* of retained multi-MB payloads instead of their
+      // lifetime: each id's entry can hold hundreds of KB–MB of base64
+      // (response cap 16MB), so retaining every id visited for the gc
+      // window held tens of MB of JS strings on a 2GB phone. Only the most
+      // recently landed content is retained; a pop-back/reopen refetches.
+      // That keeps the single retained entry's gcTime (the global 30m,
+      // which outlives the 10m staleTime) honest — a short per-id gcTime
+      // deleted retained data inside its own freshness window.
+      for (const cached of client.getQueryCache().getAll()) {
+        const key = cached.queryKey;
+        if (
+          key.length === 4 &&
+          key[0] === 'generation' &&
+          key[2] === 'content' &&
+          key[3] === epoch
+        ) {
+          if (JSON.stringify(key) !== JSON.stringify(thisKey)) {
+            client.removeQueries({ queryKey: key });
+          }
+        }
+      }
+      return content;
+    },
     staleTime: 10 * 60_000,
-    // Large, id-keyed payloads: retain for minutes, not the global half hour
-    // (see `useAnalytics`). No `retry` override — content is only stored when
-    // I/O logging was on, so a 404/403 is an expected outcome, and the shared
-    // policy retries no `ApiError` at the query layer in any case.
-    gcTime: 5 * 60_000,
+    // No `retry` override — content is only stored when I/O logging was on,
+    // so a 404/403 is an expected outcome, and the shared policy retries no
+    // `ApiError` at the query layer in any case.
     refetchOnWindowFocus: focused,
     refetchOnReconnect: focused,
   });
@@ -969,16 +1034,30 @@ export function useApiKeys(tier: CredentialTier | null, enabled = true) {
  */
 export function useApiKey(hash: string | null, tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
-  return useQuery<ApiKeyRecord, ApiError>({
+  const focused = useTabFocused();
+  // Defense in depth (#10): the key-detail screen already gates on the
+  // same charset/length check and keeps its list-matched bypass at the
+  // call site (`listed`), but folding it into `enabled` here means a
+  // future caller cannot fire a Management-credential request — or key
+  // a cache entry — with a dot/slash/control/multi-MB hash param.
+  const apiKeyEnabled =
+    enabled && tier === 'management' && Boolean(hash) && /^[A-Za-z0-9_-]{1,128}$/.test(hash ?? '');
+  const query = useQuery<ApiKeyRecord, ApiError>({
     queryKey: queryKeys.apiKey(hash ?? '', tier, epoch),
-    enabled: enabled && tier === 'management' && Boolean(hash),
+    enabled: apiKeyEnabled,
     queryFn: ({ signal }) => fetchApiKey(hash as string, signal),
     staleTime: 30_000,
-    refetchOnWindowFocus: true,
+    // Focus-gated (see `useOrganizationMembers`): this stack screen stays
+    // mounted under screens it pushes, and an unconditional policy refetched
+    // it while covered on every foreground/reconnect.
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
     // The update mutation invalidates this key beside the list, so an edit made
     // here is visible here. No cadence of its own: the list beside it is what
     // re-reads on a timer.
   });
+  useRefetchOnTabReturn(query, 30_000, apiKeyEnabled);
+  return query;
 }
 
 /**
@@ -999,7 +1078,8 @@ export function useCreateApiKey(
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
   return useMutation({
-    mutationFn: (input: KeyCreateInput) => createApiKey(input),
+    mutationFn: (input: KeyCreateInput) =>
+      withCredentialGuard((signal) => createApiKey(input, signal)),
     gcTime: 0,
     onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
     onSuccess: (created, _variables, context) => {
@@ -1050,7 +1130,7 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
   const epoch = useCredentialEpoch();
   return useMutation({
     mutationFn: ({ hash, input }: { hash: string; input: KeyUpdateInput }) =>
-      updateApiKey(hash, input),
+      withCredentialGuard((signal) => updateApiKey(hash, input, signal)),
     onMutate: async ({ hash, input }) => {
       // Captured before the first await: a wipe landing while the cancels below
       // are in flight bumps the generation, and the settle handlers then know
@@ -1093,6 +1173,14 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
         !isEpochCurrent(context.epoch)
       )
         return;
+      // Cancel again, synchronously, before writing: a refetch that started
+      // *after* `onMutate`'s cancels (pull-to-refresh while the PATCH was in
+      // flight, a focus refetch) holds a pre-edit snapshot, and if it landed
+      // after this write the `refetchType: 'none'` settle below would leave
+      // the stale record sitting there as if saved. Cancelling in this same
+      // tick aborts that fetch's claim on the cache before the write.
+      void client.cancelQueries({ queryKey: context.listKey });
+      void client.cancelQueries({ queryKey: context.oneKey });
       // The server's own record, including the recomputed cap fields — written
       // under the keys captured at invocation, never recomputed from the
       // (possibly swapped) closure epoch.
@@ -1120,12 +1208,32 @@ export function useUpdateApiKey(tier: CredentialTier | null) {
 export function useDeleteApiKey(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
-  const invalidate = (hash: string, atEpoch: number) => {
-    void client.invalidateQueries({ queryKey: queryKeys.apiKeys(tier, atEpoch) });
-    void client.invalidateQueries({ queryKey: queryKeys.apiKey(hash, tier, atEpoch) });
+  // Cancel both keys first, drop the deleted row locally, then mark stale
+  // with `refetchType: 'none'` (mirroring `useUpdateApiKey`'s settle). The
+  // default active refetch re-read `GET /keys/{hash}` for a key that no
+  // longer exists — a guaranteed 404 racing the screen's pop — and, on the
+  // connected-key path, re-read the list with the just-deleted credential
+  // before `disconnect()` cleared the cache. Cancelling first also stops
+  // an in-flight list fetch from resurrecting the row after the local
+  // filter. Re-checked after the cancels: a swap landing during them must
+  // not redirect the writes under the new account's keys.
+  const invalidate = async (hash: string, atEpoch: number, wipeGeneration: number) => {
+    const listKey = queryKeys.apiKeys(tier, atEpoch);
+    const oneKey = queryKeys.apiKey(hash, tier, atEpoch);
+    await Promise.all([
+      client.cancelQueries({ queryKey: listKey }),
+      client.cancelQueries({ queryKey: oneKey }),
+    ]);
+    if (!isWipeGenerationCurrent(wipeGeneration) || !isEpochCurrent(atEpoch)) return;
+    client.setQueryData<ApiKeyRecord[]>(listKey, (list) =>
+      list?.filter((record) => record.hash !== hash)
+    );
+    client.removeQueries({ queryKey: oneKey });
+    void client.invalidateQueries({ queryKey: listKey, refetchType: 'none' });
+    void client.invalidateQueries({ queryKey: oneKey, refetchType: 'none' });
   };
   return useMutation({
-    mutationFn: (hash: string) => deleteApiKey(hash),
+    mutationFn: (hash: string) => withCredentialGuard((signal) => deleteApiKey(hash, signal)),
     onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
     onSuccess: (_data, hash, context) => {
       if (
@@ -1134,7 +1242,7 @@ export function useDeleteApiKey(tier: CredentialTier | null) {
         !isEpochCurrent(context.epoch)
       )
         return;
-      invalidate(hash, context.epoch);
+      void invalidate(hash, context.epoch, context.wipeGeneration);
     },
     // A delete that answers 404 has converged — the key the user asked to
     // remove is not there. Without this the list keeps the row and, on the
@@ -1147,7 +1255,9 @@ export function useDeleteApiKey(tier: CredentialTier | null) {
         !isEpochCurrent(context.epoch)
       )
         return;
-      if (deleteIsConverged(error)) invalidate(hash, context.epoch);
+      if (deleteIsConverged(error)) {
+        void invalidate(hash, context.epoch, context.wipeGeneration);
+      }
     },
   });
 }
@@ -1210,14 +1320,20 @@ export function useByokCredentials(tier: CredentialTier | null, enabled = true) 
   // produce byte-identical cache keys, so without it a key swap would serve
   // the previous account's upstream provider credentials with no network call.
   const epoch = useCredentialEpoch();
+  const focused = useTabFocused();
+  const byokEnabled = enabled && tier === 'management';
   const query = useQuery<{ data: ByokCredential[]; totalCount: number | null }, ApiError>({
     queryKey: ['byok', tier ?? 'none', epoch],
-    enabled: enabled && tier === 'management',
+    enabled: byokEnabled,
     queryFn: async ({ signal }) =>
       normalizeListResponse<ByokCredential>(await fetchByokCredentials({}, signal)),
     staleTime: 60_000,
-    refetchOnWindowFocus: true,
+    // Focus-gated (see `useOrganizationMembers`): this stack screen stays
+    // mounted under screens it pushes; the tab-return hook covers return.
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
   });
+  useRefetchOnTabReturn(query, 60_000, byokEnabled);
   // `totalCount` also rides on the hook result, beside `data`, so every
   // total-threading hook reads the same way (`query.totalCount`).
   return { ...query, totalCount: query.data?.totalCount ?? null };
@@ -1227,7 +1343,8 @@ export function useCreateByokCredential(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
   return useMutation({
-    mutationFn: (input: CreateByokInput) => createByokCredential(input),
+    mutationFn: (input: CreateByokInput) =>
+      withCredentialGuard((signal) => createByokCredential(input, signal)),
     // `gcTime: 0`, like `useCreateApiKey`: the mutation *variables* carry the
     // raw upstream provider key, so the settled record must not sit in the
     // mutation cache for TanStack's default five minutes after the sheet's
@@ -1276,7 +1393,7 @@ export function useUpdateByokCredential(tier: CredentialTier | null) {
   type ByokList = { data: ByokCredential[]; totalCount: number | null };
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: ByokUpdateInput }) =>
-      updateByokCredential(id, input),
+      withCredentialGuard((signal) => updateByokCredential(id, input, signal)),
     // Defense in depth, mirroring the create mutation: `ByokUpdateInput` can
     // carry a `key`, so a future key-rotating caller would otherwise leave it
     // in the mutation cache for five minutes. Such a caller must *also*
@@ -1323,14 +1440,19 @@ export function useUpdateByokCredential(tier: CredentialTier | null) {
         list ? { ...list, data: list.data.map((row) => (row.id === id ? updated : row)) } : list
       );
     },
-    onSettled: (_data, _error, _variables, context) => {
+    onSettled: (data, _error, _variables, context) => {
       if (
         !context ||
         !isWipeGenerationCurrent(context.wipeGeneration) ||
         !isEpochCurrent(context.epoch)
       )
         return;
-      void client.invalidateQueries({ queryKey: context.listKey });
+      // Success already wrote the server record in `onSuccess`: mark stale
+      // without an immediate full-list GET (mirrors `useUpdateApiKey`).
+      // Error keeps the normal refetch restore; the screen also patches
+      // beyond-page rows from the same response.
+      const refetchType = data ? ('none' as const) : undefined;
+      void client.invalidateQueries({ queryKey: context.listKey, refetchType });
     },
   });
 }
@@ -1342,7 +1464,7 @@ export function useDeleteByokCredential(tier: CredentialTier | null) {
     void client.invalidateQueries({ queryKey: ['byok', tier ?? 'none', atEpoch] });
   };
   return useMutation({
-    mutationFn: (id: string) => deleteByokCredential(id),
+    mutationFn: (id: string) => withCredentialGuard((signal) => deleteByokCredential(id, signal)),
     onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
     onSuccess: (_data, _variables, context) => {
       if (
@@ -1432,6 +1554,11 @@ export function useAllApiKeys(tier: CredentialTier | null, enabled = true) {
     enabled: enabled && tier === 'management',
     queryFn: ({ signal }) => fetchAllApiKeys(signal),
     staleTime: 5 * 60_000,
+    // Same short retention as its picker sibling
+    // `useAllOrganizationMembers`: this roster is only called from the
+    // guardrails picker, and the full account key list should not linger
+    // for the client's 30-minute default after the picker closes.
+    gcTime: 5 * 60_000,
     // Picker rosters stay enabled for the whole expanded lifetime of a
     // guardrail card, so opting out of focus/reconnect refetch served
     // keys/members as of first expand indefinitely. Focus-gated like
@@ -1492,11 +1619,6 @@ export function useWorkspaces(tier: CredentialTier | null, enabled = true) {
   return { ...query, data, totalCount: query.data?.totalCount ?? null };
 }
 
-export function useWorkspaceBudgets(tier: CredentialTier | null, workspaceId: string | null) {
-  const epoch = useCredentialEpoch();
-  return useWorkspaceBudgetsWithEpoch(tier, workspaceId, epoch);
-}
-
 /** Budgets read with a screen-hoisted epoch, so each card does not subscribe to the credential store itself. */
 export function useWorkspaceBudgetsWithEpoch(
   tier: CredentialTier | null,
@@ -1504,9 +1626,10 @@ export function useWorkspaceBudgetsWithEpoch(
   epoch: number
 ) {
   const focused = useTabFocused();
-  return useQuery<WorkspaceBudget[], ApiError>({
+  const budgetsEnabled = Boolean(workspaceId) && tier === 'management';
+  const query = useQuery<WorkspaceBudget[], ApiError>({
     queryKey: ['workspaces', 'budgets', workspaceId ?? '', epoch],
-    enabled: Boolean(workspaceId) && tier === 'management',
+    enabled: budgetsEnabled,
     queryFn: ({ signal }) => fetchWorkspaceBudgets(workspaceId as string, signal),
     staleTime: 60_000,
     // Focus-gated: the screen hoists `enabled` per ever-opened card, so an
@@ -1517,11 +1640,18 @@ export function useWorkspaceBudgetsWithEpoch(
     refetchOnWindowFocus: focused,
     refetchOnReconnect: focused,
   });
+  // Tab return refetches once if stale (see `useRefetchOnTabReturn`): the
+  // focus-gated policies above cover foreground/reconnect, but nothing
+  // re-read a blurred-then-returned card whose budgets aged past 60s.
+  // The extra focus subscription is bounded to opened cards — workspaces'
+  // inner cards mount this hook only after first expand.
+  useRefetchOnTabReturn(query, 60_000, budgetsEnabled);
+  return query;
 }
 
 /**
- * An abort signal for a budget write, bound to the credential episode and
- * wipe generation in force when the write *starts*.
+ * An abort signal for a credentialed write, bound to the credential episode
+ * and wipe generation in force when the write *starts*.
  *
  * The API client pins the credential before its retry loop and reuses that
  * secret for every attempt, so a retryable 429/5xx whose backoff outlives
@@ -1533,6 +1663,14 @@ export function useWorkspaceBudgetsWithEpoch(
  * so the mutation settles as cancelled inside clearAll's settle poll
  * instead of timing out.
  *
+ * The status is watched as well as the epoch: `disconnect()` bumps the
+ * epoch only in its final store write, so a retry sleeping through the
+ * disconnect's awaits would otherwise replay under the pinned secret
+ * until that last write — and some paths leave `connected` with no epoch
+ * bump at all. Aborting the moment the store leaves `connected` closes
+ * both. (Every caller of this guard is a management-write screen gated on
+ * `connected`, so a write never legitimately starts unconnected.)
+ *
  * The epoch is watched by subscribing to the credential store and the wipe
  * generation via `subscribeWipeGeneration` (notified synchronously when the
  * counter bumps, before clearAll's first await), so the abort lands inside
@@ -1540,13 +1678,17 @@ export function useWorkspaceBudgetsWithEpoch(
  * captured at invocation from the store / counter directly, never from a
  * hook closure a re-render could refresh.
  */
-function budgetWriteGuard(): { signal: AbortSignal; dispose: () => void } {
+function credentialWriteGuard(): { signal: AbortSignal; dispose: () => void } {
   const capturedEpoch = useCredentialStore.getState().epoch;
   const capturedWipe = currentWipeGeneration();
   const controller = new AbortController();
   const check = () => {
     if (controller.signal.aborted) return;
-    if (!isEpochCurrent(capturedEpoch) || !isWipeGenerationCurrent(capturedWipe)) {
+    if (
+      !isEpochCurrent(capturedEpoch) ||
+      !isWipeGenerationCurrent(capturedWipe) ||
+      useCredentialStore.getState().status !== 'connected'
+    ) {
       controller.abort();
     }
   };
@@ -1565,6 +1707,22 @@ function budgetWriteGuard(): { signal: AbortSignal; dispose: () => void } {
   };
 }
 
+/**
+ * Runs one credentialed write under `credentialWriteGuard`, disposing the
+ * guard's subscriptions when the write settles. Every mutationFn in this
+ * module goes through here: the settle-time epoch/wipe guards alone never
+ * stopped a *retry* of an already-started write from landing server-side
+ * under a credential the user had just disconnected or wiped.
+ */
+async function withCredentialGuard<T>(write: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const guard = credentialWriteGuard();
+  try {
+    return await write(guard.signal);
+  } finally {
+    guard.dispose();
+  }
+}
+
 export function useUpsertWorkspaceBudget(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
@@ -1573,19 +1731,10 @@ export function useUpsertWorkspaceBudget(tier: CredentialTier | null) {
       workspaceId: string;
       interval: 'daily' | 'weekly' | 'monthly';
       limitUsd: number;
-    }) => {
-      const guard = budgetWriteGuard();
-      try {
-        return await upsertWorkspaceBudget(
-          input.workspaceId,
-          input.interval,
-          input.limitUsd,
-          guard.signal
-        );
-      } finally {
-        guard.dispose();
-      }
-    },
+    }) =>
+      withCredentialGuard((signal) =>
+        upsertWorkspaceBudget(input.workspaceId, input.interval, input.limitUsd, signal)
+      ),
     onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
     onSuccess: (_data, input, context) => {
       if (
@@ -1624,7 +1773,7 @@ export function useDeleteWorkspaceBudget(tier: CredentialTier | null) {
   };
   return useMutation({
     mutationFn: async (input: { workspaceId: string; interval: BudgetInterval }) => {
-      const guard = budgetWriteGuard();
+      const guard = credentialWriteGuard();
       try {
         await deleteWorkspaceBudget(input.workspaceId, input.interval, guard.signal);
       } catch (error) {
@@ -1666,13 +1815,20 @@ export function useDeleteWorkspaceBudget(tier: CredentialTier | null) {
  */
 export function useGuardrails(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
-  return useQuery<{ data: Guardrail[]; totalCount: number | null }, ApiError>({
+  const focused = useTabFocused();
+  const guardrailsEnabled = enabled && tier === 'management';
+  const query = useQuery<{ data: Guardrail[]; totalCount: number | null }, ApiError>({
     queryKey: queryKeys.guardrails(tier, epoch),
-    enabled: enabled && tier === 'management',
+    enabled: guardrailsEnabled,
     queryFn: ({ signal }) => fetchGuardrails({}, signal),
     staleTime: 60_000,
-    refetchOnWindowFocus: true,
+    // Focus-gated (see `useOrganizationMembers`): this stack screen stays
+    // mounted under screens it pushes; the tab-return hook covers return.
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
   });
+  useRefetchOnTabReturn(query, 60_000, guardrailsEnabled);
+  return query;
 }
 
 /** Assignment counts for one guardrail, from the bulk assignment lists. */
@@ -1697,7 +1853,12 @@ export function countGuardrailAssignments(
   keyRows: readonly KeyAssignment[],
   memberRows: readonly MemberAssignment[]
 ): GuardrailAssignmentCounts {
-  const byGuardrailId: Record<string, GuardrailAssignmentCount> = {};
+  // Null-prototype map: server-supplied ids are untrusted, and on a plain
+  // `{}` an id of `'constructor'` finds the inherited `Object` function
+  // (not nullish, so `??=` creates nothing and the increment writes `NaN`
+  // onto the global) while `'__proto__'` re-prototypes the map instead of
+  // creating an entry. Same hardening as the vendor-logo maps.
+  const byGuardrailId: Record<string, GuardrailAssignmentCount> = Object.create(null);
   const bump = (id: string | null | undefined, field: 'keyCount' | 'memberCount') => {
     if (!id) return;
     const entry = (byGuardrailId[id] ??= { keyCount: 0, memberCount: 0 });
@@ -1720,9 +1881,11 @@ export function countGuardrailAssignments(
  */
 export function useGuardrailAssignmentCounts(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
-  return useQuery<GuardrailAssignmentCounts, ApiError>({
+  const focused = useTabFocused();
+  const countsEnabled = enabled && tier === 'management';
+  const query = useQuery<GuardrailAssignmentCounts, ApiError>({
     queryKey: queryKeys.guardrailAssignmentCounts(tier, epoch),
-    enabled: enabled && tier === 'management',
+    enabled: countsEnabled,
     queryFn: async ({ signal }) => {
       const [keys, members] = await Promise.all([
         fetchAllKeyAssignments({}, signal),
@@ -1731,8 +1894,14 @@ export function useGuardrailAssignmentCounts(tier: CredentialTier | null, enable
       return countGuardrailAssignments(keys.data ?? [], members.data ?? []);
     },
     staleTime: 60_000,
-    refetchOnWindowFocus: true,
+    // Focus-gated (see `useOrganizationMembers`): this query is two full
+    // paged walks, and a covered screen re-firing both on every foreground
+    // return was pure waste; the tab-return hook covers the return.
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
   });
+  useRefetchOnTabReturn(query, 60_000, countsEnabled);
+  return query;
 }
 
 /**
@@ -1774,34 +1943,46 @@ export function useGuardrailAssignments(
   enabled = true
 ) {
   const epoch = useCredentialEpoch();
+  const focused = useTabFocused();
   const id = guardrailId ?? '';
   const active = enabled && tier === 'management' && Boolean(guardrailId);
-  return {
-    keys: useQuery<{ data: KeyAssignment[]; totalCount: number | null }, ApiError>({
-      queryKey: queryKeys.guardrailAssignments(tier, id, epoch),
-      enabled: active,
-      // All pages, not one: the picker subtracts these rows from the roster,
-      // so a first page alone would re-offer page-2 assignees as candidates.
-      queryFn: ({ signal }) => fetchAllGuardrailKeyAssignments(guardrailId as string, {}, signal),
-      staleTime: 60_000,
-      refetchOnWindowFocus: true,
-    }),
-    members: useQuery<{ data: MemberAssignment[]; totalCount: number | null }, ApiError>({
-      queryKey: guardrailMemberAssignmentsKey(tier, id, epoch),
-      enabled: active,
-      queryFn: ({ signal }) =>
-        fetchAllGuardrailMemberAssignments(guardrailId as string, {}, signal),
-      staleTime: 60_000,
-      refetchOnWindowFocus: true,
-    }),
-  };
+  const keys = useQuery<{ data: KeyAssignment[]; totalCount: number | null }, ApiError>({
+    queryKey: queryKeys.guardrailAssignments(tier, id, epoch),
+    enabled: active,
+    // All pages, not one: the picker subtracts these rows from the roster,
+    // so a first page alone would re-offer page-2 assignees as candidates.
+    queryFn: ({ signal }) => fetchAllGuardrailKeyAssignments(guardrailId as string, {}, signal),
+    staleTime: 60_000,
+    // Walked rows (up to 100 pages) retained per guardrail ever expanded:
+    // 5 minutes like every sibling large payload, not the 30-minute
+    // default — the 60s staleTime means a longer gc buys no freshness.
+    gcTime: 5 * 60_000,
+    // Focus-gated (see `useOrganizationMembers`); both walks are actively
+    // mounted on every expanded card, so an unconditional policy re-walked
+    // the untouched side behind every foreground return while covered.
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
+  });
+  const members = useQuery<{ data: MemberAssignment[]; totalCount: number | null }, ApiError>({
+    queryKey: guardrailMemberAssignmentsKey(tier, id, epoch),
+    enabled: active,
+    queryFn: ({ signal }) => fetchAllGuardrailMemberAssignments(guardrailId as string, {}, signal),
+    staleTime: 60_000,
+    gcTime: 5 * 60_000,
+    refetchOnWindowFocus: focused,
+    refetchOnReconnect: focused,
+  });
+  useRefetchOnTabReturn(keys, 60_000, active);
+  useRefetchOnTabReturn(members, 60_000, active);
+  return { keys, members };
 }
 
 export function useCreateGuardrail(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
   return useMutation({
-    mutationFn: (input: GuardrailCreateInput) => createGuardrail(input),
+    mutationFn: (input: GuardrailCreateInput) =>
+      withCredentialGuard((signal) => createGuardrail(input, signal)),
     onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
     onSuccess: (_data, _variables, context) => {
       if (
@@ -1810,10 +1991,11 @@ export function useCreateGuardrail(tier: CredentialTier | null) {
         !isEpochCurrent(context.epoch)
       )
         return;
+      // No counts invalidation: a just-created guardrail provably governs
+      // nothing, and the screen maps a missing counts entry to zero — the
+      // two account-wide walks behind `guardrailAssignmentCounts` could
+      // only relearn the absent entry.
       void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, context.epoch) });
-      void client.invalidateQueries({
-        queryKey: queryKeys.guardrailAssignmentCounts(tier, context.epoch),
-      });
     },
     onError: (error, _variables, context) => {
       // Ambiguous failure: the policy may already exist live. Invalidate so
@@ -1826,10 +2008,9 @@ export function useCreateGuardrail(tier: CredentialTier | null) {
       )
         return;
       if (isAmbiguousCreateFailure(error)) {
+        // List only, for the same reason as `onSuccess` above: even a
+        // committed-but-unacknowledged create governs nothing yet.
         void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, context.epoch) });
-        void client.invalidateQueries({
-          queryKey: queryKeys.guardrailAssignmentCounts(tier, context.epoch),
-        });
       }
     },
   });
@@ -1840,7 +2021,7 @@ export function useUpdateGuardrail(tier: CredentialTier | null) {
   const epoch = useCredentialEpoch();
   return useMutation({
     mutationFn: ({ id, input }: { id: string; input: GuardrailUpdateInput }) =>
-      updateGuardrail(id, input),
+      withCredentialGuard((signal) => updateGuardrail(id, input, signal)),
     // Epoch and list key captured at invocation (see `useUpdateApiKey`), so
     // the response is never written under a swapped account's key.
     onMutate: () => ({
@@ -1855,14 +2036,16 @@ export function useUpdateGuardrail(tier: CredentialTier | null) {
         !isEpochCurrent(context.epoch)
       )
         return;
-      // The response is the record: the list shows the edit now, and the
-      // invalidation below only confirms it.
+      // The response is the record: the list shows the edit now. Mark stale
+      // with `refetchType: 'none'` rather than refetching (mirrors
+      // `useUpdateApiKey`): the response is authoritative for the row, and
+      // the screen patches beyond-page rows from the same response.
       client.setQueryData<{ data: Guardrail[]; totalCount: number | null }>(
         context.listKey,
         (list) =>
           list ? { ...list, data: list.data.map((row) => (row.id === id ? updated : row)) } : list
       );
-      void client.invalidateQueries({ queryKey: context.listKey });
+      void client.invalidateQueries({ queryKey: context.listKey, refetchType: 'none' });
     },
   });
 }
@@ -1870,18 +2053,10 @@ export function useUpdateGuardrail(tier: CredentialTier | null) {
 export function useDeleteGuardrail(tier: CredentialTier | null) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
-  const invalidate = (atEpoch: number) => {
-    void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, atEpoch) });
-    // The bulk counts live under their own root key, so the list invalidation
-    // above does not match them — a deleted guardrail's counts would linger
-    // until staleTime. Invalidate them here, in the hook layer, beside the
-    // list they describe.
-    void client.invalidateQueries({ queryKey: queryKeys.guardrailAssignmentCounts(tier, atEpoch) });
-  };
   return useMutation({
     mutationFn: async (id: string) => {
       try {
-        await deleteGuardrail(id);
+        await withCredentialGuard((signal) => deleteGuardrail(id, signal));
       } catch (error) {
         // Converged 404 (see `useDeleteWorkspaceBudget`): settled as success
         // here so the consumer's `onSuccess` cleanup runs uniformly instead
@@ -1891,14 +2066,36 @@ export function useDeleteGuardrail(tier: CredentialTier | null) {
       }
     },
     onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
-    onSuccess: (_data, _variables, context) => {
+    onSuccess: (_data, id, context) => {
       if (
         !context ||
         !isWipeGenerationCurrent(context.wipeGeneration) ||
         !isEpochCurrent(context.epoch)
       )
         return;
-      invalidate(context.epoch);
+      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, context.epoch) });
+      // Fold the deletion into the cached bulk counts locally instead of
+      // invalidating them: the deleted card's entry is never read again and
+      // the account-wide totals are read by no screen, so the two full
+      // collection walks could only relearn an absence. Removing the entry
+      // (and subtracting it from the totals) keeps the cached map honest if
+      // totals are ever wired up. Rebuilt null-prototype via `fromEntries`
+      // so a hostile `'__proto__'` id stays an own property.
+      const countsKey = queryKeys.guardrailAssignmentCounts(tier, context.epoch);
+      client.setQueryData<GuardrailAssignmentCounts>(countsKey, (previous) => {
+        if (!previous) return previous;
+        const removed = previous.byGuardrailId[id];
+        const keyCount = removed && typeof removed.keyCount === 'number' ? removed.keyCount : 0;
+        const memberCount =
+          removed && typeof removed.memberCount === 'number' ? removed.memberCount : 0;
+        return {
+          byGuardrailId: Object.fromEntries(
+            Object.entries(previous.byGuardrailId).filter(([gid]) => gid !== id)
+          ) as Record<string, GuardrailAssignmentCount>,
+          keyCount: Math.max(0, previous.keyCount - keyCount),
+          memberCount: Math.max(0, previous.memberCount - memberCount),
+        };
+      });
     },
   });
 }
@@ -1923,13 +2120,14 @@ export function useDeleteGuardrail(tier: CredentialTier | null) {
  */
 function useAssignmentMutation(
   tier: CredentialTier | null,
-  mutationFn: (input: AssignmentInput) => Promise<number>,
+  mutationFn: (input: AssignmentInput, signal: AbortSignal) => Promise<number>,
   optimistic: AssignmentOptimistic
 ) {
   const client = useQueryClient();
   const epoch = useCredentialEpoch();
   return useMutation({
-    mutationFn,
+    mutationFn: (input: AssignmentInput) =>
+      withCredentialGuard((signal) => mutationFn(input, signal)),
     /**
      * The assignment list moves with the tap. A chip that says "3 assigned"
      * and a row that appears a round trip later is a toggle that feels
@@ -1994,24 +2192,36 @@ function useAssignmentMutation(
         // them; the first real counts read gets the server's word.
         if (!previous) return previous;
         const guardrailId = input.guardrailId;
-        const entry = previous.byGuardrailId[guardrailId];
-        let byGuardrailId = previous.byGuardrailId;
+        // Shape-check the found entry before folding: on a plain-prototype
+        // map an id of `'__proto__'`/`'constructor'` resolves to inherited
+        // objects, and folding a delta into those writes `NaN` (and, for
+        // `'__proto__'`, re-prototypes anything built by spreading it).
+        const rawEntry = previous.byGuardrailId[guardrailId];
+        const entry =
+          rawEntry &&
+          typeof rawEntry.keyCount === 'number' &&
+          Number.isFinite(rawEntry.keyCount) &&
+          typeof rawEntry.memberCount === 'number' &&
+          Number.isFinite(rawEntry.memberCount)
+            ? rawEntry
+            : undefined;
+        // Rebuild null-prototype (never spread back to a plain object):
+        // `Object.assign` onto `Object.create(null)` keeps a hostile
+        // `'__proto__'` id an own property instead of a prototype write.
+        const byGuardrailId: Record<string, GuardrailAssignmentCount> = Object.assign(
+          Object.create(null),
+          previous.byGuardrailId
+        );
         if (entry) {
-          byGuardrailId = {
-            ...previous.byGuardrailId,
-            [guardrailId]:
-              field === 'keyCount'
-                ? { ...entry, keyCount: Math.max(0, entry.keyCount + delta) }
-                : { ...entry, memberCount: Math.max(0, entry.memberCount + delta) },
-          };
+          byGuardrailId[guardrailId] =
+            field === 'keyCount'
+              ? { ...entry, keyCount: Math.max(0, entry.keyCount + delta) }
+              : { ...entry, memberCount: Math.max(0, entry.memberCount + delta) };
         } else if (delta > 0) {
-          byGuardrailId = {
-            ...previous.byGuardrailId,
-            [guardrailId]:
-              field === 'keyCount'
-                ? { keyCount: delta, memberCount: 0 }
-                : { keyCount: 0, memberCount: delta },
-          };
+          byGuardrailId[guardrailId] =
+            field === 'keyCount'
+              ? { keyCount: delta, memberCount: 0 }
+              : { keyCount: 0, memberCount: delta };
         }
         return {
           byGuardrailId,
@@ -2024,26 +2234,22 @@ function useAssignmentMutation(
         };
       });
     },
-    onSettled: (_data, _error, input, context) => {
+    onSettled: (_data, _error, _input, context) => {
       if (
         !context ||
         !isWipeGenerationCurrent(context.wipeGeneration) ||
         !isEpochCurrent(context.epoch)
       )
         return;
-      // Only this guardrail's assignment lists: the keys key, and the
-      // members key named explicitly (its epoch-terminated shape shares no
-      // prefix with the keys key). No guardrail-list invalidation — the
-      // list carries no count and the screen reads counts from the bulk
-      // query `onSuccess` just adjusted — and no counts invalidation here
-      // (success folded the server counts in; the two full collection walks
-      // this used to re-fire per tap now run only on the error path).
-      void client.invalidateQueries({
-        queryKey: queryKeys.guardrailAssignments(tier, input.guardrailId, context.epoch),
-      });
-      void client.invalidateQueries({
-        queryKey: guardrailMemberAssignmentsKey(tier, input.guardrailId, context.epoch),
-      });
+      // Only the touched side's list (`context.key`, captured in `onMutate`):
+      // its optimistic rows carry null server fields the settle must
+      // replace. The sibling list cannot have changed — invalidating it
+      // re-fired its full fetch-all walk behind every tap. No
+      // guardrail-list invalidation (the list carries no count and the
+      // screen reads counts from the bulk query `onSuccess` just adjusted)
+      // and no counts invalidation here (success folded the server counts
+      // in; the two full collection walks run only on the error path).
+      void client.invalidateQueries({ queryKey: context.key });
     },
   });
 }
@@ -2118,7 +2324,7 @@ function removeMembers(list: AssignmentList, ids: string[]): AssignmentList {
 export function useAssignKeys(tier: CredentialTier | null) {
   return useAssignmentMutation(
     tier,
-    ({ guardrailId, ids }) => assignKeysToGuardrail(guardrailId, ids),
+    ({ guardrailId, ids }, signal) => assignKeysToGuardrail(guardrailId, ids, signal),
     { kind: 'keys', sign: 1, apply: addKeys }
   );
 }
@@ -2126,7 +2332,7 @@ export function useAssignKeys(tier: CredentialTier | null) {
 export function useUnassignKeys(tier: CredentialTier | null) {
   return useAssignmentMutation(
     tier,
-    ({ guardrailId, ids }) => unassignKeysFromGuardrail(guardrailId, ids),
+    ({ guardrailId, ids }, signal) => unassignKeysFromGuardrail(guardrailId, ids, signal),
     { kind: 'keys', sign: -1, apply: removeKeys }
   );
 }
@@ -2134,7 +2340,7 @@ export function useUnassignKeys(tier: CredentialTier | null) {
 export function useAssignMembers(tier: CredentialTier | null) {
   return useAssignmentMutation(
     tier,
-    ({ guardrailId, ids }) => assignMembersToGuardrail(guardrailId, ids),
+    ({ guardrailId, ids }, signal) => assignMembersToGuardrail(guardrailId, ids, signal),
     { kind: 'members', sign: 1, apply: addMembers }
   );
 }
@@ -2142,7 +2348,7 @@ export function useAssignMembers(tier: CredentialTier | null) {
 export function useUnassignMembers(tier: CredentialTier | null) {
   return useAssignmentMutation(
     tier,
-    ({ guardrailId, ids }) => unassignMembersFromGuardrail(guardrailId, ids),
+    ({ guardrailId, ids }, signal) => unassignMembersFromGuardrail(guardrailId, ids, signal),
     { kind: 'members', sign: -1, apply: removeMembers }
   );
 }

@@ -35,18 +35,20 @@
 import { openExternal } from '../lib/external';
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   FlatList,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
   View,
+  findNodeHandle,
   type ListRenderItem,
 } from 'react-native';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { Icon } from '../components/ui/Icon';
-import * as ScreenCapture from 'expo-screen-capture';
 import * as Clipboard from 'expo-clipboard';
 import { useRouter } from 'expo-router';
 
@@ -65,6 +67,7 @@ import {
   Notice,
   PartialNotice,
   announce,
+  RowGroup,
   Screen,
   SectionHeader,
   Segmented,
@@ -80,6 +83,7 @@ import {
 import { NO_KEY_HEADLINES } from '../components/ui/States';
 import {
   deleteIsConverged,
+  isAmbiguousCreateFailure,
   settleOrPaused,
   useByokCredentials,
   useCreateByokCredential,
@@ -88,11 +92,12 @@ import {
   useWorkspaces,
 } from '../hooks/queries';
 import { fetchByokCredentials, fetchProviders } from '../lib/api/openrouter';
-import { ApiError, toApiError } from '../lib/api/errors';
+import { ApiError, retryAfterRemainingMs, toApiError } from '../lib/api/errors';
 import { useIsOnline } from '../hooks/useTabWarm';
-import { rememberCopiedSecretIfSlotFree } from '../lib/storage/clipboardSecret';
+import { rememberCopiedSecretSecondary } from '../lib/storage/clipboardSecret';
+import { acquireScreenCaptureProtection } from '../lib/screenCapture';
 import type { ByokCredential, Provider } from '../lib/api/schemas';
-import { formatTimestamp } from '../lib/format/dates';
+import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
 import {
   useCan,
   useCredentialEpoch,
@@ -135,6 +140,186 @@ const ANNOUNCE_DEBOUNCE_MS = 500;
  * Mirrors the guardrails picker's cap.
  */
 const PROVIDER_PAGE_SIZE = 20;
+
+/** Upper bound for a pasted provider key (#26): real provider keys are well
+ * under a few hundred characters, so 8192 is generous headroom that still
+ * stops a whole copied document from being retained and POSTed. */
+const SECRET_MAX_LENGTH = 8192;
+
+/**
+ * Web-safe announcements (#22): `announce()` is `announceForAccessibility`,
+ * an empty stub in react-native-web, so web screen-reader users heard none
+ * of this screen's confirmations. `say` keeps the native call and, on web,
+ * also writes into a permanently mounted visually-hidden live region (the
+ * Connect/TextField srOnly pattern). The shared fix belongs in
+ * `ui/States.tsx`'s `announce()`; this is the screen-local equivalent until
+ * that lands (see spillover).
+ */
+function useByokAnnounce() {
+  const [liveMessage, setLiveMessage] = useState('');
+  const liveMessageRef = useRef('');
+  const repeatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (repeatTimerRef.current) clearTimeout(repeatTimerRef.current);
+    },
+    []
+  );
+  const say = useCallback((msg: string) => {
+    announce(msg);
+    if (Platform.OS !== 'web' || !msg) return;
+    if (repeatTimerRef.current) {
+      clearTimeout(repeatTimerRef.current);
+      repeatTimerRef.current = null;
+    }
+    if (msg === liveMessageRef.current) {
+      // Identical re-send leaves the DOM unchanged and browsers fire no
+      // second announcement: clear first, re-set next frame (Connect pattern).
+      liveMessageRef.current = '';
+      setLiveMessage('');
+      repeatTimerRef.current = setTimeout(() => {
+        repeatTimerRef.current = null;
+        liveMessageRef.current = msg;
+        setLiveMessage(msg);
+      }, 50);
+      return;
+    }
+    liveMessageRef.current = msg;
+    setLiveMessage(msg);
+  }, []);
+  return { say, liveMessage };
+}
+
+function ByokLiveRegion({ message }: { message: string }) {
+  if (Platform.OS !== 'web') return null;
+  return (
+    <Text accessibilityLiveRegion="polite" style={styles.srOnly} testID="byok-live-region">
+      {message}
+    </Text>
+  );
+}
+
+/**
+ * Move accessibility/DOM focus to a freshly mounted region (#24): iOS
+ * `setAccessibilityFocus` on the node (a plain View is a no-op there, so
+ * callers pass accessible/header hosts or real inputs), web `.focus()`.
+ * Android is a no-op — `setAccessibilityFocus` is an empty stub there and
+ * the accompanying `say()` announcement orients TalkBack instead.
+ */
+/**
+ * Best-effort caret readout/restore for the reveal toggle (#0): the Sheet's
+ * secure remount recreates the secret TextInput, dropping both keyboard
+ * focus and the caret. The native readout rides `TextField`'s
+ * `onSelectionChange` passthrough, tracked continuously in a ref by the
+ * secret field; the web DOM properties are the fallback readout. Restore
+ * is imperative — RN's instance `setSelection`, the DOM
+ * `setSelectionRange` — so the field stays uncontrolled while typing.
+ * Every probe is capability-checked: a shape the platform does not carry
+ * is simply skipped, never thrown.
+ */
+type InputSelection = { start: number; end: number };
+
+function readInputSelection(input: unknown): InputSelection | null {
+  const candidate = input as
+    { selectionStart?: unknown; selectionEnd?: unknown } | null | undefined;
+  if (
+    candidate &&
+    typeof candidate.selectionStart === 'number' &&
+    typeof candidate.selectionEnd === 'number'
+  ) {
+    return { start: candidate.selectionStart, end: candidate.selectionEnd };
+  }
+  return null;
+}
+
+function applyInputSelection(input: unknown, selection: InputSelection): void {
+  const candidate = input as
+    | {
+        setSelection?: (start: number, end: number) => void;
+        setSelectionRange?: (start: number, end: number) => void;
+      }
+    | null
+    | undefined;
+  if (!candidate) return;
+  if (typeof candidate.setSelection === 'function') {
+    candidate.setSelection(selection.start, selection.end);
+  } else if (typeof candidate.setSelectionRange === 'function') {
+    candidate.setSelectionRange(selection.start, selection.end);
+  }
+}
+
+function focusAccessibilityNode(node: unknown): void {
+  if (node == null) return;
+  try {
+    if (Platform.OS === 'ios') {
+      const handle = findNodeHandle(node as never);
+      const target = handle ?? node;
+      if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+    } else if (Platform.OS === 'web') {
+      const focusable = node as { focus?: () => void };
+      focusable.focus?.();
+    }
+  } catch {
+    // Test renderer / detached node: focus is best-effort only.
+  }
+}
+
+/**
+ * Card-shaped loading skeleton (#3): a real credential card is ~210pt, so
+ * `SkeletonList`'s 66pt ListRow rows made the first fold jump hundreds of
+ * points when data landed on slow connections.
+ */
+function CredentialCardSkeletons({ count = 2 }: { count?: number }) {
+  const theme = useTheme();
+  return (
+    <SkeletonPulse>
+      <View style={{ gap: theme.spacing.sm }}>
+        {Array.from({ length: count }).map((_, index) => (
+          <Surface
+            key={index}
+            level="base"
+            testID="byok-card-skeleton"
+            style={{ minHeight: 210, paddingVertical: theme.spacing.md, gap: theme.spacing.sm }}
+          >
+            <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.xxs }}>
+              <Skeleton width="55%" height={theme.type.body.lineHeight} />
+              <Skeleton width="40%" height={theme.type.caption.lineHeight} />
+            </View>
+            <View
+              style={{
+                paddingHorizontal: theme.spacing.lg,
+                flexDirection: 'row',
+                gap: 6,
+                marginTop: theme.spacing.sm,
+              }}
+            >
+              <Skeleton width={88} height={22} radius={theme.radius.pill} />
+              <Skeleton width={110} height={22} radius={theme.radius.pill} />
+            </View>
+            <View
+              style={{ paddingHorizontal: theme.spacing.lg, gap: 2, marginTop: theme.spacing.sm }}
+            >
+              <Skeleton width="85%" height={theme.type.caption.lineHeight} />
+              <Skeleton width="60%" height={theme.type.caption.lineHeight} />
+              <Skeleton width="35%" height={theme.type.caption.lineHeight} />
+            </View>
+            <View
+              style={{
+                paddingHorizontal: theme.spacing.lg,
+                flexDirection: 'row',
+                gap: 10,
+                marginTop: theme.spacing.md,
+              }}
+            >
+              <Skeleton width={96} height={36} radius={theme.radius.md} />
+              <Skeleton width={84} height={36} radius={theme.radius.md} />
+            </View>
+          </Surface>
+        ))}
+      </View>
+    </SkeletonPulse>
+  );
+}
 
 /* ------------------------------------------------------------- providers -- */
 
@@ -245,6 +430,8 @@ function deleteScopeLine(
   workspacesKnown = true
 ): string {
   const scope = scopeLabel(credential, workspaces, workspacesKnown);
+  // A disabled credential is not currently usable by anyone (#9).
+  if (credential.disabled === true) return 'Disabled — no workspace can currently use it';
   if (credential.workspace_id == null) return 'Global — every workspace can currently use it';
   if (!workspacesKnown) return 'Workspace — the workspace name has not loaded yet';
   if (scope.value === 'Unknown workspace')
@@ -342,7 +529,7 @@ async function clearPastedSecretFromClipboard(secret: string): Promise<void> {
   // if the direct clear below fails or is raced, the registry's deadline
   // sweep and wipe/disconnect coverage still blank it, and a wipe while
   // this sheet is open no longer reports a clean clipboard over the paste.
-  rememberCopiedSecretIfSlotFree(trimmed);
+  rememberCopiedSecretSecondary(trimmed);
   try {
     const current = await Clipboard.getStringAsync();
     if (current.trim() === trimmed) await Clipboard.setStringAsync('');
@@ -360,27 +547,58 @@ async function clearPastedSecretFromClipboard(secret: string): Promise<void> {
  * static badge and cannot take a `hitSlop`, so a tappable one would fall short
  * of the touch minimum; this wraps the same idea at a real target size.
  */
+type WebKeyDownEvent = { key: string; preventDefault?: () => void; repeat?: boolean };
+
 function FilterPill({
   label,
   selected,
   onPress,
   accessibilityLabel,
+  tabbable = false,
+  onWebKeyDown,
+  pillRef,
 }: {
   label: string;
   selected: boolean;
   onPress: () => void;
   accessibilityLabel: string;
+  /** Web roving tab stop (#21): exactly one pill (the selected) is tabbable. */
+  tabbable?: boolean;
+  onWebKeyDown?: (event: WebKeyDownEvent) => void;
+  pillRef?: (node: View | null) => void;
 }) {
   const theme = useTheme();
+  const press = useCallback(() => {
+    void haptics.selection();
+    onPress();
+  }, [onPress]);
   return (
     <Pressable
-      onPress={() => {
-        void haptics.selection();
-        onPress();
-      }}
+      ref={pillRef}
+      onPress={press}
       accessibilityRole="radio"
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ selected }}
+      {...(Platform.OS === 'web'
+        ? ({
+            // RNW drops `accessibilityState` from the DOM: without
+            // aria-checked a web SR hears no selected state (#21), and
+            // Space scrolls instead of selecting (Enter only), so both are
+            // wired by hand mirroring ToggleRow/Chip. Arrows/Home/End are
+            // delegated to the parent's roving handler (Segmented pattern).
+            tabIndex: tabbable ? 0 : -1,
+            'aria-checked': selected,
+            onKeyDown: (event: WebKeyDownEvent) => {
+              if (event.repeat) return;
+              if (event.key === ' ') {
+                event.preventDefault?.();
+                press();
+                return;
+              }
+              onWebKeyDown?.(event);
+            },
+          } as Record<string, unknown>)
+        : null)}
       style={({
         pressed,
         hovered,
@@ -397,7 +615,11 @@ function FilterPill({
           paddingHorizontal: theme.spacing.md,
           borderRadius: theme.radius.pill,
           borderWidth: theme.hairline,
-          borderColor: selected ? theme.colors.accent : theme.colors.border,
+          // Unselected uses `borderStrong`, not the hairline `border` (#2):
+          // sunken fill + plain border is ~1.1:1 against the page in both
+          // themes, so unselected pills read as floating text (the failure
+          // Segmented's borderStrong rationale documents).
+          borderColor: selected ? theme.colors.accent : theme.colors.borderStrong,
           backgroundColor: selected ? theme.colors.accentSubtle : theme.colors.surfaceSunken,
         },
         pressed || (hovered && !selected) ? { backgroundColor: theme.colors.surfacePressed } : null,
@@ -442,8 +664,6 @@ const ProviderRow = memo(function ProviderRow({
     <ListRow
       title={provider.name ?? provider.slug}
       subtitle={provider.slug}
-      value="Select"
-      valueTone="accent"
       navigates
       disabled={disabled}
       onPress={() => onSelect(provider.slug)}
@@ -454,6 +674,101 @@ const ProviderRow = memo(function ProviderRow({
           : undefined
       }
     />
+  );
+});
+
+/**
+ * One memoized workspace-picker row (#14 BYOK half, mirroring guardrails'
+ * memoized sections): primitive props plus stable `onSelect(index)` /
+ * `onKeyDown(index, event)` callbacks (the ProviderRow precedent), so a
+ * keystroke elsewhere in the form re-renders only the rows whose selection
+ * actually changed instead of the whole unbounded roster. The row writes
+ * its host node into the parent's roving-focus ref array by index through
+ * a stable register callback.
+ */
+const WorkspaceRow = memo(function WorkspaceRow({
+  index,
+  name,
+  slug,
+  selected,
+  tabStop,
+  disabled,
+  showDivider,
+  onRegisterRow,
+  onSelect,
+  onKeyDown,
+}: {
+  index: number;
+  name: string;
+  slug?: string;
+  selected: boolean;
+  /** Web roving tab stop (#21): the selected row (else the first visible). */
+  tabStop: boolean;
+  disabled: boolean;
+  showDivider: boolean;
+  /** Writes this row's host node into the parent's roving-focus ref array. */
+  onRegisterRow: (index: number, node: View | null) => void;
+  onSelect: (index: number) => void;
+  onKeyDown: (index: number, event: WebKeyDownEvent) => void;
+}) {
+  const theme = useTheme();
+  const handlePress = useCallback(() => onSelect(index), [index, onSelect]);
+  const registerNode = useCallback(
+    (node: View | null) => onRegisterRow(index, node),
+    [index, onRegisterRow]
+  );
+  return (
+    <Pressable
+      ref={registerNode}
+      disabled={disabled}
+      onPress={handlePress}
+      accessibilityRole="radio"
+      accessibilityState={{ selected, disabled }}
+      accessibilityLabel={name}
+      accessibilityHint="Scopes this credential to the selected workspace"
+      {...(Platform.OS === 'web'
+        ? ({
+            tabIndex: tabStop && !disabled ? 0 : -1,
+            'aria-checked': selected,
+            onKeyDown: (event: WebKeyDownEvent) => onKeyDown(index, event),
+          } as Record<string, unknown>)
+        : null)}
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
+        // Selected fill (#5): selection must read by wash, not by the value
+        // word+colour alone.
+        selected ? { backgroundColor: theme.colors.selectedSubtle } : null,
+        pressed || (hovered && !disabled) ? { backgroundColor: theme.colors.surfacePressed } : null,
+        focused && !disabled
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+            }
+          : null,
+      ]}
+    >
+      <ListRow
+        title={name}
+        subtitle={slug}
+        value={selected ? 'Selected' : 'Select'}
+        valueTone={selected ? 'accent' : 'secondary'}
+        trailing={selected ? <Icon name="check" size={16} tone="accent" /> : null}
+        accessibilityLabel={`${name}, ${selected ? 'selected' : 'not selected'}`}
+        style={
+          showDivider
+            ? { borderTopWidth: theme.hairline, borderTopColor: theme.colors.border }
+            : undefined
+        }
+      />
+    </Pressable>
   );
 });
 
@@ -503,12 +818,21 @@ function CreateByokSheet({
   visible,
   onClose,
   onCreated,
+  returnFocus,
 }: {
   visible: boolean;
   onClose: () => void;
   /** Fired on create success so the screen can reconcile pagination state. */
   onCreated?: () => void;
+  /**
+   * Where accessibility focus returns when the sheet finishes dismissing:
+   * the screen's "Add a credential" invoker button, held by the screen
+   * (#0 — the old onDismiss title-focus dropped VoiceOver at the title
+   * instead of back on the control the user pressed).
+   */
+  returnFocus?: { ref: React.RefObject<unknown>; label?: string };
 }) {
+  const { say, liveMessage } = useByokAnnounce();
   const theme = useTheme();
   const tier = useCredentialTier();
   const create = useCreateByokCredential(tier);
@@ -519,16 +843,56 @@ function CreateByokSheet({
   const [search, setSearch] = useState('');
   const [form, setForm] = useState<CreateState>(EMPTY_CREATE);
 
-  // Screen-capture protection while the provider key is revealed. The
-  // toggle handler awaits prevent BEFORE flipping reveal on (so no plaintext
-  // frame paints first); this effect is the deduped backstop + cleanup.
+  // Screen-capture protection while the provider key is revealed, through
+  // the shared ref-counted guard (`lib/screenCapture`, the Connect
+  // precedent): the platform flag is device-wide, so a direct
+  // prevent/allow here could clear protection under another surface still
+  // holding it (a stacked reveal, a money-route hold). `toggleReveal` is
+  // the sole owner — it acquires BEFORE flipping reveal on (so no plaintext
+  // frame paints first) and releases on reveal-off; the keystroke/provider
+  // paths that force reveal off release through the same helper, and the
+  // unmount cleanup releases whatever is still held. The release is
+  // requested synchronously (the guard counts synchronously), so an
+  // unmount or re-hide during the in-flight engage releases the moment it
+  // lands instead of stranding FLAG_SECURE or setting state unmounted.
+  const mountedRef = useRef(true);
+  const captureRequestedRef = useRef(false);
+  const captureReleaseRef = useRef<(() => void) | null>(null);
+  const revealInFlightRef = useRef(false);
+  const releaseCaptureProtection = useCallback(() => {
+    captureRequestedRef.current = false;
+    captureReleaseRef.current?.();
+    captureReleaseRef.current = null;
+  }, []);
   useEffect(() => {
-    if (!form.reveal) return;
-    void ScreenCapture.preventScreenCaptureAsync().catch(() => {});
+    mountedRef.current = true;
     return () => {
-      void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
+      mountedRef.current = false;
+      captureRequestedRef.current = false;
+      captureReleaseRef.current?.();
+      captureReleaseRef.current = null;
     };
-  }, [form.reveal]);
+  }, []);
+  // Reveal focus/caret restore (#0): the Sheet's secure gate blanks the
+  // body while protection engages, then remounts the Modal — the secret
+  // TextInput is recreated and keyboard focus + caret die with the old
+  // instance. `toggleReveal` snapshots focus/selection before flipping;
+  // the effect after the reveal commit re-focuses the new instance once it
+  // exists (the gate means the first commit(s) after flipping on have no
+  // input mounted yet, so the pending snapshot retries per commit and
+  // clears only when it lands). `secretFocusedRef` tracks focus through
+  // TextField's onFocus/onBlur; the blur snapshot covers web, where
+  // tapping the eye button blurs the input just before the toggle fires.
+  const secretFocusedRef = useRef(false);
+  // Live caret, tracked from every `onSelectionChange` the secret field
+  // reports — the snapshot `toggleReveal` freezes before the remount.
+  const secretLiveSelectionRef = useRef<InputSelection | null>(null);
+  const secretBlurSnapshotRef = useRef<{ at: number; selection: InputSelection | null } | null>(
+    null
+  );
+  const revealRestoreRef = useRef<{ selection: InputSelection | null; forReveal: boolean } | null>(
+    null
+  );
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   // The step the discard confirmation was opened from, so "Keep editing"
   // returns there instead of wherever a stray back press landed (#25).
@@ -541,10 +905,100 @@ function CreateByokSheet({
   // yet an error, and a bare danger caption under the list said nothing to a
   // screen-reader user about why Add credential would not go through.
   const [submitAttempted, setSubmitAttempted] = useState(false);
+  // A pasted blob longer than any real key (#26), detected at the state
+  // layer because RN's maxLength truncation would hide the true length.
+  const [secretTooLong, setSecretTooLong] = useState(false);
+  // Focus management (#24): step/confirm transitions unmount the pressed
+  // control, dropping web/SR focus to the body. `pendingFocusRef` names the
+  // region to land on once the new step has mounted (refs are set after
+  // commit, so focusing synchronously in the handler would miss).
+  const searchInputRef = useRef<any>(null);
+  const secretInputRef = useRef<any>(null);
+  // The reveal-restore landing (#0, see the refs above): runs after the
+  // reveal commit the snapshot was taken for (during the capture-guard
+  // await the old input is still mounted, and restoring into it would
+  // clear the snapshot before the remount it exists to survive). The
+  // Sheet secure gate then blanks the body for a few frames — no input
+  // mounted yet — and the gate opening is Sheet-internal state, so this
+  // component does not re-render when it lands: poll on a short timer
+  // (bounded, and only while a snapshot is pending) until the recreated
+  // input exists, then refocus it and reapply the caret.
+  const revealRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const revealRetryCountRef = useRef(0);
+  // The retry timer reaches the latest attempt through a ref: the callback
+  // cannot name itself (lint), and the timer must call the closure over
+  // the *current* `form.reveal`, not the one that scheduled it.
+  const attemptRevealRestoreRef = useRef<(() => void) | null>(null);
+  const attemptRevealRestore = useCallback(() => {
+    const pending = revealRestoreRef.current;
+    if (!pending || pending.forReveal !== form.reveal) return;
+    const input = secretInputRef.current;
+    if (!input) {
+      if (revealRetryCountRef.current >= 100) return;
+      revealRetryCountRef.current += 1;
+      revealRetryTimerRef.current = setTimeout(() => attemptRevealRestoreRef.current?.(), 50);
+      return;
+    }
+    revealRestoreRef.current = null;
+    revealRetryCountRef.current = 0;
+    // Real keyboard/DOM focus first, then the accessibility move: on iOS
+    // `input.focus()` raises the keyboard but assistive focus needs its
+    // own hop (the `focusAccessibilityNode` contract); the web branch of
+    // that helper is a second idempotent `.focus()`.
+    if (typeof input.focus === 'function') input.focus();
+    focusAccessibilityNode(input);
+    if (pending.selection) applyInputSelection(input, pending.selection);
+  }, [form.reveal]);
+  useEffect(() => {
+    attemptRevealRestoreRef.current = attemptRevealRestore;
+  }, [attemptRevealRestore]);
+  useEffect(() => {
+    attemptRevealRestore();
+  }, [attemptRevealRestore]);
+  useEffect(
+    () => () => {
+      if (revealRetryTimerRef.current) clearTimeout(revealRetryTimerRef.current);
+    },
+    []
+  );
+  const confirmHeadingRef = useRef<View>(null);
+  const pendingFocusRef = useRef<'secret' | 'search' | 'confirm' | null>(null);
+  // Mirror of the secret for the unmount cleanup (#25): an epoch remount
+  // swaps this sheet for the NoKey gate without any exit path running, so
+  // the pasted key would otherwise stay in the system clipboard forever.
+  const secretRef = useRef('');
+  useEffect(() => {
+    secretRef.current = form.secret;
+  }, [form.secret]);
+  useEffect(
+    () => () => {
+      void clearPastedSecretFromClipboard(secretRef.current);
+    },
+    []
+  );
+  useEffect(() => {
+    const target = pendingFocusRef.current;
+    if (!target) return;
+    pendingFocusRef.current = null;
+    focusAccessibilityNode(
+      target === 'secret'
+        ? secretInputRef.current
+        : target === 'search'
+          ? searchInputRef.current
+          : confirmHeadingRef.current
+    );
+  }, [step, confirmDiscard]);
+  const focusSearchInput = useCallback(() => {
+    focusAccessibilityNode(searchInputRef.current);
+  }, []);
 
   const providerNames = useProviderNames(visible);
 
   const [providerVisibleCount, setProviderVisibleCount] = useState(PROVIDER_PAGE_SIZE);
+  // Same initial cap for the create sheet's workspace step (#14 BYOK half):
+  // an account roster can run to dozens of workspaces, and mapping them all
+  // non-virtualized inside the sheet remounted every row per form keystroke.
+  const [workspaceVisibleCount, setWorkspaceVisibleCount] = useState(PROVIDER_PAGE_SIZE);
 
   const filteredProviders = useMemo(() => {
     const list = providers.data ?? [];
@@ -569,7 +1023,9 @@ function CreateByokSheet({
   const providerFiltering = search.trim() !== '';
   const providerCountLine =
     providers.data !== undefined && providerFiltering
-      ? `${filteredProviders.length} of ${providers.data.length} providers match`
+      ? filteredProviders.length === 1
+        ? `1 of ${providers.data.length} providers matches`
+        : `${filteredProviders.length} of ${providers.data.length} providers match`
       : null;
   const lastAnnouncedProviderCount = useRef<string | null>(null);
   useEffect(() => {
@@ -580,10 +1036,10 @@ function CreateByokSheet({
     if (lastAnnouncedProviderCount.current === providerCountLine) return;
     const timer = setTimeout(() => {
       lastAnnouncedProviderCount.current = providerCountLine;
-      announce(providerCountLine);
+      say(providerCountLine);
     }, ANNOUNCE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [providerCountLine, step]);
+  }, [providerCountLine, step, say]);
 
   const reset = useCallback(() => {
     setStep('provider');
@@ -591,6 +1047,15 @@ function CreateByokSheet({
     setForm(EMPTY_CREATE);
     setConfirmDiscard(false);
     setSubmitAttempted(false);
+    setSecretTooLong(false);
+    // Restore the picker cap on every close (#15): the sheet stays mounted
+    // for the screen's lifetime, so a paged-up count otherwise reopens on
+    // the whole catalogue.
+    setProviderVisibleCount(PROVIDER_PAGE_SIZE);
+    setWorkspaceVisibleCount(PROVIDER_PAGE_SIZE);
+    // The form reset forces reveal off (EMPTY_CREATE): drop the capture
+    // hold with it instead of stranding FLAG_SECURE until unmount.
+    releaseCaptureProtection();
     // The raw provider key lives in exactly two places: this component's state
     // and TanStack Query's `mutation.variables`. `POST /byok` is the one POST
     // in this app whose *request* rather than its response carries the secret,
@@ -601,7 +1066,7 @@ function CreateByokSheet({
     // here is ever written to storage or a log — the sheet is the only place
     // the plaintext key exists in this app.
     create.reset();
-  }, [create]);
+  }, [create, releaseCaptureProtection]);
 
   /**
    * Dirty means the user has typed something whose re-entry costs them:
@@ -635,12 +1100,13 @@ function CreateByokSheet({
     // discarding it.
     if (isDirty) {
       confirmStepRef.current = step;
+      pendingFocusRef.current = 'confirm';
       setConfirmDiscard(true);
-      announce('Confirm discarding this credential?');
+      say('Confirm discarding this credential?');
       return;
     }
     forceClose();
-  }, [create.isPending, forceClose, isDirty, step]);
+  }, [create.isPending, forceClose, isDirty, say, step]);
 
   /**
    * Hardware/predictive back (Sheet's `onBackRequest`, distinct from the
@@ -655,12 +1121,13 @@ function CreateByokSheet({
     // confirmation over the step it was opened from.
     if (confirmDiscard) return;
     if (step === 'form') {
+      pendingFocusRef.current = 'search';
       setStep('provider');
-      announce('Provider picker');
+      say('Provider picker');
       return;
     }
     handleClose();
-  }, [create.isPending, handleClose, step, confirmDiscard]);
+  }, [create.isPending, handleClose, say, step, confirmDiscard]);
 
   // While a create is in flight the user cannot step back to the picker or
   // pick a different provider: the create error renders only on the form
@@ -675,48 +1142,116 @@ function CreateByokSheet({
       // clipboard copy, #30); re-picking the same provider keeps it.
       if (slug !== form.provider && form.secret !== '') {
         void clearPastedSecretFromClipboard(form.secret);
+        releaseCaptureProtection();
         setForm((current) => ({ ...current, provider: slug, secret: '', reveal: false }));
         setCaptureBlocked(false);
+        setSecretTooLong(false);
       } else {
         setForm((current) => ({ ...current, provider: slug }));
       }
+      pendingFocusRef.current = 'secret';
       setStep('form');
-      announce('Credential form');
+      say('Credential form');
     },
-    [create.isPending, form.provider, form.secret]
+    [create.isPending, form.provider, form.secret, say, releaseCaptureProtection]
   );
 
   const backToProviders = useCallback(() => {
     if (create.isPending) return;
+    pendingFocusRef.current = 'search';
     setStep('provider');
-    announce('Provider picker');
-  }, [create.isPending]);
+    say('Provider picker');
+  }, [create.isPending, say]);
 
-  const setSecret = useCallback((secret: string) => {
-    setForm((current) => ({ ...current, secret, reveal: false }));
-    setCaptureBlocked(false);
-  }, []);
+  const setSecret = useCallback(
+    (secret: string) => {
+      const previous = secretRef.current;
+      // Bound at the state layer (#26): store only the first
+      // SECRET_MAX_LENGTH chars and flag the overflow, so the error can fire
+      // and submit stays blocked — RN maxLength truncation alone would make
+      // the original length undetectable.
+      const tooLong = secret.length > SECRET_MAX_LENGTH;
+      const next = tooLong ? secret.slice(0, SECRET_MAX_LENGTH) : secret;
+      setSecretTooLong(tooLong);
+      // Typing masks a revealed key at once (below): release the capture
+      // hold in the same beat instead of stranding it until the next toggle.
+      releaseCaptureProtection();
+      setForm((current) => ({ ...current, secret: next, reveal: false }));
+      setCaptureBlocked(false);
+      // Register a pasted secret for clipboard auto-clear/wipe coverage at
+      // paste time (#25), not only on exit paths an epoch remount can skip.
+      // A paste-shaped change (multi-char delta) is the signal; the unmount
+      // cleanup above covers typed secrets. `rememberCopiedSecretSecondary`
+      // never clobbers a live primary registration.
+      const trimmed = next.trim();
+      if (trimmed && next.length - previous.length > 1) {
+        rememberCopiedSecretSecondary(trimmed);
+      }
+    },
+    [releaseCaptureProtection]
+  );
 
   const toggleReveal = useCallback(async () => {
-    if (!form.reveal) {
-      // Turning reveal ON: engage capture protection first, flip after.
-      try {
-        await ScreenCapture.preventScreenCaptureAsync();
-        setCaptureBlocked(false);
-      } catch {
-        // Still flip: protection unavailable must not hide the user's own key.
-        setCaptureBlocked(true);
-      }
-    } else {
-      // Turning OFF flips immediately so masking paints before cleanup.
-      setCaptureBlocked(false);
+    if (revealInFlightRef.current) return;
+    const next = !form.reveal;
+    // Focus/caret snapshot before anything flips (#0): the secure remount
+    // below recreates the secret input, so whatever is captured here is
+    // what the post-commit restore effect reapplies. A blur moments ago
+    // (web: tapping the eye blurs first) still counts — the field was
+    // live when the gesture started.
+    const input = secretInputRef.current;
+    const inputFocused =
+      secretFocusedRef.current ||
+      (input && typeof input.isFocused === 'function' ? input.isFocused() : false);
+    const blurSnap = secretBlurSnapshotRef.current;
+    const blurredJustNow = blurSnap !== null && Date.now() - blurSnap.at < 1500;
+    if (inputFocused || blurredJustNow) {
+      revealRestoreRef.current = {
+        selection:
+          secretLiveSelectionRef.current ??
+          readInputSelection(input) ??
+          blurSnap?.selection ??
+          null,
+        forReveal: next,
+      };
+      revealRetryCountRef.current = 0;
     }
-    setForm((current) => ({ ...current, reveal: !current.reveal }));
-  }, [form.reveal]);
+    revealInFlightRef.current = true;
+    try {
+      if (next) {
+        // Turning reveal ON: engage protection first, flip after.
+        captureRequestedRef.current = true;
+        try {
+          const release = await acquireScreenCaptureProtection();
+          if (!mountedRef.current || !captureRequestedRef.current) {
+            release();
+            return;
+          }
+          captureReleaseRef.current = release;
+          setCaptureBlocked(false);
+        } catch {
+          // Still flip: protection unavailable must not hide the user's own key.
+          if (!mountedRef.current) return;
+          setCaptureBlocked(true);
+        }
+      } else {
+        // Turning OFF releases the hold; masking paints with the flip.
+        releaseCaptureProtection();
+        setCaptureBlocked(false);
+      }
+      if (!mountedRef.current) return;
+      setForm((current) => ({ ...current, reveal: next }));
+    } finally {
+      revealInFlightRef.current = false;
+    }
+  }, [form.reveal, releaseCaptureProtection]);
 
   const trimmedSecret = form.secret.trim();
-  const secretError =
-    form.secret.length > 0 && trimmedSecret === '' ? 'A key cannot be only whitespace.' : null;
+  const secretError = secretTooLong
+    ? 'That is too long to be a provider key — paste only the key itself.'
+    : form.secret.length > 0 && trimmedSecret === ''
+      ? 'A key cannot be only whitespace.'
+      : null;
 
   /**
    * The workspace-scope field's three honest states. "Still loading" and
@@ -729,10 +1264,52 @@ function CreateByokSheet({
   const workspaceRows = workspaces.data;
   const workspacesPending = workspaceRows === undefined && !workspaces.isError;
   const workspacesFailed = workspaceRows === undefined && workspaces.isError;
+  // Cached roster + failed refetch (#18): names still render, so this is a
+  // PartialNotice, not the blocking ErrorState the uncached case gets.
+  const workspacesFailedCached = workspaces.isError && workspaceRows !== undefined;
+  const loadedEmptyWorkspaces = workspaceRows !== undefined && workspaceRows.length === 0;
+  // A picked workspace deleted from the roster while the sheet is open
+  // (#8): the id is dead and must not submit.
+  const workspaceGone =
+    form.workspaceId !== null &&
+    workspaceRows !== undefined &&
+    !workspaceRows.some((workspace) => workspace.id === form.workspaceId);
+  // With a settled empty roster there is no workspace scope to pick: the
+  // credential is always global (#8), never an impossible instruction.
+  const effectiveScope = loadedEmptyWorkspaces ? 'global' : form.scope;
   // Only a workspace-scoped submit needs the roster (#18): the default
   // global scope sends no workspace_id, so a failing /workspaces read must
   // not permanently disable "Add credential" for it.
-  const scopeBlocked = form.scope === 'workspace' && (workspacesPending || workspacesFailed);
+  const scopeBlocked = effectiveScope === 'workspace' && (workspacesPending || workspacesFailed);
+  // The workspace step's initial slice (#14 BYOK half): the provider
+  // picker's page-size cap + Show-more, instead of mounting the whole
+  // roster non-virtualized. A prefix slice, so visible indices are the
+  // roster indices the keyboard handler already speaks in.
+  const visibleWorkspaces = useMemo(
+    () => (workspaceRows ?? []).slice(0, workspaceVisibleCount),
+    [workspaceRows, workspaceVisibleCount]
+  );
+  // The one web tab stop: the selected row when it is inside the slice,
+  // else the first visible row (a selection paged beyond the cap must not
+  // leave the radiogroup with no tab stop at all).
+  const workspaceTabStopIndex = Math.max(
+    0,
+    Math.min(
+      workspaceRows?.findIndex((row) => row.id === form.workspaceId) ?? 0,
+      Math.max(0, visibleWorkspaces.length - 1)
+    )
+  );
+  // Stable behaviour-flag setters (#14 BYOK half): inline ToggleRow lambdas
+  // rebuilt every row on every keystroke in the sheet.
+  const setIsFallback = useCallback((isFallback: boolean) => {
+    setForm((current) => ({ ...current, isFallback }));
+  }, []);
+  const setIsRequired = useCallback((isRequired: boolean) => {
+    setForm((current) => ({ ...current, isRequired }));
+  }, []);
+  const setIsByokOnly = useCallback((isByokOnly: boolean) => {
+    setForm((current) => ({ ...current, isByokOnly }));
+  }, []);
   const online = useIsOnline();
   const providersOfflinePending = isOfflinePending(
     providers.isPending,
@@ -744,10 +1321,66 @@ function CreateByokSheet({
     workspaces.fetchStatus,
     online
   );
+  // The Workspace segment is unavailable while the roster is pending,
+  // failed, unreachable offline, or settled-empty — one flag, memoized
+  // options, instead of rebuilding (and re-keying) the options array on
+  // every form keystroke.
+  const workspaceOptionBlocked =
+    workspacesPending || workspacesFailed || workspacesOfflinePending || loadedEmptyWorkspaces;
+  const scopeOptions = useMemo(
+    () =>
+      SCOPE_OPTIONS.map((option) =>
+        option.value === 'workspace' && workspaceOptionBlocked
+          ? {
+              ...option,
+              disabled: true,
+              // Loaded-empty (#8): the Workspace choice does not exist on
+              // this account — never an impossible pick.
+              disabledReason: loadedEmptyWorkspaces
+                ? 'This account has no workspaces'
+                : 'Workspaces have not loaded yet',
+            }
+          : option
+      ),
+    [workspaceOptionBlocked, loadedEmptyWorkspaces]
+  );
+
+  const createError = create.error ? (create.error as ApiError) : null;
+  const selectedProvider = form.provider
+    ? (providers.data ?? []).find((provider) => provider.slug === form.provider)
+    : undefined;
+  // A provider delisted from the catalogue while the sheet is open (#8):
+  // the picked slug no longer exists and must not submit.
+  const providerGone =
+    form.provider != null && providers.data !== undefined && selectedProvider === undefined;
+  // Ambiguous create failure (#19): the request may have landed, so Add
+  // stays disabled until the sheet is closed/reopened (reset clears the
+  // error) — a warning alone left the duplicate-minting retry one tap away.
+  const ambiguousCreateError =
+    createError && isAmbiguousCreateFailure(createError) ? createError : null;
+  // Server-named Retry-After (#20): the sheets omit ErrorState's own retry
+  // button, so the wait must gate the real submit. The sheet owns a 1s tick
+  // because ErrorState's countdown interval re-renders only itself.
+  const [retryWaitNow, setRetryWaitNow] = useState(() => Date.now());
+  const retryRemainingMs = createError ? retryAfterRemainingMs(createError, retryWaitNow) : 0;
+  const retryWaiting = retryRemainingMs > 0;
+  useEffect(() => {
+    if (!retryWaiting) return;
+    const id = setInterval(() => setRetryWaitNow(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [createError, retryWaiting]);
 
   const canSubmit =
-    form.provider != null && trimmedSecret.length > 0 && !create.isPending && !scopeBlocked;
-  const needsWorkspace = form.scope === 'workspace' && form.workspaceId == null;
+    form.provider != null &&
+    !providerGone &&
+    trimmedSecret.length > 0 &&
+    !secretTooLong &&
+    !create.isPending &&
+    !scopeBlocked &&
+    !ambiguousCreateError &&
+    !retryWaiting;
+  const needsWorkspace =
+    effectiveScope === 'workspace' && (form.workspaceId == null || workspaceGone);
   // Deferred until a submit attempt (#4): picking the Workspace scope is not
   // yet an error — the picker below it is right there to use — so the message
   // appears only once Add credential has been pressed without a pick.
@@ -761,7 +1394,7 @@ function CreateByokSheet({
       // — out loud, and as an alert next to the scope heading — why nothing
       // was sent, instead of a silent disabled button.
       setSubmitAttempted(true);
-      announce('Choose the workspace this credential is scoped to.');
+      say('Choose the workspace this credential is scoped to.');
       return;
     }
     if (!canSubmit || !form.provider) return;
@@ -771,7 +1404,10 @@ function CreateByokSheet({
         provider: form.provider,
         key: trimmedSecret,
         name: form.name.trim() || undefined,
-        workspace_id: form.scope === 'workspace' ? (form.workspaceId ?? undefined) : undefined,
+        workspace_id:
+          effectiveScope === 'workspace' && !workspaceGone
+            ? (form.workspaceId ?? undefined)
+            : undefined,
         is_fallback: form.isFallback,
         is_required: form.isRequired,
         is_byok_only: form.isByokOnly,
@@ -779,25 +1415,98 @@ function CreateByokSheet({
       {
         onSuccess: () => {
           void haptics.success();
-          announce('Credential added');
+          say('Credential added');
           onCreated?.();
           reset();
           onClose();
         },
+        onError: (err) => {
+          // Ambiguous failure (#19): the credential may already exist.
+          // Announce it like the Keys sheet, and `canSubmit` above now
+          // disables Add until the sheet is closed/reopened.
+          if (isAmbiguousCreateFailure(err as ApiError)) {
+            say(
+              'This credential may already have been created. Close this sheet and check the credential list before adding another.'
+            );
+          }
+        },
       }
     );
-  }, [canSubmit, create, form, needsWorkspace, onClose, onCreated, reset, trimmedSecret]);
+  }, [
+    canSubmit,
+    create,
+    effectiveScope,
+    form,
+    needsWorkspace,
+    onClose,
+    onCreated,
+    reset,
+    say,
+    trimmedSecret,
+    workspaceGone,
+  ]);
 
-  const createError = create.error ? (create.error as ApiError) : null;
-  const selectedProvider = form.provider
-    ? (providers.data ?? []).find((provider) => provider.slug === form.provider)
-    : undefined;
+  const ambiguousNotice = ambiguousCreateError ? (
+    <Notice
+      tone="danger"
+      alert
+      title="This credential may already have been created"
+      body="The request failed ambiguously, so a live credential with this key may already exist even though its response was lost. Close this sheet and check the credential list before adding another — adding the same provider key again can put two credentials in the try order for one key."
+    />
+  ) : null;
 
-  // `secure` follows the reveal: `toggleReveal` already awaits
-  // `preventScreenCaptureAsync` before flipping `form.reveal`, and the Sheet
-  // primitive then remounts its Android dialog so the dialog window itself is
-  // created `FLAG_SECURE` (plus app-switcher protection) — closing the gap
-  // where only the activity window was protected while the plaintext dialog
+  // Workspace radiogroup web pattern (#21, Segmented precedent): one roving
+  // tab stop (selected row, else first), aria-checked, Space selects, arrows
+  // move selection with wrap, Home/End jump. RNW drops accessibilityState
+  // from the DOM and only activates Space on role=button, so all of it is
+  // wired by hand on web.
+  const workspaceRowRefs = useRef<(View | null)[]>([]);
+  const registerWorkspaceRow = useCallback((index: number, node: View | null) => {
+    workspaceRowRefs.current[index] = node;
+  }, []);
+  const selectWorkspaceAt = useCallback(
+    (index: number) => {
+      const workspace = visibleWorkspaces[index];
+      if (!workspace || create.isPending) return;
+      void haptics.selection();
+      setForm((current) => ({ ...current, workspaceId: workspace.id }));
+    },
+    [create.isPending, visibleWorkspaces]
+  );
+  const onWorkspaceKeyDown = useCallback(
+    (index: number, event: WebKeyDownEvent): void => {
+      if (event.repeat || create.isPending) return;
+      // Bounds are the visible slice (#14): arrows wrap within what is
+      // mounted, never selecting/focusing a row paged beyond Show-more.
+      const count = visibleWorkspaces.length;
+      if (count === 0) return;
+      const move = (target: number) => {
+        event.preventDefault?.();
+        const next = ((target % count) + count) % count;
+        selectWorkspaceAt(next);
+        focusAccessibilityNode(workspaceRowRefs.current[next]);
+      };
+      if (event.key === ' ') {
+        event.preventDefault?.();
+        selectWorkspaceAt(index);
+      } else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+        move(index + 1);
+      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+        move(index - 1);
+      } else if (event.key === 'Home') {
+        move(0);
+      } else if (event.key === 'End') {
+        move(count - 1);
+      }
+    },
+    [create.isPending, selectWorkspaceAt, visibleWorkspaces.length]
+  );
+
+  // `secure` follows the reveal: `toggleReveal` already awaits the shared
+  // capture guard before flipping `form.reveal`, and the Sheet primitive
+  // then remounts its Android dialog so the dialog window itself is created
+  // `FLAG_SECURE` (plus app-switcher protection) — closing the gap where
+  // only the activity window was protected while the plaintext dialog
   // could still be captured. Cleanup on reveal-off is idempotent in both.
   return (
     <Sheet
@@ -806,28 +1515,55 @@ function CreateByokSheet({
       secure={form.reveal}
       onRequestClose={handleClose}
       onBackRequest={handleBackRequest}
+      onBlockedBack={() => say('Please wait — still being sent')}
+      returnFocus={returnFocus}
       dismissible={!create.isPending}
       resetKey={`${step}:${confirmDiscard ? 'discard' : 'body'}`}
-      title={step === 'provider' ? 'Choose a provider' : 'Add a provider credential'}
+      title={
+        confirmDiscard
+          ? 'Discard changes?'
+          : step === 'provider'
+            ? 'Choose a provider'
+            : 'Add a provider credential'
+      }
       subtitle={
-        step === 'provider'
-          ? 'The list comes from OpenRouter, not from typing'
-          : 'OpenRouter, via this Management key'
+        confirmDiscard
+          ? 'This credential has not been added yet'
+          : step === 'provider'
+            ? 'The list comes from OpenRouter, not from typing'
+            : 'OpenRouter, via this Management key'
       }
     >
+      <ByokLiveRegion message={liveMessage} />
+      {/* The confirmation REPLACES the sheet body (#1): the form (state
+          survives in `form`) is unmounted while confirming, so Add
+          credential cannot submit from beneath its own discard prompt and
+          tab order cannot run from the prompt into a still-live form. The
+          container is a real header node so focus can land on it (#24). */}
       {confirmDiscard ? (
         <View style={{ gap: theme.spacing.md }}>
-          <Notice
-            tone="warning"
-            title="Discard changes to this credential?"
-            body="The provider key and details you entered will be lost. You would have to paste the key in again."
-          />
+          {/* Only the Notice is the focusable header node: grouping the
+              buttons into an accessible container would hide them from SR
+              traversal, so they stay siblings outside it. */}
+          <View
+            ref={confirmHeadingRef}
+            accessible
+            accessibilityRole="header"
+            accessibilityLabel="Discard changes to this credential? The provider key and details you entered will be lost. You would have to paste the key in again."
+          >
+            <Notice
+              tone="warning"
+              title="Discard changes to this credential?"
+              body="The provider key and details you entered will be lost. You would have to paste the key in again."
+            />
+          </View>
           <View style={{ gap: theme.spacing.md }}>
             <Button
               label="Keep editing"
               variant="secondary"
               block
               onPress={() => {
+                pendingFocusRef.current = confirmStepRef.current === 'form' ? 'secret' : 'search';
                 setConfirmDiscard(false);
                 setStep(confirmStepRef.current);
               }}
@@ -843,16 +1579,17 @@ function CreateByokSheet({
             />
           </View>
         </View>
-      ) : null}
-      {step === 'provider' ? (
+      ) : step === 'provider' ? (
         <View style={{ gap: theme.spacing.md }}>
           {/* Defense in depth: the create error normally renders on the form
               step, but if the user is somehow on the picker while a create
               failed or is in flight, the failure must still be visible here
               rather than silently hidden. */}
+          {ambiguousNotice}
           {createError ? <ErrorState error={createError} compact /> : null}
           <TextField
             variant="search"
+            inputRef={searchInputRef}
             label="Search providers"
             hint="Matches provider names and slugs."
             value={search}
@@ -863,6 +1600,9 @@ function CreateByokSheet({
             onClear={() => {
               setSearch('');
               setProviderVisibleCount(PROVIDER_PAGE_SIZE);
+              // Clearing unmounts the clear button itself (#24): land focus
+              // back on the still-mounted input instead of dropping to body.
+              focusSearchInput();
             }}
             clearAccessibilityLabel="Clear provider search"
             placeholder="OpenAI, Anthropic, Google…"
@@ -873,7 +1613,7 @@ function CreateByokSheet({
             <ErrorState
               error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
               onRetry={() => void providers.refetch()}
-              busy={providers.isFetching}
+              busy={providers.isFetching || providers.fetchStatus === 'paused'}
               compact
             />
           ) : providers.isPending ? (
@@ -884,7 +1624,7 @@ function CreateByokSheet({
             <ErrorState
               error={providers.error as ApiError}
               onRetry={() => void providers.refetch()}
-              busy={providers.isFetching}
+              busy={providers.isFetching || providers.fetchStatus === 'paused'}
               compact
             />
           ) : providers.isError ? (
@@ -893,6 +1633,9 @@ function CreateByokSheet({
             <PartialNotice
               failedCount={1}
               phrase="Provider list failed to load — showing the cached list"
+              retryAccessibilityLabel="Retry provider names"
+              paused={providers.fetchStatus === 'paused'}
+              busy={providers.isFetching}
               onRetry={() => void providers.refetch()}
             />
           ) : null}
@@ -910,7 +1653,7 @@ function CreateByokSheet({
           ) : null}
 
           {providers.data !== undefined && visibleProviders.length > 0 ? (
-            <Surface level="sunken">
+            <Surface level="sunken" bordered style={{ borderColor: theme.colors.borderStrong }}>
               {visibleProviders.map((provider, index) => (
                 <ProviderRow
                   key={provider.slug}
@@ -993,10 +1736,17 @@ function CreateByokSheet({
               </View>
               <Icon name="chevron" size={16} tone="tertiary" />
             </Pressable>
+            {providerGone ? (
+              <Text variant="caption" tone="danger" accessibilityRole="alert">
+                This provider is no longer in the catalogue. Tap to choose a different provider.
+              </Text>
+            ) : null}
           </View>
 
           <TextField
             testID="byok-secret"
+            inputRef={secretInputRef}
+            maxLength={SECRET_MAX_LENGTH}
             label="Provider key"
             hint={
               captureBlocked && form.reveal
@@ -1008,6 +1758,29 @@ function CreateByokSheet({
             inputFontSize={16}
             value={form.secret}
             onChangeText={setSecret}
+            onSelectionChange={(event) => {
+              secretLiveSelectionRef.current = event.nativeEvent.selection;
+            }}
+            onFocus={() => {
+              secretFocusedRef.current = true;
+              secretBlurSnapshotRef.current = null;
+            }}
+            onBlur={() => {
+              secretFocusedRef.current = false;
+              // Blur-time caret snapshot (#0): on web, tapping the eye
+              // toggle blurs the field moments before `toggleReveal`
+              // runs, so the restore reads this instead of a dead input.
+              secretBlurSnapshotRef.current = {
+                at: Date.now(),
+                selection:
+                  secretLiveSelectionRef.current ?? readInputSelection(secretInputRef.current),
+              };
+              // Registration backstop (#25) for a secret typed char-by-char
+              // (no paste-shaped delta): once the field is left, the typed
+              // value is the clipboard-relevant secret to cover.
+              const trimmed = form.secret.trim();
+              if (trimmed) rememberCopiedSecretSecondary(trimmed);
+            }}
             editable={!create.isPending}
             secure={!form.reveal}
             onSecureToggle={() => void toggleReveal()}
@@ -1054,21 +1827,8 @@ function CreateByokSheet({
                   : 'This account has no workspaces, so a credential here is always global.'}
             </Text>
             <Segmented
-              options={SCOPE_OPTIONS.map((option) =>
-                option.value === 'workspace' &&
-                (workspacesPending || workspacesFailed || workspacesOfflinePending)
-                  ? {
-                      ...option,
-                      disabled: true,
-                      disabledReason: 'Workspaces have not loaded yet',
-                    }
-                  : option
-              )}
-              value={
-                workspacesPending || workspacesFailed || workspacesOfflinePending
-                  ? 'global'
-                  : form.scope
-              }
+              options={scopeOptions}
+              value={workspaceOptionBlocked ? 'global' : form.scope}
               disabled={create.isPending}
               onChange={(scope) => {
                 setForm((current) => ({ ...current, scope, workspaceId: null }));
@@ -1078,11 +1838,21 @@ function CreateByokSheet({
               }}
               accessibilityLabel="Workspace scope"
             />
+            {workspacesFailedCached ? (
+              <PartialNotice
+                failedCount={1}
+                phrase="Workspace list failed to refresh — showing the cached list"
+                retryAccessibilityLabel="Retry workspace names"
+                paused={workspaces.fetchStatus === 'paused'}
+                busy={workspaces.isFetching}
+                onRetry={() => void workspaces.refetch()}
+              />
+            ) : null}
             {workspacesOfflinePending ? (
               <ErrorState
                 error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                 onRetry={() => void workspaces.refetch()}
-                busy={workspaces.isFetching}
+                busy={workspaces.isFetching || workspaces.fetchStatus === 'paused'}
                 compact
               />
             ) : workspacesPending ? (
@@ -1098,69 +1868,48 @@ function CreateByokSheet({
               <ErrorState
                 error={workspaces.error as ApiError}
                 onRetry={() => void workspaces.refetch()}
-                busy={workspaces.isFetching}
+                busy={workspaces.isFetching || workspaces.fetchStatus === 'paused'}
                 compact
               />
-            ) : workspaceRows && workspaceRows.length > 0 && form.scope === 'workspace' ? (
-              <View
-                accessibilityRole="radiogroup"
-                accessibilityLabel="Workspace"
-                style={{ marginTop: theme.spacing.sm }}
-              >
-                <Surface level="sunken">
-                  {workspaceRows.map((workspace, index) => {
-                    const selected = form.workspaceId === workspace.id;
-                    return (
-                      <Pressable
+            ) : workspaceRows && workspaceRows.length > 0 && effectiveScope === 'workspace' ? (
+              <View style={{ gap: theme.spacing.sm }}>
+                <View
+                  accessibilityRole="radiogroup"
+                  accessibilityLabel="Workspace"
+                  style={{ marginTop: theme.spacing.sm }}
+                >
+                  <Surface
+                    level="sunken"
+                    bordered
+                    style={{ borderColor: theme.colors.borderStrong }}
+                  >
+                    {visibleWorkspaces.map((workspace, index) => (
+                      <WorkspaceRow
                         key={workspace.id}
+                        index={index}
+                        name={workspace.name}
+                        slug={workspace.slug ?? undefined}
+                        selected={form.workspaceId === workspace.id}
+                        tabStop={index === workspaceTabStopIndex}
                         disabled={create.isPending}
-                        onPress={() =>
-                          setForm((current) => ({ ...current, workspaceId: workspace.id }))
-                        }
-                        accessibilityRole="radio"
-                        accessibilityState={{ selected, disabled: create.isPending }}
-                        accessibilityLabel={workspace.name}
-                        accessibilityHint="Scopes this credential to the selected workspace"
-                        style={({
-                          pressed,
-                          hovered,
-                          focused,
-                        }: {
-                          pressed: boolean;
-                          hovered?: boolean;
-                          focused?: boolean;
-                        }) => [
-                          pressed || (hovered && !create.isPending)
-                            ? { backgroundColor: theme.colors.surfacePressed }
-                            : null,
-                          focused && !create.isPending
-                            ? {
-                                outlineColor: theme.colors.accent,
-                                outlineWidth: 2,
-                                outlineStyle: 'solid' as const,
-                              }
-                            : null,
-                        ]}
-                      >
-                        <ListRow
-                          title={workspace.name}
-                          subtitle={workspace.slug ?? undefined}
-                          value={selected ? 'Selected' : 'Select'}
-                          valueTone={selected ? 'accent' : 'secondary'}
-                          accessibilityLabel={`${workspace.name}, ${selected ? 'selected' : 'not selected'}`}
-                          style={
-                            index === 0
-                              ? undefined
-                              : {
-                                  borderTopWidth: theme.hairline,
-                                  borderTopColor: theme.colors.border,
-                                }
-                          }
-                        />
-                      </Pressable>
-                    );
-                  })}
-                </Surface>
+                        showDivider={index > 0}
+                        onRegisterRow={registerWorkspaceRow}
+                        onSelect={selectWorkspaceAt}
+                        onKeyDown={onWorkspaceKeyDown}
+                      />
+                    ))}
+                  </Surface>
+                </View>
+                {workspaceRows.length > visibleWorkspaces.length ? (
+                  <Button
+                    label={`Show more workspaces (${workspaceRows.length - visibleWorkspaces.length} more)`}
+                    variant="ghost"
+                    size="sm"
+                    onPress={() => setWorkspaceVisibleCount((count) => count + PROVIDER_PAGE_SIZE)}
+                    style={{ alignSelf: 'flex-start' }}
+                    accessibilityHint="Shows more workspaces in this picker"
+                  />
+                ) : null}
               </View>
             ) : null}
           </View>
@@ -1169,30 +1918,32 @@ function CreateByokSheet({
             <Text variant="overline" tone="tertiary">
               Behaviour
             </Text>
-            <ToggleRow
-              inset
-              label="Fallback"
-              detail="Only tried after the other credentials for this provider are exhausted."
-              value={form.isFallback}
-              disabled={create.isPending}
-              onToggle={(isFallback) => setForm((current) => ({ ...current, isFallback }))}
-            />
-            <ToggleRow
-              inset
-              label="Required"
-              detail="Requests must use this provider's key rather than fall back to OpenRouter credit."
-              value={form.isRequired}
-              disabled={create.isPending}
-              onToggle={(isRequired) => setForm((current) => ({ ...current, isRequired }))}
-            />
-            <ToggleRow
-              inset
-              label="BYOK only"
-              detail="This provider serves only requests backed by your own key."
-              value={form.isByokOnly}
-              disabled={create.isPending}
-              onToggle={(isByokOnly) => setForm((current) => ({ ...current, isByokOnly }))}
-            />
+            {/* Grouped surface with dividers (#4), like every other toggle
+                stack: bare inset rows painted one square pressed slab with
+                no boundary between them. */}
+            <RowGroup>
+              <ToggleRow
+                label="Fallback"
+                detail="Only tried after the other credentials for this provider are exhausted."
+                value={form.isFallback}
+                disabled={create.isPending}
+                onToggle={setIsFallback}
+              />
+              <ToggleRow
+                label="Required"
+                detail="Requests must use this provider's key rather than fall back to OpenRouter credit."
+                value={form.isRequired}
+                disabled={create.isPending}
+                onToggle={setIsRequired}
+              />
+              <ToggleRow
+                label="BYOK only"
+                detail="This provider serves only requests backed by your own key."
+                value={form.isByokOnly}
+                disabled={create.isPending}
+                onToggle={setIsByokOnly}
+              />
+            </RowGroup>
           </View>
 
           <View style={{ gap: theme.spacing.xs }}>
@@ -1200,7 +1951,7 @@ function CreateByokSheet({
               tone="warning"
               title="No allowlists on this credential"
               body={`This credential is created with no allowlists — ${
-                form.scope === 'workspace'
+                effectiveScope === 'workspace'
                   ? 'any key in this workspace can use it, for any user, on any model'
                   : 'any key on this account can use it, for any user, on any model'
               }.`}
@@ -1212,6 +1963,7 @@ function CreateByokSheet({
             />
           </View>
 
+          {ambiguousNotice}
           {createError ? <ErrorState error={createError} compact /> : null}
 
           <View style={styles.sheetActions}>
@@ -1219,6 +1971,10 @@ function CreateByokSheet({
               label="Cancel"
               variant="ghost"
               onPress={handleClose}
+              disabled={create.isPending}
+              accessibilityHint={
+                create.isPending ? 'Please wait while your key is being sent' : undefined
+              }
               style={styles.sheetButton}
             />
             <Button
@@ -1235,7 +1991,11 @@ function CreateByokSheet({
               accessibilityHint={
                 needsWorkspace
                   ? 'Choose a workspace first — nothing is sent until the scope is picked'
-                  : 'Sends the provider key to OpenRouter. It cannot be read back afterwards.'
+                  : ambiguousCreateError
+                    ? 'Close this sheet and check the credential list before adding another'
+                    : retryWaiting
+                      ? 'Wait for the server-requested wait to elapse before trying again'
+                      : 'Sends the provider key to OpenRouter. It cannot be read back afterwards.'
               }
             />
           </View>
@@ -1264,6 +2024,7 @@ const CredentialRow = memo(function CredentialRow({
   toggleFailure,
   onToggleDisabled,
   onDelete,
+  registerDeleteInvoker,
   busy,
 }: {
   credential: ByokCredential;
@@ -1281,14 +2042,27 @@ const CredentialRow = memo(function CredentialRow({
   toggleFailure: { error: ApiError; onRetry: () => void } | null;
   onToggleDisabled: (credential: ByokCredential, subject: string) => void;
   onDelete: (credential: ByokCredential) => void;
+  /**
+   * Captures this row's Delete button host node for the delete sheet's
+   * `returnFocus` (#0): the screen keeps nodes by credential id and reads
+   * the invoker back when the confirmation opens. Stable for the screen's
+   * lifetime, so the memo above is untouched.
+   */
+  registerDeleteInvoker: (id: string, node: View | null) => void;
   busy: boolean;
 }) {
   const theme = useTheme();
+  // Sighted expansion for the allowed-models list (#6): collapsed shows the
+  // first two models plus an explicit "+N more"; expanded shows the full
+  // list. (SR users already hear the full list in the row label above.)
+  const [modelsExpanded, setModelsExpanded] = useState(false);
   const scope = { value: scopeValue, detail: scopeDetail };
   const flags = flagsFor(credential);
   const restricted = isRestricted(credential);
   const isDisabled = credential.disabled === true;
   const mask = credential.label;
+  const allowedModels = credential.allowed_models ?? [];
+  const collapsedModels = allowedModels.slice(0, 2).join(', ');
 
   // Every visible fact inside the grouped identity node must be in this
   // label or a screen-reader user can never reach it: the allowlist
@@ -1325,6 +2099,10 @@ const CredentialRow = memo(function CredentialRow({
   // is an immediate mutation. Name the credential (provider + masked snippet
   // included, so two unnamed same-provider credentials still differ).
   const subject = `${name}${name !== providerName ? `, ${providerName}` : ''}${mask ? `, key ${mask}` : ''}`;
+  const registerDeleteButton = useCallback(
+    (node: View | null) => registerDeleteInvoker(credential.id, node),
+    [credential.id, registerDeleteInvoker]
+  );
   const orderText =
     credential.sort_order == null ? 'Order not reported' : `Order ${credential.sort_order}`;
   return (
@@ -1356,13 +2134,40 @@ const CredentialRow = memo(function CredentialRow({
           {restricted ? null : <Chip label="No restrictions" tone="warning" />}
         </View>
         <View style={[styles.restrictionRow, { paddingHorizontal: theme.spacing.lg }]}>
-          <Text variant="micro" tone="tertiary">
+          {/* Caption/secondary (#6): the restriction status is the security
+              substance of the card, not metadata at the smallest token. */}
+          <Text variant="caption" tone="secondary">
             {allowlistCaption(credential)}
           </Text>
-          {credential.allowed_models && credential.allowed_models.length > 0 ? (
-            <Text variant="mono" tone="tertiary" numberOfLines={2} style={{ marginTop: 2 }}>
-              {credential.allowed_models.join(', ')}
-            </Text>
+          {allowedModels.length > 0 ? (
+            <View>
+              <Text
+                variant="mono"
+                tone="tertiary"
+                numberOfLines={modelsExpanded ? undefined : 2}
+                style={{ marginTop: 2 }}
+              >
+                {modelsExpanded ? allowedModels.join(', ') : collapsedModels}
+              </Text>
+              {allowedModels.length > 2 ? (
+                <Pressable
+                  onPress={() => setModelsExpanded((current) => !current)}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    modelsExpanded
+                      ? 'Show fewer allowed models'
+                      : `Show all ${allowedModels.length} allowed models`
+                  }
+                  accessibilityState={{ expanded: modelsExpanded }}
+                  hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  style={{ alignSelf: 'flex-start', marginTop: 2 }}
+                >
+                  <Text variant="caption" tone="accent">
+                    {modelsExpanded ? 'Show less' : `+${allowedModels.length - 2} more`}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           ) : null}
           {credential.created_at ? (
             <Text variant="micro" tone="tertiary" style={{ marginTop: 2 }}>
@@ -1392,6 +2197,7 @@ const CredentialRow = memo(function CredentialRow({
           }
         />
         <Button
+          ref={registerDeleteButton}
           label="Delete"
           accessibilityLabel={`Delete ${subject}`}
           variant="destructive"
@@ -1455,15 +2261,41 @@ export default function ByokScreen() {
 }
 
 function ByokScreenInner() {
+  const { say, liveMessage } = useByokAnnounce();
   const queryClient = useQueryClient();
   const router = useRouter();
   const theme = useTheme();
   const tier = useCredentialTier();
   const credentialPending = useCredentialPending();
   const credentialStatus = useCredentialStore((s) => s.status);
+  const credentialHasProfile = useCredentialStore((s) => s.profile !== null);
   const credentialError = useCredentialStore((s) => s.error);
   const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
   const verifyCredential = useCredentialStore((s) => s.verify);
+  // Sheet return-focus (#0): the create sheet returns to its "Add a
+  // credential" invoker (the pinned header button, or the empty-state
+  // button while the list is empty — never both mounted at once, so one
+  // ref serves both). `Button` forwards its host ref for exactly this.
+  // The delete sheet returns to the Delete button of the row that armed
+  // it, captured by credential id in `confirmDelete`.
+  const createInvokerRef = useRef<View | null>(null);
+  const deleteInvokerNodesRef = useRef(new Map<string, View | null>());
+  const deleteReturnFocusRef = useRef<View | null>(null);
+  const deleteInvokerIdRef = useRef<string | null>(null);
+  // State, not a ref: the Sheet reads `returnFocus.label` from render
+  // props at dismissal time, and refs may not be read during render.
+  const [deleteInvokerLabel, setDeleteInvokerLabel] = useState('Delete credential');
+  const registerDeleteInvoker = useCallback((id: string, node: View | null) => {
+    if (node) deleteInvokerNodesRef.current.set(id, node);
+    else deleteInvokerNodesRef.current.delete(id);
+  }, []);
+  // Fallback landing spot when a sheet's invoker no longer exists (the
+  // credential was just deleted, so its Delete button unmounted with the
+  // row): the pinned title is always mounted.
+  const screenTitleRef = useRef<any>(null);
+  const focusScreenTitle = useCallback(() => {
+    focusAccessibilityNode(screenTitleRef.current);
+  }, []);
   // `/api/v1/byok` is Management-key-only. `keys.manage` is the capability the
   // matrix currently exposes for the account-admin surface, and it is the same
   // credential class as this route; a dedicated `byok.manage` belongs in
@@ -1473,7 +2305,29 @@ function ByokScreenInner() {
   const query = useByokCredentials(tier, canManage);
   const online = useIsOnline();
   const offlinePending = isOfflinePending(query.isPending, query.fetchStatus, online);
-  const workspacesQuery = useWorkspaces(tier, canManage);
+  // Stagger the secondary reads behind the primary credentials read (#12,
+  // the Guardrails/Usage latch): workspaces + the full public provider
+  // catalogue wait until the headline list settles (success *or* error),
+  // with a bounded 3s fallback per credential episode. Row placeholders
+  // (slug fallback, "Workspace not loaded yet") already make deferred
+  // names safe. The create sheet's own visible-gated copies share the
+  // cache keys and still fire on sheet open — a user-initiated read.
+  const epoch = useCredentialEpoch();
+  const latchEpisode = `${epoch}:${tier ?? 'none'}`;
+  const [secondaryReady, setSecondaryReady] = useState(false);
+  const [latchEpisodeSeen, setLatchEpisodeSeen] = useState(latchEpisode);
+  if (latchEpisodeSeen !== latchEpisode) {
+    setLatchEpisodeSeen(latchEpisode);
+    setSecondaryReady(false);
+  }
+  const primarySettled = query.isSuccess || query.isError;
+  if (primarySettled && !secondaryReady) setSecondaryReady(true);
+  useEffect(() => {
+    if (!canManage || secondaryReady) return;
+    const fallback = setTimeout(() => setSecondaryReady(true), 3_000);
+    return () => clearTimeout(fallback);
+  }, [canManage, secondaryReady, latchEpisode]);
+  const workspacesQuery = useWorkspaces(tier, canManage && secondaryReady);
   const update = useUpdateByokCredential(tier);
   const remove = useDeleteByokCredential(tier);
   // The stable functions, destructured once. `useMutation` returns a fresh
@@ -1509,6 +2363,10 @@ function ByokScreenInner() {
   // merged over that list by id below, and pruned/patched locally on
   // toggle/delete so a row shown from an extra page never reads stale.
   const [extraCredentials, setExtraCredentials] = useState<ByokCredential[]>([]);
+  // When the extra pages were fetched (#13): page-1 refetches advance the
+  // page-1 clock without re-reading extras, so the merged list's freshness
+  // stamp is the min of the two, plus a "loaded earlier" suffix.
+  const [extrasFetchUpdatedAt, setExtrasFetchUpdatedAt] = useState<number | null>(null);
   const [fetchedTotal, setFetchedTotal] = useState<number | null>(null);
   const [loadMoreExhausted, setLoadMoreExhausted] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<ApiError | null>(null);
@@ -1535,7 +2393,7 @@ function ByokScreenInner() {
   // The providers query is read here (not only through `useProviderNames`)
   // so pull-to-refresh can refetch it too — the same query key, so this is
   // the same cache entry the sheet's copy reads.
-  const providersQuery = useProviders(canManage);
+  const providersQuery = useProviders(canManage && secondaryReady);
   const refetchProviders = providersQuery.refetch;
   const providerNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -1560,6 +2418,12 @@ function ByokScreenInner() {
     const merged = [...page, ...extraCredentials.filter((c) => !seen.has(c.id))];
     return sortByOrder(merged);
   }, [query.data, extraCredentials]);
+  // Ref mirror for the async toggle-retry restore (#10), which must know
+  // whether the failed id is currently shown without closing over `all`.
+  const allRef = useRef<ByokCredential[]>([]);
+  useEffect(() => {
+    allRef.current = all;
+  }, [all]);
 
   // The filter offers only the providers the account actually has credentials
   // for. A filter over all ~60 catalogue providers would be a control that
@@ -1579,6 +2443,33 @@ function ByokScreenInner() {
     [all, filter]
   );
 
+  // Filter-pill roving tabindex (#21, Segmented pattern): the selected pill
+  // is the one tab stop; arrows/Home/End move selection (APG radio pattern)
+  // and land web focus on the newly selected pill.
+  const filterPillRefs = useRef<(View | null)[]>([]);
+  const filterValues = useMemo(
+    () => [null, ...presentProviders] as (string | null)[],
+    [presentProviders]
+  );
+  const onFilterPillKeyDown = useCallback(
+    (index: number) =>
+      (event: WebKeyDownEvent): void => {
+        if (event.repeat) return;
+        const move = (target: number) => {
+          event.preventDefault?.();
+          const next = ((target % filterValues.length) + filterValues.length) % filterValues.length;
+          void haptics.selection();
+          setFilter(filterValues[next] ?? null);
+          focusAccessibilityNode(filterPillRefs.current[next]);
+        };
+        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') move(index + 1);
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') move(index - 1);
+        else if (event.key === 'Home') move(0);
+        else if (event.key === 'End') move(filterValues.length - 1);
+      },
+    [filterValues]
+  );
+
   const providerCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const credential of all) {
@@ -1592,10 +2483,10 @@ function ByokScreenInner() {
   useEffect(() => {
     if (filter === null || query.isPending || query.isError) return;
     const timer = setTimeout(() => {
-      announce(`${visible.length} of ${all.length} credentials shown`);
+      say(`${visible.length} of ${all.length} credentials shown`);
     }, ANNOUNCE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [filter, visible.length, all.length, query.isPending, query.isError]);
+  }, [filter, visible.length, all.length, query.isPending, query.isError, say]);
 
   const unrestrictedCount = useMemo(
     () => all.filter((credential) => !isRestricted(credential)).length,
@@ -1641,7 +2532,7 @@ function ByokScreenInner() {
         {
           onSuccess: () => {
             void haptics.success();
-            announce(`${disabled ? 'Disabled' : 'Enabled'} ${subject}`);
+            say(`${disabled ? 'Disabled' : 'Enabled'} ${subject}`);
           },
           onError: () => {
             void haptics.error();
@@ -1670,7 +2561,7 @@ function ByokScreenInner() {
         }
       );
     },
-    [updateMutate, resetUpdate]
+    [updateMutate, resetUpdate, say]
   );
 
   const handleToggleDisabled = useCallback(
@@ -1683,8 +2574,79 @@ function ByokScreenInner() {
   const retryToggle = useCallback(() => {
     const last = lastToggleRef.current;
     if (!last) return;
-    runToggle(last.id, last.disabled, !last.disabled, last.subject);
-  }, [runToggle]);
+    // Row-gone retry (#10): an extra-page toggle failure dropped the
+    // extras, so the credential is not on screen and a plain replay would
+    // announce a change to a row that never reappears. Restore first —
+    // walk offset pages (the Load-more fetch) until the id is found,
+    // appending pages as we go — then replay, which patches the restored
+    // extra locally. If the walk exhausts the account total, the
+    // credential is gone elsewhere: say so and clear the retention
+    // instead of announcing a phantom change. A refetch-append loop is
+    // preferred over snapshotting extras at failure, which could
+    // resurrect a row deleted elsewhere meanwhile.
+    if (allRef.current.some((credential) => credential.id === last.id)) {
+      runToggle(last.id, last.disabled, !last.disabled, last.subject);
+      return;
+    }
+    void (async () => {
+      const epochAtCall = useCredentialStore.getState().epoch;
+      const generationAtCall = paginationGenerationRef.current;
+      const known = new Set(allRef.current.map((credential) => credential.id));
+      const restored: ByokCredential[] = [];
+      let offset = query.data?.data.length ?? allRef.current.length;
+      let total = query.data?.totalCount ?? null;
+      let found = false;
+      try {
+        while (!found) {
+          if (total !== null && offset >= total && restored.length > 0) break;
+          if (total !== null && offset >= total && offset > 0) break;
+          const page = await fetchByokCredentials({
+            offset,
+            limit: BYOK_PAGE_SIZE,
+          });
+          if (useCredentialStore.getState().epoch !== epochAtCall) return;
+          if (paginationGenerationRef.current !== generationAtCall) return;
+          const rows = page.data ?? [];
+          if (page.totalCount != null) total = page.totalCount;
+          if (rows.length === 0) break;
+          for (const row of rows) {
+            if (known.has(row.id)) continue;
+            known.add(row.id);
+            restored.push(row);
+            if (row.id === last.id) found = true;
+          }
+          offset += rows.length;
+          if (!found && total !== null && offset >= total) break;
+        }
+      } catch {
+        // A failed restore page leaves the row gone; fall through to the
+        // honest not-found announcement below (retention cleared).
+        found = false;
+      }
+      if (useCredentialStore.getState().epoch !== epochAtCall) return;
+      if (restored.length > 0 && paginationGenerationRef.current === generationAtCall) {
+        setExtraCredentials((current) => {
+          const existing = new Set(current.map((credential) => credential.id));
+          return [...current, ...restored.filter((row) => !existing.has(row.id))];
+        });
+        setExtrasFetchUpdatedAt(Date.now());
+        if (total !== null) setFetchedTotal(total);
+        // Let the restored rows commit (and `allRef` mirror) before the
+        // replay computes `wasExtra` from the extras ref.
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      }
+      if (!found) {
+        setFailedToggleId(null);
+        lastToggleRef.current = null;
+        resetUpdate();
+        say(`That credential is no longer on the account, ${last.subject}. Nothing was changed.`);
+        return;
+      }
+      runToggle(last.id, last.disabled, !last.disabled, last.subject);
+    })();
+  }, [query.data, resetUpdate, runToggle, say]);
 
   /**
    * After a credential is created or deleted, the local Load-more pagination
@@ -1708,8 +2670,22 @@ function ByokScreenInner() {
     const deletedName = displayName(pendingDelete, providerNames);
     const finishDelete = () => {
       void haptics.success();
-      announce(`Deleted ${deletedName}`);
+      say(`Deleted ${deletedName}`);
       setExtraCredentials((current) => current.filter((row) => row.id !== deletedId));
+      // Clear toggle-failure retention for the deleted id (#14): otherwise
+      // `failedToggleRowGone` flips true and pins an undismissable
+      // "Couldn't change…" (with a Retry that 404-loops) about a credential
+      // that no longer exists.
+      if (failedToggleId === deletedId) setFailedToggleId(null);
+      if (lastToggleRef.current?.id === deletedId) {
+        lastToggleRef.current = null;
+        resetUpdate();
+      }
+      // The invoker row is going away with the delete: clear the sheet's
+      // returnFocus target so dismissal lands on the title fallback
+      // instead of a detached node (#0).
+      deleteReturnFocusRef.current = null;
+      deleteInvokerIdRef.current = null;
       setPendingDelete(null);
       reconcilePagination();
     };
@@ -1724,7 +2700,16 @@ function ByokScreenInner() {
         if (deleteIsConverged(error)) finishDelete();
       },
     });
-  }, [pendingDelete, providerNames, reconcilePagination, removeMutate, removeIsPending]);
+  }, [
+    failedToggleId,
+    pendingDelete,
+    providerNames,
+    reconcilePagination,
+    removeMutate,
+    removeIsPending,
+    resetUpdate,
+    say,
+  ]);
 
   /**
    * Append the next page (by offset into the fetched set) until the server
@@ -1765,7 +2750,8 @@ function ByokScreenInner() {
         setLoadMoreStalled(true);
       } else {
         setExtraCredentials((current) => [...current, ...fresh]);
-        announce(`${credentialCountLabel(baseLength + fresh.length)} shown`);
+        setExtrasFetchUpdatedAt(Date.now());
+        say(`${credentialCountLabel(baseLength + fresh.length)} shown`);
       }
     } catch (error) {
       if (useCredentialStore.getState().epoch !== epochAtCall) return;
@@ -1777,7 +2763,7 @@ function ByokScreenInner() {
         setLoadingMore(false);
       }
     }
-  }, [all]);
+  }, [all, say]);
 
   /**
    * Pull-to-refresh refetches everything the screen reads — credentials,
@@ -1852,9 +2838,18 @@ function ByokScreenInner() {
   const confirmDelete = useCallback(
     (credential: ByokCredential) => {
       resetRemove();
+      // Capture the invoker for the sheet's returnFocus (#0) — the row's
+      // Delete button node, plus the label its own accessibility name
+      // reads, so Android's dismissal announcement names the same control.
+      deleteInvokerIdRef.current = credential.id;
+      deleteReturnFocusRef.current = deleteInvokerNodesRef.current.get(credential.id) ?? null;
+      const providerName = providerTitle(credential, providerNames);
+      const rowName = credential.name?.trim() || providerName;
+      const subject = `${rowName}${rowName !== providerName ? `, ${providerName}` : ''}${credential.label ? `, key ${credential.label}` : ''}`;
+      setDeleteInvokerLabel(`Delete ${subject}`);
       setPendingDelete(credential);
     },
-    [resetRemove]
+    [providerNames, resetRemove]
   );
 
   // The one credential id whose toggle is in flight, resolved once here so
@@ -1884,6 +2879,7 @@ function ByokScreenInner() {
           busy={pendingToggleId === item.id}
           onToggleDisabled={handleToggleDisabled}
           onDelete={confirmDelete}
+          registerDeleteInvoker={registerDeleteInvoker}
         />
       );
     },
@@ -1898,6 +2894,7 @@ function ByokScreenInner() {
       retryToggle,
       handleToggleDisabled,
       confirmDelete,
+      registerDeleteInvoker,
     ]
   );
 
@@ -1937,7 +2934,26 @@ function ByokScreenInner() {
   const queryIsError = query.isError;
   const queryHasData = query.data !== undefined;
   const queryIsFetching = query.isFetching;
+  const queryFetchStatus = query.fetchStatus;
   const queryDataUpdatedAt = query.dataUpdatedAt;
+  // Same busy/paused primitives for the name reads' PartialNotices (#14):
+  // their retry must not look tappable while its read is in flight or
+  // paused offline.
+  const workspacesIsFetching = workspacesQuery.isFetching;
+  const workspacesFetchStatus = workspacesQuery.fetchStatus;
+  const providersIsFetching = providersQuery.isFetching;
+  const providersFetchStatus = providersQuery.fetchStatus;
+  // Merged-list freshness (#13): extras keep their own fetch time; the
+  // stamp is the older of page-1 and extras so a page-1 refetch cannot
+  // claim just-updated for rows it never re-read.
+  const extrasOlder =
+    extraCredentials.length > 0 &&
+    extrasFetchUpdatedAt !== null &&
+    queryDataUpdatedAt > extrasFetchUpdatedAt;
+  const mergedUpdatedAt =
+    extrasOlder && extrasFetchUpdatedAt !== null
+      ? Math.min(queryDataUpdatedAt, extrasFetchUpdatedAt)
+      : queryDataUpdatedAt;
   const queryError = query.error as ApiError | null;
   const allLength = all.length;
   const visibleLength = visible.length;
@@ -1948,8 +2964,14 @@ function ByokScreenInner() {
     allLength === 0 &&
     !(queryIsError && !queryHasData)
   );
-  const workspacesFailedUncached = workspacesQuery.isError && workspacesQuery.data === undefined;
-  const providersFailedUncached = providersQuery.isError && providersQuery.data === undefined;
+  // Cached-but-failed name refetches are NOT silent (#18): the notice
+  // fires on `isError` regardless of retained cache, mirroring the counts
+  // notice — the freshness stamp must never claim names were re-read when
+  // the refetch that would have re-read them failed.
+  const workspacesFailed = workspacesQuery.isError;
+  const providersFailed = providersQuery.isError;
+  const workspacesFailedCached = workspacesFailed && workspacesQuery.data !== undefined;
+  const providersFailedCached = providersFailed && providersQuery.data !== undefined;
   const failedToggleRowGone =
     toggleError !== null &&
     failedToggleId !== null &&
@@ -2004,21 +3026,42 @@ function ByokScreenInner() {
         <SectionHeader title="In the order OpenRouter tries them" />
 
         {queryIsError && queryHasData ? (
-          <PartialNotice failedCount={1} noun="refresh" onRetry={() => void refetchCredentials()} />
-        ) : null}
-
-        {workspacesFailedUncached ? (
           <PartialNotice
             failedCount={1}
-            phrase="Workspace names failed to load — scopes shown as not loaded yet"
+            noun="refresh"
+            retryAccessibilityLabel="Retry credentials"
+            paused={queryFetchStatus === 'paused'}
+            busy={queryIsFetching}
+            onRetry={() => void refetchCredentials()}
+          />
+        ) : null}
+
+        {workspacesFailed ? (
+          <PartialNotice
+            failedCount={1}
+            phrase={
+              workspacesFailedCached
+                ? 'Workspace names failed to refresh — showing cached names'
+                : 'Workspace names failed to load — scopes shown as not loaded yet'
+            }
+            retryAccessibilityLabel="Retry workspace names"
+            paused={workspacesFetchStatus === 'paused'}
+            busy={workspacesIsFetching}
             onRetry={() => void refetchWorkspaces()}
           />
         ) : null}
 
-        {providersFailedUncached ? (
+        {providersFailed ? (
           <PartialNotice
             failedCount={1}
-            phrase="Provider names failed to load — showing provider slugs"
+            phrase={
+              providersFailedCached
+                ? 'Provider names failed to refresh — showing cached names'
+                : 'Provider names failed to load — showing provider slugs'
+            }
+            retryAccessibilityLabel="Retry provider names"
+            paused={providersFetchStatus === 'paused'}
+            busy={providersIsFetching}
             onRetry={() => void refetchProviders()}
           />
         ) : null}
@@ -2035,10 +3078,18 @@ function ByokScreenInner() {
       hasShortfall,
       totalCredentials,
       allLength,
-      workspacesFailedUncached,
-      providersFailedUncached,
+      workspacesFailed,
+      workspacesFailedCached,
+      providersFailed,
+      providersFailedCached,
       refetchWorkspaces,
       refetchProviders,
+      queryFetchStatus,
+      queryIsFetching,
+      workspacesFetchStatus,
+      workspacesIsFetching,
+      providersFetchStatus,
+      providersIsFetching,
     ]
   );
 
@@ -2049,16 +3100,16 @@ function ByokScreenInner() {
           <ErrorState
             error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
             onRetry={() => void refetchCredentials()}
-            busy={queryIsFetching}
+            busy={queryIsFetching || queryFetchStatus === 'paused'}
           />
         ) : (
-          <SkeletonList rows={4} />
+          <CredentialCardSkeletons count={2} />
         )
       ) : queryIsError && !queryHasData ? (
         <ErrorState
           error={queryError as ApiError}
           onRetry={() => void refetchCredentials()}
-          busy={queryIsFetching}
+          busy={queryIsFetching || queryFetchStatus === 'paused'}
         />
       ) : allLength === 0 ? (
         <EmptyState
@@ -2066,6 +3117,7 @@ function ByokScreenInner() {
           body="Adding one lets OpenRouter call that provider using your own key, so requests to it are billed by the provider instead of drawing down OpenRouter credit. It is entirely optional — everything else in this app works without it."
           action={
             <Button
+              ref={createInvokerRef}
               label="Add a credential"
               onPress={() => setCreating(true)}
               leading={<Icon name="add" size={16} />}
@@ -2095,6 +3147,7 @@ function ByokScreenInner() {
       queryIsPending,
       offlinePending,
       queryIsFetching,
+      queryFetchStatus,
       refetchCredentials,
       queryIsError,
       queryHasData,
@@ -2197,11 +3250,16 @@ function ByokScreenInner() {
     [listRefreshing, handleRefresh, theme]
   );
 
-  if (credentialPending && credentialError) {
+  // Raw settled-checking triple (#16): `useCredentialPending` requires
+  // `error === null`, so gating on pending+error was dead — a failed first
+  // probe fell through to the false Management gate with no retry. Keys/
+  // Workspaces already key off this shape.
+  if (credentialStatus === 'checking' && !credentialHasProfile && credentialError) {
     return (
       <Screen
         testID="byok-screen"
         onRefresh={() => void verifyCredential()}
+        refreshTitle={undefined}
         refreshing={credentialVerifying}
       >
         <ErrorState
@@ -2220,7 +3278,7 @@ function ByokScreenInner() {
             BYOK credentials
           </Text>
         </View>
-        <SkeletonList rows={4} />
+        <CredentialCardSkeletons count={2} />
       </Screen>
     );
   }
@@ -2285,14 +3343,16 @@ function ByokScreenInner() {
       scroll={false}
       testID="byok-screen"
       onRefresh={() => void handleRefresh()}
+      refreshTitle={mergedUpdatedAt ? formatLastUpdated(mergedUpdatedAt) : undefined}
       refreshing={refreshing || (query.isRefetching && !query.isPending)}
     >
       {/* Pinned above the list, outside it (#1): over a long list a CTA or
           filter inside the list header scrolls away and can only be reached
           by scrolling back to the top — the Keys pinnedCreate precedent. */}
+      <ByokLiveRegion message={liveMessage} />
       <View testID="byok-pinned" style={[styles.pinned, { paddingTop: theme.spacing.sm }]}>
         <View style={{ gap: theme.spacing.xs }}>
-          <Text variant="title1" accessibilityRole="header">
+          <Text ref={screenTitleRef} variant="title1" accessibilityRole="header">
             BYOK credentials
           </Text>
           <Text variant="caption" tone="tertiary" tabular>
@@ -2300,17 +3360,20 @@ function ByokScreenInner() {
               ? 'Offline — credentials not loaded yet'
               : queryIsPending
                 ? 'Loading credentials…'
-                : headerSummary}
+                : queryIsError && !queryHasData
+                  ? 'Could not load credentials — the account total is not known yet'
+                  : headerSummary}
           </Text>
           <FreshnessNote
-            timestamp={queryDataUpdatedAt || null}
-            suffix=""
+            timestamp={mergedUpdatedAt || null}
+            suffix={extrasOlder ? ' · some rows loaded earlier' : ''}
             error={queryHasData && queryIsError ? (queryError as ApiError) : null}
           />
         </View>
 
         {showHeaderCreate ? (
           <Button
+            ref={createInvokerRef}
             label="Add a credential"
             block
             onPress={() => setCreating(true)}
@@ -2321,11 +3384,15 @@ function ByokScreenInner() {
 
         {failedToggleRowGone && toggleError ? (
           <View style={{ gap: theme.spacing.sm }}>
+            {/* Row-gone copy (#10): this credential was loaded from a later
+                page and dropped on failure — there is no previous state on
+                screen to point at, and Retry reloads the row before
+                replaying the toggle. */}
             <Notice
               tone="danger"
               alert
               title="Couldn't change this credential"
-              body={`${toggleError.message} This screen still shows the previous state, but the change could not be confirmed.`}
+              body={`${toggleError.message} This credential was loaded from a later page and is no longer shown. Retry reloads it before applying the change again.`}
             />
             {toggleError.retryable ? (
               <Button
@@ -2334,7 +3401,7 @@ function ByokScreenInner() {
                 size="sm"
                 onPress={retryToggle}
                 style={{ alignSelf: 'flex-start' }}
-                accessibilityHint="Tries the same enable or disable again"
+                accessibilityHint="Reloads the credential, then tries the same enable or disable again"
               />
             ) : null}
           </View>
@@ -2353,14 +3420,24 @@ function ByokScreenInner() {
               <FilterPill
                 label={`All · ${allLength}`}
                 selected={filter === null}
+                tabbable={filter === null}
+                pillRef={(node) => {
+                  filterPillRefs.current[0] = node;
+                }}
+                onWebKeyDown={onFilterPillKeyDown(0)}
                 onPress={() => setFilter(null)}
                 accessibilityLabel={`All providers, ${credentialCountLabel(allLength)}${hasShortfall ? ' of those shown' : ''}`}
               />
-              {presentProviders.map((slug) => (
+              {presentProviders.map((slug, pillIndex) => (
                 <FilterPill
                   key={slug}
                   label={`${providerNames.get(slug) ?? slug} · ${providerCounts.get(slug) ?? 0}`}
                   selected={filter === slug}
+                  tabbable={filter === slug}
+                  pillRef={(node) => {
+                    filterPillRefs.current[pillIndex + 1] = node;
+                  }}
+                  onWebKeyDown={onFilterPillKeyDown(pillIndex + 1)}
                   onPress={() => setFilter(slug)}
                   accessibilityLabel={`${providerNames.get(slug) ?? slug}, ${credentialCountLabel(providerCounts.get(slug) ?? 0)}${hasShortfall ? ' of those shown' : ''}`}
                 />
@@ -2397,6 +3474,7 @@ function ByokScreenInner() {
         visible={creating}
         onClose={() => setCreating(false)}
         onCreated={reconcilePagination}
+        returnFocus={{ ref: createInvokerRef, label: 'Add a credential' }}
       />
 
       <Sheet
@@ -2404,6 +3482,17 @@ function ByokScreenInner() {
         onRequestClose={() => {
           if (removeIsPending) return;
           setPendingDelete(null);
+        }}
+        onBlockedBack={() => say('Please wait — still being sent')}
+        returnFocus={{ ref: deleteReturnFocusRef, label: deleteInvokerLabel }}
+        onDismiss={() => {
+          // Invoker return already ran (Sheet chains returnFocus before
+          // onDismiss): only fall back to the title when the invoker row
+          // is gone — deleted (see finishDelete) or unmounted meanwhile.
+          const invokerId = deleteInvokerIdRef.current;
+          if (!invokerId || !deleteInvokerNodesRef.current.get(invokerId)) {
+            focusScreenTitle();
+          }
         }}
         dismissible={!removeIsPending}
         title={
@@ -2419,8 +3508,14 @@ function ByokScreenInner() {
             title="The stored key material is wiped"
             body="Deleting a BYOK credential removes it and destroys the encrypted copy of the provider key OpenRouter holds. Because the key is never returned by any route, there is no way to recover it afterwards — you would have to paste a fresh key in from the provider's own dashboard."
           />
-          {pendingDelete &&
-          (pendingDelete.is_required === true || pendingDelete.is_byok_only === true) ? (
+          {pendingDelete && pendingDelete.disabled === true ? (
+            <Notice
+              tone="info"
+              title="Deleting a disabled credential changes no routing"
+              body="This credential is already disabled, so no workspace can currently use it and no requests are routed through it. Deleting it only wipes the stored key material above."
+            />
+          ) : pendingDelete &&
+            (pendingDelete.is_required === true || pendingDelete.is_byok_only === true) ? (
             <Notice
               tone="warning"
               title="Requests will start failing, not switching"
@@ -2467,8 +3562,12 @@ function ByokScreenInner() {
 }
 
 function unrestrictTitle(count: number, qualified = false): string {
-  const noun = count === 1 ? 'credential has' : 'credentials have';
-  return qualified ? `of those shown ${noun} no allowlist` : `${noun} no allowlist`;
+  if (count === 1) {
+    return qualified ? 'of the credentials shown has no allowlist' : 'credential has no allowlist';
+  }
+  return qualified
+    ? 'of those shown credentials have no allowlist'
+    : 'credentials have no allowlist';
 }
 
 const styles = StyleSheet.create({
@@ -2502,9 +3601,23 @@ const styles = StyleSheet.create({
   separator: { height: Spacing.sm },
   pill: { justifyContent: 'center' },
   filterRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 8 },
+  // Keys bases (#0): 112 + 12 gap + 168 = 292pt minimum, fits the 328pt
+  // sheet body at 360dp on one line — the old 132+12+200=344 wrapped the
+  // primary below Cancel on every ≤375pt device.
   sheetActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
-  sheetButton: { flexGrow: 1, flexShrink: 1, flexBasis: 132 },
-  sheetButtonWide: { flexBasis: 200 },
+  sheetButton: { flexGrow: 1, flexShrink: 1, flexBasis: 112 },
+  sheetButtonWide: { flexBasis: 168 },
+  // Visually hidden web live region (#22), Connect/TextField srOnly shape:
+  // clipped 1px, transparent, never display:none (that leaves the a11y tree).
+  srOnly: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    left: -9999,
+    top: 0,
+    opacity: 0,
+    overflow: 'hidden',
+  },
   providerButton: {
     flexDirection: 'row',
     alignItems: 'center',

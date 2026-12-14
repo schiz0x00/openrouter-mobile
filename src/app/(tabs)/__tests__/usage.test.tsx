@@ -15,7 +15,7 @@
  * granularity, or it has no time axis at all.
  */
 
-import { onlineManager } from '@tanstack/react-query';
+import { focusManager, onlineManager } from '@tanstack/react-query';
 import { act, fireEvent, screen } from '@testing-library/react-native';
 import React from 'react';
 import { AccessibilityInfo } from 'react-native';
@@ -328,12 +328,17 @@ describe('the empty verdict is a claim about the data, not about the request', (
         expect(screen.getByText('All requests free in this window')).toBeTruthy()
       );
 
+      announceSpy.mockClear();
       await fireEvent.press(screen.getByText('Show requests'));
       await waitFor(() =>
         expect(screen.queryByText('All requests free in this window')).toBeNull()
       );
       await waitFor(() => expect(focusSpy).toHaveBeenCalled());
-      expect(announceSpy).toHaveBeenCalledWith('Now showing requests');
+      // Exactly one announcement, owned by the remedy: the generic metric
+      // effect ("Requests: 5") must be suppressed in the same commit, not
+      // spoken over/under it. A bare `toHaveBeenCalledWith` passed with the
+      // double-announce in place, which is how it survived.
+      expect(announceSpy.mock.calls.map((call) => call[0])).toEqual(['Now showing requests']);
     } finally {
       focusSpy.mockRestore();
       announceSpy.mockRestore();
@@ -427,12 +432,18 @@ describe('the screen header', () => {
   it('opens with a header-role title and exactly one freshness line', async () => {
     await renderScreen(<UsageScreen />);
 
-    await waitFor(() => expect(screen.getByLabelText(/Show absolute time/)).toBeTruthy());
+    // The freshness line's accessible name is the visible age text; the
+    // absolute-time toggle rides in its hint (the models/keys pattern).
+    const freshnessButtons = () =>
+      screen
+        .getAllByRole('button')
+        .filter((node) => node.props.accessibilityHint === 'Show absolute time');
+    await waitFor(() => expect(freshnessButtons()).toHaveLength(1));
     const title = screen.getByText('Usage');
     expect(title.props.accessibilityRole).toBe('header');
     // One freshness timestamp on the whole screen — the hero used to print
     // a second one from a different query, beside bucket jargon.
-    expect(screen.getAllByLabelText(/Show absolute time/)).toHaveLength(1);
+    expect(freshnessButtons()).toHaveLength(1);
     expect(screen.queryByText(/buckets/)).toBeNull();
     expect(screen.queryByText(/total across/)).toBeNull();
   });
@@ -441,6 +452,13 @@ describe('the screen header', () => {
     await renderScreen(<UsageScreen />);
     await waitFor(() => expect(screen.getByText('No spend data in this range')).toBeTruthy());
     expect(screen.queryByText('Per-request shape')).toBeNull();
+    // No row carried spend at all: the unavailable wording, never the
+    // measured-zero sentence — nothing was measured here, so nothing may
+    // be claimed about a zero.
+    expect(
+      screen.getByText('This account reported no spend in this range, or did not report it at all.')
+    ).toBeTruthy();
+    expect(screen.queryByText(/That is a measurement, not a zero/)).toBeNull();
   });
 });
 
@@ -467,8 +485,21 @@ describe('zero-spend rankings', () => {
           { provider: 'ScaleDown', total_usage: 0, request_count: 300, tokens_prompt: 5_000 },
         ],
         api_key_id: [
-          { api_key_id: 'key-small', total_usage: 0, request_count: 4 },
-          { api_key_id: 'key-big', total_usage: 0, request_count: 26_389 },
+          // Server-supplied labels: the raw ids themselves are masked now
+          // (see the masking describe below), so order is read off the names
+          // OpenRouter reported, exactly as a reader would.
+          {
+            api_key_id: 'key-id-small',
+            api_key_id_label: 'key-small',
+            total_usage: 0,
+            request_count: 4,
+          },
+          {
+            api_key_id: 'key-id-big',
+            api_key_id_label: 'key-big',
+            total_usage: 0,
+            request_count: 26_389,
+          },
         ],
       },
       [{ total_usage: 0, request_count: 26_393, tokens_prompt: 5_110_000, tokens_completion: 0 }]
@@ -502,9 +533,9 @@ describe('zero-spend rankings', () => {
     expect(screen.queryByText(/0%/)).toBeNull();
     expect(screen.queryByText('total')).toBeNull();
     expect(screen.getAllByText(/All usage free in this window/).length).toBeGreaterThan(0);
-    expect(screen.getByText('2 more')).toBeTruthy();
+    expect(screen.getByText('Other · 2 more')).toBeTruthy();
     // Inert row is one grouped label, not a button (#30).
-    const grouped = screen.getByLabelText(/2 more/);
+    const grouped = screen.getByLabelText(/Other · 2 more/);
     expect(grouped.props.accessibilityRole).not.toBe('button');
 
     // Below the breakdowns, the per-request card reads the zero honestly.
@@ -649,11 +680,14 @@ describe('switching ranges', () => {
     expect(announceSpy).toHaveBeenCalledWith('Showing previous window while the new range loads');
 
     // Headed sections carry the state in their scope token ("Previous
-    // window"); the note sentence itself now lives only in the two
-    // unheaded slots (hero + per-request card), always mounted so the
-    // toggle never shifts layout.
-    expect(screen.getAllByLabelText(/, Previous window/)).toHaveLength(4);
-    expect(screen.getAllByText('Showing previous window')).toHaveLength(2);
+    // window") — the chart heading, the four breakdowns plus the
+    // per-request card, whose scope swap replaced its
+    // permanently-reserved note slot. The note sentence itself now lives
+    // only in the one unheaded slot (the hero), always mounted so the
+    // toggle never shifts layout. Settled sections carry no scope token
+    // at all: the window is stated once, in the freshness line.
+    expect(screen.getAllByLabelText(/, Previous window/)).toHaveLength(6);
+    expect(screen.getAllByText('Showing previous window')).toHaveLength(1);
   });
 });
 
@@ -739,6 +773,9 @@ describe('the empty chart', () => {
 
     await waitFor(() => expect(screen.getByText('No spend recorded in this period.')).toBeTruthy());
     expect(screen.queryByText('View wider range')).toBeNull();
+    // No impossible advice past the widest range either: the body must not
+    // tell the reader to widen a window that cannot widen.
+    expect(screen.queryByText(/widen the range/)).toBeNull();
   });
 });
 
@@ -898,6 +935,9 @@ describe('the credential-checking gate', () => {
     });
 
     await waitFor(() => expect(screen.getByText('Usage')).toBeTruthy());
+    // The gate loads *usage*, not keys — the skeleton must say so.
+    expect(screen.getByLabelText('Loading usage')).toBeTruthy();
+    expect(screen.queryByLabelText('Loading keys')).toBeNull();
     expect(screen.queryByText('No account connected')).toBeNull();
     expect(screen.queryByText('That key was rejected')).toBeNull();
     expect(screen.queryByText('Connect a key')).toBeNull();
@@ -954,12 +994,9 @@ describe('refund (negative) windows', () => {
     await renderScreen(<UsageScreen />);
 
     await waitFor(() =>
-      expect(
-        screen.getByText(
-          'No positive spend to split by model — negative values are excluded from the ring.'
-        )
-      ).toBeTruthy()
+      expect(screen.getByText('No positive spend to split by model')).toBeTruthy()
     );
+    expect(screen.getByText('Negative values are excluded from the ring.')).toBeTruthy();
     // True-zero copy gates on every value being exactly 0.
     expect(screen.queryByText(/All \$0 · ranked by/)).toBeNull();
     expect(
@@ -1188,6 +1225,11 @@ describe('metric switching and explainers', () => {
 
       await fireEvent.press(screen.getByText('Requests'));
       await waitFor(() => expect(announceSpy).toHaveBeenCalledWith('Requests: 10'));
+      // The Segmented (non-remedy) path still announces exactly once — the
+      // remedy suppression token must not leak into ordinary switches.
+      expect(
+        announceSpy.mock.calls.map((call) => call[0]).filter((m) => m === 'Requests: 10')
+      ).toHaveLength(1);
       // The explainer caption is hidden from the a11y traversal (the headline
       // carries it in its label), so it is asserted through that label.
       expect(
@@ -1247,6 +1289,10 @@ describe('partial-offline sections', () => {
     onlineManager.setOnline(false);
     try {
       await waitFor(() => expect(screen.getByText('You are offline.')).toBeTruthy());
+      // A paused section offers no retry: its refetch cannot run until
+      // reconnect (when TanStack resumes it automatically), so a "Try
+      // again" button here would be a live-looking dead button.
+      expect(screen.queryByText('Try again')).toBeNull();
     } finally {
       onlineManager.setOnline(true);
     }
@@ -1276,5 +1322,586 @@ describe('the truncation notice', () => {
     ).toBeTruthy();
     expect(screen.queryByText(/Shorten the range or split it/)).toBeNull();
     expect(screen.queryByText(/Every total above and below/)).toBeNull();
+  });
+});
+
+describe('trimmed-only activity (current partial bucket)', () => {
+  // The reachable case on this screen is 90D: its window ends at today's
+  // UTC midnight, mid-week, so the trailing weekly bucket is partial and
+  // trimmed from the chart while its spend stays in the window total the
+  // headline shows. (The day/hour ranges end aligned to their bucket, so
+  // they never trim.) A row inside the current week — but before the
+  // window end — lands exactly in that trimmed bucket.
+  const trailingDayIso = (): string =>
+    new Date(buildTimeRange('90d').end.getTime() - 86_400_000).toISOString();
+
+  it('shows the partial week instead of "nothing recorded" when only it carried spend', async () => {
+    useAnalyticsRangeStore.setState({ usageRange: '90d' });
+    givenRowsByDimension({}, [
+      {
+        date__week: trailingDayIso(),
+        date__day: trailingDayIso(),
+        total_usage: 5,
+        request_count: 10,
+        tokens_prompt: 100,
+        tokens_completion: 0,
+      },
+    ]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Current week to date shows spend')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+    expect(screen.getByText(/\$5\.00 in the current partial week/)).toBeTruthy();
+    expect(screen.queryByText('No spend recorded in this period.')).toBeNull();
+    expect(screen.queryByText(/recorded nothing/)).toBeNull();
+  });
+
+  it('frames a non-spend metric by its own formatted trimmed value', async () => {
+    useAnalyticsRangeStore.setState({ usageRange: '90d' });
+    givenRowsByDimension({}, [
+      {
+        date__week: trailingDayIso(),
+        date__day: trailingDayIso(),
+        total_usage: 0,
+        request_count: 10,
+        tokens_prompt: 100,
+        tokens_completion: 50,
+      },
+    ]);
+
+    await renderScreen(<UsageScreen />);
+    await fireEvent.press(await screen.findByText('Requests'));
+
+    await waitFor(
+      () => expect(screen.getByText('Current week to date shows requests')).toBeTruthy(),
+      { timeout: 5_000 }
+    );
+    expect(screen.getByText(/^10 in the current partial week/)).toBeTruthy();
+    expect(screen.queryByText('No requests in this period.')).toBeNull();
+  });
+});
+
+describe('the wider-range remedy manages focus and owns its announcement', () => {
+  it('moves focus to the chart and announces once when View wider range is pressed', async () => {
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenRowsByDimension({}, [
+        { total_usage: 0, request_count: 0, tokens_prompt: 0, tokens_completion: 0 },
+      ]);
+      await renderScreen(<UsageScreen />);
+      await waitFor(() => expect(screen.getByText('View wider range')).toBeTruthy());
+
+      announceSpy.mockClear();
+      await fireEvent.press(screen.getByText('View wider range'));
+      await waitFor(() => expect(useAnalyticsRangeStore.getState().usageRange).toBe('90d'));
+      await waitFor(() => expect(focusSpy).toHaveBeenCalled());
+
+      const messages = announceSpy.mock.calls.map((call) => call[0] as string);
+      expect(messages.filter((m) => m === 'Showing last 90 days')).toHaveLength(1);
+      // The generic range-switch announcement must not speak over the remedy.
+      expect(messages).not.toContain('Showing previous window while the new range loads');
+    } finally {
+      focusSpy.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+});
+
+describe('section headers state the window once', () => {
+  it('carries no repeated range token when settled', async () => {
+    givenRowsByDimension({ model: [{ model: 'vendor/a', total_usage: 5, request_count: 5 }] }, [
+      { total_usage: 5, request_count: 5, tokens_prompt: 100, tokens_completion: 10 },
+    ]);
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('Spend by model')).toBeTruthy());
+    // Settled headers are labelled by title alone; the range lives in the
+    // one freshness line. (While placeholder data serves, the scope swaps
+    // to "Previous window" — pinned in the switching-range describe.)
+    expect(screen.getByLabelText('Spend by model')).toBeTruthy();
+    expect(screen.queryByLabelText(/Spend by model,/)).toBeNull();
+    expect(screen.queryByLabelText(/Cost share by model,/)).toBeNull();
+    expect(screen.queryByLabelText(/Spend by provider,/)).toBeNull();
+    expect(screen.queryByLabelText(/Spend by API key,/)).toBeNull();
+  });
+});
+
+describe('the provider empty state blames the right cause', () => {
+  it('does not cite the shorter-window restriction inside a short window', async () => {
+    givenRowsByDimension({}, [
+      { total_usage: 5, request_count: 5, tokens_prompt: 100, tokens_completion: 10 },
+    ]);
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('No provider split')).toBeTruthy());
+    expect(screen.getByText('No provider recorded spend in this range.')).toBeTruthy();
+    expect(screen.queryByText(/only breaks down by provider in shorter windows/)).toBeNull();
+  });
+});
+
+describe('tokens total synthesis', () => {
+  const metaWithoutTokensTotal = {
+    metrics: [
+      { name: 'total_usage' },
+      { name: 'request_count' },
+      { name: 'tokens_prompt' },
+      { name: 'tokens_completion' },
+      { name: 'reasoning_tokens' },
+      { name: 'avg_latency' },
+    ],
+    dimensions: [{ name: 'model' }, { name: 'provider' }, { name: 'api_key_id' }],
+    granularities: [{ name: 'day' }],
+    operators: [],
+  };
+
+  it('totals prompt+completion when meta advertises no tokens total', async () => {
+    givenApi({ fetchAnalyticsMeta: metaWithoutTokensTotal });
+    givenRowsByDimension({}, [
+      { total_usage: 1, request_count: 2, tokens_prompt: 100, tokens_completion: 50 },
+    ]);
+    await renderScreen(<UsageScreen />);
+    await fireEvent.press(await screen.findByText('Tokens'));
+    await waitFor(() => expect(screen.getByLabelText(/^Tokens: 150,/)).toBeTruthy());
+    expect(screen.queryByText(/does not report this metric/)).toBeNull();
+  });
+
+  it('does not fabricate a total from a half-reported row', async () => {
+    givenApi({ fetchAnalyticsMeta: metaWithoutTokensTotal });
+    givenRowsByDimension({}, [{ total_usage: 1, request_count: 2, tokens_prompt: 100 }]);
+    await renderScreen(<UsageScreen />);
+    await fireEvent.press(await screen.findByText('Tokens'));
+    await waitFor(() => expect(screen.getByLabelText(/^Tokens: —,/)).toBeTruthy());
+  });
+});
+
+describe('per-key masking covers every raw-id shape', () => {
+  function collectStrings(node: unknown, out: string[]): void {
+    if (typeof node === 'string') {
+      out.push(node);
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach((child) => collectStrings(child, out));
+      return;
+    }
+    if (node !== null && typeof node === 'object') {
+      const record = node as { props?: { accessibilityLabel?: unknown }; children?: unknown };
+      if (typeof record.props?.accessibilityLabel === 'string') {
+        out.push(record.props.accessibilityLabel);
+      }
+      collectStrings(record.children, out);
+    }
+  }
+
+  it('masks a numeric raw id with a plain mask (no last-4 suffix)', async () => {
+    givenRowsByDimension(
+      { api_key_id: [{ api_key_id: '482910', total_usage: 3, request_count: 7 }] },
+      [{ total_usage: 3, request_count: 7, tokens_prompt: 100, tokens_completion: 10 }]
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getAllByText('Key ••••').length).toBeGreaterThan(0));
+    expect(screen.queryByText('482910')).toBeNull();
+    const visible: string[] = [];
+    collectStrings(screen.toJSON(), visible);
+    expect(visible.join('\n')).not.toContain('482910');
+  });
+
+  it('masks a hash interleaved with invisible characters', async () => {
+    const hash = '0123456789abcdef'.repeat(4);
+    const interleaved = hash
+      .split('')
+      .reduce((acc, ch, i) => acc + ch + (i % 8 === 7 ? '​' : ''), '');
+    givenRowsByDimension(
+      { api_key_id: [{ api_key_id: interleaved, total_usage: 3, request_count: 7 }] },
+      [{ total_usage: 3, request_count: 7, tokens_prompt: 100, tokens_completion: 10 }]
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText(`Key ••••${hash.slice(-4)}`)).toBeTruthy());
+    const visible: string[] = [];
+    collectStrings(screen.toJSON(), visible);
+    expect(visible.join('\n')).not.toContain(hash);
+    expect(screen.queryByText(hash)).toBeNull();
+  });
+
+  it('masks a hash interleaved with variation selectors', async () => {
+    // U+FE0F is outside the narrow invisible set this screen's mask test
+    // originally stripped: defence-in-depth widening must still recognise
+    // the interleaved hash as a raw id on every path it reaches here.
+    const hash = '0123456789abcdef'.repeat(4);
+    const interleaved = hash
+      .split('')
+      .reduce((acc, ch, i) => acc + ch + (i % 8 === 7 ? '\uFE0F' : ''), '');
+    givenRowsByDimension(
+      { api_key_id: [{ api_key_id: interleaved, total_usage: 3, request_count: 7 }] },
+      [{ total_usage: 3, request_count: 7, tokens_prompt: 100, tokens_completion: 10 }]
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText(`Key ••••${hash.slice(-4)}`)).toBeTruthy());
+    const visible: string[] = [];
+    collectStrings(screen.toJSON(), visible);
+    expect(visible.join('\n')).not.toContain(hash);
+    expect(screen.queryByText(hash)).toBeNull();
+  });
+});
+
+describe('model navigation from Usage', () => {
+  async function givenModels() {
+    givenRowsByDimension(
+      {
+        model: [
+          { model: 'vendor/a', total_usage: 10, request_count: 5 },
+          { model: 'unknown', total_usage: 2, request_count: 1 },
+        ],
+      },
+      [{ total_usage: 12, request_count: 6, tokens_prompt: 100, tokens_completion: 10 }]
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getAllByText('vendor/a').length).toBeGreaterThanOrEqual(2));
+  }
+
+  it('navigates once on a rapid double-tap of a ranked model', async () => {
+    await givenModels();
+    (routerMock.push as jest.Mock).mockClear();
+    // The ranked row is the last "vendor/a" (the donut legend precedes it).
+    const row = screen.getAllByText('vendor/a').at(-1)!;
+    await fireEvent.press(row);
+    await fireEvent.press(row);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/model/[id]',
+      params: { id: 'vendor/a' },
+    });
+  });
+
+  it('does not let a no-op unknown press arm the latch against a real press', async () => {
+    await givenModels();
+    (routerMock.push as jest.Mock).mockClear();
+    // Donut legend first ("unknown" precedes the ranked rows in tree order):
+    // pressing it navigates nowhere and must not swallow the ranked press
+    // that lands inside the same 600ms.
+    await fireEvent.press(screen.getAllByText('unknown')[0]!);
+    expect(routerMock.push).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getAllByText('vendor/a').at(-1)!);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/model/[id]',
+      params: { id: 'vendor/a' },
+    });
+    // The slash-less row renders a spacer, not a fake "UN" vendor monogram.
+    expect(screen.queryByText('UN')).toBeNull();
+  });
+});
+
+describe('the donut scales with its container', () => {
+  it('grows the ring toward the measured width instead of staying fixed at 168', async () => {
+    givenRowsByDimension(
+      {
+        model: [
+          { model: 'openai/gpt-5', total_usage: 6, request_count: 60, tokens_prompt: 600 },
+          { model: 'anthropic/claude', total_usage: 4, request_count: 40, tokens_prompt: 400 },
+        ],
+      },
+      [{ total_usage: 10, request_count: 100, tokens_prompt: 1_000, tokens_completion: 500 }]
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('total')).toBeTruthy());
+
+    // The ring's Svg is laid out at the chart size: square width/height
+    // props in the host tree.
+    const ringSizes = (): number[] => {
+      const sizes: number[] = [];
+      const walk = (node: unknown): void => {
+        if (Array.isArray(node)) {
+          node.forEach(walk);
+        } else if (node !== null && typeof node === 'object') {
+          const record = node as {
+            props?: { width?: unknown; height?: unknown };
+            children?: unknown;
+          };
+          if (
+            typeof record.props?.width === 'number' &&
+            record.props.width === record.props.height
+          ) {
+            sizes.push(record.props.width);
+          }
+          walk(record.children);
+        }
+      };
+      walk(screen.toJSON());
+      return sizes;
+    };
+    expect(ringSizes()).toContain(168);
+
+    fireEvent(screen.getByTestId('usage-donut-box'), 'layout', {
+      nativeEvent: { layout: { width: 600, height: 400, x: 0, y: 0 } },
+    });
+    await waitFor(() => expect(ringSizes()).toContain(240));
+  });
+});
+
+describe('loading announcements name the metric actually loading', () => {
+  it('follows the selected metric on the chart skeleton', async () => {
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      () => new Promise<never>(() => undefined)
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByLabelText('Loading spend over time')).toBeTruthy());
+    await fireEvent.press(screen.getByText('Requests'));
+    await waitFor(() => expect(screen.getByLabelText('Loading requests over time')).toBeTruthy());
+  });
+});
+
+describe('background refetches are visible', () => {
+  it('shows the refresh line while a focus refetch runs with data on screen', async () => {
+    // The data must be *stale* for a focus refetch to fire (the analytics
+    // staleTime is the live interval), so the clock is jumped past it —
+    // real waiting would take the whole interval.
+    let nowValue = Date.now();
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => nowValue);
+    try {
+      givenRowsByDimension({}, [
+        { total_usage: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 50 },
+      ]);
+      await renderScreen(<UsageScreen />);
+      await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+      expect(refreshControlOf()?.props.refreshing).toBe(false);
+
+      // A tab-return refetch (window focus) never settles: with data
+      // retained and no pull gesture in flight, the derived busy flag must
+      // still surface — the screen-level `refreshing` prop drives both the
+      // RefreshLine and the RefreshControl.
+      (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+        () => new Promise<never>(() => undefined)
+      );
+      nowValue += 120_000;
+      focusManager.setFocused(false);
+      try {
+        await act(async () => {});
+        focusManager.setFocused(true);
+        await waitFor(() => expect(refreshControlOf()?.props.refreshing).toBe(true), {
+          timeout: 5_000,
+        });
+      } finally {
+        focusManager.setFocused(true);
+      }
+      await act(async () => {});
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+});
+
+describe('per-request readings stay within the pricing model', () => {
+  it('does not promise batching savings for a sub-half-cent request', async () => {
+    givenRowsByDimension({}, [
+      { total_usage: 0.04, request_count: 100, tokens_prompt: 1_000, tokens_completion: 500 },
+    ]);
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('Per-request shape')).toBeTruthy());
+    expect(screen.getByText(/Token volume, not call count/)).toBeTruthy();
+    expect(screen.queryByText(/Batching/)).toBeNull();
+  });
+});
+
+describe('unreported spend is not a measured zero', () => {
+  it('shows no All-$0 caption, no free claim and no re-valued ranking when spend was never reported', async () => {
+    // No fixture row carries `total_usage`: `buildRanked` folds the absent
+    // column to $0.00, which must not read as a measured all-zero window —
+    // no "ranked by" caption, no re-valuation onto tokens/requests, and
+    // the donut says spend is missing rather than calling the window free.
+    givenRowsByDimension(
+      {
+        model: [
+          { model: 'vendor/a', request_count: 10, tokens_prompt: 1_000 },
+          { model: 'vendor/b', request_count: 5, tokens_prompt: 500 },
+        ],
+        provider: [{ provider: 'acme', request_count: 10, tokens_prompt: 1_000 }],
+        api_key_id: [{ api_key_id: 'k1', api_key_id_label: 'key-one', request_count: 10 }],
+      },
+      [{ request_count: 15, tokens_prompt: 1_500, tokens_completion: 100 }]
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Spend not reported')).toBeTruthy());
+    expect(screen.getByText(/No spend figure to split by model/)).toBeTruthy();
+    expect(screen.queryByText(/All \$0 · ranked by/)).toBeNull();
+    expect(screen.queryByText('All usage free in this window')).toBeNull();
+    // The bars still render (folded $0 figures, tie-break order) — only the
+    // claims built on them are withheld.
+    expect(screen.getAllByText('vendor/a').length).toBeGreaterThan(0);
+  });
+});
+
+describe('per-request readings name the missing column first', () => {
+  it('names unreported spend when requests and tokens were reported', async () => {
+    givenRowsByDimension({}, [{ request_count: 10, tokens_prompt: 100, tokens_completion: 50 }]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Per-request shape')).toBeTruthy());
+    expect(screen.getByText('Spend was not reported for this range.')).toBeTruthy();
+    // Requests WERE reported: blaming their absence would state the wrong
+    // cause for the missing average.
+    expect(screen.queryByText(/No requests in this range/)).toBeNull();
+  });
+
+  it('names unreported tokens when spend and requests were reported', async () => {
+    givenRowsByDimension({}, [{ total_usage: 2, request_count: 10 }]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Per-request shape')).toBeTruthy());
+    expect(screen.getByText('Tokens were not reported for this range.')).toBeTruthy();
+    expect(screen.queryByText('No requests in this range.')).toBeNull();
+  });
+});
+
+describe('peak captions name a date only for a unique displayed peak', () => {
+  const flattenText = (value: unknown): string =>
+    typeof value === 'string' ? value : Array.isArray(value) ? value.map(flattenText).join('') : '';
+  const captionTexts = (): string[] =>
+    screen.getAllByText(/peak \$5\.00/).map((node) => flattenText(node.props.children));
+
+  it('renders a bare peak with no date when buckets tie at the printed maximum', async () => {
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (!body.dimensions) {
+          const start = new Date(body.timeRange!.start);
+          const rows = [
+            { date__day: start.toISOString(), total_usage: 5, request_count: 10 },
+            {
+              date__day: new Date(start.getTime() + 2 * 86_400_000).toISOString(),
+              total_usage: 5,
+              request_count: 20,
+            },
+          ];
+          return {
+            data: {
+              data: rows.map((row) => projectRow(row, body)),
+              metadata: { query_time_ms: 1, row_count: rows.length, truncated: false },
+            },
+          };
+        }
+        return emptyResponse();
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(captionTexts().length).toBeGreaterThan(0));
+    const start = buildTimeRange('30d').start;
+    const tiedLabels = [
+      formatBucketLabel(start, 'day'),
+      formatBucketLabel(new Date(start.getTime() + 2 * 86_400_000), 'day'),
+    ];
+    // Both buckets print $5.00: neither may be named the busiest day.
+    expect(captionTexts().every((text) => tiedLabels.every((label) => !text.includes(label)))).toBe(
+      true
+    );
+    expect(captionTexts().some((text) => text.trim().endsWith('peak $5.00'))).toBe(true);
+  });
+
+  it('names the UTC offset on an hourly peak, where the local hour repeats', async () => {
+    useAnalyticsRangeStore.setState({ usageRange: '24h' });
+    givenRowsByDimension({}, [
+      { total_usage: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 10 },
+    ]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => {
+      expect(captionTexts().some((text) => /GMT/.test(text))).toBe(true);
+    });
+  });
+});
+
+describe('a failed range switch keeps the previous window', () => {
+  it('renders the frozen rows under their own scope and suppresses the Now showing announcement', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenRowsByDimension({}, [
+        { total_usage: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 50 },
+      ]);
+      await renderScreen(<UsageScreen />);
+      await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+      announceSpy.mockClear();
+
+      // The new window's trend read fails; the breakdowns still answer, so
+      // no screen-level total-failure state takes over.
+      const failure = new ApiError({
+        kind: 'server',
+        message: 'OpenRouter returned a server error.',
+      });
+      (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+        async (body: AnalyticsBodyShape) => {
+          if (!body.dimensions) throw failure;
+          return emptyResponse();
+        }
+      );
+      await fireEvent.press(screen.getByText('7D'));
+
+      // The breakdowns settle on the new window (their scope tokens clear)…
+      await waitFor(() => expect(screen.getByLabelText('Cost share by model')).toBeTruthy());
+      // …while the chart still shows the frozen previous window, scoped as
+      // such, instead of collapsing to the section error.
+      await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+      expect(screen.getByLabelText('Spend over time, Previous window')).toBeTruthy();
+      expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0);
+      expect(screen.queryByText('OpenRouter returned a server error.')).toBeNull();
+      // The switch never arrived: announcing "Now showing …" for the new
+      // range would name a window that is not on screen.
+      const messages = announceSpy.mock.calls.map((call) => call[0] as string);
+      expect(messages.filter((m) => m.startsWith('Now showing'))).toEqual([]);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+});
+
+describe('the disconnected Connect action is single-entry', () => {
+  it('pushes /connect once on a double-tap', async () => {
+    await renderScreen(<UsageScreen />, { tier: null });
+    await fireEvent.press(screen.getByText('Connect a key'));
+    await fireEvent.press(screen.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
+  });
+});
+
+describe('pull-to-refresh honours a server Retry-After wait', () => {
+  it('does not refire waiting queries and still releases the latch', async () => {
+    const failure = new ApiError({
+      kind: 'rate_limited',
+      message: 'OpenRouter is rate limiting this key.',
+      retryAfterUntil: Date.now() + 60_000,
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(async () => {
+      throw failure;
+    });
+
+    await renderScreen(<UsageScreen />);
+    await waitFor(() =>
+      expect(screen.getAllByText('OpenRouter is rate limiting this key.')).toHaveLength(1)
+    );
+
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockClear();
+    refreshControlOf()?.props.onRefresh?.();
+    await waitFor(() => expect(refreshControlOf()?.props.refreshing).toBe(false));
+    await act(async () => {});
+    // Every analytics read is inside its named wait: a pull must not spend
+    // the rate limit re-firing them (each retry would earn a fresh full
+    // deadline), and the spinner latch must still release.
+    expect(mockedOpenrouter.queryAnalytics).not.toHaveBeenCalled();
   });
 });

@@ -24,13 +24,54 @@ import { Platform } from 'react-native';
 
 const LEGAL_DOMAIN = '';
 
-/** `true` once a developer has hosted the policies and set LEGAL_DOMAIN. */
-export const isLegalConfigured = LEGAL_DOMAIN.length > 0;
+/**
+ * Normalises a developer-supplied legal domain to a bare hostname, or `''`
+ * when what was supplied is not one.
+ *
+ * The realistic input is a paste, and pastes arrive as
+ * `https://example.com`, `example.com/`, or a full policy URL copied from a
+ * browser. Interpolating any of those verbatim produced
+ * `https://https://example.com//privacy` — a configured-looking domain whose
+ * rows never open. So: trim, lowercase, strip one leading scheme and any
+ * path/query/fragment, then validate what remains as a bare hostname (at
+ * least two labels of letters/digits/hyphens, no leading/trailing hyphen per
+ * label, a non-numeric final label — which also rejects IP literals and
+ * ports). Anything else returns `''`, which callers treat as "not
+ * configured" and fall back to the in-app summary.
+ */
+function normalizeLegalDomain(domain: string): string {
+  const trimmed = domain.trim().toLowerCase();
+  if (!trimmed) return '';
+  const withoutScheme = trimmed.replace(/^(?:[a-z][a-z0-9+.-]*:)?\/\//, '');
+  const [hostPart] = withoutScheme.split(/[/?#]/);
+  // A trailing dot is a valid FQDN spelling of the same host; drop exactly
+  // one so `example.com.` normalises rather than failing validation.
+  const host = hostPart?.replace(/\.$/, '') ?? '';
+  if (!host || host.length > 253) return '';
+  const labels = host.split('.');
+  if (labels.length < 2) return '';
+  const labelPattern = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+  if (!labels.every((label) => label.length >= 1 && label.length <= 63 && labelPattern.test(label)))
+    return '';
+  const topLabel = labels[labels.length - 1] ?? '';
+  if (!/[a-z]/.test(topLabel)) return '';
+  return host;
+}
 
 export function legalUrls(domain: string): { privacy: string; terms: string } {
-  if (!domain) return { privacy: '', terms: '' };
-  return { privacy: `https://${domain}/privacy`, terms: `https://${domain}/terms` };
+  const host = normalizeLegalDomain(domain);
+  if (!host) return { privacy: '', terms: '' };
+  return { privacy: `https://${host}/privacy`, terms: `https://${host}/terms` };
 }
+
+/**
+ * `true` once a developer has hosted the policies and set a *valid*
+ * LEGAL_DOMAIN. Derived from the normalised URLs, not the raw constant, so
+ * a garbage value (spaces, a double scheme, a port) falls back to the
+ * in-app summary instead of flipping Settings to external rows that open
+ * nothing.
+ */
+export const isLegalConfigured = legalUrls(LEGAL_DOMAIN).privacy.length > 0;
 
 export const PRIVACY_POLICY_URL = legalUrls(LEGAL_DOMAIN).privacy;
 export const TERMS_OF_SERVICE_URL = legalUrls(LEGAL_DOMAIN).terms;
@@ -77,10 +118,17 @@ export const AFFILIATION_NOTICE =
  *
  * Platform- and tier-aware, like Settings' StorageFacts: on web the vault is
  * memory-only (`vault.secureStore()` is null there), so claiming Keychain /
- * Android Keystore storage would contradict the disclosure directly above
- * this panel; and balance/activity are Management-key reads only, so the
- * sentence names the tier each half applies to instead of asserting both
- * for every reader, including the no-key user who sees the same panel.
+ * Android Keystore storage — or a persisted label/type/account-id profile,
+ * which the web vault also refuses to write — would contradict the disclosure
+ * directly above this panel; the theme/visibility half of that sentence stays
+ * platform-independent because those preferences *are* stored on web. And
+ * the reads are tier-scoped exhaustively: a regular key reads its own
+ * usage/limits, the public catalog/endpoints, *and* single generation
+ * records by id including any stored prompt/completion content (both tiers
+ * hold `generation.detail`), while balance/activity/analytics, the key list,
+ * BYOK metadata, workspaces/budgets, organization members and guardrails are
+ * the Management-key additions. An "only usage and limits" clause for the
+ * regular tier would be false of the app's own Activity screen.
  *
  * Exported as a builder so both platform branches are testable — the
  * module-level constant below can only ever take one of them in a given
@@ -91,8 +139,10 @@ export function buildDataSummary(ephemeralStorage: boolean): string {
     ephemeralStorage
       ? 'Your API key is held in memory for this browsing session only — the web build has no secure store. It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.'
       : 'Your API key is stored in this device’s secure keystore (iOS Keychain / Android Keystore). It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.',
-    'The key’s label, type and account id are stored in this app’s storage on this device; your theme and marketplace-visibility choices are stored alongside them. The public model catalog and provider logos are cached on this device — no account data.',
-    'With a Management key the app reads your balance, usage and activity; with a regular key it reads only that key’s usage and limits, plus the public catalog.',
+    ephemeralStorage
+      ? 'The key’s label, type and account id are kept in memory for this session only on the web; your theme and marketplace-visibility choices are stored on this device. The public model catalog and provider logos are kept in memory only on the web — no account data. The only credential-derived item ever written on web is a one-way SHA-256 hash of a copied key — never the key itself — kept in sessionStorage solely so the clipboard copy can be cleared after a reload past its 60-second deadline; it is deleted when the copy is cleared or when all local data is deleted.'
+      : 'The key’s label, type and account id are stored in this app’s storage on this device; your theme and marketplace-visibility choices are stored alongside them. The public model catalog and provider logos are cached on this device — no account data.',
+    'With a regular key the app reads that key’s usage and limits, the public catalog and endpoints, and a single generation record you look up by id — including its stored prompt and completion content where OpenRouter stored it (Input & Output Logging on when the request ran). With a Management key it additionally reads your account balance, usage, activity and analytics, the list of keys on the account, BYOK credential metadata, workspaces and their budgets, organization members, and guardrails and their assignments.',
     'Lab logos are fetched from openrouter.ai: hosted icons directly, favicons through its image-proxy (which retrieves them from Google’s t0.gstatic.com faviconV2 service using only a lab’s public homepage URL), and public https lab/provider icon URLs from OpenRouter’s provider list through the same proxy. Only public https icon URLs are proxied — literal-IP, localhost and private-network targets are rejected by the app before fetching. No account data or API key is sent to a logo host.',
     'The app embeds no analytics, no crash reporting, no advertising, and no third-party tracking.',
     'Your OpenRouter account, usage and billing are governed by OpenRouter’s own terms and privacy policy, not this app’s.',

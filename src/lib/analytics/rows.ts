@@ -16,6 +16,15 @@ import type { AnalyticsRow } from '../api/schemas';
 export type { AnalyticsRow };
 
 /**
+ * A decimal numeric string — exponent allowed, hex/`Infinity`/blank not.
+ * `Number(...)` alone accepted far more than a measurement can be: `true`
+ * became `1`, `[]` became a reported `0`, `[12.5]` became `12.5` and `'0x10'`
+ * became `16`, fabricating spend/counts/weights out of the wrong JSON types.
+ * Only a finite number cell, or a string in exactly this shape, is a number.
+ */
+const NUMERIC_CELL_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
+/**
  * Coerces a cell to a finite number, or `null` when it is absent or blank.
  *
  * The trim matters: a whitespace-only cell is *absent*, not zero. Without it
@@ -25,9 +34,11 @@ export type { AnalyticsRow };
  */
 export function readNumber(row: AnalyticsRow, column: string): number | null {
   const raw = row[column];
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw === 'string' && raw.trim() === '') return null;
-  const n = typeof raw === 'number' ? raw : Number(typeof raw === 'string' ? raw.trim() : raw);
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed === '' || !NUMERIC_CELL_RE.test(trimmed)) return null;
+  const n = Number(trimmed);
   return Number.isFinite(n) ? n : null;
 }
 
@@ -65,36 +76,125 @@ export function firstReported(
   return 0;
 }
 
-/** Reads a cell as a trimmed string, or `null`. */
-export function readString(row: AnalyticsRow, column: string): string | null {
-  const raw = row[column];
-  if (raw === null || raw === undefined) return null;
-  // Strip C0/C1 + bidi controls that could spoof attribution, cap length.
-  const stripped = String(raw)
-    .replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
-    .trim();
-  if (stripped === '') return null;
-  const cps = [...stripped];
-  return cps.length > 256 ? cps.slice(0, 256).join('') : stripped;
+/**
+ * Invisible/format characters stripped from every label: C0/C1 controls,
+ * bidi marks and overrides/isolates (U+200E/U+200F, U+202A\u2013U+202E,
+ * U+2066\u2013U+2069), U+FEFF, and the zero-display spoofers a label-length cap
+ * alone does not neutralise \u2014 U+200B ZWSP, U+2060 WORD JOINER (with the
+ * invisible operators U+2061\u2013U+2064), U+00AD SOFT HYPHEN, U+061C ALM,
+ * U+180E, combining enclosing marks (U+20D0\u2013U+20FF) and the Unicode tags
+ * (U+E0001, U+E0020\u2013U+E007F). Retaining any of these let two names differing
+ * only by an invisible character render identically yet group separately \u2014
+ * split spend, or one provider visually impersonating another \u2014 and let a
+ * 64-hex key hash interleaved with U+200B slip past the mask test.
+ */
+const PROSE_STRIP_RE =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u20D0-\u20FF\uFEFF\u{E0001}\u{E0020}-\u{E007F}]/gu;
+/**
+ * Extra stripping for the identifier/key path only: U+200C ZWNJ, U+200D ZWJ
+ * and variation selectors (U+FE00\u2013U+FE0F, incl. U+FE0F). These are
+ * legitimate script characters in prose \u2014 ZWJ/ZWNJ join letters in many
+ * scripts and build emoji sequences \u2014 so labels keep them; a raw id/hash
+ * never needs them, and there they only defeat grouping and hash masking.
+ */
+const IDENTIFIER_STRIP_RE =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u20D0-\u20FF\uFE00-\uFE0F\uFEFF\u{E0001}\u{E0020}-\u{E007F}]/gu;
+const WHITESPACE_CP_RE = /^\s$/u;
+
+/** Mirrors the strip regexes above for one code point (the bounded scan). */
+function isStrippedCodePoint(cp: number, identifier: boolean): boolean {
+  return (
+    cp <= 0x1f ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    cp === 0x00ad ||
+    cp === 0x061c ||
+    cp === 0x180e ||
+    cp === 0x200b ||
+    cp === 0x200e ||
+    cp === 0x200f ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x2064) ||
+    (cp >= 0x2066 && cp <= 0x2069) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    cp === 0xfeff ||
+    cp === 0xe0001 ||
+    (cp >= 0xe0020 && cp <= 0xe007f) ||
+    (identifier && (cp === 0x200c || cp === 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f)))
+  );
 }
 
-/** Reads a cell as a boolean, or `null` when it is absent or not boolean-ish. */
-export function readBoolean(row: AnalyticsRow, column: string): boolean | null {
-  const raw = row[column];
-  if (typeof raw === 'boolean') return raw;
-  if (typeof raw === 'string') {
-    const s = raw.trim().toLowerCase();
-    if (s === 'true') return true;
-    if (s === 'false') return false;
+/**
+ * Strips invisibles, trims, and caps at 256 code points \u2014 without ever
+ * materialising the whole cell as a code-point array. A cell of \u2264256 code
+ * units cannot exceed 256 code points after stripping, so the short path is
+ * a plain replace+trim. Longer cells are scanned code point by code point
+ * and the scan stops once 256 are kept: O(n) time to the cap but O(256)
+ * memory, where the old `[...stripped]` allocated a multi-million-entry
+ * array for an oversized (up to the 16 MB body ceiling) cell on every read.
+ * A truncated result keeps the pre-existing slice-after-trim shape (spaces
+ * straddling the cap stay); only a fully scanned result is end-trimmed.
+ */
+function sanitiseCellText(text: string, identifier: boolean): string | null {
+  if (text.length <= 256) {
+    const stripped = text.replace(identifier ? IDENTIFIER_STRIP_RE : PROSE_STRIP_RE, '').trim();
+    return stripped === '' ? null : stripped;
   }
-  return null;
+  let out = '';
+  let count = 0;
+  let truncated = false;
+  for (const cp of text) {
+    if (isStrippedCodePoint(cp.codePointAt(0)!, identifier)) continue;
+    if (count === 0 && WHITESPACE_CP_RE.test(cp)) continue;
+    if (count >= 256) {
+      truncated = true;
+      break;
+    }
+    out += cp;
+    count += 1;
+  }
+  if (!truncated) out = out.trimEnd();
+  return out === '' ? null : out;
 }
 
-/** Sums a column across rows, ignoring absent cells. */
-export function sumColumn(rows: readonly AnalyticsRow[], column: string): number {
-  let total = 0;
-  for (const row of rows) total += readNumberOrZero(row, column);
-  return total;
+/**
+ * Reads a cell as a trimmed, invisibility-stripped string capped at 256 code
+ * points, or `null`. Only string and finite-number cells are strings at all:
+ * `String({})` (`'[object Object]'`), `String([1, 2])` (`'1,2'`) and
+ * `String(true)` (`'true'`) used to become dimension keys/labels, grouping
+ * and displaying fabricated names. Pass `{ identifier: true }` (or use
+ * {@link readIdentifierString}) for a raw id/key cell, which additionally
+ * strips ZWNJ/ZWJ/variation selectors that prose labels may legitimately
+ * carry.
+ */
+export function readString(
+  row: AnalyticsRow,
+  column: string,
+  options?: { identifier?: boolean }
+): string | null {
+  const raw = row[column];
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  if (typeof raw === 'number' && !Number.isFinite(raw)) return null;
+  return sanitiseCellText(String(raw), options?.identifier === true);
+}
+
+/** Reads a raw id/key cell: like {@link readString} plus ZWNJ/ZWJ/VS stripping. */
+export function readIdentifierString(row: AnalyticsRow, column: string): string | null {
+  return readString(row, column, { identifier: true });
+}
+
+/**
+ * Whether a cell carries a value at all: not `null`/`undefined` and not a
+ * blank string. A reported `0` (or `false`) is present — readers such as
+ * `parseBucket` judge it themselves — while `null` and `''` are the wire's
+ * "absent" spellings every other reader (`readNumber`, `firstReported`)
+ * already honours. Bucket probing must use the same line, or a null
+ * `date__day` shadows a valid `created_at__day` and the row drops from its
+ * chart.
+ */
+function isPresentCell(value: unknown): boolean {
+  return (
+    value !== null && value !== undefined && !(typeof value === 'string' && value.trim() === '')
+  );
 }
 
 /**
@@ -108,10 +208,34 @@ export function sumColumn(rows: readonly AnalyticsRow[], column: string): number
  */
 export function findBucketColumn(row: AnalyticsRow): string | null {
   const keys = Object.keys(row);
+  const dateColumn = keys.find((k) => k.startsWith('date__') && isPresentCell(row[k]));
+  if (dateColumn !== undefined) return dateColumn;
+  const createdColumn = keys.find((k) => k.startsWith('created_at__') && isPresentCell(row[k]));
+  if (createdColumn !== undefined) return createdColumn;
+  return isPresentCell(row.date) ? 'date' : null;
+}
+
+/**
+ * Whether a string's leading `YYYY-MM-DD` names a real calendar day:
+ * `true`/`false` when such a prefix is present (a trailing `T<time>` or
+ * space is allowed), `null` when there is no prefix to judge. The
+ * components are rebuilt through `Date.UTC` and compared back because both
+ * `Date.UTC` and `Date.parse` silently roll an impossible date over —
+ * `2026-02-31` becomes Mar 3 — which plotted malformed spend on a fabricated
+ * bucket inside the window instead of dropping it.
+ */
+function calendarPrefixVerdict(text: string): boolean | null {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?=$|[T ])/.exec(text);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const rebuilt = new Date(Date.UTC(2000, month - 1, day));
+  rebuilt.setUTCFullYear(year);
   return (
-    keys.find((k) => k.startsWith('date__')) ??
-    keys.find((k) => k.startsWith('created_at__')) ??
-    (Object.prototype.hasOwnProperty.call(row, 'date') ? 'date' : null)
+    rebuilt.getUTCFullYear() === year &&
+    rebuilt.getUTCMonth() === month - 1 &&
+    rebuilt.getUTCDate() === day
   );
 }
 
@@ -124,14 +248,18 @@ export function findBucketColumn(row: AnalyticsRow): string | null {
  * concept throughout this app.
  */
 export function parseBucket(value: unknown): Date | null {
-  if (value === null || value === undefined || value === '') return null;
   if (typeof value === 'number' && Number.isFinite(value)) {
     // Heuristic: seconds vs milliseconds.
     const ms = value < 1e12 ? value * 1000 : value;
     const d = new Date(ms);
     return Number.isNaN(d.getTime()) ? null : d;
   }
-  const raw = String(value);
+  // Only a string (or the finite number above) can be a bucket: `String(...)`
+  // on an array/object/boolean fabricated one (`[2026, 1, 1]` parsed as a date).
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (raw === '') return null;
+  if (calendarPrefixVerdict(raw) === false) return null;
   const iso = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T00:00:00.000Z` : raw;
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? null : d;
@@ -202,10 +330,19 @@ export type DimensionName = (typeof DIMENSIONS)[keyof typeof DIMENSIONS];
 
 /* --------------------------------------------------------- column naming -- */
 
-/** Copies `row[from]` onto `row[to]`, but only when the target is still empty. */
+/**
+ * Copies `row[from]` onto `row[to]`, but only when the target is still
+ * absent — `undefined` **or** `null`. Wire rows are
+ * `Record<string, string | number | null>` and every other reader defines
+ * `null` as absent (`readNumber`, `firstReported`), so `{ total_usage: 5,
+ * cost: null }` kept its null `cost` through adaptation: the `cost` series
+ * read it as `$0` while `summarizeRows` reported the same rows' spend from
+ * `total_usage` — the exact disagreement `adaptRows` exists to prevent. A
+ * reported `0` still wins: the test is null/undefined, never truthiness.
+ */
 function alias(row: AnalyticsRow, from: string, to: string): void {
   const value = row[from];
-  if (value !== undefined && row[to] === undefined) row[to] = value;
+  if (value !== undefined && (row[to] === undefined || row[to] === null)) row[to] = value;
 }
 
 /**
@@ -223,7 +360,12 @@ function alias(row: AnalyticsRow, from: string, to: string): void {
  * `date__<unit>`, and `findBucketColumn` probes the `date__` prefix first.
  *
  * Every change is a copy of a cell that is already present, so no value moves
- * and a row that already carries the canonical name is left untouched.
+ * and a row that already carries the canonical name is left untouched — with
+ * one exception: `tokens_total` is *synthesised* as prompt + completion on a
+ * row that carries both halves but no total of its own, so a screen that
+ * reports tokens from the total column and a screen that reports them from
+ * the halves agree. A row reporting only one half gets no total: half a
+ * measurement must not fabricate the whole.
  */
 export function adaptRows(rows: readonly AnalyticsRow[]): AnalyticsRow[] {
   // **Not an array means no rows, never a crash.** `/analytics/query` declares
@@ -244,10 +386,28 @@ export function adaptRows(rows: readonly AnalyticsRow[]): AnalyticsRow[] {
     alias(out, 'tokens_prompt', 'prompt_tokens');
     alias(out, 'tokens_completion', 'completion_tokens');
 
-    if (!Object.keys(row).some((k) => k.startsWith('date__'))) {
-      const source =
-        Object.keys(row).find((k) => k.startsWith('created_at__')) ??
-        (Object.prototype.hasOwnProperty.call(row, 'created_at') ? 'created_at' : null);
+    // Synthesise `tokens_total` only when *both* halves are reported for
+    // this row (`readNumber` non-null — a blank/invalid half is not a
+    // measurement) and the row carries no total of its own: a reported
+    // total, `0` included, always wins, and a half-reported row is left
+    // absent rather than totalled from one half. This is the one home for
+    // the synthesis the Usage series used to apply per screen; rows it
+    // cannot total simply have no `tokens_total` cell, which every reader
+    // already treats as unreported.
+    if (readNumber(out, 'tokens_total') === null) {
+      const prompt = readNumber(out, 'tokens_prompt');
+      const completion = readNumber(out, 'tokens_completion');
+      if (prompt !== null && completion !== null) out.tokens_total = prompt + completion;
+    }
+
+    // One `Object.keys` for the whole bucket decision, and a `date__` key
+    // whose value is null/blank counts as absent: it must not shadow a valid
+    // `created_at__` bucket (the normalised copy overwrites the null).
+    const keys = Object.keys(row);
+    const hasDateBucket = keys.some((k) => k.startsWith('date__') && isPresentCell(row[k]));
+    if (!hasDateBucket) {
+      const createdKey = keys.find((k) => k.startsWith('created_at__') && isPresentCell(row[k]));
+      const source = createdKey ?? (isPresentCell(row.created_at) ? 'created_at' : null);
       if (source) {
         const suffix = source.startsWith('created_at__') ? source.slice('created_at__'.length) : '';
         const value = row[source];
@@ -264,11 +424,21 @@ export function adaptRows(rows: readonly AnalyticsRow[]): AnalyticsRow[] {
  * underlying ID in filters, so both are read: prefer the label, fall back to
  * the raw id, fall back to "Unknown".
  */
-export function readDimensionLabel(row: AnalyticsRow, dimension: DimensionName): string {
-  const candidates = [`${dimension}_label`, dimension, 'name', 'display_name'];
-  for (const key of candidates) {
-    const value = readString(row, key);
-    if (value) return value;
-  }
-  return 'Unknown';
+export function readDimensionLabel(
+  row: AnalyticsRow,
+  dimension: DimensionName,
+  rawId?: string | null
+): string {
+  const labelled = readString(row, `${dimension}_label`);
+  if (labelled) return labelled;
+  // The raw dimension cell is an identifier, not prose: read it through the
+  // identifier path so a hash interleaved with ZWSP/ZWJ/variation selectors
+  // still compares equal to its grouping key (and still matches the hash
+  // mask), while a genuine prose label above keeps its script characters.
+  // A caller that already read this cell for its grouping key (`buildRanked`)
+  // passes it as `rawId` so the cell is not regex-scanned and re-capped a
+  // second time for every row; `null` there means the cell was absent.
+  const raw = rawId !== undefined ? rawId : readIdentifierString(row, dimension);
+  if (raw) return raw;
+  return readString(row, 'name') ?? readString(row, 'display_name') ?? 'Unknown';
 }

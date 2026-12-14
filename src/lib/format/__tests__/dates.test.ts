@@ -30,9 +30,11 @@ import {
   expiryState,
   formatBucketLabel,
   formatBucketReadout,
+  formatCalendarDay,
   formatCountdown,
   fillTimeBuckets,
   formatDayLabel,
+  formatHourAxisLabel,
   formatLastUpdated,
   formatPointRangeLabel,
   formatRangeLabel,
@@ -320,6 +322,48 @@ describe('expiryState', () => {
     expect(expiryState('not-a-date', now)).toBeNull();
   });
 
+  it('reads a bare calendar date as a whole UTC day, not its start instant', () => {
+    // `now` is Sep 28, 14:37Z. A model `expiration_date` of `2026-09-28` names
+    // the whole day ("may be removed *after* Sep 28"), but as an instant it
+    // parses to midnight at the *start* of Sep 28 — already past — so the
+    // chip claimed "Removal date Sep 28, 2026 has passed" on Sep 28 itself.
+    // Calendar-day comparison: expired only strictly before today (UTC).
+    expect(expiryState('2026-09-28', now)).toBe('soon');
+    expect(expiryState('2026-09-29', now)).toBe('soon');
+    expect(expiryState('2026-09-27', now)).toBe('expired');
+    // Trimmed, and non-padded, spellings of the same day judge the same.
+    expect(expiryState(' 2026-09-28 ', now)).toBe('soon');
+    expect(expiryState('2026-9-28', now)).toBe('soon');
+  });
+
+  it('applies the 30-day soon boundary in calendar days for a bare date', () => {
+    // Sep 28 + 29 days is Oct 27 (soon); +30 days is Oct 28 (not yet soon) —
+    // the same "< 30d" rule the instant path applies, in whole days.
+    expect(expiryState('2026-10-27', now)).toBe('soon');
+    expect(expiryState('2026-10-28', now)).toBe('ok');
+  });
+
+  it('returns null for an impossible bare date instead of rolling it over', () => {
+    expect(expiryState('2026-02-31', now)).toBeNull();
+    expect(expiryState('2026-04-31', now)).toBeNull();
+    // 2026 is not a leap year, so its Feb 29 does not exist either.
+    expect(expiryState('2026-02-29', now)).toBeNull();
+    expect(expiryState('2026-13-01', now)).toBeNull();
+  });
+
+  it('refuses an impossible calendar prefix on a timestamp, while a real leap day still classifies', () => {
+    // The timestamp form bypasses the bare-date branch and would reach the
+    // lenient `Date.parse`, which rolls `2026-02-31` over to Mar 3 — the
+    // guard must refuse it before that can happen.
+    expect(expiryState('2026-02-31T00:00:00.000Z', now)).toBeNull();
+    expect(expiryState('2026-04-31T00:00:00.000Z', now)).toBeNull();
+    expect(expiryState('2026-02-29T00:00:00.000Z', now)).toBeNull();
+    // 2024 *is* a leap year: Feb 29 exists and judges as an ordinary past day
+    // against the Sep 2026 `now` above.
+    expect(expiryState('2024-02-29', now)).toBe('expired');
+    expect(expiryState('2024-02-29T00:00:00.000Z', now)).toBe('expired');
+  });
+
   it('defaults now to the current instant for single-argument callers', () => {
     expect(expiryState('2999-01-01T00:00:00.000Z')).toBe('ok');
     expect(expiryState('2000-01-01T00:00:00.000Z')).toBe('expired');
@@ -475,25 +519,48 @@ describe('nextLimitReset', () => {
       Date.parse('2026-09-29T00:00:00.000Z')
     );
   });
+
+  it('refuses an impossible calendar date instead of rolling it over to a countdown', () => {
+    // `2026-02-31` leniently parses to Mar 3 — a real future instant from a
+    // January `now` — but no such day was reported, so there is no reset to
+    // count down to and the caller shows the string verbatim.
+    const now = new Date('2026-01-15T12:00:00.000Z');
+    expect(nextLimitReset('2026-02-31', now)).toBeNull();
+    expect(nextLimitReset('2026-02-31T00:00:00.000Z', now)).toBeNull();
+    expect(nextLimitReset('2026-04-31', now)).toBeNull();
+    expect(nextLimitReset('2026-02-29', now)).toBeNull();
+  });
 });
 
 describe('formatCountdown', () => {
   it('quantises to the largest useful unit', () => {
     expect(formatCountdown(4 * HOUR_MS + 12 * 60_000)).toBe('in 4h 12m');
     expect(formatCountdown(2 * HOUR_MS)).toBe('in 2h');
-    expect(formatCountdown(45 * 60_000)).toBe('in 45 min');
+    expect(formatCountdown(45 * 60_000)).toBe('in 45m');
     expect(formatCountdown(45_000)).toBe('in under a minute');
   });
 
   it('floors rather than rounds, so it never claims more time than is left', () => {
     // 59.9 minutes is 59 minutes, not an hour.
-    expect(formatCountdown(59 * 60_000 + 59_000)).toBe('in 59 min');
+    expect(formatCountdown(59 * 60_000 + 59_000)).toBe('in 59m');
   });
 
   it('switches to days past 24 hours', () => {
-    expect(formatCountdown(DAY_MS)).toBe('in 1 day');
-    expect(formatCountdown(8 * DAY_MS)).toBe('in 8 days');
+    expect(formatCountdown(DAY_MS)).toBe('in 1d');
+    expect(formatCountdown(8 * DAY_MS)).toBe('in 8d');
     expect(formatCountdown(2 * DAY_MS + 5 * HOUR_MS)).toBe('in 2d 5h');
+  });
+
+  it('uses one compact unit system at every scale, so a countdown never changes dialect', () => {
+    // The old cascade spelled some bands out (`45 min`, `1 day`, `21 days`)
+    // and abbreviated others (`2h 05m`, `3d 1h`): one reset caption flipped
+    // between spelled and compact units purely as the boundary approached.
+    // Minutes stay zero-padded whenever hours are shown (`05m`, not `5m`).
+    expect(formatCountdown(45 * 60_000)).toBe('in 45m');
+    expect(formatCountdown(2 * HOUR_MS + 5 * 60_000)).toBe('in 2h 05m');
+    expect(formatCountdown(DAY_MS + HOUR_MS)).toBe('in 1d 1h');
+    expect(formatCountdown(3 * DAY_MS + HOUR_MS)).toBe('in 3d 1h');
+    expect(formatCountdown(21 * DAY_MS)).toBe('in 21d');
   });
 
   it('reports a passed boundary as now', () => {
@@ -556,28 +623,66 @@ describe('fillTimeBuckets: stray rows before the window', () => {
     expect(filled.reduce((sum, b) => sum + b.value, 0)).toBe(1);
   });
 
-  it('keeps a row exactly one step before the start, and one within a step of it', () => {
-    // Exactly one step before is the boundary the series layer keeps
-    // (`< start - step` skips, equality lands in the first bucket): a week
-    // bucket may legitimately begin before a mid-week start.
+  it('drops a row exactly one step before the start, and keeps one within a step of it', () => {
+    // Exactly one step before belongs to the bucket `[start - step, start)`,
+    // which ends at the window start and contains no window time: a
+    // containing bucket must satisfy `t + step > start`. The strict `<`
+    // guard let it through and `bucketKey` clamped the previous period's
+    // value into the first plotted bucket. One millisecond inside the step
+    // still legitimately clamps.
     const atStep = fillTimeBuckets(start, end, 'day', [
       { bucketStart: new Date(start.getTime() - DAY_MS), value: 5 },
     ]);
-    expect(atStep[0]?.value).toBe(5);
+    expect(atStep[0]?.value).toBe(0);
+    expect(atStep.reduce((sum, b) => sum + b.value, 0)).toBe(0);
     const withinStep = fillTimeBuckets(start, end, 'day', [
       { bucketStart: new Date(start.getTime() - HOUR_MS), value: 7 },
     ]);
     expect(withinStep[0]?.value).toBe(7);
+    const justInside = fillTimeBuckets(start, end, 'day', [
+      { bucketStart: new Date(start.getTime() - DAY_MS + 1), value: 9 },
+    ]);
+    expect(justInside[0]?.value).toBe(9);
   });
 
   it('applies the same one-step guard at week granularity', () => {
     const weekEnd = new Date(start.getTime() + 2 * 7 * DAY_MS);
     const filled = fillTimeBuckets(start, weekEnd, 'week', [
       { bucketStart: new Date(start.getTime() - 8 * DAY_MS), value: 100 },
-      { bucketStart: new Date(start.getTime() - 7 * DAY_MS), value: 5 },
+      // Exactly one week step before: its bucket `[start - 7d, start)` ends
+      // at the window start and contains no window time, so it drops too.
+      { bucketStart: new Date(start.getTime() - 7 * DAY_MS), value: 50 },
+      // Within one step (a mid-week start's containing week): kept.
+      { bucketStart: new Date(start.getTime() - 6 * DAY_MS), value: 5 },
     ]);
     expect(filled[0]?.value).toBe(5);
     expect(filled.reduce((sum, b) => sum + b.value, 0)).toBe(5);
+  });
+
+  it('carries `reported` through: true when any row in the bucket reported, false when absent', () => {
+    // Direct callers (and tests) must be able to tell a reported 0 from a
+    // bucket nobody reported in — the same distinction `buildTimeSeries`
+    // recomputes for its own points. Absent buckets emit `reported: false`,
+    // as do buckets whose only rows were unreported or pre-flag.
+    const filled = fillTimeBuckets(start, end, 'day', [
+      { bucketStart: start, value: 0, reported: true },
+      { bucketStart: new Date(start.getTime() + DAY_MS), value: 3, reported: false },
+      { bucketStart: new Date(start.getTime() + 2 * DAY_MS), value: 4 },
+    ]);
+    expect(filled.map((b) => b.reported)).toEqual([true, false, false]);
+    expect(filled.map((b) => b.value)).toEqual([0, 3, 4]);
+  });
+
+  it('marks a bucket reported when any of its rows reported, and absent buckets unreported', () => {
+    const filled = fillTimeBuckets(start, end, 'day', [
+      { bucketStart: start, value: 1, reported: false },
+      { bucketStart: new Date(start.getTime() + HOUR_MS), value: 2, reported: true },
+    ]);
+    expect(filled[0]?.reported).toBe(true);
+    expect(filled[0]?.value).toBe(3);
+    // Buckets with no rows at all are unreported, never silently reported.
+    expect(filled[1]?.reported).toBe(false);
+    expect(filled[2]?.reported).toBe(false);
   });
 });
 
@@ -622,6 +727,15 @@ describe('formatTimestamp', () => {
     expect(formatTimestamp(undefined)).toBe('—');
     expect(formatTimestamp('not-a-date')).toBe('—');
   });
+
+  it('appends the short UTC offset only when timeZoneName is asked for', () => {
+    // Default detail rows stay offset-free; the hourly readout/peak paths
+    // opt in so a repeated fall-back hour (`1:00 AM` twice) differs.
+    const instant = new Date(2026, 10, 1, 1, 0);
+    expect(formatTimestamp(instant)).not.toMatch(/GMT[+-]\d/);
+    expect(formatTimestamp(instant, { timeZoneName: true })).toMatch(/GMT[+-]\d/);
+    expect(formatTimestamp(instant, { timeZoneName: true })).not.toBe(formatTimestamp(instant));
+  });
 });
 
 describe('invalid dates in bucket labels', () => {
@@ -646,8 +760,95 @@ describe('formatBucketReadout', () => {
     expect(a).not.toBe(b);
     expect(a).toContain('Sep 28');
     expect(b).toContain('Sep 29');
-    // Day/week readouts keep the UTC bucket label.
+    // Day readouts keep the UTC bucket label.
     expect(formatBucketReadout(new Date('2026-09-28T00:00:00.000Z'), 'day')).toBe('Sep 28');
+  });
+
+  it('names a week readout as the week it totals, not as one day', () => {
+    // The 90D scrub readout/announce presented a 7-day total over a bare
+    // bucket-start date (`Sep 28` over $1,234), reading as one day's figure.
+    // The peak captions already said `week of Sep 28`; the readout agrees.
+    expect(formatBucketReadout(new Date('2026-09-28T00:00:00.000Z'), 'week')).toBe(
+      'week of Sep 28'
+    );
+  });
+
+  it('carries the UTC offset so the repeated fall-back hour announces distinctly', () => {
+    // Premise, pinned in an explicit zone (the device zone cannot be switched
+    // inside a running process): on 2026-11-01 in America/New_York the
+    // fall-back repeats 1 AM — 05:00Z (EDT) and 06:00Z (EST) format
+    // identically without a zone name, and differently with `shortOffset`.
+    const nyPlain = new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZone: 'America/New_York',
+    });
+    const nyOffset = new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZone: 'America/New_York',
+      timeZoneName: 'shortOffset',
+    });
+    const edt = new Date('2026-11-01T05:00:00.000Z');
+    const est = new Date('2026-11-01T06:00:00.000Z');
+    expect(nyPlain.format(edt)).toBe(nyPlain.format(est));
+    expect(nyOffset.format(edt)).not.toBe(nyOffset.format(est));
+    // The readout path uses that same offset variant in the device zone, so
+    // dropping `timeZoneName` from it fails here in any zone: the readout
+    // differs from the plain timestamp and carries an offset designator.
+    const readout = formatBucketReadout(edt, 'hour');
+    expect(readout).not.toBe(formatTimestamp(edt));
+    expect(readout).toMatch(/GMT[+-]\d/);
+  });
+});
+
+describe('formatHourAxisLabel', () => {
+  it('appends the offset only when another tick shares the local hour label', () => {
+    // Hermetic stand-in for the fall-back pair: the same clock time on two
+    // days is the same collision (identical axis labels, distinct instants)
+    // without needing a DST zone in the pinned test process.
+    const a = new Date(2026, 8, 28, 15, 0);
+    const sameClockNextDay = new Date(2026, 8, 29, 15, 0);
+    const otherHour = new Date(2026, 8, 28, 16, 0);
+    expect(formatBucketLabel(a, 'hour')).toBe(formatBucketLabel(sameClockNextDay, 'hour'));
+    // No collision in the tick set: the tick is unchanged (axis width).
+    expect(formatHourAxisLabel(a, [a, otherHour])).toBe(formatBucketLabel(a, 'hour'));
+    // Collision present: both ticks gain the offset and stop agreeing.
+    const disambiguated = formatHourAxisLabel(a, [a, sameClockNextDay, otherHour]);
+    expect(disambiguated).toMatch(/GMT[+-]\d/);
+    expect(disambiguated).not.toBe(formatBucketLabel(a, 'hour'));
+    expect(formatHourAxisLabel(new Date(Number.NaN), [a])).toBe('—');
+  });
+});
+
+describe('formatCalendarDay', () => {
+  it('renders a bare date and a Date as an explicit UTC calendar day', () => {
+    expect(formatCalendarDay('2026-09-28')).toBe('Sep 28, 2026');
+    expect(formatCalendarDay(new Date('2026-09-28T00:00:00.000Z'))).toBe('Sep 28, 2026');
+    // A full timestamp still names its UTC day (the `T` suffix is allowed).
+    expect(formatCalendarDay('2026-09-28T14:37:00.000Z')).toBe('Sep 28, 2026');
+  });
+
+  it('renders a dash instead of throwing on an Invalid Date', () => {
+    // An Invalid Date object is truthy: guarding only `!date` reached the
+    // formatter and threw RangeError — every sibling formatter dashes.
+    const invalid = new Date(Number.NaN);
+    expect(() => formatCalendarDay(invalid)).not.toThrow();
+    expect(formatCalendarDay(invalid)).toBe('—');
+  });
+
+  it('refuses an impossible date and trailing garbage instead of guessing a day', () => {
+    // `2026-02-31` must not roll over to Mar 3, and `2026-09-28junk` must not
+    // match its `2026-09-28` prefix (nor fall through to Date.parse's lenient
+    // unrelated-instant reading of it).
+    expect(formatCalendarDay('2026-02-31')).toBe('—');
+    expect(formatCalendarDay('2026-09-28junk')).toBe('—');
+    // The same anchored parse backs formatDayLabel's string path.
+    expect(formatDayLabel('2026-09-28junk', new Date('2026-09-28T14:37:00.000Z'))).toBe('—');
   });
 });
 

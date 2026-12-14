@@ -194,13 +194,15 @@ above the PRIVACY section, and is labelled with an explicit warning that it remo
 key **from this device** and does not revoke it at OpenRouter. **Delete all local data**
 below it is always available, connected or not, and does the wider wipe.
 
-What survives a Disconnect is the light/dark/system theme preference, the
-marketplace-visibility preference (`or.appVisibility.v1`), and the credential-free public
-caches — the on-disk public model catalog and the cached lab/provider logo images. None of
-that is account data: the theme and visibility preferences are not linked to the user and
-are changeable in Settings, and the catalog/logo caches hold only public, unauthenticated
-content. The full wipe removes all of them: it resets the theme **and** visibility
-preferences, removes every `or.*` key, and clears the catalog and logo caches. On iOS, the
+What survives a Disconnect is the light/dark/system theme preference and the
+credential-free public caches — the on-disk public model catalog and the cached
+lab/provider logo images. Disconnect also resets the marketplace-visibility
+preference (`or.appVisibility.v1`) to off, so a hidden choice under one account is
+not inherited by the next. None of what survives is account data: the theme
+preference is not linked to the user and is changeable in Settings, and the
+catalog/logo caches hold only public, unauthenticated content. The full wipe
+removes all of them: it resets the theme **and** visibility preferences, removes
+every `or.*` key, and clears the catalog and logo caches. On iOS, the
 app states in both sections that the Keychain survives reinstall under the same bundle id,
 so "delete the app" is not a revoke.
 
@@ -215,12 +217,12 @@ so "delete the app" is not a revoke.
   with the user's own key for account requests, and logo images (hosted icons, plus
   favicons via its `image-proxy` from `t0.gstatic.com`) with no key or account data.
 - Two fixed attribution headers are sent on client requests (`HTTP-Referer`,
-  `X-OpenRouter-Title`, `src/lib/api/client.ts:61-64`). They are build-time constants
-  containing no user information; they exist because OpenRouter attributes public app
-  rankings. One further header is conditional: `X-OpenRouter-App-Visibility: hidden`
-  is sent only when the user turns on the marketplace-visibility toggle in Settings.
-  The connect/verify probe sends no attribution headers at all (only `Accept` and
-  `Authorization`).
+  `X-OpenRouter-Title` — `ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` lines
+  62-65). They are build-time constants containing no user information; they exist
+  because OpenRouter attributes public app rankings. One further header is
+  conditional: `X-OpenRouter-App-Visibility: hidden` is sent only when the user
+  turns on the marketplace-visibility toggle in Settings. Sent on API requests —
+  account, public catalog and the connect check; logo loads send neither header.
 - The app logs nothing: there is no log statement anywhere in it, and ESLint's `no-console`
   rule is an error in app code (`warn`/`error` calls allowed; the rule is off only in
   scripts and tests).
@@ -248,9 +250,19 @@ in all four files at once — this section, §8 below, `privacy-policy.md` §2, 
 
 The app also ships a valid `PrivacyInfo.xcprivacy` declaring the four required reason API
 categories its dependency tree actually uses. See the manifest's header comment for the
-audit that produced it. That manifest's `NSPrivacyCollectedDataTypes` is empty; it is a
-different instrument from the App Privacy label and is the more conservative of the two
-statements.
+audit that produced it. That manifest's `NSPrivacyCollectedDataTypes` declares **two**
+collected data types — Credentials (the API key) and User ID (the account id) — each
+linked, not used for tracking, for App Functionality — while the App Privacy label
+declares **one** (Identifiers → User ID), so the manifest is the *more* inclusive of the
+two statements, not the less. It is a different instrument from the App Privacy label,
+but App Review cross-checks both against the same binary. Decision recorded
+2026-12-14 in `privacy-nutrition-label.md`: the shipped manifest stays as it is; at the
+next App Store Connect filing the publisher must either declare Credentials in the label
+as well (keeping the manifest as shipped), or narrow the manifest to User ID only — in
+one change set across all four declarations (`privacy-nutrition-label.md`,
+`privacy-policy.md`, `play-data-safety.md` and this file) — and must not strip a type
+from the manifest on its own in the meantime. Full reasoning is in
+`privacy-nutrition-label.md`, "Required Reason API declaration".
 
 ---
 
@@ -498,10 +510,10 @@ a connected key that was already deleted from the device.
 > marketplace-visibility preferences, and clears the credential-free public model catalog
 > and logo caches, and then reports exactly what it removed and what it could not — a
 > partial failure is reported as a failure. Settings > Disconnect is the narrower control
-> and does the same for the key and the cache, but leaves the theme preference, the
-> marketplace-visibility preference (`or.appVisibility.v1`), and the public catalog/logo
-> caches in place; it is shown whenever a key is connected, while Delete all local data is
-> always available. Both state
+> and does the same for the key and the cache, and resets the marketplace-visibility
+> preference (`or.appVisibility.v1`) to off, but leaves the theme preference and the
+> public catalog/logo caches in place; it is shown whenever a key is connected, while
+> Delete all local data is always available. Both state
 > that this removes the key from the device but does not revoke it at OpenRouter, link to
 > https://openrouter.ai/settings/keys to do that, and note that on iOS the Keychain
 > survives reinstall under the same bundle id. The app does not create accounts, so the

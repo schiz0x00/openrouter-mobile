@@ -119,13 +119,29 @@ export function useIsAppActive(): boolean {
   return useSyncExternalStore(subscribeAppActive, getAppActiveSnapshot, getServerAppActiveSnapshot);
 }
 
-/** Online signal from React Query's onlineManager (NetInfo-wired in _layout). */
+/**
+ * Online signal from React Query's onlineManager (NetInfo-wired in _layout).
+ *
+ * Same stable-identity rule as the app-active store above: module-level
+ * subscribe/getSnapshot functions, so React subscribes once per mount.
+ * Inline closures here re-subscribed *every* consumer — both screen roots,
+ * both FreshnessNotes, every VendorLogo — on every render, tearing down and
+ * re-adding the onlineManager listener each poll/focus flip.
+ */
+function subscribeOnline(onChange: () => void): () => void {
+  return onlineManager.subscribe(onChange);
+}
+
+function getOnlineSnapshot(): boolean {
+  return onlineManager.isOnline();
+}
+
+function getServerOnlineSnapshot(): boolean {
+  return true;
+}
+
 export function useIsOnline(): boolean {
-  return useSyncExternalStore(
-    (onChange) => onlineManager.subscribe(onChange),
-    () => onlineManager.isOnline(),
-    () => true
-  );
+  return useSyncExternalStore(subscribeOnline, getOnlineSnapshot, getServerOnlineSnapshot);
 }
 
 export function useTabWarm(delayMs: number = WARM_AFTER_MS): boolean {

@@ -18,7 +18,6 @@ import { AccessibilityInfo, Platform } from 'react-native';
 import { FreshnessNote } from '../FreshnessNote';
 import { ApiError } from '../../lib/api/errors';
 import { ThemeProvider } from '../../theme/ThemeProvider';
-import { themes } from '../../theme/tokens';
 
 jest.mock('expo-router', () => ({
   useIsFocused: jest.fn(),
@@ -116,6 +115,10 @@ describe('FreshnessNote absolute toggle', () => {
     await render(tree());
     const relative = screen.getByText(/Updated .*ago · Last 7 days/).props.children as string;
     expect(relative).toContain('ago');
+    // Label-in-name: the accessible name is the visible string in both
+    // forms; the action rides in the hint, never the hidden opposite form.
+    expect(screen.getByRole('button').props.accessibilityLabel).toBe(relative);
+    expect(screen.getByRole('button').props.accessibilityHint).toContain('Show absolute time');
 
     await fireEvent.press(screen.getByRole('button'));
     const absolute = screen.queryByText(/ago · Last 7 days/);
@@ -123,14 +126,15 @@ describe('FreshnessNote absolute toggle', () => {
     const absoluteText = screen.getByText(/Updated .*Last 7 days/).props.children as string;
     expect(absoluteText).not.toBe(relative);
     expect(absoluteText).toContain('Last 7 days');
-    // The toggle control announces the way back.
-    expect(screen.getByRole('button').props.accessibilityLabel).toContain('Show relative time');
+    expect(screen.getByRole('button').props.accessibilityLabel).toBe(absoluteText);
+    expect(screen.getByRole('button').props.accessibilityHint).toContain('Show relative time');
 
     await fireEvent.press(screen.getByRole('button'));
     expect(screen.getByText(/Updated .*ago · Last 7 days/).props.children).toBe(relative);
+    expect(screen.getByRole('button').props.accessibilityLabel).toBe(relative);
   });
 
-  it('answers a press with the shared press opacity', async () => {
+  it('does not dim with press opacity (the tertiary footnote would drop below contrast)', async () => {
     await render(tree());
     const flatten = (style: unknown): Record<string, unknown> => {
       if (Array.isArray(style)) {
@@ -166,9 +170,7 @@ describe('FreshnessNote absolute toggle', () => {
       },
     };
     await fireEvent(screen.getByRole('button'), 'responderGrant', touchEvent);
-    expect(flatten(screen.getByRole('button').props.style).opacity).toBe(
-      themes.light.press.opacity
-    );
+    expect(flatten(screen.getByRole('button').props.style).opacity).toBeUndefined();
   });
 
   it('gives the toggle a 44pt target via hitSlop on native', async () => {
@@ -193,6 +195,45 @@ describe('FreshnessNote absolute toggle', () => {
     } finally {
       (Platform as { OS: string }).OS = originalOS;
     }
+  });
+
+  it('merges a caller `style` onto the Pressable, after the web 44pt box', async () => {
+    // The detail screens pass `alignSelf: 'flex-start'` from inside a
+    // centered chip row: the caller style must land on the toggle's own
+    // box (last, so it can override the web minHeight/justifyContent) and
+    // must accept the full StyleProp forms structural styles arrive in.
+    const originalOS = Platform.OS;
+    (Platform as { OS: string }).OS = 'web';
+    try {
+      await render(
+        <ThemeProvider>
+          <FreshnessNote
+            timestamp={TWO_MINUTES_AGO}
+            suffix=""
+            style={[{ alignSelf: 'flex-start' }, { marginTop: 4 }]}
+          />
+        </ThemeProvider>
+      );
+      const flattened = flattenStyle(screen.getByRole('button').props.style);
+      expect(flattened.alignSelf).toBe('flex-start');
+      expect(flattened.marginTop).toBe(4);
+      // The web hit box is still there underneath the caller's override.
+      expect(flattened.minHeight).toBe(44);
+      expect(flattened.justifyContent).toBe('center');
+    } finally {
+      (Platform as { OS: string }).OS = originalOS;
+    }
+  });
+
+  it('applies a caller `style` to the not-loaded-yet line too', async () => {
+    await render(
+      <ThemeProvider>
+        <FreshnessNote timestamp={null} suffix="" style={{ alignSelf: 'flex-start' }} />
+      </ThemeProvider>
+    );
+    expect(flattenStyle(screen.getByText('Not loaded yet').props.style).alignSelf).toBe(
+      'flex-start'
+    );
   });
 
   it('renders no toggle before anything has loaded', async () => {

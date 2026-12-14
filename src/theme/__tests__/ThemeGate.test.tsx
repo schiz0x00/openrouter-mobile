@@ -14,7 +14,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { act, render, waitFor } from '@testing-library/react-native';
 import React, { useState } from 'react';
-import { Text } from 'react-native';
+import { AccessibilityInfo, Appearance, Text } from 'react-native';
 
 import {
   BOOT_DEADLINE_MS,
@@ -22,11 +22,39 @@ import {
   ThemeGate,
   ThemeProvider,
   themePreferenceReady,
+  useReduceMotion,
   useTheme,
   useThemePreference,
 } from '../ThemeProvider';
 
-const storageMock = AsyncStorage as unknown as { getItem: jest.Mock };
+// The post-wipe write suppression is process-lifetime and irreversible, so
+// this suite cannot flip the real flag without poisoning every later test
+// in the file: the gating test drives a mock behind a mutable flag instead
+// (the `States.test.tsx` pattern), reset in `beforeEach` below.
+let mockWritesSuppressed = false;
+jest.mock('../../lib/storage/storageWriteSuppression', () => ({
+  isAppStorageWriteSuppressed: () => mockWritesSuppressed,
+  suppressAppStorageWrites: () => {
+    mockWritesSuppressed = true;
+  },
+}));
+
+const storageMock = AsyncStorage as unknown as {
+  getItem: jest.Mock;
+  setItem: jest.Mock;
+  removeItem: jest.Mock;
+};
+
+/** The setup file's in-memory AsyncStorage backing map. */
+const storageStore = (AsyncStorage as unknown as { __store: Map<string, string> }).__store;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
 
 const counts = { renders: 0, mounts: 0 };
 
@@ -48,6 +76,39 @@ function PreferenceProbe() {
   return <Text testID="preference">{preference}</Text>;
 }
 
+function ReduceMotionProbe() {
+  React.useEffect(() => {
+    counts.mounts += 1;
+  }, []);
+  const reduceMotion = useReduceMotion();
+  return <Text testID="reduce-motion">{String(reduceMotion)}</Text>;
+}
+
+function ReduceMotionHarness({ initiallyFocused }: { initiallyFocused: boolean }) {
+  const [focused, setFocused] = useState(initiallyFocused);
+  return (
+    <>
+      <Text testID="focus-rm" onPress={() => setFocused(true)} />
+      <ThemeGate focused={focused}>
+        <ReduceMotionProbe />
+      </ThemeGate>
+    </>
+  );
+}
+
+function SchemeProbe() {
+  const theme = useTheme();
+  const [preference, setPreference] = useThemePreference();
+  return (
+    <>
+      <Text testID="scheme">{theme.name}</Text>
+      <Text testID="preference">{preference}</Text>
+      <Text testID="to-system" onPress={() => setPreference('system')} />
+      <Text testID="to-dark" onPress={() => setPreference('dark')} />
+    </>
+  );
+}
+
 function Harness({ initiallyFocused }: { initiallyFocused: boolean }) {
   const [, setPreference] = useThemePreference();
   const [label, setLabel] = useState('a');
@@ -56,6 +117,7 @@ function Harness({ initiallyFocused }: { initiallyFocused: boolean }) {
     <>
       <Text testID="light" onPress={() => setPreference('light')} />
       <Text testID="dark" onPress={() => setPreference('dark')} />
+      <Text testID="system" onPress={() => setPreference('system')} />
       <Text testID="relabel" onPress={() => setLabel('b')} />
       <Text testID="focus" onPress={() => setFocused(true)} />
       <ThemeGate focused={focused}>
@@ -77,10 +139,11 @@ async function mount(initiallyFocused: boolean) {
     });
   };
   const text = () => r.getByTestId('probe').props.children as string;
-  return { press, text };
+  return { press, text, rendered: r };
 }
 
 beforeEach(async () => {
+  mockWritesSuppressed = false;
   resetStoredThemePreferenceForTests();
   // The seam clears the module cache; clearing storage too keeps a prior
   // test's `setPreference` press from becoming this test's seeded preference
@@ -170,6 +233,227 @@ test('only the first mount after a reset re-reads storage', async () => {
   await act(async () => {});
   expect(second.getByTestId('preference').props.children).toBe('dark');
   expect(storageMock.getItem).not.toHaveBeenCalledWith('or.theme.v1');
+});
+
+test("theme writes are serialised: a slow setItem cannot land after a later reset to 'system'", async () => {
+  // The Delete-all shape: an accepted theme write is still in flight when
+  // its reset follows. Unserialised, the reset's removeItem lands first and
+  // the slow setItem resurrects or.theme.v1 after the wipe reported the
+  // theme reset. The chain must hold the removeItem behind the setItem.
+  const originalSetItem = storageMock.setItem.getMockImplementation();
+  const originalRemoveItem = storageMock.removeItem.getMockImplementation();
+  const setGate = deferred<void>();
+  const removeGate = deferred<void>();
+  storageMock.setItem.mockImplementation(async (key: string, value: string) => {
+    await setGate.promise;
+    storageStore.set(key, value);
+  });
+  storageMock.removeItem.mockImplementation(async (key: string) => {
+    await removeGate.promise;
+    storageStore.delete(key);
+  });
+  try {
+    const { press } = await mount(true);
+    storageMock.setItem.mockClear();
+    storageMock.removeItem.mockClear();
+
+    await press('dark');
+    await act(async () => {});
+    expect(storageMock.setItem).toHaveBeenCalledWith('or.theme.v1', 'dark');
+
+    await press('system');
+    await act(async () => {});
+    // The reset is queued behind the in-flight write, not issued past it.
+    expect(storageMock.removeItem).not.toHaveBeenCalled();
+
+    // Adversarial resolution order: the old write lands first…
+    setGate.resolve();
+    await act(async () => {});
+    expect(storageStore.get('or.theme.v1')).toBe('dark');
+    expect(storageMock.removeItem).toHaveBeenCalledWith('or.theme.v1');
+
+    // …and only then does the reset remove it. No key survives the pair.
+    removeGate.resolve();
+    for (let i = 0; i < 3; i++) await act(async () => {});
+    expect(storageStore.has('or.theme.v1')).toBe(false);
+  } finally {
+    if (originalSetItem) storageMock.setItem.mockImplementation(originalSetItem);
+    if (originalRemoveItem) storageMock.removeItem.mockImplementation(originalRemoveItem);
+  }
+});
+
+test('post-wipe suppression skips theme persistence but not the in-memory choice', async () => {
+  // Defect #3: without the guard, a theme write in flight at wipe start can
+  // land after the sweep's `multiRemove` and resurrect `or.theme.v1`. While
+  // suppressed, only the AsyncStorage calls are skipped — the memory
+  // updates (`setPreferenceState`/`storedPreference`) run unconditionally,
+  // and that post-wipe no-op is harmless: the wipe's caller already reset
+  // memory, and a relaunch reads defaults.
+  const { press, text } = await mount(true);
+  storageMock.setItem.mockClear();
+  storageMock.removeItem.mockClear();
+  mockWritesSuppressed = true;
+  try {
+    await press('dark');
+    expect(text()).toBe('a:dark');
+    await act(async () => {});
+    expect(storageMock.setItem).not.toHaveBeenCalledWith('or.theme.v1', 'dark');
+    expect(storageStore.has('or.theme.v1')).toBe(false);
+
+    await press('system');
+    await act(async () => {});
+    expect(storageMock.removeItem).not.toHaveBeenCalledWith('or.theme.v1');
+  } finally {
+    mockWritesSuppressed = false;
+  }
+});
+
+test('a preference read landing after an explicit choice does not clobber it', async () => {
+  // The boot deadline releases the children (fallback `system`) while the
+  // read is still hung; the user then chooses dark. When the stale read
+  // finally answers 'light' it must neither move the live theme nor fold
+  // itself into the module cache a later mount seeds from.
+  const originalGetItem = storageMock.getItem.getMockImplementation() as
+    ((k: string) => Promise<string | null>) | undefined;
+  let resolveRead: (value: string | null) => void = () => undefined;
+  storageMock.getItem.mockImplementation(
+    () =>
+      new Promise<string | null>((res) => {
+        resolveRead = res;
+      })
+  );
+  try {
+    const { press, text, rendered } = await mount(true);
+    // Gated on the hung read until the deadline releases the fallback.
+    await waitFor(() => expect(rendered.getByTestId('probe')).toBeTruthy(), {
+      timeout: BOOT_DEADLINE_MS + 2_000,
+    });
+
+    await press('dark');
+    expect(text()).toBe('a:dark');
+
+    await act(async () => {
+      resolveRead('light');
+    });
+    for (let i = 0; i < 3; i++) await act(async () => {});
+    expect(text()).toBe('a:dark');
+    expect(storageStore.get('or.theme.v1')).toBe('dark');
+
+    // The cache side: a fresh mount seeds from the explicit choice, not the
+    // stale read's answer.
+    await rendered.unmount();
+    const second = await render(
+      <ThemeProvider>
+        <PreferenceProbe />
+      </ThemeProvider>
+    );
+    await act(async () => {});
+    expect(second.getByTestId('preference').props.children).toBe('dark');
+    await second.unmount();
+  } finally {
+    if (originalGetItem) storageMock.getItem.mockImplementation(originalGetItem);
+  }
+});
+
+test('ThemeGate holds reduce-motion while blurred and catches up on focus', async () => {
+  // The theme gate's twin: `liveReduceMotion` must be held behind the same
+  // blurred/focused split, or a blurred tab's animations flip mid-session
+  // while its theme correctly stays put.
+  const originalAddEventListener = AccessibilityInfo.addEventListener;
+  const handlers: ((enabled: boolean) => void)[] = [];
+  jest.spyOn(AccessibilityInfo, 'addEventListener').mockImplementation(((
+    type: string,
+    handler: (enabled: boolean) => void
+  ) => {
+    if (type === 'reduceMotionChanged') handlers.push(handler);
+    return { remove: jest.fn() };
+  }) as never);
+  try {
+    const r = await render(
+      <ThemeProvider>
+        <ReduceMotionHarness initiallyFocused={false} />
+      </ThemeProvider>
+    );
+    // Let the provider's async reduce-motion read settle before capturing
+    // the value the gate should hold.
+    for (let i = 0; i < 3; i++) await act(async () => {});
+    const held = String(r.getByTestId('reduce-motion').props.children);
+    expect(handlers.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      for (const handler of handlers) handler(held !== 'true');
+    });
+    expect(String(r.getByTestId('reduce-motion').props.children)).toBe(held);
+
+    await act(async () => {
+      r.getByTestId('focus-rm').props.onPress();
+    });
+    expect(String(r.getByTestId('reduce-motion').props.children)).toBe(
+      held === 'true' ? 'false' : 'true'
+    );
+    expect(counts.mounts).toBe(1);
+  } finally {
+    // Assignment restore, not mockRestore — see the Display suite's note on
+    // spies over the preset's own jest mocks.
+    AccessibilityInfo.addEventListener = originalAddEventListener;
+  }
+});
+
+test('an OS colour-scheme change flips the theme under the system preference', async () => {
+  // The subscription `useSystemColorScheme` mounts: without the change
+  // listener firing, an OS switch under preference='system' was invisible.
+  // An explicit preference, by contrast, must pin over the OS.
+  const originalGetColorScheme = Appearance.getColorScheme;
+  const originalAddChangeListener = Appearance.addChangeListener;
+  let scheme: 'light' | 'dark' = 'light';
+  const listeners: (() => void)[] = [];
+  jest.spyOn(Appearance, 'getColorScheme').mockImplementation(() => scheme);
+  jest.spyOn(Appearance, 'addChangeListener').mockImplementation(((listener: () => void) => {
+    listeners.push(listener);
+    return { remove: jest.fn() };
+  }) as never);
+  try {
+    const r = await render(
+      <ThemeProvider>
+        <SchemeProbe />
+      </ThemeProvider>
+    );
+    await act(async () => {});
+    const schemeText = () => r.getByTestId('scheme').props.children as string;
+    const fireOSChange = async () => {
+      await act(async () => {
+        for (const listener of listeners) listener();
+      });
+    };
+    expect(schemeText()).toBe('light');
+    expect(listeners.length).toBeGreaterThan(0);
+
+    scheme = 'dark';
+    await fireOSChange();
+    expect(schemeText()).toBe('dark');
+
+    scheme = 'light';
+    await fireOSChange();
+    expect(schemeText()).toBe('light');
+
+    // An explicit choice pins over the OS in both directions…
+    await act(async () => {
+      r.getByTestId('to-dark').props.onPress();
+    });
+    expect(schemeText()).toBe('dark');
+    scheme = 'light';
+    await fireOSChange();
+    expect(schemeText()).toBe('dark');
+
+    // …and returning to `system` re-attaches to the live OS scheme.
+    await act(async () => {
+      r.getByTestId('to-system').props.onPress();
+    });
+    expect(schemeText()).toBe('light');
+  } finally {
+    Appearance.getColorScheme = originalGetColorScheme;
+    Appearance.addChangeListener = originalAddChangeListener;
+  }
 });
 
 test('a hung storage read releases children at the boot deadline, and the mount issues no second read', async () => {

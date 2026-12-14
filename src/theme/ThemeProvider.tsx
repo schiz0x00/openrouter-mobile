@@ -11,6 +11,7 @@ import React, {
 } from 'react';
 import { AccessibilityInfo, Appearance, Platform } from 'react-native';
 
+import { isAppStorageWriteSuppressed } from '../lib/storage/storageWriteSuppression';
 import { themes, type Theme, type ThemeName } from './tokens';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -120,6 +121,32 @@ let storedPreference: ThemePreference | null = null;
 let preferenceSettled = Platform.OS === 'web';
 
 /**
+ * Stamped by every explicit `setPreference`. A preference read that started
+ * before the stamp must not overwrite the user's choice when it lands: the
+ * native boot deadline can release the children while the read is still
+ * hung, the user toggles in Settings, and the stale read resolving
+ * afterwards would otherwise revert both the live state and this module
+ * cache (only the already-issued storage write would keep the next launch
+ * right). Readers capture the generation when they start and skip their
+ * assignment if it has moved.
+ */
+let userPreferenceGeneration = 0;
+
+/**
+ * The tail of the theme write chain, serialising writes exactly as
+ * `saveAppVisibility` does in `lib/storage/preferences.ts`. AsyncStorage
+ * gives no ordering guarantee of its own: without the chain, two rapid
+ * preference toggles could land out of order (a relaunch showing the
+ * dismissed theme), and — worse — a slow `setItem` issued before Delete all
+ * could land after the wipe sweep (`clearAllLocalData`) and Settings'
+ * reset-to-`system` `removeItem`, resurrecting `or.theme.v1` even though
+ * the wipe reported the theme reset. Chaining makes the last-requested
+ * write land last; the Delete-all reset goes through this same
+ * `setPreference`, so it is ordered behind any earlier in-flight write.
+ */
+let themeWriteChain: Promise<void> = Promise.resolve();
+
+/**
  * Starts the one storage read of the stored preference and resolves when it
  * has answered (with or without a value). The provider's mount effect awaits
  * this promise instead of issuing a second concurrent `getItem` for the same
@@ -128,9 +155,15 @@ let preferenceSettled = Platform.OS === 'web';
  */
 function startThemePreferenceRead(): Promise<void> {
   if (Platform.OS === 'web') return Promise.resolve();
+  const generationAtReadStart = userPreferenceGeneration;
   return AsyncStorage.getItem(THEME_STORAGE_KEY)
     .then((stored) => {
-      if (isThemePreference(stored)) storedPreference = stored;
+      // The user chose a preference while this read was in flight (see
+      // `userPreferenceGeneration`): the cached value they set wins and this
+      // stale answer is dropped, not folded into the cache.
+      if (generationAtReadStart === userPreferenceGeneration && isThemePreference(stored)) {
+        storedPreference = stored;
+      }
     })
     .catch(() => {
       // A missing or unreadable preference simply falls back to `system`.
@@ -178,6 +211,13 @@ function lazyThemePreferenceRead(): Promise<void> {
 export function resetStoredThemePreferenceForTests(): void {
   storedPreference = null;
   preferenceSettled = false;
+  // Invalidate any read still in flight from before the reset (its answer
+  // must not land in the freshly cleared cache), and drop any write chain a
+  // prior test left pending behind a deferred mock — production never
+  // resets, so neither exists there. Tests that defer a write resolve it
+  // before ending; the reset is the backstop, not the mechanism.
+  userPreferenceGeneration += 1;
+  themeWriteChain = Promise.resolve();
   themePreferenceReady = lazyThemePreferenceRead();
 }
 
@@ -203,6 +243,11 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
+    // An explicit choice made after this mount (possible once the boot
+    // deadline below releases the children ahead of a hung read, and at once
+    // on web) stamps a new generation; the read's answer is stale from that
+    // moment and must not be applied over it when it lands.
+    const generationAtMount = userPreferenceGeneration;
     const deadlineTimer = setTimeout(() => {
       if (!cancelled) setHydrated(true);
     }, BOOT_DEADLINE_MS);
@@ -216,13 +261,19 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         : themePreferenceReady.then(() => storedPreference);
     read
       .then((stored) => {
+        // A choice made while this read was in flight supersedes its answer
+        // (and the import-time read's assignment already made the same
+        // check): skip both the cache and the state apply, but still settle
+        // hydration below — the deadline may already have released the
+        // children, and settled is settled either way.
+        const superseded = generationAtMount !== userPreferenceGeneration;
         // Cache before the cancellation check: the `finally` below settles
         // the flag even for a mount that unmounted mid-read, and the cache
         // it settles must already hold this read's answer (mirroring the
         // import-time promise, which has no cancellation to consider).
-        if (stored) storedPreference = stored;
+        if (stored && !superseded) storedPreference = stored;
         if (cancelled) return;
-        if (stored) setPreferenceState(stored);
+        if (stored && !superseded) setPreferenceState(stored);
         setHydrated(true);
       })
       .catch(() => {
@@ -254,17 +305,66 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setPreference = useCallback((next: ThemePreference) => {
+    // Stamp first: any preference read still in flight is stale from here
+    // on and must not be applied over this choice when it lands.
+    userPreferenceGeneration += 1;
     setPreferenceState(next);
     storedPreference = next === 'system' ? null : next;
-    if (next === 'system') {
-      void AsyncStorage.removeItem(THEME_STORAGE_KEY).catch(() => {});
-    } else {
-      void AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch(() => {});
-    }
+    // Serialise behind every earlier theme write (see `themeWriteChain`):
+    // rapid toggles apply in request order, and the Delete-all reset to
+    // `system` can never be overtaken by a slow pre-wipe `setItem`.
+    const run = themeWriteChain.then(async () => {
+      // Post-wipe suppression (see `lib/storage/storageWriteSuppression`):
+      // a write queued or in flight when a wipe begins must not land after
+      // the sweep's `multiRemove` and resurrect `or.theme.v1`. Only the
+      // persistence is skipped — the memory updates above already ran, and
+      // the wipe's caller reset them, so the no-op is harmless (a relaunch
+      // simply reads defaults until the user chooses again).
+      if (isAppStorageWriteSuppressed()) return;
+      try {
+        if (next === 'system') await AsyncStorage.removeItem(THEME_STORAGE_KEY);
+        else await AsyncStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // A failed preference write is non-fatal: the in-memory choice
+        // above still governs this session (the visibility preference's
+        // contract in `lib/storage/preferences.ts`).
+      }
+    });
+    // The chain must never reject: one failed write would otherwise poison
+    // every later toggle.
+    themeWriteChain = run.then(
+      () => undefined,
+      () => undefined
+    );
   }, []);
 
   const resolvedName: ThemeName =
     preference === 'system' ? (systemScheme === 'dark' ? 'dark' : 'light') : preference;
+
+  // Web: keep the browser chrome in step with the *resolved* theme, not only
+  // with the OS scheme. `+html.tsx`'s media-scoped `theme-color` metas and
+  // pre-hydration background are keyed to `prefers-color-scheme`, so forcing
+  // Always Dark on a light-OS browser left permanently light chrome around
+  // the dark app for the whole session (and inverted), even after the
+  // stored preference hydrated. Dropping the metas' `media` attributes and
+  // writing the resolved background leaves a single value that wins
+  // regardless of OS scheme; the inline document background overrides the
+  // stylesheet's scheme-matched one the same way.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return;
+    const background = themes[resolvedName].colors.background;
+    // Optional calls throughout: a real web document always has these, but
+    // partial document fakes (the root-layout suite's) must not turn a
+    // cosmetic chrome sync into a provider crash.
+    document.querySelectorAll?.('meta[name="theme-color"]').forEach((meta) => {
+      meta.removeAttribute('media');
+      meta.setAttribute('content', background);
+    });
+    if (document.documentElement?.style) {
+      document.documentElement.style.backgroundColor = background;
+    }
+    if (document.body?.style) document.body.style.backgroundColor = background;
+  }, [resolvedName]);
 
   const value = useMemo<ThemeContextValue>(() => ({ theme: themes[resolvedName] }), [resolvedName]);
   const preferenceValue = useMemo<ThemePreferenceContextValue>(

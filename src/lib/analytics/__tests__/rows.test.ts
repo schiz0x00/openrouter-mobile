@@ -15,6 +15,8 @@ import {
   findBucketColumn,
   firstReported,
   parseBucket,
+  readDimensionLabel,
+  readIdentifierString,
   readNumber,
   readString,
 } from '../rows';
@@ -60,6 +62,51 @@ describe('adaptRows', () => {
     expect(readNumber(row!, 'cost')).toBe(99);
   });
 
+  it('treats an explicit null alias as absent, so the helpers agree', () => {
+    // `summarizeRows` reads `total_usage` through `firstReported` (null =
+    // absent) and reports 5, while an unadapted null `cost` read as a
+    // confident $0 in the `cost` series. Adaptation must overwrite null —
+    // but a reported 0 is a measurement and still wins over the alias.
+    const [row] = adaptRows([
+      { total_usage: 5, cost: null, tokens_prompt: 100, prompt_tokens: null },
+    ]);
+    expect(readNumber(row!, 'cost')).toBe(5);
+    expect(readNumber(row!, 'prompt_tokens')).toBe(100);
+    const [zero] = adaptRows([{ total_usage: 5, cost: 0 }]);
+    expect(readNumber(zero!, 'cost')).toBe(0);
+  });
+
+  it('plots the adapted cost series when the wire carried cost: null', () => {
+    const adapted = adaptRows([
+      {
+        date__day: '2026-09-20T00:00:00.000Z',
+        total_usage: 5,
+        cost: null,
+        tokens_prompt: 100,
+        prompt_tokens: null,
+      },
+    ]);
+    const series = buildTimeSeries(adapted, {
+      valueColumn: 'cost',
+      range: { ...buildTimeRange('7d'), start: new Date('2026-09-20T00:00:00.000Z') },
+    });
+    expect(series.total).toBe(5);
+  });
+
+  it('lets a valid created_at bucket replace a null date__ bucket', () => {
+    const [row] = adaptRows([
+      { date__day: null, created_at__day: '2026-09-20T00:00:00.000Z', total_usage: 2 },
+    ]);
+    const column = findBucketColumn(row!);
+    expect(column).toBe('date__day');
+    expect(parseBucket(row![column!])?.toISOString()).toBe('2026-09-20T00:00:00.000Z');
+    const series = buildTimeSeries(adaptRows([row!]), {
+      valueColumn: 'total_usage',
+      range: buildTimeRange('7d', new Date('2026-09-21T12:00:00.000Z')),
+    });
+    expect(series.total).toBe(2);
+  });
+
   it('normalises a created_at bucket onto the date__ prefix the probe looks for', () => {
     const [row] = adaptRows([{ created_at__hour: '2026-09-20T13:00:00.000Z', total_usage: 2 }]);
     const column = findBucketColumn(row!);
@@ -73,6 +120,43 @@ describe('adaptRows', () => {
     ]);
     expect(row!.date__day).toBe('2026-09-20T00:00:00.000Z');
     expect(row!.created_at__day).toBe('2026-09-19T00:00:00.000Z');
+  });
+
+  it('synthesises tokens_total from both halves when the row carries no total', () => {
+    const [row] = adaptRows([{ tokens_prompt: 900, tokens_completion: 100 }]);
+    expect(readNumber(row!, 'tokens_total')).toBe(1000);
+    // Numeric-string halves are reported measurements too.
+    const [stringRow] = adaptRows([{ tokens_prompt: '900', tokens_completion: '100' }]);
+    expect(readNumber(stringRow!, 'tokens_total')).toBe(1000);
+    // A null total is absent, so the synthesis fills it.
+    const [nullRow] = adaptRows([
+      { tokens_total: null, tokens_prompt: 900, tokens_completion: 100 },
+    ]);
+    expect(readNumber(nullRow!, 'tokens_total')).toBe(1000);
+  });
+
+  it('never overwrites a reported tokens_total, zero included', () => {
+    const [row] = adaptRows([{ tokens_total: 42, tokens_prompt: 900, tokens_completion: 100 }]);
+    expect(readNumber(row!, 'tokens_total')).toBe(42);
+    const [zero] = adaptRows([{ tokens_total: 0, tokens_prompt: 900, tokens_completion: 100 }]);
+    expect(readNumber(zero!, 'tokens_total')).toBe(0);
+  });
+
+  it('leaves tokens_total absent on a half-reported row', () => {
+    // One half is not a total: synthesising from it would fabricate the
+    // other half as zero. Blank/invalid halves are absent, not reported.
+    for (const partial of [
+      { tokens_prompt: 900 },
+      { tokens_completion: 100 },
+      { tokens_prompt: 900, tokens_completion: null },
+      { tokens_prompt: '  ', tokens_completion: 100 },
+      { tokens_prompt: 900, tokens_completion: 'abc' },
+      {},
+    ]) {
+      const [row] = adaptRows([partial]);
+      expect(readNumber(row!, 'tokens_total')).toBeNull();
+      expect(row).not.toHaveProperty('tokens_total');
+    }
   });
 
   it('does not mutate the row it was given', () => {
@@ -192,6 +276,159 @@ describe('readString', () => {
     const cappedEmoji = readString({ model: emoji }, 'model');
     expect([...cappedEmoji!]).toHaveLength(256);
     expect(cappedEmoji).toHaveLength(512);
+  });
+
+  it('bounds the work and memory for an oversized cell', () => {
+    // The cap used to be enforced after spreading the *whole* cell into a
+    // code-point array, so a ~1M-char cell (the body ceiling is 16 MB)
+    // allocated a million-entry throwaway per read — the defence against
+    // oversized labels failing its own memory purpose.
+    const huge = 'a'.repeat(1_000_000);
+    expect(readString({ model: huge }, 'model')).toBe('a'.repeat(256));
+    const hugeEmoji = '\u{1F600}'.repeat(1_000_000);
+    const cappedEmoji = readString({ model: hugeEmoji }, 'model');
+    expect([...cappedEmoji!]).toHaveLength(256);
+    // Invisibles before the retained text are skipped, not kept or counted.
+    const padded = '​'.repeat(1_000) + 'b'.repeat(1_000_000);
+    expect(readString({ model: padded }, 'model')).toBe('b'.repeat(256));
+  });
+
+  it('strips zero-display spoofers from prose labels', () => {
+    const spoofers = [
+      '​', // ZERO WIDTH SPACE
+      '⁠', // WORD JOINER
+      '­', // SOFT HYPHEN
+      '؜', // ARABIC LETTER MARK
+      '᠎', // MONGOLIAN VOWEL SEPARATOR
+      '\u{E0001}', // LANGUAGE TAG
+      '\u{E0041}', // TAG 'A'
+      '⃝', // COMBINING ENCLOSING CIRCLE
+      '﻿',
+    ];
+    for (const ch of spoofers) {
+      expect(readString({ model: `a${ch}b` }, 'model')).toBe('ab');
+    }
+  });
+
+  it('keeps ZWJ/ZWNJ/variation selectors in prose but strips them from identifiers', () => {
+    // Legitimate script characters (letter joining, emoji sequences) survive
+    // in a display label; a raw id/hash never needs them, and there they
+    // only split groups or defeat masking.
+    for (const ch of ['‌', '‍', '️']) {
+      expect(readString({ model: `a${ch}b` }, 'model')).toBe(`a${ch}b`);
+      expect(readIdentifierString({ model: `a${ch}b` }, 'model')).toBe('ab');
+    }
+  });
+
+  it('reads a raw dimension id through the identifier path, labels as prose', () => {
+    const labelled = { model_label: 'a‍b', model: 'a‍b' };
+    expect(readDimensionLabel(labelled, 'model')).toBe('a‍b');
+    expect(readDimensionLabel({ model: 'a‍b' }, 'model')).toBe('ab');
+    // A caller holding the already-read key passes it in rather than having
+    // the same cell read (and scanned) again; absent key falls to 'name'.
+    expect(readDimensionLabel({ model: 'raw' }, 'model', 'pre-read')).toBe('pre-read');
+    expect(readDimensionLabel({ model: 'raw', name: 'Named' }, 'model', null)).toBe('Named');
+  });
+
+  it('leaves a ZWSP/FE0F-interleaved 64-hex hash matchable by the mask test', () => {
+    const hash = '0123456789abcdef'.repeat(4);
+    const interleaved = hash
+      .split('')
+      .map((ch, i) => ch + (i % 8 === 7 ? '​️' : ''))
+      .join('');
+    const key = readIdentifierString({ api_key_id: interleaved }, 'api_key_id');
+    expect(key).toBe(hash);
+    expect(/^[a-f0-9]{64}$/i.test(key!)).toBe(true);
+  });
+
+  it('strips the full invisible-format range from identifier cells', () => {
+    // U+200B–U+200F, U+2060–U+2064 and U+FEFF interleaved in a raw id/hash
+    // must not survive to defeat an anchored hash test (`/^[a-f0-9]{64}$/`)
+    // or split a grouping key from the label read off the same cell.
+    const hash = '0123456789abcdef'.repeat(4);
+    const invisibles = [
+      ...Array.from({ length: 5 }, (_, i) => String.fromCodePoint(0x200b + i)),
+      ...Array.from({ length: 5 }, (_, i) => String.fromCodePoint(0x2060 + i)),
+      '﻿',
+    ];
+    for (const ch of invisibles) {
+      const interleaved = hash.split('').join(ch);
+      expect(readIdentifierString({ api_key_id: interleaved }, 'api_key_id')).toBe(hash);
+      expect(readDimensionLabel({ api_key_id: interleaved }, 'api_key_id')).toBe(hash);
+    }
+  });
+
+  it('rejects non-string/non-number cells instead of stringifying them', () => {
+    expect(readString({ model: true }, 'model')).toBeNull();
+    expect(readString({ model: {} }, 'model')).toBeNull();
+    expect(readString({ model: [1, 2] }, 'model')).toBeNull();
+    expect(readString({ model: 42 }, 'model')).toBe('42');
+    expect(readString({ model: Number.NaN }, 'model')).toBeNull();
+  });
+});
+
+describe('readNumber cell types', () => {
+  it('accepts finite numbers and decimal strings only', () => {
+    expect(readNumber({ v: 12.5 }, 'v')).toBe(12.5);
+    expect(readNumber({ v: '1e3' }, 'v')).toBe(1000);
+    expect(readNumber({ v: ' 1.5 ' }, 'v')).toBe(1.5);
+    expect(readNumber({ v: '-.5' }, 'v')).toBe(-0.5);
+  });
+
+  it('returns null for booleans, arrays, objects and non-decimal strings', () => {
+    // `Number(true)` is 1 and `Number([])` is 0: coercion fabricated
+    // measurements out of the wrong JSON types.
+    for (const v of [true, false, [], [12.5], {}, '0x10', 'Infinity', '12abc', '']) {
+      expect(readNumber({ v }, 'v')).toBeNull();
+    }
+    expect(readNumber({ v: Number.POSITIVE_INFINITY }, 'v')).toBeNull();
+  });
+});
+
+describe('findBucketColumn with absent bucket cells', () => {
+  it('skips null/blank date__ columns for the next usable bucket', () => {
+    expect(findBucketColumn({ date__day: null, created_at__day: '2026-09-20T00:00:00.000Z' })).toBe(
+      'created_at__day'
+    );
+    expect(findBucketColumn({ date__hour: null, date__day: '2026-09-20' })).toBe('date__day');
+    expect(findBucketColumn({ date__day: '', date: '2026-09-20' })).toBe('date');
+    expect(findBucketColumn({ date__day: null })).toBeNull();
+  });
+});
+
+describe('parseBucket calendar validation', () => {
+  it('rejects impossible dates instead of rolling them over', () => {
+    expect(parseBucket('2026-02-31')).toBeNull();
+    expect(parseBucket('2026-04-31')).toBeNull();
+    expect(parseBucket('2026-02-29')).toBeNull(); // 2026 is not a leap year
+    expect(parseBucket('2026-02-31T00:00:00.000Z')).toBeNull();
+    expect(parseBucket('2026-13-01')).toBeNull();
+  });
+
+  it('still parses real leap days, bare and timestamped', () => {
+    expect(parseBucket('2024-02-29')?.toISOString()).toBe('2024-02-29T00:00:00.000Z');
+    expect(parseBucket('2024-02-29T12:00:00.000Z')?.toISOString()).toBe('2024-02-29T12:00:00.000Z');
+  });
+
+  it('accepts only string or finite-number cells', () => {
+    expect(parseBucket(true)).toBeNull();
+    expect(parseBucket([2026, 1, 1])).toBeNull();
+    expect(parseBucket({})).toBeNull();
+    expect(parseBucket(1767225600000)?.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+  });
+
+  it('never invents a bucket for impossible-date spend in a series', () => {
+    const range = buildTimeRange('7d', new Date('2026-03-05T12:00:00.000Z'));
+    const series = buildTimeSeries([{ date__day: '2026-02-31', total_usage: 9 }], {
+      valueColumn: 'total_usage',
+      range,
+    });
+    expect(series.total).toBe(0);
+    const control = buildTimeSeries([{ date__day: '2026-03-03', total_usage: 9 }], {
+      valueColumn: 'total_usage',
+      range,
+    });
+    expect(control.total).toBe(9);
   });
 });
 

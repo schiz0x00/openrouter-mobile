@@ -74,6 +74,12 @@ describe('RowGroup', () => {
       themes.dark.elevation.card.shadowRadius,
     ]).toContain(outerStyle.shadowRadius);
     expect(outerStyle.marginTop).toBe(7);
+    // The outer wrapper carries the card radius too: elevation (and the
+    // light-theme shadow) is cast from its bounds, so a square-cornered
+    // wrapper would peek into the inner surface's rounded cut-outs as a
+    // square halo. The radius sits before the caller style above, so this
+    // default holds unless the caller overrides it.
+    expect(outerStyle.borderRadius).toBe(themes.light.radius.md);
     // …while the overflow that would clip that shadow stays on the inner
     // surface, never on the elevation-carrying outer view.
     expect(outerStyle.overflow).not.toBe('hidden');

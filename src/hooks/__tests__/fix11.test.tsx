@@ -74,7 +74,8 @@ const openClients: QueryClient[] = [];
 function makeClient(): QueryClient {
   const client = new QueryClient({
     defaultOptions: {
-      queries: { retry: false, gcTime: 60_000 },
+      // Mirrors `_layout`'s client default so inherited gcTime reads truthfully.
+      queries: { retry: false, gcTime: 30 * 60_000 },
       mutations: { retry: false, gcTime: 60_000 },
     },
   });
@@ -123,7 +124,7 @@ function invalidateCallsWith(client: QueryClient, queryKey: readonly unknown[]) 
 beforeEach(() => {
   jest.clearAllMocks();
   mockUseIsFocused.mockReturnValue(true);
-  useCredentialStore.setState({ epoch: EPOCH_BEFORE });
+  useCredentialStore.setState({ epoch: EPOCH_BEFORE, status: 'connected' });
 });
 
 /* ------------------------------------------------------------ now bucket -- */
@@ -200,8 +201,8 @@ describe('useModel catalog seed', () => {
 
 /* ---------------------------------------------------------------- gcTime -- */
 
-describe('5-minute gcTime on per-model keys', () => {
-  it('useModelEndpoints, useModel and useGeneration do not inherit the 30-minute default', async () => {
+describe('gcTime on per-model keys', () => {
+  it('useModelEndpoints/useModel gcTime covers their 60m staleTime; useGeneration inherits the 30m default over its 10m staleTime', async () => {
     mockedOpenrouter.fetchModelEndpoints.mockResolvedValue([] as never);
     mockedOpenrouter.fetchModel.mockResolvedValue({ id: 'm_1' } as never);
     mockedOpenrouter.fetchGeneration.mockResolvedValue({ id: 'g_1' } as never);
@@ -216,9 +217,12 @@ describe('5-minute gcTime on per-model keys', () => {
         .getQueryCache()
         .getAll()
         .find((q) => JSON.stringify(q.queryKey) === JSON.stringify(key))?.options.gcTime;
-    expect(gcOf(queryKeys.modelEndpoints('m_1'))).toBe(5 * 60_000);
-    expect(gcOf(queryKeys.model('m_1'))).toBe(5 * 60_000);
-    expect(gcOf(queryKeys.generation('g_1', EPOCH_BEFORE))).toBe(5 * 60_000);
+    expect(gcOf(queryKeys.modelEndpoints('m_1'))).toBe(60 * 60_000);
+    expect(gcOf(queryKeys.model('m_1'))).toBe(60 * 60_000);
+    // No override: inherits the client default (30m, mirrored by the
+    // harness above), which outlives the 10m staleTime — unlike the old
+    // 5m override that deleted retained data inside its freshness window.
+    expect(gcOf(queryKeys.generation('g_1', EPOCH_BEFORE))).toBe(30 * 60_000);
   });
 
   it('useModelEndpoints refetches on window focus (small payload, 60m staleTime)', async () => {
@@ -570,7 +574,7 @@ describe('workspace budget mutations', () => {
 });
 
 describe('converged guardrail delete', () => {
-  it('a 404 delete settles as success (onSuccess cleanup runs) and invalidates list+counts', async () => {
+  it('a 404 delete settles as success (onSuccess cleanup runs) and invalidates only the list', async () => {
     mockedOpenrouter.deleteGuardrail.mockRejectedValue(
       new ApiError({ kind: 'not_found', status: 404, message: 'gone' })
     );
@@ -585,9 +589,11 @@ describe('converged guardrail delete', () => {
     expect(
       invalidateCallsWith(client, queryKeys.guardrails('management', EPOCH_BEFORE))
     ).toHaveLength(1);
+    // Counts are folded locally on delete now (no entry left to read), so
+    // the two account-wide walks are not re-fired.
     expect(
       invalidateCallsWith(client, queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE))
-    ).toHaveLength(1);
+    ).toHaveLength(0);
   });
 });
 

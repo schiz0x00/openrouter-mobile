@@ -29,17 +29,19 @@
 
 import * as Clipboard from 'expo-clipboard';
 import { Stack, useLocalSearchParams } from 'expo-router';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   findNodeHandle,
+  PixelRatio,
   Platform,
   Pressable,
   StyleSheet,
   View,
 } from 'react-native';
 
-import { blendedPerMillion, pricePerMillion, vendorOf } from '../(tabs)/models';
+import { isFreeVariant, pricePerMillion, vendorOf } from '../(tabs)/models';
 import {
   announce,
   Button,
@@ -61,16 +63,28 @@ import {
   type TextTone,
 } from '../../components/ui';
 import { VendorLogo } from '../../components/VendorLogo';
-import { useModel, useModelEndpoints, useProviderIcons } from '../../hooks/queries';
+import {
+  queryKeys,
+  settleOrPaused,
+  useModel,
+  useModelEndpoints,
+  useProviderIcons,
+} from '../../hooks/queries';
 import { FreshnessNote } from '../../components/FreshnessNote';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import { modelPageUrl } from '../../lib/api/capabilities';
 import { isSafeIdentifier } from '../../lib/api/openrouter';
-import { openExternal } from '../../lib/external';
-import { useIsOnline } from '../../hooks/useTabWarm';
+import { Icon } from '../../components/ui/Icon';
+import { openExternalOrSay } from '../../lib/external';
+import { useIsOnline, useTabFocused } from '../../hooks/useTabWarm';
 import type { ModelEndpoint, Model, ModelPricingOverride } from '../../lib/api/schemas';
 import type { ProviderIconMap } from '../../lib/catalog/vendorLogos';
-import { expiryState, formatCalendarDay, formatDayLabel } from '../../lib/format/dates';
+import {
+  expiryState,
+  formatCalendarDay,
+  formatDayLabel,
+  formatLastUpdated,
+} from '../../lib/format/dates';
 import {
   compactNumber,
   formatDuration,
@@ -117,9 +131,23 @@ function decodeModelId(value: string): string {
 
 /** A trimmed non-blank string, or `null` — `''`/`'  '` must not pass a `??`. */
 function nonBlank(value: string | null | undefined): string | null {
-  if (value === null || value === undefined) return null;
+  // `typeof` first: a mocked or future source can hand back a non-string
+  // where the schema promises a string, and `.trim()` on it is a crash, not
+  // a blank. Non-strings simply have nothing to say.
+  if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed === '' ? null : trimmed;
+}
+
+/**
+ * A wire string list narrowed to actual strings. The schema promises arrays
+ * of strings, but `join`/spread on a mocked or future shape must degrade to
+ * "nothing stated" rather than crash or print `[object Object]`.
+ */
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : [];
 }
 
 /** A sane `created` instant (epoch seconds), or `null` for garbage ranges. */
@@ -182,6 +210,17 @@ function readPriceField(model: Model, key: string): number | null {
  * two that are not token thresholds, both misreport when the model actually
  * costs what it costs.
  */
+/** The seven weekday names `utc_days` can legitimately carry (lowercase). */
+const WEEKDAY_NAMES = new Set([
+  'monday',
+  'tuesday',
+  'wednesday',
+  'thursday',
+  'friday',
+  'saturday',
+  'sunday',
+]);
+
 function describeOverride(override: ModelPricingOverride): string | null {
   const parts: string[] = [];
   if (override.min_prompt_tokens !== null && override.min_prompt_tokens > 0) {
@@ -200,9 +239,22 @@ function describeOverride(override: ModelPricingOverride): string | null {
       parts.push('During part of the UTC day');
     }
   }
-  if (override.utc_days && override.utc_days.length > 0) {
-    const days = override.utc_days.map((day) => day.charAt(0).toUpperCase() + day.slice(1));
-    parts.push(days.length === 7 ? 'Every day' : `On ${days.join(', ')}`);
+  if (Array.isArray(override.utc_days) && override.utc_days.length > 0) {
+    // Defence-in-depth: the schema now trims/dedupes/drops blanks for
+    // `utc_days`, but a mocked or future source can still hand back dupes,
+    // padded or cased variants, blanks and non-weekdays — seven entries
+    // with a duplicate is not "every day", and eight entries with a blank
+    // is not either. Count distinct valid weekdays first, then decide.
+    const validDays = new Set<string>();
+    for (const day of override.utc_days) {
+      if (typeof day !== 'string') continue;
+      const normalized = day.trim().toLowerCase();
+      if (WEEKDAY_NAMES.has(normalized)) validDays.add(normalized);
+    }
+    if (validDays.size > 0) {
+      const days = [...validDays].map((day) => day.charAt(0).toUpperCase() + day.slice(1));
+      parts.push(validDays.size === 7 ? 'Every day' : `On ${days.join(', ')}`);
+    }
   }
   return parts.length > 0 ? parts.join(', ') : null;
 }
@@ -357,11 +409,32 @@ function benchmarkRows(benchmarks: Record<string, unknown> | null | undefined): 
             : typeof rec.category === 'string'
               ? rec.category
               : null;
+        // An Artificial Analysis array entry is a 0..100 index in the same
+        // scale as its object-shaped siblings — never an ELO. It takes the
+        // group's percent100 scale (and its 0..100 drop, and its
+        // strongest-first ordering) with its own name as the label; only
+        // non-AA array groups are ELOs on their own scale.
+        if (scale === 'percent100' && (n < 0 || n > 100)) continue;
+        const nameKey =
+          typeof rec.name === 'string' && rec.name.trim() !== ''
+            ? rec.name
+            : typeof rec.metric === 'string' && rec.metric.trim() !== ''
+              ? rec.metric
+              : null;
+        const entryName = nameKey
+          ? Object.hasOwn(BENCHMARK_LABELS, nameKey)
+            ? (BENCHMARK_LABELS[nameKey] as string)
+            : humanizeKey(nameKey)
+          : arena;
         rows.push({
-          label: arena ? `${groupLabel} · ${arena} ELO` : `${groupLabel} ELO`,
+          label: isArtificialAnalysis
+            ? (entryName ?? groupLabel)
+            : arena
+              ? `${groupLabel} · ${arena} ELO`
+              : `${groupLabel} ELO`,
           value: n,
           groupLabel,
-          scale: 'other',
+          scale,
         });
       }
       continue;
@@ -536,9 +609,9 @@ function overrideChipLabel(
         conditionLabel =
           o.min_prompt_tokens !== null &&
           o.min_prompt_tokens > 0 &&
-          !o.utc_start &&
-          !o.utc_end &&
-          !(o.utc_days && o.utc_days.length > 0)
+          (o.utc_start === null || o.utc_start === undefined) &&
+          (o.utc_end === null || o.utc_end === undefined) &&
+          !(Array.isArray(o.utc_days) && o.utc_days.length > 0)
             ? `above ${formatTokens(o.min_prompt_tokens)} tokens`
             : 'at certain times';
       }
@@ -588,13 +661,28 @@ function byPrice(a: ProviderRow, b: ProviderRow): number {
 const PROVIDER_CARD_LIMIT = 12;
 
 /**
- * Whether a status string is a live-state claim. Green is reserved for this
- * and the cheapest-price chip — every other tag on the card takes the single
- * neutral treatment, so colour on this row keeps meaning exactly two things.
+ * The chip tone for a wire status. Green is reserved for a live-state claim
+ * (and the cheapest-price chip) — every other tag on the card takes the
+ * single neutral treatment, so colour on this row keeps meaning exactly
+ * two things. Evaluated danger-first, so a negated or
+ * degraded compound can never inherit the reserved healthy green by
+ * substring: "not operational", "not live" and "live (degraded)" all name a
+ * provider that is explicitly *not* healthy. The live test itself is
+ * word-boundary (`\blive\b`), so "alive" stays neutral while a legitimate
+ * compound like "Live (default)" still reads live.
  */
-function isLiveStatus(status: string): boolean {
+function providerStatusTone(status: string): 'success' | 'danger' | 'warning' | 'neutral' {
   const s = status.toLowerCase();
-  return s.includes('live') || s.includes('online') || s.includes('operational');
+  if (
+    /down|outage|offline/.test(s) ||
+    /\bnot\s+(live|online|operational)\b/.test(s) ||
+    /\bnon[-\s]?(live|online|operational)\b/.test(s) ||
+    /\bno longer\s+(live|online|operational)\b/.test(s)
+  )
+    return 'danger';
+  if (/degrad/.test(s)) return 'warning';
+  if (/\blive\b/.test(s) || /\bonline\b/.test(s) || /\boperational\b/.test(s)) return 'success';
+  return 'neutral';
 }
 
 /** Sentence-case a wire status (`live` -> `Live`) to match its sibling chips. */
@@ -633,25 +721,55 @@ export default function ModelDetailScreen() {
   const modelQuery = useModel(modelId || null);
   const endpointsQuery = useModelEndpoints(modelId || null);
   const online = useIsOnline();
+  const focused = useTabFocused();
+  // Offline-safe pull-to-refresh (the house latch): TanStack pauses an
+  // offline refetch (`isFetching` false, promise unsettled until reconnect),
+  // so `isRefetching` alone reads false and the gesture dismisses instantly
+  // with no feedback. The latch stays up until `settleOrPaused` reports the
+  // refetches settled *or paused*; the provider-icons query is invalidated
+  // alongside (#16) so a transient icons failure is re-asked on pull.
+  const queryClient = useQueryClient();
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const refreshInFlightRef = useRef(false);
+  const handleRefresh = useCallback(async () => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    setManualRefreshing(true);
+    try {
+      await settleOrPaused(queryClient, [
+        modelQuery.refetch(),
+        endpointsQuery.refetch(),
+        queryClient.invalidateQueries({ queryKey: queryKeys.providerIcons() }),
+      ]);
+    } finally {
+      refreshInFlightRef.current = false;
+      setManualRefreshing(false);
+    }
+  }, [queryClient, modelQuery, endpointsQuery]);
   const model = modelQuery.data;
   // One icons-map build hoisted here and handed to every logo on the screen,
-  // rather than each ProviderCard subscribing to the query itself.
-  const providerIcons = useProviderIcons();
+  // rather than each ProviderCard subscribing to the query itself. Gated on
+  // the model record having arrived, mirroring the Models tab's warm gate:
+  // at a cold mount nothing above the fold needs the live map (the header
+  // logo resolves through the static author table with the empty map), and
+  // firing the all-providers read in parallel with the model+endpoints
+  // reads during the push transition was a third request on a slow radio
+  // for a below-the-fold decoration.
+  const providerIcons = useProviderIcons(modelQuery.data !== undefined);
   // Incremental reveal: each press mounts at most one more page of cards, so
-  // a 60-endpoint model never commits 800+ views in a single tap.
+  // a 60-endpoint model never commits 800+ views in a single tap. The next
+  // frame is scheduled from the effect body with a pure updater — never as
+  // a side effect inside `setRevealedCount`, which StrictMode/concurrent
+  // rendering may invoke twice, orphaning loops the single cleanup handle
+  // cannot cancel.
   const [revealedCount, setRevealedCount] = useState(PROVIDER_CARD_LIMIT);
   const [revealTarget, setRevealTarget] = useState(PROVIDER_CARD_LIMIT);
   React.useEffect(() => {
     if (revealedCount >= revealTarget) return;
     let raf = 0;
-    const step = () => {
-      setRevealedCount((c) => {
-        if (c >= revealTarget) return c;
-        raf = requestAnimationFrame(step);
-        return Math.min(revealTarget, c + 4);
-      });
-    };
-    raf = requestAnimationFrame(step);
+    raf = requestAnimationFrame(() => {
+      setRevealedCount((c) => Math.min(revealTarget, c + 4));
+    });
     return () => cancelAnimationFrame(raf);
   }, [revealTarget, revealedCount]);
   const [prevModelId, setPrevModelId] = useState(modelId);
@@ -668,21 +786,39 @@ export default function ModelDetailScreen() {
   const visibleProviders = providers.slice(0, Math.min(revealedCount, 36));
   const hiddenProviderCount = providers.length - visibleProviders.length;
 
-  // Reveal focus (house idiom, keys/connect): iOS moves accessibility focus
-  // to the first newly revealed card head (or, on collapse, the last card
-  // left standing); other platforms announce instead — never both.
-  const pendingFocusRankRef = useRef<number | null>(null);
+  // Reveal focus (house idiom, keys/connect): iOS moves accessibility
+  // focus to the first newly revealed card head as soon as that rank mounts
+  // (or, on collapse, the last card left standing). Other platforms move
+  // focus to the same head once the reveal settles at its target — the
+  // deferred focus is what keeps the 36-cap Button→link swap from
+  // unmounting the focused button out from under the reader. A rank the
+  // settled list never reaches is cleared rather than left armed to fire
+  // on some later, unrelated length change.
+  // The pending rank is stamped with the model it was set for: a rank set
+  // under model A must never fire on model B's list after an in-place
+  // navigation, so the effect drops (and clears) a foreign stamp.
+  const pendingFocusRankRef = useRef<{ rank: number; modelId: string } | null>(null);
   const providerHeadRefs = useRef(new Map<number, View | null>());
   useEffect(() => {
-    const rank = pendingFocusRankRef.current;
-    if (rank === null || Platform.OS !== 'ios') return;
-    if (visibleProviders.length <= rank) return;
-    const node = providerHeadRefs.current.get(rank);
-    if (!node) return;
-    pendingFocusRankRef.current = null;
-    const handle = findNodeHandle(node);
-    if (handle != null) AccessibilityInfo.setAccessibilityFocus(handle as never);
-  }, [visibleProviders.length]);
+    const pending = pendingFocusRankRef.current;
+    if (pending === null) return;
+    if (pending.modelId !== modelId) {
+      pendingFocusRankRef.current = null;
+      return;
+    }
+    const rank = pending.rank;
+    const settled = revealedCount >= revealTarget;
+    if (visibleProviders.length > rank && (Platform.OS === 'ios' || settled)) {
+      const node = providerHeadRefs.current.get(rank);
+      if (node) {
+        pendingFocusRankRef.current = null;
+        const handle = findNodeHandle(node);
+        if (handle != null) AccessibilityInfo.setAccessibilityFocus(handle as never);
+        return;
+      }
+    }
+    if (settled) pendingFocusRankRef.current = null;
+  }, [visibleProviders.length, revealedCount, revealTarget, modelId]);
 
   const benchmarkData = useMemo(() => benchmarkRows(model?.benchmarks), [model?.benchmarks]);
   const benchmarks = benchmarkData.slice(0, BENCHMARK_LIMIT);
@@ -725,7 +861,11 @@ export default function ModelDetailScreen() {
     );
   }
 
-  const detailTitle = model ? (model.name ?? vendorOf(modelId)) : vendorOf(modelId) || modelId;
+  // `typeof` before `.trim()`: a non-string `name` from a mocked or future
+  // source must fall back, never crash the title — the same guard
+  // `modelDisplayName` needs at its own `.trim()` call site.
+  const safeModelName = typeof model?.name === 'string' ? model.name.trim() : '';
+  const detailTitle = safeModelName !== '' ? safeModelName : vendorOf(modelId) || modelId;
   const detailHeader = <Stack.Screen options={{ title: detailTitle }} />;
   if (!model && modelQuery.isPending) {
     return (
@@ -766,11 +906,33 @@ export default function ModelDetailScreen() {
     );
   }
 
+  // A settled 404 outranks retained data (catalog-seeded or a previously
+  // successful fetch): the model was removed upstream, and rendering its
+  // stale pricing forever behind a generic "Couldn't refresh" would present
+  // a retired model as merely-fresh. `isPending` excludes the
+  // placeholder-seeded first frame, where no fetch has settled yet.
+  if (
+    modelQuery.isError &&
+    !modelQuery.isPending &&
+    modelQuery.error &&
+    toApiError(modelQuery.error).kind === 'not_found'
+  ) {
+    return (
+      <Screen testID="model-detail-screen">
+        <Stack.Screen options={{ title: vendorOf(modelId) || modelId }} />
+        <EmptyState
+          title="This model is not in the catalog"
+          body={`OpenRouter has no public entry for “${modelId}”. The id may have changed, or the variant may have been retired.`}
+        />
+      </Screen>
+    );
+  }
+
   const vendor = vendorOf(model.id);
-  const inputModalities = model.architecture?.input_modalities ?? [];
-  const outputModalities = model.architecture?.output_modalities ?? [];
-  const parameters = model.supported_parameters ?? [];
-  const efforts = model.reasoning?.supported_efforts ?? [];
+  const inputModalities = stringList(model.architecture?.input_modalities);
+  const outputModalities = stringList(model.architecture?.output_modalities);
+  const parameters = stringList(model.supported_parameters);
+  const efforts = stringList(model.reasoning?.supported_efforts);
   const supportedChips = [
     ...new Set([...parameters, ...efforts.map((effort) => `reasoning:${effort}`)]),
   ];
@@ -796,12 +958,17 @@ export default function ModelDetailScreen() {
   // The old filter (`min_prompt_tokens > 0`) silently dropped every clock-
   // and day-window entry, which is how an off-peak or weekend rate became
   // invisible: the card said the base rate applied always, when it does not.
-  const overrides = (model.pricing?.overrides ?? []).filter((o) => describeOverride(o) !== null);
+  // A priced override with no expressible condition (an unconditional entry,
+  // or `min_prompt_tokens: 0`) applies to *every* request — dropping it here
+  // would show only the base rates for a model that reprices all of them.
+  // Only an entry with no priced side is dropped.
+  const overrides = (Array.isArray(model.pricing?.overrides) ? model.pricing.overrides : []).filter(
+    (o) => safePricePerMillion(o.prompt) !== null || safePricePerMillion(o.completion) !== null
+  );
   const overrideRows = overrides.flatMap((o) => {
-    const label = describeOverride(o);
-    if (label === null) return [];
-    const inPrice = pricePerMillion(o.prompt);
-    const outPrice = pricePerMillion(o.completion);
+    const label = describeOverride(o) ?? 'All requests';
+    const inPrice = safePricePerMillion(o.prompt);
+    const outPrice = safePricePerMillion(o.completion);
     if (inPrice === null && outPrice === null) return [];
     return [
       {
@@ -835,18 +1002,34 @@ export default function ModelDetailScreen() {
         o.min_prompt_tokens === lowestThreshold &&
         (o.utc_start === null || o.utc_start === undefined) &&
         (o.utc_end === null || o.utc_end === undefined) &&
-        (!o.utc_days || o.utc_days.length === 0)
+        (!Array.isArray(o.utc_days) || o.utc_days.length === 0)
     );
-  const prompt = pricePerMillion(model.pricing?.prompt);
-  const completion = pricePerMillion(model.pricing?.completion);
-  const blended = blendedPerMillion(model);
+  // `safePricePerMillion`, not raw `pricePerMillion`: a `-1` "not priced"
+  // sentinel (or any negative) bypassing the schema must read as unavailable,
+  // never as −$1,000,000. Blended is derived from the two safe sides — both
+  // present or neither — exactly as `toProviderRow` derives it.
+  const prompt = safePricePerMillion(model.pricing?.prompt);
+  const completion = safePricePerMillion(model.pricing?.completion);
+  const blended =
+    prompt !== null && completion !== null && Number.isFinite(prompt + completion)
+      ? prompt + completion
+      : null;
+  // Large-type scaling for the stat cells (the `Segmented` /
+  // `priceColumnWidthForFontScale` precedent): the flat 88dp `flexBasis`
+  // does not scale, so title2 values (`Not priced`, `$15.00`) overflow it
+  // at 1.3x–2x Dynamic Type — the basis grows with the font scale instead.
+  const fontScale = PixelRatio.getFontScale();
+  const statCellStyle = [
+    styles.statCell,
+    fontScale >= 1.3 ? { flexBasis: Math.ceil(88 * fontScale) } : null,
+  ];
 
   // One caption string, assembled here so the conditional sentences cannot
   // drift apart in JSX: the threshold sentence only when a token-threshold
   // override makes it true, and the web-search sentence only for the models
   // that actually carry a web_search price (most do not).
   const hasThresholdPrice = thresholdOverrides.some(
-    (o) => pricePerMillion(o.prompt) !== null || pricePerMillion(o.completion) !== null
+    (o) => safePricePerMillion(o.prompt) !== null || safePricePerMillion(o.completion) !== null
   );
   // Direction is only asserted after comparing the effective override price
   // (missing side inherits base) with the base blended price — a cheaper
@@ -884,7 +1067,7 @@ export default function ModelDetailScreen() {
       : 'List rates, before provider routing. '
   }${
     hasWebSearchPrice ? 'Web search is a flat fee per call. ' : ''
-  }The figures OpenRouter actually bills may differ — a listed rate is a list price, and your account rate is what is charged.`;
+  }The figures OpenRouter actually bills may differ — a listed rate is a list price, and the rate charged depends on the account and routing in effect.`;
 
   // Surcharges and conditional rates, demoted below the Input/Output/Blended
   // stat row that carries the comparison a reader came for.
@@ -960,7 +1143,10 @@ export default function ModelDetailScreen() {
       : []),
   ];
 
-  const description = model.description?.trim() ? model.description.trim() : null;
+  const description =
+    typeof model.description === 'string' && model.description.trim() !== ''
+      ? model.description.trim()
+      : null;
   // AA rows shed their prefix, so when every row is AA the header carries the
   // name instead; a mixed set keeps the plain heading and per-row attribution.
   const benchmarksTitle =
@@ -969,22 +1155,38 @@ export default function ModelDetailScreen() {
       ? 'Artificial Analysis benchmarks'
       : 'Benchmarks';
 
-  const vendorMeta = [
-    vendor,
-    model.canonical_slug && model.canonical_slug !== model.id
-      ? `canonical: ${model.canonical_slug}`
-      : null,
-  ]
-    .filter((part): part is string => part !== null)
-    .join(' · ');
+  // The canonical (“base”) slug is the upstream model this variant derives
+  // from. It is labelled as such — never the unexplained word “canonical” —
+  // and, like the routing id above it, it is copyable rather than a
+  // one-line truncation the reader cannot recover. An unsafe slug (the
+  // schema admits any string) is shown selectable instead of copied.
+  const baseSlug =
+    model.canonical_slug && model.canonical_slug !== model.id ? model.canonical_slug : null;
+  const pageUrl = modelPageUrl(model.id);
+  const openModelPage = () => {
+    if (pageUrl) void openExternalOrSay(pageUrl, announce, 'openrouter.ai');
+  };
+  // A settled endpoints 404 (see the providers section): the server
+  // answered with an error, not an empty list, whatever data an earlier
+  // fetch retained.
+  const endpointsNotFound =
+    endpointsQuery.isError &&
+    !endpointsQuery.isPending &&
+    !!endpointsQuery.error &&
+    toApiError(endpointsQuery.error).kind === 'not_found';
 
   return (
     <Screen
       testID="model-detail-screen"
-      onRefresh={() => void Promise.all([modelQuery.refetch(), endpointsQuery.refetch()])}
-      refreshing={modelQuery.isRefetching || endpointsQuery.isRefetching}
+      onRefresh={handleRefresh}
+      refreshing={manualRefreshing || modelQuery.isRefetching || endpointsQuery.isRefetching}
+      refreshTitle={
+        Math.max(modelQuery.dataUpdatedAt, endpointsQuery.dataUpdatedAt) > 0
+          ? formatLastUpdated(Math.max(modelQuery.dataUpdatedAt, endpointsQuery.dataUpdatedAt))
+          : undefined
+      }
     >
-      <Stack.Screen options={{ title: model.name ?? vendor }} />
+      <Stack.Screen options={{ title: safeModelName !== '' ? safeModelName : vendor }} />
 
       {/* ------------------------------------------------------- header -- */}
       {/*
@@ -996,12 +1198,46 @@ export default function ModelDetailScreen() {
        */}
       <View style={styles.header}>
         <View style={[styles.headerRow, { gap: theme.spacing.md }]}>
-          <VendorLogo vendor={vendor} size={36} icons={providerIcons} />
+          <VendorLogo
+            vendor={vendor}
+            size={36}
+            icons={providerIcons}
+            focused={focused}
+            online={online}
+          />
           <View style={styles.headerText}>
-            <CopyableText value={model.id} accessibilityLabel={`Copy model ID ${model.id}`} />
-            <Text variant="caption" tone="tertiary" numberOfLines={1}>
-              {vendorMeta}
+            {/* Keyed by the returned id, and copying only a safe identifier:
+                the validated requested id when the server's string fails
+                `isSafeIdentifier`, so an in-place A→B navigation can never
+                announce “Copied” for B under A's write — or copy an
+                unvalidated string verbatim. */}
+            <CopyableText
+              key={model.id}
+              value={isSafeIdentifier(model.id) ? model.id : modelId}
+              accessibilityLabel={`Copy model ID ${isSafeIdentifier(model.id) ? model.id : modelId}`}
+            />
+            <Text variant="caption" tone="tertiary" numberOfLines={2}>
+              {vendor}
             </Text>
+            {baseSlug ? (
+              <View style={styles.baseSlugRow}>
+                <Text variant="caption" tone="tertiary">
+                  {'Base model: '}
+                </Text>
+                {isSafeIdentifier(baseSlug) ? (
+                  <CopyableText
+                    value={baseSlug}
+                    tone="tertiary"
+                    numberOfLines={2}
+                    accessibilityLabel={`Copy base model ID ${baseSlug}`}
+                  />
+                ) : (
+                  <Text variant="caption" tone="tertiary" selectable numberOfLines={2}>
+                    {baseSlug}
+                  </Text>
+                )}
+              </View>
+            ) : null}
           </View>
         </View>
         <View style={styles.chipRow}>
@@ -1012,7 +1248,7 @@ export default function ModelDetailScreen() {
                   ? 'Free per token'
                   : 'Free'
               }
-              tone="neutral"
+              tone="success"
             />
           ) : null}
           {/*
@@ -1046,7 +1282,8 @@ export default function ModelDetailScreen() {
           ) : null}
           <FreshnessNote
             timestamp={modelQuery.dataUpdatedAt || null}
-            suffix=""
+            suffix=" · model"
+            style={{ alignSelf: 'flex-start' }}
             error={
               modelQuery.data !== undefined && modelQuery.isError
                 ? toApiError(modelQuery.error)
@@ -1067,12 +1304,24 @@ export default function ModelDetailScreen() {
 
       {/* ----------------------------------------------------- pricing -- */}
       <Section gap={theme.spacing.sm}>
-        <SectionHeader title={`Pricing — per 1M tokens${blended === 0 ? ' (free variant)' : ''}`} />
+        <SectionHeader
+          title={`Pricing — per 1M tokens${isFreeVariant(model.id) ? ' (free variant)' : ''}`}
+        />
         <Surface level="base" padding={theme.spacing.lg}>
           {blended === 0 ? (
             // Genuinely zero-priced (every side exactly 0): one "Free" stat
             // instead of three identical $0 figures that say nothing.
-            <Stat label="Price" value="Free" detail="No charge per token on this variant" tabular />
+            <Stat
+              label="Price"
+              value="Free"
+              tone="success"
+              detail={
+                isFreeVariant(model.id)
+                  ? 'No charge per token on this variant'
+                  : 'No charge per token'
+              }
+              tabular
+            />
           ) : (
             <View style={[styles.statRow, { gap: theme.spacing.md }]}>
               <Stat
@@ -1081,7 +1330,7 @@ export default function ModelDetailScreen() {
                 tone={prompt === null ? 'tertiary' : 'primary'}
                 tabular
                 reserveDeltaSlot
-                style={styles.statCell}
+                style={statCellStyle}
               />
               <Stat
                 label="Output"
@@ -1089,7 +1338,7 @@ export default function ModelDetailScreen() {
                 tone={completion === null ? 'tertiary' : 'primary'}
                 tabular
                 reserveDeltaSlot
-                style={styles.statCell}
+                style={statCellStyle}
               />
               <Stat
                 label="Blended"
@@ -1097,7 +1346,7 @@ export default function ModelDetailScreen() {
                 tone={blended === null ? 'tertiary' : 'primary'}
                 detail="1M in + 1M out"
                 tabular
-                style={styles.statCell}
+                style={statCellStyle}
               />
             </View>
           )}
@@ -1123,10 +1372,30 @@ export default function ModelDetailScreen() {
         <Section gap={theme.spacing.sm}>
           <SectionHeader title="Supported parameters" />
           <Surface level="base" padding={theme.spacing.lg}>
-            <View style={styles.chipWrap}>
-              {supportedChips.slice(0, 24).map((parameter) => (
-                <Chip key={parameter} label={parameter} tone="neutral" />
-              ))}
+            {/*
+             * One accessibility stop for the whole chip set (the
+             * ProviderCard chipWrap pattern): the outer view carries the
+             * spoken list; the inner row — visually identical — is hidden
+             * from AT so a screen reader hears the parameters once, not
+             * once per chip. The `+N more` row below keeps its own stop.
+             */}
+            <View
+              accessible
+              accessibilityLabel={`Supported parameters: ${supportedChips.slice(0, 24).join(', ')}${supportedChips.length > 24 ? `, and ${supportedChips.length - 24} more` : ''}`}
+              style={styles.chipWrap}
+            >
+              <View
+                style={styles.chipWrap}
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                {...(Platform.OS === 'web'
+                  ? ({ 'aria-hidden': true } as Record<string, unknown>)
+                  : null)}
+              >
+                {supportedChips.slice(0, 24).map((parameter) => (
+                  <Chip key={parameter} label={parameter} tone="neutral" />
+                ))}
+              </View>
             </View>
             {supportedChips.length > 24 ? (
               <View
@@ -1140,14 +1409,14 @@ export default function ModelDetailScreen() {
                 <Text variant="caption" tone="tertiary">
                   {`+${supportedChips.length - 24} more — see the full list on openrouter.ai. `}
                 </Text>
-                <InlineLink
-                  role="link"
-                  label="View this model on openrouter.ai"
-                  onPress={() => {
-                    const pageUrl = modelPageUrl(model.id);
-                    if (pageUrl) void openExternal(pageUrl);
-                  }}
-                />
+                {pageUrl ? (
+                  <InlineLink
+                    role="link"
+                    label="View this model on openrouter.ai"
+                    accessibilityHint="Opens openrouter.ai in browser"
+                    onPress={openModelPage}
+                  />
+                ) : null}
               </View>
             ) : null}
           </Surface>
@@ -1160,8 +1429,8 @@ export default function ModelDetailScreen() {
         <Text variant="caption" tone="tertiary">
           Sorted cheapest first by published list price, endpoints without a complete price last.
           OpenRouter chooses the provider when a request runs, weighted among providers in good
-          standing and subject to your routing settings — the provider and price reached can differ
-          from this public list.
+          standing and subject to routing settings — the provider and price reached can differ from
+          this public list.
         </Text>
         {isOfflinePending(endpointsQuery.isPending, endpointsQuery.fetchStatus, online) ? (
           <ErrorState
@@ -1172,33 +1441,46 @@ export default function ModelDetailScreen() {
           />
         ) : endpointsQuery.isPending ? (
           <SkeletonList rows={3} />
-        ) : endpointsQuery.isError &&
-          endpointsQuery.error &&
-          endpointsQuery.data === undefined &&
-          toApiError(endpointsQuery.error).kind !== 'not_found' ? (
+        ) : endpointsNotFound || providers.length === 0 ? (
+          // A settled 404 and a genuinely empty list are different answers
+          // and say so: on a 404 the server returned an error, not an empty
+          // list, and retained rows from an earlier fetch must not mask it.
+          // Either way the reader can re-ask in place — Try again, or
+          // pull-to-refresh / the web Refresh, which re-reads endpoints.
+          <Surface level="base" padding={theme.spacing.lg}>
+            <Text variant="bodyStrong">No providers published</Text>
+            <Text variant="callout" tone="secondary" style={styles.paragraphTop}>
+              {endpointsNotFound
+                ? "OpenRouter could not find this model's endpoint list — it may have been retired — so the app cannot compare providers here."
+                : 'OpenRouter returned no endpoint list for this model, so the app cannot compare providers.'}{' '}
+              The live provider list and its pricing are on the model page at openrouter.ai. Pull to
+              refresh to ask again.
+            </Text>
+            <View style={styles.providerSurfaceActions}>
+              <Button
+                variant="secondary"
+                size="sm"
+                label="Try again"
+                onPress={() => void endpointsQuery.refetch()}
+                accessibilityHint="Asks OpenRouter for this model's providers again"
+              />
+              {pageUrl ? (
+                <InlineLink
+                  role="link"
+                  label="View this model on openrouter.ai"
+                  accessibilityHint="Opens openrouter.ai in browser"
+                  onPress={openModelPage}
+                />
+              ) : null}
+            </View>
+          </Surface>
+        ) : endpointsQuery.isError && endpointsQuery.error && endpointsQuery.data === undefined ? (
           <ErrorState
             compact
             error={toApiError(endpointsQuery.error)}
             onRetry={() => void endpointsQuery.refetch()}
             busy={endpointsQuery.isFetching || endpointsQuery.fetchStatus === 'paused'}
           />
-        ) : providers.length === 0 ? (
-          <Surface level="base" padding={theme.spacing.lg}>
-            <Text variant="bodyStrong">No providers published</Text>
-            <Text variant="callout" tone="secondary" style={styles.paragraphTop}>
-              OpenRouter returned no endpoint list for this model, so the app cannot compare
-              providers. The live provider list and its pricing is on the model page at
-              openrouter.ai.
-            </Text>
-            <InlineLink
-              role="link"
-              label="View this model on openrouter.ai"
-              onPress={() => {
-                const pageUrl = modelPageUrl(model.id);
-                if (pageUrl) void openExternal(pageUrl);
-              }}
-            />
-          </Surface>
         ) : (
           <>
             {endpointsQuery.isError ? (
@@ -1209,14 +1491,13 @@ export default function ModelDetailScreen() {
               />
             ) : null}
             {endpointsQuery.data !== undefined ? (
+              // No `error` here while the PartialNotice above is showing:
+              // both would say “Couldn't refresh” and announce it twice.
+              // The line stays a neutral age read; an offline device still
+              // surfaces through FreshnessNote's own offline branch.
               <FreshnessNote
                 timestamp={endpointsQuery.dataUpdatedAt || null}
-                suffix=""
-                error={
-                  endpointsQuery.isError && endpointsQuery.error
-                    ? toApiError(endpointsQuery.error)
-                    : null
-                }
+                suffix=" · providers"
               />
             ) : null}
             <View style={styles.providerList}>
@@ -1228,6 +1509,8 @@ export default function ModelDetailScreen() {
                   priceLabel={cheapestPriceLabel(providers, index)}
                   modelContext={model.context_length}
                   icons={providerIcons}
+                  focused={focused}
+                  online={online}
                   headRef={(node) => {
                     if (node) providerHeadRefs.current.set(index, node);
                     else providerHeadRefs.current.delete(index);
@@ -1243,8 +1526,11 @@ export default function ModelDetailScreen() {
                   const next = Math.min(36, revealTarget + PROVIDER_CARD_LIMIT, providers.length);
                   const firstNewRank = Math.min(revealTarget, providers.length);
                   setRevealTarget(next);
-                  if (Platform.OS === 'ios') pendingFocusRankRef.current = firstNewRank;
-                  else announce(`Showing ${next} of ${providers.length} providers`);
+                  // Every platform now defers focus to the first new head:
+                  // iOS the moment it mounts, the rest when the reveal
+                  // settles — which also lands focus safely before the
+                  // 36-cap swaps this button for the external link.
+                  pendingFocusRankRef.current = { rank: firstNewRank, modelId };
                 }}
                 accessibilityHint="Shows the next providers by price"
               />
@@ -1252,10 +1538,8 @@ export default function ModelDetailScreen() {
               <InlineLink
                 role="link"
                 label="Show all providers on openrouter.ai"
-                onPress={() => {
-                  const pageUrl = modelPageUrl(model.id);
-                  if (pageUrl) void openExternal(pageUrl);
-                }}
+                accessibilityHint="Opens openrouter.ai in browser"
+                onPress={openModelPage}
               />
             ) : providers.length > PROVIDER_CARD_LIMIT ? (
               <Button
@@ -1264,7 +1548,8 @@ export default function ModelDetailScreen() {
                 onPress={() => {
                   setRevealTarget(PROVIDER_CARD_LIMIT);
                   setRevealedCount(PROVIDER_CARD_LIMIT);
-                  if (Platform.OS === 'ios') pendingFocusRankRef.current = PROVIDER_CARD_LIMIT - 1;
+                  if (Platform.OS === 'ios')
+                    pendingFocusRankRef.current = { rank: PROVIDER_CARD_LIMIT - 1, modelId };
                   else announce(`Showing ${PROVIDER_CARD_LIMIT} of ${providers.length} providers`);
                 }}
                 accessibilityHint="Collapses back to the first providers by price"
@@ -1285,14 +1570,14 @@ export default function ModelDetailScreen() {
                 {benchmarkOverflow} further result{benchmarkOverflow === 1 ? '' : 's'} not shown.
                 The full set is on the model page at openrouter.ai.
               </Text>
-              <InlineLink
-                role="link"
-                label="View this model on openrouter.ai"
-                onPress={() => {
-                  const pageUrl = modelPageUrl(model.id);
-                  if (pageUrl) void openExternal(pageUrl);
-                }}
-              />
+              {pageUrl ? (
+                <InlineLink
+                  role="link"
+                  label="View this model on openrouter.ai"
+                  accessibilityHint="Opens openrouter.ai in browser"
+                  onPress={openModelPage}
+                />
+              ) : null}
             </View>
           ) : null}
         </Section>
@@ -1329,25 +1614,45 @@ function CopyableText({
   const theme = useTheme();
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
+  // Completion guards: a write resolving after unmount, after `value`
+  // changed under a persisting instance, or after a newer press must not
+  // announce, haptic, or swap text for a copy that is no longer this one.
+  const mountedRef = useRef(true);
+  const valueRef = useRef(value);
+  const copyGenerationRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    valueRef.current = value;
+  }, [value]);
   useEffect(
     () => () => {
+      mountedRef.current = false;
       if (timer.current) clearTimeout(timer.current);
     },
     []
   );
 
   const copy = () => {
-    void Clipboard.setStringAsync(value)
+    const captured = value;
+    const generation = ++copyGenerationRef.current;
+    const stillCurrent = () =>
+      mountedRef.current &&
+      valueRef.current === captured &&
+      copyGenerationRef.current === generation;
+    void Clipboard.setStringAsync(captured)
       .then((written) => {
+        if (!stillCurrent()) return;
         if (written === false) throw new Error('the clipboard refused the write');
         announce('Copied to clipboard');
         void haptics.selection();
         setCopied(true);
         if (timer.current) clearTimeout(timer.current);
-        timer.current = setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
+        timer.current = setTimeout(() => {
+          if (stillCurrent()) setCopied(false);
+        }, COPIED_FEEDBACK_MS);
       })
       .catch(() => {
+        if (!stillCurrent()) return;
         announce('Copy failed — the clipboard refused the copy');
         setCopied(false);
       });
@@ -1359,18 +1664,40 @@ function CopyableText({
       accessibilityRole="button"
       accessibilityLabel={copied ? `${accessibilityLabel}. Copied` : accessibilityLabel}
       accessibilityHint="Copies this identifier"
-      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
+      // The house 44pt pattern (FreshnessNote/InlineLink): the box is
+      // reserved only on web, where hitSlop cannot grow the DOM hit area;
+      // on native the slop reaches 44 without inflating the header row or
+      // every tagged provider card by a full 44pt box.
+      hitSlop={Platform.OS === 'web' ? 0 : { top: 13, bottom: 13 }}
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
         styles.copyable,
-        { minHeight: theme.spacing.xxl + theme.spacing.xl, justifyContent: 'center' },
-        pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+        { gap: theme.spacing.xs, borderRadius: theme.radius.sm },
+        Platform.OS === 'web' ? { minHeight: 44, justifyContent: 'center' as const } : null,
+        pressed || hovered
+          ? { backgroundColor: theme.colors.surfacePressed, borderRadius: theme.radius.sm }
+          : null,
         focused
-          ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
+          ? {
+              outlineColor: theme.colors.accent,
+              outlineWidth: 2,
+              outlineStyle: 'solid' as const,
+              borderRadius: theme.radius.sm,
+            }
           : null,
       ]}
     >
-      <Text variant="mono" tone={tone} numberOfLines={numberOfLines}>
+      <Text variant="mono" tone={tone} numberOfLines={numberOfLines} style={styles.copyableText}>
         {copied ? 'Copied' : value}
       </Text>
+      <Icon name="copy" size={14} tone="tertiary" />
     </Pressable>
   );
 }
@@ -1503,6 +1830,8 @@ function ProviderCard({
   priceLabel,
   modelContext,
   icons,
+  focused,
+  online,
   headRef,
 }: {
   provider: ProviderRow;
@@ -1511,6 +1840,9 @@ function ProviderCard({
   priceLabel: string | null;
   modelContext: number | null;
   icons: ProviderIconMap;
+  /** Hoisted screen-root signals, forwarded so the logo never subscribes. */
+  focused: boolean;
+  online: boolean;
   headRef?: React.Ref<View>;
 }) {
   const theme = useTheme();
@@ -1567,6 +1899,17 @@ function ProviderCard({
               ? null
               : `throughput ${formatRate(provider.throughput, 'tok/s')}`,
             provider.quantization,
+            // The chip facts the sighted card shows, spoken here so the head
+            // stop carries the whole routing decision — status, output
+            // limit, caching, tool choice and any conditional-rate override
+            // — instead of stranding them as loose stops after Copy tag.
+            provider.status ? sentenceCaseStatus(provider.status) : null,
+            provider.maxCompletionTokens === null
+              ? null
+              : `limited to ${formatTokens(provider.maxCompletionTokens)} output tokens`,
+            provider.implicitCaching ? 'implicit caching' : null,
+            provider.toolChoice === true ? 'tool choice' : null,
+            provider.overrideLabel ?? (provider.hasOverride ? 'conditional pricing' : null),
             provider.uptime === null
               ? 'uptime not reported'
               : `uptime ${formatPercentValue(provider.uptime * 100)} over ${provider.uptimeWindow === '30m' ? 'the last 30 minutes' : 'the last day'}`,
@@ -1578,7 +1921,14 @@ function ProviderCard({
             .join(', ')}
         >
           <View style={styles.providerHead}>
-            <VendorLogo vendor={provider.name} kind="provider" size={32} icons={icons} />
+            <VendorLogo
+              vendor={provider.name}
+              kind="provider"
+              size={32}
+              icons={icons}
+              focused={focused}
+              online={online}
+            />
             <View style={styles.providerTitle}>
               <Text variant="bodyStrong" numberOfLines={2}>
                 {provider.name}
@@ -1649,8 +1999,16 @@ function ProviderCard({
          * throughout. Green is reserved for the two states it means
          * something on — the cheapest price and a live endpoint — so the
          * row never mixes four colours in one line again.
+         *
+         * Visual only: every fact here is already in the spoken head
+         * summary above, so AT stops at the head and Copy tag.
          */}
-        <View style={styles.chipWrap}>
+        <View
+          style={styles.chipWrap}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
+        >
           {priceLabel ? <Chip label={priceLabel} tone="success" /> : null}
           {truncated && provider.contextLength !== null ? (
             <Chip
@@ -1677,20 +2035,21 @@ function ProviderCard({
           {provider.status ? (
             <Chip
               label={sentenceCaseStatus(provider.status)}
-              tone={
-                isLiveStatus(provider.status)
-                  ? 'success'
-                  : /down|outage|offline/i.test(provider.status)
-                    ? 'danger'
-                    : /degrad/i.test(provider.status)
-                      ? 'warning'
-                      : 'neutral'
-              }
+              tone={providerStatusTone(provider.status)}
             />
           ) : null}
         </View>
 
-        <Text variant="caption" tone="tertiary" tabular>
+        {/* Visual duplicate of the head's in/out figures — hidden from AT
+            with the chips so the card is two stops, not nine. */}
+        <Text
+          variant="caption"
+          tone="tertiary"
+          tabular
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
+        >
           {provider.blended === null
             ? provider.input === null && provider.output === null
               ? 'This endpoint publishes no per-token price.'
@@ -1707,7 +2066,21 @@ const styles = StyleSheet.create({
   header: { gap: Spacing.md },
   headerRow: { flexDirection: 'row', alignItems: 'flex-start' },
   headerText: { flex: 1, minWidth: 0, gap: Spacing.xxs },
-  copyable: { alignSelf: 'flex-start', maxWidth: '100%' },
+  copyable: {
+    alignSelf: 'flex-start',
+    maxWidth: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  copyableText: { flexShrink: 1 },
+  baseSlugRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' },
+  providerSurfaceActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: Spacing.md,
+    marginTop: Spacing.md,
+  },
   chipRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: Spacing.sm },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.xs + Spacing.xxs },
   statRow: { flexDirection: 'row', flexWrap: 'wrap' },

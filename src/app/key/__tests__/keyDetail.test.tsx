@@ -29,7 +29,7 @@
 import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
-import { AccessibilityInfo, Linking, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Linking, Platform, StyleSheet } from 'react-native';
 
 const mockUseIsFocused = jest.fn(() => true);
 
@@ -39,6 +39,9 @@ type BeforeRemoveHandler = (event: {
 }) => void;
 
 let mockBeforeRemoveHandler: BeforeRemoveHandler | null = null;
+// The fresh preventDefault spy handed to the handler on dispatch re-entry,
+// exposed so a test can assert the re-entry was NOT prevented.
+let mockDispatchPreventDefault: jest.Mock | null = null;
 
 const mockNavigation = {
   addListener: jest.fn((_event: string, handler: BeforeRemoveHandler) => {
@@ -47,7 +50,14 @@ const mockNavigation = {
       if (mockBeforeRemoveHandler === handler) mockBeforeRemoveHandler = null;
     };
   }),
-  dispatch: jest.fn(),
+  // Re-invoke the registered beforeRemove handler with the dispatched
+  // action, as real navigation does: the discard path's allow-once flag is
+  // only exercised by that re-entry actually passing through the listener,
+  // and a bare jest.fn() left it (and the double-tap guard) dead in tests.
+  dispatch: jest.fn((action: unknown) => {
+    mockDispatchPreventDefault = jest.fn();
+    mockBeforeRemoveHandler?.({ preventDefault: mockDispatchPreventDefault, data: { action } });
+  }),
 };
 
 jest.mock('expo-router', () => {
@@ -131,6 +141,7 @@ beforeEach(() => {
   mockNavigation.addListener.mockClear();
   mockNavigation.dispatch.mockClear();
   mockBeforeRemoveHandler = null;
+  mockDispatchPreventDefault = null;
 });
 
 /**
@@ -231,6 +242,56 @@ describe('key detail hierarchy', () => {
     expect(result.getAllByText('No spend cap').length).toBeGreaterThan(0);
   });
 
+  it('does not duplicate the uncapped warning inline for a seeded-uncapped key', async () => {
+    const result = await renderKey({ limit: null, limit_remaining: null });
+
+    // The top notice carries the warning; the inline caption under the
+    // still-selected "No limit" must not repeat it.
+    expect(result.getByText('This key has no spend cap')).toBeTruthy();
+    expect(result.queryByText('This key can spend the entire balance')).toBeNull();
+
+    // Once the user chooses No limit this session, the inline warning is
+    // the only place the choice itself is warned about, so it appears —
+    // in the create screen's icon + accessible-group treatment.
+    await fireEvent.press(result.getByLabelText('Cap it'));
+    await fireEvent.press(result.getByLabelText('No limit'));
+    expect(result.getByLabelText('Warning: This key can spend the entire balance')).toBeTruthy();
+    expect(result.getByText('This key can spend the entire balance')).toBeTruthy();
+  });
+
+  it('still warns inline when the connected notice outranks the uncapped one', async () => {
+    const result = await renderKey({
+      label: CONNECTED_LABEL,
+      is_management_key: true,
+      limit: null,
+      limit_remaining: null,
+    });
+
+    expect(result.getByText('This is the key this app is connected with')).toBeTruthy();
+    expect(result.queryByText('This key has no spend cap')).toBeNull();
+    // The connected notice says nothing about the missing cap, so the
+    // inline warning under "No limit" is not a duplicate here.
+    expect(result.getByText('This key can spend the entire balance')).toBeTruthy();
+  });
+
+  it('does not promise requests keep being served for a disabled or expired uncapped key', async () => {
+    const disabled = await renderKey({ limit: null, limit_remaining: null, disabled: true });
+    expect(
+      disabled.getByText(/^If this key is enabled and unexpired, OpenRouter will keep serving/)
+    ).toBeTruthy();
+    expect(disabled.queryByText(/^OpenRouter will keep serving requests/)).toBeNull();
+
+    const expired = await renderKey({
+      limit: null,
+      limit_remaining: null,
+      expires_at: '2020-01-01T00:00:00.000Z',
+    });
+    expect(
+      expired.getByText(/^If this key is enabled and unexpired, OpenRouter will keep serving/)
+    ).toBeTruthy();
+    expect(expired.queryByText(/^OpenRouter will keep serving requests/)).toBeNull();
+  });
+
   it('renders BYOK window rows only for windows with BYOK spend', async () => {
     const result = await renderKey({
       byok_usage: 2,
@@ -308,9 +369,13 @@ describe('key detail name validation', () => {
 });
 
 describe('key detail refresh', () => {
-  it('refetches both the list and the per-hash detail', async () => {
+  it('refetches only the per-hash detail once it is the answering authority', async () => {
     // The key is beyond the held list page, so the record on screen came from
     // useApiKey — the query a list-only refresh used to skip (keys-models#7).
+    // With the detail answered and the key known to be outside the list, the
+    // list observer is switched off for the session, and pull-to-refresh
+    // refetches the authority alone instead of re-reading up to 100 list rows
+    // that cannot change this screen.
     givenCredential('management');
     givenApi({ fetchApiKeys: [], fetchApiKey: KEY });
     setSearchParams({ hash: HASH });
@@ -331,9 +396,9 @@ describe('key detail refresh', () => {
     refreshControl.props.onRefresh();
 
     await waitFor(() => {
-      expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalled();
       expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalled();
     });
+    expect(mockedOpenrouter.fetchApiKeys).not.toHaveBeenCalled();
   });
 });
 
@@ -431,6 +496,38 @@ describe('key detail delete flow', () => {
   });
 });
 
+describe('delete sheet usage sentence', () => {
+  const CREATED = formatTimestamp(KEY.created_at);
+  const TAIL = 'Usage history stays on the account; only the key itself is removed.';
+
+  async function openDelete(overrides: KeyOverrides) {
+    const result = await renderKey(overrides);
+    await fireEvent.press(result.getByText('Delete CI runner'));
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    return result;
+  }
+
+  it('is two complete sentences in all four reporting combinations', async () => {
+    const reported = await openDelete({});
+    expect(
+      reported.getByText(`This key has spent $7.50 since it was created on ${CREATED}. ${TAIL}`)
+    ).toBeTruthy();
+
+    const reportedNoDate = await openDelete({ created_at: 'not-a-date' });
+    expect(reportedNoDate.getByText(`This key has spent $7.50. ${TAIL}`)).toBeTruthy();
+
+    const unreported = await openDelete({ usage: null });
+    expect(
+      unreported.getByText(
+        `Spend for this key was not reported since it was created on ${CREATED}. ${TAIL}`
+      )
+    ).toBeTruthy();
+
+    const unreportedNoDate = await openDelete({ usage: null, created_at: 'not-a-date' });
+    expect(unreportedNoDate.getByText(`Spend for this key was not reported. ${TAIL}`)).toBeTruthy();
+  });
+});
+
 describe('key detail dirty guard', () => {
   it('confirms discarding unsaved edits on back, and dispatches the removal on Discard', async () => {
     const result = await renderKey();
@@ -457,6 +554,37 @@ describe('key detail dirty guard', () => {
     await waitFor(() => expect(result.getByText('Discard changes to this key?')).toBeTruthy());
     await fireEvent.press(result.getByText('Discard changes'));
     expect(mockNavigation.dispatch).toHaveBeenCalledWith(action);
+    expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
+
+    // The mock dispatch re-entered the REAL handler with the stored action:
+    // the allow-once flag let it through unprevented — that re-entry is the
+    // only path that actually pops in production.
+    expect(mockDispatchPreventDefault).not.toBeNull();
+    expect(mockDispatchPreventDefault).not.toHaveBeenCalled();
+
+    // …and the allow was consumed: a further removal is prevented again.
+    const preventAgain = jest.fn();
+    mockBeforeRemoveHandler?.({ preventDefault: preventAgain, data: { action } });
+    expect(preventAgain).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(result.getByText('Discard changes to this key?')).toBeTruthy());
+    await fireEvent.press(result.getByText('Keep editing'));
+  });
+
+  it('dispatches the removal exactly once on a double-press of Discard', async () => {
+    const result = await renderKey();
+    await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed runner');
+    await waitFor(() => expect(mockBeforeRemoveHandler).not.toBeNull());
+
+    mockBeforeRemoveHandler?.({
+      preventDefault: jest.fn(),
+      data: { action: { type: 'GO_BACK' } },
+    });
+    const discard = await waitFor(() => result.getByText('Discard changes'));
+
+    await fireEvent.press(discard);
+    await fireEvent.press(discard);
+
+    expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -523,6 +651,26 @@ describe('the key deep link', () => {
     }
   });
 
+  it('announces the destination when no browser handles the key link', async () => {
+    const openURL = jest.spyOn(Linking, 'openURL').mockRejectedValue(new Error('no browser'));
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderKey();
+      const row = await waitFor(() => result.getByText(LINK_ROW));
+      await fireEvent.press(row);
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          `Couldn't open your browser — go to https://openrouter.ai/keys/${HASH} yourself.`
+        )
+      );
+    } finally {
+      openURL.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+
   it('does not offer the link when there is no hash to name a key with', async () => {
     givenCredential('management');
     givenApi({ fetchApiKeys: [], fetchApiKey: { ...KEY, hash: null } });
@@ -532,6 +680,21 @@ describe('the key deep link', () => {
 
     await waitFor(() => expect(result.getByText('Key not found')).toBeTruthy());
     expect(result.queryByText(LINK_ROW)).toBeNull();
+  });
+
+  it('never fires a management-credential fetch for an implausible deep-link hash', async () => {
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [], fetchApiKey: KEY });
+    // '.' survives encodeURIComponent and path-normalises; the route param
+    // is untrusted, so anything outside a conservative charset/length must
+    // not reach GET /keys/{hash} — or a query key — at all.
+    setSearchParams({ hash: '..' });
+
+    const result = await renderScreen(<KeyDetailScreen />);
+
+    await waitFor(() => expect(result.getByText('Key not found')).toBeTruthy());
+    expect(mockedOpenrouter.fetchApiKey).not.toHaveBeenCalled();
+    expect(result.queryByText('Edit')).toBeNull();
   });
 });
 
@@ -581,6 +744,23 @@ describe('offline first load', () => {
       onlineManager.setOnline(true);
     }
   });
+
+  it('shows the offline retry as busy while paused, not as a dead tap target', async () => {
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+    setSearchParams({ hash: HASH });
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(<KeyDetailScreen />);
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      // retry goes through the shared latch handler and the paused term
+      // keeps it busy: a settled-or-paused latch alone resolves instantly
+      // offline and would paint an enabled, spinning-up-nothing button.
+      expect(result.getByLabelText('Try again').props.accessibilityState.busy).toBe(true);
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -600,14 +780,85 @@ describe('credential gates mirror the sibling management surfaces', () => {
     expect(result.queryAllByLabelText('Loading').length).toBeGreaterThan(0);
   });
 
-  it('shows the credential error with a retry while checking failed retryably', async () => {
+  it('uses one skeleton geometry for the credential-pending and data-loading branches', async () => {
+    // Heights of every skeleton block in the tree, in render order. The two
+    // loading branches previously rendered different block sets (the
+    // credential one carried a trailing line the other lacked), so the
+    // layout visibly dropped a line when the credential resolved.
+    const skeletonHeights = (result: Awaited<ReturnType<typeof renderScreen>>): number[] => {
+      const heights: number[] = [];
+      const collect = (node: unknown): void => {
+        if (Array.isArray(node)) {
+          node.forEach(collect);
+          return;
+        }
+        if (node && typeof node === 'object') {
+          const record = node as { props?: { style?: unknown }; children?: unknown };
+          const style = record.props?.style;
+          const entries = Array.isArray(style) ? style : [style];
+          for (const entry of entries) {
+            if (
+              entry &&
+              typeof entry === 'object' &&
+              'height' in entry &&
+              'backgroundColor' in entry
+            ) {
+              heights.push((entry as { height: number }).height);
+            }
+          }
+          collect(record.children);
+        }
+      };
+      collect(result.toJSON());
+      return heights;
+    };
+
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+    setSearchParams({ hash: HASH });
+    const credentialPending = await renderScreen(<KeyDetailScreen />, {
+      tier: 'management',
+      hydrated: false,
+    });
+    const credentialHeights = skeletonHeights(credentialPending);
+    expect(credentialHeights.length).toBeGreaterThan(0);
+
+    let resolveList: (value: unknown) => void = () => {};
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveList = resolve as (value: unknown) => void;
+        })
+    );
+    const dataLoading = await renderScreen(<KeyDetailScreen />);
+    await waitFor(() =>
+      expect(dataLoading.queryAllByLabelText('Loading').length).toBeGreaterThan(0)
+    );
+    expect(skeletonHeights(dataLoading)).toEqual(credentialHeights);
+
+    resolveList([KEY]);
+    await waitFor(() => expect(dataLoading.getByText('Edit')).toBeTruthy());
+  });
+
+  it('shows the credential error with a working retry in the settled checking shape', async () => {
     givenCredential('management');
     givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
     setSearchParams({ hash: HASH });
     const result = await renderScreen(<KeyDetailScreen />, { tier: 'management', hydrated: false });
 
+    // The settled retryable shape the vault leaves behind: hydrated, still
+    // 'checking', no profile, error retained. `useCredentialPending` also
+    // reports this shape as pending, so this screen must key its retry
+    // branch off the raw triple *ahead* of the pending skeleton — the shape
+    // the previous pin missed by leaving `hydrated: false` (and a profile)
+    // in place.
+    const verifySpy = jest.fn(async () => undefined);
     await act(async () => {
       useCredentialStore.setState({
+        hydrated: true,
+        status: 'checking',
+        profile: null,
+        verify: verifySpy as never,
         error: new ApiError({
           kind: 'timeout',
           message: 'OpenRouter took too long to respond.',
@@ -620,6 +871,51 @@ describe('credential gates mirror the sibling management surfaces', () => {
       expect(result.getByText('OpenRouter took too long to respond.')).toBeTruthy()
     );
     expect(result.queryByText(GATE_TITLE)).toBeNull();
+    expect(result.queryByText('Edit')).toBeNull();
+
+    await fireEvent.press(result.getByText('Try again'));
+    expect(verifySpy).toHaveBeenCalled();
+  });
+
+  it('latches the credential retry so repeat taps share one verify while in flight', async () => {
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />, { tier: 'management', hydrated: false });
+
+    let resolveVerify: () => void = () => {};
+    const gatedVerify = jest.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveVerify = resolve;
+        })
+    );
+    await act(async () => {
+      useCredentialStore.setState({
+        hydrated: true,
+        status: 'checking',
+        profile: null,
+        verify: gatedVerify as never,
+        error: new ApiError({
+          kind: 'timeout',
+          message: 'OpenRouter took too long to respond.',
+          retryable: true,
+        }),
+      });
+    });
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter took too long to respond.')).toBeTruthy()
+    );
+
+    await fireEvent.press(result.getByText('Try again'));
+    await fireEvent.press(result.getByText('Try again'));
+    expect(gatedVerify).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveVerify();
+    });
+    await fireEvent.press(result.getByText('Try again'));
+    expect(gatedVerify).toHaveBeenCalledTimes(2);
   });
 
   it('says the stored key was rejected once the credential settles invalid', async () => {
@@ -632,6 +928,28 @@ describe('credential gates mirror the sibling management surfaces', () => {
     await waitFor(() => expect(result.getByText('That key was rejected')).toBeTruthy());
     expect(result.queryByText(GATE_TITLE)).toBeNull();
     expect(result.queryByText('Edit')).toBeNull();
+  });
+
+  it('pops exactly once for two rapid Back to keys presses, then again after the window', async () => {
+    const result = await renderKey();
+    await act(async () => {
+      useCredentialStore.setState({ status: 'invalid', profile: null, error: null });
+    });
+    await waitFor(() => expect(result.getByText('Back to keys')).toBeTruthy());
+
+    let now = Date.now();
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      await fireEvent.press(result.getByText('Back to keys'));
+      await fireEvent.press(result.getByText('Back to keys'));
+      expect(routerMock.back).toHaveBeenCalledTimes(1);
+
+      now += 601;
+      await fireEvent.press(result.getByText('Back to keys'));
+      expect(routerMock.back).toHaveBeenCalledTimes(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });
 
@@ -675,6 +993,18 @@ describe('expiry chips and the BYOK-in-cap fact', () => {
     expect(result.queryByText('Include BYOK spend in this cap')).toBeNull();
   });
 
+  it('pairs a neutral BYOK subtitle with Off and Not reported alike', async () => {
+    const off = await renderKey({ include_byok_in_limit: false });
+    expect(off.getByText('Off')).toBeTruthy();
+    expect(off.getByText('Whether BYOK spend counts toward this cap')).toBeTruthy();
+    expect(off.queryByText('Counts BYOK spend toward this cap')).toBeNull();
+
+    const unreported = await renderKey({ include_byok_in_limit: null });
+    expect(unreported.getByText('Not reported')).toBeTruthy();
+    expect(unreported.getByText('Whether BYOK spend counts toward this cap')).toBeTruthy();
+    expect(unreported.queryByText('Counts BYOK spend toward this cap')).toBeNull();
+  });
+
   it('qualifies every usage window as UTC', async () => {
     const result = await renderKey({
       byok_usage: 1,
@@ -691,6 +1021,49 @@ describe('expiry chips and the BYOK-in-cap fact', () => {
   });
 });
 
+describe('reserved announcement/echo slots', () => {
+  it('reserves the Unsaved header slot and the Saved slot while clean', async () => {
+    const result = await renderKey();
+    // AT-hidden while empty, so queried as a hidden element (cf. line 945).
+    expect(result.getByTestId('unsaved-changes-placeholder', { hidden: true })).toBeTruthy();
+    expect(result.queryByText('Unsaved changes')).toBeNull();
+    expect(
+      String(result.getByTestId('saved-confirmation', { hidden: true }).props.children ?? '')
+    ).toBe('');
+
+    await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed runner');
+    await waitFor(() => expect(result.getByText('Unsaved changes')).toBeTruthy());
+    expect(result.queryByTestId('unsaved-changes-placeholder', { hidden: true })).toBeNull();
+  });
+
+  it('echoes the parsed cap in exact grouped form, not compact', async () => {
+    const result = await renderKey();
+    await fireEvent.changeText(result.getByLabelText('Cap amount (USD)'), '1500');
+    expect(result.getByText('= $1,500.00')).toBeTruthy();
+  });
+});
+
+describe('web live region announcements', () => {
+  const originalOS = Platform.OS;
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('mounts the polite region on web and routes the uncapped warning through it', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    const result = await renderKey();
+    expect(String(result.getByTestId('key-detail-live-region').props.children ?? '')).toBe('');
+
+    await fireEvent.press(result.getByLabelText('No limit'));
+    await waitFor(() =>
+      expect(String(result.getByTestId('key-detail-live-region').props.children)).toContain(
+        'Warning: This key can spend the entire balance'
+      )
+    );
+  });
+});
+
 describe('status strip meter copy', () => {
   it('states the remaining amount once for a capped key, with no second percentage', async () => {
     const result = await renderKey();
@@ -698,6 +1071,12 @@ describe('status strip meter copy', () => {
     // one progressbar stop), so it is queried as a hidden element.
     expect(result.getByText('$7.50 of $20.00', { hidden: true })).toBeTruthy();
     expect(result.getByText('$12.50 remaining')).toBeTruthy();
+    expect(result.queryByText(/of the cap used/)).toBeNull();
+  });
+
+  it('says Spend unreported for a capped key with no remaining and no usable fraction', async () => {
+    const result = await renderKey({ limit_remaining: null, usage: null });
+    expect(result.getByText('Spend unreported')).toBeTruthy();
     expect(result.queryByText(/of the cap used/)).toBeNull();
   });
 
@@ -732,7 +1111,11 @@ describe('hash-less per-hash record', () => {
     await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed runner');
     await fireEvent.press(result.getByLabelText('Save changes'));
     await waitFor(() =>
-      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(HASH, { name: 'Renamed runner' })
+      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(
+        HASH,
+        { name: 'Renamed runner' },
+        expect.anything()
+      )
     );
   });
 
@@ -751,7 +1134,9 @@ describe('hash-less per-hash record', () => {
     await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
     await fireEvent.press(result.getByText('Delete permanently'));
 
-    await waitFor(() => expect(mockedOpenrouter.deleteApiKey).toHaveBeenCalledWith(HASH));
+    await waitFor(() =>
+      expect(mockedOpenrouter.deleteApiKey).toHaveBeenCalledWith(HASH, expect.anything())
+    );
     await waitFor(() => expect(routerMock.back).toHaveBeenCalled());
   });
 });
@@ -817,6 +1202,58 @@ describe('save payloads are per-field diffs', () => {
   });
 });
 
+describe('save in flight', () => {
+  it('disables every form control and holds back-navigation while the PATCH is in flight', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    let resolveUpdate: (value: unknown) => void = () => {};
+    (mockedOpenrouter.updateApiKey as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUpdate = resolve;
+        })
+    );
+    try {
+      const result = await renderKey();
+      await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed runner');
+      await fireEvent.press(result.getByLabelText('Save changes'));
+
+      // Every control is inert while the write is in flight, so nothing can
+      // be edited and then silently clobbered by the success resync.
+      await waitFor(() =>
+        expect(result.getByLabelText('Name').props.accessibilityState.disabled).toBe(true)
+      );
+      expect(result.getByLabelText('Cap amount (USD)').props.accessibilityState.disabled).toBe(
+        true
+      );
+      expect(result.getByLabelText('No limit').props.accessibilityState.disabled).toBe(true);
+      expect(result.getByLabelText('Daily').props.accessibilityState.disabled).toBe(true);
+      expect(
+        result.getByRole('switch', { name: /Disabled/ }).props.accessibilityState.disabled
+      ).toBe(true);
+
+      await fireEvent.press(result.getByLabelText('No limit'));
+      expect(result.getByLabelText('Cap it').props.accessibilityState.selected).toBe(true);
+
+      // Back is held with a Saving announcement instead of the discard sheet:
+      // popping now would announce "Saved" over whatever screen is on top.
+      await waitFor(() => expect(mockBeforeRemoveHandler).not.toBeNull());
+      const preventDefault = jest.fn();
+      mockBeforeRemoveHandler?.({ preventDefault, data: { action: { type: 'GO_BACK' } } });
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(announceSpy).toHaveBeenCalledWith('Saving…');
+      expect(result.queryByText('Discard changes to this key?')).toBeNull();
+
+      // Let the PATCH land so no pending mutation outlives the test.
+      resolveUpdate({ ...KEY, name: 'Renamed runner' });
+      await waitFor(() => expect(result.queryByText('Unsaved changes')).toBeNull());
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+});
+
 describe('whitespace and cadence edges', () => {
   it('treats a trailing-space-only name edit as no change', async () => {
     const result = await renderKey();
@@ -832,23 +1269,38 @@ describe('whitespace and cadence edges', () => {
     givenApi({ updateApiKey: { ...KEY, name: 'Renamed key', disabled: true } });
     await fireEvent.press(result.getByLabelText('Save changes'));
     await waitFor(() =>
-      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(HASH, {
-        name: 'Renamed key',
-        disabled: true,
-      })
+      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(
+        HASH,
+        {
+          name: 'Renamed key',
+          disabled: true,
+        },
+        expect.anything()
+      )
     );
     await waitFor(() => expect(result.queryByText('Unsaved changes')).toBeNull());
   });
 
   it('preserves a picker-inexpressible cadence on a rename, warns only when dropping it', async () => {
     const result = await renderKey({ limit_reset: 'yearly' });
-    expect(result.queryByText(/reports this cap as resetting/)).toBeNull();
+    // Untouched, the picker reads Never over the server's "yearly": the cap
+    // hint carries the cadence verbatim instead of the generic
+    // "does not refill automatically" caption (which would assert a policy
+    // the server never set), and the saving-strips-it warning stays off
+    // until the user actually touches Never.
+    expect(result.getByText(/reports this cap as resetting yearly/)).toBeTruthy();
+    expect(result.queryByText('The cap does not refill automatically.')).toBeNull();
+    expect(result.queryByText(/so saving will set it to no reset period/)).toBeNull();
 
     await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed key');
     givenApi({ updateApiKey: { ...KEY, name: 'Renamed key', limit_reset: 'yearly' } });
     await fireEvent.press(result.getByLabelText('Save changes'));
     await waitFor(() =>
-      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(HASH, { name: 'Renamed key' })
+      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(
+        HASH,
+        { name: 'Renamed key' },
+        expect.anything()
+      )
     );
   });
 
@@ -872,10 +1324,14 @@ describe('whitespace and cadence edges', () => {
     givenApi({ updateApiKey: { ...KEY, name: 'Renamed key', limit_reset: null } });
     await fireEvent.press(result.getByLabelText('Save changes'));
     await waitFor(() =>
-      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(HASH, {
-        name: 'Renamed key',
-        limit_reset: null,
-      })
+      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(
+        HASH,
+        {
+          name: 'Renamed key',
+          limit_reset: null,
+        },
+        expect.anything()
+      )
     );
   });
 
@@ -896,7 +1352,11 @@ describe('whitespace and cadence edges', () => {
     givenApi({ updateApiKey: { ...KEY, name: 'My rename', limit: 30, limit_remaining: 22.5 } });
     await fireEvent.press(result.getByLabelText('Save changes'));
     await waitFor(() =>
-      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(HASH, { name: 'My rename' })
+      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(
+        HASH,
+        { name: 'My rename' },
+        expect.anything()
+      )
     );
   });
 
@@ -961,6 +1421,126 @@ describe('read authority: list settling beats a fast per-hash failure', () => {
 
     await waitFor(() => expect(result.getByText('Key not found')).toBeTruthy(), { timeout: 4000 });
     expect(result.queryByText('Edit')).toBeNull();
+  });
+
+  it('renders Key not found — not the retained ghost — when the list failed with no data and a refresh 404s', async () => {
+    // The nastier half of the ghost residual: the list never produced data
+    // (it errored), so `query.data` stays undefined while `isError` settles
+    // it. Keying the early-404 guard on data-presence alone ignored the
+    // per-hash 404 here and kept rendering the retained record as a live,
+    // editable form for a deleted key.
+    givenCredential('management');
+    givenApi({ fetchApiKey: KEY });
+    givenApiFailure(
+      'fetchApiKeys',
+      new ApiError({ kind: 'unknown', message: 'The key list could not be loaded.' })
+    );
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />);
+    await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+
+    // Deleted elsewhere: the refresh's per-hash read 404s (the list fails
+    // again too, still with no data).
+    (mockedOpenrouter.fetchApiKey as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'not_found', message: 'No such key.' })
+    );
+    const scroller = result.getByTestId('key-detail-screen');
+    const refreshControl = scroller.props.refreshControl as React.ReactElement<{
+      onRefresh: () => void;
+    }>;
+    refreshControl.props.onRefresh();
+
+    await waitFor(() => expect(result.getByText('Key not found')).toBeTruthy(), { timeout: 4000 });
+    expect(result.queryByText('Edit')).toBeNull();
+  });
+});
+
+describe('error precedence when the reads fail (#22)', () => {
+  it('shows the per-hash server error — not Key not found — when the settled-empty list misses and the detail 500s, and retry re-reads both', async () => {
+    // A settled-empty list only proves the key is beyond the held page; the
+    // per-hash read is the authority on the key itself. Its non-404 failure
+    // is a failure to look, so the screen must say so (the server error),
+    // never "Key not found" — a verdict only a 404 can earn.
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [] });
+    givenApiFailure(
+      'fetchApiKey',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />);
+
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+    expect(result.queryByText('Key not found')).toBeNull();
+    expect(result.queryByText('Edit')).toBeNull();
+
+    // Neither read has answered: the retry latch goes through
+    // settleOrPaused with BOTH refetches, so one press re-asks the list and
+    // the per-hash route instead of betting on whichever failed last.
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchApiKey as jest.Mock).mockClear();
+    givenApi({ fetchApiKeys: [], fetchApiKey: KEY });
+    await fireEvent.press(result.getByLabelText('Try again'));
+
+    await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalled();
+  });
+
+  it('prefers the per-hash failure over the list failure when both reads fail', async () => {
+    // The detail branch precedes the list-error branch: the per-hash read is
+    // the authority on this key, so its failure is the one the user sees
+    // (and retries) — the list error must not mask it.
+    givenCredential('management');
+    givenApiFailure(
+      'fetchApiKeys',
+      new ApiError({ kind: 'unknown', message: 'The key list could not be loaded.' })
+    );
+    givenApiFailure(
+      'fetchApiKey',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />);
+
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+    expect(result.queryByText('The key list could not be loaded.')).toBeNull();
+    expect(result.queryByText('Key not found')).toBeNull();
+    expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalled();
+  });
+
+  it('shows the list error alone when the per-hash read cannot run, and retry re-reads through settleOrPaused', async () => {
+    // An implausible route hash never fires the per-hash read, so the list
+    // error is the only failure to show: a failed lookup must not be dressed
+    // up as the implausible-hash "Key not found" verdict below it either.
+    givenCredential('management');
+    givenApi({ fetchApiKey: KEY });
+    givenApiFailure(
+      'fetchApiKeys',
+      new ApiError({ kind: 'unknown', message: 'The key list could not be loaded.' })
+    );
+    setSearchParams({ hash: '..' });
+    const result = await renderScreen(<KeyDetailScreen />);
+
+    await waitFor(() => expect(result.getByText('The key list could not be loaded.')).toBeTruthy());
+    expect(mockedOpenrouter.fetchApiKey).not.toHaveBeenCalled();
+    expect(result.queryByText('Key not found')).toBeNull();
+
+    // The shared retry latch re-reads through settleOrPaused; with neither
+    // read answered it refetches both, and the recovered list (carrying the
+    // key under the route string) renders the form.
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchApiKey as jest.Mock).mockClear();
+    givenApi({ fetchApiKeys: [{ ...KEY, hash: '..' }], fetchApiKey: KEY });
+    await fireEvent.press(result.getByLabelText('Try again'));
+
+    await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalled();
   });
 });
 
@@ -1080,6 +1660,44 @@ describe('delete completion', () => {
       expect(spy.mock.invocationCallOrder[errorCall]).toBeLessThan(
         (routerMock.back as jest.Mock).mock.invocationCallOrder[0] as number
       );
+    } finally {
+      useCredentialStore.setState({ disconnect: originalDisconnect });
+      spy.mockRestore();
+    }
+  });
+
+  it('does not announce signed-out when the disconnect cannot clear the credential', async () => {
+    const spy = spyAnnounce();
+    const originalDisconnect = useCredentialStore.getState().disconnect;
+    useCredentialStore.setState({
+      disconnect: async () => {
+        useCredentialStore.setState({
+          status: 'connected',
+          error: new ApiError({
+            kind: 'unknown',
+            message: 'The keychain could not be cleared.',
+          }),
+        });
+        return false;
+      },
+    });
+    try {
+      givenApi({ deleteApiKey: { deleted: true } });
+      const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
+
+      await fireEvent.press(result.getByText('Delete CI runner'));
+      await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+      await fireEvent.press(
+        result.getByLabelText('I understand deleting this key signs the app out')
+      );
+      await fireEvent.press(result.getByText('Delete permanently'));
+
+      // The dead credential is still stored and the just-deleted key is
+      // still on screen: the signed-out claim must never have been made,
+      // only the store error, and the screen stays put.
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('The keychain could not be cleared.'));
+      expect(spy).not.toHaveBeenCalledWith('Key deleted. You have been signed out.');
+      expect(routerMock.back).not.toHaveBeenCalled();
     } finally {
       useCredentialStore.setState({ disconnect: originalDisconnect });
       spy.mockRestore();

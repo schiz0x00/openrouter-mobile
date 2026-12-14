@@ -259,12 +259,23 @@ describe('the roster list', () => {
     const result = await renderScreen(<MembersScreen />);
 
     await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy());
-    // Header + one row value each: 'Admin' heads two rows, 'Member' one, and
-    // the unreported role is grouped and labelled rather than dropped.
-    expect(result.getAllByText('Admin')).toHaveLength(3);
-    expect(result.getAllByText('Member')).toHaveLength(2);
-    expect(result.getAllByText('Role not reported')).toHaveLength(2);
-    // The grouped counts ride beside their headers.
+    // Grouped rows suppress the per-row role entirely: the header is the one
+    // place each role is stated, so 'Admin'/'Member'/'Role not reported'
+    // each appear exactly once (their headers), never repeated per row.
+    expect(result.getAllByText('Admin')).toHaveLength(1);
+    expect(result.getAllByText('Member')).toHaveLength(1);
+    expect(result.getAllByText('Role not reported')).toHaveLength(1);
+    // The grouped counts ride beside their headers as the header scope
+    // ("Admin, 2" …) — pin those labels, not a bare figure: the bare '3'
+    // on this screen is the stats tile below, and asserting it here let a
+    // header-scope regression (total or nothing) pass unnoticed.
+    expect(result.getByLabelText('Admin, 2')).toBeTruthy();
+    expect(result.getByLabelText('Member, 1')).toBeTruthy();
+    expect(result.getByLabelText('Role not reported, 1')).toBeTruthy();
+    // Separately, the "With a role" stats tile counts the three members
+    // carrying a role (2 admins + 1 member) — its own assertion, not the
+    // header counts above.
+    expect(result.getByText('With a role')).toBeTruthy();
     expect(result.getByText('3')).toBeTruthy();
   });
 
@@ -273,8 +284,9 @@ describe('the roster list', () => {
     const result = await renderScreen(<MembersScreen />);
 
     await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy());
-    // Two row values and nothing else: a lone 'Admin' header over an
-    // all-admin roster would be a heading over itself.
+    // Two row details and nothing else: a lone 'Admin' header over an
+    // all-admin roster would be a heading over itself, and the role rides
+    // in the caption detail slot (no callout value) when ungrouped.
     expect(result.getAllByText('Admin')).toHaveLength(2);
   });
 
@@ -367,6 +379,9 @@ describe('header counts against the reported total', () => {
     expect(result.getByText('Members shown')).toBeTruthy();
     expect(result.getByText('of 40 total')).toBeTruthy();
     expect(result.getByText(/with no role on the record · of those shown/)).toBeTruthy();
+    // The notice names the actual remedy (the footer button), not the
+    // pull-refresh that only re-reads page 1.
+    expect(result.getByText(/Tap Load more members below to keep listing them/)).toBeTruthy();
   });
 
   it('asserts no shortfall when the page is the whole roster', async () => {
@@ -379,14 +394,41 @@ describe('header counts against the reported total', () => {
     expect(result.getByText('Members')).toBeTruthy();
   });
 
-  it('never asserts a total the route did not report', async () => {
+  it('never asserts a total the route did not report, and qualifies to loaded', async () => {
     givenRoster([ALICE, CAROL], null);
     const result = await renderScreen(<MembersScreen />);
 
     await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy());
+    // No known-total shortfall framing…
     expect(result.queryByText(/Showing .* of .* members/)).toBeNull();
-    expect(result.queryByText('Members shown')).toBeNull();
-    expect(result.getByText('In the response OpenRouter returned')).toBeTruthy();
+    expect(result.queryByText(/of \d+ total/)).toBeNull();
+    // …but a page with no reported total may be server-capped, so counts
+    // are qualified to those loaded and Load more is the discovery path.
+    expect(result.getByText('Members shown')).toBeTruthy();
+    expect(result.getByText('2 loaded')).toBeTruthy();
+    expect(result.getByText('Every member loaded carries one')).toBeTruthy();
+    expect(result.getByText(/Showing 2 loaded members/)).toBeTruthy();
+    expect(result.getByText('Load more members')).toBeTruthy();
+  });
+
+  it('drops the loaded qualification once an empty page proves the end', async () => {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number; limit?: number }) =>
+        params?.limit === 100
+          ? { data: [], totalCount: null }
+          : { data: [ALICE, CAROL], totalCount: null }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned no further members.')).toBeTruthy()
+    );
+    expect(result.queryByText('Load more members')).toBeNull();
+    expect(result.getByText('Members')).toBeTruthy();
+    expect(result.getByText('Every member carries one')).toBeTruthy();
+    expect(result.queryByText(/Showing 2 loaded members/)).toBeNull();
   });
 });
 
@@ -406,9 +448,42 @@ describe('credential gates', () => {
     const result = await renderScreen(<MembersScreen />, { tier: null });
 
     await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+    // The copy must not presuppose an organization exists (a personal key
+    // lands on the personal-account empty state, not org members).
+    expect(
+      result.getByText(/see members of your organization, if this account has one/)
+    ).toBeTruthy();
     expect(result.queryByText('Personal account')).toBeNull();
     // This screen gates on a Management key, so its Connect prompt must say
     // so via the shared `intent` param rather than opening a plain Connect.
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
+  });
+
+  it('shows the rejected-key headline and body for an invalid credential, with management-intent Connect', async () => {
+    const result = await renderScreen(<MembersScreen />);
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'invalid',
+        profile: null,
+        hydrated: true,
+        error: null,
+      });
+    });
+
+    await waitFor(() => expect(result.getByText('That key was rejected')).toBeTruthy());
+    expect(
+      result.getByText(
+        'OpenRouter did not accept the stored key. Connect a different Management key to see members.'
+      )
+    ).toBeTruthy();
+    expect(result.queryByText('No account connected')).toBeNull();
+    expect(result.queryByText('Personal account')).toBeNull();
+    // This screen gates on a Management key, so its Connect prompt must carry
+    // the management intent, exactly as the disconnected case does.
     await fireEvent.press(result.getByText('Connect a key'));
     expect(routerMock.push).toHaveBeenCalledWith({
       pathname: '/connect',
@@ -517,7 +592,7 @@ describe('load more paging', () => {
     expect(offsets).toContain(2);
   });
 
-  it('marks exhausted when a page returns no rows at all', async () => {
+  it('stalls instead of exhausting when an empty page arrives while the server reports more (#17)', async () => {
     (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
       async (params: { offset?: number }) =>
         params?.offset === 2 ? { data: [], totalCount: 40 } : { data: [ALICE, BOB], totalCount: 40 }
@@ -525,9 +600,10 @@ describe('load more paging', () => {
     const result = await renderScreen(<MembersScreen />);
     await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
     await fireEvent.press(result.getByText('Load more members'));
-    await waitFor(() =>
-      expect(result.getByText('OpenRouter returned no further members.')).toBeTruthy()
-    );
+    // Total (40) still exceeds those shown (2): an empty page here is a
+    // stall to reconcile via refresh, never a false "no further members".
+    await waitFor(() => expect(result.getByText(/reports more members/)).toBeTruthy());
+    expect(result.queryByText('OpenRouter returned no further members.')).toBeNull();
     expect(result.queryByText('Load more members')).toBeNull();
   });
 
@@ -674,7 +750,7 @@ describe('load more paging', () => {
     expect(result.queryByText('Alice Example')).toBeNull();
   });
 
-  it('clears load-more exhausted state when the credential epoch changes', async () => {
+  it('clears load-more stalled state when the credential epoch changes', async () => {
     const frankB = makeMember({
       id: 'm-frank-b',
       first_name: 'Frank',
@@ -686,8 +762,9 @@ describe('load more paging', () => {
     (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
       async (params: { offset?: number }) => {
         if (swapped) return { data: [frankB], totalCount: 40 };
-        // An empty page is the terminal case now (a duplicate-only page just
-        // advances the raw cursor), so it is what latches exhausted here.
+        // An empty page while the total exceeds those shown latches the
+        // stalled state (not exhausted, #17); it is the state the epoch
+        // swap must clear here.
         return params?.offset === 2
           ? { data: [], totalCount: 40 }
           : { data: [ALICE, BOB], totalCount: 40 };
@@ -696,9 +773,7 @@ describe('load more paging', () => {
     const result = await renderScreen(<MembersScreen />);
     await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
     await fireEvent.press(result.getByText('Load more members'));
-    await waitFor(() =>
-      expect(result.getByText('OpenRouter returned no further members.')).toBeTruthy()
-    );
+    await waitFor(() => expect(result.getByText(/reports more members/)).toBeTruthy());
 
     swapped = true;
     await act(async () => {
@@ -710,7 +785,38 @@ describe('load more paging', () => {
 
     await waitFor(() => expect(result.getByText('Frank Bee')).toBeTruthy());
     expect(result.queryByText('OpenRouter returned no further members.')).toBeNull();
+    expect(result.queryByText(/reports more members/)).toBeNull();
     expect(result.getByText('Load more members')).toBeTruthy();
+  });
+
+  it('restores loaded extra pages when a pull-to-refresh fails (#15)', async () => {
+    let failRefetch = false;
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (params?.offset === 2) return { data: [CAROL], totalCount: 3 };
+        if (failRefetch) {
+          throw new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' });
+        }
+        return { data: [ALICE, BOB], totalCount: 3 };
+      }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy());
+
+    // A failed refetch keeps page 1 in the query, so the snapshot must
+    // restore the loaded extras instead of destroying them.
+    failRefetch = true;
+    const list = result.getByTestId('members-list');
+    const refreshControl = list.props.refreshControl as { props: { onRefresh: () => void } };
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+    await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.getByText('Alice Example')).toBeTruthy();
   });
 });
 
@@ -844,7 +950,9 @@ describe('row grouping, header counts and avatar wells', () => {
     const result = await renderScreen(<MembersScreen />);
     await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), { timeout: 3000 });
 
-    expect(result.getByLabelText('Alice Example, alice@example.com, Admin')).toBeTruthy();
+    // Grouped: the row's one stop is name+email only — the 'Admin, 1'
+    // header directly above it already states the role in traversal.
+    expect(result.getByLabelText('Alice Example, alice@example.com')).toBeTruthy();
     // Role headers announce their count as part of the heading.
     expect(result.getByLabelText('Admin, 1')).toBeTruthy();
 
@@ -858,15 +966,20 @@ describe('row grouping, header counts and avatar wells', () => {
     expect(avatarStyle?.borderWidth).toBeGreaterThan(0);
   });
 
-  it('lets the role value wrap to two lines and stat details past two lines', async () => {
-    givenRoster([ALICE, DAVE_NO_ROLE], 2);
+  it('lets the role detail wrap to two lines and stat details past two lines', async () => {
+    // Single-role (unreported) roster: ungrouped, so the role rides in the
+    // caption detail slot, whose text wraps to 2 lines rather than
+    // ellipsizing to "Role not re…" at large Dynamic Type sizes.
+    givenRoster([DAVE_NO_ROLE], 1);
     const result = await renderScreen(<MembersScreen />);
     await waitFor(() => expect(result.getByText('Dave Example')).toBeTruthy(), { timeout: 3000 });
 
-    const value = result
+    const detail = result
       .getAllByText('Role not reported')
       .find((node) => node.props.numberOfLines === 2);
-    expect(value).toBeTruthy();
+    expect(detail).toBeTruthy();
+    // The row's one accessible stop still carries the role when ungrouped.
+    expect(result.getByLabelText('Dave Example, dave@example.com, Role not reported')).toBeTruthy();
     expect(result.getByText('1 with no role on the record').props.numberOfLines).toBe(4);
   });
 });
@@ -955,6 +1068,9 @@ describe('retained personal-account notices', () => {
         expect(result.getByText(/You're offline — showing the last member list/)).toBeTruthy()
       );
       expect(result.getByText('Personal account')).toBeTruthy();
+      // The paused retry is disabled, not a live tap that would no-op (#19).
+      const retry = result.getByLabelText('Retry member list');
+      expect(retry.props.accessibilityState?.disabled).toBe(true);
     } finally {
       onlineManager.setOnline(true);
     }
@@ -1004,5 +1120,208 @@ describe('privacy note', () => {
     expect(result.getByText(/never saved to disk/)).toBeTruthy();
     expect(result.getByText(/only in memory/)).toBeTruthy();
     expect(result.queryByText(/not collected or stored/)).toBeNull();
+  });
+
+  it('renders the provenance note as a bordered panel, not a borderless sunken fill', async () => {
+    givenRoster([ALICE], 1);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), { timeout: 3000 });
+
+    const heading = result.getByText('Where these addresses come from');
+    const bordered = ancestorsOf(heading).some((ancestor) => {
+      const flat = StyleSheet.flatten(ancestor.props.style as never) as
+        Record<string, unknown> | undefined;
+      return flat != null && typeof flat.borderWidth === 'number' && flat.borderWidth > 0;
+    });
+    expect(bordered).toBe(true);
+  });
+});
+
+/* ------------------------------------- reserved match-count slot (#1) -- */
+
+describe('match-count reserved slot', () => {
+  it('mounts the slot before any search so the roster does not jump', async () => {
+    givenRoster([ALICE, BOB], 2);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Bob Example')).toBeTruthy(), { timeout: 3000 });
+
+    // Hidden from assistive technology while empty, so the query opts in.
+    const slot = result.getByTestId('members-match-slot', { includeHiddenElements: true });
+    const flat = StyleSheet.flatten(slot.props.style as never) as Record<string, unknown>;
+    expect(typeof flat.minHeight).toBe('number');
+    expect(flat.minHeight as number).toBeGreaterThan(0);
+    expect(result.queryByTestId('members-match-count')).toBeNull();
+
+    await fireEvent.changeText(result.getByTestId('members-search'), 'ali');
+    await waitFor(() => expect(result.getByTestId('members-match-count')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    // Same slot, now carrying the text; clearing empties it in place.
+    expect(result.getByTestId('members-match-slot')).toBeTruthy();
+
+    await fireEvent.changeText(result.getByTestId('members-search'), '');
+    await waitFor(() => expect(result.queryByTestId('members-match-count')).toBeNull(), {
+      timeout: 3000,
+    });
+    expect(result.getByTestId('members-match-slot', { includeHiddenElements: true })).toBeTruthy();
+  });
+});
+
+/* --------------------------------- role casing groups (#6) -- */
+
+describe('role grouping by normalized casing', () => {
+  it('merges admin/Admin into one heading with the combined count', async () => {
+    const lower = makeMember({ id: 'm-lower', role: 'admin' });
+    const titled = makeMember({
+      id: 'm-titled',
+      first_name: 'Titles',
+      last_name: 'Example',
+      email: 'titles@example.com',
+      role: 'Admin',
+    });
+    givenRoster([lower, titled, BOB], 3);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Bob Example')).toBeTruthy(), { timeout: 3000 });
+
+    expect(result.getByLabelText('Admin, 2')).toBeTruthy();
+    expect(result.getByLabelText('Member, 1')).toBeTruthy();
+    // One 'Admin' heading text (the grouped rows carry no role text).
+    expect(result.getAllByText('Admin')).toHaveLength(1);
+  });
+});
+
+/* --------------------------------- null-total zero-match (#3) -- */
+
+describe('search over a roster with no reported total', () => {
+  it('qualifies the zero-match to those loaded and offers Load more', async () => {
+    givenRoster([ALICE, BOB], null);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Bob Example')).toBeTruthy(), { timeout: 3000 });
+
+    await fireEvent.changeText(result.getByTestId('members-search'), 'zzz');
+    await waitFor(() => expect(result.getByText(/No members match/)).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.getByText(/among the 2 members loaded here/)).toBeTruthy();
+    expect(result.getAllByText('Load more members')).toHaveLength(1);
+  });
+});
+
+/* --------------------------- empty page with positive total (#8) -- */
+
+describe('empty first page with a positive server total', () => {
+  it('is not a personal account and offers Load more from the raw offset', async () => {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number; limit?: number }) =>
+        params?.limit === 100 ? { data: [ALICE], totalCount: 40 } : { data: [], totalCount: 40 }
+    );
+    const result = await renderScreen(<MembersScreen />);
+
+    await waitFor(() => expect(result.getByText('No members listed yet')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.queryByText('Personal account')).toBeNull();
+    expect(result.getByText(/reports 40 members/)).toBeTruthy();
+
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    // Offset from the raw page-1 length (0 here), not the deduped shown count.
+    expect(mockedOpenrouter.fetchOrganizationMembers).toHaveBeenCalledWith(
+      expect.objectContaining({ offset: 0, limit: 100 })
+    );
+  });
+
+  it('replaces Load more with the stalled line when the next page is empty but the total says more (#17)', async () => {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number; limit?: number }) =>
+        params?.limit === 100 ? { data: [], totalCount: 40 } : { data: [], totalCount: 40 }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('No members listed yet')).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText(/reports more members/)).toBeTruthy());
+    expect(result.queryByText('Load more members')).toBeNull();
+    expect(result.queryByText('Personal account')).toBeNull();
+  });
+});
+
+/* --------------------------- load-more announcement (#9) -- */
+
+describe('load-more success announcement', () => {
+  it('announces Showing N of M when the total is known', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+        async (params: { offset?: number }) =>
+          params?.offset === 2
+            ? { data: [BOB, CAROL], totalCount: 3 }
+            : { data: [ALICE, BOB], totalCount: 3 }
+      );
+      const result = await renderScreen(<MembersScreen />);
+      await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy(), {
+        timeout: 3000,
+      });
+
+      await fireEvent.press(result.getByText('Load more members'));
+      await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy(), {
+        timeout: 3000,
+      });
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('Showing 3 of 3 members'), {
+        timeout: 3000,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+/* ------------------- empty/whitespace ids & memoization (#7/#11) -- */
+
+describe('empty-string member ids', () => {
+  const blankId = (overrides: Partial<OrganizationMember> = {}) =>
+    makeMember({ id: '', ...overrides });
+
+  it('treats empty and whitespace ids as id-less in identity', () => {
+    const withBlank = blankId();
+    const idLess = makeMember({ id: null });
+    expect(memberIdentityKey(withBlank)).toBe(memberIdentityKey(idLess));
+    expect(memberIdentityKey(makeMember({ id: '   ' }))).toBe(memberIdentityKey(idLess));
+    expect(memberIdentityKey(withBlank)).not.toBe('id:');
+  });
+
+  it('keeps distinct empty-id members distinct across a merge', () => {
+    const one = blankId({ first_name: 'One', email: 'one@example.com' });
+    const two = blankId({ first_name: 'Two', email: 'two@example.com' });
+    expect(mergeMemberPages([one, two], [])).toHaveLength(2);
+    expect(freshMembersAfter([one], [one, two])).toEqual([two]);
+  });
+
+  it('renders two empty-id members without collapsing them onto one key', async () => {
+    const one = blankId({ first_name: 'One', email: 'one@example.com' });
+    const two = blankId({ first_name: 'Two', email: 'two@example.com' });
+    givenRoster([one, two], 2);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('One Example')).toBeTruthy(), { timeout: 3000 });
+    expect(result.getByText('Two Example')).toBeTruthy();
+  });
+});
+
+describe('per-object name/identity memoization', () => {
+  it('computes a member object once, across passes', () => {
+    const member = makeMember({ first_name: 'Immutable' });
+    const name = memberName(member);
+    const identity = memberIdentityKey(member);
+    // Parsed members are immutable; the cache serves the same object in
+    // merge/count/build/row/haystack passes without recomputation.
+    member.first_name = 'Mutated';
+    expect(memberName(member)).toBe(name);
+    expect(memberIdentityKey(member)).toBe(identity);
   });
 });

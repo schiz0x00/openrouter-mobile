@@ -10,9 +10,9 @@
  *     and the chevron flips in RTL.
  */
 
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { I18nManager, PixelRatio, Platform, StyleSheet, View } from 'react-native';
+import { Dimensions, I18nManager, PixelRatio, Platform, StyleSheet, View } from 'react-native';
 
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
@@ -355,6 +355,24 @@ describe('ListRow', () => {
     expect(defaultBody.paddingVertical).toBe(themes.light.spacing.md);
   });
 
+  it('clips the inset pressed fill to rounded corners; a non-inset row stays square', async () => {
+    await renderInTheme(
+      <>
+        <ListRow title="Plain" testID="plainrow" onPress={jest.fn()} />
+        <ListRow title="Inset" inset testID="insetpressed" onPress={jest.fn()} />
+      </>
+    );
+    // The radius rides the same Pressable style object as the
+    // surfacePressed pressed/hover fill, so that fill cannot spill square
+    // past a padded card's corners. A non-inset row owns its full-bleed
+    // edge and reserves no radius.
+    const eitherRadius = [themes.light.radius.md, themes.dark.radius.md];
+    const insetStyle = flatten(screen.getByTestId('insetpressed') as unknown as StyleNode);
+    expect(eitherRadius).toContain(insetStyle.borderRadius);
+    const plainStyle = flatten(screen.getByTestId('plainrow') as unknown as StyleNode);
+    expect(plainStyle.borderRadius).toBeUndefined();
+  });
+
   it('inherits compact density from an enclosing RowGroup', async () => {
     await renderInTheme(
       <RowGroup density="compact">
@@ -488,6 +506,56 @@ describe('Segmented wraps four options onto two rows at large font scale', () =>
       spy.mockRestore();
     }
   });
+
+  it('applies a mid-session font-scale change without a remount', async () => {
+    // Dynamic Type is enlarged in Settings while the app is backgrounded;
+    // the user returns to this same mount. The wrap decision subscribes to
+    // `Dimensions` change (seeded by the render-time `PixelRatio` read), so
+    // the two-row layout engages then — a render-only read kept the stale
+    // single row, ellipsizing labels at 2x for exactly those users.
+    const scaleSpy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(1);
+    const changeHandlers: ((event: {
+      window: { width: number; height: number; scale: number; fontScale: number };
+      screen: { width: number; height: number; scale: number; fontScale: number };
+    }) => void)[] = [];
+    const dimensionsSpy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: never
+    ) => {
+      if (type === 'change') changeHandlers.push(handler);
+      return { remove: jest.fn() };
+    }) as never);
+    let root: unknown;
+    const flexWrapNow = () =>
+      flatten(findByAccessibilityRole(root, 'radiogroup') as StyleNode).flexWrap;
+    try {
+      ({ root } = await renderInTheme(
+        <Segmented options={resetOptions} value="daily" onChange={jest.fn()} />
+      ));
+      expect(flexWrapNow()).toBe('nowrap');
+      expect(changeHandlers.length).toBeGreaterThan(0);
+
+      const frame = { width: 360, height: 740, scale: 2, fontScale: 2 };
+      await act(async () => {
+        for (const handler of changeHandlers) handler({ window: frame, screen: frame });
+      });
+      expect(flexWrapNow()).toBe('wrap');
+      expect(
+        flatten(screen.getByRole('radio', { name: 'Monthly' }) as unknown as StyleNode).flexBasis
+      ).toBe('48%');
+
+      // And back down again: the subscription is live for the whole mount,
+      // not a one-shot re-read.
+      await act(async () => {
+        for (const handler of changeHandlers)
+          handler({ window: { ...frame, fontScale: 1 }, screen: { ...frame, fontScale: 1 } });
+      });
+      expect(flexWrapNow()).toBe('nowrap');
+    } finally {
+      scaleSpy.mockRestore();
+      dimensionsSpy.mockRestore();
+    }
+  });
 });
 
 describe('Avatar emoji-led labels', () => {
@@ -618,6 +686,12 @@ describe('Segmented per-option disabled', () => {
 });
 
 describe('ListRow forwarded ref', () => {
+  it('keeps its display name through the memo wrapper', () => {
+    // `memo(forwardRef(...))` must not anonymous-wrap the row: diagnostics
+    // (and any name-based lookup) still see `ListRow`.
+    expect(ListRow.displayName).toBe('ListRow');
+  });
+
   it('forwards the ref to the pressable host so callers can refocus the row', async () => {
     const ref = React.createRef<View>();
     await renderInTheme(<ListRow ref={ref} title="Monthly budget" onPress={jest.fn()} />);

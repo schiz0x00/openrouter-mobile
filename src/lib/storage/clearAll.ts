@@ -69,8 +69,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Image } from 'expo-image';
 import { Platform } from 'react-native';
 
-import { clearCopiedSecretNow } from './clipboardSecret';
+import { clearCopiedSecretNow, deleteStoredClipboardComparator } from './clipboardSecret';
+import { claimCredentialSupersession } from './credentialSupersession';
 import { clearPublicQueryCache } from './queryCache';
+import { suppressAppStorageWrites } from './storageWriteSuppression';
 import { clearCredential } from './vault';
 
 /**
@@ -264,6 +266,27 @@ export async function clearAllLocalData(
   wipeGeneration += 1;
   notifyWipeGenerationChanged(wipeGeneration);
 
+  // 0b. Claim the credential supersession token, also synchronously. An
+  // in-flight `connect`/`verify` that started before the wipe holds a token
+  // from `state/credential.ts`'s counter — the same counter, housed in
+  // `credentialSupersession.ts` — so claiming here makes every resumption
+  // check it makes from this line on (`superseded(mine)` after its probe,
+  // after dropping the account cache, after saving) fail closed instead of
+  // resurrecting the credential (or re-persisting its profile) behind the
+  // wipe's keychain clear. The wipe therefore keeps its "one complete wipe"
+  // promise standalone, without depending on the caller also running a
+  // `disconnect()` afterwards to re-claim the token.
+  claimCredentialSupersession();
+
+  // 0c. Suppress app AsyncStorage writes for the rest of the process,
+  // synchronously and before the inventory below: the theme, visibility and
+  // credential-profile writers now no-op (see `storageWriteSuppression.ts`),
+  // so a write in flight at this moment cannot land after the step-3 sweep
+  // and resurrect a key this wipe reports deleted. The sweep still
+  // re-enumerates (step 3) for a write that landed before suppression took
+  // effect in its writer.
+  suppressAppStorageWrites();
+
   // 0. Inventory AsyncStorage *before* anything is deleted.
   //
   // This has to happen first because step 2 removes the mirrored credential
@@ -281,7 +304,7 @@ export async function clearAllLocalData(
       queriesInCacheAtStart = queryClient.getQueryCache?.().getAll().length ?? 0;
       await queryClient.cancelQueries();
     } catch (err) {
-      errors.push(describe('Could not cancel in-flight requests', err));
+      errors.push(describe('Could not stop requests that were still running', err));
     }
   }
 
@@ -306,7 +329,7 @@ export async function clearAllLocalData(
     const settled = await awaitPendingMutations(queryClient);
     if (!settled) {
       errors.push(
-        'Some in-flight changes did not finish before the cache was cleared. ' +
+        'Some changes were still finishing when the cache was cleared. ' +
           'Close and reopen the app to be sure nothing remains.'
       );
     }
@@ -334,6 +357,12 @@ export async function clearAllLocalData(
     }
   } catch (err) {
     errors.push(describe('Could not clear the clipboard', err));
+  } finally {
+    // The persisted SHA-256 comparator is credential-derived data at rest:
+    // drop it regardless of the clipboard outcome (the failure above is
+    // still reported). The helper never throws and leaves the in-memory
+    // registry untouched, so a failed clear can still retry in-session.
+    deleteStoredClipboardComparator();
   }
   try {
     await Image.clearMemoryCache();
@@ -364,7 +393,7 @@ export async function clearAllLocalData(
         errors.push('Some cached account data could not be cleared from memory.');
       }
     } catch (err) {
-      errors.push(describe('Could not clear the in-memory query cache', err));
+      errors.push(describe('Could not clear cached account data from memory', err));
     }
   } else {
     errors.push('No query cache was supplied, so account data may remain in memory.');
@@ -404,7 +433,17 @@ async function removeAppStorage(errors: string[], baseline: Set<string>): Promis
   // the count is the number of things really deleted rather than the number of
   // things the app can imagine deleting.
   const removed = new Set<string>();
-  const targets = [...baseline].filter(
+  // Re-enumerate and union with the start-of-wipe baseline: a namespaced
+  // write that landed *after* the baseline inventory — during the mutation
+  // settle, which can spend ~2s here — must be swept and reported too, or
+  // the wipe claims a clean sweep over a key it left/never saw. Re-enumeration
+  // alone cannot catch a write completing after the `multiRemove` below;
+  // that half is the process-lifetime write suppression claimed at wipe
+  // start (step 0c), which turns those late writes into no-ops at their
+  // writers. Together: enumerated-then-written is caught here, still-in-flight
+  // is refused there.
+  const current = await readStorageKeys(errors);
+  const targets = [...new Set([...baseline, ...current])].filter(
     (key) => key.startsWith(STORAGE_NAMESPACE) || PERSISTED_STORAGE_KEYS.includes(key)
   );
 

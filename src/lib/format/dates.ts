@@ -49,11 +49,6 @@ export function startOfUtcDay(date: Date): Date {
   return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
 }
 
-/** The most recent *completed* UTC day. `/activity` never includes today. */
-export function lastCompletedUtcDay(now: Date = new Date()): Date {
-  return new Date(startOfUtcDay(now).getTime() - DAY_MS);
-}
-
 /**
  * Builds a range ending at `now`.
  *
@@ -186,27 +181,42 @@ export function fillTimeBuckets(
   start: Date,
   end: Date,
   granularity: TimeRange['granularity'],
-  rows: readonly { bucketStart: Date; value: number }[]
-): { bucketStart: Date; value: number }[] {
+  rows: readonly { bucketStart: Date; value: number; reported?: boolean }[]
+): { bucketStart: Date; value: number; reported: boolean }[] {
   const step = granularityToMs(granularity);
   const startMs = start.getTime();
   const endMs = end.getTime();
-  const byBucket = new Map<number, number>();
+  const byBucket = new Map<number, { value: number; reported: boolean }>();
   for (const row of rows) {
-    // A row more than one step before the start is not "the bucket containing
-    // the start" — it is a stray from an earlier window, and `bucketKey`'s
-    // clamp would dump its full value into the first bin. Within one step is
-    // the legitimate case: a week bucket that begins before a mid-week start
-    // still contains it. `buildTimeSeries` already guards this upstream; the
-    // guard here keeps any direct caller honest too.
-    if (row.bucketStart.getTime() < startMs - step) continue;
+    // A row at or more than one step before the start is not "the bucket
+    // containing the start" — it is a stray from an earlier window, and
+    // `bucketKey`'s clamp would dump its full value into the first bin. A
+    // containing bucket `[t, t + step)` must satisfy `t + step > start`:
+    // within one step is the legitimate case (a week bucket that begins
+    // before a mid-week start still contains it), but a bucket ending
+    // exactly at `start` (`t === start - step`) contains no window time.
+    // `buildTimeSeries` already guards this upstream; the guard here keeps
+    // any direct caller honest too.
+    if (row.bucketStart.getTime() <= startMs - step) continue;
     const key = bucketKey(start, granularity, row.bucketStart);
-    byBucket.set(key, (byBucket.get(key) ?? 0) + row.value);
+    const existing = byBucket.get(key);
+    byBucket.set(key, {
+      value: (existing?.value ?? 0) + row.value,
+      // Reported when any row for this bucket carried the metric — a
+      // reported 0 counts, an absent or unreported row does not. Rows that
+      // predate the flag (no `reported`) contribute `false`.
+      reported: (existing?.reported ?? false) || row.reported === true,
+    });
   }
 
-  const out: { bucketStart: Date; value: number }[] = [];
+  const out: { bucketStart: Date; value: number; reported: boolean }[] = [];
   for (let t = startMs; t < endMs; t += step) {
-    out.push({ bucketStart: new Date(t), value: byBucket.get(t) ?? 0 });
+    const bucket = byBucket.get(t);
+    out.push({
+      bucketStart: new Date(t),
+      value: bucket?.value ?? 0,
+      reported: bucket?.reported ?? false,
+    });
   }
   return out;
 }
@@ -226,6 +236,24 @@ let timeFmt: Intl.DateTimeFormat | undefined;
 const timeFormat = (): Intl.DateTimeFormat =>
   (timeFmt ??= new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }));
 
+/**
+ * Offset-bearing variants of the hour/full formatters, for the hourly
+ * readout path only. On the DST fall-back day the device zone repeats an
+ * hour (`1:00 AM` EDT, then `1:00 AM` EST): with no zone named, two buckets
+ * an hour apart announce identically in the scrub readout and the peak
+ * caption. `shortOffset` (`GMT-4`/`GMT-5`) distinguishes them in every zone,
+ * including the ones with no abbreviation to lean on. Axis ticks keep the
+ * plain formatter (see `formatHourAxisLabel`): width there is the point,
+ * and a tick set with no repeated hour needs no disambiguation.
+ */
+let timeOffsetFmt: Intl.DateTimeFormat | undefined;
+const timeOffsetFormat = (): Intl.DateTimeFormat =>
+  (timeOffsetFmt ??= new Intl.DateTimeFormat(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'shortOffset',
+  }));
+
 let fullFmt: Intl.DateTimeFormat | undefined;
 const fullFormat = (): Intl.DateTimeFormat =>
   (fullFmt ??= new Intl.DateTimeFormat(undefined, {
@@ -233,6 +261,16 @@ const fullFormat = (): Intl.DateTimeFormat =>
     day: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
+  }));
+
+let fullOffsetFmt: Intl.DateTimeFormat | undefined;
+const fullOffsetFormat = (): Intl.DateTimeFormat =>
+  (fullOffsetFmt ??= new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'shortOffset',
   }));
 
 let fullYearFmt: Intl.DateTimeFormat | undefined;
@@ -243,6 +281,17 @@ const fullYearFormat = (): Intl.DateTimeFormat =>
     year: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
+  }));
+
+let fullYearOffsetFmt: Intl.DateTimeFormat | undefined;
+const fullYearOffsetFormat = (): Intl.DateTimeFormat =>
+  (fullYearOffsetFmt ??= new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'shortOffset',
   }));
 
 /**
@@ -297,10 +346,36 @@ export function formatBucketLabel(date: Date, granularity: TimeRange['granularit
   }
 }
 
+/**
+ * Axis label for an hour tick. Identical to the plain time label unless
+ * another tick in the set carries the same local hour label — the fall-back
+ * repeat (`2026-11-01T05:00Z` and `06:00Z` are both `1:00 AM` in
+ * America/New_York) — in which case the offset is appended to *both*, so the
+ * two ticks read `1:00 AM GMT-4` / `1:00 AM GMT-5` instead of byte-identical
+ * labels for different buckets. A tick set with no collision is unchanged:
+ * width is why the axis stays time-only, and the offset is spent only where
+ * it buys disambiguation.
+ */
+export function formatHourAxisLabel(date: Date, tickDates: readonly Date[]): string {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '—';
+  const label = timeFormat().format(date);
+  const repeated = tickDates.some(
+    (other) =>
+      other instanceof Date &&
+      !Number.isNaN(other.getTime()) &&
+      other.getTime() !== date.getTime() &&
+      timeFormat().format(other) === label
+  );
+  return repeated ? timeOffsetFormat().format(date) : label;
+}
+
 /** Explicit calendar day (UTC) for expiry/removal dates — never Today/Yesterday. */
 export function formatCalendarDay(value: string | Date): string {
   const date = value instanceof Date ? value : parseCalendarDate(value);
-  if (!date) return '—';
+  // An Invalid Date object is truthy, so `!date` alone lets it reach the
+  // formatter and throw RangeError — the one formatter that broke the
+  // module's dash-instead-of-throwing contract. Same guard as its siblings.
+  if (!date || Number.isNaN(date.getTime())) return '—';
   return utcDayYearFormat().format(date);
 }
 
@@ -312,8 +387,17 @@ export function formatCalendarDay(value: string | Date): string {
  * would fabricate a label for a malformed server date.
  */
 function parseCalendarDate(value: string): Date | null {
-  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(value.trim());
+  const trimmed = value.trim();
+  // Anchored at the trailing side: end of string, or a `T`/space time suffix
+  // (a full timestamp still names its UTC day). Unanchored, `'2026-09-28junk'`
+  // matched the prefix and silently rendered as Sep 28.
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:$|[T ])/.exec(trimmed);
   if (!m) {
+    // Opens like a calendar date but trails garbage: malformed, not another
+    // format. Falling through to `new Date(value)` would resurrect it —
+    // `Date.parse('2026-09-28junk')` leniently yields an unrelated instant
+    // rather than NaN — and fabricate a label for a day nobody reported.
+    if (/^\d{4}-\d{1,2}-\d{1,2}/.test(trimmed)) return null;
     const d = new Date(value);
     return Number.isNaN(d.getTime()) ? null : d;
   }
@@ -326,10 +410,35 @@ function parseCalendarDate(value: string): Date | null {
   }
   return date;
 }
-/** Date+time label for hourly scrub readout (axis stays time-only). */
+
+/**
+ * Whether a string opens like a calendar date (`YYYY-MM-DD…`) but names no
+ * real day. `Date.parse` is lenient about exactly this shape — an impossible
+ * prefix (`2026-02-31`, `2026-04-31`, a non-leap `2026-02-29`) rolls over to a
+ * neighbouring real instant instead of failing — so instant paths that fall
+ * back to `Date.parse` must refuse it up front, reusing the anchored
+ * `parseCalendarDate` check (which also rejects trailing garbage) rather
+ * than re-deriving calendar validity.
+ */
+function hasImpossibleCalendarPrefix(value: string): boolean {
+  const t = value.trim();
+  return /^\d{4}-\d{1,2}-\d{1,2}/.test(t) && parseCalendarDate(t) === null;
+}
+
+/**
+ * Date+time label for the inspected bucket (axis stays time-only).
+ *
+ * Hour readouts carry the UTC offset: the readout is the one place a user
+ * (or a screen reader stepping the plot) lands on a single bucket, and on
+ * the fall-back day two distinct hour buckets share a wall-clock label —
+ * the offset is what tells the EDT hour from the EST hour. Week readouts
+ * say `week of …`: the value is a 7-day total beginning on that date, and a
+ * bare `Sep 28` over a seven-day figure presents the week as one day.
+ */
 export function formatBucketReadout(date: Date, granularity: TimeRange['granularity']): string {
   if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '—';
-  if (granularity === 'hour') return formatTimestamp(date);
+  if (granularity === 'hour') return formatTimestamp(date, { timeZoneName: true });
+  if (granularity === 'week') return `week of ${formatBucketLabel(date, 'day')}`;
   return formatBucketLabel(date, granularity);
 }
 
@@ -338,13 +447,22 @@ export function formatBucketReadout(date: Date, granularity: TimeRange['granular
  * instant falls outside the current year — without it, a key expiring next
  * March is indistinguishable from one expiring this March.
  */
-export function formatTimestamp(value: string | number | Date | null | undefined): string {
+export function formatTimestamp(
+  value: string | number | Date | null | undefined,
+  options?: { timeZoneName?: boolean }
+): string {
   if (value === null || value === undefined) return '—';
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return '—';
-  return date.getFullYear() === new Date().getFullYear()
-    ? fullFormat().format(date)
-    : fullYearFormat().format(date);
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  // `timeZoneName` appends the short UTC offset (`GMT-4`). Default off: most
+  // detail rows name an unambiguous instant and the offset is noise there.
+  // The hourly readout/peak paths turn it on, because a repeated fall-back
+  // hour is ambiguous without it (see `formatBucketReadout`).
+  if (options?.timeZoneName) {
+    return sameYear ? fullOffsetFormat().format(date) : fullYearOffsetFormat().format(date);
+  }
+  return sameYear ? fullFormat().format(date) : fullYearFormat().format(date);
 }
 
 /**
@@ -539,6 +657,11 @@ export function nextLimitReset(
   }
   if (value === 'monthly') return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
 
+  // An impossible calendar prefix (`2026-02-31…`) is not a date: `Date.parse`
+  // would leniently roll it over to a real instant and invent a countdown to
+  // a day nobody reported. Refuse it before that leniency can fire.
+  if (hasImpossibleCalendarPrefix(value)) return null;
+
   // A date, or a timestamp, in place of a cadence. Usable only if it parses and
   // is still ahead: a reset instant in the past means the key is stale, and
   // "in -2 days" is not a countdown.
@@ -548,17 +671,24 @@ export function nextLimitReset(
 }
 
 /**
- * `in 4h 12m`, `in 3 days`, `in under a minute`.
+ * `in 45m`, `in 4h 12m`, `in 3d 1h`, `in under a minute`.
  *
  * A countdown, not a timestamp: the reader's question is whether the cap in
  * front of them refills while they are still working. Every unit is floored
  * rather than rounded, so the figure never claims more time than is left.
+ *
+ * One compact unit system at every scale (`m`/`h`/`d`, minutes zero-padded
+ * whenever hours are shown). The previous cascade spelled units out in some
+ * bands (`45 min`, `1 day`, `21 days`) and abbreviated them in others
+ * (`2h 05m`, `3d 1h`), so a single countdown changed dialect as it crossed
+ * each boundary — the same caption reading two different languages a day
+ * apart.
  */
 export function formatCountdown(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return 'now';
   const minutes = Math.floor(ms / 60_000);
   if (minutes < 1) return 'in under a minute';
-  if (minutes < 60) return `in ${minutes} min`;
+  if (minutes < 60) return `in ${minutes}m`;
 
   const hours = Math.floor(minutes / 60);
   if (hours < 24) {
@@ -570,8 +700,8 @@ export function formatCountdown(ms: number): string {
 
   const days = Math.floor(hours / 24);
   const restHours = hours % 24;
-  if (restHours === 0) return days === 1 ? 'in 1 day' : `in ${days} days`;
-  return days < 14 ? `in ${days}d ${restHours}h` : `in ${days} days`;
+  if (restHours === 0) return `in ${days}d`;
+  return `in ${days}d ${restHours}h`;
 }
 
 /**
@@ -639,16 +769,43 @@ export function formatPointRangeLabel(
  * are different facts and only the caller knows which the `null` holds.
  *
  * `now` is a parameter (defaulting to the current instant) so the boundary
- * is testable without a clock, following `formatDayLabel`'s precedent. The
- * comparison is between instants, so timezones do not enter into it; an
- * expiry at exactly `now` is already expired, and one exactly 30 days out
- * is not yet `'soon'`.
+ * is testable without a clock, following `formatDayLabel`'s precedent. For
+ * timestamps the comparison is between instants, so timezones do not enter
+ * into it; an expiry at exactly `now` is already expired, and one exactly
+ * 30 days out is not yet `'soon'`. A bare `YYYY-MM-DD` string is instead
+ * compared as a UTC calendar day against today (see the branch below).
  */
 export function expiryState(
   iso: string | Date | null | undefined,
   now: Date = new Date()
 ): 'expired' | 'soon' | 'ok' | null {
   if (iso === null || iso === undefined) return null;
+  // A bare calendar date (`YYYY-MM-DD` — a model's `expiration_date`, "after
+  // this day the model may be removed") names a whole UTC day, not the
+  // instant at its start. Compared as instants, `Date.parse('2026-09-28')`
+  // is midnight at the *start* of Sep 28, so the date already read
+  // `'expired'` for all of Sep 28 — and the 30-day `soon` boundary sat up to
+  // a day early. Compare calendar days instead: expired only once the date
+  // is strictly before today (UTC), soon within the next 30 days. An
+  // impossible bare date (`2026-02-31`) judges nothing, like any other
+  // unparseable input. Timestamps and `Date`s keep instant semantics, so a
+  // key's `expires_at` is judged exactly as before.
+  if (typeof iso === 'string') {
+    // An impossible calendar prefix judges nothing, whatever follows it: a
+    // bare `2026-02-31` is refused by the branch below, but a timestamped
+    // `2026-02-31T…` would otherwise reach the lenient `Date.parse` below
+    // and roll over to a real (wrong) instant.
+    if (hasImpossibleCalendarPrefix(iso)) return null;
+    const trimmed = iso.trim();
+    if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(trimmed)) {
+      const day = parseCalendarDate(trimmed);
+      if (!day) return null;
+      const dayDiff = Math.round((day.getTime() - startOfUtcDay(now).getTime()) / DAY_MS);
+      if (dayDiff < 0) return 'expired';
+      if (dayDiff < 30) return 'soon';
+      return 'ok';
+    }
+  }
   const expiryMs = iso instanceof Date ? iso.getTime() : Date.parse(iso);
   if (!Number.isFinite(expiryMs)) return null;
   const diffMs = expiryMs - now.getTime();

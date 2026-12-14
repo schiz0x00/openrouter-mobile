@@ -17,6 +17,7 @@ import {
   Pressable,
   StyleSheet,
   View,
+  useWindowDimensions,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
@@ -32,6 +33,7 @@ import {
   formatPercent,
   NO_SPEND_CAP_LABEL,
 } from '../../lib/format/numbers';
+import { IconButton } from './Button';
 import { Icon } from './Icon';
 import { Text, type TextTone } from './Text';
 import { announce } from './States';
@@ -43,6 +45,22 @@ import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
  * wording has exactly one home shared with `components/keys/keyForm`.
  */
 export { NO_SPEND_CAP_LABEL };
+
+/**
+ * A token line height scaled by the user's font scale, for *reserved slots*
+ * that stand in for real text (`Stat` label/detail reserves, the
+ * `MoneyDisplay` caption slot). RN scales a `Text` line box with
+ * `fontScale` but never scales a dp style value, so a raw token height
+ * reserves a 1x slot for a 2x line — exactly the stagger/shift the slot
+ * exists to prevent. Same rule as the unexported `useScaledLineHeight` in
+ * `States` (the `PreviousWindowNote` precedent); kept local because
+ * `States` does not export it and this module already imports from there
+ * only for `announce`.
+ */
+function scaledLineHeight(lineHeight: number, fontScale: number): number {
+  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  return lineHeight * scale;
+}
 
 export interface StatProps {
   label: string;
@@ -66,6 +84,24 @@ export interface StatProps {
   style?: StyleProp<ViewStyle>;
   /** Reserve an empty delta slot so grid details align (#14). */
   reserveDeltaSlot?: boolean;
+  /**
+   * Reserve the full two-line label height (opt-in, grid/trio contexts
+   * only). The label allows two lines, so at Dynamic Type ≥1.3x a label
+   * like "Cost per request" wraps in a half-width cell while "Reasoning
+   * share" fits one line — pushing one tile's value a line below its
+   * sibling. Reserving two lines here aligns the values; off by default
+   * because a standalone stat has no sibling to align with and the second
+   * line would be dead height on every 1x render.
+   */
+  reserveLabelLines?: boolean;
+  /**
+   * Reserve the detail block when no `detail` is given — and hold real
+   * details to the same reserved height — so a detail-less tile in a grid
+   * does not end a caption line above its siblings (only `Reasoning`
+   * carries a detail in the Overview grid; Requests/Tokens/Cost usually
+   * carry none). Opt-in for the same reason as `reserveLabelLines`.
+   */
+  reserveDetailSlot?: boolean;
   /** Detail line cap (default 2; raise for long caveats). */
   detailLines?: number;
 }
@@ -82,8 +118,22 @@ export function Stat({
   align = 'left',
   style,
   reserveDeltaSlot = false,
+  reserveLabelLines = false,
+  reserveDetailSlot = false,
   detailLines = 2,
 }: StatProps) {
+  const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
+  // Reserved-block heights, fontScale-scaled (see `scaledLineHeight`): the
+  // real overline/caption lines scale with Dynamic Type, so the reserves
+  // must too or they stop reserving anything at exactly the sizes (≥1.3x)
+  // where labels start wrapping unevenly.
+  const reservedLabelHeight = reserveLabelLines
+    ? scaledLineHeight(theme.type.overline.lineHeight, fontScale) * 2
+    : undefined;
+  const reservedDetailHeight = reserveDetailSlot
+    ? scaledLineHeight(theme.type.caption.lineHeight, fontScale) * detailLines
+    : undefined;
   return (
     <View
       style={[
@@ -91,7 +141,12 @@ export function Stat({
         style,
       ]}
     >
-      <Text variant="overline" tone="tertiary" numberOfLines={2}>
+      <Text
+        variant="overline"
+        tone="tertiary"
+        numberOfLines={2}
+        style={reservedLabelHeight !== undefined ? { minHeight: reservedLabelHeight } : undefined}
+      >
         {label}
       </Text>
       {/* Two lines, never shrunk to fit: `adjustsFontSizeToFit` made
@@ -136,9 +191,30 @@ export function Stat({
           variant="caption"
           tone="tertiary"
           numberOfLines={detailLines}
-          style={{ marginTop: 2 }}
+          style={[
+            { marginTop: 2 },
+            // Grid contexts reserve the same detail block whether or not
+            // this tile has a detail, so one-line details sit in the same
+            // block a detail-less sibling reserves invisibly below.
+            reservedDetailHeight !== undefined ? { minHeight: reservedDetailHeight } : null,
+          ]}
         >
           {detail}
+        </Text>
+      ) : reserveDetailSlot ? (
+        // Invisible detail placeholder, same variant/margin/reserved
+        // height as a real detail (the `reserveDeltaSlot` precedent
+        // above): layout, not content, so hidden from AT.
+        <Text
+          variant="caption"
+          tone="tertiary"
+          numberOfLines={detailLines}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
+          style={{ marginTop: 2, opacity: 0, minHeight: reservedDetailHeight }}
+        >
+          {' '}
         </Text>
       ) : null}
     </View>
@@ -549,9 +625,17 @@ export function Chip({
   selected,
   selectionRole = 'checkbox',
   disabled = false,
+  accessibilityLabel,
   style,
 }: {
   label: string;
+  /**
+   * Spoken name for a pressable chip when the visible `label` is too terse
+   * to announce alone (the guardrails region toggle: visible `US`, spoken
+   * `Data region US`). Defaults to `label`, so existing callers are
+   * unchanged; the visible text never changes.
+   */
+  accessibilityLabel?: string;
   tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' | 'info' | 'management';
   onPress?: () => void;
   /**
@@ -579,10 +663,56 @@ export function Chip({
     info: { bg: theme.colors.infoSubtle, fg: theme.colors.info },
     management: { bg: theme.colors.surfacePressed, fg: theme.colors.textSecondary },
   };
+  // Per-tone pressed fills. The house rule (`Button`) is a fill wash, never
+  // container opacity — at 0.72 opacity every light label tone fell to
+  // 2.8–3.5:1, below AA for its 11pt label, and on web `hovered` held that
+  // wash indefinitely. A single `surfacePressed` swap cannot carry these
+  // tones (neutral/management already sit on it), so each tone steps to
+  // its own stronger fill, verified against its unchanged label colour in
+  // BOTH themes (light is the binding theme):
+  //   accent   → `selectedSubtle`   4.62:1 on `accent` (the one-step-
+  //              stronger accent wash the tokens already pin at ≥4.5)
+  //   success  → `surfacePressed`    4.68:1 on `success`
+  //   warning  → `surfacePressed`    5.12:1 on `warning`
+  //   danger   → `surfacePressed`    4.91:1 on `danger`
+  //   info     → `surfacePressed`    4.94:1 on `info`
+  //   neutral/management → `track`  6.09:1 light / 5.30:1 dark on
+  //              `textSecondary` (one step beyond their `surfacePressed`
+  //              base in each theme).
+  // Semantic tones take the neutral pressed ground: their label colour
+  // keeps the hue, and no stronger same-hue wash token exists that still
+  // clears 4.5:1 in light (`track` fails success/danger/info there).
+  const pressedBgMap: Record<string, string> = {
+    neutral: theme.colors.track,
+    accent: theme.colors.selectedSubtle,
+    success: theme.colors.surfacePressed,
+    warning: theme.colors.surfacePressed,
+    danger: theme.colors.surfacePressed,
+    info: theme.colors.surfacePressed,
+    management: theme.colors.track,
+  };
   const base = map[tone] ?? map.neutral!;
   const c = disabled ? { bg: theme.colors.surfacePressed, fg: theme.colors.textDisabled } : base;
   const isToggle = selected !== undefined;
   const showCheck = isToggle && selected && Boolean(onPress);
+  // Press/hover state for the pill's own fill wash. Tracked here (the
+  // `InlineLink` hover-state precedent in `States`) because the wash
+  // lands on the inner pill `View`, which the outer `Pressable` style
+  // callback cannot reach. Hover reads the same fill as press (`Button`
+  // parity) — verified ≥4.5:1 above, so holding it on web hover is safe
+  // in a way the old opacity wash never was.
+  const [pressActive, setPressActive] = React.useState(false);
+  const [hoverActive, setHoverActive] = React.useState(false);
+  const showPressedFill = Boolean(onPress) && !disabled && (pressActive || hoverActive);
+  const effectiveBg = showPressedFill ? (pressedBgMap[tone] ?? pressedBgMap.neutral!) : c.bg;
+  // The primitive owns its haptic (the `ToggleRow` contract): a chip is a
+  // checkbox/radio toggle or a button, and callers must not add their own.
+  // Both the tap path and the web Space path below route through here.
+  const handlePress = React.useCallback(() => {
+    if (disabled) return;
+    void haptics.selection();
+    onPress?.();
+  }, [disabled, onPress]);
 
   const body = (
     <View
@@ -590,7 +720,7 @@ export function Chip({
         styles.chip,
         {
           borderRadius: theme.radius.pill,
-          backgroundColor: c.bg,
+          backgroundColor: effectiveBg,
           ...(showCheck ? { borderWidth: theme.hairline, borderColor: c.fg } : null),
           // Pressable chips sit centered in their 44pt-minimum target box
           // (below); a bare minWidth would leave the pill left-aligned with
@@ -602,7 +732,17 @@ export function Chip({
       {showCheck ? <Icon name="check" size={11} color={c.fg} /> : null}
       <Text
         variant="micro"
-        style={{ color: c.fg, ...(showCheck ? { fontWeight: '700' as const } : null) }}
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={{
+          color: c.fg,
+          // Shrinkable within the pill's `maxWidth: '100%'` so a long label
+          // ellipsises inside its card instead of pushing the pill past
+          // the card edge; short labels are unaffected.
+          flexShrink: 1,
+          minWidth: 0,
+          ...(showCheck ? { fontWeight: '700' as const } : null),
+        }}
       >
         {label}
       </Text>
@@ -610,20 +750,31 @@ export function Chip({
   );
 
   if (!onPress) return body;
-  // The visual chip stays ~22pt; the touch target is brought up to the 44pt
-  // house minimum vertically with hitSlop alone, so the next caller cannot
-  // ship a tappable chip (a guardrail region selector did) below the
-  // floor. Horizontal slop stays 0: in a dense wrap row a ~11pt sideways
-  // slop overlaps the neighbouring chip in the gap, while the vertical
-  // slop is what reaches the 44pt floor the house rule measures.
+  // The visual pill stays ~22pt; the touch target reaches the 44pt house
+  // minimum differently per platform. Native: vertical hitSlop alone
+  // (horizontal stays 0 — sideways slop would overlap the neighbouring
+  // chip in a dense wrap row). Web: react-native-web's Pressable has no
+  // hitSlop handling at all, so the slop-only target was a real ~22px box
+  // (the guardrails region selector shipped exactly that); web instead
+  // gets a real `minHeight: 44` box on the `Pressable` with the pill
+  // centred in it (`FilterPill`/`Button` precedent) and no slop.
+  const isWeb = Platform.OS === 'web';
   const chipHeight = theme.type.micro.lineHeight + theme.spacing.xs * 2;
   const verticalSlop = Math.max(0, Math.ceil((44 - chipHeight) / 2));
   return (
     <Pressable
-      onPress={onPress}
+      onPress={handlePress}
+      onPressIn={() => {
+        if (!disabled) setPressActive(true);
+      }}
+      onPressOut={() => setPressActive(false)}
+      onHoverIn={() => {
+        if (!disabled) setHoverActive(true);
+      }}
+      onHoverOut={() => setHoverActive(false)}
       disabled={disabled}
       accessibilityRole={isToggle ? selectionRole : 'button'}
-      accessibilityLabel={label}
+      accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{
         selected: selected ?? false,
         disabled,
@@ -640,23 +791,21 @@ export function Chip({
             onKeyDown: (e: { key: string; preventDefault?: () => void; repeat?: boolean }) => {
               if (e.key === ' ' && !disabled && !e.repeat) {
                 e.preventDefault?.();
-                onPress();
+                handlePress();
               }
             },
           } as Record<string, unknown>)
         : null)}
-      hitSlop={{ top: verticalSlop, bottom: verticalSlop, left: 0, right: 0 }}
-      style={({
-        pressed,
-        hovered,
-        focused,
-      }: {
-        pressed: boolean;
-        hovered?: boolean;
-        focused?: boolean;
-      }) => [
-        { minWidth: 44, alignItems: 'center' },
-        (pressed || hovered) && !disabled ? { opacity: theme.press.opacity } : null,
+      hitSlop={isWeb ? 0 : { top: verticalSlop, bottom: verticalSlop, left: 0, right: 0 }}
+      style={({ focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => [
+        // No opacity wash here, pressed or hovered (`Button` house rule):
+        // the fill change lands on the pill itself via `effectiveBg`
+        // above. Web adds the real box (see the `isWeb` note above).
+        {
+          minWidth: 44,
+          alignItems: 'center',
+          ...(isWeb ? { minHeight: 44, justifyContent: 'center' as const } : null),
+        },
         focused && !disabled
           ? {
               outlineColor: theme.colors.accent,
@@ -774,9 +923,17 @@ export function MoneyDisplay({
   align?: 'left' | 'center';
 }) {
   const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
+  const isWeb = Platform.OS === 'web';
   const [showExact, setShowExact] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
   const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Caption-slot reservation (below): the wrapped line counts of the two
+  // texts that can occupy the slot under the figure, measured once at
+  // mount by hidden measurer texts so the copied confirmation — much
+  // longer than any caption — can swap in without growing the hero.
+  const [copiedLines, setCopiedLines] = React.useState(1);
+  const [captionLines, setCaptionLines] = React.useState(1);
   React.useEffect(
     () => () => {
       if (timer.current) clearTimeout(timer.current);
@@ -800,61 +957,190 @@ export function MoneyDisplay({
         if (ok === false) throw new Error('refused');
         rememberCopiedSecret(formatted);
         setCopied(true);
+        // Success haptic on copy *completion* (the primitive owns it):
+        // the figure toggle stays silent — not every press here is a
+        // completed action worth a notification.
+        void haptics.success();
         announce(copiedMessage);
         if (timer.current) clearTimeout(timer.current);
         timer.current = setTimeout(() => setCopied(false), 2200);
       })
       .catch(() => announce('Copy failed'));
   }, [amount, copiedMessage]);
+  // One activation for the figure on every platform: toggle when the two
+  // formats differ; on web, where long-press and custom accessibility
+  // actions do not exist in react-native-web, activation copies when
+  // there is nothing to toggle (Enter reaches here via RNW's native
+  // button activation, Space via the hand-wired handler below — the
+  // `ToggleRow`/`Chip` precedent). Native keeps toggle-or-nothing here:
+  // its copy path is long-press / the custom accessibility action.
+  const activateFigure = React.useCallback(() => {
+    if (toggleDiffers) {
+      setShowExact((v) => !v);
+    } else if (isWeb) {
+      copyExact();
+    }
+  }, [toggleDiffers, isWeb, copyExact]);
+  // The caption slot always reserves the tallest of the texts that can
+  // occupy it (the ~127-char copied confirmation vs the usual one-line
+  // caption), measured at the slot's real width by the hidden measurers
+  // below and scaled by fontScale — so swapping caption → copied message
+  // on copy changes the words, never the hero's height. Before the first
+  // measurement lands the slot reserves one line (the pre-reserve
+  // behaviour); measurement happens on mount, long before any copy.
+  const slotLines = Math.max(copiedLines, caption ? captionLines : 1);
+  const slotMinHeight = slotLines * scaledLineHeight(theme.type.caption.lineHeight, fontScale);
+  const slotText = copied ? copiedMessage : caption;
+  const measureLines =
+    (measure: React.Dispatch<React.SetStateAction<number>>) =>
+    (event: { nativeEvent: { lines: unknown[] } }) => {
+      const lines = event.nativeEvent.lines.length;
+      if (lines > 0) measure((prev) => (prev === lines ? prev : lines));
+    };
+  const measurerProps = {
+    accessibilityElementsHidden: true,
+    importantForAccessibility: 'no-hide-descendants' as const,
+    ...(isWeb ? ({ 'aria-hidden': true } as Record<string, unknown>) : null),
+  };
+  const measurerStyle = { position: 'absolute', left: 0, right: 0, top: 0, opacity: 0 } as const;
   return (
     <View style={align === 'center' ? styles.centered : undefined}>
-      <Pressable
-        disabled={!canInspect}
-        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
-          pressed && canInspect ? { opacity: theme.press.opacity } : null,
-          focused && canInspect
-            ? {
-                outlineColor: theme.colors.accent,
-                outlineWidth: 2,
-                outlineStyle: 'solid' as const,
-              }
-            : null,
-        ]}
-        accessibilityRole={canInspect ? 'button' : undefined}
-        // The name is always the string actually on screen (label-in-name):
-        // naming the exact figure while compact is displayed made the
-        // visible "$12.4K" unmatchable by Voice Control, and naming it
-        // while the two formats are identical promised a switch that
-        // switches nothing.
-        accessibilityLabel={canInspect ? displayedText : undefined}
-        accessibilityHint={
-          canInspect
-            ? toggleDiffers
-              ? `Activate to show ${showExact ? 'compact' : 'exact'} amount. Long press to copy exact amount`
-              : 'Long press to copy exact amount'
-            : undefined
-        }
-        accessibilityActions={
-          canInspect ? [{ name: 'copyExact', label: 'Copy exact amount' }] : undefined
-        }
-        onAccessibilityAction={(event) => {
-          if (event.nativeEvent.actionName === 'copyExact') copyExact();
-        }}
-        onPress={() => {
-          if (toggleDiffers) setShowExact((v) => !v);
-        }}
-        onLongPress={copyExact}
-      >
-        <Text variant="display">{displayedText}</Text>
-      </Pressable>
-      {copied ? (
-        <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-          {copiedMessage}
-        </Text>
-      ) : caption ? (
-        <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-          {caption}
-        </Text>
+      <View style={styles.moneyFigureRow}>
+        <Pressable
+          disabled={!canInspect}
+          style={({
+            pressed,
+            hovered,
+            focused,
+          }: {
+            pressed: boolean;
+            hovered?: boolean;
+            focused?: boolean;
+          }) => [
+            // Fill wash, never opacity (`Button` house rule): the pressed
+            // figure sits on `surfacePressed` for the press itself, and
+            // hover takes the same wash on web for parity with siblings
+            // (`PressableCard`/`Button`) — a fill, never a layout shift.
+            (pressed || hovered) && canInspect
+              ? {
+                  backgroundColor: theme.colors.surfacePressed,
+                  borderRadius: theme.radius.sm,
+                }
+              : null,
+            focused && canInspect
+              ? {
+                  outlineColor: theme.colors.accent,
+                  outlineWidth: 2,
+                  outlineStyle: 'solid' as const,
+                }
+              : null,
+          ]}
+          accessibilityRole={canInspect ? 'button' : undefined}
+          // The name is always the string actually on screen (label-in-name):
+          // naming the exact figure while compact is displayed made the
+          // visible "$12.4K" unmatchable by Voice Control, and naming it
+          // while the two formats are identical promised a switch that
+          // switches nothing. The one web exception appends the copy
+          // action when activation *is* the copy (nothing to toggle):
+          // RNW drops `accessibilityHint`, so without it a web SR/keyboard
+          // user hears a bare "$12.40, button" with no discoverable way to
+          // copy except the visible button beside the figure.
+          accessibilityLabel={
+            canInspect
+              ? isWeb && !toggleDiffers
+                ? `${displayedText}, copy exact amount`
+                : displayedText
+              : undefined
+          }
+          // Native hint only: RNW drops `accessibilityHint`, so on web the
+          // label above (no-toggle case) and the visible copy button carry
+          // the instruction instead of a hint that never reaches anyone.
+          accessibilityHint={
+            !isWeb && canInspect
+              ? toggleDiffers
+                ? `Activate to show ${showExact ? 'compact' : 'exact'} amount. Long press to copy exact amount`
+                : 'Long press to copy exact amount'
+              : undefined
+          }
+          accessibilityActions={
+            canInspect ? [{ name: 'copyExact', label: 'Copy exact amount' }] : undefined
+          }
+          onAccessibilityAction={(event) => {
+            if (event.nativeEvent.actionName === 'copyExact') copyExact();
+          }}
+          {...(isWeb && canInspect
+            ? ({
+                // Space scrolls a div-button in RNW instead of activating
+                // it (Enter activates natively) — wired by hand exactly as
+                // `ToggleRow`/`Chip` do, key-repeat ignored.
+                onKeyDown: (e: { key: string; preventDefault?: () => void; repeat?: boolean }) => {
+                  if (e.key === ' ' && !e.repeat) {
+                    e.preventDefault?.();
+                    activateFigure();
+                  }
+                },
+              } as Record<string, unknown>)
+            : null)}
+          onPress={activateFigure}
+          onLongPress={copyExact}
+        >
+          <Text variant="display">{displayedText}</Text>
+        </Pressable>
+        {/* Web copy affordance: long-press and accessibility actions are
+            unimplemented in react-native-web, so without a real button
+            the exact-amount copy was unreachable by keyboard/web AT at
+            all. IconButton owns its 44pt web box; the copy confirmation
+            announces through `announce`, which is web-capable (its
+            aria-live region), unlike the dropped hint above. Native
+            keeps long-press + custom action and renders no button. */}
+        {isWeb && canInspect ? (
+          <IconButton
+            label="Copy exact amount"
+            onPress={copyExact}
+            testID="money-display-copy-exact"
+          >
+            <Icon name="copy" size={18} tone="secondary" />
+          </IconButton>
+        ) : null}
+      </View>
+      {caption || canInspect ? (
+        <View
+          testID="money-display-caption-slot"
+          style={[styles.moneyCaptionSlot, { marginTop: 2, minHeight: slotMinHeight }]}
+        >
+          {slotText ? (
+            <Text
+              variant="caption"
+              tone="tertiary"
+              style={align === 'center' ? { textAlign: 'center' } : undefined}
+            >
+              {slotText}
+            </Text>
+          ) : null}
+          {/* Hidden measurers: absolute, so they never add height, but
+              constrained to the slot width so `onTextLayout` reports the
+              exact wrapped line count each text would take here. */}
+          <Text
+            variant="caption"
+            tone="tertiary"
+            {...measurerProps}
+            style={measurerStyle}
+            onTextLayout={measureLines(setCopiedLines)}
+          >
+            {copiedMessage}
+          </Text>
+          {caption ? (
+            <Text
+              variant="caption"
+              tone="tertiary"
+              {...measurerProps}
+              style={measurerStyle}
+              onTextLayout={measureLines(setCaptionLines)}
+            >
+              {caption}
+            </Text>
+          ) : null}
+        </View>
       ) : null}
     </View>
   );
@@ -882,17 +1168,28 @@ export function SectionHeader({
   scope,
   action,
   style,
+  titleRef,
 }: {
   title: string;
   /** Right-aligned scope token, e.g. `30D`. */
   scope?: string;
   action?: React.ReactNode;
   style?: StyleProp<ViewStyle>;
+  /**
+   * Ref forwarded to the title `Text` (the `header`-role element), so a
+   * screen can move accessibility focus to its section heading — e.g.
+   * after a pull-to-refresh completes on Overview/Usage. Purpose-built
+   * alongside `scope`/`action` rather than a generic ref prop: only the
+   * title is a focusable heading stop. `Text` is `forwardRef<RNText>`, so
+   * focus can target it directly.
+   */
+  titleRef?: React.Ref<React.ComponentRef<typeof Text>>;
 }) {
   const theme = useTheme();
   return (
     <View style={[styles.sectionHeader, { marginBottom: theme.spacing.sm }, style]}>
       <Text
+        ref={titleRef}
         variant="overline"
         tone="tertiary"
         accessibilityRole="header"
@@ -947,11 +1244,20 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
     alignSelf: 'flex-start',
+    // Never wider than its card: with the label's `flexShrink`/`minWidth: 0`
+    // a long label ellipsises inside the pill instead of overflowing.
+    maxWidth: '100%',
   },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   sectionHeaderRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   sectionTitle: { flexShrink: 1 },
   centered: { alignItems: 'center' },
+  moneyFigureRow: { flexDirection: 'row', alignItems: 'center' },
+  // Stretched full-width even inside a centered hero (the centered root
+  // centres shrink-wrapped children): the hidden measurers must wrap at
+  // the real available width, and the visible caption recentres itself
+  // with `textAlign` when the hero is centered.
+  moneyCaptionSlot: { alignSelf: 'stretch' },
 });
 
 /**

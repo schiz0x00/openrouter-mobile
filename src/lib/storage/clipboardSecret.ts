@@ -10,17 +10,23 @@
  * - the primary slot tracks the last secret the app itself copied
  *   (`rememberCopiedSecret`, overwrite semantics — keys, Display, connect);
  * - the secondary slot tracks a secret the user pasted *from* the clipboard
- *   (e.g. a BYOK provider key) via `rememberCopiedSecretIfSlotFree`, which
- *   never overwrites a live primary registration. Either slot's secret gets
- *   the same 60s auto-clear and wipe/disconnect coverage.
+ *   (e.g. a BYOK provider key) via `rememberCopiedSecretSecondary`, which
+ *   replaces a stale secondary entry (a newer paste must always be covered)
+ *   without ever overwriting a live primary registration, or via
+ *   `rememberCopiedSecretIfSlotFree` for callers that must not displace an
+ *   occupied secondary slot. Either slot's secret gets the same 60s
+ *   auto-clear and wipe/disconnect coverage.
  *
  * Reload/bfcache safety (web): the in-memory registry dies with the page, so
- * `rememberCopiedSecret` also persists a non-secret SHA-256 comparator
- * ({hash, deadline}) in sessionStorage — never the secret itself. After a
- * reload, `clearIfExpired()` can hash the clipboard content and clear only
- * on an exact hash match past the deadline. The comparator exists only where
- * `crypto.subtle` + sessionStorage are available (secure web contexts); with
- * neither, the comparator path never clears.
+ * each registration also persists a non-secret SHA-256 comparator
+ * ({hash, deadline}) in sessionStorage — never the secret itself — under a
+ * per-slot key with a per-slot generation guard, so a secondary registration
+ * can never invalidate the primary's in-flight persist (or vice versa).
+ * After a reload, `clearIfExpired()` hashes the clipboard content and clears
+ * only on an exact hash match against either stored comparator past its
+ * deadline; the wipe path clears on a match at any time. The comparators
+ * exist only where `crypto.subtle` + sessionStorage are available (secure
+ * web contexts); with neither, the comparator path never clears.
  */
 import * as Clipboard from 'expo-clipboard';
 import { AppState } from 'react-native';
@@ -57,6 +63,18 @@ let secondary: Entry | null = null;
  */
 let generation = 0;
 
+/**
+ * Per-slot comparator generations, deliberately separate from each other and
+ * from `generation` above: a secondary (re)registration bumps the shared
+ * `generation` for the snapshot-restore logic, but must not invalidate the
+ * primary's in-flight comparator persist — and a primary copy must not
+ * invalidate the secondary's. Each persist captures only its own slot's
+ * counter, bumped whenever that slot's stored comparator is deleted or
+ * superseded.
+ */
+let primaryComparatorGeneration = 0;
+let secondaryComparatorGeneration = 0;
+
 const CLIPBOARD_OP_TIMEOUT_MS = 5_000;
 function withTimeout<T>(promise: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -90,6 +108,22 @@ function clearEntryTimer(entry: Entry): void {
  * the retry is spent the entry stays registered with no timer, armed for
  * the next `clearIfExpired()` sweep.
  */
+/**
+ * The auto-clear timer is background bookkeeping, not work the host process
+ * must stay alive for: if the process is exiting, the in-memory sweep is
+ * moot (the persisted comparator still covers the web reload path). Unref
+ * the Node timer so an armed entry cannot pin a jest worker (or any Node
+ * host) for the full 60s after the last registration — the worker-exit
+ * leak bisected here. On device/web `setTimeout` returns a numeric id with
+ * no `unref`, so this is a no-op there.
+ */
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  const candidate = timer as { unref?: unknown } | null;
+  if (candidate && typeof candidate.unref === 'function') {
+    (candidate.unref as () => void).call(candidate);
+  }
+}
+
 function armTimer(entry: Entry): void {
   clearEntryTimer(entry);
   const now = Date.now();
@@ -98,12 +132,14 @@ function armTimer(entry: Entry): void {
       entry.timer = null;
       void clearIfExpired();
     }, entry.deadline - now);
+    unrefTimer(entry.timer);
   } else if (!entry.retryUsed) {
     entry.retryUsed = true;
     entry.timer = setTimeout(() => {
       entry.timer = null;
       void clearIfExpired();
     }, CLIPBOARD_SECRET_RETRY_MS);
+    unrefTimer(entry.timer);
   }
 }
 
@@ -155,15 +191,20 @@ async function clearSnapshot(entries: Entry[]): Promise<boolean> {
     const match = entries.some(
       (entry) => stripWhitespace(current) === stripWhitespace(entry.secret)
     );
-    // The persisted comparator mirrors the primary slot: only a snapshot
-    // that included (and has now finalized) the primary may drop it.
+    // Each persisted comparator mirrors its own slot: only a snapshot that
+    // included (and has now finalized) that slot may drop its comparator.
     const includedPrimary = entries.some((entry) => entry.kind === 'primary');
-    if (!match) {
+    const includedSecondary = entries.some((entry) => entry.kind === 'secondary');
+    const deleteIncludedComparators = () => {
       if (includedPrimary) deleteStoredComparator();
+      if (includedSecondary) deleteStoredSecondaryComparator();
+    };
+    if (!match) {
+      deleteIncludedComparators();
       return true;
     }
     await withTimeout(Clipboard.setStringAsync(''));
-    if (includedPrimary) deleteStoredComparator();
+    deleteIncludedComparators();
     return true;
   } catch {
     return restore(entries, capturedGeneration);
@@ -175,6 +216,10 @@ async function clearSnapshot(entries: Entry[]): Promise<boolean> {
 // ---------------------------------------------------------------------------
 
 const COMPARATOR_STORAGE_KEY = 'openrouter.clipboard-secret-comparator';
+
+/** The secondary slot's comparator lives under its own key: a pasted-secret
+ * registration must never overwrite (or be overwritten by) the primary's. */
+const SECONDARY_COMPARATOR_STORAGE_KEY = 'openrouter.clipboard-secret-comparator-secondary';
 
 type SubtleLike = {
   digest(algorithm: string, data: BufferSource): Promise<ArrayBuffer>;
@@ -240,6 +285,9 @@ async function hashSecretValue(subtle: SubtleLike, value: string): Promise<strin
 }
 
 function deleteStoredComparator(): void {
+  // Bumping the slot generation invalidates any in-flight persist for it, so
+  // a digest that resolves after this delete cannot resurrect the comparator.
+  primaryComparatorGeneration += 1;
   try {
     getSessionStorage()?.removeItem(COMPARATOR_STORAGE_KEY);
   } catch {
@@ -247,13 +295,27 @@ function deleteStoredComparator(): void {
   }
 }
 
+function deleteStoredSecondaryComparator(): void {
+  secondaryComparatorGeneration += 1;
+  try {
+    getSessionStorage()?.removeItem(SECONDARY_COMPARATOR_STORAGE_KEY);
+  } catch {
+    // Storage unavailable/blocked: nothing was persisted, nothing to delete.
+  }
+}
+
+function deleteStoredComparatorForKind(kind: SlotKind): void {
+  if (kind === 'primary') deleteStoredComparator();
+  else deleteStoredSecondaryComparator();
+}
+
 type StoredComparator = { hash: string; deadline: number };
 
-function readStoredComparator(): StoredComparator | null {
+function readStoredComparatorAt(key: string): StoredComparator | null {
   const storage = getSessionStorage();
   if (!storage) return null;
   try {
-    const raw = storage.getItem(COMPARATOR_STORAGE_KEY);
+    const raw = storage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredComparator>;
     if (typeof parsed.hash !== 'string' || parsed.hash.length === 0) return null;
@@ -264,19 +326,33 @@ function readStoredComparator(): StoredComparator | null {
   }
 }
 
+function readStoredComparator(): StoredComparator | null {
+  return readStoredComparatorAt(COMPARATOR_STORAGE_KEY);
+}
+
+function readStoredSecondaryComparator(): StoredComparator | null {
+  return readStoredComparatorAt(SECONDARY_COMPARATOR_STORAGE_KEY);
+}
+
 /**
  * Persist the comparator for the primary registration. Fire-and-forget (the
  * digest is async and registration stays synchronous); the write is dropped
- * if the registration was replaced, cleared or reset while the digest was
- * in flight. Never stores the secret itself.
+ * if the primary registration was replaced, cleared or reset while the digest
+ * was in flight. The guard is the primary slot's OWN comparator generation —
+ * a secondary registration in between must not invalidate this write. Never
+ * stores the secret itself.
  */
-function persistComparator(secret: string, deadline: number, capturedGeneration: number): void {
+function persistComparator(
+  secret: string,
+  deadline: number,
+  capturedComparatorGeneration: number
+): void {
   const subtle = getSubtle();
   const storage = getSessionStorage();
   if (!subtle || !storage) return;
   void hashSecretValue(subtle, secret)
     .then((hash) => {
-      if (generation !== capturedGeneration) return;
+      if (primaryComparatorGeneration !== capturedComparatorGeneration) return;
       if (primary === null || primary.secret !== secret || primary.deadline !== deadline) return;
       try {
         storage.setItem(COMPARATOR_STORAGE_KEY, JSON.stringify({ hash, deadline }));
@@ -290,33 +366,77 @@ function persistComparator(secret: string, deadline: number, capturedGeneration:
 }
 
 /**
+ * Persist the comparator for a secondary registration, under its own key and
+ * its own generation guard (see `persistComparator`). Without this, a web
+ * reload lost all coverage of a pasted BYOK key: the registry died with the
+ * page and only the primary's comparator survived.
+ */
+function persistSecondaryComparator(
+  secret: string,
+  deadline: number,
+  capturedComparatorGeneration: number
+): void {
+  const subtle = getSubtle();
+  const storage = getSessionStorage();
+  if (!subtle || !storage) return;
+  void hashSecretValue(subtle, secret)
+    .then((hash) => {
+      if (secondaryComparatorGeneration !== capturedComparatorGeneration) return;
+      if (secondary === null || secondary.secret !== secret || secondary.deadline !== deadline)
+        return;
+      try {
+        storage.setItem(SECONDARY_COMPARATOR_STORAGE_KEY, JSON.stringify({ hash, deadline }));
+      } catch {
+        // Blocked storage: the in-memory registry still covers this session.
+      }
+    })
+    .catch(() => {
+      // Hashing failed: no comparator, in-memory coverage only.
+    });
+}
+
+/**
  * Reload path: with no in-memory registration, clear the clipboard only when
- * its content hashes exactly to the stored comparator. `requireExpired`
- * (the `clearIfExpired` sweep) additionally demands the deadline has passed;
- * the wipe path (`clearCopiedSecretNow`) clears on hash match at any time.
- * Without crypto.subtle or sessionStorage this never clears.
+ * its content hashes exactly to either stored comparator (primary or
+ * secondary — a pasted BYOK key must still be wipable after a reload).
+ * `requireExpired` (the `clearIfExpired` sweep) additionally demands the
+ * matched comparator's deadline has passed; the wipe path
+ * (`clearCopiedSecretNow`) clears on a hash match at any time. A match
+ * against an eligible comparator clears the clipboard and deletes BOTH
+ * comparators; a confirmed mismatch drops only the eligible (stale)
+ * comparators without touching the user's current clipboard content, leaving
+ * any unexpired comparator for its own deadline. Without crypto.subtle or
+ * sessionStorage this never clears.
  */
 async function clearFromStoredComparator(requireExpired: boolean): Promise<boolean> {
-  const stored = readStoredComparator();
-  if (!stored) return true;
-  if (requireExpired && Date.now() < stored.deadline) return true;
+  const stored: { kind: SlotKind; hash: string; deadline: number }[] = [];
+  const primaryStored = readStoredComparator();
+  if (primaryStored) stored.push({ kind: 'primary', ...primaryStored });
+  const secondaryStored = readStoredSecondaryComparator();
+  if (secondaryStored) stored.push({ kind: 'secondary', ...secondaryStored });
+  if (stored.length === 0) return true;
+  const now = Date.now();
+  const eligible = requireExpired ? stored.filter((entry) => now >= entry.deadline) : stored;
+  if (eligible.length === 0) return true;
   const subtle = getSubtle();
   if (!subtle || !getSessionStorage()) return true;
   try {
     const current = await withTimeout(Clipboard.getStringAsync());
     if (current === '' && AppState.currentState !== 'active') {
-      // Inconclusive backgrounded read: keep the comparator for the next sweep.
+      // Inconclusive backgrounded read: keep the comparators for the next sweep.
       return false;
     }
     const hashed = await hashSecretValue(subtle, current);
-    if (hashed !== stored.hash) {
-      // The clipboard no longer holds the copied secret; drop the stale
-      // comparator without touching the user's current clipboard content.
+    if (eligible.some((entry) => entry.hash === hashed)) {
+      await withTimeout(Clipboard.setStringAsync(''));
       deleteStoredComparator();
+      deleteStoredSecondaryComparator();
       return true;
     }
-    await withTimeout(Clipboard.setStringAsync(''));
-    deleteStoredComparator();
+    // The clipboard verifiably no longer holds the eligible secrets; drop
+    // those stale comparators. An unexpired comparator (matched or not) is
+    // kept: its deadline has not arrived, and its sweep may still need it.
+    for (const entry of eligible) deleteStoredComparatorForKind(entry.kind);
     return true;
   } catch {
     return false;
@@ -342,20 +462,24 @@ export function rememberCopiedSecret(secret: string): void {
   };
   primary = entry;
   armTimer(entry);
-  persistComparator(secret, entry.deadline, generation);
+  // Captured AFTER `deleteStoredComparator()` above bumped the primary
+  // comparator generation: this persist is the live one.
+  persistComparator(secret, entry.deadline, primaryComparatorGeneration);
 }
 
 /**
- * Non-clobbering registration for a secret pasted *from* the clipboard (the
- * BYOK paste path): registers into the secondary slot for the same 60s
- * auto-clear and `clearCopiedSecretNow()` wipe coverage without overwriting
- * a live primary (app-copied) registration. Returns whether the secret was
- * registered — false when the secondary slot is already occupied, in which
- * case the caller keeps its own clearing behaviour.
+ * Shared secondary registration: replaces any stale secondary entry (and its
+ * persisted comparator) so a newer paste is always covered, and persists the
+ * secondary slot's own comparator for reload coverage. Never touches the
+ * primary slot.
  */
-export function rememberCopiedSecretIfSlotFree(secret: string): boolean {
-  if (secondary !== null) return false;
+function registerSecondary(secret: string): void {
   generation += 1;
+  // Replacement: the superseded secondary's comparator must not survive.
+  // (Also bumps the secondary comparator generation, invalidating its
+  // in-flight persist; the capture below is the post-delete generation.)
+  deleteStoredSecondaryComparator();
+  if (secondary) detach(secondary);
   const entry: Entry = {
     kind: 'secondary',
     secret,
@@ -366,12 +490,51 @@ export function rememberCopiedSecretIfSlotFree(secret: string): boolean {
   };
   secondary = entry;
   armTimer(entry);
+  persistSecondaryComparator(secret, entry.deadline, secondaryComparatorGeneration);
+}
+
+/**
+ * Replace-semantics registration for a secret pasted *from* the clipboard
+ * (the BYOK paste path): registers into the secondary slot for the same 60s
+ * auto-clear and `clearCopiedSecretNow()` wipe coverage, overwriting any
+ * stale secondary entry — a stale registration must never block covering the
+ * newer paste the user actually made — without overwriting a live primary
+ * (app-copied) registration.
+ */
+export function rememberCopiedSecretSecondary(secret: string): void {
+  registerSecondary(secret);
+}
+
+/**
+ * Non-clobbering registration for a secret pasted *from* the clipboard:
+ * registers into the secondary slot only while it is free, without
+ * overwriting a live primary registration. Returns whether the secret was
+ * registered — false when the secondary slot is already occupied, in which
+ * case the caller keeps its own clearing behaviour.
+ */
+export function rememberCopiedSecretIfSlotFree(secret: string): boolean {
+  if (secondary !== null) return false;
+  registerSecondary(secret);
   return true;
 }
 
-/** Whether any copied/pasted secret is currently registered for auto-clear. */
-export function hasRegisteredCopiedSecret(): boolean {
-  return primary !== null || secondary !== null;
+/**
+ * Deletes the persisted SHA-256 comparator from sessionStorage, independent
+ * of any clipboard outcome.
+ *
+ * The comparators are credential-derived artifacts at rest (hashes of the
+ * whitespace-stripped copied/pasted secrets, kept only so a reload can still
+ * clear the clipboard past its deadline — disclosed as such in the storage
+ * inventories). A wipe that deletes everything local must therefore drop
+ * BOTH of them even when the clipboard read itself is
+ * inconclusive/failed: the wipe still reports the clipboard failure
+ * honestly, but the hashes must not be the copied-secret traces that survive
+ * "delete all". The in-memory registry is untouched; in-session retry
+ * coverage is unaffected.
+ */
+export function deleteStoredClipboardComparator(): void {
+  deleteStoredComparator();
+  deleteStoredSecondaryComparator();
 }
 
 /** Clear now if a registered secret is still the clipboard content. */
@@ -401,4 +564,5 @@ export function resetClipboardSecretRegistry(): void {
   if (primary) detach(primary);
   if (secondary) detach(secondary);
   deleteStoredComparator();
+  deleteStoredSecondaryComparator();
 }

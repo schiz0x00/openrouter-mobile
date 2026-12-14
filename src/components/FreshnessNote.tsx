@@ -38,7 +38,7 @@
 
 import { useIsFocused } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
-import { Platform, Pressable } from 'react-native';
+import { Platform, Pressable, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
 
 import { announce, FreshnessLine, Text, type FreshnessLineState, type TextTone } from './ui';
 import { useTheme } from '../theme/ThemeProvider';
@@ -65,6 +65,7 @@ export function FreshnessNote({
   suffix,
   error = null,
   intervalMs = 30_000,
+  style,
 }: {
   timestamp: number | null;
   /** Already-formatted text appended to the line, e.g. ` · Last 7 days`. */
@@ -72,6 +73,14 @@ export function FreshnessNote({
   /** A *background* refetch failure — data is on screen, the last re-read failed. */
   error?: ApiError | null;
   intervalMs?: number;
+  /**
+   * Layout override for the note's own box (e.g. `alignSelf: 'flex-start'`
+   * inside a centered chip row, so the web 44dp hit box does not stretch
+   * its row-mates). Merged last onto the Pressable's style array (after
+   * the web `{minHeight: 44, justifyContent: 'center'}` box), so a caller
+   * can override either; also applied to the not-loaded-yet branch.
+   */
+  style?: StyleProp<ViewStyle>;
 }) {
   const focused = useIsFocused();
   const appActive = useIsAppActive();
@@ -145,16 +154,18 @@ export function FreshnessNote({
   // There is also no instant to absolutise, so the line is not a toggle.
   if (state === null) {
     return (
-      <Text variant="footnote" tone="tertiary">
+      <Text variant="footnote" tone="tertiary" style={style as StyleProp<TextStyle>}>
         {online ? `Not loaded yet${suffix}` : `Offline · not loaded yet${suffix}`}
       </Text>
     );
   }
 
   // The absolute form reuses `FreshnessLine`'s own wording and tone per kind,
-  // with `formatTimestamp` in place of the relative age. The relative text is
-  // composed here only for the toggle's accessibility label, so the focused
-  // control announces both what it currently says and what tapping does.
+  // with `formatTimestamp` in place of the relative age. The toggle's
+  // accessible name is the string actually on screen (label-in-name, the
+  // `MoneyDisplay` rule in `Display.tsx`): naming the hidden opposite form
+  // made the visible words unmatchable by voice control. The action rides
+  // in the hint instead.
   const prefix =
     state.kind === 'offline'
       ? 'Offline · showing data from'
@@ -175,21 +186,24 @@ export function FreshnessNote({
     state.kind === 'offline' || state.kind === 'refreshFailed'
       ? `${prefix} ${formatRelative(shownAt, now)}${suffix}`
       : `${formatLastUpdated(shownAt, now)}${suffix}`;
+  const visibleText = showAbsolute ? absoluteText : relativeText;
 
   return (
     <Pressable
-      style={({ pressed, focused: isFocused }: { pressed: boolean; focused?: boolean }) => [
-        pressed ? { opacity: theme.press.opacity } : null,
+      // No pressed opacity: dimming the tertiary footnote to the shared press
+      // opacity transiently drops it below its pinned contrast. The focus
+      // outline below remains the visible state cue.
+      style={({ focused: isFocused }: { pressed: boolean; focused?: boolean }) => [
         isFocused
           ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
           : null,
         Platform.OS === 'web' ? { minHeight: 44, justifyContent: 'center' as const } : null,
+        style ?? null,
       ]}
       onPress={() => setShowAbsolute((value) => !value)}
       accessibilityRole="button"
-      accessibilityLabel={`${showAbsolute ? relativeText : absoluteText}. ${
-        showAbsolute ? 'Show relative time' : 'Show absolute time'
-      }`}
+      accessibilityLabel={visibleText}
+      accessibilityHint={`Show ${showAbsolute ? 'relative' : 'absolute'} time`}
       // On native the 13pt hitSlop lifts the 18pt line box to the 44pt house
       // minimum, the same arithmetic as `InlineLink` — a toggle nobody can
       // reliably tap otherwise. On web `hitSlop` does not expand the DOM hit

@@ -81,6 +81,19 @@ jest.mock('expo-clipboard', () => ({
   getStringAsync: jest.fn(async () => ''),
 }));
 
+// connect.tsx imports the screen-capture guard from './_layout', whose
+// module binds NetInfo at load; the real native state crashes this suite
+// ("Cannot read properties of undefined (reading isInternetReachable)").
+// Same inert mock as `connect.test.tsx` / `rootLayout.test.tsx`: no events,
+// connected on fetch.
+jest.mock('@react-native-community/netinfo', () => ({
+  __esModule: true,
+  default: {
+    addEventListener: jest.fn(() => () => undefined),
+    fetch: jest.fn(async () => ({ isConnected: true, isInternetReachable: true })),
+  },
+}));
+
 /**
  * Android react-native, registered before the connect screen is required
  * below — same Object.create(actual) fake as the tabs suite, so the real

@@ -14,12 +14,14 @@
  *     copy with a length bound — jest has no layout engine to ellipsize with)
  */
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
 import { Linking, StyleSheet, Text } from 'react-native';
 
 import SettingsScreen from '../settings';
+import { queryKeys } from '../../../hooks/queryKeys';
+import { ATTRIBUTION_HEADERS } from '../../../lib/api/client';
 import { ApiError } from '../../../lib/api/errors';
 import { clearAllLocalData } from '../../../lib/storage/clearAll';
 import { useAppVisibilityStore } from '../../../state/appVisibility';
@@ -66,13 +68,109 @@ function ThemeProbe() {
   return <Text testID="theme-preference-probe">{preference}</Text>;
 }
 
+interface RefreshCounts {
+  public: number;
+  keyInfo: number;
+  account: number;
+}
+
+/**
+ * Mounted observers on the three query shapes the bulk-refresh predicate
+ * must tell apart — the public catalog, `['key', 'info', …]`, and an
+ * ordinary account query — counting every fetch. Active observers are
+ * load-bearing: `invalidateQueries` only refetches active queries, so a
+ * seeded-but-unmounted entry would count nothing either way and pin
+ * nothing.
+ */
+function RefreshProbe({
+  countsRef,
+  failAccountOnRefetch = false,
+}: {
+  countsRef: { current: RefreshCounts };
+  failAccountOnRefetch?: boolean;
+}) {
+  const epoch = useCredentialStore((s) => s.epoch);
+  useQuery({
+    queryKey: queryKeys.models(),
+    queryFn: async () => {
+      countsRef.current.public += 1;
+      return [];
+    },
+  });
+  useQuery({
+    queryKey: queryKeys.keyInfo('regular', epoch),
+    queryFn: async () => {
+      countsRef.current.keyInfo += 1;
+      return {};
+    },
+  });
+  useQuery({
+    queryKey: queryKeys.credits('regular', epoch),
+    queryFn: async () => {
+      countsRef.current.account += 1;
+      if (failAccountOnRefetch && countsRef.current.account > 1) {
+        throw new Error('account fetch failed');
+      }
+      return {};
+    },
+  });
+  return null;
+}
+
+/**
+ * Renders Settings against a real client (no `invalidateQueries` double)
+ * with the probe mounted and `verify()` stubbed to a chosen outcome, and
+ * waits until all three probe queries have fetched once. Restoring the
+ * real `verify` is the caller's `finally` duty via the returned helper.
+ */
+async function renderRefreshHarness({
+  verifyImpl,
+  failAccountOnRefetch = false,
+}: {
+  verifyImpl: () => Promise<'verified' | 'failed' | 'skipped'>;
+  failAccountOnRefetch?: boolean;
+}) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 0 } },
+  });
+  registerHarnessQueryClient(client);
+  const countsRef = { current: { public: 0, keyInfo: 0, account: 0 } as RefreshCounts };
+  const counts = countsRef.current;
+  const originalVerify = useCredentialStore.getState().verify;
+  const result = await renderScreen(
+    <QueryClientProvider client={client}>
+      <>
+        <SettingsScreen />
+        <RefreshProbe countsRef={countsRef} failAccountOnRefetch={failAccountOnRefetch} />
+      </>
+    </QueryClientProvider>,
+    { tier: 'regular' }
+  );
+  // Stubbed after the render on purpose: the harness seed now restores the
+  // pristine credential actions, so a pre-render swap would be wiped and
+  // the real probe (vault-empty in tests) would report "disconnected".
+  useCredentialStore.setState({ verify: verifyImpl });
+  await waitFor(() => {
+    expect(counts.public).toBe(1);
+    expect(counts.keyInfo).toBe(1);
+    expect(counts.account).toBe(1);
+  });
+  return {
+    result,
+    counts,
+    restoreVerify: () => useCredentialStore.setState({ verify: originalVerify, error: null }),
+  };
+}
+
 describe('a re-verify of a connected key', () => {
   it('shows the probe that the status alone cannot show', async () => {
-    // Set before the render: `givenCredential` fills in the status and profile
-    // and leaves this flag alone, and writing to the store after a render would
-    // need an `act` scope nested inside RNTL's own — which React refuses.
-    useCredentialStore.setState({ isRevalidating: true });
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    // Set after the render: the harness seed resets every probe-visible
+    // field (isRevalidating included), so a pre-render write would be
+    // wiped before the screen ever read it.
+    await act(async () => {
+      useCredentialStore.setState({ isRevalidating: true });
+    });
 
     await waitFor(() =>
       expect(result.getByLabelText('Re-verify key').props.accessibilityState).toMatchObject({
@@ -188,7 +286,7 @@ describe('a connected regular key', () => {
     // Account-admin access is the sentence that changes the decision, so it
     // travels with the button rather than being implied by the label.
     expect(result.getByText('Account-wide analytics and key management')).toBeTruthy();
-    expect(result.getByText(/can delete every key/)).toBeTruthy();
+    expect(result.getByText(/can create, edit and delete every key/)).toBeTruthy();
 
     await fireEvent.press(button);
     expect(routerMock.push).toHaveBeenCalledWith({
@@ -402,7 +500,7 @@ describe('destructive confirmations', () => {
     // Singular/plural pin (the plural counts are pinned in the round-5 wipe
     // test below): 1 response / 1 change, not "1 responses".
     const note = result.getByText(
-      /Deleted\. The key and 1 stored app data removed\. 1 cached response cleared from memory\. 1 cached change discarded\./
+      /Deleted\. The key and 1 stored item removed\. 1 cached response cleared from memory\. 1 cached change discarded\./
     );
     expect(note).toBeTruthy();
     expect(result.getByText(/No account connected\./)).toBeTruthy();
@@ -466,10 +564,14 @@ describe('destructive confirmations', () => {
 
 describe('the bulk refresh', () => {
   it('keeps its spinner through the invalidate phase, not only the verify', async () => {
-    // `refresh()` awaits `invalidateQueries()` (every active refetch) before
-    // `verify()` starts. A spinner bound only to the credential store's
-    // verifying flag is idle through that whole phase — the pull dismisses
-    // instantly, then the spinner pops back for the verify.
+    // `refresh()` sets its own busy flag for the whole verify-then-
+    // invalidate sequence. Holding the invalidate call open on a gate
+    // proves the spinner is that flag: bound only to the credential
+    // store's verifying flag, it would idle through the invalidate phase
+    // — the pull dismisses instantly, then the spinner pops back. (Which
+    // queries that call actually refetches is pinned behaviourally by the
+    // real-client tests below; this one only pins the busy span, so the
+    // double may ignore the filters it receives.)
     let releaseInvalidate: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => {
       releaseInvalidate = resolve;
@@ -508,6 +610,119 @@ describe('the bulk refresh', () => {
     );
   });
 
+  it('spares the public catalog and key-info queries while refetching account data', async () => {
+    // The predicate at settings.tsx (spare `isPublicQueryKey` results and
+    // spare `['key', 'info']`) is the behaviour under test: counting
+    // fetchers on a real client fail if either spare is dropped — e.g. a
+    // revert to a hand-copied key list that silently stops matching.
+    const { result, counts, restoreVerify } = await renderRefreshHarness({
+      verifyImpl: jest.fn().mockResolvedValue('verified'),
+    });
+    try {
+      await fireEvent.press(result.getByLabelText('Refresh account data'));
+      await waitFor(() =>
+        expect(
+          result.getByText(
+            /Credential re-verified and account data refreshed; public catalog kept\./
+          )
+        ).toBeTruthy()
+      );
+      expect(counts.account).toBe(2);
+      expect(counts.public).toBe(1);
+      expect(counts.keyInfo).toBe(1);
+    } finally {
+      restoreVerify();
+    }
+  });
+
+  it('skips invalidation entirely when the probe fails, and reports the failure', async () => {
+    const { result, counts, restoreVerify } = await renderRefreshHarness({
+      verifyImpl: jest.fn().mockResolvedValue('failed'),
+    });
+    try {
+      await act(async () => {
+        useCredentialStore.setState({
+          error: new ApiError({
+            kind: 'unknown',
+            message: 'The probe could not finish.',
+            remedy: 'Pull to refresh and try again.',
+            retryable: true,
+          }),
+        });
+      });
+      await fireEvent.press(result.getByLabelText('Refresh account data'));
+      // The failure text renders twice — the identity card's inline error
+      // and the refresh note take the same message — so assert presence,
+      // and let the unchanged counts pin the skip.
+      await waitFor(() =>
+        expect(result.getAllByText('The probe could not finish.').length).toBeGreaterThanOrEqual(1)
+      );
+      expect(counts.account).toBe(1);
+      expect(counts.public).toBe(1);
+      expect(counts.keyInfo).toBe(1);
+      expect(result.queryByText(/account data refreshed/)).toBeNull();
+    } finally {
+      restoreVerify();
+    }
+  });
+
+  it('still refreshes account data when the probe was skipped, and says so', async () => {
+    const { result, counts, restoreVerify } = await renderRefreshHarness({
+      verifyImpl: jest.fn().mockResolvedValue('skipped'),
+    });
+    try {
+      await fireEvent.press(result.getByLabelText('Refresh account data'));
+      await waitFor(() =>
+        expect(
+          result.getByText(/Credential check was already in progress — account data refreshed\./)
+        ).toBeTruthy()
+      );
+      expect(counts.account).toBe(2);
+      expect(counts.public).toBe(1);
+      expect(counts.keyInfo).toBe(1);
+    } finally {
+      restoreVerify();
+    }
+  });
+
+  it('reports partial failure when a refetched account query errors', async () => {
+    const { result, counts, restoreVerify } = await renderRefreshHarness({
+      verifyImpl: jest.fn().mockResolvedValue('verified'),
+      failAccountOnRefetch: true,
+    });
+    try {
+      await fireEvent.press(result.getByLabelText('Refresh account data'));
+      await waitFor(() =>
+        expect(
+          result.getByText(/Credential re-verified, but some data could not be refreshed\./)
+        ).toBeTruthy()
+      );
+      expect(counts.account).toBe(2);
+      expect(result.queryByText(/account data refreshed; public catalog kept/)).toBeNull();
+    } finally {
+      restoreVerify();
+    }
+  });
+
+  it('reports nothing to refresh when the credential disconnects mid-refresh', async () => {
+    const { result, restoreVerify } = await renderRefreshHarness({
+      verifyImpl: jest.fn().mockImplementation(async () => {
+        useCredentialStore.setState({ status: 'disconnected', profile: null });
+        return 'verified';
+      }),
+    });
+    try {
+      await fireEvent.press(result.getByLabelText('Refresh account data'));
+      await waitFor(() =>
+        expect(
+          result.getByText(/No account connected, so there is nothing to refresh\./)
+        ).toBeTruthy()
+      );
+    } finally {
+      restoreVerify();
+    }
+  });
+
   it('gaps the account identity icon from its label with a logical margin', async () => {
     // In RTL the icon/text gap is the inline-start side; a physical left
     // margin would leave the icon touching the label.
@@ -539,14 +754,19 @@ describe('legal rows', () => {
     await waitFor(() => expect(result.getByText('Privacy & terms — shown in app')).toBeTruthy());
     expect(result.queryByLabelText(/Terms of service/)).toBeNull();
 
-    const rowLabel = 'Privacy & terms — shown in app, What this app stores and where';
-    const row = result.getByLabelText(rowLabel);
+    // #17: the fallback is the shared Disclosure now (animated chevron, RTL
+    // flip, expanded trait) rather than a hand-rolled row.
+    const row = result.getByLabelText('Privacy & terms — shown in app');
     expect(row.props.accessibilityState).toMatchObject({ expanded: false });
 
     await fireEvent.press(result.getByText('Privacy & terms — shown in app'));
 
     expect(result.getByText('What this app stores')).toBeTruthy();
-    expect(result.getByLabelText(rowLabel).props.accessibilityState).toMatchObject({
+    // Heading navigation lands on the storage inventory, not past it.
+    expect(result.getByText('What this app stores').props.accessibilityRole).toBe('header');
+    expect(
+      result.getByLabelText('Privacy & terms — shown in app').props.accessibilityState
+    ).toMatchObject({
       expanded: true,
     });
 
@@ -582,7 +802,9 @@ describe('the blurred-tab gate', () => {
       // The placeholder is the whole tree: title plus skeleton, none of the
       // heavy sections a never-opened tab should not pay to build.
       expect(result.getByText('Settings')).toBeTruthy();
-      expect(result.queryByText('ACCOUNT')).toBeNull();
+      // #4: the placeholder mirrors the real first section's geometry,
+      // header included; everything past ACCOUNT still must not render.
+      expect(result.getByText('ACCOUNT')).toBeTruthy();
       expect(result.queryByText('APPEARANCE')).toBeNull();
       expect(result.queryByLabelText('Theme preference')).toBeNull();
       expect(result.queryByLabelText('Re-verify key')).toBeNull();
@@ -636,8 +858,20 @@ describe('round-5 settings fixes', () => {
 
   it('stacks attribution labels above full-width mono values', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
-    await waitFor(() => expect(result.getByText('Sent with account requests')).toBeTruthy());
-    expect(result.getByText(/The connect check and logo loads send neither header/)).toBeTruthy();
+    await waitFor(() => expect(result.getByText('Sent with API requests')).toBeTruthy());
+    // #2 reconciliation: the caption now claims headers go on account,
+    // public-catalog AND connect-check requests; only logo loads send
+    // neither. credential.test.ts pins probeKey sending the same headers.
+    const caption = result.getByText(/Sent on API requests/);
+    expect(caption).toBeTruthy();
+    expect(
+      result.getByText(/public catalog and the connect check; logo loads send neither header/)
+    ).toBeTruthy();
+    for (const [header, value] of Object.entries(ATTRIBUTION_HEADERS)) {
+      expect(result.getByText(header)).toBeTruthy();
+      expect(result.getByText(value)).toBeTruthy();
+      expect(result.getByLabelText(`${header}: ${value}`)).toBeTruthy();
+    }
     expect(result.getByText('HTTP-Referer')).toBeTruthy();
     expect(result.getByText('https://openrouter.ai/settings/keys')).toBeTruthy();
     expect(result.getByText('X-OpenRouter-App-Visibility')).toBeTruthy();
@@ -649,7 +883,8 @@ describe('round-5 settings fixes', () => {
     expect(result.getByText('When the visibility header applies')).toBeTruthy();
     expect(result.getByText('What OpenRouter keeps, in full')).toBeTruthy();
     expect(result.getByText('The full security picture')).toBeTruthy();
-    expect(result.getByText('What delete-all cannot delete')).toBeTruthy();
+    expect(result.getByText('Why the key itself survives')).toBeTruthy();
+    expect(result.queryByText('What delete-all cannot delete')).toBeNull();
     expect(result.getByText('Relationship with OpenRouter')).toBeTruthy();
   });
 
@@ -670,7 +905,7 @@ describe('round-5 settings fixes', () => {
     await fireEvent.press(await result.findByTestId('delete-confirm'));
 
     const note = await waitFor(() =>
-      result.getByText(/plus any clipboard copy of the key, the cached public catalog/)
+      result.getByText(/Any clipboard copy of the key, the cached public catalog/)
     );
     expect(note.props.accessibilityRole).toBe('alert');
     expect(note.props.children).toMatch(/2 cached changes discarded/);
@@ -686,7 +921,7 @@ describe('spillover: retained-profile errors, calm invalid state, visibility sav
       retryable: true,
     });
 
-  it('keeps the connected profile visible beside an inline error with a Retry', async () => {
+  it('keeps the connected profile visible beside an inline error showing its remedy, retried only by Re-verify', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await waitFor(() => expect(result.getByText('sk-or-v1-test…test')).toBeTruthy());
 
@@ -694,10 +929,14 @@ describe('spillover: retained-profile errors, calm invalid state, visibility sav
       useCredentialStore.setState({ error: probeError() });
     });
 
-    // Non-replacing: the identity card survives, the error sits inside it.
+    // Non-replacing: the identity card survives, the error sits inside it with
+    // its remedy — and deliberately no second retry control: the card's
+    // Re-verify button below is the single busy/disabled retry.
     expect(result.getByText('sk-or-v1-test…test')).toBeTruthy();
     expect(result.getByText('The probe could not finish.')).toBeTruthy();
-    expect(result.getByLabelText('Retry')).toBeTruthy();
+    expect(result.getByText(/Pull to refresh and try again/)).toBeTruthy();
+    expect(result.queryByLabelText('Retry')).toBeNull();
+    expect(result.getByLabelText('Re-verify key')).toBeTruthy();
   });
 
   it('renders the store error above the no-key state when disconnected', async () => {
@@ -749,12 +988,14 @@ describe('spillover: retained-profile errors, calm invalid state, visibility sav
   it.each([
     {
       tier: 'management' as const,
-      present: /organization member list \(other people's email addresses\)/,
+      present:
+        /Cached responses in memory, including your balance.*BYOK credential list, guardrails and their assignments, workspace budgets, generation records and any stored prompts\/completions from generations you looked up, the organization member list \(other people's email addresses\)/s,
       absent: null,
     },
     {
       tier: 'regular' as const,
-      present: /Every cached response in memory for this key: its usage, limits and analytics\./,
+      present:
+        /Every cached response in memory for this key: its usage and limits, any generation record you looked up by id, and any stored prompt\/completion content from those lookups\./,
       absent: /the organization member list/,
     },
     {
@@ -769,10 +1010,206 @@ describe('spillover: retained-profile errors, calm invalid state, visibility sav
     await result.findByTestId('delete-confirm');
 
     expect(result.getByText(present)).toBeTruthy();
+    // Both tier branches name the clipboard/catalog/visibility removals; the
+    // web-only comparator sentence is appended on ephemeral storage only.
+    expect(
+      result.getByText(/Copies of the key on the clipboard; catalog and logo caches/)
+    ).toBeTruthy();
     if (absent) expect(result.queryByText(absent)).toBeNull();
     // A regular/no-key profile never held the Management-only enumeration.
     if (tier !== 'management') {
       expect(result.queryByText(/your balance, the 30-day activity rollup/)).toBeNull();
     }
+  });
+});
+
+describe('round-6 settings fixes', () => {
+  const probeError = () =>
+    new ApiError({
+      kind: 'unknown',
+      message: 'The probe could not finish.',
+      remedy: 'Pull to refresh and try again.',
+      retryable: true,
+    });
+
+  it('#1 gates disconnect on the boolean: ok:true with a clipboard error still navigates and resets', async () => {
+    const original = useCredentialStore.getState().disconnect;
+    useAppVisibilityStore.setState({ hidden: true, hydrated: true, saveFailed: false });
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      // Stubbed after the render: the harness seed restores the pristine
+      // credential actions (and clears `error`), wiping a pre-render swap.
+      await act(async () => {
+        useCredentialStore.setState({
+          disconnect: jest.fn().mockResolvedValue(true),
+          error: probeError(),
+        });
+      });
+      const trigger = await waitFor(() => result.getAllByLabelText('Disconnect')[0]);
+      await fireEvent.press(trigger!);
+      await fireEvent.press(await result.findByTestId('disconnect-confirm'));
+      await waitFor(() => expect(routerMock.replace).toHaveBeenCalledWith('/connect'));
+      expect(useAppVisibilityStore.getState().hidden).toBe(false);
+      await waitFor(() => expect(result.queryByTestId('disconnect-confirm')).toBeNull());
+    } finally {
+      useCredentialStore.setState({ disconnect: original, error: null });
+    }
+  });
+
+  it('#1 superseded disconnect (false, no error) stays in the sheet and does not reset or navigate', async () => {
+    const original = useCredentialStore.getState().disconnect;
+    useAppVisibilityStore.setState({ hidden: true, hydrated: true, saveFailed: false });
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      // Stubbed after the render, as in the test above: the harness seed
+      // restores pristine credential actions over a pre-render swap.
+      await act(async () => {
+        useCredentialStore.setState({
+          disconnect: jest.fn().mockResolvedValue(false),
+          error: null,
+        });
+      });
+      const trigger = await waitFor(() => result.getAllByLabelText('Disconnect')[0]);
+      await fireEvent.press(trigger!);
+      await fireEvent.press(await result.findByTestId('disconnect-confirm'));
+      await waitFor(() =>
+        expect(
+          result.getByText('The stored key could not be removed from this device.')
+        ).toBeTruthy()
+      );
+      expect(result.getByTestId('disconnect-confirm')).toBeTruthy();
+      expect(routerMock.replace).not.toHaveBeenCalled();
+      expect(useAppVisibilityStore.getState().hidden).toBe(true);
+    } finally {
+      useCredentialStore.setState({ disconnect: original, error: null });
+    }
+  });
+
+  it('#9 omits the dead retry in the disconnected error state', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: null });
+    await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+    await act(async () => {
+      useCredentialStore.setState({ error: probeError() });
+    });
+    expect(result.getByText('The probe could not finish.')).toBeTruthy();
+    expect(result.queryByLabelText('Try again')).toBeNull();
+  });
+
+  it('wires the clipboard retry in the disconnected error state to retryClipboardClear', async () => {
+    const original = useCredentialStore.getState().retryClipboardClear;
+    const retryMock = jest.fn().mockResolvedValue(true);
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: null });
+      await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+      // Stubbed after the render, as in the tests above: the harness seed
+      // restores pristine credential actions over a pre-render swap.
+      await act(async () => {
+        useCredentialStore.setState({
+          retryClipboardClear: retryMock,
+          error: new ApiError({
+            kind: 'unknown',
+            message: 'The copied key could not be cleared from the clipboard.',
+            remedy: 'Copy something else to replace the stored key on the clipboard.',
+            retryable: true,
+          }),
+        });
+      });
+      const retry = await waitFor(() => result.getByLabelText('Try again'));
+      await fireEvent.press(retry);
+      await waitFor(() => expect(retryMock).toHaveBeenCalledTimes(1));
+    } finally {
+      useCredentialStore.setState({ retryClipboardClear: original, error: null });
+    }
+  });
+
+  it('#18 reports no stored items removed for a no-key wipe', async () => {
+    mockedClearAllLocalData.mockResolvedValue({
+      ok: true,
+      keychainCleared: true,
+      cacheCleared: true,
+      storageKeysRemoved: [],
+      queriesDiscarded: 0,
+      mutationsDiscarded: 0,
+      queriesInCacheAtStart: 0,
+      errors: [],
+    });
+    const result = await renderScreen(<SettingsScreen />, { tier: null });
+    await fireEvent.press(await waitFor(() => result.getByLabelText('Delete all local data')));
+    await fireEvent.press(await result.findByTestId('delete-confirm'));
+    const note = await waitFor(() =>
+      result.getByText(/No stored key or app data was present to remove/)
+    );
+    expect(note).toBeTruthy();
+    expect(result.queryByText(/0 stored/)).toBeNull();
+  });
+
+  it('#22 clears a stale refresh note when the credential epoch changes under a retained profile', async () => {
+    // The harness vault holds no secret, so the real verify() would report
+    // "disconnected"; mock the probe outcome to reach the verdict code.
+    const originalVerify = useCredentialStore.getState().verify;
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      // Stubbed after the render: the harness seed restores pristine
+      // credential actions, wiping a pre-render verify swap.
+      useCredentialStore.setState({ verify: jest.fn().mockResolvedValue('verified') });
+      const button = await waitFor(() => result.getByLabelText('Refresh account data'));
+      await fireEvent.press(button);
+      await waitFor(() => expect(result.getByText(/account data refreshed/)).toBeTruthy());
+      const before = useCredentialStore.getState();
+      await act(async () => {
+        useCredentialStore.setState({
+          epoch: before.epoch + 1,
+          profile: before.profile ? { ...before.profile, label: 'sk-or-v1-other…other' } : null,
+        });
+      });
+      await waitFor(() => expect(result.queryByText(/account data refreshed/)).toBeNull());
+    } finally {
+      useCredentialStore.setState({ verify: originalVerify });
+    }
+  });
+
+  it('#8 does not report partial failure for a stale inactive errored query', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 0 } },
+    });
+    registerHarnessQueryClient(client);
+    client.setQueryData(['account', 'inactive-stale'], { stale: true });
+    const originalVerify = useCredentialStore.getState().verify;
+    const seeded = client
+      .getQueryCache()
+      .find({ queryKey: ['account', 'inactive-stale'], exact: true });
+    seeded?.setState({ status: 'error', error: new Error('stale failure') } as never);
+    const result = await renderScreen(
+      <QueryClientProvider client={client}>
+        <SettingsScreen />
+      </QueryClientProvider>,
+      { tier: 'regular' }
+    );
+    // Stubbed after the render, as in #22 above.
+    useCredentialStore.setState({ verify: jest.fn().mockResolvedValue('verified') });
+    await fireEvent.press(await waitFor(() => result.getByLabelText('Refresh account data')));
+    await waitFor(() =>
+      expect(result.getByText(/Credential re-verified and account data refreshed/)).toBeTruthy()
+    );
+    expect(result.queryByText(/some data could not be refreshed/)).toBeNull();
+    useCredentialStore.setState({ verify: originalVerify });
+  });
+
+  it('#20 branches the History hint by tier for a regular key', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() => expect(result.getByText('Look up a request')).toBeTruthy());
+    const row = result.getByLabelText(/Look up a request/);
+    expect(row.props.accessibilityHint).toBe(
+      'Opens request lookup. The 30-day rollup needs a Management key'
+    );
+  });
+
+  it('#25 gives the checking skeletons one distinguished loading stop', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: null });
+    await act(async () => {
+      useCredentialStore.setState({ status: 'checking', profile: null, error: null });
+    });
+    await waitFor(() => expect(result.getByLabelText('Loading account')).toBeTruthy());
+    expect(result.queryByLabelText('Loading')).toBeNull();
   });
 });

@@ -16,6 +16,7 @@
  */
 
 import { act, renderHook } from '@testing-library/react-native';
+import { onlineManager } from '@tanstack/react-query';
 import { AppState, Platform } from 'react-native';
 
 jest.mock('expo-router', () => ({
@@ -25,7 +26,13 @@ jest.mock('expo-router', () => ({
 /* eslint-disable import/first -- the mock above must register before the imports below resolve `expo-router` */
 import { useIsFocused } from 'expo-router';
 
-import { useIsAppActive, useTabWarm, WARM_AFTER_MS, WARM_MAX_DEFERRAL_MS } from '../useTabWarm';
+import {
+  useIsAppActive,
+  useIsOnline,
+  useTabWarm,
+  WARM_AFTER_MS,
+  WARM_MAX_DEFERRAL_MS,
+} from '../useTabWarm';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
@@ -148,6 +155,49 @@ describe('useIsAppActive singleton subscription', () => {
       } else {
         delete (globalThis as { document?: unknown }).document;
       }
+    }
+  });
+});
+
+describe('useIsOnline stable subscription', () => {
+  it('subscribes once per mount across re-renders, and tracks onlineManager flips', async () => {
+    const subscribeSpy = jest.spyOn(onlineManager, 'subscribe');
+    try {
+      onlineManager.setOnline(true);
+      const { result, rerender, unmount } = await renderHook(() => useIsOnline());
+      expect(result.current).toBe(true);
+      const callsAfterMount = subscribeSpy.mock.calls.length;
+      expect(callsAfterMount).toBeGreaterThan(0);
+
+      // The whole point of the stable module identities: a re-render must
+      // not tear down and re-add the onlineManager listener. Inline
+      // subscribe/getSnapshot closures changed identity every render, so
+      // every consumer (screen roots, FreshnessNotes, ~18 VendorLogos)
+      // re-subscribed on each poll/focus flip.
+      await act(async () => {
+        rerender({});
+      });
+      await act(async () => {
+        rerender({});
+      });
+      expect(subscribeSpy.mock.calls.length).toBe(callsAfterMount);
+
+      await act(async () => {
+        onlineManager.setOnline(false);
+      });
+      expect(result.current).toBe(false);
+
+      await act(async () => {
+        onlineManager.setOnline(true);
+      });
+      expect(result.current).toBe(true);
+
+      await act(async () => {
+        unmount();
+      });
+    } finally {
+      onlineManager.setOnline(true);
+      subscribeSpy.mockRestore();
     }
   });
 });

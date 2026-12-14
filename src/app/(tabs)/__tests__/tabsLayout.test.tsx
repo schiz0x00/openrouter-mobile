@@ -572,6 +572,26 @@ describe('web tab layout', () => {
     }
   });
 
+  it('subscribes to window dimensions once for the whole bar, not once per pill', async () => {
+    // Five pills each calling `useWindowDimensions` meant five `change`
+    // subscriptions re-rendering the bar on every mobile scroll-resize. The
+    // layout now owns the one subscription and passes `dense` down.
+    const changeHandlers: unknown[] = [];
+    const dimensionsSpy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: unknown
+    ) => {
+      if (type === 'change') changeHandlers.push(handler);
+      return { remove: jest.fn() };
+    }) as never);
+    try {
+      await renderScreen(<WebTabsLayout />);
+      expect(changeHandlers).toHaveLength(1);
+    } finally {
+      dimensionsSpy.mockRestore();
+    }
+  });
+
   it('keeps the wider pill padding on a wide viewport', async () => {
     const dimensionsSpy = jest.spyOn(Dimensions, 'get').mockReturnValue({
       width: 1024,

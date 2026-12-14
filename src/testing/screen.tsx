@@ -21,8 +21,10 @@ import { StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import * as openrouter from '../lib/api/openrouter';
+import { clearCredential } from '../lib/storage/vault';
 import { ThemeProvider } from '../theme/ThemeProvider';
 import { useCredentialStore } from '../state/credential';
+import { setIsFocused } from './routerFocus';
 import { setSearchParams } from './routerParams';
 
 const mockedOpenrouter = openrouter as jest.Mocked<typeof openrouter>;
@@ -138,6 +140,38 @@ export interface ScreenHarnessOptions {
 }
 
 /**
+ * The credential store's pristine actions, snapshotted at harness module
+ * load — the one moment the singleton is guaranteed real.
+ *
+ * A test that replaces a store action (e.g. swapping `verify` for a spy)
+ * mutates the module-singleton store in place (`setState({verify: mock})`);
+ * without a restore, every later test in the file inherits the mock —
+ * the Overview checking-retry test used to hand-save/restore `verify` in
+ * a `try/finally` for exactly this reason. Capturing at *seed* time
+ * instead would preserve an already-leaked mock as the "pristine" value,
+ * so the snapshot is taken here, at load, and restored at the
+ * between-tests boundary (the harness `beforeEach` below) — deliberately
+ * NOT inside `givenCredential`: suites legitimately install their own
+ * action stub (a `connect`/`verify` spy) *before* `renderScreen`, and
+ * restoring there would wipe the very stub under test. Between tests is
+ * the leak boundary: a replaced action from test N is pristine again
+ * before test N+1's setup runs.
+ */
+const PRISTINE_CREDENTIAL_ACTIONS: Record<string, unknown> = (() => {
+  const actions: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(useCredentialStore.getState())) {
+    if (typeof value === 'function') actions[name] = value;
+  }
+  return actions;
+})();
+
+function restorePristineCredentialActions(): void {
+  useCredentialStore.setState(
+    PRISTINE_CREDENTIAL_ACTIONS as Partial<ReturnType<typeof useCredentialStore.getState>>
+  );
+}
+
+/**
  * Puts the credential store into a known connected state.
  *
  * Called explicitly rather than in a `beforeEach` so each test states the
@@ -150,6 +184,14 @@ export function givenCredential(
   epoch: number = tier === null ? 0 : 1,
   hydrated = true
 ): void {
+  // Reset every *state* field a probe can leave dirty — including
+  // `isRevalidating` and `invalidOrigin`, which the seed used to omit.
+  // A leaked `isRevalidating: true` (a test unmounting mid-probe against
+  // a never-resolving mock) silently disables the checking-state retry
+  // in the *next* test, because `credentialBusy` includes `verifying`.
+  // Store *actions* are restored between tests (see
+  // `PRISTINE_CREDENTIAL_ACTIONS`), not here — a suite's own action stub
+  // installed before `renderScreen` must survive the seed.
   useCredentialStore.setState({
     status: tier === null ? 'disconnected' : 'connected',
     profile: tier === null ? null : { label: 'sk-or-v1-test…test', tier, userId: 'user_1' },
@@ -158,6 +200,8 @@ export function givenCredential(
     hydrated,
     error: null,
     lastVerifiedAt: 1_757_000_000_000,
+    invalidOrigin: null,
+    isRevalidating: false,
     epoch,
   });
 }
@@ -277,7 +321,14 @@ export function resetApi(): void {
   });
   // Same delegation for the per-guardrail assignment walks: suites stub the
   // single-page fetchers, and `useGuardrailAssignments` reads through the
-  // fetch-all wrappers (a rejection from a page fetcher propagates).
+  // fetch-all wrappers (a rejection from a page fetcher propagates). The
+  // guardrails suite itself is the exception: it stubs the `fetchAll*`
+  // wrappers directly (offset-aware page data folded into walked results),
+  // because production `useGuardrailAssignments` reads *them* — asserting
+  // the single-page delegation there pinned the harness, not the wiring,
+  // and let a regression to one page pass green. `mockResolvedValue` from
+  // `givenApi` replaces this implementation, which is what that suite
+  // relies on; the delegation remains for suites that only model rosters.
   mockedOpenrouter.fetchAllGuardrailKeyAssignments.mockImplementation(
     (guardrailId, params, signal) =>
       mockedOpenrouter.fetchGuardrailKeyAssignments(guardrailId, params, signal)
@@ -327,11 +378,32 @@ export { render, waitFor };
  * `clearAllMocks` also clears the expo-router stub's call history, so a "did
  * this press navigate?" assertion cannot pass on the previous test's push.
  */
-beforeEach(() => {
+beforeEach(async () => {
+  // The vault is per-test state too. A test that saves a credential (the
+  // Overview pull-latch test seeds one so its real `verify()` probes)
+  // otherwise leaves the secret in the secure-store mock for every later
+  // test in the file — and a later test whose pull-to-refresh runs the
+  // real `verify()` then takes the bare-`fetch` probe path against the
+  // jest environment's never-settling fetch, pinning the worker on the
+  // probe's 20s deadline timer ("did not exit" / force-exited worker)
+  // and making the hang depend on test order inside the file. Clearing
+  // here restores the no-secret baseline `givenCredential` assumes;
+  // suites that seed the vault do so in their own `beforeEach` (which
+  // runs after this one) or inside the test body.
+  await clearCredential();
   resetApi();
+  // Store actions are per-test state too: a replaced `verify` (or any
+  // other action) restored here cannot leak into a later test that never
+  // calls `givenCredential`. See `PRISTINE_CREDENTIAL_ACTIONS`.
+  restorePristineCredentialActions();
   // Route params are per-test state too: a `key/[hash]` test that leaves a hash
   // behind would answer the *next* test's render with the wrong record.
   setSearchParams({});
+  // Focus is per-test state for the same reason: a blur-during-flight test
+  // that leaves the stub blurred would render the *next* test's screen
+  // covered — polling paused, focus effects never run — for a reason that
+  // has nothing to do with that test.
+  setIsFocused(true);
 });
 
 /**
@@ -362,6 +434,20 @@ export { router as routerMock } from 'expo-router';
  * of fixture leak this harness exists to prevent.
  */
 export { setSearchParams } from './routerParams';
+
+/**
+ * Sets the focus the next render sees from `useIsFocused()` /
+ * `useFocusEffect`.
+ *
+ * The stub's contract is "every screen under test is focused", so the
+ * default is `true` and each call states the focus for the next render
+ * rather than toggling blindly. Flipping it mid-flight is how a test
+ * models a tab switch or a pushed screen: blur while a fetch is in flight
+ * and the completion must not be consumed, refocus (paired with whatever
+ * re-render the screen already has — see `routerFocus.ts`) and it is
+ * delivered. The harness resets it to `true` between tests.
+ */
+export { setIsFocused } from './routerFocus';
 
 /**
  * Flips a `Switch` to `next` and lets the change commit.

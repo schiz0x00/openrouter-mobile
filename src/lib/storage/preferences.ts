@@ -15,6 +15,8 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { isAppStorageWriteSuppressed } from './storageWriteSuppression';
+
 /** Whether the user has asked not to be listed in OpenRouter's app marketplace. */
 export const APP_VISIBILITY_KEY = 'or.appVisibility.v1';
 
@@ -66,6 +68,13 @@ let writeQueue: Promise<void> = Promise.resolve();
 
 export function saveAppVisibility(hidden: boolean): Promise<void> {
   const run = writeQueue.then(async () => {
+    // The wipe suppresses app writes synchronously at its start, but a
+    // write queued *before* the wipe only runs its callback here — after
+    // the sweep's `multiRemove` may already have landed, resurrecting
+    // `or.appVisibility.v1` on a store the wipe reported empty. Checking
+    // at callback time (not call time) closes exactly that landing edge;
+    // the chain still resolves, so the never-rejects contract holds.
+    if (isAppStorageWriteSuppressed()) return;
     try {
       if (hidden) await AsyncStorage.setItem(APP_VISIBILITY_KEY, 'hidden');
       else await AsyncStorage.removeItem(APP_VISIBILITY_KEY);

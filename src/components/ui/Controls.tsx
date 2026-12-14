@@ -12,8 +12,17 @@
  * `RowGroup` groups use. Explicit props always win over the group density.
  */
 
-import React, { forwardRef, useCallback, useContext, useRef } from 'react';
+import React, {
+  forwardRef,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
+  Dimensions,
   I18nManager,
   PixelRatio,
   Platform,
@@ -88,194 +97,204 @@ export interface ListRowProps {
  * return-focus fix). Without it there is no node handle for the row itself:
  * the row's `testID` reaches the host, but a testID is not a focus target.
  */
-export const ListRow = forwardRef<View, ListRowProps>(function ListRow(
-  {
-    title,
-    subtitle,
-    titleLines = 2,
-    subtitleLines = 2,
-    value,
-    valueLines = 2,
-    valueTone = 'secondary',
-    detail,
-    leading,
-    trailing,
-    onPress,
-    navigates,
-    external = false,
-    disabled = false,
-    destructive = false,
-    density,
-    inset = false,
-    expanded,
-    style,
-    testID,
-    accessibilityHint,
-    accessibilityLabel,
-  },
-  ref
-) {
-  const theme = useTheme();
-  const groupDensity = useContext(GroupedDensityContext);
-  // Own prop wins; otherwise the enclosing RowGroup density decides
-  // (`comfortable` there is this row's `default`).
-  const compact = (density ?? groupDensity) === 'compact';
+export const ListRow = memo(
+  forwardRef<View, ListRowProps>(function ListRow(
+    {
+      title,
+      subtitle,
+      titleLines = 2,
+      subtitleLines = 2,
+      value,
+      valueLines = 2,
+      valueTone = 'secondary',
+      detail,
+      leading,
+      trailing,
+      onPress,
+      navigates,
+      external = false,
+      disabled = false,
+      destructive = false,
+      density,
+      inset = false,
+      expanded,
+      style,
+      testID,
+      accessibilityHint,
+      accessibilityLabel,
+    },
+    ref
+  ) {
+    const theme = useTheme();
+    const groupDensity = useContext(GroupedDensityContext);
+    // Own prop wins; otherwise the enclosing RowGroup density decides
+    // (`comfortable` there is this row's `default`).
+    const compact = (density ?? groupDensity) === 'compact';
 
-  // Precedence kept from the original row: a disabled row reads disabled even
-  // when destructive, and `valueTone` only colours an enabled value. What
-  // changed is the mechanism — no blanket opacity dim (which also washed the
-  // text below contrast thresholds); every text slot maps to textDisabled.
-  const titleTone: TextTone = disabled ? 'disabled' : destructive ? 'danger' : 'primary';
-  const subtitleTone: TextTone = disabled ? 'disabled' : 'tertiary';
-  const detailTone: TextTone = disabled ? 'disabled' : 'tertiary';
+    // Precedence kept from the original row: a disabled row reads disabled even
+    // when destructive, and `valueTone` only colours an enabled value. What
+    // changed is the mechanism — no blanket opacity dim (which also washed the
+    // text below contrast thresholds); every text slot maps to textDisabled.
+    const titleTone: TextTone = disabled ? 'disabled' : destructive ? 'danger' : 'primary';
+    const subtitleTone: TextTone = disabled ? 'disabled' : 'tertiary';
+    const detailTone: TextTone = disabled ? 'disabled' : 'tertiary';
 
-  // One label for the whole row so a screen reader reads "Model, Claude Opus,
-  // $12.40, 40% of spend" as a sentence rather than five fragments.
-  const a11yLabel =
-    accessibilityLabel ?? [title, subtitle, value, detail].filter(Boolean).join(', ');
+    // One label for the whole row so a screen reader reads "Model, Claude Opus,
+    // $12.40, 40% of spend" as a sentence rather than five fragments.
+    const a11yLabel =
+      accessibilityLabel ?? [title, subtitle, value, detail].filter(Boolean).join(', ');
 
-  const body = (
-    <View
-      style={[
-        styles.row,
-        compact ? styles.rowCompact : null,
-        {
-          paddingVertical: compact ? theme.spacing.sm : theme.spacing.md,
-          paddingHorizontal: inset ? 0 : theme.spacing.lg,
-          gap: theme.spacing.md,
-        },
-        style,
-      ]}
-    >
-      {leading ? <View style={styles.leading}>{leading}</View> : null}
+    const body = (
+      <View
+        style={[
+          styles.row,
+          compact ? styles.rowCompact : null,
+          {
+            paddingVertical: compact ? theme.spacing.sm : theme.spacing.md,
+            paddingHorizontal: inset ? 0 : theme.spacing.lg,
+            gap: theme.spacing.md,
+          },
+          style,
+        ]}
+      >
+        {leading ? <View style={styles.leading}>{leading}</View> : null}
 
-      <View style={styles.main}>
-        <Text variant="body" tone={titleTone} numberOfLines={titleLines}>
-          {title}
-        </Text>
-        {subtitle ? (
-          <Text
-            variant="caption"
-            tone={subtitleTone}
-            numberOfLines={subtitleLines}
-            style={{ marginTop: theme.spacing.xxs }}
-          >
-            {subtitle}
+        <View style={styles.main}>
+          <Text variant="body" tone={titleTone} numberOfLines={titleLines}>
+            {title}
           </Text>
-        ) : null}
-      </View>
-
-      {value !== undefined || detail ? (
-        <View style={styles.trailingValue}>
-          {value !== undefined ? (
+          {subtitle ? (
             <Text
-              variant="callout"
-              tone={disabled ? 'disabled' : valueTone}
-              tabular
-              numberOfLines={valueLines}
+              variant="caption"
+              tone={subtitleTone}
+              numberOfLines={subtitleLines}
+              style={{ marginTop: theme.spacing.xxs }}
             >
-              {value}
-            </Text>
-          ) : null}
-          {detail ? (
-            <Text variant="caption" tone={detailTone} tabular numberOfLines={2}>
-              {detail}
+              {subtitle}
             </Text>
           ) : null}
         </View>
-      ) : null}
 
-      {external ? (
-        <View style={styles.trailing}>
-          <Icon name="external" size={14} tone="tertiary" />
-        </View>
-      ) : null}
-      {trailing ? <View style={styles.trailingCaller}>{trailing}</View> : null}
-      {navigates || (external && !trailing) ? <Chevron /> : null}
-    </View>
-  );
+        {value !== undefined || detail ? (
+          <View style={styles.trailingValue}>
+            {value !== undefined ? (
+              <Text
+                variant="callout"
+                tone={disabled ? 'disabled' : valueTone}
+                tabular
+                numberOfLines={valueLines}
+              >
+                {value}
+              </Text>
+            ) : null}
+            {detail ? (
+              <Text variant="caption" tone={detailTone} tabular numberOfLines={2}>
+                {detail}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
 
-  if (!onPress) {
-    // A disabled static row groups into one accessible stop carrying
-    // `accessibilityState={{ disabled }}` even when the caller supplies no
-    // label/hint — the plain branch used to return the bare body, so e.g.
-    // the workspaces unknown-cadence budget rows announced as ordinary text
-    // and never as disabled, unlike the pressable `BudgetRow` beside them.
-    // Grouped rows always announce the state (false included, like the
-    // pressable branch and `Button`), never a dropped/undefined one.
-    if (!accessibilityLabel && !accessibilityHint && !disabled) {
-      // Enabled plain static row: no extra accessible stop, exactly as
-      // before — but a caller's forwarded ref (or a testID) still needs a
-      // host View to land on, so only the truly bare case returns `body`.
-      if (!testID && ref == null) return body;
+        {external ? (
+          <View style={styles.trailing}>
+            <Icon name="external" size={14} tone="tertiary" />
+          </View>
+        ) : null}
+        {trailing ? <View style={styles.trailingCaller}>{trailing}</View> : null}
+        {navigates || (external && !trailing) ? <Chevron /> : null}
+      </View>
+    );
+
+    if (!onPress) {
+      // A disabled static row groups into one accessible stop carrying
+      // `accessibilityState={{ disabled }}` even when the caller supplies no
+      // label/hint — the plain branch used to return the bare body, so e.g.
+      // the workspaces unknown-cadence budget rows announced as ordinary text
+      // and never as disabled, unlike the pressable `BudgetRow` beside them.
+      // Grouped rows always announce the state (false included, like the
+      // pressable branch and `Button`), never a dropped/undefined one.
+      if (!accessibilityLabel && !accessibilityHint && !disabled) {
+        // Enabled plain static row: no extra accessible stop, exactly as
+        // before — but a caller's forwarded ref (or a testID) still needs a
+        // host View to land on, so only the truly bare case returns `body`.
+        if (!testID && ref == null) return body;
+        return (
+          <View ref={ref} testID={testID}>
+            {body}
+          </View>
+        );
+      }
       return (
-        <View ref={ref} testID={testID}>
+        <View
+          ref={ref}
+          accessible
+          testID={testID}
+          accessibilityLabel={a11yLabel}
+          accessibilityHint={accessibilityHint}
+          accessibilityState={{ disabled }}
+        >
           {body}
         </View>
       );
     }
+
     return (
-      <View
+      <Pressable
         ref={ref}
-        accessible
         testID={testID}
+        onPress={() => {
+          void haptics.selection();
+          onPress();
+        }}
+        disabled={disabled}
+        accessibilityRole="button"
         accessibilityLabel={a11yLabel}
         accessibilityHint={accessibilityHint}
-        accessibilityState={{ disabled }}
+        accessibilityState={{
+          disabled,
+          ...(expanded !== undefined ? { expanded } : null),
+        }}
+        {...(Platform.OS === 'web'
+          ? ({
+              ...(expanded !== undefined ? { 'aria-expanded': expanded } : null),
+            } as Record<string, unknown>)
+          : null)}
+        style={({
+          pressed,
+          hovered,
+          focused,
+        }: {
+          pressed: boolean;
+          hovered?: boolean;
+          focused?: boolean;
+        }) => [
+          // One press language: pressed fills surfacePressed, and web hover
+          // reads the same fill so mouse users get the affordance sighted
+          // touch users already had. Web keyboard focus gets the same accent
+          // outline as `Button` (outline consumes no layout, unlike a border).
+          // Inset rows sit inside a padded card, so their pressed fill clips
+          // to the card's rounded corners instead of spilling square.
+          {
+            ...(pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null),
+            ...(inset ? { borderRadius: theme.radius.md } : null),
+          },
+          focused && !disabled
+            ? {
+                outlineColor: theme.colors.accent,
+                outlineWidth: 2,
+                outlineStyle: 'solid' as const,
+              }
+            : null,
+        ]}
       >
         {body}
-      </View>
+      </Pressable>
     );
-  }
-
-  return (
-    <Pressable
-      ref={ref}
-      testID={testID}
-      onPress={() => {
-        void haptics.selection();
-        onPress();
-      }}
-      disabled={disabled}
-      accessibilityRole="button"
-      accessibilityLabel={a11yLabel}
-      accessibilityHint={accessibilityHint}
-      accessibilityState={{
-        disabled,
-        ...(expanded !== undefined ? { expanded } : null),
-      }}
-      {...(Platform.OS === 'web'
-        ? ({
-            ...(expanded !== undefined ? { 'aria-expanded': expanded } : null),
-          } as Record<string, unknown>)
-        : null)}
-      style={({
-        pressed,
-        hovered,
-        focused,
-      }: {
-        pressed: boolean;
-        hovered?: boolean;
-        focused?: boolean;
-      }) => [
-        // One press language: pressed fills surfacePressed, and web hover
-        // reads the same fill so mouse users get the affordance sighted
-        // touch users already had. Web keyboard focus gets the same accent
-        // outline as `Button` (outline consumes no layout, unlike a border).
-        pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
-        focused && !disabled
-          ? {
-              outlineColor: theme.colors.accent,
-              outlineWidth: 2,
-              outlineStyle: 'solid' as const,
-            }
-          : null,
-      ]}
-    >
-      {body}
-    </Pressable>
-  );
-});
+  })
+);
+// `memo` around the `forwardRef` keeps the named function's display name
+// (`ListRow`) for DevTools / test diagnostics instead of an anonymous memo.
+ListRow.displayName = 'ListRow';
 
 function Chevron() {
   const theme = useTheme();
@@ -356,7 +375,23 @@ export function Segmented<T extends string>({
   const theme = useTheme();
   const index = options.findIndex((o) => o.value === value);
   const segmentRefs = useRef<({ focus?: () => void } | null)[]>([]);
-  const fontScale = PixelRatio.getFontScale();
+  // Subscribed, not read once at render: the wrap decision must follow a
+  // mid-session Dynamic Type / font-size change (changed in Settings while
+  // backgrounded, then returning to this same mount — the native tab
+  // layout's pattern in `app/(tabs)/_layout.tsx`), not only the next cold
+  // render. Seeded with the render-time `PixelRatio` read so the first
+  // commit is already correct, then kept live by the `Dimensions` change
+  // event, whose payload carries the new `fontScale`. A non-finite or
+  // non-positive scale degrades to 1, as `useWindowDimensions` consumers
+  // (`States.tsx`) already guard.
+  const [fontScale, setFontScale] = useState(() => PixelRatio.getFontScale());
+  useEffect(() => {
+    const subscription = Dimensions.addEventListener('change', ({ window }) => {
+      const next = window.fontScale;
+      setFontScale(Number.isFinite(next) && next > 0 ? next : 1);
+    });
+    return () => subscription.remove();
+  }, []);
   const wrapLarge = fontScale >= 1.3 && options.length >= 4;
   // Per-option disabled folds into the whole-control flag for every
   // segment-level decision (ink, fill, tab stop, keyboard routing), so the

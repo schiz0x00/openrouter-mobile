@@ -135,6 +135,32 @@ afterEach(async () => {
       client.clear();
     }
   }
+  // The clipboard-secret registry is the other module-singleton timer
+  // source: every copy/paste a screen test exercises arms a 60s
+  // auto-clear timer (`armTimer` in clipboardSecret.ts), and a suite that
+  // ends with a registration live leaves that timer ref'd — the worker
+  // then hangs until jest force-exits it ("A worker process has failed
+  // to exit gracefully"), and in band mode the orphaned timer fires
+  // during a later suite and touches a torn-down environment. Resetting
+  // detaches the entries and clears their timers, so no registration
+  // (or its timer) leaks across tests or past the suite's last test.
+  //
+  // Required lazily, inside the hook, rather than imported at the top:
+  // an eager import would evaluate clipboardSecret (and its
+  // expo-clipboard binding) before the test file's own
+  // `jest.mock('expo-clipboard')` registers, and the registry would then
+  // hand the suite the wrong clipboard. A runtime require returns the
+  // instance the suite itself loaded; for a suite that never loaded it,
+  // requiring merely loads and resets an empty registry. The guard is
+  // for suites whose environment cannot load the module at all — there
+  // no registration can exist, so there is nothing to reset.
+  try {
+    const clipboardSecret =
+      require('./src/lib/storage/clipboardSecret') as typeof import('./src/lib/storage/clipboardSecret');
+    clipboardSecret.resetClipboardSecretRegistry();
+  } catch {
+    // No live registry in this suite; nothing to tear down.
+  }
 });
 
 // --- Secure storage ---------------------------------------------------------
@@ -207,8 +233,8 @@ jest.mock('react-native-reanimated', () => {
   // Untyped by design: the alternative is a generic that fights React's
   // `ComponentType` variance, and this file is a test double whose whole job
   // is to be structurally identical to `Animated.*` without the runtime.
-  const passthrough = (Component: unknown) =>
-    React.forwardRef(
+  const passthrough = (Component: unknown) => {
+    const component = React.forwardRef(
       (
         { children, ...props }: { children?: React.ReactNode } & Record<string, unknown>,
         ref: unknown
@@ -222,6 +248,10 @@ jest.mock('react-native-reanimated', () => {
           children
         )
     );
+    // Named so `react/display-name` stays satisfied for the double.
+    component.displayName = 'PassthroughAnimatedComponent';
+    return component;
+  };
 
   const useSharedValue = (initial: number) => {
     const ref = React.useRef({ value: initial });
@@ -309,12 +339,29 @@ jest.mock('expo-router', () => {
    * not care is unaffected.
    */
   const { getSearchParams } = require('./src/testing/routerParams');
+  const { getIsFocused } = require('./src/testing/routerFocus');
   return {
     router,
     useRouter: () => router,
     useLocalSearchParams: <T>() => getSearchParams() as T,
-    // Every screen under test is the one on screen.
-    useIsFocused: () => true,
+    // Focus is flippable per test through `setIsFocused` in
+    // `src/testing/screen.tsx`; the default is focused (every screen under
+    // test is the one on screen), so a suite that does not care is
+    // unaffected.
+    useIsFocused: () => getIsFocused(),
+    // `ManagementGate` calls this on every render, so its absence crashed
+    // every suite rendering the gate with "useFocusEffect is not a
+    // function". The effect runs only while focused — and re-runs on
+    // refocus — rather than being a plain `useEffect(effect, [effect])`:
+    // the gate passes a stable `useCallback`, so an identity-only effect
+    // would never re-run when the screen regains focus, and the Paste
+    // guard's reset (the whole point of the hook there) would be
+    // untestable. While blurred the previous run's cleanup fires, as on a
+    // real navigation stack.
+    useFocusEffect: (effect: () => void | (() => void)) => {
+      const focused = getIsFocused();
+      React.useEffect(() => (focused ? effect() : undefined), [effect, focused]);
+    },
     Link: ({ children }: { children: unknown }) =>
       React.createElement(React.Fragment, null, children),
     Stack: { Screen: () => null },

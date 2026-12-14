@@ -12,9 +12,11 @@
  *     marks (OpenAI, Anthropic) cannot vanish on the dark tile.
  */
 
+import { onlineManager } from '@tanstack/react-query';
 import type { RenderResult } from '@testing-library/react-native';
 import { act, fireEvent } from '@testing-library/react-native';
-import React from 'react';
+import React, { useState } from 'react';
+import { Platform, Pressable, Text as RNText } from 'react-native';
 
 import { useProviderIcons } from '../../hooks/queries';
 import { themes } from '../../theme/tokens';
@@ -59,6 +61,75 @@ function flattenStyle(style: unknown): Record<string, unknown> {
 /** The host node(s) carrying a given prop value (the expo-image here). */
 function nodesWithProp(result: RenderResult, prop: string, value: unknown) {
   return allHosts(result).filter((node) => node.props[prop] === value);
+}
+
+/** The expo-image host for one resolved URI (its `recyclingKey`), if mounted. */
+function imageWithKey(result: RenderResult, uri: string) {
+  return allHosts(result).find((node) => node.props.recyclingKey === uri);
+}
+
+/** Any mounted expo-image host, if one is mounted. */
+function anyImage(result: RenderResult) {
+  return allHosts(result).find((node) => typeof node.props.recyclingKey === 'string');
+}
+
+async function fireLoad(image: { props: Record<string, unknown> }): Promise<void> {
+  await act(async () => {
+    await fireEvent(image as never, 'load', {
+      nativeEvent: { source: { width: 24, height: 24 } },
+    });
+  });
+}
+
+async function fireError(image: { props: Record<string, unknown> }): Promise<void> {
+  await act(async () => {
+    await fireEvent(image as never, 'error', {
+      nativeEvent: { error: 'candidate failed' },
+    });
+  });
+}
+
+/**
+ * One logo whose vendor / focus / online signals a press can flip, so a test
+ * can blur, recycle and reconnect the SAME mounted instance — `rerender` on
+ * a `renderScreen` result would replace the provider stack above it.
+ */
+function LogoHarness({
+  icons,
+  vendorA,
+  vendorB,
+}: {
+  icons: Record<string, string>;
+  vendorA: string;
+  vendorB?: string;
+}) {
+  const [vendor, setVendor] = useState(vendorA);
+  const [focused, setFocused] = useState(true);
+  const [online, setOnline] = useState(true);
+  return (
+    <>
+      <VendorLogo vendor={vendor} icons={icons} focused={focused} online={online} />
+      <Pressable accessibilityLabel="flip-focus" onPress={() => setFocused((f) => !f)}>
+        <RNText>flip-focus</RNText>
+      </Pressable>
+      {vendorB ? (
+        <>
+          <Pressable accessibilityLabel="show-b" onPress={() => setVendor(vendorB)}>
+            <RNText>show-b</RNText>
+          </Pressable>
+          <Pressable accessibilityLabel="show-a" onPress={() => setVendor(vendorA)}>
+            <RNText>show-a</RNText>
+          </Pressable>
+        </>
+      ) : null}
+      <Pressable accessibilityLabel="go-offline" onPress={() => setOnline(false)}>
+        <RNText>go-offline</RNText>
+      </Pressable>
+      <Pressable accessibilityLabel="go-online" onPress={() => setOnline(true)}>
+        <RNText>go-online</RNText>
+      </Pressable>
+    </>
+  );
 }
 
 beforeEach(() => {
@@ -166,6 +237,14 @@ describe('VendorLogo with a hoisted icons map', () => {
     expect(largeStyle.fontSize).toBe(24);
   });
 
+  it('derives initials from a fully non-ASCII vendor instead of ?', async () => {
+    // The shared `initialsForVendor` helper is Unicode-aware; the deleted
+    // local ASCII copy split a CJK name away to nothing and showed '?'.
+    const result = await renderScreen(<VendorLogo vendor="中文实验室" icons={{}} />);
+    expect(result.getByText('中', { includeHiddenElements: true })).toBeTruthy();
+    expect(result.queryByText('?', { includeHiddenElements: true })).toBeNull();
+  });
+
   it('strips the `~` variant prefix when deriving initials', async () => {
     const openrouter = await renderScreen(<VendorLogo vendor="~openrouter" icons={{}} />);
     expect(openrouter.getByText('O', { includeHiddenElements: true })).toBeTruthy();
@@ -264,5 +343,299 @@ describe('VendorLogo tile hides initials from TalkBack (item 34)', () => {
       (node) => node.props.importantForAccessibility === 'no-hide-descendants'
     );
     expect(found).toBe(true);
+  });
+
+  it('also hides from the web accessibility tree, where RNW ignores the native props', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const result = await renderScreen(<VendorLogo vendor="openai" icons={{}} />);
+      const tile = allHosts(result).find(
+        (node) => node.props.importantForAccessibility === 'no-hide-descendants'
+      );
+      expect(tile?.props['aria-hidden']).toBe(true);
+      const image = anyImage(result);
+      expect(image?.props.accessible).toBe(false);
+      // (`alt=""` is also set in code, but the expo-image test double does
+      // not forward it to the host, so it cannot be pinned here.)
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+});
+
+describe('VendorLogo corner geometry (concentric plate)', () => {
+  it('rounds the plate and the image at size/6 — tile radius minus inset', async () => {
+    // 48pt tile: radius 16, inset 8, so the concentric plate/image radius is
+    // 8 — not plateSize/3 (~10.7), which thinned the ring on the diagonals.
+    const result = await renderScreen(<VendorLogo vendor="openai" size={48} icons={{}} />);
+    const plate = allHosts(result)
+      .map((node) => flattenStyle(node.props.style))
+      .find(
+        (style) =>
+          style.backgroundColor === '#FFFFFF' && style.position === 'absolute' && style.width === 32
+      );
+    expect(plate?.borderRadius).toBe(8);
+    const image = anyImage(result);
+    expect(image).toBeTruthy();
+    expect(flattenStyle(image?.props.style).borderRadius).toBe(8);
+  });
+});
+
+describe('VendorLogo focus gate and hoisted signals', () => {
+  it('defers the first load until focus, then never unmounts the loaded mark on blur', async () => {
+    const icons = { focuslatchvendor: '/images/icons/FocusLatch.svg' };
+    const uri = 'https://openrouter.ai/images/icons/FocusLatch.svg';
+    const result = await renderScreen(<LogoHarness icons={icons} vendorA="focuslatch-vendor" />);
+    expect(imageWithKey(result, uri)).toBeTruthy();
+
+    // Blur BEFORE first load: no image is mounted (the gate's whole point),
+    // initials carry the tile.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('flip-focus'), 'press');
+    });
+    expect(imageWithKey(result, uri)).toBeUndefined();
+    expect(result.getByText('FV', { includeHiddenElements: true })).toBeTruthy();
+
+    // Focus again and let it load, then blur: the decoded mark stays mounted
+    // — blur/focus must not churn the native image view per tab switch.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('flip-focus'), 'press');
+    });
+    const image = imageWithKey(result, uri);
+    expect(image).toBeTruthy();
+    await fireLoad(image as never);
+    await act(async () => {
+      await fireEvent(result.getByLabelText('flip-focus'), 'press');
+    });
+    expect(imageWithKey(result, uri)).toBeTruthy();
+  });
+
+  it('subscribes to neither focus nor online when both signals are hoisted', async () => {
+    const routerMock = jest.requireMock('expo-router') as { useIsFocused: () => boolean };
+    const originalUseIsFocused = routerMock.useIsFocused;
+    const useIsFocusedSpy = jest.fn(() => true);
+    routerMock.useIsFocused = useIsFocusedSpy;
+    const subscribeSpy = jest.spyOn(onlineManager, 'subscribe');
+    try {
+      // Baseline: the harness's own QueryClientProvider subscribes to the
+      // online manager once per mount (reconnect refetch), so "no per-logo
+      // subscription" means the harness mount adds nothing beyond the count
+      // an empty screen mount already makes.
+      const baseline = await renderScreen(<RNText>baseline</RNText>);
+      const baselineSubscriptions = subscribeSpy.mock.calls.length;
+      await baseline.unmount();
+      subscribeSpy.mockClear();
+
+      const result = await renderScreen(
+        <LogoHarness icons={{ hoistvendor: '/images/icons/Hoist.svg' }} vendorA="hoistvendor" />
+      );
+      expect(anyImage(result)).toBeTruthy();
+      expect(useIsFocusedSpy).not.toHaveBeenCalled();
+      expect(subscribeSpy.mock.calls.length).toBe(baselineSubscriptions);
+    } finally {
+      routerMock.useIsFocused = originalUseIsFocused;
+      subscribeSpy.mockRestore();
+    }
+  });
+});
+
+describe('VendorLogo candidate fallback chain', () => {
+  // Author-kind ordering: the static table candidate first, the live-list
+  // candidate second (vendorLogos.ts). `openai` is the table vendor with a
+  // list override, so both candidates exist and are pinned literally.
+  const TABLE_URI = 'https://openrouter.ai/images/icons/OpenAI.svg';
+  const LIST_URI = 'https://openrouter.ai/images/icons/ChainOpenAI.svg';
+  const icons = { openai: '/images/icons/ChainOpenAI.svg' };
+
+  it('walks to the second candidate when the first errors', async () => {
+    const result = await renderScreen(<VendorLogo vendor="openai" icons={icons} />);
+    const first = imageWithKey(result, TABLE_URI);
+    expect(first).toBeTruthy();
+
+    await fireError(first as never);
+
+    expect(imageWithKey(result, TABLE_URI)).toBeUndefined();
+    expect(imageWithKey(result, LIST_URI)).toBeTruthy();
+  });
+
+  it('keeps a failed URI blocked on a same-URIs refresh, but retries after the candidate list changes (#16)', async () => {
+    const REFRESHED_URI = 'https://openrouter.ai/images/icons/RefreshedOpenAI.svg';
+    function RefreshHarness() {
+      const [map, setMap] = useState<Record<string, string>>(icons);
+      return (
+        <>
+          <VendorLogo vendor="openai" icons={map} focused online />
+          <Pressable
+            accessibilityLabel="refresh-same"
+            onPress={() => setMap({ openai: '/images/icons/ChainOpenAI.svg' })}
+          >
+            <RNText>refresh-same</RNText>
+          </Pressable>
+          <Pressable
+            accessibilityLabel="refresh-new"
+            onPress={() => setMap({ openai: '/images/icons/RefreshedOpenAI.svg' })}
+          >
+            <RNText>refresh-new</RNText>
+          </Pressable>
+        </>
+      );
+    }
+    const result = await renderScreen(<RefreshHarness />);
+    await fireError(imageWithKey(result, TABLE_URI) as never);
+    expect(imageWithKey(result, LIST_URI)).toBeTruthy();
+
+    // A refreshed map object carrying the SAME URIs: the candidate list is
+    // unchanged, so the failed table URI stays blocked within this cycle.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('refresh-same'), 'press');
+    });
+    expect(imageWithKey(result, TABLE_URI)).toBeUndefined();
+    expect(imageWithKey(result, LIST_URI)).toBeTruthy();
+
+    // A refreshed map with a NEW URI changes the candidate list: the failed
+    // set is keyed by that list, so loading re-enables from the first
+    // candidate instead of staying blocked until an offline → online flap.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('refresh-new'), 'press');
+    });
+    expect(imageWithKey(result, TABLE_URI)).toBeTruthy();
+    expect(imageWithKey(result, REFRESHED_URI)).toBeUndefined();
+  });
+
+  it('falls back to initials with no image when every candidate errors', async () => {
+    const result = await renderScreen(<VendorLogo vendor="openai" icons={icons} />);
+    await fireError(imageWithKey(result, TABLE_URI) as never);
+    await fireError(imageWithKey(result, LIST_URI) as never);
+
+    expect(anyImage(result)).toBeUndefined();
+    expect(result.getByText('O', { includeHiddenElements: true })).toBeTruthy();
+  });
+
+  it('retries from the first candidate after an offline → online transition', async () => {
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(
+        <VendorLogo vendor="anthropic" icons={{ anthropic: '/images/icons/ChainAnthropic.svg' }} />
+      );
+      const tableUri = 'https://openrouter.ai/images/icons/Anthropic.svg';
+      await fireError(imageWithKey(result, tableUri) as never);
+      expect(
+        imageWithKey(result, 'https://openrouter.ai/images/icons/ChainAnthropic.svg')
+      ).toBeTruthy();
+
+      await act(async () => {
+        onlineManager.setOnline(true);
+      });
+      // The failure memory was cleared on reconnect: the first candidate is
+      // retried rather than the tile staying on the fallback (or initials).
+      expect(imageWithKey(result, tableUri)).toBeTruthy();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it('evicts a loaded URI from the cross-instance set when it later errors', async () => {
+    const evictIcons = { evictvendor: '/images/icons/EvictVendor.svg' };
+    const uri = 'https://openrouter.ai/images/icons/EvictVendor.svg';
+
+    const first = await renderScreen(<VendorLogo vendor="evictvendor" icons={evictIcons} />);
+    await fireLoad(imageWithKey(first, uri) as never);
+    await first.unmount();
+
+    // A fresh instance skips the initials beat for the loaded mark…
+    const second = await renderScreen(<VendorLogo vendor="evictvendor" icons={evictIcons} />);
+    expect(second.queryByText('E', { includeHiddenElements: true })).toBeNull();
+    // …until that mark errors there: the URI is evicted, the candidate fails,
+    // and initials return.
+    await fireError(imageWithKey(second, uri) as never);
+    expect(second.getByText('E', { includeHiddenElements: true })).toBeTruthy();
+    await second.unmount();
+
+    // The next instance must NOT skip initials for a URI that errored — if
+    // eviction regressed, `LOADED_URIS` would still claim it loaded.
+    const third = await renderScreen(<VendorLogo vendor="evictvendor" icons={evictIcons} />);
+    expect(third.getByText('E', { includeHiddenElements: true })).toBeTruthy();
+  });
+});
+
+describe('VendorLogo loaded state across cell recycling', () => {
+  const icons = {
+    applevendor: '/images/icons/AppleVendor.svg',
+    bananavendor: '/images/icons/BananaVendor.svg',
+  };
+  const appleUri = 'https://openrouter.ai/images/icons/AppleVendor.svg';
+  const bananaUri = 'https://openrouter.ai/images/icons/BananaVendor.svg';
+
+  it('shows the new vendor’s initials after A loads and the cell recycles to B', async () => {
+    const result = await renderScreen(
+      <LogoHarness icons={icons} vendorA="apple-vendor" vendorB="banana-vendor" />
+    );
+    await fireLoad(imageWithKey(result, appleUri) as never);
+    expect(result.queryByText('AV', { includeHiddenElements: true })).toBeNull();
+
+    // Recycled to B (never loaded): B's initials must show behind B's image.
+    // A bare (unkeyed) loadedUri === appleUri would also pass the initials
+    // check for B — the keyed state is what rolls it over.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('show-b'), 'press');
+    });
+    expect(result.getByText('BV', { includeHiddenElements: true })).toBeTruthy();
+    expect(imageWithKey(result, bananaUri)).toBeTruthy();
+
+    // Back to A while its URI is still in the loaded set: no initials replay.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('show-a'), 'press');
+    });
+    expect(result.queryByText('AV', { includeHiddenElements: true })).toBeNull();
+    expect(imageWithKey(result, appleUri)).toBeTruthy();
+  });
+
+  it('restores A’s initials when its URI was evicted while the cell showed B', async () => {
+    // Two mounted instances of A: the under-test one (recycled below) and a
+    // bystander whose error evicts A's URI from the shared loaded set.
+    function TwoLogoHarness() {
+      const [vendor, setVendor] = useState('apple-vendor');
+      return (
+        <>
+          <VendorLogo vendor={vendor} icons={icons} focused online />
+          <VendorLogo vendor="apple-vendor" icons={icons} focused online />
+          <Pressable accessibilityLabel="show-b" onPress={() => setVendor('banana-vendor')}>
+            <RNText>show-b</RNText>
+          </Pressable>
+          <Pressable accessibilityLabel="show-a" onPress={() => setVendor('apple-vendor')}>
+            <RNText>show-a</RNText>
+          </Pressable>
+        </>
+      );
+    }
+
+    const result = await renderScreen(<TwoLogoHarness />);
+    const appleImages = () =>
+      allHosts(result).filter((node) => node.props.recyclingKey === appleUri);
+    expect(appleImages()).toHaveLength(2);
+    await fireLoad(appleImages()[0] as never);
+    expect(result.queryAllByText('AV', { includeHiddenElements: true })).toHaveLength(0);
+
+    // Recycle the first instance to B, then evict A via the bystander.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('show-b'), 'press');
+    });
+    expect(appleImages()).toHaveLength(1);
+    await fireError(appleImages()[0] as never);
+
+    // Back to A on the recycled instance: its keyed loaded state was rolled
+    // over at B and the URI is evicted, so initials show until it reloads —
+    // no blank plate.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('show-a'), 'press');
+    });
+    expect(result.getAllByText('AV', { includeHiddenElements: true }).length).toBeGreaterThan(0);
+    const reloaded = imageWithKey(result, appleUri);
+    expect(reloaded).toBeTruthy();
+    await fireLoad(reloaded as never);
+    // The recycled instance drops its initials on load (the bystander's
+    // failed tile keeps its own).
+    expect(result.getAllByText('AV', { includeHiddenElements: true })).toHaveLength(1);
   });
 });

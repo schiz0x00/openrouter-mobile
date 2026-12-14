@@ -175,6 +175,10 @@ export function ToggleRow({
           paddingVertical: theme.spacing.sm,
           paddingHorizontal: inset ? 0 : theme.spacing.lg,
           backgroundColor: pressed || hovered ? theme.colors.surfacePressed : 'transparent',
+          // Inset rows sit inside a padded card, so the pressed fill clips
+          // to the card's rounded corners instead of spilling square
+          // (mirrors `ListRow` inset).
+          ...(inset ? { borderRadius: theme.radius.md } : null),
         },
         // Web keyboard focus: the accent outline `Button`/`ListRow` show, so
         // the switch the keyboard lands on is visibly focused.

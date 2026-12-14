@@ -12,16 +12,55 @@
  *     ScrollView it now precedes.
  */
 
-import { act } from '@testing-library/react-native';
+import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
 import { Platform, StyleSheet } from 'react-native';
 
 import { Screen, ScreenChromeProvider, ScreenTitle } from '@/components/ui';
 import { useCredentialStore } from '@/state/credential';
+import { useTheme } from '@/theme/ThemeProvider';
+import type { Theme } from '@/theme/tokens';
 import { renderScreen } from '@/testing/screen';
 
 function flatStyleOf(node: { props: Record<string, unknown> }): Record<string, unknown> {
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
+}
+
+let capturedTheme: Theme | null = null;
+
+function ThemeProbe() {
+  const theme = useTheme();
+  React.useEffect(() => {
+    capturedTheme = theme;
+  }, [theme]);
+  return null;
+}
+
+/**
+ * The composite Pressable's props above a host element (the
+ * `Display.test.tsx` precedent): RNTL's tree is host-only, and the host
+ * never carries the Pressable's raw `style` callback (it arrives
+ * pre-resolved at rest) or its `disabled` — both live on the composite, so
+ * hover and the disabled wiring are asserted there.
+ */
+function pressablePropsOf(node: unknown): Record<string, unknown> | null {
+  type Fiber = {
+    type?: unknown;
+    memoizedProps?: Record<string, unknown>;
+    return?: Fiber | null;
+  };
+  let fiber = (node as { unstable_fiber?: Fiber }).unstable_fiber;
+  while (fiber) {
+    if (
+      typeof fiber.type === 'function' &&
+      (fiber.type as { name?: string }).name === 'Pressable' &&
+      typeof fiber.memoizedProps?.style === 'function'
+    ) {
+      return fiber.memoizedProps;
+    }
+    fiber = fiber.return ?? undefined;
+  }
+  return null;
 }
 
 const originalOS = Platform.OS;
@@ -72,7 +111,7 @@ describe('Screen scroll chrome', () => {
   it('shows no web refresh button on native', async () => {
     setPlatformOS('android');
     const result = await renderScreen(
-      <Screen onRefresh={() => {}} refreshing={false}>
+      <Screen onRefresh={() => {}} refreshing={false} refreshTitle={undefined}>
         <ScreenTitle title="Overview" />
       </Screen>
     );
@@ -83,7 +122,7 @@ describe('Screen scroll chrome', () => {
     setPlatformOS('web');
     const onRefresh = jest.fn();
     const result = await renderScreen(
-      <Screen onRefresh={onRefresh} refreshing={false}>
+      <Screen onRefresh={onRefresh} refreshing={false} refreshTitle={undefined}>
         <ScreenTitle title="Overview" />
       </Screen>
     );
@@ -97,7 +136,7 @@ describe('Screen scroll chrome', () => {
   it('reserves in-flow space for the web Refresh, aligned to the 640 column at the trailing edge', async () => {
     setPlatformOS('web');
     const result = await renderScreen(
-      <Screen testID="the-screen" onRefresh={() => {}} refreshing={false}>
+      <Screen testID="the-screen" onRefresh={() => {}} refreshing={false} refreshTitle={undefined}>
         <ScreenTitle title="Overview" />
       </Screen>
     );
@@ -139,7 +178,7 @@ describe('Screen scroll chrome', () => {
     const barClearance = 92;
     const result = await renderScreen(
       <ScreenChromeProvider chrome={{ kind: 'web-tabs', barClearance }}>
-        <Screen onRefresh={() => {}} refreshing={false}>
+        <Screen onRefresh={() => {}} refreshing={false} refreshTitle={undefined}>
           <ScreenTitle title="Overview" />
         </Screen>
       </ScreenChromeProvider>
@@ -219,6 +258,127 @@ describe('Screen scroll chrome', () => {
     expect(button.props.accessibilityLabel).toBe('Refresh, Updated 3m ago');
     expect(result.getByText('Refresh')).toBeTruthy();
   });
+
+  it('disables the web Refresh pill while refreshDisabled (Retry-After wait) is in force', async () => {
+    // The caller's handler gate stays the correctness layer; this prop only
+    // stops the pill inviting a pull that would be refused — disabled, and
+    // not busy (nothing is refreshing, the *wait* is what is shown).
+    setPlatformOS('web');
+    const onRefresh = jest.fn();
+    const result = await renderScreen(
+      <Screen
+        onRefresh={onRefresh}
+        refreshing={false}
+        refreshDisabled
+        refreshTitle="Updated 3m ago"
+      >
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const button = result.getByTestId('screen-web-refresh');
+    expect(pressablePropsOf(button)?.disabled).toBe(true);
+    expect(button.props.accessibilityState).toEqual({ disabled: true, busy: false });
+    expect(button.props.accessibilityLabel).toBe('Refresh, Updated 3m ago');
+    await fireEvent.press(button);
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  it('disables pull-to-refresh while refreshDisabled is in force', async () => {
+    const result = await renderScreen(
+      <Screen
+        testID="the-screen"
+        onRefresh={() => {}}
+        refreshing={false}
+        refreshDisabled
+        refreshTitle={undefined}
+      >
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const control = (
+      result.getByTestId('the-screen').props.refreshControl as
+        { props: { enabled?: boolean } } | undefined
+    )?.props;
+    expect(control?.enabled).toBe(false);
+  });
+
+  it('leaves pull-to-refresh enabled by default', async () => {
+    const result = await renderScreen(
+      <Screen testID="the-screen" onRefresh={() => {}} refreshing={false} refreshTitle={undefined}>
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const control = (
+      result.getByTestId('the-screen').props.refreshControl as
+        { props: { enabled?: boolean } } | undefined
+    )?.props;
+    expect(control?.enabled).toBe(true);
+  });
+
+  // react-native-web supplies `hovered` to the style callback at runtime;
+  // the host element's style arrives pre-resolved at rest, so drive the
+  // composite Pressable's own callback directly (the `Display.test`
+  // precedent). Hover takes the pressed wash and a stronger border.
+  async function flatPillStyleFor(
+    flags: { refreshing: boolean; refreshDisabled?: boolean },
+    state: { pressed: boolean; hovered?: boolean; focused?: boolean }
+  ): Promise<Record<string, unknown>> {
+    setPlatformOS('web');
+    capturedTheme = null;
+    const result = await renderScreen(
+      <>
+        <ThemeProbe />
+        <Screen
+          onRefresh={() => {}}
+          refreshing={flags.refreshing}
+          refreshDisabled={flags.refreshDisabled}
+          refreshTitle={undefined}
+        >
+          <ScreenTitle title="Overview" />
+        </Screen>
+      </>
+    );
+    const styleFn = pressablePropsOf(result.getByTestId('screen-web-refresh'))?.style as (
+      s: typeof state
+    ) => unknown;
+    expect(styleFn).toBeDefined();
+    return (StyleSheet.flatten(styleFn(state) as never) ?? {}) as Record<string, unknown>;
+  }
+
+  it('washes the web Refresh pill on hover and press, with a stronger border on hover', async () => {
+    const rest = await flatPillStyleFor({ refreshing: false }, { pressed: false, hovered: false });
+    expect(rest.backgroundColor).toBe(capturedTheme?.colors.surfaceElevated);
+    expect(rest.borderColor).toBe(capturedTheme?.colors.border);
+  });
+
+  it('takes surfacePressed and borderStrong on hover', async () => {
+    const hovered = await flatPillStyleFor(
+      { refreshing: false },
+      { pressed: false, hovered: true }
+    );
+    expect(hovered.backgroundColor).toBe(capturedTheme?.colors.surfacePressed);
+    expect(hovered.borderColor).toBe(capturedTheme?.colors.borderStrong);
+  });
+
+  it('takes surfacePressed on press', async () => {
+    const pressed = await flatPillStyleFor({ refreshing: false }, { pressed: true });
+    expect(pressed.backgroundColor).toBe(capturedTheme?.colors.surfacePressed);
+  });
+
+  it('does not wash on hover while refreshing', async () => {
+    const hovered = await flatPillStyleFor({ refreshing: true }, { pressed: false, hovered: true });
+    expect(hovered.backgroundColor).toBe(capturedTheme?.colors.surfaceElevated);
+    expect(hovered.borderColor).toBe(capturedTheme?.colors.border);
+  });
+
+  it('does not wash on hover while refreshDisabled', async () => {
+    const hovered = await flatPillStyleFor(
+      { refreshing: false, refreshDisabled: true },
+      { pressed: false, hovered: true }
+    );
+    expect(hovered.backgroundColor).toBe(capturedTheme?.colors.surfaceElevated);
+    expect(hovered.borderColor).toBe(capturedTheme?.colors.border);
+  });
 });
 
 describe('Screen RefreshLine order', () => {
@@ -237,7 +397,7 @@ describe('Screen RefreshLine order', () => {
 
   it('reaches a screen reader before the scroll content it sits above', async () => {
     const result = await renderScreen(
-      <Screen testID="the-screen" onRefresh={() => {}} refreshing>
+      <Screen testID="the-screen" onRefresh={() => {}} refreshing refreshTitle={undefined}>
         <ScreenTitle title="Overview" />
       </Screen>
     );
@@ -266,7 +426,7 @@ describe('Screen RefreshLine order', () => {
     setPlatformOS('ios');
     const result = await renderScreen(
       <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
-        <Screen testID="the-screen" onRefresh={() => {}} refreshing>
+        <Screen testID="the-screen" onRefresh={() => {}} refreshing refreshTitle={undefined}>
           <ScreenTitle title="Overview" />
         </Screen>
       </ScreenChromeProvider>
@@ -279,7 +439,7 @@ describe('Screen RefreshLine order', () => {
 
   it('renders no refresh line when not refreshing', async () => {
     const result = await renderScreen(
-      <Screen testID="the-screen" onRefresh={() => {}} refreshing={false}>
+      <Screen testID="the-screen" onRefresh={() => {}} refreshing={false} refreshTitle={undefined}>
         <ScreenTitle title="Overview" />
       </Screen>
     );
@@ -293,7 +453,7 @@ describe('Screen RefreshLine order', () => {
     setPlatformOS('android');
     const result = await renderScreen(
       <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
-        <Screen testID="the-screen" onRefresh={() => {}} refreshing>
+        <Screen testID="the-screen" onRefresh={() => {}} refreshing refreshTitle={undefined}>
           <ScreenTitle title="Overview" />
         </Screen>
       </ScreenChromeProvider>
@@ -308,7 +468,7 @@ describe('Screen RefreshLine order', () => {
     // `scroll={false}`; without the line they had no progressbar stop and
     // no busy styling at all while their lists refreshed underneath.
     const result = await renderScreen(
-      <Screen scroll={false} onRefresh={() => {}} refreshing>
+      <Screen scroll={false} onRefresh={() => {}} refreshing refreshTitle={undefined}>
         <ScreenTitle title="Overview" />
       </Screen>
     );
@@ -323,7 +483,7 @@ describe('Screen RefreshLine order', () => {
     setPlatformOS('android');
     const result = await renderScreen(
       <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
-        <Screen scroll={false} onRefresh={() => {}} refreshing>
+        <Screen scroll={false} onRefresh={() => {}} refreshing refreshTitle={undefined}>
           <ScreenTitle title="Overview" />
         </Screen>
       </ScreenChromeProvider>
@@ -333,7 +493,7 @@ describe('Screen RefreshLine order', () => {
 
   it('renders no refresh line in the scroll={false} branch when idle', async () => {
     const result = await renderScreen(
-      <Screen scroll={false} onRefresh={() => {}} refreshing={false}>
+      <Screen scroll={false} onRefresh={() => {}} refreshing={false} refreshTitle={undefined}>
         <ScreenTitle title="Overview" />
       </Screen>
     );
@@ -346,10 +506,16 @@ describe('Screen blurred-tab epoch gate', () => {
     // The gate's contract, with the epoch bypass: while blurred the held
     // element tree wins (theme-only freeze), but a wipe/disconnect bumps
     // the credential epoch and must release pre-wipe account data held in
-    // blurred tabs — the wipe deliberately does not navigate away.
+    // blurred tabs — the wipe deliberately does not navigate away. After
+    // that single release the freeze must RE-ENGAGE: `epochAtFocus` advances
+    // in an effect after the release commit, so later same-epoch blurred
+    // updates are held again until focus (the bypass previously left
+    // `focused={true}` on the gate forever, and the next theme flip
+    // repainted the blurred tree immediately).
     const router = jest.requireMock('expo-router') as { useIsFocused: () => boolean };
     const originalUseIsFocused = router.useIsFocused;
-    router.useIsFocused = () => false;
+    let focusedNow = false;
+    router.useIsFocused = () => focusedNow;
     const labelSetter: { current: (label: string) => void } = { current: () => {} };
     function EpochProbe() {
       const [label, setLabel] = React.useState('before wipe');
@@ -384,8 +550,38 @@ describe('Screen blurred-tab epoch gate', () => {
       });
       expect(result.getByText('after wipe')).toBeTruthy();
       expect(result.queryByText('before wipe')).toBeNull();
+
+      // The freeze re-engages after that one release: an ordinary update
+      // in the SAME epoch, still blurred, is held again — the bypass must
+      // not leave the gate open for the tab's remaining blurred life.
+      await act(async () => {
+        labelSetter.current('later same-epoch update');
+      });
+      expect(result.getByText('after wipe')).toBeTruthy();
+      expect(result.queryByText('later same-epoch update')).toBeNull();
+
+      // Focus catches the tab up to the current children.
+      focusedNow = true;
+      await act(async () => {
+        labelSetter.current('caught up at focus');
+      });
+      expect(result.getByText('caught up at focus')).toBeTruthy();
+      expect(result.queryByText('after wipe')).toBeNull();
     } finally {
       router.useIsFocused = originalUseIsFocused;
     }
   });
 });
+
+// Type pin (checked by `pnpm typecheck`, not Jest): wiring `onRefresh`
+// without an explicit `refreshTitle` must not compile — that omission is
+// what left most screens with a silently blank §6.9 refresh title. If the
+// discriminated union is ever loosened, the unused `@ts-expect-error`
+// becomes a typecheck error.
+const screenWithoutRefreshTitle = (
+  // @ts-expect-error refreshTitle is required whenever onRefresh is wired
+  <Screen onRefresh={() => {}}>
+    <ScreenTitle title="Overview" />
+  </Screen>
+);
+void screenWithoutRefreshTitle;

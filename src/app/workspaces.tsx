@@ -53,6 +53,7 @@ import {
   Pressable,
   RefreshControl,
   StyleSheet,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import React, { forwardRef, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -92,15 +93,15 @@ import {
 import { ApiError, toApiError } from '../lib/api/errors';
 import { fetchWorkspaces } from '../lib/api/openrouter';
 import { WORKSPACES_URL } from '../lib/api/capabilities';
-import { openExternal } from '../lib/external';
+import { openExternalOrSay } from '../lib/external';
 import { useIsOnline } from '../hooks/useTabWarm';
 import type { Workspace, WorkspaceBudget } from '../lib/api/schemas';
-import { formatTimestamp } from '../lib/format/dates';
+import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
 import {
+  decimalSeed,
   formatCap,
   formatInteger,
   formatMoney,
-  formatPercent,
   formatPercentValue,
   parseAmountInput,
 } from '../lib/format/numbers';
@@ -170,7 +171,17 @@ function triState(value: boolean | null | undefined): TriState {
  */
 function samplingLabel(rate: number | null | undefined): string {
   if (rate === null || rate === undefined) return '—';
-  return rate > 1 ? formatPercentValue(rate) : formatPercent(rate);
+  // Clamped to the only range a share can occupy, at one precision on both
+  // wire scales: an unbounded rate rendered ">100%" as fact, and the two
+  // formatters disagreed on 100% ('100%' vs '100.0%').
+  return formatPercentValue(Math.min(100, Math.max(0, samplingPercent(rate))));
+}
+
+/** True when the reported rate cannot be a share on either wire scale. */
+function samplingOutOfRange(rate: number | null | undefined): boolean {
+  if (rate === null || rate === undefined) return false;
+  const pct = samplingPercent(rate);
+  return pct < 0 || pct > 100;
 }
 
 /** The sampling rate as a 0..100 percentage number, on either wire scale. */
@@ -182,6 +193,15 @@ function samplingPercent(rate: number): number {
 function humaniseCadence(cadence: string): string {
   const cleaned = cadence.replace(/_/g, ' ').trim();
   return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : 'Unknown interval';
+}
+
+/**
+ * The workspace's title on every surface: the name, or — for a mocked/legacy
+ * row whose name is still blank (the schema now maps blank names to
+ * 'Untitled', but a sink must never trust that) — the slug, then the id.
+ */
+function workspaceDisplayName(workspace: Workspace): string {
+  return workspace.name?.trim() || workspace.slug?.trim() || workspace.id;
 }
 
 /** A budget row is a cap when the server reported a non-zero limit — lifetime included. */
@@ -284,7 +304,9 @@ const BudgetRow = memo(
     const capped = isCapped(budget);
 
     const subtitle = lifetime
-      ? 'One total. It never refills. Set on the account; this app cannot edit it'
+      ? capped
+        ? 'One total. It never refills. Set on the account; this app cannot edit it'
+        : 'One total. It never refills, but no amount is reported here. This app cannot edit it'
       : capped
         ? INTERVAL_CADENCE[state]
         : `${INTERVAL_CADENCE[state]}. No cap set`;
@@ -373,13 +395,22 @@ function BudgetEditorSheet({
   clearError: ApiError | null;
 }) {
   const theme = useTheme();
-  const seedAmount = currentLimit !== null && currentLimit > 0 ? String(currentLimit) : '';
+  const seedAmount = currentLimit !== null && currentLimit !== 0 ? decimalSeed(currentLimit) : '';
   const [amount, setAmount] = useState(seedAmount);
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
 
   const parsed = useMemo(() => parseAmountInput(amount), [amount]);
-  const isDirty = amount !== seedAmount;
+  // Numeric dirty: retyping the seeded cap equivalently ('50.0', '050',
+  // '$50') is not a change worth a discard warning.
+  const isDirty = !(
+    amount === seedAmount ||
+    (parsed !== null && currentLimit !== null && parsed === currentLimit) ||
+    (amount.trim() === '' && (currentLimit === null || currentLimit === 0))
+  );
+  // An untouched negative seed ('-500') is unparseable input by design: it
+  // stays visible with Remove available, not under a phantom error.
+  const untouchedNegativeSeed = seedAmount.startsWith('-') && amount === seedAmount;
   const hasCurrentCap = currentLimit !== null && currentLimit !== 0;
 
   /*
@@ -387,8 +418,9 @@ function BudgetEditorSheet({
    * is disabled and a disabled button explains nothing. An empty field is the
    * one case that stays quiet, because nothing has been typed yet.
    */
-  const amountError =
-    amount.trim() === ''
+  const amountError = untouchedNegativeSeed
+    ? null
+    : amount.trim() === ''
       ? null
       : parsed === null
         ? 'That is not an amount. Enter a number like 50 or 12.50.'
@@ -436,9 +468,11 @@ function BudgetEditorSheet({
     : confirmingClear
       ? 'clear'
       : 'form';
-  const discardHeadingRef = useRef<View>(null);
-  const clearHeadingRef = useRef<View>(null);
-  const formIntroRef = useRef<View>(null);
+  // Refs land on the heading/intro Text elements themselves — real
+  // accessibility elements — never on plain Views VoiceOver cannot focus.
+  const discardHeadingRef = useRef<React.ElementRef<typeof Text>>(null);
+  const clearHeadingRef = useRef<React.ElementRef<typeof Text>>(null);
+  const formIntroRef = useRef<React.ElementRef<typeof Text>>(null);
   const panelRef = useRef(panel);
   useEffect(() => {
     if (panelRef.current === panel) return;
@@ -462,7 +496,17 @@ function BudgetEditorSheet({
         AccessibilityInfo.setAccessibilityFocus(focusTarget as never);
       }
     } else {
+      // announce() alone is a web no-op: also move DOM focus (tabIndex -1
+      // on the heading Texts) so keyboard/SR users land on the new panel.
       announce(message);
+      if (Platform.OS === 'web' && target) {
+        try {
+          const node = findNodeHandle(target) as unknown as { focus?: () => void } | null;
+          node?.focus?.();
+        } catch {
+          // Native announcer already ran; DOM focus is best-effort here.
+        }
+      }
     }
   }, [label, panel]);
 
@@ -473,6 +517,13 @@ function BudgetEditorSheet({
         ? `The most ${workspaceName} can spend at this interval before OpenRouter starts refusing its requests. OpenRouter did not report whether requests made with your own provider keys count against this cap, so it may not cover them. ${INTERVAL_CADENCE[state]}. Spend against the cap is not shown in this app.`
         : `The most ${workspaceName} can spend at this interval before OpenRouter starts refusing its requests. ${INTERVAL_CADENCE[state]}. Spend against the cap is not shown in this app.`;
 
+  const amountHint =
+    byokState === 'off'
+      ? `What ${workspaceName} can spend per ${period} before OpenRouter starts refusing requests that do not use your own provider keys`
+      : byokState === 'unknown'
+        ? `What ${workspaceName} can spend per ${period} before OpenRouter starts refusing its requests, if your own provider keys count against this cap`
+        : `What ${workspaceName} can spend per ${period} before requests are refused`;
+
   return (
     <Sheet
       visible={visible}
@@ -480,21 +531,35 @@ function BudgetEditorSheet({
       subtitle={workspaceName}
       onRequestClose={requestClose}
       onBackRequest={requestClose}
+      onBlockedBack={() => announce('Saving the cap...')}
       onDismiss={onDismiss}
       dismissible={!pending}
       testID={`budget-editor-${state}`}
     >
       {confirmingDiscard ? (
         <View style={{ gap: theme.spacing.md }}>
-          <View ref={discardHeadingRef} style={styles.confirmRow}>
+          <View style={styles.confirmRow}>
             <Icon name="warning" size={16} color={theme.colors.warning} />
-            <Text variant="captionStrong" tone="warning" style={styles.confirmTitle}>
+            <Text
+              ref={discardHeadingRef}
+              variant="captionStrong"
+              tone="warning"
+              style={styles.confirmTitle}
+              accessibilityRole="header"
+              accessibilityLabel={
+                hasCurrentCap
+                  ? `Discard changes? The amount you typed has not been saved. Closing now throws it away and leaves the ${label} cap exactly as it was.`
+                  : `Discard changes? The amount you typed has not been saved. Closing now throws it away and leaves the workspace with no ${label} cap, as it is now.`
+              }
+              {...(Platform.OS === 'web' ? ({ tabIndex: -1 } as Record<string, unknown>) : null)}
+            >
               Discard changes?
             </Text>
           </View>
           <Text variant="caption" tone="secondary">
-            The amount you typed has not been saved. Closing now throws it away and leaves the{' '}
-            {label} cap exactly as it was.
+            {hasCurrentCap
+              ? `The amount you typed has not been saved. Closing now throws it away and leaves the ${label} cap exactly as it was.`
+              : `The amount you typed has not been saved. Closing now throws it away and leaves the workspace with no ${label} cap, as it is now.`}
           </Text>
           <View style={{ gap: theme.spacing.sm }}>
             <Button
@@ -518,9 +583,17 @@ function BudgetEditorSheet({
         </View>
       ) : confirmingClear ? (
         <View style={{ gap: theme.spacing.md }}>
-          <View ref={clearHeadingRef} style={styles.confirmRow}>
+          <View style={styles.confirmRow}>
             <Icon name="warning" size={16} color={theme.colors.warning} />
-            <Text variant="captionStrong" tone="warning" style={styles.confirmTitle}>
+            <Text
+              ref={clearHeadingRef}
+              variant="captionStrong"
+              tone="warning"
+              style={styles.confirmTitle}
+              accessibilityRole="header"
+              accessibilityLabel={`Remove the ${label} cap? ${workspaceName} will have no ${label} limit from this cap.`}
+              {...(Platform.OS === 'web' ? ({ tabIndex: -1 } as Record<string, unknown>) : null)}
+            >
               Remove the {label} cap?
             </Text>
           </View>
@@ -559,19 +632,24 @@ function BudgetEditorSheet({
         <View style={{ gap: theme.spacing.md }}>
           {/* The intro lives only in this branch: above a confirmation it
               merely repeated that panel's body and pushed its buttons down. */}
-          <View ref={formIntroRef}>
-            <Text variant="caption" tone="secondary">
-              {introCopy}
-            </Text>
-          </View>
+          <Text
+            ref={formIntroRef}
+            variant="caption"
+            tone="secondary"
+            accessible
+            accessibilityLabel={introCopy}
+            {...(Platform.OS === 'web' ? ({ tabIndex: -1 } as Record<string, unknown>) : null)}
+          >
+            {introCopy}
+          </Text>
           <TextField
             accessibilityLabel={`${INTERVAL_LABEL[state]} cap in US dollars`}
-            hint={`What ${workspaceName} can spend per ${period} before requests are refused`}
+            hint={amountHint}
             error={amountError}
             disabled={pending}
             value={amount}
             onChangeText={setAmount}
-            placeholder={currentLimit && currentLimit > 0 ? String(currentLimit) : 'e.g. 25'}
+            placeholder={currentLimit ? decimalSeed(currentLimit) : 'e.g. 25'}
             keyboardType="decimal-pad"
             leading={
               <Text
@@ -601,7 +679,13 @@ function BudgetEditorSheet({
               loading={pending}
               disabled={!canSave}
               testID={`budget-save-${state}`}
-              leading={<Icon name="check" size={16} />}
+              leading={
+                <Icon
+                  name="check"
+                  size={16}
+                  color={canSave ? theme.colors.onAccent : theme.colors.textDisabled}
+                />
+              }
               accessibilityHint={`Sets the ${label} cap on ${workspaceName}`}
             />
             <Button
@@ -646,16 +730,7 @@ function BudgetEditorSheet({
  * The card's own budgets subscription still re-renders it when *its* caps
  * change; memo only stops parent-driven renders.
  */
-const WorkspaceCard = memo(function WorkspaceCard({
-  workspace,
-  tier,
-  epoch,
-  expanded,
-  hasOpened,
-  onToggleExpanded,
-  onEditBudget,
-  budgetRowNodesRef,
-}: {
+type WorkspaceCardProps = {
   workspace: Workspace;
   tier: 'management' | null;
   epoch: number;
@@ -666,6 +741,8 @@ const WorkspaceCard = memo(function WorkspaceCard({
    */
   expanded: boolean;
   hasOpened: boolean;
+  /** Hoisted screen bucket: stack the header at large type / narrow widths. */
+  stacked: boolean;
   onToggleExpanded: (workspaceId: string) => void;
   /**
    * Ask the screen to open its single budget editor for this workspace and
@@ -687,17 +764,187 @@ const WorkspaceCard = memo(function WorkspaceCard({
    * so it can return accessibility focus to it when the editor dismisses.
    */
   budgetRowNodesRef: { current: Map<string, View | null> };
+};
+
+const WorkspaceCardHeader = memo(function WorkspaceCardHeader({
+  workspace,
+  expanded,
+  stacked,
+  capValue,
+  capPrimary,
+  chipLabel,
+  chevron,
+  onToggleExpanded,
+}: {
+  workspace: Workspace;
+  expanded: boolean;
+  /** Stacked layout at large type / narrow widths (see the screen bucket). */
+  stacked: boolean;
+  capValue: string;
+  capPrimary: boolean;
+  chipLabel: 'Caps stale' | 'Unread' | null;
+  chevron: React.ReactNode;
+  onToggleExpanded: (workspaceId: string) => void;
 }) {
   const theme = useTheme();
+  const displayName = workspaceDisplayName(workspace);
+  const slugLine =
+    workspace.slug?.trim() && workspace.slug.trim() !== workspace.id
+      ? `${workspace.slug.trim()} · ${workspace.id}`
+      : workspace.id;
+  const toggleExpanded = useCallback(() => {
+    void haptics.selection();
+    onToggleExpanded(workspace.id);
+  }, [onToggleExpanded, workspace.id]);
+  // The stale/unread chip lives inside this Pressable; a grouped explicit
+  // label never reaches it, so the wording joins the accessible name (#21).
+  const chipSuffix =
+    chipLabel === 'Caps stale'
+      ? 'caps stale, last read failed'
+      : chipLabel === 'Unread'
+        ? 'caps unread'
+        : null;
+  return (
+    <Pressable
+      testID={`workspace-expand-${workspace.id}`}
+      onPress={toggleExpanded}
+      accessibilityRole="button"
+      accessibilityLabel={[displayName, slugLine, capValue, chipSuffix].filter(Boolean).join(', ')}
+      accessibilityHint={
+        expanded ? 'Hides defaults, flags and spend caps' : 'Shows defaults, flags and spend caps'
+      }
+      accessibilityState={{ expanded }}
+      {...(Platform.OS === 'web'
+        ? ({ 'aria-expanded': expanded } as Record<string, unknown>)
+        : null)}
+      style={({
+        pressed,
+        hovered,
+        focused,
+      }: {
+        pressed: boolean;
+        hovered?: boolean;
+        focused?: boolean;
+      }) => [
+        styles.cardHeader,
+        { flexDirection: stacked ? ('column' as const) : ('row' as const) },
+        {
+          paddingHorizontal: theme.spacing.lg,
+          paddingVertical: theme.spacing.md,
+          gap: theme.spacing.md,
+        },
+        pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
+        focused
+          ? { outlineColor: theme.colors.accent, outlineWidth: 2, outlineStyle: 'solid' as const }
+          : null,
+      ]}
+    >
+      <View style={styles.cardHeaderMain}>
+        <Text variant="bodyStrong" numberOfLines={3}>
+          {displayName}
+        </Text>
+        <Text
+          variant="mono"
+          tone="tertiary"
+          numberOfLines={stacked ? 3 : 2}
+          style={{ marginTop: 2 }}
+        >
+          {slugLine}
+        </Text>
+      </View>
+      <View
+        style={[
+          styles.cardHeaderSide,
+          stacked
+            ? {
+                flexDirection: 'row' as const,
+                alignItems: 'center' as const,
+                maxWidth: undefined,
+                marginTop: theme.spacing.xs,
+              }
+            : null,
+        ]}
+      >
+        <Text
+          variant="callout"
+          tabular
+          numberOfLines={stacked ? 3 : 2}
+          tone={capPrimary ? 'primary' : 'tertiary'}
+          style={{
+            textAlign: stacked
+              ? I18nManager.isRTL
+                ? 'right'
+                : 'left'
+              : I18nManager.isRTL
+                ? 'left'
+                : 'right',
+          }}
+        >
+          {capValue}
+        </Text>
+        <View
+          style={[
+            styles.cardHeaderTrail,
+            {
+              marginTop: stacked ? 0 : theme.spacing.xxs,
+              marginStart: stacked ? theme.spacing.sm : 0,
+            },
+          ]}
+        >
+          {chipLabel ? <Chip label={chipLabel} tone="warning" /> : null}
+          {chevron}
+        </View>
+      </View>
+    </Pressable>
+  );
+});
 
-  /**
-   * Budgets are read lazily: the first expand turns the query on (the hook
-   * treats a null id as disabled), and the latch stays on after a collapse so
-   * the header summary keeps the read it already paid for. Before that first
-   * expand this workspace has cost no request and the header must not pretend
-   * otherwise.
-   */
-  const budgets = useWorkspaceBudgetsWithEpoch(tier, hasOpened ? workspace.id : null, epoch);
+/**
+ * Outer card: never-opened cards render the header only — no budgets query
+ * observer and no navigation-focus subscription for a card that was never
+ * opened (#11). The inner component (which owns the budgets hook) mounts
+ * only once `hasOpened` latches, and stays mounted after collapse so the
+ * header summary keeps the read it already paid for. No `focused` prop is
+ * passed to the outer card: that prop change would itself bypass `memo`.
+ */
+const WorkspaceCard = memo(function WorkspaceCard(props: WorkspaceCardProps) {
+  if (!props.hasOpened) {
+    return (
+      <RowGroup testID={`workspace-${props.workspace.id}`}>
+        <WorkspaceCardHeader
+          workspace={props.workspace}
+          expanded={false}
+          stacked={props.stacked}
+          capValue="Caps not read"
+          capPrimary={false}
+          chipLabel={null}
+          chevron={
+            <View
+              style={{ transform: [{ rotate: '0deg' }, { scaleX: I18nManager.isRTL ? -1 : 1 }] }}
+            >
+              <Icon name="chevron" size={16} tone="tertiary" />
+            </View>
+          }
+          onToggleExpanded={props.onToggleExpanded}
+        />
+      </RowGroup>
+    );
+  }
+  return <WorkspaceCardInner {...props} />;
+});
+
+const WorkspaceCardInner = memo(function WorkspaceCardInner({
+  workspace,
+  tier,
+  epoch,
+  expanded,
+  stacked,
+  onToggleExpanded,
+  onEditBudget,
+  budgetRowNodesRef,
+}: Omit<WorkspaceCardProps, 'hasOpened'>) {
+  const theme = useTheme();
+  const budgets = useWorkspaceBudgetsWithEpoch(tier, workspace.id, epoch);
   // A pending read paused by the query layer is the offline case; NetInfo's
   // `online` no longer reaches every card, so a flap cannot churn them all.
   const offlinePending = budgets.isPending && budgets.fetchStatus === 'paused';
@@ -780,40 +1027,41 @@ const WorkspaceCard = memo(function WorkspaceCard({
         ? `${cappedCount} capped · incl. lifetime`
         : `${cappedCount} capped`
       : 'No caps'
-    : !hasOpened
-      ? 'Caps not read'
-      : offlinePending
-        ? 'Caps unread (offline)'
-        : budgets.isError
-          ? 'Caps unread'
-          : 'Checking caps…';
-
-  const toggleExpanded = useCallback(() => {
-    void haptics.selection();
-    onToggleExpanded(workspace.id);
-  }, [onToggleExpanded, workspace.id]);
+    : offlinePending
+      ? 'Caps unread (offline)'
+      : budgets.isError
+        ? 'Caps unread'
+        : 'Checking caps…';
 
   const reduceMotion = useReduceMotion();
   const [chevronRotation] = useState(() => new Animated.Value(expanded ? 90 : 0));
+  // Skip the mount run: the seeded value is already final, so animating to
+  // it on every card mount (and every FlatList recycle) is pure waste (#12).
+  const prevExpandedRef = useRef(expanded);
   useEffect(() => {
+    if (prevExpandedRef.current === expanded) return;
+    prevExpandedRef.current = expanded;
     Animated.timing(chevronRotation, {
       toValue: expanded ? 90 : 0,
       duration: reduceMotion ? 0 : 160,
       useNativeDriver: true,
     }).start();
   }, [chevronRotation, expanded, reduceMotion]);
-  const chevronStyle = {
-    transform: [
-      {
-        rotate: chevronRotation.interpolate({
-          inputRange: [0, 90],
-          outputRange: ['0deg', '90deg'],
-        }),
-      },
-      // RTL: a closed chevron must point the other way, as Disclosure/ListRow do.
-      { scaleX: I18nManager.isRTL ? -1 : 1 },
-    ],
-  };
+  const chevronStyle = useMemo(
+    () => ({
+      transform: [
+        {
+          rotate: chevronRotation.interpolate({
+            inputRange: [0, 90],
+            outputRange: ['0deg', '90deg'],
+          }),
+        },
+        // RTL: a closed chevron must point the other way, as Disclosure/ListRow do.
+        { scaleX: I18nManager.isRTL ? -1 : 1 },
+      ],
+    }),
+    [chevronRotation]
+  );
 
   const byokState = triState(workspace.include_byok_in_budgets);
   const loggingState = triState(workspace.is_observability_io_logging_enabled);
@@ -827,16 +1075,12 @@ const WorkspaceCard = memo(function WorkspaceCard({
   const hasGuardrail = Boolean(workspace.default_guardrail_id);
   const hasAnyDefault = hasTextModel || hasImageModel || hasProviderSort || hasGuardrail;
 
-  const slugLine =
-    workspace.slug?.trim() && workspace.slug.trim() !== workspace.id
-      ? `${workspace.slug.trim()} · ${workspace.id}`
-      : workspace.id;
-
+  const displayName = workspaceDisplayName(workspace);
   const handleEditBudget = useCallback(
     (state: IntervalState) => {
-      onEditBudget(workspace.id, state, workspace.name, workspace.include_byok_in_budgets);
+      onEditBudget(workspace.id, state, displayName, workspace.include_byok_in_budgets);
     },
-    [onEditBudget, workspace.id, workspace.name, workspace.include_byok_in_budgets]
+    [onEditBudget, workspace.id, displayName, workspace.include_byok_in_budgets]
   );
   const budgetEditHandlers = useMemo(() => {
     const handlers = {} as Record<IntervalState, () => void>;
@@ -871,7 +1115,13 @@ const WorkspaceCard = memo(function WorkspaceCard({
   } else if (rate !== null && samplingPercent(rate) === 0) {
     loggingBody =
       'Logging is on, but the sample rate is 0%, so prompt and completion text is not stored for this workspace. The Request screen cannot show text that was never stored.';
-  } else if (rate !== null && samplingPercent(rate) < 100) {
+  } else if (rate === null) {
+    loggingBody =
+      'Logging is on, but OpenRouter did not report a sample rate, so some or all requests may be stored. That stored text is what the Request screen reads.';
+  } else if (samplingOutOfRange(rate)) {
+    loggingBody =
+      'Logging is on, but OpenRouter reported a sample rate outside 0–100%, so how much prompt and completion text is stored cannot be stated reliably. That stored text is what the Request screen reads.';
+  } else if (samplingPercent(rate) < 100) {
     loggingBody = `OpenRouter stores the prompt and completion text of ${samplingLabel(rate)} of requests made in this workspace. That stored text is what the Request screen reads.`;
   } else {
     loggingBody =
@@ -885,6 +1135,9 @@ const WorkspaceCard = memo(function WorkspaceCard({
   } else if (loggingState === 'unknown') {
     samplingBody =
       'The share of this workspace’s requests whose prompt and completion text OpenRouter stores when logging is on. OpenRouter did not report whether logging is on here, so this rate may not currently apply.';
+  } else if (samplingOutOfRange(rate)) {
+    samplingBody =
+      'OpenRouter reported this sample rate outside 0–100%, so the share shown is clamped and how much text is stored cannot be stated reliably from it.';
   } else if (rate !== null && samplingPercent(rate) === 0) {
     samplingBody =
       'At a 0% sample rate, no prompt or completion text is stored for this workspace, so logging stores nothing right now.';
@@ -905,313 +1158,281 @@ const WorkspaceCard = memo(function WorkspaceCard({
         ? 'OpenRouter reports the cap, not the spend against it. Spend is not shown here.'
         : 'No cap is set on this workspace, so nothing here limits what it can spend.';
 
-  // Caps block children, built once so the Spend-caps heading can fuse with
-  // the first of them (a `RowGroup` divider directly under a heading severs
-  // it from the rows it introduces).
-  const capsChildren: React.ReactNode[] = [
-    // The rows below are the last caps OpenRouter reported and they stay on
-    // screen when a *refetch* fails; only a read that never answered is
-    // replaced by the error.
-    ...(budgets.isError && budgets.data === undefined
-      ? [
-          <View
-            key="budgets-error"
-            style={{
-              paddingHorizontal: theme.spacing.lg,
-              paddingVertical: theme.spacing.sm,
-            }}
-          >
-            <ErrorState
-              error={budgets.error as ApiError}
-              compact
-              onRetry={() => void budgets.refetch()}
-              busy={budgets.isFetching}
-            />
-          </View>,
-        ]
-      : []),
-    ...(budgets.isError && budgets.data !== undefined
-      ? [
-          <PartialNotice
-            key="budgets-partial"
-            failedCount={1}
-            noun="cap list"
-            onRetry={() => void budgets.refetch()}
-            style={{ paddingHorizontal: theme.spacing.lg }}
-          />,
-        ]
-      : []),
-    ...(offlinePending
-      ? [
-          <View
-            key="budgets-offline"
-            style={{ paddingHorizontal: theme.spacing.lg, paddingVertical: theme.spacing.sm }}
-          >
-            <ErrorState
-              error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-              compact
-              onRetry={() => void budgets.refetch()}
-              busy={budgets.isFetching}
-            />
-          </View>,
-        ]
-      : []),
-    ...(budgets.isPending && !offlinePending
-      ? [
-          <View
-            key="budgets-loading"
-            style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.md }}
-            accessibilityLabel="Loading budgets"
-            accessible
-          >
-            <SkeletonPulse accessibilityLabel={null} style={{ gap: theme.spacing.md }}>
-              <Skeleton width="100%" height={14} />
-              <Skeleton width="100%" height={14} />
-              <Skeleton width="100%" height={14} />
-            </SkeletonPulse>
-          </View>,
-        ]
-      : []),
-    ...(budgets.data !== undefined
-      ? rows.map((row) => (
-          <BudgetRow
-            key={row.state}
-            ref={budgetRowRefs[row.state]}
-            state={row.state}
-            budget={row.budget}
-            onEdit={budgetEditHandlers[row.state]}
-          />
-        ))
-      : []),
-    // Unknown cadences: read-only plain rows (no editor — the PUT cannot
-    // address them), humanised title, counted as caps above.
-    ...unknownBudgets.map((budget) => {
-      const capped = isCapped(budget);
-      const cadence = budget.reset_interval ?? '';
-      return (
-        <ListRow
-          key={`unknown-${cadence}`}
-          testID={`budget-unknown-${cadence}`}
-          title={humaniseCadence(cadence)}
-          subtitle="Set on the account. OpenRouter does not accept an edit for it through this app"
-          subtitleLines={3}
-          value={formatCap(budget.limit_usd)}
-          valueTone={capped ? 'primary' : 'tertiary'}
-          detail={capped ? 'Spend not shown' : undefined}
-          disabled
-          accessibilityLabel={`${humaniseCadence(cadence)}, ${formatCap(budget.limit_usd)}${
-            capped ? ', Spend not shown' : ''
-          }, disabled`}
-          accessibilityHint="This budget cannot be changed from this app"
-        />
-      );
-    }),
-  ];
-
   // The expanded body as one flat, keyed row array: `RowGroup` puts its
   // hairline between children, so the rows have to arrive as siblings —
   // wrapped in a fragment they would collapse into a single undivided block.
   // Each section heading is fused into a fragment with the first row it
   // introduces, so no divider severs a heading from its rows.
-  const expandedRows: React.ReactNode[] = expanded
-    ? [
-        ...(workspace.description
-          ? [
-              <View
-                key="description"
-                style={{
-                  paddingHorizontal: theme.spacing.lg,
-                  paddingVertical: theme.spacing.sm,
-                }}
-              >
-                <Text variant="caption" tone="secondary">
-                  {workspace.description}
-                </Text>
-              </View>,
-            ]
-          : []),
-        ...(hasTextModel
-          ? [
-              <ListRow
-                key="default-text-model"
-                title="Default text model"
-                subtitle="The model a request gets when it does not name one itself."
-                value={workspace.default_text_model ?? undefined}
-                valueLines={2}
-              />,
-            ]
-          : []),
-        ...(hasImageModel
-          ? [
-              <ListRow
-                key="default-image-model"
-                title="Default image model"
-                subtitle="The image model an image request gets when it does not name one itself."
-                value={workspace.default_image_model ?? undefined}
-                valueLines={2}
-              />,
-            ]
-          : []),
-        ...(hasProviderSort
-          ? [
-              <ListRow
-                key="provider-order"
-                title="Provider order"
-                subtitle="How this workspace ranks providers when several serve the same model."
-                value={workspace.default_provider_sort ?? undefined}
-                valueLines={2}
-              />,
-            ]
-          : []),
-        ...(hasGuardrail
-          ? [
-              <ListRow
-                key="default-guardrail"
-                title="Default guardrail"
-                subtitle="The guardrail applied to requests in this workspace when one is not named."
-                value={workspace.default_guardrail_id ?? undefined}
-                valueLines={2}
-              />,
-            ]
-          : []),
-        ...(!hasAnyDefault
-          ? [
-              <ListRow
-                key="defaults-unset"
-                title="Defaults"
-                value="Not set"
-                valueTone="tertiary"
-                accessibilityLabel="Defaults, not set"
-              />,
-            ]
-          : []),
-        <React.Fragment key="flags-block">
-          <CardHeading title="What this workspace records" />
-          <Flag
-            label="BYOK spend in budgets"
-            state={byokState}
-            warnWhenOff
-            stateLabel={
-              byokState === 'on' ? 'Counted' : byokState === 'off' ? 'Not counted' : 'Not reported'
+  const expandedRows: React.ReactNode[] = [];
+  if (expanded) {
+    // Caps block children, built only when expanded (a collapsed card never
+    // mounts them) so the heading can fuse with the first of them.
+    const capsChildren: React.ReactNode[] = [
+      // The rows below are the last caps OpenRouter reported and they stay on
+      // screen when a *refetch* fails; only a read that never answered is
+      // replaced by the error.
+      ...(budgets.isError && budgets.data === undefined
+        ? [
+            <View
+              key="budgets-error"
+              style={{
+                paddingHorizontal: theme.spacing.lg,
+                paddingTop: theme.spacing.md,
+              }}
+            >
+              <ErrorState
+                error={budgets.error as ApiError}
+                compact
+                style={{ paddingVertical: 0 }}
+                onRetry={() => void budgets.refetch()}
+                busy={budgets.isFetching}
+                paused={budgets.fetchStatus === 'paused'}
+              />
+            </View>,
+          ]
+        : []),
+      ...(budgets.isError && budgets.data !== undefined
+        ? [
+            <PartialNotice
+              key="budgets-partial"
+              failedCount={1}
+              noun="cap list"
+              onRetry={() => void budgets.refetch()}
+              busy={budgets.isFetching}
+              paused={budgets.fetchStatus === 'paused'}
+              style={{ paddingHorizontal: theme.spacing.lg, paddingVertical: theme.spacing.md }}
+            />,
+          ]
+        : []),
+      ...(offlinePending
+        ? [
+            <View
+              key="budgets-offline"
+              style={{ paddingHorizontal: theme.spacing.lg, paddingTop: theme.spacing.md }}
+            >
+              <ErrorState
+                error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+                compact
+                style={{ paddingVertical: 0 }}
+                onRetry={() => void budgets.refetch()}
+                busy={budgets.isFetching}
+                paused={budgets.fetchStatus === 'paused'}
+              />
+            </View>,
+          ]
+        : []),
+      ...(budgets.isPending && !offlinePending
+        ? [
+            <View
+              key="budgets-loading"
+              style={{
+                paddingHorizontal: theme.spacing.lg,
+                paddingVertical: theme.spacing.md,
+                gap: theme.spacing.md,
+              }}
+              accessibilityLabel="Loading budgets"
+              accessible
+            >
+              <SkeletonPulse accessibilityLabel={null} style={{ gap: theme.spacing.md }}>
+                <Skeleton width="100%" height={14} />
+                <Skeleton width="100%" height={14} />
+                <Skeleton width="100%" height={14} />
+              </SkeletonPulse>
+            </View>,
+          ]
+        : []),
+      ...(budgets.data !== undefined
+        ? rows.map((row) => (
+            <BudgetRow
+              key={row.state}
+              ref={budgetRowRefs[row.state]}
+              state={row.state}
+              budget={row.budget}
+              onEdit={budgetEditHandlers[row.state]}
+            />
+          ))
+        : []),
+      // Unknown cadences: read-only plain rows (no editor — the PUT cannot
+      // address them), humanised title, counted as caps above.
+      ...unknownBudgets.map((budget) => {
+        const capped = isCapped(budget);
+        const cadence = budget.reset_interval ?? '';
+        return (
+          <ListRow
+            key={`unknown-${cadence}`}
+            testID={`budget-unknown-${cadence}`}
+            title={humaniseCadence(cadence)}
+            subtitle={
+              capped
+                ? 'Set on the account. OpenRouter does not accept an edit for it through this app'
+                : 'No cap was reported at this interval. OpenRouter does not accept an edit for it through this app'
             }
-            body={
-              byokState === 'on'
-                ? 'Requests served with your own provider key are charged against these caps, so a capped workspace stops your own-key traffic too.'
-                : byokState === 'off'
-                  ? 'Requests served with your own provider key are not charged against these caps. The cap will not stop them, however much they cost.'
-                  : 'OpenRouter did not report whether your own provider keys count against these caps, so the cap may or may not cover BYOK traffic.'
-            }
+            subtitleLines={3}
+            value={formatCap(budget.limit_usd)}
+            valueTone={capped ? 'primary' : 'tertiary'}
+            detail={capped ? 'Spend not shown' : undefined}
+            disabled
+            accessibilityLabel={`${humaniseCadence(cadence)}, ${formatCap(budget.limit_usd)}${
+              capped ? ', Spend not shown' : ''
+            }, disabled`}
+            accessibilityHint="This budget cannot be changed from this app"
           />
-        </React.Fragment>,
+        );
+      }),
+    ];
+    expandedRows.push([
+      ...(workspace.description
+        ? [
+            <View
+              key="description"
+              style={{
+                paddingHorizontal: theme.spacing.lg,
+                paddingVertical: theme.spacing.sm,
+              }}
+            >
+              <Text variant="caption" tone="secondary">
+                {workspace.description}
+              </Text>
+            </View>,
+          ]
+        : []),
+      ...(hasTextModel
+        ? [
+            <ListRow
+              key="default-text-model"
+              title="Default text model"
+              subtitle="The model a request gets when it does not name one itself."
+              value={workspace.default_text_model ?? undefined}
+              valueLines={2}
+              accessibilityLabel={`Default text model, The model a request gets when it does not name one itself., ${workspace.default_text_model ?? ''}`}
+            />,
+          ]
+        : []),
+      ...(hasImageModel
+        ? [
+            <ListRow
+              key="default-image-model"
+              title="Default image model"
+              subtitle="The image model an image request gets when it does not name one itself."
+              value={workspace.default_image_model ?? undefined}
+              valueLines={2}
+              accessibilityLabel={`Default image model, The image model an image request gets when it does not name one itself., ${workspace.default_image_model ?? ''}`}
+            />,
+          ]
+        : []),
+      ...(hasProviderSort
+        ? [
+            <ListRow
+              key="provider-order"
+              title="Provider order"
+              subtitle="How this workspace ranks providers when several serve the same model."
+              value={workspace.default_provider_sort ?? undefined}
+              valueLines={2}
+              accessibilityLabel={`Provider order, How this workspace ranks providers when several serve the same model., ${workspace.default_provider_sort ?? ''}`}
+            />,
+          ]
+        : []),
+      ...(hasGuardrail
+        ? [
+            <ListRow
+              key="default-guardrail"
+              title="Default guardrail"
+              subtitle="The guardrail applied to requests in this workspace when one is not named."
+              value={workspace.default_guardrail_id ?? undefined}
+              valueLines={2}
+              accessibilityLabel={`Default guardrail, The guardrail applied to requests in this workspace when one is not named., ${workspace.default_guardrail_id ?? ''}`}
+            />,
+          ]
+        : []),
+      ...(!hasAnyDefault
+        ? [
+            <ListRow
+              key="defaults-unset"
+              title="Defaults"
+              value="Not set"
+              valueTone="tertiary"
+              accessibilityLabel="Defaults, not set"
+            />,
+          ]
+        : []),
+      <React.Fragment key="flags-block">
+        <CardHeading title="What this workspace records" />
         <Flag
-          key="flag-logging"
-          label="Prompt & completion logging"
-          state={loggingState}
+          label="BYOK spend in budgets"
+          state={byokState}
+          warnWhenOff
           stateLabel={
-            loggingState === 'on' ? 'On' : loggingState === 'off' ? 'Off' : 'Not reported'
+            byokState === 'on' ? 'Counted' : byokState === 'off' ? 'Not counted' : 'Not reported'
           }
-          body={loggingBody}
-        />,
-        ...(rate !== null
-          ? [
-              <Flag
-                key="flag-sample-rate"
-                label="Logging sample rate"
-                state="neutral"
-                stateLabel={samplingLabel(rate)}
-                body={samplingBody}
-              />,
-            ]
-          : []),
-        <React.Fragment key="spend-block">
-          <CardHeading title="Spend caps" body={spendHeadingBody} />
-          {capsChildren[0]}
-        </React.Fragment>,
-        ...capsChildren.slice(1),
-        <View
-          key="created-updated"
-          style={{
-            paddingHorizontal: theme.spacing.lg,
-            paddingVertical: theme.spacing.sm,
-          }}
-        >
-          <Text variant="micro" tone="tertiary">
-            Created {formatTimestamp(workspace.created_at)} · Updated{' '}
-            {formatTimestamp(workspace.updated_at)}
-          </Text>
-        </View>,
-      ]
-    : [];
+          body={
+            byokState === 'on'
+              ? 'Requests served with your own provider key are charged against these caps, so a capped workspace stops your own-key traffic too.'
+              : byokState === 'off'
+                ? 'Requests served with your own provider key are not charged against these caps. The cap will not stop them, however much they cost.'
+                : 'OpenRouter did not report whether your own provider keys count against these caps, so the cap may or may not cover your own provider key traffic.'
+          }
+        />
+      </React.Fragment>,
+      <Flag
+        key="flag-logging"
+        label="Prompt & completion logging"
+        state={loggingState}
+        stateLabel={loggingState === 'on' ? 'On' : loggingState === 'off' ? 'Off' : 'Not reported'}
+        body={loggingBody}
+      />,
+      ...(rate !== null
+        ? [
+            <Flag
+              key="flag-sample-rate"
+              label="Logging sample rate"
+              state="neutral"
+              stateLabel={samplingLabel(rate)}
+              body={samplingBody}
+            />,
+          ]
+        : []),
+      <React.Fragment key="spend-block">
+        <CardHeading title="Spend caps" body={spendHeadingBody} />
+        {capsChildren[0]}
+      </React.Fragment>,
+      ...capsChildren.slice(1),
+      <View
+        key="created-updated"
+        style={{
+          paddingHorizontal: theme.spacing.lg,
+          paddingVertical: theme.spacing.sm,
+        }}
+      >
+        <Text variant="micro" tone="tertiary">
+          Created {formatTimestamp(workspace.created_at)} · Updated{' '}
+          {formatTimestamp(workspace.updated_at)}
+        </Text>
+      </View>,
+    ]);
+  }
 
   return (
     <RowGroup testID={`workspace-${workspace.id}`}>
-      {/* Header: name first, the workspace id as secondary mono text under
-            it, and the cap summary on the right. The whole row is the expand
-            toggle — collapsed is the resting shape of every card. */}
-      <Pressable
-        testID={`workspace-expand-${workspace.id}`}
-        onPress={toggleExpanded}
-        accessibilityRole="button"
-        accessibilityLabel={[workspace.name, slugLine, capValue].join(', ')}
-        accessibilityHint={
-          expanded ? 'Hides defaults, flags and spend caps' : 'Shows defaults, flags and spend caps'
+      <WorkspaceCardHeader
+        workspace={workspace}
+        expanded={expanded}
+        stacked={stacked}
+        capValue={capValue}
+        capPrimary={capsKnown && anyCapped}
+        chipLabel={
+          capsKnown && budgets.isError
+            ? 'Caps stale'
+            : !capsKnown && budgets.isError
+              ? 'Unread'
+              : null
         }
-        accessibilityState={{ expanded }}
-        style={({
-          pressed,
-          hovered,
-          focused,
-        }: {
-          pressed: boolean;
-          hovered?: boolean;
-          focused?: boolean;
-        }) => [
-          styles.cardHeader,
-          {
-            paddingHorizontal: theme.spacing.lg,
-            paddingVertical: theme.spacing.md,
-            gap: theme.spacing.md,
-          },
-          pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
-          focused
-            ? {
-                outlineColor: theme.colors.accent,
-                outlineWidth: 2,
-                outlineStyle: 'solid' as const,
-              }
-            : null,
-        ]}
-      >
-        <View style={styles.cardHeaderMain}>
-          <Text variant="bodyStrong" numberOfLines={3}>
-            {workspace.name}
-          </Text>
-          <Text variant="mono" tone="tertiary" numberOfLines={2} style={{ marginTop: 2 }}>
-            {slugLine}
-          </Text>
-        </View>
-        <View style={styles.cardHeaderSide}>
-          <Text
-            variant="callout"
-            tabular
-            numberOfLines={2}
-            tone={capsKnown && anyCapped ? 'primary' : 'tertiary'}
-          >
-            {capValue}
-          </Text>
-          <View style={[styles.cardHeaderTrail, { marginTop: theme.spacing.xxs }]}>
-            {capsKnown && budgets.isError ? (
-              <Chip label="Caps stale" tone="warning" />
-            ) : !capsKnown && hasOpened && budgets.isError ? (
-              <Chip label="Unread" tone="warning" />
-            ) : null}
-            <Animated.View style={chevronStyle}>
-              <Icon name="chevron" size={16} tone="tertiary" />
-            </Animated.View>
-          </View>
-        </View>
-      </Pressable>
-
+        chevron={
+          <Animated.View style={chevronStyle}>
+            <Icon name="chevron" size={16} tone="tertiary" />
+          </Animated.View>
+        }
+        onToggleExpanded={onToggleExpanded}
+      />
       {expandedRows}
     </RowGroup>
   );
@@ -1237,16 +1458,18 @@ function WorkspaceSkeleton() {
           paddingVertical: theme.spacing.md,
         }}
       >
-        <SkeletonPulse accessibilityLabel={null} style={{ flex: 1, gap: theme.spacing.sm }}>
-          <Skeleton width="45%" height={16} />
-          <Skeleton width="70%" height={13} />
-        </SkeletonPulse>
         <SkeletonPulse
           accessibilityLabel={null}
-          style={{ width: 72, gap: theme.spacing.sm, alignItems: 'flex-end' }}
+          style={{ flex: 1, flexDirection: 'row', gap: theme.spacing.md }}
         >
-          <Skeleton width={64} height={14} />
-          <Skeleton width={40} height={14} />
+          <View style={{ flex: 1, gap: theme.spacing.sm }}>
+            <Skeleton width="45%" height={16} />
+            <Skeleton width="70%" height={13} />
+          </View>
+          <View style={{ width: 72, gap: theme.spacing.sm, alignItems: 'flex-end' }}>
+            <Skeleton width={64} height={14} />
+            <Skeleton width={40} height={14} />
+          </View>
         </SkeletonPulse>
       </View>
     </RowGroup>
@@ -1302,6 +1525,8 @@ function WorkspacesScreenInner() {
   const canManage = tier === 'management';
   const query = useWorkspaces(tier, canManage);
   const online = useIsOnline();
+  const { width: windowWidth, fontScale } = useWindowDimensions();
+  const stackHeader = fontScale >= 1.3 || windowWidth < 360;
   const offlinePending = isOfflinePending(query.isPending, query.fetchStatus, online);
   const epoch = useCredentialEpoch();
   const {
@@ -1369,14 +1594,45 @@ function WorkspacesScreenInner() {
   const [loadMoreExhausted, setLoadMoreExhausted] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<ApiError | null>(null);
+  const [loadMoreStalled, setLoadMoreStalled] = useState(false);
   // Raw rows fetched through load-more (duplicates counted): the next offset.
   // The deduped shown length drifts whenever page 1 refetches under us.
   const [fetchedOffset, setFetchedOffset] = useState<number | null>(null);
   const loadMoreGenRef = useRef(0);
   const loadingMoreRef = useRef(false);
+  // Extras are anchored to the page-1 array identity (structural sharing
+  // preserves it on equal refetches). A genuinely new page 1 underneath
+  // loaded extras invalidates the raw-offset cursor: reset rather than
+  // skip a row forever behind a false "no further rows" latch (#17).
+  const [anchoredPage, setAnchoredPage] = useState(query.data);
+  const prevAnchorRef = useRef(anchoredPage);
+  useEffect(() => {
+    if (prevAnchorRef.current === anchoredPage) return;
+    prevAnchorRef.current = anchoredPage;
+    loadMoreGenRef.current += 1;
+    loadingMoreRef.current = false;
+  }, [anchoredPage]);
+  if (anchoredPage !== query.data) {
+    setAnchoredPage(query.data);
+    if (extraWorkspaces.length > 0 || fetchedOffset !== null) {
+      setLoadingMore(false);
+      setExtraWorkspaces([]);
+      setFetchedOffset(null);
+      setFetchedTotal(null);
+      setLoadMoreExhausted(false);
+      setLoadMoreError(null);
+      setLoadMoreStalled(false);
+    }
+  }
   const workspaces = useMemo(() => {
-    const page = query.data ?? [];
-    const seen = new Set(page.map((w) => w.id));
+    // Page 1 itself is deduped keep-first: duplicate server ids would
+    // otherwise collide FlatList keys and fight over the focus ref map.
+    const seen = new Set<string>();
+    const page = (query.data ?? []).filter((w) => {
+      if (seen.has(w.id)) return false;
+      seen.add(w.id);
+      return true;
+    });
     return [...page, ...extraWorkspaces.filter((w) => !seen.has(w.id))];
   }, [query.data, extraWorkspaces]);
 
@@ -1461,7 +1717,11 @@ function WorkspacesScreenInner() {
       setEditingTarget({
         workspaceId,
         interval,
-        workspaceName,
+        // Defence in depth for the editor copy: a blank frozen name would
+        // read "The most  can spend…", so fall back to the id the card
+        // header already shows (the card passes slug-or-id via its own
+        // display-name fallback).
+        workspaceName: workspaceName?.trim() || workspaceId,
         seedLimit,
         byokState: triState(includeByok),
       });
@@ -1534,18 +1794,18 @@ function WorkspacesScreenInner() {
       const token = beginSubmission();
       void patchBudgets(workspaceId, (rows) => {
         const index = rows.findIndex((budget) => budget.reset_interval === state);
-        const optimistic: WorkspaceBudget =
-          index >= 0
-            ? { ...rows[index], limit_usd: limitUsd }
-            : {
-                id: null,
-                workspace_id: workspaceId,
-                limit_usd: limitUsd,
-                reset_interval: state,
-                created_at: null,
-                updated_at: null,
-              };
-        return index >= 0
+        const existing = index >= 0 ? rows[index] : undefined;
+        const optimistic: WorkspaceBudget = existing
+          ? { ...existing, limit_usd: limitUsd }
+          : {
+              id: null,
+              workspace_id: workspaceId,
+              limit_usd: limitUsd,
+              reset_interval: state,
+              created_at: null,
+              updated_at: null,
+            };
+        return existing
           ? rows.map((budget, i) => (i === index ? optimistic : budget))
           : [...rows, optimistic];
       }).then(({ previous, wipeGeneration, epochAtCall, superseded }) => {
@@ -1649,15 +1909,29 @@ function WorkspacesScreenInner() {
   const shownCount = workspaces.length;
   const shortfall = totalCount !== null && totalCount > shownCount ? totalCount - shownCount : 0;
   const hasShortfall = shortfall > 0;
+  // No reported total is not a complete roster: the route may page while
+  // omitting `total_count`, indistinguishable from a complete list. Until a
+  // load-more empty page proves the end (`loadMoreExhausted`), counts are
+  // qualified to those loaded exactly as a known shortfall qualifies them
+  // to those shown, and Load more remains the discovery path (the members
+  // `totalUnproven` pattern).
+  const totalUnknown = totalCount === null && !loadMoreExhausted;
 
   const summary = [
     offlinePending
       ? 'Offline — workspaces not loaded yet'
       : query.isPending
         ? 'Loading workspaces…'
-        : `${formatInteger(shownCount)} ${shownCount === 1 ? 'workspace' : 'workspaces'}`,
-    byokExcluded > 0 ? `${formatInteger(byokExcluded)} not counting BYOK in budgets` : null,
-    hasShortfall ? 'of those shown' : null,
+        : query.isError && query.data === undefined
+          ? 'Workspaces not loaded yet'
+          : hasShortfall
+            ? `${formatInteger(shownCount)} ${shownCount === 1 ? 'workspace' : 'workspaces'} shown`
+            : totalUnknown
+              ? `${formatInteger(shownCount)} ${shownCount === 1 ? 'workspace' : 'workspaces'} loaded`
+              : `${formatInteger(shownCount)} ${shownCount === 1 ? 'workspace' : 'workspaces'}`,
+    byokExcluded > 0
+      ? `${formatInteger(byokExcluded)} ${byokExcluded === 1 ? 'workspace' : 'workspaces'} not counting your own provider keys toward ${byokExcluded === 1 ? 'its' : 'their'} budgets`
+      : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -1701,12 +1975,35 @@ function WorkspacesScreenInner() {
       setFetchedOffset(nextOffset);
       // Exhausted only on an empty page or when the raw cursor covers the
       // total. A duplicate-only page advances the cursor; it is not terminal.
+      // An empty page while the server still reports more shown rows is a
+      // stall (the cursor fell behind a shifted page 1), never exhaustion:
+      // latching here made the footer claim no further rows existed.
       if (rows.length === 0) {
-        setLoadMoreExhausted(true);
+        const dedupedShown = workspaces.length;
+        if (page.totalCount != null && page.totalCount > dedupedShown) {
+          setLoadMoreStalled(true);
+        } else {
+          setLoadMoreExhausted(true);
+        }
       } else {
+        setLoadMoreStalled(false);
         const known = new Set(workspaces.map((w) => w.id));
         const fresh = rows.filter((w) => !known.has(w.id));
-        if (fresh.length > 0) setExtraWorkspaces((current) => [...current, ...fresh]);
+        if (fresh.length > 0) {
+          setExtraWorkspaces((current) => [...current, ...fresh]);
+          // Announce the growth (the members/guardrails load-more
+          // precedent): the button the user pressed disables mid-flight —
+          // dropping web focus — and may unmount entirely when the end is
+          // reached, so without this a screen-reader user hears the press,
+          // then silence, and must re-traverse to discover the list grew.
+          const shown = workspaces.length + fresh.length;
+          const knownTotal = page.totalCount ?? totalCount;
+          announce(
+            knownTotal !== null
+              ? `Showing ${formatInteger(shown)} of ${formatInteger(knownTotal)} workspaces`
+              : `${formatInteger(shown)} workspaces shown`
+          );
+        }
         if (page.totalCount != null && nextOffset >= page.totalCount) setLoadMoreExhausted(true);
       }
     } catch (error) {
@@ -1730,24 +2027,64 @@ function WorkspacesScreenInner() {
         setLoadingMore(false);
       }
     }
-  }, [fetchedOffset, query.data, workspaces]);
+  }, [fetchedOffset, query.data, workspaces, totalCount]);
 
   const refreshWorkspaces = useCallback(async () => {
     loadMoreGenRef.current += 1;
     loadingMoreRef.current = false;
     setLoadingMore(false);
+    // Snapshot the loaded pages: a refetch that fails (or pauses offline)
+    // keeps page 1 in the query, so the extras must come back unless page 1
+    // genuinely advanced (#15, the BYOK/guardrails pattern).
+    const epochAtStart = useCredentialStore.getState().epoch;
+    const wipeAtStart = currentWipeGeneration();
+    const updatedAtAtStart = query.dataUpdatedAt;
+    const snapshot = {
+      extraWorkspaces,
+      fetchedTotal,
+      fetchedOffset,
+      loadMoreExhausted,
+      loadMoreError,
+      loadMoreStalled,
+    };
     setExtraWorkspaces([]);
     setFetchedTotal(null);
     setFetchedOffset(null);
     setLoadMoreExhausted(false);
     setLoadMoreError(null);
+    setLoadMoreStalled(false);
     setRefreshing(true);
     try {
       await settleOrPaused(client, [client.invalidateQueries({ queryKey: ['workspaces'] })]);
     } finally {
       setRefreshing(false);
+      const advancedAt =
+        client.getQueryState(['workspaces', tier ?? 'none', epochAtStart])?.dataUpdatedAt ??
+        updatedAtAtStart;
+      const superseded =
+        useCredentialStore.getState().epoch !== epochAtStart ||
+        !isWipeGenerationCurrent(wipeAtStart) ||
+        advancedAt > updatedAtAtStart;
+      if (!superseded) {
+        setExtraWorkspaces(snapshot.extraWorkspaces);
+        setFetchedTotal(snapshot.fetchedTotal);
+        setFetchedOffset(snapshot.fetchedOffset);
+        setLoadMoreExhausted(snapshot.loadMoreExhausted);
+        setLoadMoreError(snapshot.loadMoreError);
+        setLoadMoreStalled(snapshot.loadMoreStalled);
+      }
     }
-  }, [client]);
+  }, [
+    client,
+    tier,
+    query.dataUpdatedAt,
+    extraWorkspaces,
+    fetchedTotal,
+    fetchedOffset,
+    loadMoreExhausted,
+    loadMoreError,
+    loadMoreStalled,
+  ]);
 
   const renderItem = useCallback(
     ({ item }: { item: Workspace }) => (
@@ -1757,12 +2094,13 @@ function WorkspacesScreenInner() {
         epoch={epoch}
         expanded={expandedIds.has(item.id)}
         hasOpened={openedIds.has(item.id)}
+        stacked={stackHeader}
         onToggleExpanded={toggleWorkspaceExpanded}
         onEditBudget={openEditor}
         budgetRowNodesRef={budgetRowNodesRef}
       />
     ),
-    [tier, epoch, expandedIds, openedIds, toggleWorkspaceExpanded, openEditor]
+    [tier, epoch, expandedIds, openedIds, stackHeader, toggleWorkspaceExpanded, openEditor]
   );
 
   const ItemSeparator = useCallback(
@@ -1784,6 +2122,7 @@ function WorkspacesScreenInner() {
   const queryIsError = query.isError;
   const queryHasData = query.data !== undefined;
   const queryIsFetching = query.isFetching;
+  const queryFetchStatus = query.fetchStatus;
   const queryDataUpdatedAt = query.dataUpdatedAt;
   const queryError = query.error as ApiError | null;
   const refetchWorkspaces = query.refetch;
@@ -1810,9 +2149,13 @@ function WorkspacesScreenInner() {
         {canManage ? (
           <View style={{ gap: theme.spacing.xs }}>
             <Text variant="callout" tone="secondary">
-              Every workspace can spend until its caps — and other limits — stop it; requests made
-              with your own provider keys may not count against those caps. This app does not switch
-              workspaces: it lists the workspaces on the account.
+              Workspaces spend against any caps and other limits set on them; requests made with
+              your own provider keys may not count against those caps. This app does not switch
+              workspaces: it lists{' '}
+              {hasShortfall || totalUnknown
+                ? 'the workspaces loaded here'
+                : 'the workspaces on the account'}
+              .
             </Text>
             <Disclosure title="Why this matters">
               <Text variant="caption" tone="secondary">
@@ -1831,6 +2174,14 @@ function WorkspacesScreenInner() {
             body={`OpenRouter pages this list and this screen reads one page per refresh, so ${formatInteger(shortfall)} ${shortfall === 1 ? 'workspace is' : 'workspaces are'} not listed here. The counts above are of those shown. Tap Load more workspaces below to keep listing them.`}
           />
         ) : null}
+
+        {canManage && totalUnknown && shownCount > 0 ? (
+          <Notice
+            tone="info"
+            title={`Showing ${formatInteger(shownCount)} loaded ${shownCount === 1 ? 'workspace' : 'workspaces'}`}
+            body="OpenRouter did not report a total for this list, so more workspaces may exist beyond those loaded. The counts above are of those loaded. Tap Load more workspaces below to keep listing them."
+          />
+        ) : null}
       </View>
     ),
     [
@@ -1841,6 +2192,7 @@ function WorkspacesScreenInner() {
       queryIsError,
       queryError,
       hasShortfall,
+      totalUnknown,
       totalCount,
       shownCount,
       shortfall,
@@ -1854,6 +2206,7 @@ function WorkspacesScreenInner() {
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
           onRetry={() => void refetchWorkspaces()}
           busy={queryIsFetching}
+          paused={queryFetchStatus === 'paused'}
         />
       ) : queryIsPending ? (
         <View style={{ gap: theme.spacing.md }}>
@@ -1865,6 +2218,7 @@ function WorkspacesScreenInner() {
           error={queryError as ApiError}
           onRetry={() => void refetchWorkspaces()}
           busy={queryIsFetching}
+          paused={queryFetchStatus === 'paused'}
         />
       ) : shownCount === 0 ? (
         <EmptyState
@@ -1875,7 +2229,9 @@ function WorkspacesScreenInner() {
               label="Workspaces at openrouter.ai/workspaces"
               variant="secondary"
               size="sm"
-              onPress={() => openExternal(WORKSPACES_URL)}
+              onPress={() =>
+                void openExternalOrSay(WORKSPACES_URL, announce, 'openrouter.ai/workspaces')
+              }
               leading={<Icon name="external" size={14} />}
             />
           }
@@ -1888,6 +2244,7 @@ function WorkspacesScreenInner() {
       queryIsError,
       queryHasData,
       queryIsFetching,
+      queryFetchStatus,
       queryError,
       refetchWorkspaces,
       shownCount,
@@ -1898,7 +2255,11 @@ function WorkspacesScreenInner() {
     () =>
       canManage && !queryIsPending ? (
         <View style={{ gap: theme.spacing.sm }}>
-          {hasShortfall ? (
+          {/* Known shortfall, or no reported total to prove completeness
+              over a non-empty held page: either way Load more is the
+              discovery path (an empty page then latches exhausted and the
+              terminal line below replaces it). */}
+          {hasShortfall || (totalCount === null && shownCount > 0) ? (
             <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.xl }}>
               {loadMoreError ? (
                 <ErrorState
@@ -1907,7 +2268,12 @@ function WorkspacesScreenInner() {
                   onRetry={() => void loadMoreWorkspaces()}
                 />
               ) : null}
-              {!loadMoreExhausted ? (
+              {loadMoreStalled ? (
+                <Text variant="caption" tone="tertiary">
+                  OpenRouter returned no rows for the next page but reports more workspaces. Pull to
+                  refresh to reconcile the list.
+                </Text>
+              ) : !loadMoreExhausted ? (
                 <Button
                   label="Load more workspaces"
                   variant="secondary"
@@ -1939,8 +2305,11 @@ function WorkspacesScreenInner() {
       canManage,
       queryIsPending,
       hasShortfall,
+      totalCount,
+      shownCount,
       loadMoreError,
       loadMoreExhausted,
+      loadMoreStalled,
       loadingMore,
       loadMoreWorkspaces,
       theme,
@@ -1988,10 +2357,12 @@ function WorkspacesScreenInner() {
   );
 
   // A settled `checking` + retained error (first probe transport-failed, no
-  // persisted profile) is NOT pending — `useCredentialPending` is false once
-  // the error is retained — so it renders the retryable error, never a
-  // perpetual skeleton. `checking` without an error still has no verdict,
-  // so it keeps the skeleton below (the members.tsx pattern).
+  // persisted profile) renders the retryable error, never a perpetual
+  // skeleton. The raw checking+error branch runs before the
+  // pending/status skeleton branch below — the selector includes settled
+  // checking+error as pending, so without this ordering the skeleton would
+  // win. `checking` without an error still has no verdict, so it keeps the
+  // skeleton below (the members.tsx pattern).
   if (credentialStatus === 'checking' && credentialError) {
     return (
       <Screen testID="workspaces-screen">
@@ -2034,8 +2405,11 @@ function WorkspacesScreenInner() {
     <Screen
       scroll={false}
       testID="workspaces-screen"
-      onRefresh={() => void refreshWorkspaces()}
-      refreshing={refreshing || (query.isRefetching && !query.isPending)}
+      onRefresh={canManage ? () => void refreshWorkspaces() : undefined}
+      refreshTitle={
+        canManage && queryDataUpdatedAt > 0 ? formatLastUpdated(queryDataUpdatedAt) : undefined
+      }
+      refreshing={canManage ? refreshing || (query.isRefetching && !query.isPending) : false}
     >
       <FlatList
         testID="workspaces-list"

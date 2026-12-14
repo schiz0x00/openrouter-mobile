@@ -21,7 +21,7 @@
 
 import { summarizeKeyUsage, type KeyUsageSummary } from '../../lib/analytics/summary';
 import type { ApiKey, LimitReset } from '../../lib/api/schemas';
-import { formatMoney, NO_SPEND_CAP_LABEL } from '../../lib/format/numbers';
+import { decimalSeed, formatMoney, NO_SPEND_CAP_LABEL } from '../../lib/format/numbers';
 
 export const RESET_OPTIONS = [
   { value: 'daily', label: 'Daily' },
@@ -46,22 +46,14 @@ export type CapMode = (typeof CAP_MODE_OPTIONS)[number]['value'];
  */
 export const UNCAPPED_TERM = NO_SPEND_CAP_LABEL;
 
-/** Plain-decimal expansion for form seeding (handles exponent forms). */
-export function decimalSeed(value: number): string {
-  if (!Number.isFinite(value) || value === 0) return '0';
-  const sign = value < 0 ? '-' : '';
-  const abs = Math.abs(value);
-  const [mantissa, expStr] = abs.toString().split('e');
-  const mant = mantissa ?? '0';
-  const exp = expStr ? parseInt(expStr, 10) : 0;
-  const digits = mant.replace('.', '');
-  const dotPos = (mant.indexOf('.') === -1 ? mant.length : mant.indexOf('.')) + exp;
-  let out: string;
-  if (dotPos <= 0) out = `0.${'0'.repeat(-dotPos)}${digits}`;
-  else if (dotPos >= digits.length) out = `${digits}${'0'.repeat(dotPos - digits.length)}`;
-  else out = `${digits.slice(0, dotPos)}.${digits.slice(dotPos)}`;
-  return sign + out.replace(/\.?0+$/, (m) => (m.includes('.') ? '' : m));
-}
+/**
+ * Plain-decimal expansion for form seeding (handles exponent forms), kept
+ * under this name for existing importers. The one definition lives in
+ * `lib/format/numbers` (`decimalSeed`), shared with the workspace-budget
+ * and guardrail cap editors, so a seeded cap expands identically on every
+ * screen that can edit one.
+ */
+export { decimalSeed };
 
 export const RESET_TO_API: Record<ResetChoice, 'daily' | 'weekly' | 'monthly' | null> = {
   daily: 'daily',
@@ -97,9 +89,49 @@ export function resetCaption(choice: ResetChoice): string {
     : 'How often the cap refills to its full amount.';
 }
 
+/**
+ * C0/C1 controls plus the BiDi marks/overrides/isolates (`U+200E`/`U+200F`,
+ * `U+202A`–`U+202E`, `U+2066`–`U+2069`) and `U+FEFF` — the same set
+ * `summarizeKeyUsage`'s label cleaning strips (`lib/analytics/summary`).
+ */
+const LABEL_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F‎‏‪-‮⁦-⁩﻿]/g;
+
+/** Code-point cap for the label fallback, matching the schema boundary cap. */
+const LABEL_MAX_CODE_POINTS = 256;
+
+/** Caps a string at `max` code points without splitting a surrogate pair. */
+function capLabelCodePoints(value: string, max: number): string {
+  // Fast path: code units ≤ max implies code points ≤ max.
+  if (value.length <= max) return value;
+  let out = '';
+  let count = 0;
+  for (const cp of value) {
+    if (count >= max) break;
+    out += cp;
+    count += 1;
+  }
+  return out;
+}
+
+/**
+ * The label fallback, sanitised for display. Schema-parsed labels already
+ * went through this strip at the boundary, but a legacy stored profile can
+ * reach the form unsanitised, so the strip/cap runs here too — before the
+ * trim/null handling below, so a label of nothing but controls reads as
+ * absent (and falls back to "Unnamed key") rather than rendering as
+ * invisible spoofable text. `null`/`undefined` stay absent, exactly as
+ * before: they fall through to the same fallback.
+ */
+function sanitiseLabelFallback(label: string | null | undefined): string | null {
+  if (label == null) return null;
+  const stripped = label.replace(LABEL_CONTROL_RE, '').trim();
+  if (stripped === '') return null;
+  return capLabelCodePoints(stripped, LABEL_MAX_CODE_POINTS);
+}
+
 /** The name a key is shown by everywhere: its chosen name, its redacted label. */
 export function displayName(key: Pick<ApiKey, 'name' | 'label'>): string {
-  return key.name?.trim() || key.label || 'Unnamed key';
+  return key.name?.trim() || sanitiseLabelFallback(key.label) || 'Unnamed key';
 }
 
 /**
@@ -112,9 +144,9 @@ export function displayName(key: Pick<ApiKey, 'name' | 'label'>): string {
  * `summarizeKeyUsage` treats it (unavailable reads as uncapped there).
  */
 export function isKeyCapped(key: { limit?: number | null | undefined }): boolean {
-  // 0 reads as "No limit" (formatCap): a zero cap cannot be produced by any
-  // write route, and treating it as a real cap would suppress the uncapped
-  // warning and block the edit form.
+  // 0 reads as NO_SPEND_CAP_LABEL ("No spend cap") (formatCap): a zero cap
+  // cannot be produced by any write route, and treating it as a real cap
+  // would suppress the uncapped warning and block the edit form.
   return key.limit !== null && key.limit !== undefined && key.limit > 0;
 }
 
@@ -152,6 +184,9 @@ export function capMeterCaption(keySummary: CapMeterInput): string {
           limit_remaining: keySummary.limit_remaining ?? null,
         });
   if (summary.isUncapped || summary.limit === null || !(summary.limit > 0)) return 'Spend cap';
-  const spent = summary.windowedSpend ?? summary.spentInWindow ?? summary.usage;
+  // Explicit `?? null`: a capped key with neither `limit_remaining` nor
+  // lifetime `usage` reported has no numerator to show, and `formatMoney`
+  // dashes a `null` ("— of $50.00") where a coerced 0 would fabricate one.
+  const spent = summary.windowedSpend ?? summary.spentInWindow ?? summary.usage ?? null;
   return `${formatMoney(spent)} of ${formatMoney(summary.limit)}`;
 }

@@ -40,6 +40,15 @@ interface AppVisibilityState {
    * the switch announce a value that never reached disk.
    */
   saveFailed: boolean;
+  /**
+   * True when the persisted value could not be read at hydrate time (and no
+   * later read/toggle has superseded it). Distinct from `hydrated: false`
+   * alone — which is also the pre-first-read state — so the UI can show the
+   * failed-read truth immediately (e.g. Settings on first paint) instead of
+   * only discovering it after a pull-to-refresh retries the read. Read via
+   * `useAppVisibilityStore`; the `useAppVisibility` tuple stays 4-arity.
+   */
+  readFailed: boolean;
   hydrate: () => Promise<void>;
   setHidden: (hidden: boolean) => void;
 }
@@ -48,6 +57,7 @@ export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
   hidden: false,
   hydrated: false,
   saveFailed: false,
+  readFailed: false,
 
   hydrate: async () => {
     // Already read once, or already changed by the user: either way the stored
@@ -64,10 +74,14 @@ export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
       // session and let it be written back over the real stored value) and
       // do not push anything into the client — it keeps its visible default
       // until a later `hydrate()` (the next foreground) retries the read.
+      // `readFailed` carries the failure itself to the UI in the meantime:
+      // `hydrated: false` alone cannot distinguish "not read yet" from
+      // "read attempted and failed".
+      set({ readFailed: true });
       return;
     }
     setAppVisibility(hidden);
-    set({ hidden, hydrated: true, saveFailed: false });
+    set({ hidden, hydrated: true, saveFailed: false, readFailed: false });
   },
 
   setHidden: (hidden) => {
@@ -81,7 +95,7 @@ export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
     // afterwards from publishing the value the user just replaced. The store
     // and the client are therefore always set together, which is the property
     // the module exists to keep.
-    set({ hidden, hydrated: true, saveFailed: false });
+    set({ hidden, hydrated: true, saveFailed: false, readFailed: false });
     void (async () => {
       try {
         await saveAppVisibility(hidden);

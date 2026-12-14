@@ -31,10 +31,17 @@
  */
 
 import * as Clipboard from 'expo-clipboard';
-import * as ScreenCapture from 'expo-screen-capture';
 import { Stack, useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { InteractionManager, PixelRatio, Platform, StyleSheet, View } from 'react-native';
+import React, { forwardRef, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  InteractionManager,
+  PixelRatio,
+  Platform,
+  StyleSheet,
+  View,
+} from 'react-native';
 
 import { FreshnessNote } from '../../components/FreshnessNote';
 import {
@@ -49,6 +56,8 @@ import {
   IconButton,
   InlineLink,
   MoneyDisplay,
+  NO_KEY_HEADLINES,
+  NoKeyState,
   Notice,
   Screen,
   Section,
@@ -66,9 +75,9 @@ import { useIsOnline } from '../../hooks/useTabWarm';
 import { LOGS_URL } from '../../lib/api/capabilities';
 import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
 import { ApiError, toApiError } from '../../lib/api/errors';
-import type { Generation, GenerationContent } from '../../lib/api/schemas';
+import { validGenerationId, type Generation, type GenerationContent } from '../../lib/api/schemas';
 import { openExternal } from '../../lib/external';
-import { formatRelative, formatTimestamp } from '../../lib/format/dates';
+import { formatLastUpdated, formatRelative, formatTimestamp } from '../../lib/format/dates';
 import {
   formatDuration,
   formatInteger,
@@ -77,7 +86,13 @@ import {
   formatTokens,
 } from '../../lib/format/numbers';
 import { haptics, useTheme } from '../../theme/ThemeProvider';
-import { useCan } from '../../state/credential';
+import {
+  useCan,
+  useCredentialPending,
+  useCredentialStore,
+  useIsRevalidating,
+} from '../../state/credential';
+import { acquireScreenCaptureProtection } from '../../lib/screenCapture';
 
 /* ------------------------------------------------------------ placeholders -- */
 
@@ -98,10 +113,30 @@ const WAITING_FOR_CONNECTION =
 /** Real public OpenRouter pages, opened when the API cannot answer something. */
 const DOCS_URL = 'https://openrouter.ai/docs/api-reference/generation/get-generation';
 
+/**
+ * Single-line metadata hygiene (#2): server strings that land in a chip, a
+ * row, an accessibility label or the debug summary are collapsed to one
+ * line — whitespace runs (newlines included) become one space, C0/C1 and
+ * BiDi controls are stripped so a value cannot spoof a fake field line,
+ * and the result is capped so a megabyte of provider_name cannot be
+ * retained in a row. Prompt/completion bodies never pass through here.
+ */
+const SINGLE_LINE_MAX = 256;
+function sanitizeSingleLine(value: string): string {
+  const collapsed = value
+    .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return collapsed.length > SINGLE_LINE_MAX
+    ? `${collapsed.slice(0, SINGLE_LINE_MAX - 1)}…`
+    : collapsed;
+}
+
 function text(value: string | null | undefined, fallback = NOT_REPORTED): string {
   if (value === null || value === undefined) return fallback;
-  const trimmed = value.trim();
-  return trimmed.length === 0 ? fallback : trimmed;
+  const cleaned = sanitizeSingleLine(value);
+  return cleaned.length === 0 ? fallback : cleaned;
 }
 
 function num(
@@ -245,24 +280,30 @@ function ContentBlock({
   body,
   limit = 1600,
   total: totalOverride,
+  totalIsLowerBound = false,
 }: {
   label: string;
   body: string;
   limit?: number;
   /** Honest length of the unabridged value when `body` is a bounded rendering. */
   total?: number;
+  /** Depth-capped walk: `total` is a floor, not the exact length (#22). */
+  totalIsLowerBound?: boolean;
 }) {
   const theme = useTheme();
   const truncated = truncate(body, limit);
   const shown = truncated.text;
   const total = totalOverride ?? truncated.total;
-  const clipped = truncated.clipped || total > body.length;
+  const clipped = truncated.clipped || total > body.length || totalIsLowerBound;
+  const totalLabel = `${totalIsLowerBound ? 'at least ' : ''}${formatInteger(total)} ${
+    total === 1 ? 'character' : 'characters'
+  }`;
   return (
     <View style={styles.block}>
       <Text variant="overline" tone="tertiary">
         {label}
         <Text variant="overline" tone="tertiary">
-          {`  ${formatInteger(total)} ${total === 1 ? 'character' : 'characters'}`}
+          {`  ${totalLabel}`}
         </Text>
       </Text>
       <Surface level="sunken" padding={theme.spacing.md} style={{ marginTop: theme.spacing.xs }}>
@@ -273,12 +314,13 @@ function ContentBlock({
           <View style={{ marginTop: theme.spacing.sm, gap: theme.spacing.xs }}>
             <Text variant="caption" tone="warning">
               {totalOverride !== undefined
-                ? `Showing a bounded rendering of ${formatInteger(total)} ${total === 1 ? 'character' : 'characters'} in the full JSON. Select and copy the rest from the OpenRouter logs page.`
+                ? `Showing a bounded rendering of ${totalIsLowerBound ? 'at least ' : ''}${formatInteger(total)} ${total === 1 ? 'character' : 'characters'} in the full JSON. Select and copy the rest from the OpenRouter logs page.`
                 : `Showing the first ${formatInteger(limit)} of ${formatInteger(total)} ${total === 1 ? 'character' : 'characters'}. Select and copy the rest from the OpenRouter logs page.`}
             </Text>
             <InlineLink
               role="link"
-              label="Open the OpenRouter logs page"
+              label="Open the OpenRouter logs page for the full text"
+              accessibilityHint="Opens openrouter.ai in your browser"
               onPress={() => openExternal(LOGS_URL)}
             />
           </View>
@@ -310,8 +352,18 @@ function statusTone(
   return 'neutral';
 }
 
-function AttemptRow({ attempt, index, total }: { attempt: Attempt; index: number; total: number }) {
+const AttemptRow = memo(function AttemptRow({
+  attempt,
+  index,
+  total,
+}: {
+  attempt: Attempt;
+  index: number;
+  total: number;
+}) {
   const theme = useTheme();
+  const fontScaleRaw = PixelRatio.getFontScale();
+  const fontScale = Number.isFinite(fontScaleRaw) ? Math.min(2, Math.max(1, fontScaleRaw)) : 1;
   const position = `${index + 1} of ${total}`;
   const provider = text(attempt.provider_name, 'Unnamed provider');
   const model = text(attempt.model_permaslug, 'Model not reported');
@@ -328,9 +380,9 @@ function AttemptRow({ attempt, index, total }: { attempt: Attempt; index: number
     `status ${statusLabel(attempt.status)}`,
     latency,
     model,
-    attempt.endpoint_id ? `endpoint ${attempt.endpoint_id}` : null,
+    attempt.endpoint_id ? `endpoint ${text(attempt.endpoint_id)}` : null,
     attempt.is_byok ? 'your own key' : null,
-    attempt.routed_service_tier ? `${attempt.routed_service_tier} tier` : null,
+    attempt.routed_service_tier ? `${text(attempt.routed_service_tier)} tier` : null,
   ]
     .filter(Boolean)
     .join(', ');
@@ -355,8 +407,8 @@ function AttemptRow({ attempt, index, total }: { attempt: Attempt; index: number
       accessibilityLabel={details}
     >
       <View style={styles.attemptHead}>
-        <View style={styles.attemptIndex}>
-          <Text variant="captionStrong" tone="tertiary" tabular>
+        <View style={[styles.attemptIndex, { flexShrink: 0, minWidth: Math.ceil(20 * fontScale) }]}>
+          <Text variant="captionStrong" tone="tertiary" tabular numberOfLines={1}>
             {String(index + 1).padStart(2, '0')}
           </Text>
         </View>
@@ -367,7 +419,13 @@ function AttemptRow({ attempt, index, total }: { attempt: Attempt; index: number
       </View>
 
       <View style={styles.attemptMeta}>
-        <Text variant="caption" tone="tertiary" tabular style={styles.attemptMetaCell}>
+        <Text
+          variant="caption"
+          tone="tertiary"
+          tabular
+          numberOfLines={1}
+          style={[styles.attemptMetaCell, { minWidth: Math.ceil(56 * fontScale) }]}
+        >
           {latencyVisible}
         </Text>
         <Text variant="caption" tone="tertiary" numberOfLines={2} style={styles.attemptModel}>
@@ -377,23 +435,23 @@ function AttemptRow({ attempt, index, total }: { attempt: Attempt; index: number
 
       {attempt.endpoint_id || attempt.is_byok || attempt.routed_service_tier ? (
         <View style={styles.attemptTags}>
-          {attempt.endpoint_id ? <Chip label={attempt.endpoint_id} /> : null}
+          {attempt.endpoint_id ? <Chip label={text(attempt.endpoint_id)} /> : null}
           {attempt.is_byok ? <Chip label="BYOK" tone="info" /> : null}
           {attempt.routed_service_tier ? (
-            <Chip label={`${attempt.routed_service_tier} tier`} />
+            <Chip label={`${text(attempt.routed_service_tier)} tier`} />
           ) : null}
         </View>
       ) : null}
     </View>
   );
-}
+});
 
 /* ---------------------------------------------------------------- content -- */
 
 type ResolvedInput =
   | { kind: 'prompt'; body: string }
   | { kind: 'messages'; items: unknown[] }
-  | { kind: 'other'; body: string; total: number };
+  | { kind: 'other'; body: string; total: number; totalIsLowerBound: boolean };
 
 /**
  * `input` is a union of `{ prompt }` and `{ messages }` and both are
@@ -405,7 +463,12 @@ function resolveInput(input: GenerationContent['input']): ResolvedInput | null {
   if (input === null || input === undefined) return null;
   if (typeof input !== 'object') {
     const bounded = boundedJson(input);
-    return { kind: 'other', body: bounded.text, total: bounded.total };
+    return {
+      kind: 'other',
+      body: bounded.text,
+      total: bounded.total,
+      totalIsLowerBound: bounded.totalIsLowerBound,
+    };
   }
 
   const record = input as Record<string, unknown>;
@@ -417,7 +480,12 @@ function resolveInput(input: GenerationContent['input']): ResolvedInput | null {
     return { kind: 'messages', items: record.messages };
   }
   const bounded = boundedJson(record);
-  return { kind: 'other', body: bounded.text, total: bounded.total };
+  return {
+    kind: 'other',
+    body: bounded.text,
+    total: bounded.total,
+    totalIsLowerBound: bounded.totalIsLowerBound,
+  };
 }
 
 /**
@@ -434,29 +502,13 @@ const BOUNDED_JSON_MAX_OUTPUT = 4096;
 const BOUNDED_JSON_STRING_KEEP = 200;
 const BOUNDED_JSON_MAX_DEPTH = 8;
 
-function escapedLength(s: string): number {
-  let n = 2;
-  for (let i = 0; i < s.length; i++) {
-    const code = s.charCodeAt(i);
-    const ch = s[i]!;
-    if (ch === '"' || ch === '\\') n += 2;
-    else if (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) n += 2;
-    else if (code < 0x20) n += 6;
-    else if (code >= 0xd800 && code <= 0xdbff) {
-      const next = s.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        n += 2;
-        i += 1;
-      } else n += 6;
-    } else if (code >= 0xdc00 && code <= 0xdfff) n += 6;
-    else n += 1;
-  }
-  return n;
-}
-
-function boundedJson(value: unknown): { text: string; total: number } {
+function boundedJson(value: unknown): { text: string; total: number; totalIsLowerBound: boolean } {
   let out = '';
   let total = 0;
+  // Depth-capped subtrees are replaced by a constant, so past the cap the
+  // accumulated total is a floor, not the exact length (#22). Circular
+  // references are known constants and do not taint it.
+  let totalIsLowerBound = false;
   const append = (s: string) => {
     total += s.length;
     if (out.length >= BOUNDED_JSON_MAX_OUTPUT) return;
@@ -471,7 +523,12 @@ function boundedJson(value: unknown): { text: string; total: number } {
           `${v.slice(0, BOUNDED_JSON_STRING_KEEP)}…[${v.length} chars]`
         );
         append(placeholder);
-        total += escapedLength(v) - placeholder.length;
+        // Native-speed exact count (#14): `JSON.stringify` is well-formed
+        // (lone surrogates escape to \udXXX, pairs stay 2 units, controls
+        // match the escape-aware walk this replaced) — a char-by-char loop
+        // over a multi-MB base64 string blocked the JS thread for the sake
+        // of a number the native serializer computes in one pass.
+        total += JSON.stringify(v).length - placeholder.length;
         return;
       }
       append(JSON.stringify(v));
@@ -480,6 +537,7 @@ function boundedJson(value: unknown): { text: string; total: number } {
     if (typeof v === 'number' || typeof v === 'boolean') return append(String(v));
     if (typeof v !== 'object') return append(JSON.stringify(String(v)) ?? 'null');
     if (depth >= BOUNDED_JSON_MAX_DEPTH || ancestors.has(v)) {
+      if (!ancestors.has(v)) totalIsLowerBound = true;
       return append(ancestors.has(v) ? '"[Circular]"' : '"…"');
     }
     ancestors.add(v);
@@ -511,64 +569,71 @@ function boundedJson(value: unknown): { text: string; total: number } {
     }
   };
   walk(value, 0, '');
-  return { text: out, total };
+  return { text: out, total, totalIsLowerBound };
 }
 
 /** One message from a `messages[]` array. Shape is detected, never assumed. */
-const MessageItem = memo(function MessageItem({
-  index,
-  message,
-}: {
-  index: number;
-  message: unknown;
-}) {
-  const theme = useTheme();
-  const record =
-    message !== null && typeof message === 'object' ? (message as Record<string, unknown>) : null;
-  const role = record && typeof record.role === 'string' ? record.role : null;
-  const content = record ? record.content : message;
-  const bounded = useMemo(
-    () =>
-      typeof content === 'string' ? { text: content, total: content.length } : boundedJson(content),
-    [content]
-  );
-  const truncated = truncate(bounded.text, 900);
-  const shown = truncated.text;
-  const total = bounded.total;
-  const clipped = truncated.clipped || total > bounded.text.length;
+const MessageItem = memo(
+  forwardRef<View, { index: number; message: unknown }>(function MessageItem(
+    { index, message },
+    ref
+  ) {
+    const theme = useTheme();
+    const record =
+      message !== null && typeof message === 'object' ? (message as Record<string, unknown>) : null;
+    const role = record && typeof record.role === 'string' ? record.role : null;
+    const content = record ? record.content : message;
+    const bounded = useMemo(
+      () =>
+        typeof content === 'string'
+          ? { text: content, total: content.length, totalIsLowerBound: false }
+          : boundedJson(content),
+      [content]
+    );
+    const truncated = truncate(bounded.text, 900);
+    const shown = truncated.text;
+    const total = bounded.total;
+    const lowerBound = bounded.totalIsLowerBound;
+    const clipped = truncated.clipped || total > bounded.text.length || lowerBound;
 
-  return (
-    <View
-      style={[
-        styles.message,
-        {
-          borderColor: theme.colors.border,
-          borderWidth: theme.hairline,
-          borderRadius: theme.radius.md,
-          padding: theme.spacing.md,
-          backgroundColor: theme.colors.surfaceSunken,
-        },
-      ]}
-    >
-      <View style={styles.messageHead}>
-        <Text variant="overline" tone="tertiary">
-          {role ? `Message ${index + 1} · ${role}` : `Message ${index + 1}`}
+    return (
+      <View
+        ref={ref}
+        style={[
+          styles.message,
+          {
+            borderColor: theme.colors.border,
+            borderWidth: theme.hairline,
+            borderRadius: theme.radius.md,
+            padding: theme.spacing.md,
+            backgroundColor: theme.colors.surfaceSunken,
+          },
+        ]}
+      >
+        <View style={styles.messageHead}>
+          <Text variant="overline" tone="tertiary">
+            {role ? `Message ${index + 1} · ${role}` : `Message ${index + 1}`}
+          </Text>
+          <Text variant="caption" tone="tertiary" tabular>
+            {`${lowerBound ? 'at least ' : ''}${formatInteger(total)} ${
+              total === 1 ? 'char' : 'chars'
+            }`}
+          </Text>
+        </View>
+        <Text variant="mono" selectable style={{ marginTop: 4 }}>
+          {shown}
         </Text>
-        <Text variant="caption" tone="tertiary" tabular>
-          {`${formatInteger(total)} ${total === 1 ? 'char' : 'chars'}`}
-        </Text>
+        {clipped ? (
+          <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.xs }}>
+            {`Clipped for display (${lowerBound ? 'at least ' : ''}${formatInteger(total)} ${
+              total === 1 ? 'character' : 'characters'
+            } total).`}
+          </Text>
+        ) : null}
       </View>
-      <Text variant="mono" selectable style={{ marginTop: 4 }}>
-        {shown}
-      </Text>
-      {clipped ? (
-        <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.xs }}>
-          {`Clipped for display (${formatInteger(total)} ${total === 1 ? 'character' : 'characters'} total).`}
-        </Text>
-      ) : null}
-    </View>
-  );
-});
+    );
+  })
+);
 
 /**
  * How many messages are mounted at once.
@@ -604,11 +669,35 @@ function MessageList({ items }: { items: readonly unknown[] }) {
   const shown = items.slice(0, visibleCount);
   const hidden = items.length - shown.length;
 
+  // Final-page focus successor (#16): the press that reveals the last page
+  // unmounts the button itself, so move keyboard/switch focus to the first
+  // newly revealed message and leave a standing "all shown" status behind.
+  const itemRefs = useRef<Map<number, View | null>>(new Map());
+  const focusIndexRef = useRef<number | null>(null);
+  useEffect(() => {
+    const focusIndex = focusIndexRef.current;
+    if (focusIndex === null) return;
+    focusIndexRef.current = null;
+    const node = itemRefs.current.get(focusIndex) ?? null;
+    if (!node) return;
+    try {
+      const domNode = node as unknown as { focus?: () => void };
+      if (typeof domNode.focus === 'function') domNode.focus();
+      const tag = findNodeHandle(node);
+      if (tag !== null && tag !== undefined) AccessibilityInfo.setAccessibilityFocus(tag);
+    } catch {
+      // Focus is best-effort: the announcement and status line still land.
+    }
+  }, [visibleCount]);
+
   const showMore = useCallback(() => {
     const next = Math.min(items.length, visibleCount + MESSAGE_LIMIT);
+    if (next >= items.length) focusIndexRef.current = visibleCount;
     setPages((page) => page + 1);
     announce(`Showing ${formatInteger(next)} of ${formatInteger(items.length)} messages`);
   }, [items.length, visibleCount]);
+
+  const nextCount = Math.min(MESSAGE_LIMIT, hidden);
 
   return (
     <View style={{ gap: theme.spacing.sm }}>
@@ -616,7 +705,15 @@ function MessageList({ items }: { items: readonly unknown[] }) {
         {`Messages · ${formatInteger(items.length)}`}
       </Text>
       {shown.map((message, i) => (
-        <MessageItem key={i} index={i} message={message} />
+        <MessageItem
+          key={i}
+          index={i}
+          message={message}
+          ref={(node) => {
+            if (node) itemRefs.current.set(i, node);
+            else itemRefs.current.delete(i);
+          }}
+        />
       ))}
       {hidden > 0 ? (
         <View style={{ gap: theme.spacing.xs }}>
@@ -628,14 +725,21 @@ function MessageList({ items }: { items: readonly unknown[] }) {
             variant="secondary"
             onPress={showMore}
             testID="show-more-messages"
-            accessibilityHint={`Shows the next ${formatInteger(Math.min(MESSAGE_LIMIT, hidden))} messages`}
+            accessibilityHint={`Shows the next ${formatInteger(nextCount)} ${
+              nextCount === 1 ? 'message' : 'messages'
+            }`}
           />
           <InlineLink
             role="link"
-            label="Open the OpenRouter logs page"
+            label="Open the OpenRouter logs page for the remaining messages"
+            accessibilityHint="Opens openrouter.ai in your browser"
             onPress={() => openExternal(LOGS_URL)}
           />
         </View>
+      ) : pages > 1 ? (
+        <Text variant="caption" tone="tertiary">
+          {`All ${formatInteger(items.length)} messages shown.`}
+        </Text>
       ) : null}
     </View>
   );
@@ -648,10 +752,24 @@ function RequestSkeleton() {
   // Mirrors the populated geometry (#1): overline + two-line model, chips,
   // verdict, timestamp/freshness, money + caption, divider, 44pt id row and
   // the full-width copy button, then label/value/note triplets per section.
-  const sectionFieldCounts = [4, 3, 4, 3];
+  // SectionHeaders stay OUTSIDE every pulse (#5, mirroring OverviewSkeleton):
+  // a labelled pulse groups its descendants into one stop and swallows
+  // descendant headings, so wrapping the whole skeleton made heading
+  // navigation skip all six section titles while loading. The hero Surface
+  // sits inside the one labelled pulse (default "Loading"); each section's
+  // settled SectionHeader is a sibling above a silent (`null`) pulse around
+  // that section's bars, in the order GenerationBody renders them.
+  const sections: { title: string; fields: number }[] = [
+    { title: 'Stored content', fields: 2 },
+    { title: 'Provider waterfall', fields: 3 },
+    { title: 'Cost', fields: 4 },
+    { title: 'Tokens', fields: 3 },
+    { title: 'Performance', fields: 4 },
+    { title: 'Routing', fields: 3 },
+  ];
   return (
-    <SkeletonPulse>
-      <Section gap={theme.spacing.xl}>
+    <Section gap={theme.spacing.xl}>
+      <SkeletonPulse>
         <Surface level="base" padding={theme.spacing.lg}>
           <Skeleton width="18%" height={11} />
           <Skeleton width="85%" height={17} style={{ marginTop: theme.spacing.xs }} />
@@ -685,11 +803,13 @@ function RequestSkeleton() {
             style={{ marginTop: theme.spacing.md }}
           />
         </Surface>
-        {sectionFieldCounts.map((count, i) => (
-          <View key={i} style={{ gap: theme.spacing.md }}>
-            <Skeleton width={96} height={15} />
+      </SkeletonPulse>
+      {sections.map((section) => (
+        <View key={section.title} style={{ gap: theme.spacing.md }}>
+          <SectionHeader title={section.title} />
+          <SkeletonPulse accessibilityLabel={null}>
             <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.md }}>
-              {Array.from({ length: count }, (_, j) => (
+              {Array.from({ length: section.fields }, (_, j) => (
                 <View key={j} style={{ gap: 4 }}>
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
                     <Skeleton width="38%" height={15} />
@@ -699,10 +819,10 @@ function RequestSkeleton() {
                 </View>
               ))}
             </Surface>
-          </View>
-        ))}
-      </Section>
-    </SkeletonPulse>
+          </SkeletonPulse>
+        </View>
+      ))}
+    </Section>
   );
 }
 
@@ -722,8 +842,8 @@ function GenerationErrorCard({
   if (error.kind === 'not_found') {
     return (
       <EmptyState
-        title="That request is not visible to this key"
-        body="OpenRouter returned nothing for this id. A generation is only readable by the key that made it — switching keys, or reading one made by a key you no longer hold, will not resolve it."
+        title="That request was not found"
+        body="OpenRouter returned nothing for this id with this key. Check the id was copied exactly; a request made under a different key or account may not be visible here."
         action={
           <Button
             label="Open your logs on openrouter.ai"
@@ -759,7 +879,7 @@ function GenerationErrorCard({
     return (
       <EmptyState
         title="This key cannot see this request"
-        body="OpenRouter returns a generation to the key that made it. If the request was made with a different key — or by a key you no longer hold — this one will not resolve it, and switching to a Management key will not help either."
+        body="OpenRouter returned nothing for this id with this key. Check the id was copied exactly; a request made under a different key or account may not be visible here."
         action={
           <Button
             label="Open your logs on openrouter.ai"
@@ -783,12 +903,28 @@ export default function GenerationDetailScreen() {
   const params = useLocalSearchParams<{ id?: string | string[] }>();
   const rawId = Array.isArray(params.id) ? params.id[0] : params.id;
   const id = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null;
-  const validId = id !== null && id.length <= 128 && /^gen-[A-Za-z0-9_-]+$/.test(id) ? id : null;
+  const validId = validGenerationId(id);
 
   const allowed = useCan('generation.detail');
+  const credentialStatus = useCredentialStore((s) => s.status);
+  const credentialPending = useCredentialPending();
+  const credentialError = useCredentialStore((s) => s.error);
+  const credentialVerifying = useIsRevalidating();
+  const verifyCredential = useCredentialStore((s) => s.verify);
   const online = useIsOnline();
   const query = useGeneration(allowed ? validId : null);
-  const generation = query.data ?? null;
+  const rawGeneration = query.data ?? null;
+
+  // Server id discipline (#2): an empty/mismatched `data.id` must not
+  // disable the content query or swap which record's content is shown —
+  // the validated server id wins, otherwise the route id stands.
+  const generation = useMemo(() => {
+    if (!rawGeneration) return null;
+    const serverId = validGenerationId(rawGeneration.id) ?? validId;
+    return serverId && serverId !== rawGeneration.id
+      ? { ...rawGeneration, id: serverId }
+      : rawGeneration;
+  }, [rawGeneration, validId]);
 
   // Stored content is lifted to the screen (keyed by the route id, enabled
   // once the generation itself exists) so the header can state the verdict
@@ -801,84 +937,67 @@ export default function GenerationDetailScreen() {
   // once (native) so the stale error is not left standing as the verdict.
   useAnnouncePausedWaiting(query.fetchStatus, query.isPending || query.isError);
 
-  const [copied, setCopied] = useState(false);
-  const [idCopied, setIdCopied] = useState(false);
-  // The buttons revert themselves after a beat so the confirmation does not
-  // stick. The timers have to be owned and torn down: leaving them bare
-  // meant a screen dismissed inside those 2.2s kept the callbacks alive
-  // until they fired at a component that is no longer mounted.
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const idCopiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (copiedTimer.current) clearTimeout(copiedTimer.current);
-      if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
-    },
-    []
+  const { refetch: refetchGeneration } = query;
+  const { refetch: refetchContent } = contentQuery;
+  const onRefetchContent = useCallback(() => {
+    void refetchContent();
+  }, [refetchContent]);
+  const contentError = useMemo(
+    () => (contentQuery.isError ? toApiError(contentQuery.error) : null),
+    [contentQuery.isError, contentQuery.error]
   );
-
-  // Success state, haptics and announcement only after the clipboard write
-  // actually resolves: a refused write must not announce a copy that never
-  // happened (the CopyableText pattern on the model screen).
-  const onCopy = useCallback(() => {
-    if (!generation) return;
-    const summary = buildDebugSummary(generation);
-    void Clipboard.setStringAsync(summary)
-      .then((written) => {
-        if (!mountedRef.current) return;
-        if (written === false) throw new Error('the clipboard refused the write');
-        rememberCopiedSecret(summary);
-        setCopied(true);
-        void haptics.success();
-        announce(`Debug summary copied — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`);
-        if (copiedTimer.current) clearTimeout(copiedTimer.current);
-        copiedTimer.current = setTimeout(() => setCopied(false), 2200);
-      })
-      .catch(() => {
-        if (!mountedRef.current) return;
-        if (copiedTimer.current) clearTimeout(copiedTimer.current);
-        setCopied(false);
-        announce('Copy failed — the clipboard refused the copy');
-      });
-  }, [generation]);
-
-  const onCopyId = useCallback(() => {
-    if (!generation) return;
-    void Clipboard.setStringAsync(generation.id)
-      .then((written) => {
-        if (!mountedRef.current) return;
-        if (written === false) throw new Error('the clipboard refused the write');
-        rememberCopiedSecret(generation.id);
-        setIdCopied(true);
-        announce(`Generation ID copied — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`);
-        if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
-        idCopiedTimer.current = setTimeout(() => setIdCopied(false), 2200);
-      })
-      .catch(() => {
-        if (!mountedRef.current) return;
-        if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
-        setIdCopied(false);
-        announce('Copy failed — the clipboard refused the copy');
-      });
-  }, [generation]);
+  const freshnessError = useMemo(
+    () => (query.isError ? toApiError(query.error) : null),
+    [query.isError, query.error]
+  );
 
   const title = generation ? text(generation.model, 'Request') : 'Request';
 
-  if (!allowed) {
+  // Credential branching (#7), mirroring keys/members: `checking` with a
+  // retained error is a settled retryable state, a bare check is pending,
+  // and only a settled disconnected/invalid reaches the connect copy.
+  if (!allowed && credentialStatus === 'checking' && credentialError) {
+    return (
+      <Screen
+        testID="generation-detail"
+        onRefresh={() => void verifyCredential()}
+        refreshTitle={undefined}
+        refreshing={credentialVerifying}
+      >
+        <Stack.Screen options={{ title }} />
+        <GenerationErrorCard
+          error={credentialError}
+          onRetry={() => void verifyCredential()}
+          busy={credentialVerifying}
+        />
+      </Screen>
+    );
+  }
+
+  if (!allowed && (credentialPending || credentialStatus === 'checking')) {
     return (
       <Screen testID="generation-detail">
         <Stack.Screen options={{ title }} />
-        <EmptyState
-          title="Connect an account to read a request"
-          body="Generation details are per-request data and OpenRouter only returns them to the key that made the request. Connect a key to continue."
-          action={<Button label="Connect a key" onPress={() => router.push('/connect')} />}
+        <RequestSkeleton />
+      </Screen>
+    );
+  }
+
+  if (!allowed) {
+    const invalid = credentialStatus === 'invalid';
+    return (
+      <Screen testID="generation-detail">
+        <Stack.Screen options={{ title }} />
+        <NoKeyState
+          headline={invalid ? NO_KEY_HEADLINES.invalid : NO_KEY_HEADLINES.disconnected}
+          copy={
+            invalid
+              ? 'OpenRouter did not accept the stored key. Connect a different key to read this request.'
+              : 'Connect a key to read a request. Generation details are per-request data, returned only to the key that made the request.'
+          }
+          primaryAction={
+            <Button label="Connect a key" block onPress={() => router.push('/connect')} />
+          }
         />
       </Screen>
     );
@@ -891,6 +1010,13 @@ export default function GenerationDetailScreen() {
         <EmptyState
           title="That is not a generation id"
           body="A generation id starts with gen- followed by letters, digits, - or _. Paste the id exactly as it appears in the response header or Logs dashboard."
+          action={
+            <Button
+              label="Back to Activity"
+              variant="secondary"
+              onPress={() => router.push('/activity')}
+            />
+          }
         />
       </Screen>
     );
@@ -924,6 +1050,7 @@ export default function GenerationDetailScreen() {
         // stale content under a dismissed spinner.
         void Promise.allSettled([query.refetch(), ...(generation ? [contentQuery.refetch()] : [])]);
       }}
+      refreshTitle={query.dataUpdatedAt > 0 ? formatLastUpdated(query.dataUpdatedAt) : undefined}
       // Either query drives the spinner while a generation is on screen.
       // The content term is gated on `!isPending` so its first-load skeleton
       // does not also show the refresh line beside it.
@@ -952,7 +1079,11 @@ export default function GenerationDetailScreen() {
         />
       ) : null}
 
-      {query.fetchStatus === 'paused' && generation === null ? (
+      {/* The waiting caption stands only when no offline verdict card is
+          already saying it (#1) — one screen, one verdict. */}
+      {query.fetchStatus === 'paused' &&
+      generation === null &&
+      !isOfflinePending(query.isPending, query.fetchStatus, online) ? (
         <Text
           variant="caption"
           tone="secondary"
@@ -966,13 +1097,16 @@ export default function GenerationDetailScreen() {
       {generation ? (
         <GenerationBody
           generation={generation}
-          content={contentQuery}
-          onCopy={onCopy}
-          copied={copied}
-          onCopyId={onCopyId}
-          idCopied={idCopied}
+          contentData={contentQuery.data}
+          contentIsPending={contentQuery.isPending}
+          contentIsError={contentQuery.isError}
+          contentError={contentError}
+          contentFetchStatus={contentQuery.fetchStatus}
+          contentIsFetching={contentQuery.isFetching}
+          onRefetchContent={onRefetchContent}
+          refetchGeneration={refetchGeneration}
           freshnessTimestamp={query.dataUpdatedAt || null}
-          freshnessError={query.isError ? toApiError(query.error) : null}
+          freshnessError={freshnessError}
         />
       ) : null}
     </Screen>
@@ -993,14 +1127,21 @@ export default function GenerationDetailScreen() {
  * arrives would be a guess dressed as a fact. A stored completion needs no
  * verdict line; the content itself is the good news.
  */
+type HeaderVerdict = { text: string; tone: 'warning' | 'secondary'; icon: 'warning' | 'info' };
+
 function headerVerdict(
-  content: ReturnType<typeof useGenerationContent>,
+  data: GenerationContent | undefined,
+  isPending: boolean,
+  isError: boolean,
+  errorApi: ApiError | null,
   offlinePending = false
-): { text: string; tone: 'warning' | 'secondary'; icon: 'warning' | 'info' } | null {
-  if (offlinePending) {
+): HeaderVerdict | null {
+  // Offline verdict only when nothing is retained: claiming "unread" over a
+  // payload that is on screen below contradicts it (#1).
+  if (offlinePending && data === undefined) {
     return { text: 'Content unread — you are offline', tone: 'warning', icon: 'warning' };
   }
-  const error = content.data?.error;
+  const error = data?.error;
   if (error) {
     const attempts = (error.previous_errors?.length ?? 0) + 1;
     return {
@@ -1010,11 +1151,7 @@ function headerVerdict(
     };
   }
 
-  if (
-    content.data === undefined &&
-    content.isError &&
-    isContentUnavailable(toApiError(content.error))
-  ) {
+  if (data === undefined && isError && errorApi !== null && isContentUnavailable(errorApi)) {
     return {
       text: 'Content not logged — I/O logging was off',
       tone: 'secondary',
@@ -1023,12 +1160,12 @@ function headerVerdict(
   }
 
   const nothingStored =
-    !content.isPending &&
-    !content.isError &&
-    content.data !== undefined &&
-    content.data.input === null &&
-    content.data.output === null &&
-    (content.data.error === null || content.data.error === undefined);
+    !isPending &&
+    !isError &&
+    data !== undefined &&
+    data.input === null &&
+    data.output === null &&
+    (data.error === null || data.error === undefined);
   if (nothingStored) {
     return { text: 'No content stored for this request', tone: 'secondary', icon: 'info' };
   }
@@ -1104,179 +1241,370 @@ function useAnnouncePausedWaiting(
   }, [fetchStatus, active]);
 }
 
+/**
+ * Header card, owning its copy-confirmation state locally (#13): a copied
+ * flip (and its 2.2s revert) re-renders only this card, not every section
+ * below it. The clipboard registration itself is unconditional on a
+ * successful write (#20) — only the setState/announce/timer tail is
+ * mount-guarded, because the registry is module-level and safe unmounted.
+ */
+const GenerationHeader = memo(function GenerationHeader({
+  g,
+  verdict,
+  freshnessTimestamp,
+  freshnessError,
+  captureFailed,
+}: {
+  g: Generation;
+  verdict: HeaderVerdict | null;
+  freshnessTimestamp: number | null;
+  freshnessError: ApiError | null;
+  captureFailed: boolean;
+}) {
+  const theme = useTheme();
+  const [copied, setCopied] = useState(false);
+  const [idCopied, setIdCopied] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const idCopiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (copiedTimer.current) clearTimeout(copiedTimer.current);
+      if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
+    },
+    []
+  );
+
+  const onCopy = useCallback(() => {
+    const summary = buildDebugSummary(g);
+    void Clipboard.setStringAsync(summary)
+      .then((written) => {
+        if (written === false) throw new Error('the clipboard refused the write');
+        rememberCopiedSecret(summary);
+        if (!mountedRef.current) return;
+        setCopied(true);
+        void haptics.success();
+        announce(`Debug summary copied — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`);
+        if (copiedTimer.current) clearTimeout(copiedTimer.current);
+        copiedTimer.current = setTimeout(() => setCopied(false), 2200);
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        if (copiedTimer.current) clearTimeout(copiedTimer.current);
+        setCopied(false);
+        announce('Copy failed — the clipboard refused the copy');
+      });
+  }, [g]);
+
+  const onCopyId = useCallback(() => {
+    void Clipboard.setStringAsync(g.id)
+      .then((written) => {
+        if (written === false) throw new Error('the clipboard refused the write');
+        rememberCopiedSecret(g.id);
+        if (!mountedRef.current) return;
+        setIdCopied(true);
+        announce(`Generation ID copied — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`);
+        if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
+        idCopiedTimer.current = setTimeout(() => setIdCopied(false), 2200);
+      })
+      .catch(() => {
+        if (!mountedRef.current) return;
+        if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
+        setIdCopied(false);
+        announce('Copy failed — the clipboard refused the copy');
+      });
+  }, [g]);
+
+  const createdMs = g.created_at ? new Date(g.created_at).getTime() : null;
+  const validCreated = createdMs !== null && Number.isFinite(createdMs) ? createdMs : null;
+
+  return (
+    <Surface level="base" padding={theme.spacing.lg}>
+      <Text variant="overline" tone="tertiary">
+        Model
+      </Text>
+      {/*
+       * The overline's value, demoted to a selectable mono line (not a
+       * heading): the stack title carries the model name as the screen's
+       * one heading, and this line keeps the card self-identifying in
+       * screenshots/crops where the nav bar is not visible.
+       */}
+      <Text variant="mono" tone="primary" selectable style={{ marginTop: theme.spacing.xs }}>
+        {text(g.model, 'Model not reported')}
+      </Text>
+
+      <View
+        style={styles.chips}
+        accessible
+        accessibilityLabel={[
+          text(g.provider_name, 'Provider not reported'),
+          g.is_byok ? 'BYOK' : null,
+          g.streamed ? 'Streamed' : null,
+          g.cancelled ? 'Cancelled' : null,
+          g.service_tier ? text(g.service_tier) : null,
+          g.router ? `Router ${text(g.router)}` : null,
+        ]
+          .filter(Boolean)
+          .join(', ')}
+      >
+        <Chip label={text(g.provider_name, 'Provider not reported')} tone="accent" />
+        {g.is_byok ? <Chip label="BYOK" tone="info" /> : null}
+        {g.streamed ? <Chip label="Streamed" /> : null}
+        {g.cancelled ? <Chip label="Cancelled" tone="warning" /> : null}
+        {g.service_tier ? <Chip label={text(g.service_tier)} /> : null}
+        {g.router ? <Chip label={`Router: ${text(g.router)}`} /> : null}
+      </View>
+
+      {verdict ? (
+        <View style={[styles.verdictRow, { marginTop: theme.spacing.md, gap: theme.spacing.xs }]}>
+          <Icon name={verdict.icon} size={16} tone={verdict.tone} />
+          <Text variant="bodyStrong" tone={verdict.tone} style={styles.verdictText}>
+            {verdict.text}
+          </Text>
+        </View>
+      ) : null}
+
+      <View style={{ marginTop: theme.spacing.md, gap: theme.spacing.xxs }}>
+        <Text variant="caption" tone="tertiary">
+          {[formatTimestamp(g.created_at), validCreated ? formatRelative(validCreated) : null]
+            .filter(Boolean)
+            .join(' · ')}
+        </Text>
+        <FreshnessNote timestamp={freshnessTimestamp} suffix="" error={freshnessError} />
+        {captureFailed ? (
+          <Text variant="caption" tone="warning" accessibilityLiveRegion="polite">
+            Screen-capture protection could not be blocked on this device — stored content below can
+            be captured.
+          </Text>
+        ) : null}
+      </View>
+
+      <View style={{ marginTop: verdict ? theme.spacing.lg : theme.spacing.xl }}>
+        {g.total_cost === null || g.total_cost === undefined ? (
+          <View>
+            <Text variant="callout" tone="secondary">
+              Not reported
+            </Text>
+            <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
+              Charged to your account · USD
+            </Text>
+          </View>
+        ) : (
+          <MoneyDisplay amount={g.total_cost} caption="Charged to your account · USD" />
+        )}
+      </View>
+
+      <Divider />
+      <View style={[styles.idRow, { marginTop: theme.spacing.md, gap: theme.spacing.sm }]}>
+        <Text variant="mono" tone="secondary" style={styles.generationId}>
+          {g.id}
+        </Text>
+        <IconButton
+          label={idCopied ? 'Copy generation ID. Copied' : 'Copy generation ID'}
+          testID="copy-generation-id"
+          onPress={onCopyId}
+          accessibilityHint={`Copies the generation ID — ${CLIPBOARD_AUTO_CLEAR_CLAIM}.`}
+        >
+          <Icon
+            name={idCopied ? 'check' : 'copy'}
+            size={20}
+            tone={idCopied ? 'success' : 'secondary'}
+          />
+        </IconButton>
+      </View>
+
+      <View style={{ marginTop: theme.spacing.md }}>
+        <Button
+          label={copied ? 'Copied' : 'Copy debug summary'}
+          accessibilityLabel={
+            copied ? 'Copy debug summary. Debug summary copied' : 'Copy debug summary'
+          }
+          variant="primary"
+          leading={copied ? <Icon name="check" size={16} tone="onAccent" /> : undefined}
+          onPress={onCopy}
+          testID="copy-debug-summary"
+          accessibilityHint={`Copies ids, costs, token counts, routing and timings of this request as plain text (personal identifiers excluded); ${CLIPBOARD_AUTO_CLEAR_CLAIM}.`}
+        />
+      </View>
+    </Surface>
+  );
+});
+
 function GenerationBody({
   generation: g,
-  content,
-  onCopy,
-  copied,
-  onCopyId,
-  idCopied,
+  contentData,
+  contentIsPending,
+  contentIsError,
+  contentError,
+  contentFetchStatus,
+  contentIsFetching,
+  onRefetchContent,
   freshnessTimestamp,
   freshnessError,
 }: {
   generation: Generation;
-  content: ReturnType<typeof useGenerationContent>;
-  onCopy: () => void;
-  copied: boolean;
-  onCopyId: () => void;
-  idCopied: boolean;
+  contentData: GenerationContent | undefined;
+  contentIsPending: boolean;
+  contentIsError: boolean;
+  contentError: ApiError | null;
+  contentFetchStatus: 'fetching' | 'paused' | 'idle';
+  contentIsFetching: boolean;
+  onRefetchContent: () => void;
+  refetchGeneration: () => unknown;
   freshnessTimestamp: number | null;
-  freshnessError: import('../../lib/api/errors').ApiError | null;
+  freshnessError: ApiError | null;
 }) {
   const theme = useTheme();
   const online = useIsOnline();
   const heavyReady = useHeavyContentReady();
+  // Ref-counted shared guard (#18): engage through the root counter so this
+  // screen's release can never clear FLAG_SECURE under a stacked secret
+  // surface still holding its own, and vice versa. Sensitive payloads
+  // (stored content, the error section) wait for the engagement to settle —
+  // engaged, or failed with the warning shown — instead of painting during
+  // the flight.
   const [captureBlockedState, setCaptureBlockedState] = useState<boolean | null>(null);
-  const storedVisible = Boolean(
-    content.data &&
-    ((content.data.input !== null && content.data.input !== undefined) ||
-      content.data.output?.completion ||
-      content.data.output?.reasoning ||
-      content.data.error)
+  const sensitiveVisible = Boolean(
+    contentData &&
+    ((contentData.input !== null && contentData.input !== undefined) ||
+      contentData.output?.completion ||
+      contentData.output?.reasoning ||
+      contentData.error)
   );
+  // Adjust-state reset: a fresh sensitive payload re-arms the gate without
+  // an effect-time setState.
+  const [prevSensitiveVisible, setPrevSensitiveVisible] = useState(sensitiveVisible);
+  if (prevSensitiveVisible !== sensitiveVisible) {
+    setPrevSensitiveVisible(sensitiveVisible);
+    setCaptureBlockedState(null);
+  }
   useEffect(() => {
-    if (!storedVisible) return;
+    if (!sensitiveVisible) return;
+    let release: (() => void) | null = null;
     let cancelled = false;
-    void ScreenCapture.preventScreenCaptureAsync()
-      .then(() => {
-        if (!cancelled) setCaptureBlockedState(true);
+    void acquireScreenCaptureProtection()
+      .then((rel) => {
+        if (cancelled) rel();
+        else {
+          release = rel;
+          setCaptureBlockedState(true);
+        }
       })
       .catch(() => {
-        if (!cancelled) setCaptureBlockedState(false);
+        if (cancelled) return;
+        setCaptureBlockedState(false);
+        announce(
+          'Screen-capture protection could not be blocked on this device — stored content below can be captured.'
+        );
       });
     return () => {
       cancelled = true;
-      void ScreenCapture.allowScreenCaptureAsync().catch(() => {});
+      release?.();
     };
-  }, [storedVisible]);
+  }, [sensitiveVisible]);
+  const captureSettled = !sensitiveVisible || captureBlockedState !== null;
 
-  const createdMs = g.created_at ? new Date(g.created_at).getTime() : null;
-  const validCreated = createdMs !== null && Number.isFinite(createdMs) ? createdMs : null;
-  const verdict = headerVerdict(
-    content,
-    !online && (content.isPending || content.fetchStatus === 'paused')
+  const verdict = useMemo(
+    () =>
+      headerVerdict(
+        contentData,
+        contentIsPending,
+        contentIsError,
+        contentError,
+        !online && (contentIsPending || contentFetchStatus === 'paused')
+      ),
+    [contentData, contentIsPending, contentIsError, contentError, contentFetchStatus, online]
   );
+
+  // Announce the deferred reveal once (#15): content landing above the
+  // reader (and the waterfall growing 8 → 40 rows) must not be silent.
+  const prevHeavyRef = useRef(false);
+  const chainLength = g.provider_responses?.length ?? 0;
+  const hasStoredPayload = Boolean(
+    contentData &&
+    ((contentData.input !== null && contentData.input !== undefined) ||
+      contentData.output?.completion ||
+      contentData.output?.reasoning)
+  );
+  useEffect(() => {
+    const prev = prevHeavyRef.current;
+    prevHeavyRef.current = heavyReady;
+    if (!prev && heavyReady && (hasStoredPayload || chainLength > FIRST_ATTEMPT_ROWS)) {
+      const parts: string[] = [];
+      if (hasStoredPayload) parts.push('Stored content loaded');
+      if (chainLength > FIRST_ATTEMPT_ROWS) {
+        parts.push(`showing ${Math.min(chainLength, 40)} of ${chainLength} attempts`);
+      }
+      announce(parts.join(' — '));
+    }
+  }, [heavyReady, hasStoredPayload, chainLength]);
+
+  // Long-press disclosure (#19), hoisted: selectable sensitive text also
+  // lives in the error section and the routing ids, not only in the stored
+  // payload — named here once, above all of them.
+  const hasRoutingIds = [g.request_id, g.user_agent, g.http_referer, g.upstream_id].some(
+    (v) => text(v, '') !== ''
+  );
+  const showCopyDisclosure = sensitiveVisible || hasRoutingIds;
 
   return (
     <Section gap={theme.spacing.xl}>
       {/* 1 — header: identity, verdict, cost, and both copy actions. The
           export actions used to sit after eight sections at the very
           bottom; they are the screen's exit actions, so they live here. */}
-      <Surface level="base" padding={theme.spacing.lg}>
-        <Text variant="overline" tone="tertiary">
-          Model
+      <GenerationHeader
+        g={g}
+        verdict={verdict}
+        freshnessTimestamp={freshnessTimestamp}
+        freshnessError={freshnessError}
+        captureFailed={sensitiveVisible && captureBlockedState === false}
+      />
+
+      {showCopyDisclosure ? (
+        <Text variant="caption" tone="tertiary">
+          Copies you make by long-pressing selectable text on this screen — stored content, any
+          error or raw response, and routing ids below — are not registered: they will not
+          auto-clear, survive wipe and disconnect, and on Android a clipboard preview may flash.
         </Text>
-        {/*
-         * The overline's value, demoted to a selectable mono line (not a
-         * heading): the stack title carries the model name as the screen's
-         * one heading, and this line keeps the card self-identifying in
-         * screenshots/crops where the nav bar is not visible.
-         */}
-        <Text variant="mono" tone="primary" selectable style={{ marginTop: theme.spacing.xs }}>
-          {text(g.model, 'Model not reported')}
-        </Text>
-
-        <View
-          style={styles.chips}
-          accessible
-          accessibilityLabel={[
-            text(g.provider_name, 'Provider not reported'),
-            g.is_byok ? 'BYOK' : null,
-            g.streamed ? 'Streamed' : null,
-            g.cancelled ? 'Cancelled' : null,
-            g.service_tier,
-            g.router ? `Router ${g.router}` : null,
-          ]
-            .filter(Boolean)
-            .join(', ')}
-        >
-          <Chip label={text(g.provider_name, 'Provider not reported')} tone="accent" />
-          {g.is_byok ? <Chip label="BYOK" tone="info" /> : null}
-          {g.streamed ? <Chip label="Streamed" /> : null}
-          {g.cancelled ? <Chip label="Cancelled" tone="warning" /> : null}
-          {g.service_tier ? <Chip label={g.service_tier} /> : null}
-          {g.router ? <Chip label={`Router: ${g.router}`} /> : null}
-        </View>
-
-        {verdict ? (
-          <View style={[styles.verdictRow, { marginTop: theme.spacing.md, gap: theme.spacing.xs }]}>
-            <Icon name={verdict.icon} size={16} tone={verdict.tone} />
-            <Text variant="bodyStrong" tone={verdict.tone} style={styles.verdictText}>
-              {verdict.text}
-            </Text>
-          </View>
-        ) : null}
-
-        <View style={{ marginTop: theme.spacing.md, gap: theme.spacing.xxs }}>
-          <Text variant="caption" tone="tertiary">
-            {[formatTimestamp(g.created_at), validCreated ? formatRelative(validCreated) : null]
-              .filter(Boolean)
-              .join(' · ')}
-          </Text>
-          <FreshnessNote timestamp={freshnessTimestamp} suffix="" error={freshnessError} />
-          {storedVisible && captureBlockedState === false ? (
-            <Text variant="caption" tone="warning">
-              Screen-capture protection could not be blocked on this device — stored content below
-              can be captured.
-            </Text>
-          ) : null}
-        </View>
-
-        <View style={{ marginTop: verdict ? theme.spacing.lg : theme.spacing.xl }}>
-          {g.total_cost === null || g.total_cost === undefined ? (
-            <View>
-              <Text variant="callout" tone="secondary">
-                Not reported
-              </Text>
-              <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-                Charged to your account · USD
-              </Text>
-            </View>
-          ) : (
-            <MoneyDisplay amount={g.total_cost} caption="Charged to your account · USD" />
-          )}
-        </View>
-
-        <Divider />
-        <View style={[styles.idRow, { marginTop: theme.spacing.md, gap: theme.spacing.sm }]}>
-          <Text variant="mono" tone="secondary" style={styles.generationId}>
-            {g.id}
-          </Text>
-          <IconButton
-            label={idCopied ? 'Copy generation ID. Copied' : 'Copy generation ID'}
-            testID="copy-generation-id"
-            onPress={onCopyId}
-            accessibilityHint={`Copies the generation ID — ${CLIPBOARD_AUTO_CLEAR_CLAIM}.`}
-          >
-            <Icon
-              name={idCopied ? 'check' : 'copy'}
-              size={20}
-              tone={idCopied ? 'success' : 'secondary'}
-            />
-          </IconButton>
-        </View>
-
-        <View style={{ marginTop: theme.spacing.md }}>
-          <Button
-            label={copied ? 'Copied' : 'Copy debug summary'}
-            accessibilityLabel={
-              copied ? 'Copy debug summary. Debug summary copied' : 'Copy debug summary'
-            }
-            variant="primary"
-            leading={copied ? <Icon name="check" size={16} /> : undefined}
-            onPress={onCopy}
-            testID="copy-debug-summary"
-            accessibilityHint={`Copies ids, costs, token counts, routing and timings of this request as plain text (personal identifiers excluded); ${CLIPBOARD_AUTO_CLEAR_CLAIM}.`}
-          />
-        </View>
-      </Surface>
+      ) : null}
 
       {/* 2 — the failure itself, when the generation failed. It used to
-          render last, after the stored-content section it explains. */}
-      {content.data?.error ? <GenerationErrorSection content={content.data} /> : null}
+          render last, after the stored-content section it explains. Its
+          retry history defers like the waterfall (#12); head/message/raw
+          stay up front, gated only on capture settling (#18). */}
+      {contentData?.error && !captureSettled ? (
+        <Surface level="base" padding={theme.spacing.lg}>
+          <SkeletonPulse>
+            <Skeleton width="40%" height={11} />
+            <Skeleton width="100%" height={48} style={{ marginTop: theme.spacing.md }} />
+          </SkeletonPulse>
+        </Surface>
+      ) : null}
+      {contentData?.error && captureSettled ? (
+        <GenerationErrorSection
+          content={contentData}
+          totalCost={g.total_cost}
+          heavyReady={heavyReady}
+        />
+      ) : null}
 
       {/* 3 — stored content (or why there is none) */}
-      <ContentSection query={content} heavyReady={heavyReady} />
+      <ContentSection
+        data={contentData}
+        isPending={contentIsPending}
+        isError={contentIsError}
+        error={contentError}
+        fetchStatus={contentFetchStatus}
+        isFetching={contentIsFetching}
+        onRefetch={onRefetchContent}
+        heavyReady={heavyReady && captureSettled}
+      />
 
       {/* 4 — provider waterfall */}
       <WaterfallSection g={g} heavyReady={heavyReady} />
@@ -1312,7 +1640,11 @@ function CostSection({ g }: { g: Generation }) {
         ? 'agree'
         : 'differ';
   const upstream = g.upstream_inference_cost;
-  const hasUpstream = upstream !== null && upstream !== undefined;
+  // `upstream_inference_cost` is only sent for BYOK requests; a 0/null on a
+  // non-BYOK record is the absent sentinel, not a measured $0 provider
+  // charge (#6) — treating it as reported invented a whole-charge margin.
+  const hasUpstream =
+    upstream !== null && upstream !== undefined && (upstream !== 0 || g.is_byok === true);
   const spread = hasUpstream && cost !== null && cost !== undefined ? cost - upstream : null;
 
   return (
@@ -1369,9 +1701,15 @@ function CostSection({ g }: { g: Generation }) {
 
         <Field
           label="Upstream provider cost"
-          value={upstream === null || upstream === undefined ? NOT_REPORTED : money(upstream)}
-          unavailable={upstream === null || upstream === undefined}
-          note="upstream_inference_cost — what the provider billed OpenRouter. Not charged to you."
+          value={hasUpstream ? money(upstream) : NOT_REPORTED}
+          unavailable={!hasUpstream}
+          note={
+            !hasUpstream
+              ? 'Not reported — only sent for BYOK requests.'
+              : g.is_byok
+                ? 'upstream_inference_cost — what the provider billed directly to your own provider key. Not billed by OpenRouter.'
+                : 'upstream_inference_cost — what the provider billed OpenRouter. Not charged to you.'
+          }
         />
 
         {spread !== null ? (
@@ -1379,11 +1717,17 @@ function CostSection({ g }: { g: Generation }) {
             label="Difference"
             value={formatMoney(Math.abs(spread))}
             note={
-              spread > 0
-                ? 'You paid this much more than the provider charged OpenRouter — OpenRouter margin, before any cache discount.'
-                : spread < 0
-                  ? 'You paid this much less than the provider charged OpenRouter.'
-                  : 'Charged cost and upstream cost are the same.'
+              g.is_byok
+                ? spread > 0
+                  ? 'You were charged this much more on OpenRouter than the provider billed your own key — the provider charge was not billed by OpenRouter.'
+                  : spread < 0
+                    ? 'OpenRouter charged this much less than the provider billed your own key.'
+                    : 'Charged cost and the provider-billed cost are the same.'
+                : spread > 0
+                  ? 'You paid this much more than the provider charged OpenRouter — OpenRouter margin, before any cache discount.'
+                  : spread < 0
+                    ? 'You paid this much less than the provider charged OpenRouter.'
+                    : 'Charged cost and upstream cost are the same.'
             }
           />
         ) : null}
@@ -1419,16 +1763,19 @@ function CostSection({ g }: { g: Generation }) {
  */
 function TokenTile({
   label,
-  fullValue,
+  value,
   style,
 }: {
   label: string;
-  fullValue: string;
+  /** Raw count: the spoken unit pluralises on it, and a missing count drops "tokens" (#10). */
+  value: number | null | undefined;
   style?: React.ComponentProps<typeof View>['style'];
 }) {
-  const unavailable = fullValue === NOT_REPORTED;
+  const unavailable = value === null || value === undefined || !Number.isFinite(value);
+  const fullValue = unavailable ? NOT_REPORTED : formatTokens(value, false);
+  const unit = unavailable ? '' : value === 1 ? ' token' : ' tokens';
   return (
-    <View accessible accessibilityLabel={`${label}: ${fullValue} tokens`} style={style}>
+    <View accessible accessibilityLabel={`${label}: ${fullValue}${unit}`} style={style}>
       <Stat label={label} value={unavailable ? '—' : fullValue} detail="tokens" />
     </View>
   );
@@ -1486,16 +1833,8 @@ function TokenSection({ g }: { g: Generation }) {
         </Text>
 
         <View style={styles.tokenStats}>
-          <TokenTile
-            label="Prompt"
-            fullValue={num(g.tokens_prompt, (n) => formatTokens(n, false))}
-            style={tileStyle}
-          />
-          <TokenTile
-            label="Completion"
-            fullValue={num(g.tokens_completion, (n) => formatTokens(n, false))}
-            style={tileStyle}
-          />
+          <TokenTile label="Prompt" value={g.tokens_prompt} style={tileStyle} />
+          <TokenTile label="Completion" value={g.tokens_completion} style={tileStyle} />
         </View>
         <View style={{ marginTop: theme.spacing.md }}>
           <Field
@@ -1510,33 +1849,27 @@ function TokenSection({ g }: { g: Generation }) {
           />
         </View>
 
-        <View style={{ height: theme.spacing.lg }} />
+        <View style={{ height: theme.spacing.md }} />
         <Divider />
-        <View style={{ height: theme.spacing.lg }} />
+        <View style={{ height: theme.spacing.md }} />
 
         <Text variant="overline" tone="tertiary">
           Native provider count
         </Text>
 
         {hasNativePrompt || hasNativeCompletion ? (
-          <View style={{ gap: theme.spacing.md }}>
+          <View>
             <View style={styles.tokenStats}>
-              <TokenTile
-                label="Prompt"
-                fullValue={num(g.native_tokens_prompt, (n) => formatTokens(n, false))}
-                style={tileStyle}
-              />
-              <TokenTile
-                label="Completion"
-                fullValue={num(g.native_tokens_completion, (n) => formatTokens(n, false))}
-                style={tileStyle}
+              <TokenTile label="Prompt" value={g.native_tokens_prompt} style={tileStyle} />
+              <TokenTile label="Completion" value={g.native_tokens_completion} style={tileStyle} />
+            </View>
+            <View style={{ marginTop: theme.spacing.md }}>
+              <Field
+                label="Total native tokens"
+                value={nativeTotal === null ? NOT_REPORTED : formatTokens(nativeTotal, false)}
+                unavailable={nativeTotal === null}
               />
             </View>
-            <Field
-              label="Total native tokens"
-              value={nativeTotal === null ? NOT_REPORTED : formatTokens(nativeTotal, false)}
-              unavailable={nativeTotal === null}
-            />
           </View>
         ) : (
           <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xs }}>
@@ -1644,7 +1977,7 @@ function PerformanceSection({ g }: { g: Generation }) {
           label="Native finish reason"
           value={text(g.native_finish_reason)}
           unavailable={g.native_finish_reason === null || g.native_finish_reason === undefined}
-          note="The provider’s own value, verbatim. tool_calls and stop map onto different normalised names."
+          note="The provider’s own value, verbatim. Its wording may differ from the normalised value above."
         />
       </Surface>
     </View>
@@ -1706,7 +2039,7 @@ function RoutingSection({ g }: { g: Generation }) {
           : null}
 
         {presentLong.length > 0 ? (
-          <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.lg }}>
+          <View style={{ marginTop: theme.spacing.md, gap: theme.spacing.md }}>
             <Divider />
             {presentLong.map((entry) => (
               <StackedField
@@ -1870,7 +2203,7 @@ function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?
         ? `No attempt in the chain returned a success status. ${total} ${total === 1 ? 'attempt was' : 'attempts were'} reported without a status — none is shown as failed.`
         : reportedFailed === total
           ? `No attempt succeeded. All ${total} ${total === 1 ? 'attempt' : 'attempts'} reported failure.`
-          : `No attempt succeeded. ${reportedFailed} of ${total} ${reportedFailed === 1 ? 'attempt' : 'attempts'} reported failure; ${unreported} had no reported status.`
+          : `No attempt succeeded. ${reportedFailed} of ${total} ${total === 1 ? 'attempt' : 'attempts'} reported failure; ${unreported} had no reported status.`
       : attemptsBefore === 0
         ? total === 1
           ? 'Served on the first attempt — no fallback was needed.'
@@ -1901,7 +2234,7 @@ function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?
       >
         {headline}
       </Text>
-      <View style={{ gap: theme.spacing.sm }}>
+      <View style={{ gap: theme.spacing.md }}>
         {(heavyReady ? chain.slice(0, 40) : chain.slice(0, FIRST_ATTEMPT_ROWS)).map((entry, i) =>
           entry ? (
             <AttemptRow
@@ -1923,7 +2256,8 @@ function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?
             </Text>
             <InlineLink
               role="link"
-              label="Open the OpenRouter logs page"
+              label="Open the OpenRouter logs page for the remaining attempts"
+              accessibilityHint="Opens openrouter.ai in your browser"
               onPress={() => openExternal(LOGS_URL)}
             />
           </View>
@@ -1948,10 +2282,6 @@ function StoredContentPayload({ data }: { data: GenerationContent }) {
 
   return (
     <View style={{ gap: theme.spacing.lg }}>
-      <Text variant="caption" tone="tertiary">
-        Copies you make by long-pressing the stored text below are not registered — they will not
-        auto-clear and survive wipe and disconnect.
-      </Text>
       {resolved?.kind === 'prompt' ? <ContentBlock label="Prompt" body={resolved.body} /> : null}
 
       {resolved?.kind === 'messages' ? <MessageList items={resolved.items} /> : null}
@@ -1961,6 +2291,7 @@ function StoredContentPayload({ data }: { data: GenerationContent }) {
           label="Input (unrecognised shape)"
           body={resolved.body}
           total={resolved.total}
+          totalIsLowerBound={resolved.totalIsLowerBound}
         />
       ) : null}
 
@@ -1980,10 +2311,22 @@ function StoredContentPayload({ data }: { data: GenerationContent }) {
 }
 
 function ContentSection({
-  query,
+  data,
+  isPending,
+  isError,
+  error,
+  fetchStatus,
+  isFetching,
+  onRefetch,
   heavyReady = true,
 }: {
-  query: ReturnType<typeof useGenerationContent>;
+  data: GenerationContent | undefined;
+  isPending: boolean;
+  isError: boolean;
+  error: ApiError | null;
+  fetchStatus: 'fetching' | 'paused' | 'idle';
+  isFetching: boolean;
+  onRefetch: () => void;
   heavyReady?: boolean;
 }) {
   const theme = useTheme();
@@ -1991,40 +2334,54 @@ function ContentSection({
   // Broadened beyond the pending-only helper: a post-error retry tapped
   // while offline is paused (not pending), and leaving the stale error as
   // the verdict made a waiting retry look idle.
-  const offlinePending = !online && (query.isPending || query.fetchStatus === 'paused');
-  useAnnouncePausedWaiting(query.fetchStatus, query.isPending || query.isError);
+  const offlinePending = !online && (isPending || fetchStatus === 'paused');
+  useAnnouncePausedWaiting(fetchStatus, isPending || isError);
 
-  const error = query.isError ? toApiError(query.error) : null;
-  const hasRetained = query.data !== undefined;
+  const hasRetained = data !== undefined;
   const unavailable = error !== null && isContentUnavailable(error) && !hasRetained;
   const nothingStored =
-    !query.isPending &&
-    !query.isError &&
-    query.data !== undefined &&
-    query.data.input === null &&
-    query.data.output === null &&
-    (query.data.error === null || query.data.error === undefined);
+    !isPending &&
+    !isError &&
+    data !== undefined &&
+    data.input === null &&
+    data.output === null &&
+    (data.error === null || data.error === undefined);
 
   // Cheap shape predicate only — the resolving walk lives in the deferred
   // payload above, so nothing heavy runs before the gate opens.
   const hasPayloadShape =
-    query.data !== undefined &&
-    ((query.data.input !== null && query.data.input !== undefined) || Boolean(query.data.output));
+    data !== undefined &&
+    ((data.input !== null && data.input !== undefined) || Boolean(data.output));
+
+  // One verdict per state (#1): with retained data the offline pause is a
+  // single PartialNotice-style line over the payload, never an ErrorState
+  // AND a waiting caption stacked over readable content.
+  const showOfflineError = offlinePending && !hasRetained;
+  const showOfflineRetained = offlinePending && hasRetained;
 
   return (
     <View>
       <SectionHeader title="Stored content" />
 
-      {offlinePending ? (
+      {showOfflineError ? (
         <ErrorState
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-          onRetry={() => void query.refetch()}
-          busy={query.isFetching || query.fetchStatus === 'paused'}
+          onRetry={onRefetch}
+          busy={isFetching || fetchStatus === 'paused'}
           compact
         />
       ) : null}
 
-      {query.fetchStatus === 'paused' ? (
+      {showOfflineRetained ? (
+        <PartialNotice failedCount={1} noun="content refresh" onRetry={onRefetch} />
+      ) : null}
+      {showOfflineRetained ? (
+        <Text variant="caption" tone="tertiary">
+          Showing last loaded content — refresh paused offline.
+        </Text>
+      ) : null}
+
+      {fetchStatus === 'paused' && !showOfflineError && !showOfflineRetained ? (
         <Text
           variant="caption"
           tone="secondary"
@@ -2035,7 +2392,7 @@ function ContentSection({
         </Text>
       ) : null}
 
-      {query.isPending && !offlinePending ? (
+      {isPending && !offlinePending ? (
         <Surface level="base" padding={theme.spacing.lg}>
           <SkeletonPulse>
             <Skeleton width="40%" height={11} />
@@ -2056,18 +2413,14 @@ function ContentSection({
       {error && !unavailable && !hasRetained && !offlinePending ? (
         <ErrorState
           error={error}
-          onRetry={() => void query.refetch()}
+          onRetry={onRefetch}
           compact
-          busy={query.isFetching || query.fetchStatus === 'paused'}
+          busy={isFetching || fetchStatus === 'paused'}
         />
       ) : null}
 
-      {error && hasRetained ? (
-        <PartialNotice
-          failedCount={1}
-          noun="content refresh"
-          onRetry={() => void query.refetch()}
-        />
+      {error && hasRetained && !showOfflineRetained ? (
+        <PartialNotice failedCount={1} noun="content refresh" onRetry={onRefetch} />
       ) : null}
 
       {nothingStored ? (
@@ -2086,9 +2439,7 @@ function ContentSection({
         </Surface>
       ) : null}
 
-      {hasPayloadShape && heavyReady && query.data ? (
-        <StoredContentPayload data={query.data} />
-      ) : null}
+      {hasPayloadShape && heavyReady && data ? <StoredContentPayload data={data} /> : null}
     </View>
   );
 }
@@ -2111,7 +2462,82 @@ function isContentUnavailable(error: ApiError): boolean {
 
 /* --------------------------------------------------------- error history -- */
 
-function GenerationErrorSection({ content }: { content: GenerationContent }) {
+type PreviousError = NonNullable<
+  NonNullable<GenerationContent['error']>['previous_errors']
+>[number];
+
+/** Rows mounted during the push transition; the rest follow at heavyReady (#12). */
+const FIRST_ERROR_ROWS = 8;
+
+const ErrorAttemptRow = memo(function ErrorAttemptRow({
+  attempt,
+  index,
+}: {
+  attempt: PreviousError;
+  index: number;
+}) {
+  const theme = useTheme();
+  const fontScaleRaw = PixelRatio.getFontScale();
+  const fontScale = Number.isFinite(fontScaleRaw) ? Math.min(2, Math.max(1, fontScaleRaw)) : 1;
+  const provider = text(attempt.provider_name, 'Unnamed provider');
+  const truncated = useMemo(
+    () => (attempt.message ? truncate(attempt.message, 900) : null),
+    [attempt.message]
+  );
+  return (
+    <View
+      style={[
+        styles.attempt,
+        {
+          borderColor: theme.colors.border,
+          borderWidth: theme.hairline,
+          borderRadius: theme.radius.md,
+          padding: theme.spacing.md,
+          backgroundColor: theme.colors.surfaceSunken,
+        },
+      ]}
+      accessible
+      accessibilityLabel={[
+        `Earlier attempt ${index + 1}`,
+        provider,
+        ...(attempt.code !== null && attempt.code !== undefined ? [`code ${attempt.code}`] : []),
+        truncated ? truncated.text : 'no message',
+      ].join(', ')}
+    >
+      <View style={styles.attemptHead}>
+        <View style={[styles.attemptIndex, { flexShrink: 0, minWidth: Math.ceil(20 * fontScale) }]}>
+          <Text variant="captionStrong" tone="tertiary" tabular numberOfLines={1}>
+            {String(index + 1).padStart(2, '0')}
+          </Text>
+        </View>
+        <Text variant="bodyStrong" style={styles.attemptProvider} numberOfLines={2}>
+          {provider}
+        </Text>
+        {attempt.code !== null && attempt.code !== undefined ? (
+          <Chip label={sanitizeSingleLine(String(attempt.code))} tone="warning" />
+        ) : null}
+      </View>
+      {attempt.message && truncated ? (
+        <Text variant="caption" tone="secondary" style={{ marginTop: 4 }} selectable>
+          {truncated.text}
+          {truncated.clipped
+            ? ` … (clipped, ${formatInteger(attempt.message.length)} ${attempt.message.length === 1 ? 'character' : 'characters'} total)`
+            : ''}
+        </Text>
+      ) : null}
+    </View>
+  );
+});
+
+function GenerationErrorSection({
+  content,
+  totalCost,
+  heavyReady = true,
+}: {
+  content: GenerationContent;
+  totalCost?: number | null;
+  heavyReady?: boolean;
+}) {
   const theme = useTheme();
   const error = content.error;
   if (!error) return null;
@@ -2119,13 +2545,22 @@ function GenerationErrorSection({ content }: { content: GenerationContent }) {
   const messageText = text(error.message, 'OpenRouter recorded the failure without a message.');
   const messageTruncated = truncate(messageText, 900);
   const history = error.previous_errors ?? [];
+  const visibleRows = heavyReady ? history.slice(0, 40) : history.slice(0, FIRST_ERROR_ROWS);
   // A recorded failure with no status is still a failure; "HTTP null" is not a
   // status, it is the absence of one rendered as text.
   const statusText =
     error.status === null || error.status === undefined ? NOT_REPORTED : `HTTP ${error.status}`;
-  const summary = `${error.provider_name ? `${error.provider_name}, ` : ''}status ${
+  const providerLabel = error.provider_name ? text(error.provider_name) : '';
+  const summary = `${providerLabel ? `${providerLabel}, ` : ''}status ${
     error.status === null || error.status === undefined ? NOT_REPORTED : error.status
   }`;
+  // Billing sentence gated on the header charge actually shown (#9): a
+  // failed request the header prices at $0/unreported spent no provider
+  // time the user is billed for.
+  const billed =
+    totalCost !== null && totalCost !== undefined && Number.isFinite(totalCost) && totalCost > 0
+      ? totalCost
+      : null;
 
   return (
     <View>
@@ -2133,7 +2568,7 @@ function GenerationErrorSection({ content }: { content: GenerationContent }) {
       <Surface level="base" padding={theme.spacing.lg}>
         <View style={styles.errorHead}>
           <Chip label={statusText} tone="danger" />
-          {error.provider_name ? <Chip label={error.provider_name} tone="warning" /> : null}
+          {providerLabel ? <Chip label={providerLabel} tone="warning" /> : null}
         </View>
 
         <Text variant="bodyStrong" tone="danger" selectable style={{ marginTop: theme.spacing.md }}>
@@ -2159,53 +2594,15 @@ function GenerationErrorSection({ content }: { content: GenerationContent }) {
               Providers OpenRouter tried before the one that produced this failure.
             </Text>
             <View style={{ marginTop: theme.spacing.md, gap: theme.spacing.md }}>
-              {history.slice(0, 40).map((attempt, i) => (
-                <View
-                  key={`${i}-${attempt.code}`}
-                  style={[
-                    styles.attempt,
-                    {
-                      borderColor: theme.colors.border,
-                      borderWidth: theme.hairline,
-                      borderRadius: theme.radius.md,
-                      padding: theme.spacing.md,
-                      backgroundColor: theme.colors.surfaceSunken,
-                    },
-                  ]}
-                  accessible
-                  accessibilityLabel={[
-                    `Earlier attempt ${i + 1}`,
-                    attempt.provider_name ?? 'unnamed provider',
-                    ...(attempt.code !== null && attempt.code !== undefined
-                      ? [`code ${attempt.code}`]
-                      : []),
-                    attempt.message ? truncate(attempt.message, 900).text : 'no message',
-                  ].join(', ')}
-                >
-                  <View style={styles.attemptHead}>
-                    <View style={styles.attemptIndex}>
-                      <Text variant="captionStrong" tone="tertiary" tabular>
-                        {String(i + 1).padStart(2, '0')}
-                      </Text>
-                    </View>
-                    <Text variant="bodyStrong" style={styles.attemptProvider} numberOfLines={2}>
-                      {text(attempt.provider_name, 'Unnamed provider')}
-                    </Text>
-                    {attempt.code !== null && attempt.code !== undefined ? (
-                      <Chip label={String(attempt.code)} tone="warning" />
-                    ) : null}
-                  </View>
-                  {attempt.message ? (
-                    <Text variant="caption" tone="secondary" style={{ marginTop: 4 }} selectable>
-                      {truncate(attempt.message, 900).text}
-                      {truncate(attempt.message, 900).clipped
-                        ? ` … (clipped, ${formatInteger(attempt.message.length)} ${attempt.message.length === 1 ? 'character' : 'characters'} total)`
-                        : ''}
-                    </Text>
-                  ) : null}
-                </View>
+              {visibleRows.map((attempt, i) => (
+                <ErrorAttemptRow key={`${i}-${attempt.code}`} attempt={attempt} index={i} />
               ))}
-              {history.length > 40 ? (
+              {!heavyReady && history.length > FIRST_ERROR_ROWS ? (
+                <Text variant="caption" tone="tertiary">
+                  {`Showing the first ${formatInteger(FIRST_ERROR_ROWS)} of ${formatInteger(history.length)} earlier attempts — the rest load when the screen settles.`}
+                </Text>
+              ) : null}
+              {heavyReady && history.length > 40 ? (
                 <View style={{ gap: theme.spacing.xs }}>
                   <Text variant="caption" tone="tertiary">
                     Showing first 40 of {history.length} earlier attempts — the rest are on the logs
@@ -2213,7 +2610,8 @@ function GenerationErrorSection({ content }: { content: GenerationContent }) {
                   </Text>
                   <InlineLink
                     role="link"
-                    label="Open the OpenRouter logs page"
+                    label="Open the OpenRouter logs page for the remaining earlier attempts"
+                    accessibilityHint="Opens openrouter.ai in your browser"
                     onPress={() => openExternal(LOGS_URL)}
                   />
                 </View>
@@ -2222,15 +2620,18 @@ function GenerationErrorSection({ content }: { content: GenerationContent }) {
           </View>
         ) : (
           <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
-            {error.provider_name
+            {providerLabel
               ? 'No earlier attempts were recorded — this was the only provider contacted.'
               : 'No earlier attempts were recorded.'}
           </Text>
         )}
 
         <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.lg }}>
-          {error.status !== null && error.status !== undefined && !isSuccess(error.status)
-            ? `${summary}. A non-2xx here is the reason the request may still be billed — OpenRouter charges for provider time already spent.`
+          {error.status !== null &&
+          error.status !== undefined &&
+          !isSuccess(error.status) &&
+          billed !== null
+            ? `${summary}. Billed ${formatMoney(billed)} — provider time may already have been spent.`
             : summary}
         </Text>
       </Surface>
@@ -2247,7 +2648,8 @@ function GenerationErrorSection({ content }: { content: GenerationContent }) {
  * present when it was not.
  */
 function buildDebugSummary(g: Generation): string {
-  const line = (key: string, value: unknown): string => `${key}: ${value ?? 'null'}`;
+  const line = (key: string, value: unknown): string =>
+    `${key}: ${typeof value === 'string' ? sanitizeSingleLine(value) || 'null' : (value ?? 'null')}`;
 
   const lines: string[] = [
     'OpenRouter — generation debug summary',
@@ -2321,13 +2723,15 @@ function buildDebugSummary(g: Generation): string {
         [
           `attempt ${i + 1}`,
           `status=${entry.status}`,
-          `provider=${entry.provider_name ?? 'null'}`,
+          `provider=${entry.provider_name ? sanitizeSingleLine(entry.provider_name) : 'null'}`,
           `latency_ms=${entry.latency ?? 'null'}`,
-          `model=${entry.model_permaslug ?? 'null'}`,
-          `endpoint_id=${entry.endpoint_id ?? 'null'}`,
-          `id=${entry.id ?? 'null'}`,
+          `model=${entry.model_permaslug ? sanitizeSingleLine(entry.model_permaslug) : 'null'}`,
+          `endpoint_id=${entry.endpoint_id ? sanitizeSingleLine(entry.endpoint_id) : 'null'}`,
+          `id=${entry.id ? sanitizeSingleLine(entry.id) : 'null'}`,
           `is_byok=${entry.is_byok ?? 'null'}`,
-          `routed_service_tier=${entry.routed_service_tier ?? 'null'}`,
+          `routed_service_tier=${
+            entry.routed_service_tier ? sanitizeSingleLine(entry.routed_service_tier) : 'null'
+          }`,
         ].join('  ')
       );
     });

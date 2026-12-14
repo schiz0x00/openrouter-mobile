@@ -308,18 +308,35 @@ function abortError(): Error {
 }
 
 /**
- * The largest error message this app will render from a server body.
+ * The largest server-authored detail this app will render from a body.
  *
  * `errors.ts` treats an `ApiError.message` as safe to put on screen, which is
  * true of every message the app writes itself. The one exception is the
- * server-authored text below, and it is bounded for the same reason the rest
- * of the messages are: a hostile or merely enormous body must not be able to
- * take over a screen.
+ * server-authored text below: it never becomes the headline (which
+ * `ErrorState` renders at title size, where a 240-char Zod blob became an
+ * eight-line gibberish headline) — it rides, word-boundary truncated, as the
+ * remedy's secondary line, bounded for the same reason the rest of the
+ * messages are: a hostile or merely enormous body must not take over a screen.
  */
-const MAX_SERVER_MESSAGE = 240;
+const MAX_SERVER_REMEDY_CHARS = 110;
 
 function singleLine(value: string): string {
-  return value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim();
+  // The full boundary set, not just C0/DEL: C1 controls (U+007F–U+009F), the
+  // BiDi marks/overrides (U+200E–U+200F, U+202A–U+202E, U+2066–U+2069) and the
+  // BOM (U+FEFF) must not survive into the rendered remedy either — a server
+  // string carrying them could reorder or invisibly pad what the user reads.
+  return value
+    .replace(/[\s\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g, ' ')
+    .trim();
+}
+
+/** Truncates at a word boundary (never mid-word), with a single ellipsis. */
+function truncateAtWordBoundary(value: string, max: number): string {
+  if (value.length <= max) return value;
+  const slice = value.slice(0, max - 1);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace > 0 ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
 }
 
 /**
@@ -341,28 +358,40 @@ function singleLine(value: string): string {
  *
  * The kind is `bad_request` because the recorded instance is a request the
  * server refused on validation, and `bad_request` is the one classification
- * that is never replayed. The message is the server's own, single-lined and
- * truncated: the caller sent something the route named in the refusal, and
- * inventing our own wording would hide the field name it names.
+ * that is never replayed (`retryable: false` by kind default) — so neither
+ * the headline nor the remedy may promise a retry: the remedy carries no
+ * "try again" the UI cannot back with a button. The headline is our own
+ * short wording (the generic 400's, from `errors.ts`); the server's text —
+ * single-lined, word-boundary truncated — rides as the remedy, because the
+ * refusal names the field the caller got wrong and hiding that would be
+ * worse than showing it at secondary size.
  */
 function errorFromSuccessEnvelope(status: number, body: unknown): ApiError | null {
   if (typeof body !== 'object' || body === null) return null;
   const outer = body as Record<string, unknown>;
   if (outer.success !== false) return null;
   if (typeof outer.error !== 'object' || outer.error === null) return null;
-  const raw = (outer.error as Record<string, unknown>).message;
+  const inner = outer.error as Record<string, unknown>;
+  const raw = inner.message;
   if (typeof raw !== 'string') return null;
-  const message = singleLine(raw);
-  if (message === '') return null;
+  const serverText = singleLine(raw);
+  if (serverText === '') return null;
+  // The wire `code` is untrusted: an object/array/boolean here must never be
+  // cast into `ApiError.code` (typed number|string) — only a finite number
+  // or a non-empty string survives.
+  const rawCode = inner.code;
+  const code =
+    typeof rawCode === 'number' && Number.isFinite(rawCode)
+      ? rawCode
+      : typeof rawCode === 'string' && rawCode !== ''
+        ? rawCode
+        : undefined;
   return new ApiError({
     kind: 'bad_request',
     status,
-    code: (outer.error as Record<string, unknown>).code as number | string | undefined,
-    message:
-      message.length > MAX_SERVER_MESSAGE
-        ? `${message.slice(0, MAX_SERVER_MESSAGE - 1)}…`
-        : message,
-    remedy: 'Check the request and try again.',
+    code,
+    message: 'OpenRouter rejected the request.',
+    remedy: truncateAtWordBoundary(serverText, MAX_SERVER_REMEDY_CHARS),
     cause: body,
   });
 }
@@ -613,7 +642,8 @@ export async function attempt(
     throw errorFromResponse(
       response.status,
       parsed,
-      parseRetryAfter(response.headers.get('retry-after'))
+      parseRetryAfter(response.headers.get('retry-after')),
+      { authenticated: auth }
     );
   }
 

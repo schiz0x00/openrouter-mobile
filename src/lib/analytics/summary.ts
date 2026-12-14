@@ -17,8 +17,88 @@
  */
 
 import type { ActivityItem, AnalyticsRow } from '../api/schemas';
-import { firstReported, readNumber, readNumberOrZero } from './rows';
-import { percentile, type RankedItem } from './series';
+import { readNumber, readNumberOrZero } from './rows';
+import type { RankedItem } from './series';
+
+/* ------------------------------------------------- label/day cleaning -- */
+
+/**
+ * The prose invisibles `readString` (`lib/analytics/rows`) strips from
+ * `/analytics/query` cells: C0/C1 controls, the zero-display spoofers
+ * (`U+200B` ZWSP, `U+2060` WORD JOINER with `U+2061`–`U+2064`, `U+00AD` SOFT
+ * HYPHEN, `U+061C` ALM, `U+180E`), the bidi marks/overrides/isolates
+ * (`U+200E/U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), combining
+ * enclosing marks (`U+20D0`–`U+20FF`), `U+FEFF`, and the Unicode tags
+ * (`U+E0001`, `U+E0020`–`U+E007F`). Applied here to `/activity`'s
+ * model/provider strings, which arrive through a different producer and
+ * were previously copied verbatim into chart labels, accessibility text
+ * and the `/model/[id]` route param.
+ */
+const CONTROL_RE =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u20D0-\u20FF\uFEFF\u{E0001}\u{E0020}-\u{E007F}]/gu;
+
+/** Caps a string at `max` code points without splitting a surrogate pair. */
+function capCodePoints(value: string, max: number): string {
+  // Fast path: code units ≤ max implies code points ≤ max.
+  if (value.length <= max) return value;
+  let out = '';
+  let count = 0;
+  for (const cp of value) {
+    if (count >= max) break;
+    out += cp;
+    count += 1;
+  }
+  return out;
+}
+
+/**
+ * Sanitises one `/activity` display string (model or provider): numbers are
+ * stringified, every other type is absent; controls/bidi are stripped, the
+ * result is trimmed and capped at 256 code points — mirroring `readString`.
+ * `null` means nothing usable was reported (absent, blank, or nothing but
+ * controls/whitespace), so callers fall back to the `'unknown'` sentinel key
+ * instead of grouping a blank or padded variant as its own entity. The
+ * length fast-path bounds the regex work on an unbounded (multi-MB) cell:
+ * after trimming, only the first 4096 code units can influence a
+ * 256-code-point label.
+ */
+function cleanLabel(value: unknown): string | null {
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  if (typeof value === 'number' && !Number.isFinite(value)) return null;
+  const trimmed = String(value).trim();
+  const bounded = trimmed.length > 4096 ? trimmed.slice(0, 4096) : trimmed;
+  const stripped = bounded.replace(CONTROL_RE, '').trim();
+  if (stripped === '') return null;
+  return capCodePoints(stripped, 256);
+}
+
+/**
+ * The strict calendar day (`YYYY-MM-DD`) a `/activity` date string denotes,
+ * or `null` when it does not denote one. A bare day must match the shape
+ * exactly and round-trip through the calendar (`2026-02-30` does not become
+ * 2 March); an ISO timestamp is accepted only when it parses and its day
+ * part round-trips, and is normalised to that day. Anything else —
+ * `'unknown'`, `'2026-09-28garbage'`, blank — is not a day, so it cannot
+ * mint a duplicate same-label day row or inflate the active-day count.
+ */
+export function validCalendarDay(value: unknown): string | null {
+  const cleaned = cleanLabel(value);
+  if (cleaned === null) return null;
+  const day = cleaned.length === 10 ? cleaned : cleaned.includes('T') ? cleaned.slice(0, 10) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  if (cleaned.length > 10 && Number.isNaN(Date.parse(cleaned))) return null;
+  const year = Number(day.slice(0, 4));
+  const month = Number(day.slice(5, 7));
+  const date = Number(day.slice(8, 10));
+  const parsed = new Date(Date.UTC(year, month - 1, date));
+  // `Date.UTC` maps years 0–99 onto 1900–1999; pin the year before checking.
+  parsed.setUTCFullYear(year);
+  return parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === date
+    ? day
+    : null;
+}
 
 export interface ActivitySummary {
   totalCost: number;
@@ -37,9 +117,17 @@ export interface ActivitySummary {
   activeDays: number;
   distinctModels: number;
   distinctProviders: number;
-  /** Mean cost per request. `null` with no requests, never 0. */
+  /**
+   * Mean cost per request. `null` with no requests **or when spend was
+   * never reported** (`hasSpend` false) — an absent spend column folded to
+   * `totalCost === 0` must not read as a measured $0.00-per-request average.
+   */
   costPerRequest: number | null;
-  /** Mean tokens per request. */
+  /**
+   * Mean tokens per request (prompt + completion). `null` with no requests
+   * or when the token columns were not completely reported (`hasTokens`
+   * false) — a prompt-only sum is not a token total.
+   */
   tokensPerRequest: number | null;
   topModels: RankedItem[];
   topProviders: RankedItem[];
@@ -47,15 +135,36 @@ export interface ActivitySummary {
   isEmpty: boolean;
   /** Any row reported `reasoning_tokens` (measured 0 counts as reported). */
   hasReasoning: boolean;
+  /** Any row reported `usage` spend (measured 0 counts as reported). */
+  hasSpend: boolean;
+  /** Alias of {@link ActivitySummary.hasSpend} (the "reported" vocabulary). */
+  spendReported: boolean;
+  /**
+   * Both token sides were reported somewhere in the row set
+   * (`prompt_tokens` and `completion_tokens` each carried by at least one
+   * row; a reported 0 counts). A prompt-only set is half-reported, so its
+   * sum must not print as a token total.
+   */
+  hasTokens: boolean;
+  /** Alias of {@link ActivitySummary.hasTokens} (the "reported" vocabulary). */
+  tokensReported: boolean;
   /**
    * Requests happened and every one of them was free: `requests > 0` and
-   * `totalCost === 0`. This is the state a `$0.00` hero must not be allowed to
-   * hide — the activity is real, only the spend is absent.
+   * **every row reported** `usage === 0` *and* `byok_usage_inference === 0`.
+   * The per-row gate, not the net total, is what makes this honest:
+   * `hasSpend && totalCost === 0` also fired for a BYOK-only window (credit
+   * `$0` beside BYOK spend), a `+$5/−$5` refund offset netting to zero, and
+   * a mixed reported-zero/unreported row set. This is the state a `$0.00`
+   * hero must not be allowed to hide — the activity is real, only the spend
+   * is absent. Unreported spend is not free spend.
    */
   spendFree: boolean;
   /** Any requests, spend, or tokens at all — there is something to show. */
   hasActivity: boolean;
-  /** `totalCost === 0`, whether or not anything happened in the window. */
+  /**
+   * Spend was reported and totals exactly 0. `false` when spend went
+   * unreported: an absent column folded to 0 is not a measured zero spend.
+   */
   spendIsZero: boolean;
 }
 
@@ -84,31 +193,50 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
   let reasoningTokens = 0;
   // Presence, not magnitude: a rollup that never reported `reasoning_tokens`
   // has no reasoning share to state — unavailable (null), not a confident 0%.
+  // The same presence discipline now covers spend and tokens: `usage` folded
+  // with `?? 0` made an unreported spend column read as a measured free
+  // window (`costPerRequest` $0.00, `spendFree` true), and a prompt-only
+  // token sum printed as a token total.
   let hasReasoning = false;
+  let hasSpend = false;
+  let promptReported = false;
+  let completionReported = false;
 
   for (const row of rows) {
     const cost = row.usage ?? 0;
     totalCost += cost;
+    if (row.usage != null) hasSpend = true;
     byokCost += row.byok_usage_inference ?? 0;
     requests += row.requests ?? 0;
     promptTokens += row.prompt_tokens ?? 0;
+    if (row.prompt_tokens != null) promptReported = true;
     completionTokens += row.completion_tokens ?? 0;
+    if (row.completion_tokens != null) completionReported = true;
     if (row.reasoning_tokens != null) hasReasoning = true;
     reasoningTokens += row.reasoning_tokens ?? 0;
 
-    const trimmedDate = row.date?.trim() ? row.date.trim() : null;
-    if (trimmedDate && trimmedDate !== 'unknown' && (row.requests ?? 0) > 0) days.add(trimmedDate);
+    // Only a real calendar day counts as an active day: a raw trimmed
+    // string let '2026-09-28garbage' mint a second "same-label" day and
+    // '2026-02-30' count as a day that never existed.
+    const day = validCalendarDay(row.date);
+    if (day !== null && (row.requests ?? 0) > 0) days.add(day);
 
     const rowTokens = (row.prompt_tokens ?? 0) + (row.completion_tokens ?? 0);
     const rowRequests = row.requests ?? 0;
-    const model = row.model ?? 'unknown';
+    // Sanitised at the producer: blank/padded/control-carrying variants of
+    // one model must not split into duplicate groups (or sail through the
+    // `??` fallback as a blank bar), and nothing unbounded may reach a
+    // label, an accessibility string or a route param. Absent after
+    // cleaning is the `'unknown'` sentinel key — the distinct-count filter
+    // below still recognises it, and `toRanked` gives it an honest label.
+    const model = cleanLabel(row.model) ?? 'unknown';
     const mg = modelTotals.get(model) ?? { cost: 0, requests: 0, tokens: 0 };
     mg.cost += cost;
     mg.requests += rowRequests;
     mg.tokens += rowTokens;
     modelTotals.set(model, mg);
 
-    const provider = row.provider_name ?? 'unknown';
+    const provider = cleanLabel(row.provider_name) ?? 'unknown';
     const pg = providerTotals.get(provider) ?? { cost: 0, requests: 0, tokens: 0 };
     pg.cost += cost;
     pg.requests += rowRequests;
@@ -116,7 +244,20 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     providerTotals.set(provider, pg);
   }
 
-  const toRanked = (totals: Map<string, GroupTotal>, limit: number): RankedItem[] => {
+  const hasTokens = promptReported && completionReported;
+
+  // `spendFree`'s per-row gate: every row *reported* credit spend of exactly
+  // 0 and BYOK spend of exactly 0. A row that reported nothing (`null`/
+  // absent) fails the `=== 0` check, as does any negative (refund) row and
+  // any BYOK-only row — none of those is a measured free request.
+  const everyUsageReportedZero = rows.length > 0 && rows.every((r) => r.usage === 0);
+  const everyByokReportedZero = rows.length > 0 && rows.every((r) => r.byok_usage_inference === 0);
+
+  const toRanked = (
+    totals: Map<string, GroupTotal>,
+    limit: number,
+    notReportedLabel: string
+  ): RankedItem[] => {
     const positiveTotal = [...totals.values()].reduce((s, v) => s + Math.max(0, v.cost), 0);
     const hasShare = positiveTotal > 0;
     // Sort value desc -> tokens desc -> requests desc -> key asc (mirrors
@@ -129,9 +270,24 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     });
     const head = sorted.slice(0, limit);
     const tail = sorted.slice(limit);
+    // A real group literally named `__other__` collides with the folded-tail
+    // sentinel pushed below: two items would share one React key, and the
+    // real group would be treated as the aggregate. Rename only that group,
+    // and only when a tail will actually fold in this list — its label and
+    // (lack of a `/`) route behaviour are unchanged.
+    const headKeys = new Set(head.map(([key]) => key));
+    const repairOtherCollision = (key: string): string => {
+      if (key !== '__other__' || tail.length === 0) return key;
+      let renamed = '__other__#name';
+      while (headKeys.has(renamed)) renamed += '#name';
+      return renamed;
+    };
     const items: RankedItem[] = head.map(([key, g]) => ({
-      key,
-      label: key,
+      key: repairOtherCollision(key),
+      // The sentinel keeps key `'unknown'` (distinct-count filter and
+      // pressability logic key off it) but never presents as a ranked
+      // entity named "unknown"/blank: missing data says so.
+      label: key === 'unknown' ? notReportedLabel : key,
       value: g.cost,
       // Negative (refund) values carry no share of the positive total;
       // values themselves are never clamped (bars still show -$5.00).
@@ -149,7 +305,7 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       const restRequests = tail.reduce((s, [, g]) => s + g.requests, 0);
       items.push({
         key: '__other__',
-        label: `${tail.length} more`,
+        label: `Other · ${tail.length} more`,
         value: rest,
         share: rest > 0 && positiveTotal > 0 ? rest / positiveTotal : 0,
         hasShare: rest > 0 ? hasShare : false,
@@ -177,15 +333,20 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       .length,
     distinctProviders: [...providerTotals.keys()].filter((k) => k !== 'unknown' && k.trim() !== '')
       .length,
-    costPerRequest: requests > 0 ? totalCost / requests : null,
-    tokensPerRequest: requests > 0 ? (promptTokens + completionTokens) / requests : null,
-    topModels: toRanked(modelTotals, 8),
-    topProviders: toRanked(providerTotals, 8),
+    costPerRequest: hasSpend && requests > 0 ? totalCost / requests : null,
+    tokensPerRequest:
+      hasTokens && requests > 0 ? (promptTokens + completionTokens) / requests : null,
+    topModels: toRanked(modelTotals, 8, 'Model not reported'),
+    topProviders: toRanked(providerTotals, 8, 'Provider not reported'),
     isEmpty: !hasActivityFlag,
-    spendFree: requests > 0 && totalCost === 0,
+    spendFree: requests > 0 && everyUsageReportedZero && everyByokReportedZero,
     hasActivity: hasActivityFlag,
     hasReasoning,
-    spendIsZero: totalCost === 0,
+    hasSpend,
+    spendReported: hasSpend,
+    hasTokens,
+    tokensReported: hasTokens,
+    spendIsZero: hasSpend && totalCost === 0,
   };
 }
 
@@ -196,7 +357,15 @@ export interface RowSummary {
   completionTokens: number;
   reasoningTokens: number;
   reasoningShare: number | null;
+  /**
+   * Mean cost per request. `null` with no requests or when spend was never
+   * reported (`hasSpend` false) — never a folded-to-0 average.
+   */
   costPerRequest: number | null;
+  /**
+   * Mean (prompt + completion) tokens per request. `null` with no requests
+   * or when the token pair was not completely reported (`hasTokens` false).
+   */
   tokensPerRequest: number | null;
   isEmpty: boolean;
   /** Any row reported `reasoning_tokens` (measured 0 counts as reported). */
@@ -204,15 +373,38 @@ export interface RowSummary {
   /** Any row carried a request count column (measured 0 counts). */
   requestsReported: boolean;
   /**
-   * Requests happened and every one of them was free: `requests > 0` and
-   * `totalCost === 0`. The state behind the honest "$0.00 — all requests
-   * free in this window" line: `spendIsZero` alone cannot distinguish it
-   * from a window where nothing happened at all.
+   * Any row reported spend under `total_usage`/`usage`/`cost` (a measured 0
+   * counts). Without it `totalCost` is merely the absent column folded to
+   * 0, so `costPerRequest`/`spendFree`/`spendIsZero` must stay unavailable
+   * rather than assert a measured $0.00.
+   */
+  hasSpend: boolean;
+  /** Alias of {@link RowSummary.hasSpend} (the "reported" vocabulary). */
+  spendReported: boolean;
+  /**
+   * Both token sides were reported somewhere in the row set
+   * (`tokens_prompt`/`prompt_tokens` and `tokens_completion`/
+   * `completion_tokens` each carried by at least one row). A prompt-only
+   * (half-reported) sum must not print as a token total, so
+   * `tokensPerRequest` is `null` until the pair is complete.
+   */
+  hasTokens: boolean;
+  /** Alias of {@link RowSummary.hasTokens} (the "reported" vocabulary). */
+  tokensReported: boolean;
+  /**
+   * Requests happened and every one of them was free: spend was reported,
+   * `requests > 0` and `totalCost === 0`. The state behind the honest
+   * "$0.00 — all requests free in this window" line: `spendIsZero` alone
+   * cannot distinguish it from a window where nothing happened at all, and
+   * neither can distinguish it from spend simply not being reported.
    */
   spendFree: boolean;
   /** Any requests, spend, or tokens at all — there is something to show. */
   hasActivity: boolean;
-  /** `totalCost === 0`, whether or not anything happened in the window. */
+  /**
+   * Spend was reported and totals exactly 0. `false` when no row reported
+   * spend: an omitted column folded to 0 is unavailable, not measured zero.
+   */
   spendIsZero: boolean;
 }
 
@@ -227,9 +419,15 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
   // absent column to 0, so a query that never returned `reasoning_tokens`
   // totalled 0 and — with any completion tokens — reported a confident
   // "Reasoning share 0%" for a quantity nobody reported. Absent is
-  // unavailable (null); a reported 0 is a measured 0%.
+  // unavailable (null); a reported 0 is a measured 0%. Spend and tokens
+  // carry the same presence flags for the same reason: an omitted spend
+  // column folded to `totalCost === 0` read as "Cost per request $0.00 /
+  // Free in this window", and a prompt-only token sum printed as a total.
   let hasReasoning = false;
   let requestsReported = false;
+  let hasSpend = false;
+  let promptReported = false;
+  let completionReported = false;
 
   for (const row of rows) {
     // The analytics engine's cost metric is `total_usage`. `usage` is the
@@ -240,21 +438,32 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     // chain reads a **reported zero** as a missing field and falls through to
     // the next alias, so a row that says `total_usage: 0` but carries a stale
     // `cost` totals the stale figure. `readNumber` already draws that line —
-    // `null` for absent, `0` for a reported zero — and the chain was throwing
-    // the distinction away.
-    totalCost += firstReported(row, 'total_usage', 'usage', 'cost');
-    if (readNumber(row, 'request_count') !== null || readNumber(row, 'requests') !== null)
-      requestsReported = true;
-    requests += firstReported(row, 'request_count', 'requests');
+    // `null` for absent, `0` for a reported zero — and a `??` chain preserves
+    // it (only `null` falls through), so the reported value and its presence
+    // are read in the same step.
+    const reportedSpend =
+      readNumber(row, 'total_usage') ?? readNumber(row, 'usage') ?? readNumber(row, 'cost');
+    if (reportedSpend !== null) hasSpend = true;
+    totalCost += reportedSpend ?? 0;
+    const reportedRequests = readNumber(row, 'request_count') ?? readNumber(row, 'requests');
+    if (reportedRequests !== null) requestsReported = true;
+    requests += reportedRequests ?? 0;
     // `tokens_prompt` / `tokens_completion` are the names the API uses;
     // `prompt_tokens` / `completion_tokens` are what `adaptRows` normalises
     // them to. Both are read so a screen that forgets to adapt still totals
     // correctly instead of reporting zero.
-    promptTokens += firstReported(row, 'tokens_prompt', 'prompt_tokens');
-    completionTokens += firstReported(row, 'tokens_completion', 'completion_tokens');
+    const reportedPrompt = readNumber(row, 'tokens_prompt') ?? readNumber(row, 'prompt_tokens');
+    if (reportedPrompt !== null) promptReported = true;
+    promptTokens += reportedPrompt ?? 0;
+    const reportedCompletion =
+      readNumber(row, 'tokens_completion') ?? readNumber(row, 'completion_tokens');
+    if (reportedCompletion !== null) completionReported = true;
+    completionTokens += reportedCompletion ?? 0;
     if (readNumber(row, 'reasoning_tokens') !== null) hasReasoning = true;
     reasoningTokens += readNumberOrZero(row, 'reasoning_tokens');
   }
+
+  const hasTokens = promptReported && completionReported;
 
   const hasActivityFlag =
     requests > 0 || totalCost !== 0 || promptTokens + completionTokens + reasoningTokens > 0;
@@ -267,14 +476,19 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     reasoningTokens,
     reasoningShare:
       hasReasoning && completionTokens > 0 ? reasoningTokens / completionTokens : null,
-    costPerRequest: requests > 0 ? totalCost / requests : null,
-    tokensPerRequest: requests > 0 ? (promptTokens + completionTokens) / requests : null,
+    costPerRequest: hasSpend && requests > 0 ? totalCost / requests : null,
+    tokensPerRequest:
+      hasTokens && requests > 0 ? (promptTokens + completionTokens) / requests : null,
     isEmpty: !hasActivityFlag,
-    spendFree: requests > 0 && totalCost === 0,
+    spendFree: hasSpend && requests > 0 && totalCost === 0,
     hasActivity: hasActivityFlag,
     hasReasoning,
     requestsReported,
-    spendIsZero: totalCost === 0,
+    hasSpend,
+    spendReported: hasSpend,
+    hasTokens,
+    tokensReported: hasTokens,
+    spendIsZero: hasSpend && totalCost === 0,
   };
 }
 
@@ -392,7 +606,14 @@ export function summarizeBalance(
 }
 
 export interface KeyUsageSummary {
-  usage: number;
+  /**
+   * Lifetime spend, `null` when `/key` did not report it — the same
+   * null-means-unavailable rule as the period figures below. Coercing an
+   * unreported `usage` to 0 rendered a confident `$0.00` hero (and, through
+   * the cap-meter fallback, a fabricated 0%-used meter) for a quantity
+   * nobody reported; `MoneyDisplay`/`formatMoney` already dash a `null`.
+   */
+  usage: number | null;
   /**
    * Period spend, `null` when `/key` did not report it. These are the three
    * figures a user most wants and the three most often absent, and a
@@ -402,17 +623,24 @@ export interface KeyUsageSummary {
   daily: number | null;
   weekly: number | null;
   monthly: number | null;
-  byokUsage: number;
+  /** BYOK lifetime spend, `null` when unreported (never coerced to 0). */
+  byokUsage: number | null;
   limit: number | null;
   limitRemaining: number | null;
-  /** 0..1 of the cap consumed. `null` when the key is uncapped. */
+  /**
+   * 0..1 of the cap consumed. `null` when the key is uncapped **or** when
+   * the key is capped but neither `limit_remaining` nor lifetime `usage`
+   * was reported — unknown consumption is unavailable, not 0% used.
+   */
   limitUsed: number | null;
   /**
    * Spend inside the current reset window (the meter numerator):
-   * `limit - limit_remaining`, floored at 0, falling back to lifetime
-   * `usage` only when no remaining figure was reported. `null` when the
-   * key is uncapped. This is what a cap caption must pair with `limit` —
-   * lifetime `usage` beside a windowed cap contradicts the meter.
+   * `limit - limit_remaining`, clamped to `[0, limit]`, falling back to
+   * lifetime `usage` (likewise clamped) only when no remaining figure was
+   * reported. `null` when the key is uncapped, or when capped with neither
+   * figure reported. This is what a cap caption must pair with `limit` —
+   * lifetime `usage` beside a windowed cap contradicts the meter, and an
+   * unclamped numerator beside it can read "$15.00 of $10.00".
    */
   windowedSpend: number | null;
   /** Alias of {@link windowedSpend} (same value, same `null` when uncapped). */
@@ -446,7 +674,9 @@ export function summarizeKeyUsage(
     | null
     | undefined
 ): KeyUsageSummary {
-  const usage = key?.usage ?? 0;
+  // Absent stays absent (see the interface): the schema admits `null`
+  // usage, and `?? 0` here defeated every downstream null-dash.
+  const usage = key?.usage ?? null;
   const limit = key?.limit ?? null;
   const limitRemaining = key?.limit_remaining ?? null;
   const freeQuota = key?.free_model_daily_requests ?? null;
@@ -468,10 +698,23 @@ export function summarizeKeyUsage(
     // holds when the reset is `null` (a lifetime cap): the window is the key's
     // life, and the subtraction then returns `usage`. A key that reports a limit
     // without a remaining figure is off-contract — both are required fields —
-    // and `usage` is the best available estimate there rather than no meter.
-    const spent = limitRemaining !== null ? Math.max(0, limit - limitRemaining) : usage;
-    windowedSpend = spent;
-    limitUsed = Math.min(1, Math.max(0, spent / limit));
+    // and a *reported* `usage` is the best available estimate there rather than
+    // no meter. When neither figure was reported there is no estimate to make:
+    // both stay `null` (unavailable), never a coerced 0 that asserts a measured
+    // "$0.00 / 0% of cap" beside a "spend unreported" label.
+    //
+    // The numerator is clamped to `[0, limit]` on BOTH branches, mirroring
+    // `limitUsed` below and the headroom clamp: a negative `limit_remaining`
+    // (in-flight overshoot) otherwise yields spend beyond the cap and a
+    // caption reading "$15.00 of $10.00" beside a full meter, and a lifetime
+    // `usage` past a windowed cap does the same through the fallback.
+    const rawSpent =
+      limitRemaining !== null ? limit - limitRemaining : usage !== null ? usage : null;
+    if (rawSpent !== null) {
+      const spent = Math.min(limit, Math.max(0, rawSpent));
+      windowedSpend = spent;
+      limitUsed = Math.min(1, Math.max(0, spent / limit));
+    }
   }
   // **No fallback when `limit` is missing, and deliberately so.** A
   // `limit_remaining` without a denominator cannot produce a fraction of one:
@@ -489,7 +732,7 @@ export function summarizeKeyUsage(
     daily: key?.usage_daily ?? null,
     weekly: key?.usage_weekly ?? null,
     monthly: key?.usage_monthly ?? null,
-    byokUsage: key?.byok_usage ?? 0,
+    byokUsage: key?.byok_usage ?? null,
     limit,
     limitRemaining,
     limitUsed,
@@ -554,50 +797,4 @@ export function summarizeKeyHeadroom(
     const remaining = key.limit_remaining ?? 0;
     return sum + Math.max(0, Math.min(limit, remaining));
   }, 0);
-}
-
-/**
- * A spend forecast for the current UTC day: run-rate extrapolated to end of
- * day. Returns `null` before enough of the day has elapsed for the estimate to
- * mean anything — a 6am extrapolation off one request is noise, and a
- * confident wrong number is worse than no number.
- *
- * **Not surfaced.** No screen renders this, so the app makes no end-of-day
- * forecast claim. It is kept because the arithmetic is the non-obvious part and
- * re-deriving it later is how the `hoursElapsed < 3` guard gets lost.
- */
-export function projectDailySpend(dailySpend: number, now: Date = new Date()): number | null {
-  const hoursElapsed = now.getUTCHours() + now.getUTCMinutes() / 60;
-  if (hoursElapsed < 3) return null;
-  if (dailySpend <= 0) return 0;
-  return (dailySpend / hoursElapsed) * 24;
-}
-
-/**
- * Latency distribution, from a sample of per-generation latencies in ms.
- *
- * **Not surfaced.** The app has no per-request latency log to sample — OpenRouter
- * exposes no list endpoint for generations — and the analytics screen shows a
- * request-weighted mean instead. Kept for the case where a per-generation
- * latency series becomes available.
- */
-export function summarizeLatency(samples: readonly number[]): {
-  p50: number | null;
-  p95: number | null;
-  min: number | null;
-  max: number | null;
-  mean: number | null;
-} {
-  const clean = samples.filter((v) => Number.isFinite(v) && v >= 0);
-  if (clean.length === 0) {
-    return { p50: null, p95: null, min: null, max: null, mean: null };
-  }
-  const mean = clean.reduce((s, v) => s + v, 0) / clean.length;
-  return {
-    p50: percentile(clean, 0.5),
-    p95: percentile(clean, 0.95),
-    min: Math.min(...clean),
-    max: Math.max(...clean),
-    mean,
-  };
 }

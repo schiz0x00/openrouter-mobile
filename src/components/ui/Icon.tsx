@@ -19,10 +19,33 @@
  * so icons are marked hidden from assistive technology rather than announced
  * as noise. Pass `accessibilityLabel` only when the icon is the sole content
  * of its control.
+ *
+ * The accessibility props live on an owned wrapper `View`, not on
+ * `SymbolView`: expo-symbols' web/Android implementation destructures only
+ * name/size/tintColor/style/fallback and silently drops every accessibility
+ * prop, rendering the glyph as a live private-use text node. Hiding and
+ * labelling therefore have to happen on an ancestor this file controls (the
+ * wrapper also carries the web-only `aria-hidden` spread, which
+ * `accessibilityElementsHidden` does not map to).
+ *
+ * Row chevrons are the exception that proves the split: `RowChevron` below is
+ * a static SVG stroke, not a `SymbolView`. On Android each `SymbolView`
+ * mounts empty, async-loads its font in an effect and re-renders on landing —
+ * per instance — so a dozen chart-row chevrons mounted together paid a dozen
+ * effect+promise+commit cycles during the data-land cluster. Standalone
+ * icons keep `SymbolView`; per-row disclosure glyphs use `RowChevron`.
  */
 
 import { SymbolView, type AndroidSymbol, type SFSymbol } from 'expo-symbols';
-import { StyleSheet, type StyleProp, type ViewStyle } from 'react-native';
+import {
+  I18nManager,
+  Platform,
+  StyleSheet,
+  View,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
+import Svg, { Path } from 'react-native-svg';
 
 import { useTheme } from '../../theme/ThemeProvider';
 import type { TextTone } from './Text';
@@ -116,23 +139,74 @@ export function Icon({
   const spec = ICONS[name];
   const resolved = color ?? TONE_MAP[tone](theme);
 
+  // Decorative by default: the control around it carries the label. These
+  // props sit on the wrapper because `SymbolView` forwards none of them on
+  // web/Android (see the file header); the wrapper also carries the web
+  // `aria-hidden` spread, since RNW does not map the native hiding props.
   return (
-    <SymbolView
-      name={spec}
-      size={size}
-      tintColor={resolved}
-      type="hierarchical"
-      // Decorative by default: the control around it carries the label.
-      fallback={null}
+    <View
       style={[styles.icon, style]}
       accessibilityElementsHidden={!accessibilityLabel}
       importantForAccessibility={accessibilityLabel ? 'yes' : 'no-hide-descendants'}
       accessibilityLabel={accessibilityLabel}
       accessibilityRole={accessibilityLabel ? 'image' : undefined}
-    />
+      {...(!accessibilityLabel && Platform.OS === 'web'
+        ? ({ 'aria-hidden': true } as Record<string, unknown>)
+        : null)}
+    >
+      <SymbolView
+        name={spec}
+        size={size}
+        tintColor={resolved}
+        type="hierarchical"
+        fallback={null}
+      />
+    </View>
+  );
+}
+
+export interface RowChevronProps {
+  size?: number;
+  tone?: TextTone;
+  /** Overrides the tone with a literal colour. */
+  color?: string;
+  style?: StyleProp<ViewStyle>;
+}
+
+/**
+ * The disclosure chevron for rows that render by the dozen (ranked bars,
+ * donut legend, remedy rows). A static SVG stroke: no font load, no effect,
+ * no second commit when data lands, and an exact `size` box at any scale.
+ * Always decorative — the row carrying it owns the label — and flipped under
+ * RTL here, so callers must not wrap it in their own scaleX flip.
+ */
+export function RowChevron({ size = 16, tone = 'tertiary', color, style }: RowChevronProps) {
+  const theme = useTheme();
+  const resolved = color ?? TONE_MAP[tone](theme);
+
+  return (
+    <View
+      style={[styles.rowChevron, I18nManager.isRTL ? styles.rowChevronRtl : null, style]}
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
+    >
+      <Svg width={size} height={size} viewBox="0 0 24 24">
+        <Path
+          d="M9 4.5L16.5 12L9 19.5"
+          fill="none"
+          stroke={resolved}
+          strokeWidth={2.4}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </Svg>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   icon: { flexShrink: 0 },
+  rowChevron: { flexShrink: 0, justifyContent: 'center' },
+  rowChevronRtl: { transform: [{ scaleX: -1 }] },
 });
