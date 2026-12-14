@@ -26,7 +26,9 @@ import {
   DonutChart,
   MAX_CENTRE_FONT_SCALE,
   cappedCentreFontScale,
+  donutCentreSizeScale,
   effectiveDonutMaxSlices,
+  effectiveDonutThickness,
 } from '../DonutChart';
 import { TimeSeriesChart } from '../TimeSeriesChart';
 
@@ -72,9 +74,10 @@ const flatStyle = (s: unknown) =>
   s == null ? {} : (StyleSheet.flatten(s as never) as Record<string, unknown>);
 
 /**
- * The chart reads its font scale from `useWindowDimensions`, whose initial
- * value is `Dimensions.get('window')` — the mock sibling suites (States,
- * ManagementGate) drive it with.
+ * The chart reads its font scale from the shared store (`useChartFontScale`
+ * in RankedBars), whose snapshot seeds from `Dimensions.get('window')` —
+ * the mock sibling suites (States, ManagementGate) drive it with. The store
+ * re-reads on its first subscriber, so each fresh mount picks the mock up.
  */
 function mockWindowFontScale(fontScale: number) {
   return jest
@@ -182,11 +185,13 @@ describe('DonutChart structure', () => {
 
   it('draws the track in the chart baseline ink, not the gridline ink', async () => {
     // The sibling time-series chart is the processed-colour oracle: rendered
-    // under the same theme, its last rule is the baseline ink and every
-    // earlier rule is the gridline ink, so the comparison holds whatever
-    // form react-native-svg stores a processed stroke in. The baseline is
-    // the ink pinned at the 3:1 non-text floor (`tokens.test.ts`); the
-    // gridline deliberately stays below it.
+    // under the same theme, its bottom-most horizontal rule is the baseline
+    // ink and the rules above it are the gridline ink (identified by
+    // geometry, not draw order — the baseline now draws first, under the
+    // area fill), so the comparison holds whatever form react-native-svg
+    // stores a processed stroke in. The baseline is the ink pinned at the
+    // 3:1 non-text floor (`tokens.test.ts`); the gridline deliberately
+    // stays below it.
     const day = 24 * 60 * 60 * 1000;
     const start = Date.UTC(2026, 0, 5);
     const result = await renderScreen(
@@ -210,8 +215,13 @@ describe('DonutChart structure', () => {
 
     const lines = svgHosts(result, 'RNSVGLine');
     expect(lines.length).toBeGreaterThan(1);
-    const gridlineStroke = lines[0]?.props.stroke;
-    const baselineStroke = lines[lines.length - 1]?.props.stroke;
+    const horizontal = lines.filter((l) => l.props.y1 === l.props.y2);
+    const baselineLine = horizontal.reduce((lowest, line) =>
+      Number(line.props.y1) > Number(lowest.props.y1) ? line : lowest
+    );
+    const baselineStroke = baselineLine?.props.stroke;
+    const gridlineStroke = horizontal.find((l) => l !== baselineLine)?.props.stroke;
+    expect(gridlineStroke).toBeTruthy();
 
     // The track is the donut's ring: the only circle stroked at the default
     // 22pt thickness (the sibling chart's scrub handle is a filled 5pt dot).
@@ -392,6 +402,87 @@ describe('DonutChart centre Dynamic Type (a11y-platform#3)', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('DonutChart ring and centre scale with size', () => {
+  function centreHost(result: RenderResult, text: string) {
+    const host = allHosts(result).find(
+      (node) => node.children.length === 1 && node.children[0] === text && node.props.style != null
+    );
+    if (!host) throw new Error(`No centre text host for "${text}"`);
+    return host;
+  }
+
+  function centreFontSize(result: RenderResult, text = '$15.00') {
+    const host = centreHost(result, text);
+    const flat = StyleSheet.flatten(host.props.style as never) as { fontSize?: number };
+    return flat.fontSize;
+  }
+
+  const twoSlices = () => [item('a/model', 'A model', 10), item('b/model', 'B model', 5)];
+
+  it('derives thickness as clamp(size * 0.13, 18, 34) and centre scale as clamp(size/168, 1, 1.3)', () => {
+    // 168pt is the phone size the fixed 22pt ring was tuned for.
+    expect(effectiveDonutThickness(168)).toBe(22);
+    // 248pt (tablet/web) keeps ~13% weight instead of thinning to 22pt.
+    expect(effectiveDonutThickness(248)).toBe(32);
+    expect(effectiveDonutThickness(100)).toBe(18);
+    expect(effectiveDonutThickness(400)).toBe(34);
+    expect(effectiveDonutThickness(Number.NaN)).toBe(22);
+    // A caller-supplied thickness always wins verbatim.
+    expect(effectiveDonutThickness(248, 10)).toBe(10);
+    expect(effectiveDonutThickness(248, Number.NaN)).toBe(32);
+
+    expect(donutCentreSizeScale(168)).toBe(1);
+    expect(donutCentreSizeScale(248)).toBe(MAX_CENTRE_FONT_SCALE);
+    // Smaller donuts never shrink the centre below its token size.
+    expect(donutCentreSizeScale(100)).toBe(1);
+    expect(donutCentreSizeScale(Number.NaN)).toBe(1);
+    expect(donutCentreSizeScale(0)).toBe(1);
+  });
+
+  it('draws a 32pt ring and a grown centre at 248pt with no thickness passed', async () => {
+    const spy = mockWindowFontScale(1);
+    try {
+      const result = await renderScreen(
+        <DonutChart items={twoSlices()} formatValue={money} size={248} />
+      );
+      const track = svgHosts(result, 'RNSVGCircle').find((c) => c.props.strokeWidth === 32);
+      expect(track).toBeTruthy();
+      expect(centreFontSize(result)).toBe(TypeScale.title2.fontSize * MAX_CENTRE_FONT_SCALE);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps the 22pt phone ring and plain centre size at the default 168pt', async () => {
+    const spy = mockWindowFontScale(1);
+    try {
+      const result = await renderScreen(<DonutChart items={twoSlices()} formatValue={money} />);
+      const track = svgHosts(result, 'RNSVGCircle').find((c) => c.props.strokeWidth === 22);
+      expect(track).toBeTruthy();
+      expect(centreFontSize(result)).toBe(TypeScale.title2.fontSize);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('honours an explicit thickness at a large size instead of deriving one', async () => {
+    const result = await renderScreen(
+      <DonutChart items={twoSlices()} formatValue={money} size={248} thickness={20} />
+    );
+    const track = svgHosts(result, 'RNSVGCircle').find((c) => c.props.strokeWidth === 20);
+    expect(track).toBeTruthy();
+    expect(svgHosts(result, 'RNSVGCircle').some((c) => c.props.strokeWidth === 32)).toBe(false);
+  });
+
+  it('scales a single-slice ring with size too', async () => {
+    const result = await renderScreen(
+      <DonutChart items={[item('a/model', 'A model', 10)]} formatValue={money} size={248} />
+    );
+    const ring = svgHosts(result, 'RNSVGCircle').find((c) => c.props.strokeWidth === 32);
+    expect(ring).toBeTruthy();
   });
 });
 
@@ -632,6 +723,76 @@ describe('DonutChart legend', () => {
     }
   });
 
+  it("renders 'unknown' neutral — other colour and tertiary tone, no palette slot — keeping its label, slice and inertness", async () => {
+    // `unknown` is the producers' missing-data sentinel (rows.ts labels it
+    // "Model not reported"). Colour/legend tone treat it neutrally like
+    // RankedBars, but it is NOT folded: it keeps its own slice and label,
+    // counts in the spoken category headline, consumes no palette slot
+    // (`z/model`, alphabetically after it, keeps slot 1), and stays inert.
+    const onPressItem = jest.fn();
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 40),
+          item('unknown', 'Model not reported', 30),
+          item('z/model', 'Z model', 20),
+          item('c/model', 'C model', 10),
+        ]}
+        formatValue={money}
+        legend
+        maxSlices={3}
+        onPressItem={onPressItem}
+      />
+    );
+
+    // Four arcs: the two models, `unknown` on its own, and the folded rest
+    // (c/model past the cap of 3). Slice paths start "M <x>"; legend
+    // row chevrons are a different shape.
+    const slicePaths = svgHosts(result, 'RNSVGPath').filter((p) =>
+      String(p.props.d).startsWith('M ')
+    );
+    expect(slicePaths).toHaveLength(4);
+    // `unknown` carries the neutral other colour — the same fill as the
+    // folded slice — not a categorical slot.
+    expect(slicePaths[1]?.props.fill).toEqual(slicePaths[3]?.props.fill);
+    expect(slicePaths[1]?.props.fill).not.toEqual(slicePaths[0]?.props.fill);
+    expect(slicePaths[1]?.props.fill).not.toEqual(slicePaths[2]?.props.fill);
+
+    // No palette slot consumed: against a reference render without the
+    // sentinel, z/model (sorted after `unknown`) keeps the very hue it
+    // holds there.
+    const reference = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 40), item('z/model', 'Z model', 20)]}
+        formatValue={money}
+      />
+    );
+    const referencePaths = svgHosts(reference, 'RNSVGPath').filter((p) =>
+      String(p.props.d).startsWith('M ')
+    );
+    expect(slicePaths[2]?.props.fill).toEqual(referencePaths[1]?.props.fill);
+    expect(slicePaths[0]?.props.fill).toEqual(referencePaths[0]?.props.fill);
+
+    // Label unchanged, tertiary legend tone like the folded row's.
+    expect(result.getByText('Model not reported')).toBeTruthy();
+    const textColor = (text: string): unknown => {
+      const style = result.getByText(text).props.style as unknown[];
+      const first = (Array.isArray(style) ? style[0] : style) as { color?: unknown } | undefined;
+      return first?.color;
+    };
+    expect(textColor('Model not reported')).not.toBe(textColor('A model'));
+
+    // Still its own slice in the spoken headline (3 categories = a, unknown,
+    // z) with the fold named separately — neutral rendering never folds it.
+    const spoken = result.getByLabelText(/Spend by 3 categories plus Other \(1 more\)/).props
+      .accessibilityLabel as string;
+    expect(spoken).toContain('Model not reported');
+
+    // Inert: only the two model-id rows are buttons.
+    expect(result.getAllByRole('button')).toHaveLength(2);
+    expect(result.queryByRole('button', { name: /not reported/ })).toBeNull();
+  });
+
   it('renders no legend rows unless asked', async () => {
     const result = await renderScreen(
       <DonutChart
@@ -654,10 +815,56 @@ describe('DonutChart fold naming, palette bound, spoken total and alignment', ()
     // is what signals the different aggregation.
     const result = await renderScreen(<DonutChart items={twelve()} formatValue={money} legend />);
     expect(result.getByText('Other · 6 more')).toBeTruthy();
-    const spoken = result.getByLabelText(/Spend by 7 categories/).props
+    // The folded Other is an aggregate, not a seventh category: the headline
+    // counts only the six named models and names the fold (and its six
+    // entities) separately — "7 categories" was neither count.
+    const spoken = result.getByLabelText(/Spend by 6 categories plus Other \(6 more\)/).props
       .accessibilityLabel as string;
+    expect(spoken).not.toContain('7 categories');
     expect(spoken).toContain('Other · 6 more');
     expect(spoken).toContain('$210.00');
+  });
+
+  it('speaks the singular + fold headline without counting Other as a category', async () => {
+    const result = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+        formatValue={money}
+        maxSlices={1}
+      />
+    );
+    const spoken = result.getByLabelText(/Spend by 1 category plus Other \(1 more\)/).props
+      .accessibilityLabel as string;
+    expect(spoken).toContain('A model');
+    expect(spoken).toContain('Other · 1 more');
+  });
+
+  it('speaks an all-folded ring as Other alone, never "0 categories"', async () => {
+    const result = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+        formatValue={money}
+        maxSlices={-2}
+      />
+    );
+    const spoken = result.getByLabelText(/Spend by Other \(2 more\)/).props
+      .accessibilityLabel as string;
+    expect(spoken).not.toContain('0 categories');
+    expect(spoken).toContain('Other · 2 more');
+  });
+
+  it('speaks a producer-folded tail as Other with its entity count, not a category', async () => {
+    // A caller feeding `buildRanked(..., {collapseRest: true})` items: the
+    // producer's `__other__` row ("4 more") is a fold here too, so the
+    // headline must not count it as a seventh category either.
+    const items = [
+      ...Array.from({ length: 6 }, (_, i) => item(`m${i + 1}/model`, `Model ${i + 1}`, 10)),
+      item('__other__', '4 more', 40),
+    ];
+    const result = await renderScreen(<DonutChart items={items} formatValue={money} />);
+    const spoken = result.getByLabelText(/Spend by 6 categories plus Other \(4 more\)/).props
+      .accessibilityLabel as string;
+    expect(spoken).toContain('Other · 4 more');
   });
 
   it('sanitises maxSlices and bounds it by the palette, never cycling hues', () => {
@@ -930,7 +1137,7 @@ describe('DonutChart fold naming, palette bound, spoken total and alignment', ()
       expect(legendValue()?.props.numberOfLines).toBe(2);
       expect(flatStyle(legendValue()?.props.style).minWidth).toBeUndefined();
 
-      // Same props, no parent re-render: only the `useWindowDimensions`
+      // Same props, no parent re-render: only the shared font-scale
       // subscription inside the memoised chart can pick this up.
       await act(async () => {
         setWindowFontScale(2);

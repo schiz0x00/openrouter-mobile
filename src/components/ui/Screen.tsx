@@ -169,6 +169,19 @@ interface ScreenBaseProps {
    * enabled, instead of both offering a refresh that will be refused.
    */
   refreshDisabled?: boolean;
+  /**
+   * The same wait as an epoch-ms deadline (the `retryAfterUntil` stamped on
+   * the error behind the wait), for callers whose disabled state must retire
+   * itself. A bare boolean computed at a parent's render time stays `true`
+   * until something else re-renders that parent — possibly long past the
+   * deadline — so a caller passing only `refreshDisabled` owns re-rendering
+   * at expiry. Passing the deadline instead lets `Screen` hold the one wake
+   * it needs (a single timeout straight to the deadline, then the controls
+   * re-enable) with no polling and no parent re-render. The two compose:
+   * either one disables. Only meaningful alongside `onRefresh` — without a
+   * handler there is no control to disable.
+   */
+  refreshDisabledUntil?: number;
   contentStyle?: StyleProp<ViewStyle>;
   testID?: string;
 }
@@ -275,12 +288,47 @@ function ScreenBody({
   onRefresh,
   refreshing = false,
   refreshDisabled = false,
+  refreshDisabledUntil,
   refreshTitle,
   contentStyle,
   testID,
 }: ScreenProps) {
   const theme = useTheme();
   const insets = useScreenInsets();
+
+  // The expiry tick behind `refreshDisabledUntil` (see the prop's doc): the
+  // deadline must be able to retire its own disabled state, because the
+  // parent that handed it down may not re-render at expiry — the boolean a
+  // parent computed from the same error would otherwise stay in force until
+  // an unrelated render. One self-rescheduling timeout straight to the
+  // deadline (the ErrorState countdown's shape, minus its per-second
+  // labelling): zero wakeups while the wait runs, one wake when it ends,
+  // and a deadline pushed out by a fresh 429 simply reschedules. `now` is
+  // mount-seeded state rather than a `Date.now()` read in render, which
+  // would make every re-render a fresh clock read.
+  const [refreshWaitNow, setRefreshWaitNow] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    if (refreshDisabledUntil === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const remaining = refreshDisabledUntil - Date.now();
+      if (remaining <= 0) {
+        setRefreshWaitNow(Date.now());
+        return;
+      }
+      // `setTimeout` overflows past ~24.8 days; cap the sleep and let the
+      // next wake recompute — a server-named wait never legitimately runs
+      // that long, but the cap costs nothing.
+      timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [refreshDisabledUntil]);
+  const refreshDeadlineDisabled =
+    refreshDisabledUntil !== undefined && refreshDisabledUntil > refreshWaitNow;
+  const refreshControlsDisabled = refreshDisabled || refreshDeadlineDisabled;
 
   // `chart.plane`, not `colors.background`: §6.4 names the plane a chart sits
   // on as its own role. The two are the same value in both themes today, so
@@ -312,14 +360,14 @@ function ScreenBody({
       <Pressable
         testID="screen-web-refresh"
         onPress={onRefresh}
-        disabled={refreshing || refreshDisabled}
+        disabled={refreshing || refreshControlsDisabled}
         accessibilityRole="button"
         accessibilityLabel={
           refreshing
             ? `Refreshing${refreshTitle ? `, ${refreshTitle}` : ''}`
             : `Refresh${refreshTitle ? `, ${refreshTitle}` : ''}`
         }
-        accessibilityState={{ disabled: refreshing || refreshDisabled, busy: refreshing }}
+        accessibilityState={{ disabled: refreshing || refreshControlsDisabled, busy: refreshing }}
         style={({
           pressed,
           hovered,
@@ -340,17 +388,19 @@ function ScreenBody({
             // inside its Retry-After wait never washes as if it invited a
             // pull it would refuse.
             backgroundColor:
-              (pressed || hovered) && !refreshing && !refreshDisabled
+              (pressed || hovered) && !refreshing && !refreshControlsDisabled
                 ? theme.colors.surfacePressed
                 : theme.colors.surfaceElevated,
             borderWidth: theme.hairline,
             borderColor:
-              hovered && !refreshing && !refreshDisabled
+              hovered && !refreshing && !refreshControlsDisabled
                 ? theme.colors.borderStrong
                 : theme.colors.border,
           },
-          pressed && !refreshing && !refreshDisabled ? { opacity: theme.press.opacity } : null,
-          focused && !refreshing && !refreshDisabled
+          pressed && !refreshing && !refreshControlsDisabled
+            ? { opacity: theme.press.opacity }
+            : null,
+          focused && !refreshing && !refreshControlsDisabled
             ? {
                 outlineColor: theme.colors.accent,
                 outlineWidth: 2,
@@ -359,7 +409,10 @@ function ScreenBody({
             : null,
         ]}
       >
-        <Text variant="captionStrong" tone={refreshing || refreshDisabled ? 'disabled' : 'accent'}>
+        <Text
+          variant="captionStrong"
+          tone={refreshing || refreshControlsDisabled ? 'disabled' : 'accent'}
+        >
           {refreshing ? 'Refreshing…' : 'Refresh'}
         </Text>
       </Pressable>
@@ -466,7 +519,7 @@ function ScreenBody({
             <RefreshControl
               refreshing={refreshing}
               onRefresh={onRefresh}
-              enabled={!refreshDisabled}
+              enabled={!refreshControlsDisabled}
               // `textTertiary`, never the accent — §6.9 says so explicitly: a
               // brand-bright spinner on a refresh the user already triggered
               // reads as an error state.

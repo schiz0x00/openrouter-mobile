@@ -13,6 +13,7 @@ import {
   DIMENSIONS,
   findBucketColumn,
   firstReported,
+  isNotReportedLabel,
   parseBucket,
   readDimensionLabel,
   readIdentifierString,
@@ -115,7 +116,17 @@ export interface RankedItem {
   hasShare: boolean;
   /** Supporting metrics, when the query returned them. */
   requestCount: number;
+  /**
+   * Prompt + completion tokens, when *both* halves were reported for this
+   * item (mirroring `summarizeRows`' `hasTokens` rule): half a measurement
+   * must not be presented as a total, so a prompt-only (or completion-only)
+   * item carries `tokens: 0` with `hasTokens: false` — unavailable, in the
+   * same way `hasShare: false` makes `share: 0` read as "undefined", never
+   * as a measured zero. `undefined` on hand-built legacy items means
+   * "assumed reported"; items built by {@link buildRanked} always carry it.
+   */
   tokens: number;
+  hasTokens?: boolean;
 }
 
 /**
@@ -128,7 +139,10 @@ export interface RankedItem {
  *
  * `weightColumn` opts into a request-weighted mean for rate metrics. Weighting
  * happens *per bucket, before* the bucket sum, because a sum of two averages
- * is not an average.
+ * is not an average — and the plotted point for a rate bucket is that same
+ * per-bucket weighted average (or the mean of the bucket's reported values
+ * when no positive weight exists), never the sum `fillTimeBuckets` produces
+ * for additive metrics.
  */
 export function buildTimeSeries(
   rows: readonly AnalyticsRow[],
@@ -209,13 +223,61 @@ export function buildTimeSeries(
     }
   }
 
+  // Per-bucket rate accumulation, shared by the plotted points below and the
+  // weighted mean further down. `fillTimeBuckets` *sums* a bucket's rows,
+  // which is right for additive metrics and wrong for a rate: two rows
+  // (100 ms × 10 requests) + (300 ms × 30) in one bucket summed to a plotted
+  // 400 ms point while the weighted headline on the same screen correctly
+  // said 250 ms — chart peak, scrub readout and shape all disagreed with the
+  // headline by construction. So a rate point is derived here instead:
+  // the request-weighted average when the bucket has positive total weight,
+  // else the plain mean of the bucket's eligible reported values.
+  //
+  // Eligibility mirrors the weighted mean exactly: unreported rows never
+  // enter either accumulator, and a negative weight (a corrupt accounting
+  // correction, not an observation count) is skipped — admitting it let a
+  // (200 ms × −5) row cancel a (100 ms × 10) one into a confident "0 ms", and
+  // left it adding its raw value into the plotted point. A bucket whose only
+  // reported rows carry negative weights has no eligible value at all: its
+  // point stays `null` (reported, but unplottable) rather than plotting the
+  // corrupt row. A reported `0` still counts in both accumulators.
+  const weightedByBucket = new Map<number, { v: number; w: number }>();
+  const meanByBucket = new Map<number, { sum: number; count: number }>();
+  if (isRate || options.weightColumn !== undefined) {
+    for (const row of collected) {
+      if (!row.reported) continue;
+      if (options.weightColumn !== undefined && row.weight < 0) continue;
+      const t = bucketKey(range.start, range.granularity, row.bucketStart);
+      const acc = weightedByBucket.get(t);
+      if (acc) {
+        acc.v += row.value * row.weight;
+        acc.w += row.weight;
+      } else {
+        weightedByBucket.set(t, { v: row.value * row.weight, w: row.weight });
+      }
+      const meanAcc = meanByBucket.get(t);
+      if (meanAcc) {
+        meanAcc.sum += row.value;
+        meanAcc.count += 1;
+      } else {
+        meanByBucket.set(t, { sum: row.value, count: 1 });
+      }
+    }
+  }
+
   const points: SeriesPoint[] = filled.map((b) => {
     const t = b.bucketStart.getTime();
     const reported = reportedBuckets.has(t);
     // Rate metric, nothing measured: `null`, with the timestamp retained so
     // the axis keeps its true spacing and the chart can break its path at the
-    // gap. Additive metrics keep the zero-fill — a quiet day really spent 0.
-    return { t, v: isRate && !reported ? null : b.value, reported };
+    // gap. Additive metrics keep the zero-fill — a quiet day really spent 0
+    // (and the additive bucket value is the sum, as before).
+    if (!isRate) return { t, v: b.value, reported };
+    if (!reported) return { t, v: null, reported };
+    const acc = weightedByBucket.get(t);
+    if (acc && acc.w > 0) return { t, v: acc.v / acc.w, reported };
+    const meanAcc = meanByBucket.get(t);
+    return { t, v: meanAcc ? meanAcc.sum / meanAcc.count : null, reported };
   });
 
   // A trailing partial bucket renders as a bar for a period that has not fully
@@ -257,43 +319,19 @@ export function buildTimeSeries(
   const hasNonZero = usable.some((p) => p.v !== null && Number.isFinite(p.v) && p.v !== 0);
   const mean = usableNumeric.length ? total / usableNumeric.length : 0;
 
-  // Weights are accumulated per bucket *before* the trim, then read back off
-  // the surviving points, so a trailing partial bucket contributes neither its
-  // value nor its weight.
-  //
-  // Keyed by `bucketKey` — the same anchoring `fillTimeBuckets` used to place
-  // the value — rather than by the row's raw timestamp. `date__day` carries a
-  // full ISO instant, so a row at `T06:30:00Z` and the plot bucket it lands in
-  // at `T00:00:00Z` are the same bucket with different keys: the row's latency
-  // reached the chart and its request count reached neither the numerator nor
-  // the denominator here, and the weighted mean came out as the average of
-  // whichever rows happened to be grid-aligned. Plausible, and wrong.
+  // The weighted mean reads back off the per-bucket accumulator built above
+  // (keyed by `bucketKey`, the same anchoring `fillTimeBuckets` used, so a
+  // row at `T06:30:00Z` lands in the `T00:00:00Z` plot bucket it belongs to),
+  // restricted to the surviving points — a trailing partial bucket
+  // contributes neither its value nor its weight. Its `trimmedBucketValue`
+  // likewise comes from the rate-corrected point, so a multi-row trimmed
+  // bucket reports its weighted average, not the sum of its rows.
   let weightedTotal = 0;
   let weightSum = 0;
   let trimmedWeight = 0;
   if (options.weightColumn) {
-    const byBucket = new Map<number, { v: number; w: number }>();
-    for (const row of collected) {
-      // Skip unreported rows: their weight must not dilute the weighted mean
-      // toward zero. A reported 0 still counts (reported=true).
-      if (!row.reported) continue;
-      // A negative weight is a corrupt accounting correction, not an
-      // observation count: admitting it lets a (200 ms × −5) bucket cancel a
-      // (100 ms × 10) one into a confident "0 ms" mean, or shrink the
-      // denominator toward zero. Skip it for the mean only — the value still
-      // plots and sums above. No positive weight left → `null` below.
-      if (row.weight < 0) continue;
-      const t = bucketKey(range.start, range.granularity, row.bucketStart);
-      const existing = byBucket.get(t);
-      if (existing) {
-        existing.v += row.value * row.weight;
-        existing.w += row.weight;
-      } else {
-        byBucket.set(t, { v: row.value * row.weight, w: row.weight });
-      }
-    }
     for (const p of usable) {
-      const acc = byBucket.get(p.t);
+      const acc = weightedByBucket.get(p.t);
       if (acc) {
         weightedTotal += acc.v;
         weightSum += acc.w;
@@ -301,9 +339,9 @@ export function buildTimeSeries(
     }
     // The trimmed bucket's weight comes off the same per-bucket accumulator,
     // so it inherits the weighted mean's rules exactly: unreported rows and
-    // negative weights never entered `byBucket`, and a reported zero counts.
+    // negative weights never entered it, and a reported zero counts.
     if (trimmedBucketT !== null) {
-      trimmedWeight = byBucket.get(trimmedBucketT)?.w ?? 0;
+      trimmedWeight = weightedByBucket.get(trimmedBucketT)?.w ?? 0;
     }
   }
   const weightedMean = weightSum > 0 ? weightedTotal / weightSum : null;
@@ -367,15 +405,39 @@ export function collapseRanked(
 ): RankedItem[] {
   const cap = sanitizeLimit(limit);
   if (cap === undefined) return [...items];
-  const head = items.slice(0, cap);
+  const headItems = items.slice(0, cap);
   const tail = items.slice(cap);
-  if (!collapseRest || tail.length === 0) return [...head];
+  if (!collapseRest || tail.length === 0) return [...headItems];
+
+  // A real group literally named `__other__` collides with the folded-tail
+  // sentinel appended below: two items would share one React key, and the
+  // real group would be treated as the aggregate (mirrors
+  // `repairOtherCollision` in `summarizeActivity`). Rename only that group,
+  // and only when a tail will actually fold in this list — its label is
+  // unchanged. `assigned` also keeps a real `__other__#name` group from
+  // being collided with, and a second real `__other__` (hand-built input)
+  // from re-taking the first renamed key.
+  const assignedKeys = new Set(headItems.map((item) => item.key));
+  const head = headItems.map((item) => {
+    if (item.key !== '__other__') return item;
+    let renamed = '__other__#name';
+    while (assignedKeys.has(renamed)) renamed += '#name';
+    assignedKeys.delete('__other__');
+    assignedKeys.add(renamed);
+    return { ...item, key: renamed };
+  });
 
   const grandTotal = items.reduce((sum, item) => sum + Math.max(0, item.value), 0);
   const hasShare = grandTotal > 0;
   const restValue = tail.reduce((s, item) => s + item.value, 0);
   const restRequests = tail.reduce((s, item) => s + item.requestCount, 0);
-  const restTokens = tail.reduce((s, item) => s + item.tokens, 0);
+  // The folded token figure is only a total when every folded item's token
+  // figure is one. A legacy item with no `hasTokens` flag is assumed
+  // reported (the `SeriesPoint.reported` convention); a flagged-half item
+  // makes the fold unavailable (`0` + `hasTokens: false`), never a partial
+  // sum presented as the tail's total.
+  const restHasTokens = tail.every((item) => item.hasTokens ?? true);
+  const restTokens = restHasTokens ? tail.reduce((s, item) => s + item.tokens, 0) : 0;
   return [
     ...head,
     {
@@ -386,32 +448,75 @@ export function collapseRanked(
       hasShare: restValue > 0 ? hasShare : false,
       requestCount: restRequests,
       tokens: restTokens,
+      hasTokens: restHasTokens,
     },
   ];
 }
 
-/** Invisibles a raw-key label can hide behind: ZWSP/ZWNJ/ZWJ, WORD JOINER, VS16. */
-const API_KEY_LABEL_INVISIBLE_RE = /[\u200B-\u200D\u2060\uFE0F]/gu;
+/**
+ * Everything a raw-key label can hide behind, stripped from a *comparison
+ * copy* (never from a label that is passed through): the full identifier
+ * invisible set — C0/C1 controls, U+00AD, U+034F, U+061C, the
+ * U+115F/U+1160/U+3164/U+FFA0 fillers, U+17B4–U+17B5, U+180E,
+ * ZWSP–ZWNJ–ZWJ and the bidi / invisible operators
+ * (U+200E–U+200F, U+202A–U+202E, U+2060–U+2069 incl. U+2065),
+ * combining enclosing marks, *all* variation selectors (U+FE00–U+FE0F,
+ * not just U+FE0F), U+FEFF, the interlinear anchors (U+FFF9–U+FFFB) and
+ * the Unicode tags — plus every whitespace character (`\s`, which includes
+ * U+00A0 NO-BREAK SPACE and U+202F NARROW NO-BREAK SPACE, also spelled out
+ * in the class below) and the grouping separators `-`, `_` and `.`.
+ * Stripping only U+200B–U+200D/U+2060/U+FE0F,
+ * as this mask once did, let a decorated hash through raw: interleaved
+ * U+FE0B, U+034F or U+2065, grouped with spaces or hyphens, in upper case
+ * against a lower-case key, or sitting in the label column of a numeric-id
+ * key — none of those compare equal to the key, so an equality-gated mask
+ * returned the label verbatim and the full hash rendered (and was spoken)
+ * under a caption promising raw ids are masked. This comparison copy is the
+ * defence that does not depend on the `rows.ts` strip sets having removed
+ * every one of these code points from the label itself.
+ */
+const API_KEY_LABEL_STRIP_RE =
+  /[\s\u00A0\u202F\-_.\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
+
+function cleanedApiKeyText(value: string): string {
+  return value.replace(API_KEY_LABEL_STRIP_RE, '');
+}
+
+/**
+ * True when a label is nothing but a raw key in disguise: after cleaning, it
+ * is a 64-hex hash (any case, grouped or interleaved — regardless of what
+ * the key itself is) or it equals the cleaned key (case-insensitively, so an
+ * upper-case hash still matches a lower-case key). Shared by the mask and by
+ * `buildRanked`'s label repair, where a decorated raw id must count as the
+ * fallback label it is, not as a real name.
+ */
+function isRawApiKeyLabel(key: string, label: string): boolean {
+  const cleanLabel = cleanedApiKeyText(label);
+  if (/^[a-f0-9]{64}$/i.test(cleanLabel)) return true;
+  return cleanLabel.toLowerCase() === cleanedApiKeyText(key).toLowerCase();
+}
 
 /**
  * Masks an apiKey label that *is* the raw key, centrally in `buildRanked` so
  * every consumer (bars today, any future donut key wiring) is safe by
- * construction. With no label column `readDimensionLabel` falls back to the
- * raw id itself, so `label === key` (after stripping the invisibles above —
- * a hash interleaved with ZWJ/VS16 must still compare equal and still mask)
- * is the fallback signal. A 64-hex hash keeps its last four characters; a
- * numeric/short id emits a plain mask, because a last-4 suffix on a short id
- * exposes nearly all of it. Server-supplied names (`api_key_id_label`) never
- * equal the key, so they pass through untouched.
+ * construction. The mask is unconditional, not equality-gated: a cleaned
+ * label that is a 64-hex hash masks to its last four characters whatever the
+ * key is (the hash can arrive via the `api_key_id_label` column on a
+ * numeric-id key, upper-cased, grouped or interleaved with invisibles);
+ * otherwise a cleaned label equal to the cleaned key masks plainly, because
+ * a last-4 suffix on a short/numeric id exposes nearly all of it.
+ * Server-supplied names that are neither a hash nor the key pass through
+ * untouched.
  */
 function maskApiKeyLabel(key: string, label: string): string {
-  const cleanLabel = label.replace(API_KEY_LABEL_INVISIBLE_RE, '');
-  const cleanKey = key.replace(API_KEY_LABEL_INVISIBLE_RE, '');
-  if (cleanLabel !== cleanKey) return label;
+  const cleanLabel = cleanedApiKeyText(label);
   if (/^[a-f0-9]{64}$/i.test(cleanLabel)) {
     return `Key ••••${cleanLabel.slice(-4)}`;
   }
-  return 'Key ••••';
+  if (cleanLabel.toLowerCase() === cleanedApiKeyText(key).toLowerCase()) {
+    return 'Key ••••';
+  }
+  return label;
 }
 
 /**
@@ -448,7 +553,14 @@ export function buildRanked(
 
   const totals = new Map<
     string,
-    { label: string; value: number; requestCount: number; tokens: number }
+    {
+      label: string;
+      value: number;
+      requestCount: number;
+      tokens: number;
+      promptReported: boolean;
+      completionReported: boolean;
+    }
   >();
 
   for (const row of rows) {
@@ -460,26 +572,60 @@ export function buildRanked(
     const requestCount = firstReported(row, 'request_count', 'requests');
     // Both the API's `tokens_*` names and the ones `adaptRows` normalises to,
     // so the token total is right whether or not the caller adapted first.
-    // `firstReported`, not `||`: a reported `tokens_prompt: 0` is a
-    // measurement and must win over a stale `prompt_tokens`, exactly as
-    // `summarizeRows` already treats it.
-    const tokens =
-      firstReported(row, 'tokens_prompt', 'prompt_tokens') +
-      firstReported(row, 'tokens_completion', 'completion_tokens');
+    // Presence is read with `readNumber` (`null`, not `0`, for absent) and a
+    // `??` chain, not `||`: a reported `tokens_prompt: 0` is a measurement
+    // and must win over a stale `prompt_tokens`, exactly as `summarizeRows`
+    // already treats it — and presence is what decides, per item, whether
+    // the summed halves may be presented as a token total at all. A
+    // prompt-only item (the query asked only for `tokens_prompt`) summed to
+    // a prompt-only figure dressed as a total: its ranked detail understated
+    // tokens by the entire completion share, and a zero-spend section could
+    // rank "by tokens" on half a measurement. Mirroring `summarizeRows`'
+    // `hasTokens` and `adaptRows`' both-halves rule, each item tracks whether
+    // *any* of its rows reported each half; the exposed `tokens` is the sum
+    // only when both halves were reported for that item, otherwise `0` with
+    // `hasTokens: false`.
+    const promptTokens = readNumber(row, 'tokens_prompt') ?? readNumber(row, 'prompt_tokens');
+    const completionTokens =
+      readNumber(row, 'tokens_completion') ?? readNumber(row, 'completion_tokens');
+    const tokens = (promptTokens ?? 0) + (completionTokens ?? 0);
     if (existing) {
       // Repair a fallback label: if the first row for this key carried no
-      // label column ('Unknown') or only the raw id, a later sibling row that
-      // names the entity upgrades it. A real first label still wins, and a
-      // later raw id never downgrades it.
-      const isFallback = existing.label === 'Unknown' || existing.label === key;
-      if (isFallback && label !== 'Unknown' && label !== existing.label) {
+      // label column (the per-dimension "not reported" sentinel from
+      // `rows.ts` — `'Unknown'` kept for legacy/hand-built labels) or only
+      // the raw id, a later sibling row that names the entity upgrades it.
+      // A real first label still wins, and a later raw id never downgrades
+      // it. For apiKey, a decorated raw hash (the `api_key_id_label` column
+      // carrying the hash itself, however disguised) is a fallback label
+      // too — it must not block a sibling's real name from repairing it,
+      // even though the mask would catch it.
+      const isFallback =
+        isNotReportedLabel(existing.label) ||
+        existing.label === 'Unknown' ||
+        existing.label === key ||
+        (dimension === DIMENSIONS.apiKey && isRawApiKeyLabel(key, existing.label));
+      if (
+        isFallback &&
+        !isNotReportedLabel(label) &&
+        label !== 'Unknown' &&
+        label !== existing.label
+      ) {
         existing.label = label;
       }
       existing.value += value;
       existing.requestCount += requestCount;
       existing.tokens += tokens;
+      existing.promptReported = existing.promptReported || promptTokens !== null;
+      existing.completionReported = existing.completionReported || completionTokens !== null;
     } else {
-      totals.set(key, { label, value, requestCount, tokens });
+      totals.set(key, {
+        label,
+        value,
+        requestCount,
+        tokens,
+        promptReported: promptTokens !== null,
+        completionReported: completionTokens !== null,
+      });
     }
   }
 
@@ -498,10 +644,18 @@ export function buildRanked(
   // previously the only thing deciding the order of an all-zero ranking, so
   // "Chatroom · 4 req" sat above a key with 26,389 requests on insertion
   // order alone while claiming to be ranked.
+  // The token figure the ranking may claim: the summed halves only when both
+  // were reported for the item, else 0 — the same value `full` exposes, so a
+  // "ranked by tokens" tie-break never orders half measurements as totals.
+  const reportableTokens = (item: {
+    tokens: number;
+    promptReported: boolean;
+    completionReported: boolean;
+  }): number => (item.promptReported && item.completionReported ? item.tokens : 0);
   const sorted = [...totals.entries()].sort((a, b) => {
     if (b[1].value !== a[1].value) return b[1].value - a[1].value;
-    const aTie = tieBreak === 'tokens' ? a[1].tokens : a[1].requestCount;
-    const bTie = tieBreak === 'tokens' ? b[1].tokens : b[1].requestCount;
+    const aTie = tieBreak === 'tokens' ? reportableTokens(a[1]) : a[1].requestCount;
+    const bTie = tieBreak === 'tokens' ? reportableTokens(b[1]) : b[1].requestCount;
     if (bTie !== aTie) return bTie - aTie;
     if (b[1].requestCount !== a[1].requestCount) return b[1].requestCount - a[1].requestCount;
     return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
@@ -517,7 +671,8 @@ export function buildRanked(
     share: v.value > 0 && grandTotal > 0 ? v.value / grandTotal : 0,
     hasShare: v.value < 0 ? false : hasShare,
     requestCount: v.requestCount,
-    tokens: v.tokens,
+    tokens: reportableTokens(v),
+    hasTokens: v.promptReported && v.completionReported,
   }));
 
   // One fold implementation, shared with callers who derive a capped ranking
@@ -586,16 +741,6 @@ export function boundedDelta(
   if (value === null) return { kind: 'none' };
   if (Math.abs(value) > 9.99) return { kind: 'fromBase', previous };
   return { kind: 'percent', value };
-}
-
-/** Nearest-rank percentile over a numeric sample. `p` is 0..1. */
-export function percentile(values: readonly number[], p: number): number | null {
-  const sorted = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
-  if (sorted.length === 0) return null;
-  if (sorted.length === 1) return sorted[0] ?? null;
-  const rank = Math.ceil(p * sorted.length) - 1;
-  const index = Math.min(Math.max(rank, 0), sorted.length - 1);
-  return sorted[index] ?? null;
 }
 
 /**
@@ -716,6 +861,69 @@ export function describeShape(series: Series): string {
   return 'Mixed';
 }
 
+/** The peak bucket plus whether the displayed peak is tied across buckets. */
+export interface PeakInfo {
+  point: SeriesPoint | null;
+  /** Buckets sharing the displayed peak (see {@link peakTieCount}). */
+  tieCount: number;
+  /** True when more than one measured bucket attains the displayed peak. */
+  isTied: boolean;
+}
+
+/**
+ * Single-pass core shared by {@link peakPoint}, {@link peakTieCount} and
+ * {@link peakInfo}. `peakInfo` used to call `peakPoint` and then
+ * `peakTieCount`, which called `peakPoint` again — three scans over the
+ * measured points (each rebuilding the `numericPoints` list) and the
+ * formatter re-invoked on the peak and on every bucket a second time besides.
+ * Usage now calls `peakInfo` once per series+formatter from a memo, so that
+ * triple scan was the remaining double-scan on every poll.
+ *
+ * One loop over `series.points` (skipping exactly the buckets
+ * `numericPoints` skips) tracks the raw maximum. With a formatter, the
+ * displayed peak key is only known once that maximum is found, so the loop
+ * also records, per formatted string, its first point and count — the raw
+ * maximum's own formatted string (computed once, when its bucket was
+ * visited) selects the entry afterwards. Each measured bucket is formatted
+ * exactly once; without a formatter, raw ties are counted in the same loop.
+ */
+function computePeakInfo(series: Series, formatValue?: (value: number) => string): PeakInfo {
+  let bestPoint: SeriesPoint | null = null;
+  let bestValue = 0;
+  let bestFormatted: string | null = null;
+  let rawTieCount = 0;
+  const displayed = formatValue ? new Map<string, { point: SeriesPoint; count: number }>() : null;
+
+  for (const point of series.points) {
+    const v = point.v;
+    if (v === null) continue;
+    if (series.isRate && point.reported === false) continue;
+    const formatted = formatValue ? formatValue(v) : null;
+    if (displayed && formatted !== null) {
+      const entry = displayed.get(formatted);
+      if (entry) entry.count += 1;
+      else displayed.set(formatted, { point, count: 1 });
+    }
+    if (bestPoint === null || v > bestValue) {
+      bestPoint = point;
+      bestValue = v;
+      bestFormatted = formatted;
+      // `NaN` never equals itself, so a NaN-led series ties with nothing —
+      // the raw-equality count the old three-function chain produced.
+      rawTieCount = Number.isNaN(v) ? 0 : 1;
+    } else if (v === bestValue) {
+      rawTieCount += 1;
+    }
+  }
+
+  if (bestPoint === null) return { point: null, tieCount: 0, isTied: false };
+  if (displayed && bestFormatted !== null) {
+    const entry = displayed.get(bestFormatted);
+    if (entry) return { point: entry.point, tieCount: entry.count, isTied: entry.count > 1 };
+  }
+  return { point: bestPoint, tieCount: rawTieCount, isTied: rawTieCount > 1 };
+}
+
 /**
  * Peak bucket, for a "busiest moment" caption. Judged over measured buckets
  * only, so an unmeasured rate bucket is never the peak.
@@ -732,16 +940,7 @@ export function peakPoint(
   series: Series,
   formatValue?: (value: number) => string
 ): SeriesPoint | null {
-  const measured = numericPoints(series);
-  if (measured.length === 0) return null;
-  let best = measured[0] as { point: SeriesPoint; v: number };
-  for (const n of measured) {
-    if (n.v > best.v) best = n;
-  }
-  if (!formatValue) return best.point;
-  const peakKey = formatValue(best.v);
-  const firstDisplayed = measured.find((n) => formatValue(n.v) === peakKey);
-  return firstDisplayed ? firstDisplayed.point : best.point;
+  return computePeakInfo(series, formatValue).point;
 }
 
 /**
@@ -752,30 +951,12 @@ export function peakPoint(
  * must not be captioned as "peak … on &lt;one date&gt;".
  */
 export function peakTieCount(series: Series, formatValue?: (value: number) => string): number {
-  const peak = peakPoint(series, formatValue);
-  if (!peak || peak.v === null) return 0;
-  const peakKey = formatValue ? formatValue(peak.v) : null;
-  let count = 0;
-  for (const n of numericPoints(series)) {
-    if (formatValue ? formatValue(n.v) === peakKey : n.v === peak.v) count += 1;
-  }
-  return count;
-}
-
-/** The peak bucket plus whether the displayed peak is tied across buckets. */
-export interface PeakInfo {
-  point: SeriesPoint | null;
-  /** Buckets sharing the displayed peak (see {@link peakTieCount}). */
-  tieCount: number;
-  /** True when more than one measured bucket attains the displayed peak. */
-  isTied: boolean;
+  return computePeakInfo(series, formatValue).tieCount;
 }
 
 /** {@link peakPoint} and {@link peakTieCount} in one pass over the peak. */
 export function peakInfo(series: Series, formatValue?: (value: number) => string): PeakInfo {
-  const point = peakPoint(series, formatValue);
-  const tieCount = point ? peakTieCount(series, formatValue) : 0;
-  return { point, tieCount, isTied: tieCount > 1 };
+  return computePeakInfo(series, formatValue);
 }
 
 /**

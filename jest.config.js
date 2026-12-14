@@ -1,6 +1,9 @@
 /** @type {import('jest').Config} */
 module.exports = {
   preset: 'jest-expo',
+  // Cap parallelism: the default (cores - 1 = 23 workers here) exhausted RAM+swap
+  // and got earlyoom killing unrelated processes. Override per run with -w if needed.
+  maxWorkers: '25%',
   setupFilesAfterEnv: ['<rootDir>/jest.setup.ts'],
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/src/$1',

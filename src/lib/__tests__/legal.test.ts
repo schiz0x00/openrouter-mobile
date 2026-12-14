@@ -1,5 +1,6 @@
 /**
- * The in-app privacy summary (`DATA_SUMMARY`) is shown in Settings when no
+ * The in-app privacy summary (`buildDataSummary(isEphemeralStorage())` in
+ * Settings; the native branch is `buildDataSummary(false)`) is shown when no
  * hosted privacy policy is configured, so every sentence in it has to be
  * true of the built app — including where lab logos come from. These tests
  * pin the logo disclosure so a future edit cannot quietly restore the old
@@ -15,7 +16,6 @@
 
 import {
   buildDataSummary,
-  DATA_SUMMARY,
   legalUrls,
   openRouterKeyUrl,
   PRIVACY_POLICY_URL,
@@ -37,7 +37,8 @@ declare function require(moduleId: string): unknown;
 const fs = require('fs') as { readFileSync: (path: string, encoding: string) => string };
 const nodePath = require('path') as { join: (...parts: string[]) => string };
 
-describe('DATA_SUMMARY', () => {
+describe('buildDataSummary (native branch)', () => {
+  const DATA_SUMMARY = buildDataSummary(false);
   it('names the logo hosts instead of claiming openrouter.ai is the only destination', () => {
     expect(DATA_SUMMARY).toContain('openrouter.ai');
     expect(DATA_SUMMARY).toContain('image-proxy');
@@ -51,14 +52,20 @@ describe('DATA_SUMMARY', () => {
     // Arbitrary validated public https icon URLs from OpenRouter's provider
     // list are retained and fetched through the same image-proxy, so a
     // gstatic-only disclosure would be inaccurate. The https-only bound and
-    // the client-side rejection of literal-IP/localhost/private targets are
-    // part of the disclosure, not a detail to drop.
+    // the syntactic client-side rejection of literal-IP/localhost/metadata-
+    // host targets (no DNS resolution) are part of the disclosure, not a
+    // detail to drop; the app must not claim private-network rejection.
     expect(DATA_SUMMARY).toContain(
       'public https lab/provider icon URLs from OpenRouter’s provider list'
     );
     expect(DATA_SUMMARY).toContain('through the same proxy');
-    expect(DATA_SUMMARY).toContain('literal-IP, localhost and private-network targets');
+    expect(DATA_SUMMARY).toContain('literal-IP, localhost and metadata-host targets');
     expect(DATA_SUMMARY).toContain('rejected by the app before fetching');
+    expect(DATA_SUMMARY).toContain('(syntactic checks only, no DNS resolution)');
+    expect(DATA_SUMMARY).toContain(
+      'whether the proxy refuses targets resolving to private addresses is OpenRouter server behaviour not verified by the app'
+    );
+    expect(DATA_SUMMARY).not.toContain('private-network targets are rejected');
   });
 
   it('states that no account data or API key is sent to a logo host', () => {
@@ -247,7 +254,7 @@ describe('hosted privacy policy (app-store/privacy-policy.md)', () => {
     expect(section3).toContain('The connect/verify probe sends the same two');
   });
 
-  it('discloses provider-list icon URLs proxied like favicons, in step with DATA_SUMMARY', () => {
+  it('discloses provider-list icon URLs proxied like favicons, in step with buildDataSummary(false)', () => {
     // The hosted policy used to claim the only other recipient was Google's
     // favicon service, reached only with a homepage URL — while the app also
     // sends arbitrary public https lab/provider icon URLs from OpenRouter's
@@ -262,8 +269,10 @@ describe('hosted privacy policy (app-store/privacy-policy.md)', () => {
     for (const text of [shortVersion, section3, section5, section9]) {
       expect(text).toContain('public https lab/provider icon URLs from OpenRouter');
       expect(text).toContain('public https icon URLs are proxied');
-      expect(text).toContain('literal-IP, localhost and private-network targets');
+      expect(text).toContain('literal-IP, localhost and metadata-host targets');
       expect(text).toContain('rejected by the app before fetching');
+      expect(text).toContain('(syntactic checks only, no DNS resolution)');
+      expect(text).not.toContain('private-network targets are rejected');
     }
     expect(shortVersion).toContain('No account data or API key is sent on a logo request');
     expect(section3).toContain("Google's faviconV2 service on `t0.gstatic.com`");
@@ -281,5 +290,13 @@ describe('hosted privacy policy (app-store/privacy-policy.md)', () => {
     expect(section6).toContain('public catalog files held on disk');
     expect(section6).toContain('lab-logo disk cache (expo-image)');
     expect(section6).toContain('marketplace-visibility preference');
+    // The clipboard promise is scoped to copies this app registered (in
+    // step with the Settings delete sheet and its capture-compare clear):
+    // a copy made some other way, which the app cannot identify, is not
+    // promised away — for the wipe and for Disconnect alike.
+    expect(section6).toContain('copies of the key on the clipboard that this app registered');
+    expect(section6).toContain('where it captured one, a copy of the connected key');
+    expect(section6).toContain('which this app cannot identify, may remain');
+    expect(section6).not.toContain('anything copied from the clipboard');
   });
 });

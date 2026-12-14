@@ -406,6 +406,14 @@ describe('buildTimeRange', () => {
     }
   });
 
+  it('labels 24h as the completed hours it actually fetches', () => {
+    // Both callers pass the hour-floored bucket as `now`, so the queried
+    // window ends at the top of the current hour and the in-progress hour's
+    // spend is in no total. "Last 24 hours" claimed that hour included.
+    expect(buildTimeRange('24h', now).label).toBe('Previous 24 completed hours');
+    expect(RANGE_OPTIONS.find((o) => o.key === '24h')?.label).toBe('Previous 24 completed hours');
+  });
+
   it('labels the day ranges as the completed days they actually fetch', () => {
     // 7d/30d end at today's UTC midnight: today's spend is not in the
     // window, so "Last 7 days" would claim a day that was never queried.
@@ -415,13 +423,15 @@ describe('buildTimeRange', () => {
     expect(RANGE_OPTIONS.find((o) => o.key === '30d')?.label).toBe('Previous 30 completed days');
   });
 
-  it('labels 90d with the span actually queried, 90–96 days by weekday', () => {
+  it('labels 90d with the span actually queried, 90–97 days by weekday', () => {
     // The start is floored to the epoch week grid, so the window is wider
-    // than 90 days; the freshness suffix must state the real span.
+    // than 90 days; the freshness suffix must state the real span. The top
+    // of the range is 97, not 96: at afternoon times-of-day the floored
+    // start sits a full week-grid step plus the partial day behind `now`.
     const range = buildTimeRange('90d', now);
     const spanDays = Math.round((range.end.getTime() - range.start.getTime()) / DAY_MS);
     expect(spanDays).toBeGreaterThanOrEqual(90);
-    expect(spanDays).toBeLessThanOrEqual(96);
+    expect(spanDays).toBeLessThanOrEqual(97);
     expect(range.label).toBe(`Last ${spanDays} days`);
   });
 
@@ -722,10 +732,57 @@ describe('formatTimestamp', () => {
     expect(lastYear).toContain(String(year - 1));
   });
 
+  it('tracks the year across local New Year instead of freezing the first year seen', () => {
+    // The current year is cached (no fresh `Date` per call), so the cache
+    // must expire at local Jan 1 of next year: a year first read in 2026
+    // must not keep omitting the year for a 2027 instant once 2027 arrives.
+    // `isolateModules` gives this test its own module-scoped cache, so the
+    // advanced clock cannot poison the shared import for later suites.
+    const holder: { module?: typeof import('../dates') } = {};
+    jest.isolateModules(() => {
+      holder.module = require('../dates') as typeof import('../dates');
+    });
+    if (!holder.module) throw new Error('the dates module did not load');
+    const fresh = holder.module;
+
+    const nowSpy = jest.spyOn(Date, 'now');
+    try {
+      nowSpy.mockReturnValue(new Date(2026, 5, 15, 12).getTime());
+      expect(fresh.formatTimestamp(new Date(2026, 2, 4, 15, 22))).not.toContain('2026');
+      expect(fresh.formatTimestamp(new Date(2027, 2, 4, 15, 22))).toContain('2027');
+
+      // Exactly at the expiry — local Jan 1, 2027 — the year is recomputed.
+      nowSpy.mockReturnValue(new Date(2027, 0, 1).getTime());
+      expect(fresh.formatTimestamp(new Date(2027, 2, 4, 15, 22))).not.toContain('2027');
+      expect(fresh.formatTimestamp(new Date(2026, 2, 4, 15, 22))).toContain('2026');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it('renders an unusable value as a dash', () => {
     expect(formatTimestamp(null)).toBe('—');
     expect(formatTimestamp(undefined)).toBe('—');
     expect(formatTimestamp('not-a-date')).toBe('—');
+  });
+
+  it('refuses an impossible calendar prefix and trailing garbage instead of rolling over', () => {
+    // Mirrors the sibling impossible-date suites (formatDayLabel/expiryState/
+    // formatCalendarDay): `2026-02-31` must not roll to Mar 3, a non-leap
+    // `2026-02-29` must not read as Feb 28/Mar 1, and `2026-09-28junk` must
+    // not parse leniently to an unrelated instant. Engine-dependent garbage
+    // in a detail row is worse than a dash.
+    expect(formatTimestamp('2026-02-31T10:00:00.000Z')).toBe('—');
+    expect(formatTimestamp('2026-04-31T00:00:00.000Z')).toBe('—');
+    expect(formatTimestamp('2026-02-29T00:00:00.000Z')).toBe('—');
+    expect(formatTimestamp('2026-02-31')).toBe('—');
+    expect(formatTimestamp('2026-09-28junk')).toBe('—');
+    // Positive controls: a real leap day and an ordinary timestamp still
+    // render, and non-string inputs (already instants) are untouched.
+    expect(formatTimestamp('2024-02-29T00:00:00.000Z')).not.toBe('—');
+    expect(formatTimestamp('2026-09-28T14:37:00.000Z')).not.toBe('—');
+    expect(formatTimestamp(Date.UTC(2026, 8, 28, 14, 37))).not.toBe('—');
+    expect(formatTimestamp(new Date(2026, 8, 28, 14, 37))).not.toBe('—');
   });
 
   it('appends the short UTC offset only when timeZoneName is asked for', () => {

@@ -33,7 +33,6 @@ import {
   Text as RNText,
   View,
   findNodeHandle,
-  useWindowDimensions,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
@@ -56,8 +55,9 @@ import { easeInOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Button } from './Button';
 import { Surface, type SurfaceLevel } from './Surface';
-import { Icon, type IconName } from './Icon';
+import { Icon, RowChevron, type IconName } from './Icon';
 import { Text, type TextTone } from './Text';
+import { useDisplayFontScale } from './useDisplayFontScale';
 
 const AnimatedView = Animated.createAnimatedComponent(View);
 
@@ -79,9 +79,15 @@ const STALE_WARNING_MS = 15 * 60 * 1000;
  * Multiply token line heights by this wherever a `View`/block reserves the
  * space a text line will occupy (the `Stat` delta-slot precedent reserves
  * with a real glyph instead; either scales, a raw dp number does not).
+ * Exported so a screen reserving a line-box slot (the generation detail's
+ * payload placeholder) shares this rule instead of duplicating it.
  */
-function useScaledLineHeight(lineHeight: number): number {
-  const { fontScale } = useWindowDimensions();
+export function useScaledLineHeight(lineHeight: number): number {
+  // The shared primitive subscription (`useDisplayFontScale`), not
+  // `useWindowDimensions`: a fresh dimensions object per change re-rendered
+  // every skeleton slot (including in blurred tabs) on resize ticks where
+  // the scale had not moved.
+  const fontScale = useDisplayFontScale();
   const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
   return lineHeight * scale;
 }
@@ -89,8 +95,14 @@ function useScaledLineHeight(lineHeight: number): number {
 /* ------------------------------------------------------------- skeleton -- */
 
 /**
- * Whether a `Skeleton` is already inside a `SkeletonPulse`, and so must not
- * animate itself.
+ * Whether an ancestor `SkeletonPulse` already owns the region's one
+ * animation. `true` means an ancestor pulse provides the shared pulse:
+ * compound skeletons (`SkeletonList` et al.) then render plain static
+ * blocks, and a nested `SkeletonPulse` renders only its accessibility
+ * shell (below) — it owns no shared value or `withRepeat` of its own, and
+ * it must not re-apply an animated opacity either: ancestry already
+ * pulses the subtree once, and a second opacity multiplies the trough
+ * (0.75 × 0.75 ≈ 0.56, under the `PULSE_TROUGH` contrast floor).
  */
 const PulseContext = React.createContext(false);
 
@@ -113,6 +125,17 @@ const PulseContext = React.createContext(false);
  * cluster of adjacent blocks into dozens of independent, visibly desynced
  * animations, which is the exact cost this grouping exists to remove. One
  * animation per loading region, declared by the region — never per block.
+ *
+ * Nesting is context-aware: a `SkeletonPulse` inside another joins the
+ * ancestor's animation (it renders only its accessibility shell — no own
+ * shared value, no `withRepeat`, no re-applied animated opacity), so a
+ * region can compose labelled sub-regions and still run exactly one
+ * animation. The outermost pulse is the context provider, and a *silent*
+ * provider (`accessibilityLabel={null}`) never hides its subtree from
+ * assistive tech — a hero's "Loading" stop or a `SectionHeader` inside it
+ * must survive; subtree-hiding is reserved for silent *leaf* (nested)
+ * pulses, whose content is skeleton blocks inside an already-labelled
+ * region.
  */
 /**
  * The pulse trough and peak. The floor is a contrast floor, not an aesthetic
@@ -126,22 +149,91 @@ const PULSE_TROUGH = 0.75;
 const PULSE_PEAK = 1;
 const PULSE_REST = 0.85;
 
-export function SkeletonPulse({
-  children,
-  style,
-  accessibilityLabel = 'Loading',
-}: {
+type SkeletonPulseProps = {
   children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
   /**
    * Announced for the group. Defaults to "Loading". Pass a distinct label
    * ("Loading top models") when several pulses share a screen, or `null`
-   * when an enclosing element already names the region — `null` removes the
-   * pulse from the accessibility tree entirely (an explicit `undefined`
-   * would just re-trigger the default, so it can never silence a pulse).
+   * when an enclosing element already names the region — `null` silences
+   * this pulse's own stop (an explicit `undefined` would just re-trigger
+   * the default, so it can never silence a pulse). A silent *outermost*
+   * pulse still provides the region's animation without hiding its
+   * descendants; only a silent nested leaf pulse hides its subtree.
    */
   accessibilityLabel?: string | null;
-}) {
+};
+
+export function SkeletonPulse(props: SkeletonPulseProps) {
+  // Context-aware nesting (see `PulseContext`): inside an ancestor pulse
+  // this renders only its accessibility shell — the ancestor's single
+  // animation already pulses the subtree, so a second shared value +
+  // `withRepeat` here would burn a second full-region animation per frame
+  // on a low-end phone, and re-applying an animated opacity would square
+  // the trough below the contrast floor.
+  const pulsingAncestor = React.useContext(PulseContext);
+  return pulsingAncestor ? (
+    <NestedSkeletonPulseShell {...props} />
+  ) : (
+    <AnimatingSkeletonPulse {...props} />
+  );
+}
+
+/**
+ * A nested pulse's accessibility shell: a plain (non-animated) view
+ * carrying this pulse's own label — or, when silent, hiding its subtree.
+ * Hiding is reserved for this leaf case: the shell sits inside an
+ * already-animating, already-labelled region, so hiding skeleton blocks
+ * costs no stop, while the outermost silent pulse (the context provider)
+ * must never hide accessible descendants such as a hero "Loading" stop
+ * or `SectionHeader`s. No shared value, no `withRepeat`, and no animated
+ * style — `style` is applied exactly as given.
+ */
+function NestedSkeletonPulseShell({
+  children,
+  style,
+  accessibilityLabel = 'Loading',
+}: SkeletonPulseProps) {
+  const silent = accessibilityLabel === null;
+  return (
+    <PulseContext.Provider value>
+      <View
+        accessible={!silent}
+        accessibilityLabel={silent ? undefined : accessibilityLabel}
+        // Web only, the outermost pulse's rule: RNW drops `accessible` and
+        // maps the label to a bare `aria-label` on a generic div, and
+        // generic-role naming is prohibited — `progressbar` is a named
+        // role, so the same label is discoverable there.
+        accessibilityRole={Platform.OS === 'web' && !silent ? 'progressbar' : undefined}
+        accessibilityElementsHidden={silent}
+        importantForAccessibility={silent ? 'no-hide-descendants' : undefined}
+        // RNW does not map `accessibilityElementsHidden` to the DOM, so the
+        // silent leaf needs the web `aria-hidden` mirror the house
+        // pattern (`Icon`, `ToggleRow`) uses.
+        {...(silent && Platform.OS === 'web'
+          ? ({ 'aria-hidden': true } as Record<string, unknown>)
+          : null)}
+        style={style}
+      >
+        {children}
+      </View>
+    </PulseContext.Provider>
+  );
+}
+
+/**
+ * The outermost pulse: the one animation for the region, and the
+ * `PulseContext` provider every nested pulse/compound skeleton joins.
+ * A silent outermost pulse sets no stop of its own but also hides
+ * nothing — descendants keep their own stops (see the provider note on
+ * `SkeletonPulse` above); its skeleton children hide themselves
+ * (`Skeleton`'s own `accessibilityElementsHidden`).
+ */
+function AnimatingSkeletonPulse({
+  children,
+  style,
+  accessibilityLabel = 'Loading',
+}: SkeletonPulseProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const focused = useTabFocused();
@@ -173,8 +265,20 @@ export function SkeletonPulse({
       <AnimatedView
         accessible={!silent}
         accessibilityLabel={silent ? undefined : accessibilityLabel}
-        accessibilityElementsHidden={silent}
-        importantForAccessibility={silent ? 'no-hide-descendants' : undefined}
+        // Web only: RNW drops `accessible` and maps the label to a bare
+        // `aria-label` on a generic div, and generic-role naming is
+        // prohibited — browsers/AT discard it, so a web screen reader got
+        // no "Loading" stop at all. `progressbar` is a named role (the
+        // `RefreshLine` precedent in this file), so the same label is
+        // discoverable there; native keeps its plain label behaviour.
+        accessibilityRole={Platform.OS === 'web' && !silent ? 'progressbar' : undefined}
+        // Deliberately no `accessibilityElementsHidden` / `aria-hidden`
+        // here, silent or not: this outermost pulse is the context
+        // provider, and hiding its subtree would swallow accessible
+        // descendants (a hero's own "Loading" stop, `SectionHeader`s)
+        // that are not this pulse's to silence. Subtree-hiding is the
+        // nested leaf shell's job (`NestedSkeletonPulseShell`); skeleton
+        // blocks hide themselves either way.
         style={[animatedStyle, style]}
       >
         {children}
@@ -538,8 +642,6 @@ export type FreshnessLineState =
 
 export interface FreshnessLineProps {
   state: FreshnessLineState;
-  /** Set false when embedded inside a button (alert would nest). Default true. */
-  alertRole?: boolean;
   /** Injected so the caller can own the tick; defaults to now. */
   now?: number;
   /** Already-formatted text appended to the line, e.g. " · Last 7 days". */
@@ -558,13 +660,7 @@ export interface FreshnessLineProps {
  * a screen can swap between them without the content underneath moving by a
  * different amount each time.
  */
-export function FreshnessLine({
-  state,
-  now,
-  suffix = '',
-  style,
-  alertRole = true,
-}: FreshnessLineProps) {
+export function FreshnessLine({ state, now, suffix = '', style }: FreshnessLineProps) {
   // The clock lives in a lazy initialiser rather than being read inline, for
   // two reasons: `Date.now()` in a render body is an impure read that makes
   // every re-render produce different text, and the caller that owns a ticking
@@ -602,15 +698,16 @@ export function FreshnessLine({
       break;
   }
 
+  // No `alert` role here, by design: this line ticks (its relative age
+  // mutates every minute), so a persistent live region on it re-announced
+  // assertively forever on web/Android — and the one production caller
+  // embedded it in a button, where an alert would nest. Announcing a
+  // *transition* (offline, refresh-failed, crossing into the 15-minute
+  // warning) is the caller's job (`FreshnessNote`'s focused-tab announcer),
+  // fired once per flip rather than on every tick.
   return (
     <View style={style}>
-      <Text
-        variant="footnote"
-        tone={tone}
-        accessibilityRole={
-          alertRole && (tone === 'danger' || tone === 'warning') ? 'alert' : undefined
-        }
-      >
+      <Text variant="footnote" tone={tone}>
         {`${text}${suffix}`}
       </Text>
     </View>
@@ -794,6 +891,29 @@ export function InlineLink({
   const [hovered, setHovered] = React.useState(false);
   const [pressed, setPressed] = React.useState(false);
   const name = accessibilityLabel ?? label;
+  // Web keyboard activation for the `link` role, both variants. RNW
+  // renders a link-role Pressable as a div with NO anchor/`href`, and its
+  // PressResponder handles Space only for button/buttonish roles while
+  // explicitly suppressing `onPress` on keyup for role=link (assuming a
+  // real anchor handles keys itself) — so on web Enter did nothing and
+  // Space scrolled, dead for every keyboard/switch user while touch
+  // clicks worked. The APG link pattern activates on Enter only (Space
+  // scrolls), fired once on keydown: exactly-once is safe because RNW's
+  // keyup suppression means no second `onPress` follows for a link.
+  // Button-role links get no handler — RNW already activates those on
+  // both Enter and Space, and a second one would double-fire. The
+  // ToggleRow/Chip web `onKeyDown` spread pattern, with the disabled and
+  // key-repeat guards.
+  const webLinkKeyProps =
+    Platform.OS === 'web' && role === 'link'
+      ? ({
+          onKeyDown: (e: { key: string; preventDefault?: () => void; repeat?: boolean }) => {
+            if (e.key !== 'Enter' || disabled || e.repeat) return;
+            e.preventDefault?.();
+            onPress();
+          },
+        } as Record<string, unknown>)
+      : null;
   if (variant === 'row') {
     return (
       <Pressable
@@ -803,6 +923,7 @@ export function InlineLink({
         accessibilityLabel={name}
         accessibilityHint={accessibilityHint}
         accessibilityState={disabled ? { disabled: true } : undefined}
+        {...webLinkKeyProps}
         style={({
           pressed,
           hovered: isHovered,
@@ -848,12 +969,14 @@ export function InlineLink({
               chevron alone reserves "in-app navigation" in this design
               language, and the row's only production caller opens
               openrouter.ai in the browser. */}
-          {role === 'link' ? <Icon name="external" size={14} tone="tertiary" /> : null}
+          {role === 'link' ? (
+            <Icon name="external" size={14} tone={disabled ? 'disabled' : 'tertiary'} />
+          ) : null}
           {/* Mirrored in RTL, the `ListRow` pattern (Controls.tsx): the row
               flexes across the trailing edge automatically, but the glyph
               itself still points the LTR way until it is flipped. */}
           <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
-            <Icon name="chevron" size={16} tone="tertiary" />
+            <Icon name="chevron" size={16} tone={disabled ? 'disabled' : 'tertiary'} />
           </View>
         </View>
       </Pressable>
@@ -875,6 +998,7 @@ export function InlineLink({
       accessibilityLabel={name}
       accessibilityHint={accessibilityHint}
       accessibilityState={disabled ? { disabled: true } : undefined}
+      {...webLinkKeyProps}
       hitSlop={Platform.OS === 'web' ? 0 : 13}
       style={({ focused }: { pressed: boolean; focused?: boolean }) => [
         Platform.OS === 'web' ? { minHeight: 44, justifyContent: 'center' } : null,
@@ -1106,10 +1230,20 @@ export function EmptyState({
   icon,
   compact = false,
   style,
+  titleRef,
 }: {
   title: string;
   body?: string;
   action?: React.ReactNode;
+  /**
+   * Ref forwarded to the title `Text` (the `header`-role element), so a
+   * screen can move accessibility focus to this state's heading — e.g.
+   * when an empty result replaces content the user was reading, focus
+   * should land on what went away rather than staying on the control
+   * that filtered it to zero. The `SectionHeader` `titleRef` precedent;
+   * purely additive (`Text` is `forwardRef<RNText>`).
+   */
+  titleRef?: React.Ref<React.ComponentRef<typeof Text>>;
   /**
    * §6.9's empty row names a 28 px icon as part of the composition. Optional,
    * because §6.9 also has a filtered-to-zero row that explicitly has *no*
@@ -1140,6 +1274,11 @@ export function EmptyState({
               height: STATE_ICON_SIZE * 2,
               borderRadius: theme.radius.pill,
               backgroundColor: theme.colors.surfaceSunken,
+              // Sunken vs surface is ~1.05:1 in both themes, so the
+              // borderless disc edge is invisible; every other sunken
+              // well pairs `borderStrong` with its fill.
+              borderWidth: theme.hairline,
+              borderColor: theme.colors.borderStrong,
               alignItems: 'center',
               justifyContent: 'center',
               marginBottom: theme.spacing.md,
@@ -1158,12 +1297,18 @@ export function EmptyState({
       ) : null}
       {/* A heading in both forms: the non-compact title is the screen's
           heading for this state, and gating the role on `compact` left
-          heading navigation with nothing to land on here. */}
+          heading navigation with nothing to land on here. The compact cap
+          is 3 lines, not 2: at ~1.6–2x Dynamic Type the 18pt headline fits
+          only ~14 chars/line in a phone-width panel, so long
+          trimmed-window titles ("Current period to date shows latency")
+          ellipsised their object on line two — the heading a low-vision
+          user orients by, truncated. Short titles are unaffected. */}
       <Text
+        ref={titleRef}
         variant={compact ? 'headline' : 'title3'}
         tone="primary"
         center
-        numberOfLines={compact ? 2 : undefined}
+        numberOfLines={compact ? 3 : undefined}
         accessibilityRole="header"
       >
         {title}
@@ -1218,10 +1363,14 @@ function formatWaitDuration(ms: number): string {
  * kind-derived destinations below.
  */
 function remedyLinkFor(error: ApiError): { url: string; label: string } | null {
+  // The unauthenticated guard comes first, above the carried-`remedyUrl`
+  // return: an explicit string URL must never render for a key-less
+  // request, whatever a (mis)built error carries — that is this
+  // function's own contract above.
+  if (error.authenticated === false || error.remedyUrl === null) return null;
   if (typeof error.remedyUrl === 'string') {
     return { url: error.remedyUrl, label: error.remedyUrl.replace(/^https:\/\//, '') };
   }
-  if (error.remedyUrl === null || error.authenticated === false) return null;
   switch (error.kind) {
     case 'forbidden_management_key':
       return { url: MANAGEMENT_KEYS_URL, label: 'openrouter.ai/settings/management-keys' };
@@ -1259,7 +1408,10 @@ function remedyLinkFor(error: ApiError): { url: string; label: string } | null {
  *     precedent — native tabs keep every screen mounted, so an ungated
  *     interval re-rendered invisible subtrees all session), scheduled at
  *     the next label change (1s under a minute, the next minute boundary
- *     above), and skipped entirely when no retry button renders.
+ *     above), and run whenever the wait prose renders — including when no
+ *     retry button does (no `onRetry`, or a non-retryable error), where
+ *     gating the tick on the button froze the prose on its mount value
+ *     forever, claiming a wait long after it had elapsed.
  *   - **URL remedies are tappable.** An error carrying a `remedyUrl` (its
  *     tier-aware rebuild names the right page) renders an opener row for
  *     it — or the caller's `remedyAction`, which wins — because dead URL
@@ -1275,6 +1427,7 @@ export function ErrorState({
   fill = false,
   style,
   remedyAction,
+  align = 'center',
 }: {
   error: ApiError;
   onRetry?: () => void;
@@ -1302,6 +1455,16 @@ export function ErrorState({
   compact?: boolean;
   /** Grow to fill the parent. Off by default, so nesting works. */
   fill?: boolean;
+  /**
+   * `center` (default) is the full-screen error composition. `start` is
+   * the inline/in-card form: container, alert block, headline/remedy
+   * texts and retry all lead-align, horizontal padding drops to 0 and a
+   * compact start state takes no vertical padding — the surrounding
+   * card/section owns the inset, so a centred block (or a container-only
+   * override that cannot un-centre the inner alert block) read as
+   * misaligned inside it.
+   */
+  align?: 'center' | 'start';
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
@@ -1310,9 +1473,19 @@ export function ErrorState({
   const countdownActive = tabFocused && appActive;
   const retryMs = error.retryAfterMs;
   const retryUntil = error.retryAfterUntil;
+  const startAligned = align === 'start';
   const [waitSeconds, setWaitSeconds] = React.useState(() =>
     Math.ceil(retryAfterRemainingMs(error) / 1000)
   );
+  // The remedy opener failed to hand its URL to a browser (no handler, a
+  // restricted work profile, …). `openExternalOrSay` *announces* that, but
+  // a sighted user who tapped a dead row got no visible explanation — the
+  // announcement half alone left the failure invisible. This flag renders
+  // the same sentence as visible text under the row (the connect
+  // capture-footer / keys reveal-caveat house pattern: announce plus
+  // on-screen words). Reset when the error/remedy changes (the
+  // render-phase latch below, keyed by the remedy URL primitive).
+  const [remedyOpenFailed, setRemedyOpenFailed] = React.useState(false);
   // Snap to the deadline on *regaining* view (render-phase adjustment, the
   // `useTabWarm` latch pattern): while blurred/backgrounded no timer runs,
   // so the displayed wait is stale by however long the screen was hidden —
@@ -1328,15 +1501,26 @@ export function ErrorState({
     }
   }
   // Native announcement, mirroring TextField's error transition: the
-  // container's `alert` role never enters the native accessibility tree (the
-  // container is not `accessible`, so its retry stays independently
-  // focusable), so on native the *change* of message is announced instead.
-  // Seeded with the mount message — an error already on screen at mount is
-  // not a transition — and skipped on web, where the role is a live region.
+  // `alert` role never enters the native accessibility tree (its block is
+  // not `accessible`, so its retry stays independently focusable), so on
+  // native the *change* of message is announced instead. Seeded with the
+  // mount message — an error already on screen at mount is not a
+  // transition — and skipped on web, where the role is a live region.
+  //
+  // Gated on the tab being focused and the app active, WITHOUT advancing
+  // the refs while inactive: NativeTabs keeps every tab mounted, so an
+  // ungated effect spoke a blurred tab's new error over the focused one
+  // (and, the refs already advanced, stayed silent on return). Returning
+  // early here leaves the refs at their last-seen values, so regaining
+  // focus re-runs this effect (it is in the deps) and announces exactly
+  // that one change, once, on the focused tab only. The wait recompute
+  // below is likewise deferred — the render-phase snap above already
+  // recomputes `waitSeconds` from the deadline on regaining view.
   const prevMessageRef = React.useRef(error.message);
   const prevRetryRef = React.useRef(retryUntil);
   const prevBusyRef = React.useRef(busy);
   React.useEffect(() => {
+    if (!countdownActive) return;
     if (prevRetryRef.current !== retryUntil) {
       prevRetryRef.current = retryUntil;
       setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
@@ -1359,15 +1543,24 @@ export function ErrorState({
     const busyEnded = prevBusyRef.current && !busy;
     prevBusyRef.current = busy;
     if ((messageChanged || busyEnded) && Platform.OS !== 'web') announce(error.message);
-  }, [error, error.message, retryUntil, busy]);
+  }, [error, error.message, retryUntil, busy, countdownActive]);
   const waiting = waitSeconds > 0;
-  // The countdown only *renders* on the retry button, so it only ticks when
-  // that button renders — a non-retryable error (or no `onRetry`) has no
-  // countdown to age, and an invisible 1Hz re-render of the whole subtree
-  // for the length of an uncapped wait bought nothing.
-  const showsCountdown = Boolean(onRetry && error.retryable);
+  // The wait's *presence* on the error (a server-named wait), keyed here —
+  // above the ticker — because both the ticker gate and the remedy
+  // suppression below read it. Suppression keys on presence, not on the
+  // derived `waitLabel`, so the suppressed server wait-remedy cannot
+  // resurrect the moment the countdown expires (see below).
+  const hasServerWait = retryMs !== undefined || retryUntil !== undefined;
+  // Tick whenever the wait is *displayed*, which is whenever `waitLabel`
+  // renders — and that prose renders even with no retry button (no
+  // `onRetry`, e.g. sheet mutation errors, or a non-retryable error
+  // carrying a wait). Gating the tick on the button froze that prose on
+  // its mount value forever: "Wait about 2m…" still on screen long after
+  // the wait elapsed. `waiting` (the boolean, not `waitSeconds`) in the
+  // deps means a tick that changes the seconds does not recreate the
+  // timer — `schedule()` below reschedules itself per wake.
   React.useEffect(() => {
-    if (!showsCountdown) return;
+    if (!waiting || !hasServerWait) return;
     if (!countdownActive) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
@@ -1392,9 +1585,9 @@ export function ErrorState({
     return () => {
       if (timer !== undefined) clearTimeout(timer);
     };
-    // `showsCountdown`/`countdownActive` (not `waitSeconds`) so the timer is
-    // rescheduled per wake, not recreated on every render.
-  }, [error, countdownActive, showsCountdown]);
+    // `waiting`/`hasServerWait`/`countdownActive` (not `waitSeconds`) so the
+    // timer is rescheduled per wake, not recreated on every render.
+  }, [error, countdownActive, waiting, hasServerWait]);
   // Derived from the *remaining* wait (`waitSeconds`), never the error's
   // original `retryAfterMs`: mounted part-way through, the prose must agree
   // with the button's countdown ("Wait about 1m…" beside "Try again in 1m"), and at zero both statements retire together instead of the
@@ -1412,11 +1605,25 @@ export function ErrorState({
   // of a server wait, not on `waitLabel`: keying it on the (derived) label
   // would resurrect the "Wait 60 seconds…" remedy the moment the countdown
   // expired and `waitLabel` suppressed itself, printing the wait above the
-  // now-enabled button.
-  const hasServerWait = retryMs !== undefined || retryUntil !== undefined;
+  // now-enabled button. (`hasServerWait` itself is derived above, beside
+  // the ticker gate that also reads it.)
   const showRemedy =
     error.remedy !== undefined && !(hasServerWait && error.remedy.startsWith('Wait '));
   const remedyLink = remedyLinkFor(error);
+  // A new error (or a new remedy destination) retires a previous opener
+  // failure: the visible "couldn't open" text names the *old* URL and
+  // would linger over a different remedy. Render-phase adjustment (the
+  // `prevCountdownActive` latch pattern above), keyed on primitives — the
+  // remedy URL plus the message — not the `remedyLink` object:
+  // `remedyLinkFor` returns a fresh object per render, so an object-keyed
+  // reset would fire the render after the flag was set and the failure
+  // text would never survive a paint.
+  const remedyFailureKey = `${remedyLink?.url ?? ''}\n${error.message}`;
+  const [prevRemedyFailureKey, setPrevRemedyFailureKey] = React.useState(remedyFailureKey);
+  if (remedyFailureKey !== prevRemedyFailureKey) {
+    setPrevRemedyFailureKey(remedyFailureKey);
+    setRemedyOpenFailed(false);
+  }
   const retryLabel =
     waitSeconds > 0
       ? waitSeconds < 60
@@ -1428,10 +1635,16 @@ export function ErrorState({
       style={[
         styles.centered,
         fill ? styles.fill : null,
-        { paddingVertical: compact ? theme.spacing.xl : theme.spacing.huge },
+        startAligned
+          ? {
+              alignItems: 'flex-start',
+              justifyContent: 'flex-start',
+              paddingHorizontal: 0,
+              paddingVertical: compact ? 0 : theme.spacing.huge,
+            }
+          : { paddingVertical: compact ? theme.spacing.xl : theme.spacing.huge },
         style,
       ]}
-      accessibilityRole="alert"
     >
       <View style={{ marginBottom: theme.spacing.md }}>
         <Icon name="warning" size={STATE_ICON_SIZE} tone="danger" />
@@ -1440,35 +1653,51 @@ export function ErrorState({
           severity. A whole server message set in danger red reads as alarm
           rather than information, and on long messages it becomes a large
           red headline shouting over the remedy under it. */}
-      {/* The container's `alert` role is the web live region; on native it
-          is inert (the container is not an accessible stop, so the retry
+      {/* The `alert` role sits only on this static headline/remedy block —
+          the web live region — and NOT on the whole container: the wait
+          prose and the retry button below tick every second for the final
+          minute of a wait, and a live region wrapping them re-announced
+          assertively on every tick ("Try again in 58s… 57s…"), narrating a
+          countdown that should speak once. Restructuring (tickers as
+          siblings outside the region) beats a nested aria-live=off, whose
+          descendant-override support is inconsistent. On native the role
+          is inert (the block is not an accessible stop, so the retry
           stays independently focusable) and the announce-on-change effect
           above carries the announcement instead. The headline itself also
           carries the `header` role, so on a screen this state replaces,
           heading navigation lands on what went wrong instead of past it. */}
-      <Text
-        variant={compact ? 'headline' : 'title3'}
-        center
-        tone="primary"
-        accessibilityRole="header"
+      <View
+        accessibilityRole="alert"
+        style={
+          startAligned
+            ? { alignSelf: 'flex-start', alignItems: 'flex-start' }
+            : { alignSelf: 'stretch', alignItems: 'center' }
+        }
       >
-        {error.message}
-      </Text>
-      {showRemedy ? (
         <Text
-          variant="callout"
-          tone="secondary"
-          center
-          style={{ marginTop: theme.spacing.sm, maxWidth: 340 }}
+          variant={compact ? 'headline' : 'title3'}
+          center={!startAligned}
+          tone="primary"
+          accessibilityRole="header"
         >
-          {error.remedy}
+          {error.message}
         </Text>
-      ) : null}
+        {showRemedy ? (
+          <Text
+            variant="callout"
+            tone="secondary"
+            center={!startAligned}
+            style={{ marginTop: theme.spacing.sm, maxWidth: 340 }}
+          >
+            {error.remedy}
+          </Text>
+        ) : null}
+      </View>
       {waitLabel ? (
         <Text
           variant="callout"
           tone="secondary"
-          center
+          center={!startAligned}
           style={{ marginTop: showRemedy ? theme.spacing.xs : theme.spacing.sm, maxWidth: 340 }}
         >
           {waitLabel}
@@ -1476,22 +1705,48 @@ export function ErrorState({
       ) : null}
       {remedyAction ??
         (remedyLink ? (
-          <InlineLink
-            role="link"
-            variant="row"
-            label={remedyLink.label}
-            onPress={() => void openExternalOrSay(remedyLink.url, announce, remedyLink.label)}
-            accessibilityHint="Opens openrouter.ai in your browser"
-            style={{ marginTop: theme.spacing.md }}
-          />
+          <>
+            <InlineLink
+              role="link"
+              variant="row"
+              label={remedyLink.label}
+              onPress={() => {
+                void (async () => {
+                  const ok = await openExternalOrSay(remedyLink.url, announce, remedyLink.label);
+                  setRemedyOpenFailed(!ok);
+                })();
+              }}
+              accessibilityHint="Opens openrouter.ai in your browser"
+              style={{ marginTop: theme.spacing.md }}
+            />
+            {remedyOpenFailed ? (
+              <Text
+                variant="callout"
+                tone="secondary"
+                center={!startAligned}
+                style={{ marginTop: theme.spacing.sm, maxWidth: 340 }}
+              >
+                {`Couldn't open that page — go to ${remedyLink.label} yourself.`}
+              </Text>
+            ) : null}
+          </>
         ) : null)}
       {onRetry && error.retryable ? (
         <Button
           label={retryLabel}
           onPress={onRetry}
-          loading={busy}
+          // Paused wins over busy for the spinner: a paused read is not
+          // working, so even a caller that passes both flags must not get
+          // a perpetual spinner over it. This only hardens callers that
+          // pass `paused` at all — a caller still folding paused into
+          // `busy` alone (with `paused` unset) keeps its spinner, which is
+          // why callers must split the two props.
+          loading={busy && !paused}
           disabled={waitSeconds > 0 || paused}
-          style={{ marginTop: theme.spacing.xl }}
+          style={{
+            marginTop: theme.spacing.xl,
+            ...(startAligned ? { alignSelf: 'flex-start' as const } : null),
+          }}
         />
       ) : null}
     </View>
@@ -1557,6 +1812,11 @@ export function NoKeyState({
           height: STATE_ICON_SIZE * 2,
           borderRadius: theme.radius.pill,
           backgroundColor: theme.colors.surfaceSunken,
+          // Sunken vs surface is ~1.05:1 in both themes, so the
+          // borderless disc edge is invisible; every other sunken well
+          // pairs `borderStrong` with its fill.
+          borderWidth: theme.hairline,
+          borderColor: theme.colors.borderStrong,
           alignItems: 'center',
           justifyContent: 'center',
         }}
@@ -1612,7 +1872,11 @@ export function Disclosure({
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const [open, setOpen] = React.useState(defaultOpen);
-  const rotation = useSharedValue(defaultOpen ? 90 : 0);
+  // `RowChevron` flips itself under RTL (inner scaleX), so in RTL the open
+  // rotation is -90: rotating the already-mirrored (left-pointing) chevron
+  // by +90 would land it pointing up instead of down.
+  const openAngle = I18nManager.isRTL ? -90 : 90;
+  const rotation = useSharedValue(defaultOpen ? openAngle : 0);
   // The `ToggleRow` guard (ToggleRow.tsx): the shared value is seeded at its
   // final angle, so scheduling `withTiming` to that same angle on mount —
   // and on every theme-identity change, previously in the deps — was a
@@ -1628,7 +1892,7 @@ export function Disclosure({
     themeRef.current = theme;
   }, [theme]);
   React.useEffect(() => {
-    const target = open ? 90 : 0;
+    const target = open ? openAngle : 0;
     if (prevTargetRef.current === target) return;
     const first = prevTargetRef.current === null;
     prevTargetRef.current = target;
@@ -1639,7 +1903,7 @@ export function Disclosure({
     rotation.value = withTiming(target, {
       duration: themeRef.current.motion.duration.fast,
     });
-  }, [open, reduceMotion, rotation]);
+  }, [open, openAngle, reduceMotion, rotation]);
   const chevronStyle = useAnimatedStyle(() => ({
     transform: [{ rotate: `${rotation.value}deg` }],
   }));
@@ -1717,16 +1981,14 @@ export function Disclosure({
         <Text variant="captionStrong" tone="secondary" style={styles.noticeText}>
           {title}
         </Text>
-        {/* Mirrored in RTL (the `ListRow` pattern in Controls.tsx): the
-            wrapper flip turns the closed chevron from pointing right to
-            pointing left — the *mirrored* rotation — while the open
-            chevron, rotated to point down, is unchanged by a horizontal
-            mirror, so the 90deg rotation itself needs no sign change. */}
-        <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
-          <Animated.View style={chevronStyle}>
-            <Icon name="chevron" size={16} tone="tertiary" />
-          </Animated.View>
-        </View>
+        {/* The static-SVG `RowChevron`, not a `SymbolView` font glyph: no
+            per-instance Android font load for an expander that renders by
+            the dozen. It flips itself under RTL, so there is no outer
+            scaleX wrapper here (keeping both would double-flip); the
+            rotation sign compensates instead (see `openAngle` above). */}
+        <Animated.View style={chevronStyle}>
+          <RowChevron size={16} tone="tertiary" />
+        </Animated.View>
       </Pressable>
       {open ? (
         <View

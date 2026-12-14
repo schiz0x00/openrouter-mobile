@@ -1,6 +1,6 @@
 # Terms of Service — OpenRouter Mobile
 
-**Last updated:** 13 December 2026
+**Last updated:** 14 December 2026
 **Applies to:** OpenRouter Mobile for iOS and Android (bundle id / package `ai.openrouter.mobile`)
 **Contact:** makan.midyaty@gmail.com
 
@@ -91,14 +91,16 @@ What the App can do about that depends on the kind of key you connected. With a 
 inference key, limits and expiry are set only at OpenRouter
 (<https://openrouter.ai/settings/keys>); the App cannot set, enforce, or raise a limit on
 your behalf, and links you there instead. With a Management key, the App can set a spend
-cap (including its reset interval) and an expiry when you create or edit a key — the
-choices in those screens, including any prefilled default cap, are yours to review and
-change before you save.
+cap (including its reset interval) when you create or edit a key, and an expiry only when
+you create a key — expiry cannot be changed once the key is created, so to change it,
+create a replacement key. The choices in those screens, including any prefilled default
+cap, are yours to review and change before you save.
 
 4.3 You are solely responsible for setting spend limits and expiry on any key you connect
-to the App — at openrouter.ai for a regular key, or in the App's create/edit screens for
-a Management key — and for monitoring the usage of that key. If a key is compromised and
-is used to incur charges, those charges are yours.
+to the App — at openrouter.ai for a regular key, or in the App's screens for a Management
+key (spend cap and reset interval on create or edit; expiry only when creating) — and
+for monitoring the usage of that key. If a key is compromised and is used to incur
+charges, those charges are yours.
 
 4.4 If you submit a support request about spend, the Developer will make a reasonable
 effort to help you locate the relevant OpenRouter control, but the Developer has no

@@ -137,8 +137,27 @@ export function FreshnessNote({
   // records the opening kind and is done), not on the 30s tick, and not
   // repeated while the same failed kind persists. A flip from `offline` to
   // `refreshFailed` is a new kind, so it announces again.
+  //
+  // Gated on `active` (focused && app-active): while blurred/inactive the
+  // refs are NOT advanced, so a flip that happened unseen is announced
+  // exactly once when focus returns instead of being silently recorded
+  // (and, conversely, no announcement fires into a tab nobody is looking
+  // at). Mount-seed silence is preserved: the refs start `null` and the
+  // first active run only records.
+  //
+  // The same gating covers the stale→`warning` escalation past 15 min
+  // (`previousStaleWarningRef`): a false→true flip announces the current
+  // relative line once; mounting already past the threshold only records.
   const previousKindRef = useRef<FreshnessLineState['kind'] | null>(null);
+  const previousStaleWarningRef = useRef<boolean | null>(null);
+  const staleWarning = state?.kind === 'stale' && now - state.updatedAt > STALE_WARNING_MS;
   useEffect(() => {
+    if (!active) return;
+    const previousStaleWarning = previousStaleWarningRef.current;
+    previousStaleWarningRef.current = staleWarning;
+    if (previousStaleWarning === false && staleWarning && timestamp !== null) {
+      announce(`${formatLastUpdated(Math.min(timestamp, now), now)}${suffix}`);
+    }
     const previousKind = previousKindRef.current;
     previousKindRef.current = kind;
     if (previousKind === null || previousKind === kind || kind === null) return;
@@ -147,7 +166,7 @@ export function FreshnessNote({
     const prefix =
       kind === 'offline' ? 'Offline · showing data from' : "Couldn't refresh · showing data from";
     announce(`${prefix} ${formatRelative(Math.min(timestamp, now), now)}${suffix}`);
-  }, [kind, now, suffix, timestamp]);
+  }, [active, kind, now, staleWarning, suffix, timestamp]);
 
   // Nothing has ever loaded. `formatRelative` has no meaningful value for that,
   // and "Offline · showing data from —" would be worse than saying so plainly.
@@ -216,7 +235,7 @@ export function FreshnessNote({
           {absoluteText}
         </Text>
       ) : (
-        <FreshnessLine state={state} now={now} suffix={suffix} alertRole={false} />
+        <FreshnessLine state={state} now={now} suffix={suffix} />
       )}
     </Pressable>
   );

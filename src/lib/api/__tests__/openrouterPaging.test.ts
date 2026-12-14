@@ -19,6 +19,7 @@ import {
   fetchOrganizationMembers,
 } from '../openrouter';
 import { saveCredential } from '../../storage/vault';
+import { ApiError } from '../errors';
 
 // Real endpoint functions against a fake fetch, like schemas.test.ts.
 jest.unmock('../openrouter');
@@ -106,7 +107,12 @@ describe('fetchAllApiKeys paging', () => {
     };
     const { calls } = installOffsetFetch(() => page);
 
-    await expect(fetchAllApiKeys()).rejects.toMatchObject({ kind: 'server' });
+    const error = (await fetchAllApiKeys().catch((e: unknown) => e)) as ApiError;
+    expect(error.kind).toBe('server');
+    // A no-progress walk failure is internal, not user-actionable: it must
+    // carry no remedy at all, never kind `server`'s "Try again shortly."
+    // default resurrected over a roster that cannot be read by retrying.
+    expect(error.remedy).toBeUndefined();
     expect(calls.length).toBeLessThan(20);
   });
 });
@@ -128,6 +134,22 @@ describe('fetchAllOrganizationMembers paging', () => {
     installOffsetFetch(() => page);
 
     await expect(fetchAllOrganizationMembers()).rejects.toMatchObject({ kind: 'server' });
+  });
+
+  it('overflow past the page bound carries no remedy', async () => {
+    // A full first page whose reported total needs more pages than the
+    // walk bound allows (101 > 100): overflow is refused up front rather
+    // than speculating forever, and like no-progress it is an internal
+    // walk failure — `remedy` must stay undefined, not resurrect kind
+    // `server`'s default over a roster no retry can complete in one walk.
+    installOffsetFetch(() => ({
+      data: Array.from({ length: 100 }, (_, i) => ({ id: `u${i}` })),
+      total_count: 10001,
+    }));
+
+    const error = (await fetchAllOrganizationMembers().catch((e: unknown) => e)) as ApiError;
+    expect(error.kind).toBe('server');
+    expect(error.remedy).toBeUndefined();
   });
 
   it('keeps paging past a server-capped page size when no total is reported', async () => {

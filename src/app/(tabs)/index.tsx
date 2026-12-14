@@ -32,7 +32,14 @@
 
 import { useIsFocused, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AccessibilityInfo, findNodeHandle, Pressable, StyleSheet, View } from 'react-native';
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  Platform,
+  Pressable,
+  StyleSheet,
+  View,
+} from 'react-native';
 
 import { RankedBars, TimeSeriesChart } from '../../components/charts';
 import { FreshnessNote } from '../../components/FreshnessNote';
@@ -48,6 +55,7 @@ import {
   ErrorState,
   MoneyDisplay,
   Notice,
+  PartialNotice,
   isOfflinePending,
   ProgressMeter,
   Screen,
@@ -69,16 +77,24 @@ import { RowChevron } from '../../components/ui/Icon';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   OVERVIEW_STAT_METRICS,
+  REFETCH_INTERVALS,
   settleOrPaused,
   useAnalytics,
   useCredits,
   useKeyInfo,
   useOverviewAnalytics,
   useProviderIcons,
+  useProviderIconsUpdatedAt,
   type OverviewAnalyticsData,
 } from '../../hooks/queries';
 import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
-import { adaptRows, DIMENSIONS, METRICS, readNumber } from '../../lib/analytics/rows';
+import {
+  adaptRows,
+  DIMENSIONS,
+  METRICS,
+  readNumber,
+  type AnalyticsRow,
+} from '../../lib/analytics/rows';
 import {
   boundedDelta,
   buildRanked,
@@ -97,6 +113,7 @@ import type { KeyInfo } from '../../lib/api/schemas';
 import { openExternal } from '../../lib/external';
 import {
   RANGE_OPTIONS,
+  buildTimeRange,
   formatBucketLabel,
   formatLastUpdated,
   formatTimestamp,
@@ -175,8 +192,13 @@ function OverviewSkeleton() {
   // always-reachable heading.
   return (
     <View style={{ gap: theme.spacing.xl }}>
+      {/*
+        No fake title pulse: the caller renders the real `ScreenTitle`
+        ("Overview") above this skeleton, so a second title-shaped block
+        would show two title rows — and, worse, the pulse group's label is
+        not a heading, so heading navigation needs the real title present.
+      */}
       <SkeletonPulse accessibilityLabel="Loading overview" style={{ gap: theme.spacing.md }}>
-        <Skeleton width="42%" height={30} />
         <Skeleton width="100%" height={44} radius={theme.radius.sm} />
         <Skeleton width="60%" height={13} />
       </SkeletonPulse>
@@ -242,6 +264,20 @@ function previousPeriod(current: TimeRange): TimeRange {
     start: new Date(current.start.getTime() - spanMs),
     end: new Date(current.start.getTime()),
   };
+}
+
+/**
+ * The 90D range's own label, sentence-cased ("last 93 days"). The label is
+ * dynamic — `buildTimeRange('90d')` floors to a whole-week grid, so the span
+ * is 90–97 days by weekday anchor and time of day — and the empty-window remedy and its
+ * announcement must name the span the switch actually opens, not a frozen
+ * "90 days" that disagrees with the freshness line on the same screen.
+ * Derived from *now*, never from the displayed `timeRange.label`: mid-switch
+ * that label is still the frozen previous window's.
+ */
+function ninetyDaySentenceLabel(): string {
+  const label = buildTimeRange('90d').label;
+  return label.charAt(0).toLowerCase() + label.slice(1);
 }
 
 /** Mean spend per calendar day, for the "how fast am I burning it" caption. */
@@ -315,6 +351,59 @@ function keyUsageInput(info: KeyInfo | null) {
   return { ...info, is_free_tier: info.is_free_tier ?? undefined };
 }
 
+/**
+ * The last settled `{rows, window}` pair for the Top-models ranking — the
+ * hero's `frozenOverview` pattern (and Usage's `useFrozenRowsPair`) carried
+ * over to rows. Placeholder data is only served while the new read is
+ * pending, so a failed switch (or a failed bucket roll) dropped
+ * `modelsQuery.data` to undefined and collapsed the section to an
+ * ErrorState even though the previous window was on screen a moment
+ * earlier; rendering the frozen rows under "Previous window" keeps the
+ * section describing the window it retained. Freezing is gated by the
+ * caller on settled, non-placeholder data *and* on the hero not itself
+ * being on the previous window: while the hero is frozen/switching, a
+ * ranking that settles on the new window early must not overwrite the
+ * pair — its new rows are held (the caller keeps rendering the pair) until
+ * the hero lands, so the screen never shows two windows at once
+ * unlabelled. An epoch/tier change discards the pair, never rendering one
+ * credential's rows under another (render-phase adjustment, like
+ * `frozenOverview`).
+ */
+interface FrozenRowsPair {
+  rows: AnalyticsRow[];
+  timeRange: TimeRange;
+  epoch: number;
+  tier: string | null;
+  truncated: boolean;
+  updatedAt: number;
+}
+
+function useFrozenRowsPair(args: {
+  rows: AnalyticsRow[];
+  canFreeze: boolean;
+  timeRange: TimeRange;
+  epoch: number;
+  tier: string | null;
+  truncated: boolean;
+  updatedAt: number;
+}): FrozenRowsPair | null {
+  const [pair, setPair] = useState<FrozenRowsPair | null>(null);
+  if (pair && (pair.epoch !== args.epoch || pair.tier !== args.tier)) {
+    setPair(null);
+  }
+  if (args.canFreeze && pair?.rows !== args.rows && (pair === null || pair.epoch === args.epoch)) {
+    setPair({
+      rows: args.rows,
+      timeRange: args.timeRange,
+      epoch: args.epoch,
+      tier: args.tier,
+      truncated: args.truncated,
+      updatedAt: args.updatedAt,
+    });
+  }
+  return pair && pair.epoch === args.epoch && pair.tier === args.tier ? pair : null;
+}
+
 export default function OverviewScreen() {
   const theme = useTheme();
   const router = useRouter();
@@ -381,6 +470,10 @@ export default function OverviewScreen() {
   const [frozenOverview, setFrozenOverview] = useState<{
     data: OverviewAnalyticsData;
     timeRange: TimeRange;
+    /** When this payload was actually read — the freshness stamp of the
+     * retained window, so a sibling query succeeding on the new window (or
+     * still polling) cannot stamp the old window "just now". */
+    dataUpdatedAt: number;
     epoch: number;
     tier: string | null;
   } | null>(null);
@@ -396,6 +489,7 @@ export default function OverviewScreen() {
     setFrozenOverview({
       data: overviewQuery.data,
       timeRange: overviewQuery.timeRange,
+      dataUpdatedAt: overviewQuery.dataUpdatedAt,
       epoch,
       tier,
     });
@@ -440,15 +534,49 @@ export default function OverviewScreen() {
   const latchEpisode = `${epoch}:${tier ?? 'none'}`;
   const [secondaryReady, setSecondaryReady] = useState(false);
   const [latchEpisodeSeen, setLatchEpisodeSeen] = useState(latchEpisode);
+  // The hero settle stamp the latch is armed against: the latch releases
+  // only when the hero settles *again* past this stamp (a success stamps
+  // `dataUpdatedAt`, a failure `errorUpdatedAt`). A boolean "settled" latch
+  // cannot re-arm, because the previous window's success stays `isSuccess`
+  // forever — the stamp is what makes a re-arm wait for a genuinely new
+  // settle instead of releasing in the same render it was reset.
+  const [latchHeroStamp, setLatchHeroStamp] = useState(0);
+  const heroLatchStamp = Math.max(
+    overviewQuery.dataUpdatedAt || 0,
+    overviewQuery.errorUpdatedAt || 0
+  );
   // Render-phase adjustment (the Usage latch / frozenOverview pattern): a
   // new episode re-arms the latch before the commit that would otherwise
   // enable the secondary reads on the new epoch's query keys.
   if (latchEpisodeSeen !== latchEpisode) {
     setLatchEpisodeSeen(latchEpisode);
     setSecondaryReady(false);
+    setLatchHeroStamp(0);
   }
-  const overviewSettledForLatch = overviewQuery.isSuccess || overviewQuery.isError;
-  if (overviewSettledForLatch && !secondaryReady) setSecondaryReady(true);
+  if (!secondaryReady && heroLatchStamp > latchHeroStamp) setSecondaryReady(true);
+  // Re-arm on a blurred→focused return whose hero data is older than the
+  // analytics staleTime — the same burst the latch exists to prevent at
+  // launch recurs on every tab return otherwise: `useRefetchOnTabReturn`
+  // refires the hero and every already-enabled secondary read in one commit,
+  // during the tab-transition animation. Render-phase, like the episode
+  // reset above, so the secondary queries are disabled *in the return
+  // commit itself* and their tab-return refetch sees `enabled: false`. A
+  // quick flip with fresh hero data keeps the latch armed — nothing is
+  // stale, so nothing bursts.
+  const [latchWasFocused, setLatchWasFocused] = useState(isFocused);
+  if (isFocused !== latchWasFocused) {
+    const returning = isFocused && !latchWasFocused;
+    setLatchWasFocused(isFocused);
+    if (returning && secondaryReady) {
+      const heroUpdatedAt = overviewQuery.dataUpdatedAt;
+      // eslint-disable-next-line react-hooks/purity -- a focus edge is an external event; the read is stable for the frame it adjusts (the FreshnessNote precedent)
+      const heroStale = heroUpdatedAt === 0 || Date.now() - heroUpdatedAt > REFETCH_INTERVALS.live;
+      if (heroStale) {
+        setSecondaryReady(false);
+        setLatchHeroStamp(heroLatchStamp);
+      }
+    }
+  }
   useEffect(() => {
     if (!analyticsEnabled || secondaryReady) return;
     const fallback = setTimeout(() => setSecondaryReady(true), 3_000);
@@ -486,10 +614,18 @@ export default function OverviewScreen() {
   });
   // Hoisted once for the ranking's leading logos: one map build for the list
   // instead of one provider-icons subscription per row. Gated on the
-  // capability as well as warmth: a regular key never renders Top models,
-  // so fetching the provider list for it spends radio and JS for logos
-  // that cannot appear. A capability flip enables the one-off fetch then.
-  const providerIcons = useProviderIcons(warm && canAnalytics);
+  // secondary latch (which itself requires connected + capability + warmth):
+  // a regular key never renders Top models, so fetching the provider list
+  // for it spends radio and JS for logos that cannot appear — and even for
+  // a management key the full, zod-parsed public list must not join the
+  // cold-start hero burst, since no logo can render until the ranking read
+  // the latch releases has settled anyway.
+  const providerIcons = useProviderIcons(secondaryAnalyticsEnabled);
+  // The icons read's success stamp, forwarded as the logos' `retryKey`
+  // (models/detail precedent): a successful refetch returning the same
+  // URLs must still re-enable URIs that transiently failed, and only a
+  // changed stamp says the read worked this time.
+  const providerIconsUpdatedAt = useProviderIconsUpdatedAt(secondaryAnalyticsEnabled);
 
   const queryClient = useQueryClient();
   // Which external destination last failed to open (mirrors
@@ -507,9 +643,33 @@ export default function OverviewScreen() {
   // These callbacks are hooks, so they live up here with the other hooks
   // — after the disconnected/checking early returns would flip the hook
   // count whenever a branch change crosses them.
+  //
+  // Single-flight with a settlement token (ManagementGate's guard, ported):
+  // the pending ref is armed synchronously at handler entry so a double-tap
+  // cannot fire a second `openURL` stacking browser intents, and only the
+  // latest press may settle the failure Notice — a slow failure resolving
+  // after a later success must not overwrite it. Unmount bumps the token.
+  const externalPendingRef = useRef(false);
+  const externalTokenRef = useRef(0);
+  useEffect(
+    () => () => {
+      externalTokenRef.current += 1;
+    },
+    []
+  );
   const openExternalDestination = useCallback(async (url: string, destination: string) => {
-    const opened = await openExternal(url);
-    setExternalFailure(opened ? null : destination);
+    if (externalPendingRef.current) return;
+    externalPendingRef.current = true;
+    const token = (externalTokenRef.current += 1);
+    try {
+      const opened = await openExternal(url);
+      if (token !== externalTokenRef.current) return;
+      setExternalFailure(opened ? null : destination);
+    } finally {
+      if (token === externalTokenRef.current) {
+        externalPendingRef.current = false;
+      }
+    }
   }, []);
   const openSetLimit = useCallback(() => {
     void openExternalDestination(KEYS_URL, 'openrouter.ai/settings/keys');
@@ -598,6 +758,22 @@ export default function OverviewScreen() {
   // when no enabled query has data yet — notably the regular-key tier.
   const refreshBusy = manualRefreshing || refreshing;
 
+  // The pull gate's deadline, handed to Screen as the stamp it can retire
+  // itself: the newest server-named Retry-After deadline across the reads
+  // `onRefresh` above re-reads — the credential probe behind `verify()`,
+  // credits, and the hero analytics read. The previous/models secondaries
+  // are excluded: they are opportunistic reads already gated per query
+  // inside the handler, and their cooldowns surface in their own sections.
+  // `|| undefined` when no deadline is running, so the control renders
+  // enabled. (The credential branch below passes its own probe deadline
+  // instead — its handler re-reads nothing else.)
+  const refreshDisabledUntil =
+    Math.max(
+      credentialError?.retryAfterUntil ?? 0,
+      creditsQuery.error ? (toApiError(creditsQuery.error).retryAfterUntil ?? 0) : 0,
+      overviewQuery.error ? (toApiError(overviewQuery.error).retryAfterUntil ?? 0) : 0
+    ) || undefined;
+
   // Busy state for an explicit retry from the checking gate below. The
   // store's `isRevalidating` only covers a probe against an *already
   // connected* credential; a first check never sets it, so keying the retry
@@ -638,6 +814,12 @@ export default function OverviewScreen() {
   const spendUnavailable =
     series !== null && !series.hasValue && (displayedOverviewData?.adaptedRows.length ?? 0) > 0;
 
+  const displayedAdaptedRows = displayedOverviewData?.adaptedRows ?? [];
+  /** Any row reported a completion-token column (a measured 0 counts). */
+  const completionReportedOnScreen = displayedAdaptedRows.some(
+    (row) => (readNumber(row, 'tokens_completion') ?? readNumber(row, 'completion_tokens')) !== null
+  );
+
   /*
    * The chart's `geometry`, `a11y` and pan-gesture memos are keyed on these
    * two arrays. Handing it `series.points.map(...)` inline allocated fresh
@@ -656,6 +838,36 @@ export default function OverviewScreen() {
     () => series?.points.map((point) => point.v ?? 0) ?? EMPTY_NUMBERS,
     [series]
   );
+
+  // The chart caption facts, computed once per series instead of per
+  // render: the peak scan, the displayed-tie count and the shape/trend
+  // reads all walk every point, and both the chart's accessibility label
+  // and the visible caption below read them — recomputing on every parent
+  // render (any tab flip or range-store change above) repeated that work
+  // for identical strings. Keyed on `[series, formatMoney]` exactly: the
+  // tie count is a *displayed* tie (sub-cent buckets printing alike tie),
+  // so the money formatter is an input, not a constant. A tied peak must
+  // not be captioned "peak … on <one date>" — singling out one tied
+  // bucket's day would name a busiest day the displayed figures do not
+  // support, so consumers suppress the date whenever `tieCount > 1`.
+  const chartCaption = useMemo(() => {
+    const peak = series ? peakPoint(series) : null;
+    const peakLabel =
+      series && peak
+        ? series.granularity === 'hour'
+          ? formatTimestamp(new Date(peak.t), { timeZoneName: true })
+          : series.granularity === 'week'
+            ? `week of ${formatBucketLabel(new Date(peak.t), 'day')}`
+            : formatBucketLabel(new Date(peak.t), series.granularity)
+        : '';
+    return {
+      shape: series ? describeShape(series) : '',
+      trend: series ? trendDirection(series) : 'flat',
+      peak,
+      tieCount: peak && series ? peakTieCount(series, formatMoney) : 0,
+      peakLabel,
+    };
+  }, [series, formatMoney]); // eslint-disable-line react-hooks/exhaustive-deps -- formatMoney is module-scope stable; listed because the displayed-tie count is defined in terms of it
 
   /**
    * Deltas exist only when the comparison window genuinely produced numbers.
@@ -720,15 +932,52 @@ export default function OverviewScreen() {
 
   // Requests happened and every one was free: the honest zero-spend state.
   // The money figures demote and tokens take the chart's display slot.
+  // Gated on `summarizeRows`' per-row `spendFree` in the library — every
+  // row reported credit spend of exactly 0 and, when any row reported a
+  // BYOK column, BYOK spend of exactly 0 too, so a net-zero refund window
+  // (+$5/−$5) never headlines as free and a BYOK-only window ($0 credit
+  // beside positive BYOK traffic) is not free either. The BYOK limb
+  // engages because `OVERVIEW_STAT_METRICS` now requests `byok_usage`;
+  // before that metric rode along, this screen's "free" copy described
+  // credit spend only, by data availability rather than by claim.
   const spendFreeStats = stats?.spendFree ? stats : null;
 
   const modelsAdaptedRows = useMemo(
     () => (modelsQuery.data ? adaptRows(modelsQuery.data.rows) : []),
     [modelsQuery.data]
   );
+  // Top models freeze with the hero (see `useFrozenRowsPair` above): the
+  // hero's switching/retained state is the gate, so a ranking that settles
+  // on the new window while the hero still shows the previous one keeps
+  // rendering its frozen pair until the hero lands — the freshness suffix
+  // (the displayed window's label) and every section then describe one
+  // window — and a ranking whose own switch fails renders its retained
+  // rows under "Previous window" instead of an ErrorState.
+  const modelsFailedNoData = modelsQuery.data === undefined && modelsQuery.error !== null;
+  const showingFrozenAfterFailure = overviewFailedNoData && displayedFrozenOverview !== null;
+  const heroPreviousWindow = overviewQuery.isPlaceholderData || showingFrozenAfterFailure;
+  const frozenModels = useFrozenRowsPair({
+    rows: modelsAdaptedRows,
+    canFreeze:
+      modelsQuery.data !== undefined && !modelsQuery.isPlaceholderData && !heroPreviousWindow,
+    timeRange: requestedTimeRange,
+    epoch,
+    tier,
+    truncated: modelsQuery.data?.truncated ?? false,
+    updatedAt: modelsQuery.dataUpdatedAt,
+  });
+  const modelsShowFrozen =
+    frozenModels !== null &&
+    (modelsQuery.isPlaceholderData || modelsFailedNoData || heroPreviousWindow);
+  const displayedModelsRows =
+    modelsShowFrozen && frozenModels ? frozenModels.rows : modelsAdaptedRows;
+  const displayedModelsTruncated =
+    modelsShowFrozen && frozenModels
+      ? frozenModels.truncated
+      : (modelsQuery.data?.truncated ?? false);
   const topModelsRaw = useMemo(
     () =>
-      buildRanked(modelsAdaptedRows, {
+      buildRanked(displayedModelsRows, {
         dimension: MODEL_DIMENSION,
         valueColumn: COST_COLUMN,
         limit: MODEL_LIMIT,
@@ -737,7 +986,7 @@ export default function OverviewScreen() {
         // insertion order while claiming to be ranked by spend.
         tieBreak: 'tokens',
       }),
-    [modelsAdaptedRows]
+    [displayedModelsRows]
   );
 
   /**
@@ -747,7 +996,7 @@ export default function OverviewScreen() {
    * alone — so, like the chart's `series.hasValue` gate, reported-ness is
    * read from the source rows: some row carried the spend column.
    */
-  const rankingSpendReported = modelsAdaptedRows.some(
+  const rankingSpendReported = displayedModelsRows.some(
     (row) => readNumber(row, COST_COLUMN) !== null
   );
   const allZeroSpendValues =
@@ -886,7 +1135,7 @@ export default function OverviewScreen() {
     const node = chartSectionRef.current ? findNodeHandle(chartSectionRef.current) : null;
     const target = node ?? chartSectionRef.current;
     if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
-    announce('Showing last 90 days');
+    announce(`Showing ${ninetyDaySentenceLabel()}`);
   }, [range]);
 
   // Range switches keep the previous window on screen. A container `busy`
@@ -894,9 +1143,12 @@ export default function OverviewScreen() {
   // non-accessible iOS View surfaces nothing), so announce the transition
   // outright, once per flip (models-search pattern).
   const wasSwitchingRef = useRef(overviewQuery.isPlaceholderData);
+  const prevDisplayedLabelRef = useRef(timeRange.label);
   useEffect(() => {
     const wasSwitching = wasSwitchingRef.current;
     wasSwitchingRef.current = overviewQuery.isPlaceholderData;
+    const labelChanged = prevDisplayedLabelRef.current !== timeRange.label;
+    prevDisplayedLabelRef.current = timeRange.label;
     // The empty-window remedy already announced this switch (and moved
     // focus); a generic announce on top would say the same thing twice.
     // Consume the suppression before either announce below.
@@ -906,6 +1158,16 @@ export default function OverviewScreen() {
     }
     if (!wasSwitching && overviewQuery.isPlaceholderData) {
       announce('Showing previous window while the new range loads');
+    } else if (labelChanged && !wasSwitching && !overviewQuery.isPlaceholderData) {
+      // A range switch served straight from fresh cache: `isPlaceholderData`
+      // never flipped, so neither branch above fires even though the
+      // displayed window (and every figure) changed — back-and-forth
+      // toggling within `gcTime` is the most common exploration pattern and
+      // was completely silent. Announce the settled trend directly. Error
+      // settles are excluded (the retained-window notice carries those),
+      // as is first mount (`prevDisplayedLabelRef` starts at the first
+      // label, so `labelChanged` is false there).
+      if (!overviewQuery.error) announce(`Now showing the ${timeRange.label} trend`);
     } else if (wasSwitching && !overviewQuery.isPlaceholderData) {
       // A failed switch settles back onto the retained frozen window: it
       // is still the previous window (its scope label says so), so
@@ -920,23 +1182,6 @@ export default function OverviewScreen() {
     }
   }, [overviewQuery.isPlaceholderData, overviewQuery.error, timeRange.label]);
 
-  const freshness = useMemo(() => {
-    const stamps = [
-      keyQuery.dataUpdatedAt,
-      creditsQuery.dataUpdatedAt,
-      overviewQuery.dataUpdatedAt,
-      previousQuery.dataUpdatedAt,
-      modelsQuery.dataUpdatedAt,
-    ].filter((value): value is number => typeof value === 'number' && value > 0);
-    return stamps.length > 0 ? Math.max(...stamps) : null;
-  }, [
-    keyQuery.dataUpdatedAt,
-    creditsQuery.dataUpdatedAt,
-    overviewQuery.dataUpdatedAt,
-    previousQuery.dataUpdatedAt,
-    modelsQuery.dataUpdatedAt,
-  ]);
-
   /**
    * The §6.9 "refresh failed, cache valid" case: a query whose *most recent*
    * attempt failed while its earlier data is still rendered below.
@@ -948,15 +1193,71 @@ export default function OverviewScreen() {
    * would miss the first case; reading `error` alone would mislabel the second
    * as "showing data from…" when there is no data at all.
    *
+   * One extension: the hero with a retained frozen window counts as
+   * data-present — a failed range switch leaves `overviewQuery.data`
+   * undefined while the previous window is still on screen, and excluding
+   * it silenced that failure entirely (no freshness flip, no notice).
+   *
    * The newest failure wins, so a transport failure anywhere in the batch
-   * reports as offline rather than as a generic refresh failure.
+   * reports as offline rather than as a generic refresh failure. The failed
+   * query itself is kept, not just its error: the freshness line must stamp
+   * *that* query's data, not a sibling's newer success.
    */
-  const staleError = useMemo(() => {
+  const staleFailure = useMemo(() => {
     const failed = [previousQuery, keyQuery, creditsQuery, overviewQuery, modelsQuery]
-      .filter((query) => query.error !== null && query.data !== undefined)
+      .filter(
+        (query) =>
+          query.error !== null &&
+          (query.data !== undefined ||
+            (query === overviewQuery && displayedFrozenOverview !== null))
+      )
       .sort((a, b) => (b.errorUpdatedAt ?? 0) - (a.errorUpdatedAt ?? 0))[0];
-    return failed?.error ? toApiError(failed.error) : null;
-  }, [previousQuery, keyQuery, creditsQuery, overviewQuery, modelsQuery]);
+    return failed ?? null;
+  }, [previousQuery, keyQuery, creditsQuery, overviewQuery, modelsQuery, displayedFrozenOverview]);
+  const staleError = staleFailure?.error ? toApiError(staleFailure.error) : null;
+
+  const freshness = useMemo(() => {
+    const stamps = [
+      keyQuery.dataUpdatedAt,
+      creditsQuery.dataUpdatedAt,
+      overviewQuery.dataUpdatedAt,
+      previousQuery.dataUpdatedAt,
+      modelsQuery.dataUpdatedAt,
+      // A retained frozen ranking keeps its own settle stamp: after a
+      // failed switch the models query's new key has never succeeded, and
+      // the rows on screen are the previous window's (Usage's frozen-pairs
+      // precedent).
+      modelsShowFrozen && frozenModels ? frozenModels.updatedAt : 0,
+    ].filter((value): value is number => typeof value === 'number' && value > 0);
+    const latest = stamps.length > 0 ? Math.max(...stamps) : null;
+    // While a refresh failure is being shown, the line stamps the *failed*
+    // query's last success — the chart read 26 minutes ago must not read
+    // "just now" because the models read succeeded in between. (A failed
+    // switch's hero has no success stamp on the new key, so this falls
+    // through to the frozen window's stamp below.)
+    const failedStamp = staleFailure?.dataUpdatedAt ?? 0;
+    if (staleError && failedStamp > 0) return failedStamp;
+    // While the retained previous window is displayed (switch in flight or
+    // switch failed), the line stamps that window's own read: a sibling
+    // succeeding on the new window must not re-date the old one.
+    if (displayedFrozenOverview) {
+      return displayedFrozenOverview.dataUpdatedAt > 0
+        ? displayedFrozenOverview.dataUpdatedAt
+        : latest;
+    }
+    return latest;
+  }, [
+    keyQuery.dataUpdatedAt,
+    creditsQuery.dataUpdatedAt,
+    overviewQuery.dataUpdatedAt,
+    previousQuery.dataUpdatedAt,
+    modelsQuery.dataUpdatedAt,
+    modelsShowFrozen,
+    frozenModels,
+    staleError,
+    staleFailure,
+    displayedFrozenOverview,
+  ]);
 
   /**
    * Total first-load failure: every enabled read errored and nothing is
@@ -1003,6 +1304,15 @@ export default function OverviewScreen() {
     []
   );
 
+  // Deps are the icon map and its success stamp ONLY. Focus/online are
+  // deliberately not passed (Usage's `modelLeading` precedent): both flip
+  // on every tab switch / connectivity flap, and a fresh callback identity
+  // each time defeats `RankedBars`' row memos (`leading` is compared by
+  // identity), re-rendering every row mid-transition. Omitting both props
+  // lets `VendorLogo` resolve the signals at the leaf, so only the logo
+  // subtrees re-render on a flip. The stamp rides as `retryKey`: a
+  // successful provider-icons refetch re-enables URIs that transiently
+  // failed even when the candidate URLs are unchanged.
   const renderModelLeading = useCallback(
     (item: RankedItem) => {
       if (item.key === '__other__' || !item.key.includes('/'))
@@ -1015,15 +1325,14 @@ export default function OverviewScreen() {
           vendor={vendor}
           size={20}
           icons={providerIcons}
+          retryKey={providerIconsUpdatedAt}
           transitionMs={0}
-          focused={isFocused ?? true}
-          online={online}
         />
       ) : (
         <View style={{ width: 20, height: 20 }} />
       );
     },
-    [providerIcons, isFocused, online]
+    [providerIcons, providerIconsUpdatedAt]
   );
 
   /* ------------------------------------------------------ no credential -- */
@@ -1031,6 +1340,7 @@ export default function OverviewScreen() {
   if (!hydrated) {
     return (
       <Screen testID="overview-checking" contentStyle={FILL}>
+        <ScreenTitle title="Overview" />
         <OverviewSkeleton />
       </Screen>
     );
@@ -1109,8 +1419,10 @@ export default function OverviewScreen() {
           contentStyle={FILL}
           onRefresh={() => void retryCredential()}
           refreshing={credentialBusy}
+          refreshDisabledUntil={credentialError?.retryAfterUntil}
           refreshTitle={undefined}
         >
+          <ScreenTitle title="Overview" />
           <ErrorState
             error={credentialError}
             onRetry={() => void retryCredential()}
@@ -1121,6 +1433,7 @@ export default function OverviewScreen() {
     }
     return (
       <Screen testID="overview-checking" contentStyle={FILL}>
+        <ScreenTitle title="Overview" />
         <OverviewSkeleton />
       </Screen>
     );
@@ -1162,7 +1475,11 @@ export default function OverviewScreen() {
   const creditsSettled = creditsQuery.data !== undefined;
   const keySettled = keyQuery.data !== undefined;
   const overviewSettled = displayedOverviewData !== undefined;
-  const modelsSettled = modelsQuery.data !== undefined;
+  // A retained frozen ranking counts as settled: after a failed switch its
+  // rows are on screen under "Previous window" even though the new key has
+  // no data — the section must render those rows, not its ErrorState.
+  const modelsSettled =
+    modelsQuery.data !== undefined || (modelsShowFrozen && frozenModels !== null);
 
   // A range change keeps the previous window's rows on screen (see
   // `keepSameAccountData`) and the new ones replace them in one commit. While
@@ -1176,6 +1493,48 @@ export default function OverviewScreen() {
   // *its own* query is serving the previous window, not while a sibling
   // query happens to be stale.
   const overviewSwitching = overviewQuery.isPlaceholderData;
+
+  // A failed range switch (or bucket roll) retains the frozen previous
+  // window — and must *say so*: sighted users see the new range selected in
+  // the Segmented with no failure anywhere, and until now this was the only
+  // signal. One inline notice in the chart section, retrying the hero read.
+  // No explicit `announce()` here: `staleError` now treats the frozen-
+  // present hero as data-present, so the FreshnessNote's refresh-failed
+  // flip carries the screen-reader announcement — announcing in both places
+  // would speak the failure twice.
+  const frozenSwitchFailed = displayedFrozenOverview !== null && overviewFailedNoData;
+  const frozenFailureNotice = frozenSwitchFailed ? (
+    <PartialNotice
+      failedCount={1}
+      phrase={`Couldn't load ${requestedTimeRange.label} — showing the previous window`}
+      retryAccessibilityLabel="Retry loading the requested window"
+      onRetry={() => void overviewQuery.refetch()}
+      busy={overviewQuery.isFetching}
+      paused={overviewQuery.fetchStatus === 'paused'}
+    />
+  ) : null;
+
+  // The previous-period read failed with nothing cached: the deltas simply
+  // vanish, pixel-identical to a genuinely empty previous window. Say which
+  // it was, inline, with its own retry — distinct from the empty-previous
+  // no-delta state, which settles with data and never reaches this branch.
+  const previousReadFailedNoData =
+    canAnalytics &&
+    overviewSettled &&
+    !overviewQuery.isPlaceholderData &&
+    previousQuery.data === undefined &&
+    previousQuery.error !== null &&
+    !previousStatsForDelta;
+  const previousFailureNotice = previousReadFailedNoData ? (
+    <PartialNotice
+      failedCount={1}
+      phrase="Couldn't load the previous period — comparisons unavailable"
+      retryAccessibilityLabel="Retry loading the previous period"
+      onRetry={() => void previousQuery.refetch()}
+      busy={previousQuery.isFetching}
+      paused={previousQuery.fetchStatus === 'paused'}
+    />
+  ) : null;
 
   // The capabilities this credential is missing, for the one combined gate
   // after Key limits: a regular key lacks both, a Management key neither.
@@ -1194,30 +1553,19 @@ export default function OverviewScreen() {
       ? formatPointRangeLabel(firstPoint.t, lastPoint.t, series?.granularity)
       : null;
 
-  const peak = series ? peakPoint(series) : null;
-  const trend = series ? trendDirection(series) : 'flat';
-  // How many buckets share the peak *as displayed* (sub-cent buckets that
-  // both print as e.g. $10.00 tie). A tied peak must not be captioned
-  // "peak … on <one date>" — singling out one tied bucket's day would name
-  // a busiest day the displayed figures do not support.
-  const peakTies = peak && series ? peakTieCount(series, formatMoney) : 0;
-  const peakLabel = series
-    ? series.granularity === 'hour'
-      ? formatTimestamp(new Date(peak?.t ?? 0), { timeZoneName: true })
-      : series.granularity === 'week'
-        ? `week of ${formatBucketLabel(new Date(peak?.t ?? 0), 'day')}`
-        : formatBucketLabel(new Date(peak?.t ?? 0), series.granularity)
-    : '';
+  // The memoised caption facts (see `chartCaption` above): the peak's day
+  // is suppressed whenever `tieCount > 1`, for the reason given there.
+  const { peak, trend, tieCount: peakTies, peakLabel, shape } = chartCaption;
   const chartAccessibilityLabel =
     series && peak
-      ? `Spend over time. ${formatMoney(series.windowTotal)} total${series.trimmedPartialBucket && series.trimmedBucketValue !== 0 ? ` including the current ${series.granularity === 'week' ? 'week' : series.granularity === 'hour' ? 'hour' : 'partial period'} to date` : ''}. Peak ${formatMoney(peak.v ?? series.peak)}${peakTies > 1 ? '' : ` on ${peakLabel}`}. ${describeShape(series)}. ${trendWord(trend)}.`
+      ? `Spend over time. ${formatMoney(series.windowTotal)} total${series.trimmedPartialBucket && series.trimmedBucketValue !== 0 ? ` including the current ${series.granularity === 'week' ? 'week' : series.granularity === 'hour' ? 'hour' : 'partial period'} to date` : ''}. Peak ${formatMoney(peak.v ?? series.peak)}${peakTies > 1 ? '' : ` on ${peakLabel}`}. ${shape}. ${trendWord(trend)}.`
       : undefined;
 
   const externalFailureNotice = (destination: string) =>
     externalFailure === destination ? (
       <Notice
         tone="warning"
-        title="Couldn't open your browser"
+        title="Couldn't open that page"
         body={`Go to ${destination} yourself.`}
         alert
       />
@@ -1228,7 +1576,7 @@ export default function OverviewScreen() {
   const showLast90DaysAction =
     range !== '90d' ? (
       <Button
-        label="Show last 90 days"
+        label={`Show ${ninetyDaySentenceLabel()}`}
         variant="secondary"
         size="sm"
         onPress={() => {
@@ -1273,6 +1621,7 @@ export default function OverviewScreen() {
       <Screen
         onRefresh={onRefresh}
         refreshing={refreshBusy}
+        refreshDisabledUntil={refreshDisabledUntil}
         refreshTitle={undefined}
         testID="overview-screen"
       >
@@ -1292,6 +1641,7 @@ export default function OverviewScreen() {
       <Screen
         onRefresh={onRefresh}
         refreshing={refreshBusy}
+        refreshDisabledUntil={refreshDisabledUntil}
         refreshTitle={freshness === null ? undefined : formatLastUpdated(freshness)}
         testID="overview-screen"
       >
@@ -1310,6 +1660,7 @@ export default function OverviewScreen() {
     <Screen
       onRefresh={onRefresh}
       refreshing={refreshBusy}
+      refreshDisabledUntil={refreshDisabledUntil}
       // §6.9: the `RefreshControl`'s title states the data's age, so a pull
       // that has not resolved yet still tells the user what they are looking at.
       // `null` leaves the title unset rather than asserting an age nobody has.
@@ -1467,12 +1818,13 @@ export default function OverviewScreen() {
       {canAnalytics ? (
         analyticsAllEmpty ? (
           <Section>
-            <View>
+            <View style={{ gap: theme.spacing.md }}>
               <SectionHeader
                 title="Spend over time"
                 scope={displayedFrozenOverview ? 'Previous window' : undefined}
                 titleRef={chartSectionRef}
               />
+              {frozenFailureNotice}
               <Surface level="base" padding={theme.spacing.lg}>
                 <EmptyState
                   compact
@@ -1493,6 +1845,7 @@ export default function OverviewScreen() {
                 scope={displayedFrozenOverview ? 'Previous window' : undefined}
                 titleRef={chartSectionRef}
               />
+              {frozenFailureNotice}
               {!overviewSettled ? (
                 overviewQuery.isPending ? (
                   isOfflinePending(overviewQuery.isPending, overviewQuery.fetchStatus, online) ? (
@@ -1573,14 +1926,26 @@ export default function OverviewScreen() {
                     <Text variant="overline" tone="tertiary">
                       Tokens
                     </Text>
+                    {/* Gated on `hasTokens` like the Tokens tile below: a
+                        prompt-only window's partial sum must not print as
+                        the confident display total. Unreported pair dashes
+                        (`formatTokens(null)`) and says so in its label. */}
                     <Text
                       variant="display"
-                      accessibilityLabel={plural(
-                        spendFreeStats.promptTokens + spendFreeStats.completionTokens,
-                        'token'
-                      )}
+                      accessibilityLabel={
+                        spendFreeStats.hasTokens
+                          ? plural(
+                              spendFreeStats.promptTokens + spendFreeStats.completionTokens,
+                              'token'
+                            )
+                          : 'Tokens not reported'
+                      }
                     >
-                      {formatTokens(spendFreeStats.promptTokens + spendFreeStats.completionTokens)}
+                      {formatTokens(
+                        spendFreeStats.hasTokens
+                          ? spendFreeStats.promptTokens + spendFreeStats.completionTokens
+                          : null
+                      )}
                     </Text>
                     <Text variant="captionStrong" tone="secondary">
                       All requests free in this window
@@ -1619,7 +1984,7 @@ export default function OverviewScreen() {
                   <Text variant="caption" tone="tertiary">
                     {[
                       `${formatMoney(series.windowTotal)} total`,
-                      describeShape(series),
+                      shape,
                       `~${formatMoney(dailyMean(series, timeRange))}/day`,
                       // The a11y label already announced the peak day and
                       // the trend; sighted readers get the same salient
@@ -1634,11 +1999,10 @@ export default function OverviewScreen() {
                       .filter(Boolean)
                       .join(' · ')}
                   </Text>
-                  {chartRangeLabel ? (
-                    <Text variant="micro" tone="tertiary">
-                      {chartRangeLabel}
-                    </Text>
-                  ) : null}
+                  {/* No range micro line here (Usage parity): the TickAxis
+                      already labels the first/last buckets and the freshness
+                      suffix states the window — restating it a third time
+                      made this footer up to four lines of small text. */}
                   {series.trimmedPartialBucket && series.trimmedBucketValue !== 0 ? (
                     <Text variant="micro" tone="tertiary">
                       {series.granularity === 'week'
@@ -1678,80 +2042,97 @@ export default function OverviewScreen() {
                   <SkeletonStats count={4} wrap accessibilityLabel="Loading this period" />
                 )
               ) : null
-            ) : stats === null ? null : (
-              <Surface level="base" padding={theme.spacing.lg}>
-                <View style={[styles.grid, { gap: theme.spacing.lg }]}>
-                  <Stat
-                    label="Requests"
-                    reserveDeltaSlot
-                    reserveLabelLines
-                    reserveDetailSlot
-                    value={stats.requestsReported ? formatInteger(stats.requests) : '—'}
-                    delta={requestsDelta.delta}
-                    deltaTone="neutral"
-                    detail={requestsDelta.detail}
-                    style={styles.cell}
-                  />
-                  <Stat
-                    label="Tokens"
-                    reserveDeltaSlot
-                    reserveLabelLines
-                    reserveDetailSlot
-                    value={formatTokens(totalTokens)}
-                    delta={tokensDelta.delta}
-                    deltaTone="neutral"
-                    detail={tokensDelta.detail}
-                    style={styles.cell}
-                  />
-                  <Stat
-                    label="Cost per request"
-                    reserveDeltaSlot
-                    reserveLabelLines
-                    reserveDetailSlot
-                    value={spendUnavailable ? formatMoney(null) : formatMoney(stats.costPerRequest)}
-                    delta={costPerRequestDelta.delta}
-                    deltaTone="semantic"
-                    higherIsBetter={false}
-                    detail={
-                      spendUnavailable
-                        ? 'Spend not reported'
-                        : (costPerRequestDelta.detail ??
-                          (stats.spendFree ? 'All requests free' : undefined))
-                    }
-                    style={styles.cell}
-                  />
-                  {stats.reasoningShare !== null ? (
-                    <Stat
-                      label="Reasoning share"
-                      reserveDeltaSlot
-                      reserveLabelLines
-                      reserveDetailSlot
-                      value={formatPercent(stats.reasoningShare, { decimals: 0 })}
-                      detail={`of ${formatTokens(stats.completionTokens)} output`}
-                      style={styles.cell}
-                    />
-                  ) : (
-                    <Stat
-                      label="Reasoning share"
-                      reserveDeltaSlot
-                      reserveLabelLines
-                      reserveDetailSlot
-                      value="—"
-                      // `reasoningShare` is null for two different causes
-                      // (mirrors Usage's InsightCard): no completion
-                      // tokens at all, or a window whose rows carried
-                      // completion tokens but no reported reasoning
-                      // column. Only the first may claim there were no
-                      // output tokens.
-                      detail={
-                        stats.completionTokens > 0 ? 'Reasoning not reported' : 'No output tokens'
-                      }
-                      style={styles.cell}
-                    />
-                  )}
-                </View>
-                {displayedOverviewData?.truncated ? <TruncationNote /> : null}
-              </Surface>
+            ) : (
+              <>
+                {previousFailureNotice}
+                {stats === null ? null : (
+                  <Surface level="base" padding={theme.spacing.lg}>
+                    <View style={[styles.grid, { gap: theme.spacing.lg }]}>
+                      <Stat
+                        label="Requests"
+                        reserveDeltaSlot
+                        reserveLabelLines
+                        reserveValueLines
+                        reserveDetailSlot
+                        value={stats.requestsReported ? formatInteger(stats.requests) : '—'}
+                        delta={requestsDelta.delta}
+                        deltaTone="neutral"
+                        detail={requestsDelta.detail}
+                        style={styles.cell}
+                      />
+                      <Stat
+                        label="Tokens"
+                        reserveDeltaSlot
+                        reserveLabelLines
+                        reserveValueLines
+                        reserveDetailSlot
+                        value={formatTokens(totalTokens)}
+                        delta={tokensDelta.delta}
+                        deltaTone="neutral"
+                        detail={tokensDelta.detail}
+                        style={styles.cell}
+                      />
+                      <Stat
+                        label="Cost per request"
+                        reserveDeltaSlot
+                        reserveLabelLines
+                        reserveValueLines
+                        reserveDetailSlot
+                        value={
+                          spendUnavailable ? formatMoney(null) : formatMoney(stats.costPerRequest)
+                        }
+                        delta={costPerRequestDelta.delta}
+                        deltaTone="semantic"
+                        higherIsBetter={false}
+                        detail={
+                          spendUnavailable
+                            ? 'Spend not reported'
+                            : (costPerRequestDelta.detail ??
+                              (spendFreeStats ? 'All requests free' : undefined))
+                        }
+                        style={styles.cell}
+                      />
+                      {stats.reasoningShare !== null ? (
+                        <Stat
+                          label="Reasoning share"
+                          reserveDeltaSlot
+                          reserveLabelLines
+                          reserveValueLines
+                          reserveDetailSlot
+                          value={formatPercent(stats.reasoningShare, { decimals: 0 })}
+                          detail={`of ${formatTokens(stats.completionTokens)} output`}
+                          style={styles.cell}
+                        />
+                      ) : (
+                        <Stat
+                          label="Reasoning share"
+                          reserveDeltaSlot
+                          reserveLabelLines
+                          reserveValueLines
+                          reserveDetailSlot
+                          value="—"
+                          // `reasoningShare` is null for three different causes
+                          // (mirrors Usage's InsightCard): completion tokens
+                          // exist but reasoning was not reported; a reported
+                          // completion column measured zero; or the completion
+                          // column was never reported at all (prompt-only rows)
+                          // — where a 0 sum is missing data, not measured
+                          // absence, and must not claim "no output tokens".
+                          detail={
+                            stats.completionTokens > 0
+                              ? 'Reasoning not reported'
+                              : completionReportedOnScreen
+                                ? 'No output tokens'
+                                : 'Output tokens not reported'
+                          }
+                          style={styles.cell}
+                        />
+                      )}
+                    </View>
+                    {displayedOverviewData?.truncated ? <TruncationNote /> : null}
+                  </Surface>
+                )}
+              </>
             )}
           </View>
         </Section>
@@ -1908,6 +2289,7 @@ export default function OverviewScreen() {
                   value={formatMoney(keyUsage.daily)}
                   align="left"
                   reserveLabelLines
+                  reserveValueLines
                   reserveDetailSlot
                   style={styles.keyStat}
                 />
@@ -1917,6 +2299,7 @@ export default function OverviewScreen() {
                   value={formatMoney(keyUsage.weekly)}
                   align="left"
                   reserveLabelLines
+                  reserveValueLines
                   reserveDetailSlot
                   style={styles.keyStat}
                 />
@@ -1926,6 +2309,7 @@ export default function OverviewScreen() {
                   value={formatMoney(keyUsage.monthly)}
                   align="left"
                   reserveLabelLines
+                  reserveValueLines
                   reserveDetailSlot
                   style={styles.keyStat}
                 />
@@ -1953,7 +2337,9 @@ export default function OverviewScreen() {
           <View style={{ gap: theme.spacing.md }}>
             <SectionHeader
               title="Top models"
-              scope={modelsQuery.isPlaceholderData ? 'Previous window' : undefined}
+              scope={
+                modelsShowFrozen || modelsQuery.isPlaceholderData ? 'Previous window' : undefined
+              }
             />
             {!modelsSettled ? (
               modelsQuery.isPending ? (
@@ -1965,7 +2351,11 @@ export default function OverviewScreen() {
                     onRetry={
                       modelsQuery.fetchStatus === 'paused'
                         ? undefined
-                        : () => void modelsQuery.refetch()
+                        : () => {
+                            void overviewQuery.refetch();
+                            void previousQuery.refetch();
+                            void modelsQuery.refetch();
+                          }
                     }
                     paused={modelsQuery.fetchStatus === 'paused'}
                     busy={modelsQuery.isFetching}
@@ -1978,19 +2368,34 @@ export default function OverviewScreen() {
                   compact
                   style={STATE}
                   error={toApiError(modelsQuery.error)}
+                  // Retry re-reads every analytics query, not only the
+                  // ranking: the three reads share one window, and a
+                  // ranking-only retry would leave the hero and the deltas
+                  // failed beside a refreshed Top models (the chart
+                  // section's retry does the same for its pair).
                   onRetry={
                     modelsQuery.fetchStatus === 'paused'
                       ? undefined
-                      : () => void modelsQuery.refetch()
+                      : () => {
+                          void overviewQuery.refetch();
+                          void previousQuery.refetch();
+                          void modelsQuery.refetch();
+                        }
                   }
                   paused={modelsQuery.fetchStatus === 'paused'}
                   busy={modelsQuery.isFetching}
                 />
               ) : null
             ) : topModelsRaw.length === 0 ? (
-              <Text variant="caption" tone="secondary">
-                No models recorded in this window.
-              </Text>
+              <Surface level="base" padding={theme.spacing.lg}>
+                <EmptyState
+                  compact
+                  icon="usage"
+                  style={STATE}
+                  title="No models recorded in this window"
+                  body="No spend or requests were recorded for any model in this window."
+                />
+              </Surface>
             ) : (
               <View style={{ gap: theme.spacing.md }}>
                 {spendUnreportedRanking ? (
@@ -2021,7 +2426,7 @@ export default function OverviewScreen() {
                   accessibilityLabel="Top models"
                   accessibilityHint="Opens the model detail page"
                 />
-                {modelsQuery.data?.truncated ? <TruncationNote /> : null}
+                {displayedModelsTruncated ? <TruncationNote /> : null}
               </View>
             )}
           </View>
@@ -2051,6 +2456,20 @@ function RemedyRow({
       accessibilityLabel={label}
       accessibilityHint={hint}
       onPress={onPress}
+      {...(Platform.OS === 'web'
+        ? ({
+            // Web keyboard activation, mirroring InlineLink: RNW renders a
+            // role="link" Pressable as an anchor whose keyup activation is
+            // suppressed, so Enter-on-keydown is exactly-once (key repeat
+            // ignored). Native keeps the plain tap target — this row has
+            // no disabled state to gate on.
+            onKeyDown: (e: { key: string; preventDefault?: () => void; repeat?: boolean }) => {
+              if (e.key !== 'Enter' || e.repeat) return;
+              e.preventDefault?.();
+              onPress();
+            },
+          } as Record<string, unknown>)
+        : null)}
       style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => [
         styles.remedyRow,
         focused

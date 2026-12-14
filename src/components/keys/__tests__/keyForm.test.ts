@@ -2,8 +2,8 @@
  * Shared key-form copy pins.
  *
  * `resetCaption` is the one refill explanation both key screens render (the
- * Keys tab's create sheet, the detail screen's edit form and that screen's
- * cap-amount hint): two inline copies of it had already drifted once, so the
+ * Keys tab's create sheet and the detail screen's edit form): two inline
+ * copies of it had already drifted once, so the
  * wording is pinned here in the module that owns it. The uncapped-label pin
  * guards the consolidation the same way — `UNCAPPED_TERM` must stay the
  * canonical `NO_SPEND_CAP_LABEL` from `lib/format/numbers`, never a second
@@ -11,7 +11,21 @@
  */
 
 import { NO_SPEND_CAP_LABEL } from '../../../lib/format/numbers';
-import { UNCAPPED_TERM, capMeterCaption, displayName, resetCaption } from '../keyForm';
+import {
+  NAME_HINT,
+  NAME_PLACEHOLDER,
+  UNCAPPED_TERM,
+  capMeterCaption,
+  displayName,
+  resetCaption,
+} from '../keyForm';
+
+describe('name field copy', () => {
+  it('keeps the one placeholder/hint wording both screens render', () => {
+    expect(NAME_PLACEHOLDER).toBe('What this key is for');
+    expect(NAME_HINT).toBe('A short description of what this key is used for');
+  });
+});
 
 describe('resetCaption', () => {
   it('states that a never-reset cap does not refill automatically', () => {

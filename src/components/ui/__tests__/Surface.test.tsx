@@ -11,13 +11,13 @@
  */
 
 import { render, screen } from '@testing-library/react-native';
-import React from 'react';
+import React, { useContext } from 'react';
 import { StyleSheet, Text as RNText } from 'react-native';
 
 import { themes, type Theme } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
 
-import { Surface, type SurfaceLevel } from '../Surface';
+import { Surface, SurfaceLevelContext, type SurfaceLevel } from '../Surface';
 
 async function renderSurface(element: React.ReactElement) {
   return render(<ThemeProvider>{element}</ThemeProvider>);
@@ -172,6 +172,49 @@ describe('Surface elevation', () => {
       expect(style.elevation).toBeUndefined();
     }
   );
+});
+
+describe('Surface level context', () => {
+  function LevelReader() {
+    const level = useContext(SurfaceLevelContext);
+    return <RNText testID="surface-level">{level ?? 'none'}</RNText>;
+  }
+
+  it('provides sunken to descendants of a sunken surface', async () => {
+    await renderSurface(
+      <Surface level="sunken">
+        <LevelReader />
+      </Surface>
+    );
+    expect(screen.getByTestId('surface-level').props.children).toBe('sunken');
+  });
+
+  it('provides base to descendants of a base surface', async () => {
+    await renderSurface(
+      <Surface level="base">
+        <LevelReader />
+      </Surface>
+    );
+    expect(screen.getByTestId('surface-level').props.children).toBe('base');
+  });
+
+  it('resets at a nested surface instead of leaking the outer sunken level', async () => {
+    // A base card inside a sunken well must press its rows with the base
+    // fill, not the sunken one: every Surface provides its own level.
+    await renderSurface(
+      <Surface level="sunken">
+        <Surface level="base">
+          <LevelReader />
+        </Surface>
+      </Surface>
+    );
+    expect(screen.getByTestId('surface-level').props.children).toBe('base');
+  });
+
+  it('reads none with no enclosing surface', async () => {
+    await renderSurface(<LevelReader />);
+    expect(screen.getByTestId('surface-level').props.children).toBe('none');
+  });
 });
 
 describe('Surface radius and padding', () => {

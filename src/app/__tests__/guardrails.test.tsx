@@ -499,7 +499,7 @@ describe('editor fields', () => {
     const result = await openEditor();
     expect(result.getByText(/Allowed models/)).toBeTruthy();
     expect(result.getByText('Managed on the web')).toBeTruthy();
-    expect(result.getByText('Open web editor')).toBeTruthy();
+    expect(result.getByText('Open key settings')).toBeTruthy();
   });
 
   it('does not show the name error on a fresh create sheet until touched', async () => {
@@ -509,11 +509,19 @@ describe('editor fields', () => {
     const name = await waitFor(() => result.getByLabelText('Guardrail name'), {
       timeout: 5_000,
     });
-    expect(result.queryByText('A guardrail needs a name.')).toBeNull();
+    expect(
+      result.queryByText('A guardrail needs a name.', { includeHiddenElements: true })
+    ).toBeNull();
 
     await userEvent.type(name, 'x');
     await userEvent.clear(name);
-    await waitFor(() => expect(result.getByText('A guardrail needs a name.')).toBeTruthy());
+    // Field errors are accessibility-hidden copies natively (the input's
+    // hint carries the same words), so queries opt into hidden elements.
+    await waitFor(() =>
+      expect(
+        result.getByText('A guardrail needs a name.', { includeHiddenElements: true })
+      ).toBeTruthy()
+    );
   });
 });
 
@@ -637,7 +645,7 @@ describe('unassigning a subject', () => {
     await waitFor(() => result.getByText('Alpha'), { timeout: 5_000 });
 
     // First tap only arms the confirmation — removing a subject instantly
-    // un-restricts it, so one mistapped ghost button must not be enough.
+    // un-restricts it, so one mistap must not be enough.
     await fireEvent.press(result.getByTestId('unassign-k1'));
     expect(mockedOpenrouter.unassignKeysFromGuardrail).not.toHaveBeenCalled();
     expect(result.getByText(/Stop governing Alpha\?/)).toBeTruthy();
@@ -683,6 +691,46 @@ describe('the assignment picker', () => {
     await waitFor(() => expect(result.getByText('assign exploded')).toBeTruthy());
     expect(result.getByText('Assign 1 key')).toBeTruthy();
     expect(result.getByText('Alpha')).toBeTruthy();
+  });
+
+  it('retains an assign outcome when the card collapses mid-flight (#12)', async () => {
+    givenApi({ fetchApiKeys: TWO_KEYS });
+    let rejectAssign: (error: Error) => void = () => {};
+    (mockedOpenrouter.assignKeysToGuardrail as jest.Mock).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectAssign = reject as (error: Error) => void;
+        })
+    );
+
+    const result = await showAssignments();
+    await waitFor(() => result.getByText('Assign keys'), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Alpha'));
+    await fireEvent.press(result.getByText('Assign 1 key'));
+    await waitFor(() =>
+      expect(mockedOpenrouter.assignKeysToGuardrail).toHaveBeenCalledWith(
+        'g1',
+        ['k1'],
+        expect.anything()
+      )
+    );
+
+    // Collapse while the mutation is in flight: the section unmounts, but
+    // the screen-level mutation must still land its outcome.
+    await fireEvent.press(result.getByText('Hide details'));
+    await act(async () => {
+      rejectAssign(new Error('assign exploded'));
+    });
+
+    await fireEvent.press(result.getByText('Show details'));
+    // The retained error renders on remount, and the half-made pick is
+    // still there — no blind duplicate Assign invited by a silent loss.
+    await waitFor(() => expect(result.getByText('assign exploded')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+    expect(result.getByText('Assign 1 key')).toBeTruthy();
   });
 
   it('closes on success and shows the subject by name, not hash', async () => {
@@ -825,9 +873,15 @@ describe('what a guardrail governs', () => {
     });
 
     const result = await showAssignments();
-    await fireEvent.press(result.getByText('Assign members'));
-
-    await waitFor(() => expect(result.getByText('Dana Okafor')).toBeTruthy());
+    // No picker press here: expanding the card already enables the roster
+    // read, and the assigned row names Dana from it directly. Pressing
+    // "Assign members" instead raced that read — the opener renders while
+    // the roster is pending, then unmounts once it lands and finds the
+    // sole member already assigned, so the press target vanished under
+    // load (the button's absence post-roster is the correct behaviour).
+    await waitFor(() => expect(result.getByText('Dana Okafor')).toBeTruthy(), {
+      timeout: 5_000,
+    });
     expect(result.queryByText('user_2abc')).toBeNull();
     // `assigned_by` resolves through the roster or is dropped — never the raw id.
     expect(result.queryByText(/user_1owner/)).toBeNull();
@@ -849,12 +903,24 @@ describe('what a guardrail governs', () => {
     // The header mixes the server total with page-only ZDR/capped counts, so
     // those segments must carry the same "of those shown" qualifier the
     // notice states — otherwise they read as account-wide.
-    expect(result.getByText(/enforcing ZDR for at least one provider of those shown/)).toBeTruthy();
+    expect(result.getByText(/with ZDR on for at least one provider of those shown/)).toBeTruthy();
     expect(result.getByText(/The counts above are of those shown/)).toBeTruthy();
   });
 });
 
 describe('deleting a guardrail', () => {
+  it('renders no phantom delete error for a __proto__ guardrail id (#13)', async () => {
+    givenApi({ fetchGuardrails: { data: [{ ...GUARDRAIL, id: '__proto__' }], totalCount: 1 } });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByLabelText('Delete Production'));
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    // No error has been attempted, so no ErrorState may render inside the
+    // confirmation — on a plain-object map the inherited Object.prototype
+    // read as this card's deleteError before any attempt.
+    expect(result.queryByText(/Object/)).toBeNull();
+  });
+
   it('keeps Keep it disabled while the delete is in flight, so a failure stays visible', async () => {
     let resolveDelete: (value: unknown) => void = () => {};
     (mockedOpenrouter.deleteGuardrail as jest.Mock).mockImplementation(
@@ -941,8 +1007,17 @@ describe('the member assignment picker (screen level)', () => {
   it('unassigns a member only after the inline confirm naming them', async () => {
     givenApi({
       fetchAllOrganizationMembers: {
-        data: [{ id: 'u1', first_name: 'Mia', last_name: 'Member', email: 'mia@example.com' }],
-        totalCount: 1,
+        // Bea is the second, unassigned member: with Mia as the sole roster
+        // entry the "Assign members" opener unmounts as soon as the roster
+        // lands (nobody left to assign), so a press raced the read and
+        // intermittently found no target. Her presence keeps the opener
+        // mounted post-roster, which is also the production shape this
+        // flow needs — an opener that exists only while loading.
+        data: [
+          { id: 'u1', first_name: 'Mia', last_name: 'Member', email: 'mia@example.com' },
+          { id: 'u2', first_name: 'Bea', last_name: 'Member', email: 'bea@example.com' },
+        ],
+        totalCount: 2,
       },
       fetchAllGuardrailMemberAssignments: {
         data: [
@@ -960,6 +1035,9 @@ describe('the member assignment picker (screen level)', () => {
     });
     const result = await showAssignments();
     // Opening the picker loads the roster the assigned row names itself from.
+    // Wait for the opener (mirroring the assign test above) rather than
+    // pressing it synchronously out of the roster-pending window.
+    await waitFor(() => result.getByText('Assign members'), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Assign members'));
     await waitFor(() => result.getByText('Mia Member'), { timeout: 5_000 });
     await fireEvent.press(result.getByTestId('unassign-u1'));
@@ -1094,12 +1172,79 @@ describe('a fully-duplicate Load-more page stalls honestly (#7)', () => {
     await fireEvent.press(result.getByText('Load more guardrails'));
     await waitFor(() =>
       expect(
-        result.getByText('Load more returned rows already shown — refresh to reconcile.')
+        result.getByText("Load more didn't return new guardrails — refresh to reconcile.")
       ).toBeTruthy()
     );
     expect(result.queryByText('OpenRouter returned no further guardrails.')).toBeNull();
     expect(result.getByText('Load more guardrails')).toBeTruthy();
     expect(result.getByText('Refresh guardrails')).toBeTruthy();
+  });
+});
+
+describe('an empty Load-more page consults the total (#6)', () => {
+  it('stalls instead of claiming exhaustion while the total says more exist', async () => {
+    // The old empty-page branch set exhausted without consulting the total
+    // fetched moments earlier, stranding the shortfall behind a false
+    // "no further guardrails" (the BYOK fix, applied identically).
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset ? { data: [], totalCount: 2 } : { data: [GUARDRAIL], totalCount: 2 }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() =>
+      expect(
+        result.getByText("Load more didn't return new guardrails — refresh to reconcile.")
+      ).toBeTruthy()
+    );
+    expect(result.queryByText('OpenRouter returned no further guardrails.')).toBeNull();
+    expect(result.getByText('Load more guardrails')).toBeTruthy();
+    expect(result.getByText('Refresh guardrails')).toBeTruthy();
+  });
+
+  it('exhausts when the known total is covered by what is loaded', async () => {
+    // The load-more page reports total 1 (rows were deleted concurrently,
+    // so the shorter total is the truth for this fetch): 1 loaded covers
+    // it, so exhaustion is honest. The first page's older total (2) keeps
+    // the footer mounted via the shortfall, which is what makes the
+    // exhausted line visible at all.
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset ? { data: [], totalCount: 1 } : { data: [GUARDRAIL], totalCount: 2 }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned no further guardrails.')).toBeTruthy()
+    );
+    expect(result.queryByText('Load more guardrails')).toBeNull();
+  });
+
+  it('stalls on an empty page that reports no total while a fetched total says more exist', async () => {
+    // knownTotal falls back to the previously fetched total: after a
+    // successful page fetch sets fetchedTotal=3, an empty page carrying
+    // no total must stall against it (2 loaded < 3), not exhaust.
+    const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (!params?.offset) return { data: [GUARDRAIL], totalCount: 3 };
+        if (params.offset === 1) return { data: [second], totalCount: 3 };
+        return { data: [], totalCount: null };
+      }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() =>
+      expect(
+        result.getByText("Load more didn't return new guardrails — refresh to reconcile.")
+      ).toBeTruthy()
+    );
+    expect(result.queryByText('OpenRouter returned no further guardrails.')).toBeNull();
   });
 });
 
@@ -1485,7 +1630,11 @@ describe('discard confirmation hardening', () => {
     const result = await openEditor();
     await fireEvent.press(result.getByText('Cap it'));
     await waitFor(() =>
-      expect(result.getByText('Enter a cap above $0, or choose No limit.')).toBeTruthy()
+      expect(
+        result.getByText('Enter a cap above $0, or choose No limit.', {
+          includeHiddenElements: true,
+        })
+      ).toBeTruthy()
     );
     // Validation no longer disables Save (#23): pressing it marks the field
     // touched and announces — it never silently does nothing, and it never
@@ -1495,7 +1644,11 @@ describe('discard confirmation hardening', () => {
     });
     await fireEvent.press(result.getByText('Save changes'));
     expect(mockedOpenrouter.updateGuardrail).not.toHaveBeenCalled();
-    expect(result.getByText('Enter a cap above $0, or choose No limit.')).toBeTruthy();
+    expect(
+      result.getByText('Enter a cap above $0, or choose No limit.', {
+        includeHiddenElements: true,
+      })
+    ).toBeTruthy();
   });
 });
 
@@ -1771,9 +1924,10 @@ describe('collapsed card: summary subtitle, description line, policy behind deta
     await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
     // Description renders as its own line under the header…
     expect(result.getByText('Live traffic')).toBeTruthy();
-    // …and the summary (cap · ZDR · assignments) is the subtitle, not demoted
-    // by the description the editor encourages.
-    expect(result.getByText(/No spend cap · ZDR for OpenAI · no assignments/)).toBeTruthy();
+    // …and the summary (ZDR · assignments; the cap lives in the value column,
+    // #2) is the subtitle, not demoted by the description.
+    expect(result.getByText(/ZDR for OpenAI · no assignments/)).toBeTruthy();
+    expect(result.queryByText(/No spend cap ·/)).toBeNull();
     // The cap value speaks the shared label (#2), never the old ad-hoc word.
     expect(result.getByText('No spend cap')).toBeTruthy();
     expect(result.queryByText('Uncapped')).toBeNull();
@@ -1945,17 +2099,14 @@ describe('successful create (#25)', () => {
     await fireEvent.press(nth(submit, submit.length - 1));
 
     await waitFor(() =>
-      expect(mockedOpenrouter.createGuardrail).toHaveBeenCalledWith(
-        {
-          name: 'New policy',
-          description: 'Fresh desc',
-          limit_usd: 25,
-          reset_interval: 'weekly',
-          enforce_zdr_anthropic: true,
-          allowed_data_regions: ['us'],
-        },
-        expect.anything()
-      )
+      expect(mockedOpenrouter.createGuardrail).toHaveBeenCalledWith({
+        name: 'New policy',
+        description: 'Fresh desc',
+        limit_usd: 25,
+        reset_interval: 'weekly',
+        enforce_zdr_anthropic: true,
+        allowed_data_regions: ['us'],
+      })
     );
     const body = ((mockedOpenrouter.createGuardrail as jest.Mock).mock.calls[0][0] ?? {}) as Record<
       string,
@@ -2007,13 +2158,19 @@ describe('successful create (#25)', () => {
       await fireEvent.press(nth(result.getAllByText('Create guardrail'), 0));
       await waitFor(() => result.getByLabelText('Guardrail name'), { timeout: 5_000 });
       // Fresh sheet: no error is shown yet, and the button is pressable.
-      expect(result.queryByText('A guardrail needs a name.')).toBeNull();
+      expect(
+        result.queryByText('A guardrail needs a name.', { includeHiddenElements: true })
+      ).toBeNull();
       const submitButtons = result.getAllByLabelText('Create guardrail');
       expect(nth(submitButtons, submitButtons.length - 1).props.accessibilityState).toMatchObject({
         disabled: false,
       });
       await fireEvent.press(nth(submitButtons, submitButtons.length - 1));
-      await waitFor(() => expect(result.getByText('A guardrail needs a name.')).toBeTruthy());
+      await waitFor(() =>
+        expect(
+          result.getByText('A guardrail needs a name.', { includeHiddenElements: true })
+        ).toBeTruthy()
+      );
       expect(mockedOpenrouter.createGuardrail).not.toHaveBeenCalled();
       expect(spy).toHaveBeenCalledWith('A guardrail needs a name.');
     } finally {
@@ -2340,7 +2497,7 @@ describe('policy rows: grouped stops and capped previews (#12/#21/#24)', () => {
     expect(
       result.getByLabelText(/^Models, model-0, model-1, model-2, model-3.*model-9/)
     ).toBeTruthy();
-    expect(result.getByLabelText(/^Zero data retention, Enforced for OpenAI, 1 of 5/)).toBeTruthy();
+    expect(result.getByLabelText(/^Zero data retention, ZDR on for OpenAI, 1 of 5/)).toBeTruthy();
     expect(result.getByLabelText(/^BYOK spend in this cap,/)).toBeTruthy();
     expect(result.getByLabelText(/^Email addresses, Redact/)).toBeTruthy();
     // Section titles are headings for rotor/headings navigation.
@@ -2354,6 +2511,26 @@ describe('policy rows: grouped stops and capped previews (#12/#21/#24)', () => {
     await waitFor(() => expect(findHeading(result, 'Guardrails')).toBeTruthy(), {
       timeout: 5_000,
     });
+  });
+
+  it('renders the checking-error retry instead of the Management gate (#22)', async () => {
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    const verify = jest.fn(async () => 'verified' as const);
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: null,
+        hydrated: true,
+        error: new ApiError({ kind: 'server', message: 'Credential check failed.' }),
+        verify,
+      });
+    });
+    await waitFor(() => expect(result.getByText('Credential check failed.')).toBeTruthy());
+    expect(result.getByLabelText('Try again')).toBeTruthy();
+    expect(result.queryByText(/needs a Management key/)).toBeNull();
+    await fireEvent.press(result.getByLabelText('Try again'));
+    expect(verify).toHaveBeenCalled();
   });
 });
 
@@ -2422,7 +2599,7 @@ describe('byok-parity spillover (#3/#7/#13/#14/#15/#18/#19/#20/#21/#24)', () => 
     expect(result.getByLabelText('Retry workspace names')).toBeTruthy();
   });
 
-  it('labels the counts and refresh retries distinctly (#15)', async () => {
+  it('labels the counts and refresh retries distinctly and wires each to its own read (#15/#22)', async () => {
     givenApiFailure('fetchAllKeyAssignments', new Error('counts exploded'));
     const result = await renderScreen(<GuardrailsScreen />);
     await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
@@ -2438,6 +2615,36 @@ describe('byok-parity spillover (#3/#7/#13/#14/#15/#18/#19/#20/#21/#24)', () => 
     });
     await waitFor(() => expect(result.getByLabelText('Retry guardrails')).toBeTruthy());
     expect(result.getByText('Production')).toBeTruthy();
+
+    // And the workspace-names read over its cached roster.
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(async () => {
+      throw new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' });
+    });
+    await act(async () => {
+      await client?.refetchQueries({ queryKey: ['workspaces', 'management', 1], exact: true });
+    });
+    await waitFor(() => expect(result.getByLabelText('Retry workspace names')).toBeTruthy());
+
+    // Each retry is wired to its own read (#22): pressing it gains exactly
+    // that fetcher a call and leaves its siblings untouched — a swapped
+    // onRetry (counts retry refetching workspaces, say) passed the label
+    // assertions above green. Counts are reset immediately before each
+    // press so the deliberate failures above (which raised the notices) do
+    // not pollute the check. The mocks still reject, so each notice
+    // survives to be pressed again.
+    const fetchers = {
+      'Retry assignment count': mockedOpenrouter.fetchAllKeyAssignments as jest.Mock,
+      'Retry workspace names': mockedOpenrouter.fetchWorkspaces as jest.Mock,
+      'Retry guardrails': mockedOpenrouter.fetchGuardrails as jest.Mock,
+    };
+    for (const [label, fetcher] of Object.entries(fetchers)) {
+      for (const mock of Object.values(fetchers)) mock.mockClear();
+      await fireEvent.press(result.getByLabelText(label));
+      await waitFor(() => expect(fetcher).toHaveBeenCalled());
+      for (const [otherLabel, other] of Object.entries(fetchers)) {
+        if (otherLabel !== label) expect(other).not.toHaveBeenCalled();
+      }
+    }
   });
 
   it('blocks Create and warns after an ambiguous create failure (#19)', async () => {

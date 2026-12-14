@@ -45,14 +45,21 @@ export interface ApiErrorOptions {
   code?: number | string;
   /** Short, safe-to-render explanation. */
   message: string;
-  /** What the user can do next. Rendered as a secondary line. */
-  remedy?: string;
+  /**
+   * What the user can do next. Rendered as a secondary line. `null` explicitly
+   * suppresses the kind-default remedy — the `remedyUrl` pattern below,
+   * applied to the text: without it a `server` error could never render
+   * remedy-free, because `??` would resurrect the kind default. `undefined`
+   * keeps the kind default.
+   */
+  remedy?: string | null;
   /**
    * Whether the failed request actually carried the credential. `false` is
    * only ever set by a transport that provably sent none (`auth: false` in
    * `client.ts`'s `attempt`, which attaches `Authorization` only when auth is
-   * on): a 401/403 from such a request cannot be the user's key's fault, so
-   * the classifier writes neutral copy instead of key-blaming copy. Left
+   * on): a 401/403 (or a credits/management hint on another 4xx) from such a
+   * request cannot be the user's key's fault, so the classifier writes
+   * neutral copy instead of key/account-blaming copy. Left
    * `undefined` by constructions that do not know (legacy/direct sites),
    * which read as "a key was presented" — the historical assumption.
    */
@@ -150,12 +157,12 @@ const KIND_DEFAULTS: Record<
   bad_request: { retryable: false },
   server: { retryable: true, remedy: 'OpenRouter had a problem. Try again shortly.' },
   parse: { retryable: false },
-  // Context-free on purpose: this remedy also renders inside Sheets and on
-  // Connect, where no pull-to-refresh gesture exists (the sheet's own
-  // primary action is the retry). List screens already pair it with a
-  // retry button *and* a pull gesture; neither needs the remedy to
-  // advertise the gesture.
-  unknown: { retryable: true, remedy: 'Try again.' },
+  // No remedy: `unknown` is retryable, so `ErrorState` already renders a
+  // filled "Try again" button above which a literal "Try again." remedy
+  // read as the same sentence twice — and made card heights jump as the
+  // failure kind changed between attempts (forbidden/not_found are
+  // headline-only). The button says it; the remedy adds nothing.
+  unknown: { retryable: true },
 };
 
 export class ApiError extends Error {
@@ -175,7 +182,14 @@ export class ApiError extends Error {
     this.kind = options.kind;
     this.status = options.status;
     this.code = options.code;
-    this.remedy = options.remedy ?? KIND_DEFAULTS[options.kind].remedy;
+    // `!== undefined`, not bare `??`: `null` is an explicit "no remedy"
+    // that must survive — `??` on its own would resurrect the kind default
+    // (`server`'s "Try again shortly."), the same trap `remedyUrl` below
+    // already avoids.
+    this.remedy =
+      options.remedy !== undefined
+        ? (options.remedy ?? undefined)
+        : KIND_DEFAULTS[options.kind].remedy;
     if (options.authenticated !== undefined) this.authenticated = options.authenticated;
     // `!== undefined`, not `??`: `null` is an explicit "no link" that must
     // survive — `??` would silently fall through to the kind default.
@@ -246,10 +260,14 @@ export function withRetryAfter(
     status: error.status,
     code: error.code,
     message: error.message,
+    // `?? null`, not bare `error.remedy`: an error whose remedy was
+    // explicitly suppressed (`remedy: null` at construction) carries
+    // `remedy === undefined`, and passing that back would resurrect the
+    // kind default on the rebuild. `null` re-suppresses it.
     remedy:
       retryAfterMs > MAX_HONOURED_RETRY_AFTER_MS
         ? retryAfterWaitRemedy(retryAfterMs)
-        : error.remedy,
+        : (error.remedy ?? null),
     retryable: error.retryable,
     authenticated: error.authenticated,
     remedyUrl: error.remedyUrl,
@@ -395,7 +413,7 @@ const CREDITS_HINT = /insufficient credits|not enough credits|add credits/i;
  */
 export interface ErrorFromResponseOptions {
   authenticated?: boolean;
-  remedy?: string;
+  remedy?: string | null;
   remedyUrl?: string | null;
 }
 
@@ -458,21 +476,15 @@ function errorFromResponseInternal(
   }
 
   if (status === 403) {
-    const msg = envelope?.message ?? '';
-    if (MANAGEMENT_HINT.test(msg)) {
-      return new ApiError({
-        kind: 'forbidden_management_key',
-        status,
-        code: envelope?.code,
-        message: 'This feature requires a Management API key.',
-        authenticated: options?.authenticated,
-        cause: body,
-      });
-    }
+    // The unauthenticated guard runs *before* the management-hint test: a
+    // key-less public request (the only `auth: false` routes) whose 403
+    // body happens to mention "management key" must not be answered with
+    // "create a Management key" copy (and its kind-default link) for a
+    // credential that was never sent — creating one cannot fix a public
+    // route. The request provably carried no key, so "your key" names
+    // nothing; neutral copy, no link, and the same transient-retry
+    // reading as the unauthenticated 401.
     if (unauthenticated) {
-      // The request provably carried no key (`auth: false`), so "your key"
-      // names a credential that was never sent. Neutral copy, no link, and
-      // the same transient-retry reading as the unauthenticated 401.
       return new ApiError({
         kind: 'forbidden',
         status,
@@ -482,6 +494,17 @@ function errorFromResponseInternal(
         remedyUrl: options?.remedyUrl ?? null,
         authenticated: false,
         retryable: true,
+        cause: body,
+      });
+    }
+    const msg = envelope?.message ?? '';
+    if (MANAGEMENT_HINT.test(msg)) {
+      return new ApiError({
+        kind: 'forbidden_management_key',
+        status,
+        code: envelope?.code,
+        message: 'This feature requires a Management API key.',
+        authenticated: options?.authenticated,
         cause: body,
       });
     }
@@ -544,7 +567,9 @@ function errorFromResponseInternal(
       status,
       code: envelope?.code,
       message: 'OpenRouter timed out the request.',
-      remedy: 'Try again.',
+      // No remedy: `bad_request` has no kind-default remedy, and an explicit
+      // "Try again." here only duplicated the filled retry button
+      // `ErrorState` renders for this (retryable) error.
       retryable: true,
       cause: body,
     });
@@ -552,14 +577,23 @@ function errorFromResponseInternal(
 
   if (status >= 400) {
     const msg = envelope?.message ?? '';
+    // The credits hint is gated on a credential having been presented, same
+    // as the 401/403 guards above: a key-less public request whose 4xx body
+    // mentions credits must not be told the (possibly disconnected) account
+    // is out of credits. `remedyUrl` rides along with the hint — kind
+    // `bad_request` is not one of `remedyLinkFor`'s link-deriving kinds, so
+    // without the string URL the credits page was dead prose.
+    const creditsHint = !unauthenticated && CREDITS_HINT.test(msg);
     return new ApiError({
       kind: 'bad_request',
       status,
       code: envelope?.code,
-      message: CREDITS_HINT.test(msg)
+      message: creditsHint
         ? 'Your OpenRouter account is out of credits.'
         : 'OpenRouter rejected the request.',
-      remedy: CREDITS_HINT.test(msg) ? 'Add credits at openrouter.ai/settings/credits.' : undefined,
+      remedy: creditsHint ? 'Add credits at openrouter.ai/settings/credits.' : undefined,
+      remedyUrl: creditsHint ? CREDITS_URL : undefined,
+      authenticated: options?.authenticated,
       cause: body,
     });
   }

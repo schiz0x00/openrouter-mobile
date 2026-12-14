@@ -38,6 +38,7 @@ import { AccessibilityInfo } from 'react-native';
 
 import ActivityScreen from '../activity';
 import { ApiError } from '../../lib/api/errors';
+import { generationSchema } from '../../lib/api/schemas';
 import { useCredentialStore } from '../../state/credential';
 import {
   givenApi,
@@ -115,6 +116,80 @@ describe('the request lookup', () => {
         params: { id: 'gen-1' },
       })
     );
+    // Exactly one push: the refetch `.then` owns the latch, so returning
+    // focus to Activity must not push a second (or trapped) copy.
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not re-push on blur→focus after a same-id retry, and pushes exactly once on changed data', async () => {
+    const focusSpy = jest.spyOn(
+      jest.requireMock('expo-router') as typeof ExpoRouter,
+      'useIsFocused'
+    );
+    try {
+      givenApi({ fetchGeneration: { id: 'gen-1' } });
+      const result = await renderScreen(<ActivityScreen />);
+      const field = await waitFor(() => result.getByLabelText('Generation ID'));
+      await fireEvent.changeText(field, 'gen-1');
+      await fireEvent.press(result.getByLabelText('Open request'));
+      await waitFor(() => expect(routerMock.push).toHaveBeenCalledTimes(1));
+
+      // Blur → focus (Back from detail): the settled lookup effect re-runs
+      // but the latch in `open` blocks a re-push — Back must stay live.
+      focusSpy.mockReturnValue(false);
+      await act(async () => {
+        onlineManager.setOnline(false);
+      });
+      focusSpy.mockReturnValue(true);
+      await act(async () => {
+        onlineManager.setOnline(true);
+      });
+      await act(async () => {});
+      expect(routerMock.push).toHaveBeenCalledTimes(1);
+
+      // Changed-data same-id re-read: the refetch answers with a fresh
+      // object (new data ref), so both the effect and the refetch `.then`
+      // offer the navigation — exactly one additional push may result.
+      givenApi({ fetchGeneration: { id: 'gen-1', node_type: 'inference' } });
+      await fireEvent.press(result.getByLabelText('Open request'));
+      await waitFor(() => expect(routerMock.push).toHaveBeenCalledTimes(2));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(routerMock.push).toHaveBeenCalledTimes(2);
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
+
+  it('clears a submitted lookup when the credential epoch changes, keeping typed input', async () => {
+    givenApiFailure(
+      'fetchGeneration',
+      new ApiError({ kind: 'not_found', message: 'That generation id is not on this account.' })
+    );
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(field, 'gen-1');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(result.getByText('That generation id is not on this account.')).toBeTruthy()
+    );
+
+    // Same-tier replacement bumps the epoch while the section stays
+    // mounted; the old lookup must not re-fetch/auto-open under the new
+    // credential, but the typed id survives for a deliberate re-submit.
+    givenApi({ fetchGeneration: { id: 'gen-1' } });
+    await act(async () => {
+      useCredentialStore.setState({ epoch: useCredentialStore.getState().epoch + 1 });
+    });
+    await waitFor(() =>
+      expect(result.queryByText('That generation id is not on this account.')).toBeNull()
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(routerMock.push).not.toHaveBeenCalled();
+    expect(result.getByLabelText('Generation ID').props.value).toBe('gen-1');
   });
 
   it('navigates with the submitted id when the server echoes a malformed one', async () => {
@@ -128,6 +203,30 @@ describe('the request lookup', () => {
     await fireEvent.changeText(field, 'gen-submitted1');
     await fireEvent.press(result.getByLabelText('Open request'));
 
+    await waitFor(() =>
+      expect(routerMock.push).toHaveBeenCalledWith({
+        pathname: '/generation/[id]',
+        params: { id: 'gen-submitted1' },
+      })
+    );
+  });
+
+  it('opens the submitted id when the real generation schema degrades a null server id', async () => {
+    // #30 companion: the schema now degrades a null/garbage server id to
+    // `null` instead of failing the whole record, so the lookup's open
+    // path must typecheck and behave with `data.id === null` — navigating
+    // with the id the user submitted rather than the absent echo. Pinned
+    // through the real schema so a schema revert fails here, not just in
+    // the schema suite.
+    const parsed = generationSchema.safeParse({ data: { id: null } });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.id).toBeNull();
+    givenApi({ fetchGeneration: parsed.data.data });
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(field, 'gen-submitted1');
+    await fireEvent.press(result.getByLabelText('Open request'));
     await waitFor(() =>
       expect(routerMock.push).toHaveBeenCalledWith({
         pathname: '/generation/[id]',
@@ -233,15 +332,18 @@ describe('the request lookup', () => {
     await waitFor(() =>
       expect(
         result.getByText(
-          'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
+          'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.',
+          { includeHiddenElements: true }
         )
       ).toBeTruthy()
     );
     const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
     expect(fetchGeneration).not.toHaveBeenCalled();
     expect(routerMock.push).not.toHaveBeenCalled();
-    // The field is never rewritten to a confidently-unextracted fragment.
-    expect(result.getByLabelText('Generation ID').props.value).toBe('oxygen-abc123');
+    // A bulk paste with no extractable id is retained nowhere: the field
+    // holds only ids, so the whole paste is discarded (the error above
+    // already explains why) rather than sitting plaintext in the field.
+    expect(result.getByLabelText('Generation ID').props.value).toBe('');
   });
 
   it('never puts raw clipboard contents in the field — a pasted secret stays out', async () => {
@@ -257,7 +359,8 @@ describe('the request lookup', () => {
     await waitFor(() =>
       expect(
         result.getByText(
-          'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
+          'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.',
+          { includeHiddenElements: true }
         )
       ).toBeTruthy()
     );
@@ -335,7 +438,8 @@ describe('the request lookup', () => {
     await waitFor(() =>
       expect(
         result.getByText(
-          'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
+          'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.',
+          { includeHiddenElements: true }
         )
       ).toBeTruthy()
     );
@@ -356,7 +460,8 @@ describe('the request lookup', () => {
     await waitFor(() =>
       expect(
         result.getByText(
-          'That gen-… id is longer than a generation id can be (max 128 characters). Paste the complete id exactly as in the response header or Logs dashboard.'
+          'That gen-… id is longer than a generation id can be (max 128 characters). Paste the complete id exactly as in the response header or Logs dashboard.',
+          { includeHiddenElements: true }
         )
       ).toBeTruthy()
     );
@@ -912,6 +1017,38 @@ describe('rollup honesty regressions', () => {
     await waitFor(() => expect(fetchActivity.mock.calls.length).toBeGreaterThan(callsBefore));
   });
 
+  it('announces the settled empty verdict once, on the pending→settled edge only', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchActivity: [] });
+      const result = await renderScreen(<ActivityScreen />);
+      await waitFor(() => expect(result.getByText('No activity in the last 30 days')).toBeTruthy());
+      // The skeleton (a focused "Loading" pulse) is replaced by an
+      // EmptyState with no live region, so the verdict is announced on
+      // the pending→settled edge instead of unmounting into silence.
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith(expect.stringContaining('No activity in the last 30 days'))
+      );
+      const emptyAnnouncements = () =>
+        spy.mock.calls.filter((call) =>
+          String(call[0]).includes('No activity in the last 30 days')
+        );
+      expect(emptyAnnouncements()).toHaveLength(1);
+
+      // Edge only: a "Check again" re-read settles empty again via a
+      // background refetch (never pending), so it must not re-announce.
+      await fireEvent.press(result.getByText('Check again'));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(emptyAnnouncements()).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('does not print a confident "0 reasoning" when reasoning was never reported', async () => {
     const { reasoning_tokens: _omit, ...withoutReasoning } = DATED;
     givenApi({ fetchActivity: [withoutReasoning] });
@@ -929,6 +1066,11 @@ describe('rollup honesty regressions', () => {
       const result = await renderScreen(<ActivityScreen />);
       await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
       expect(result.queryByText('No activity in the last 30 days')).toBeNull();
+      // Paused is not busy: the retry is disabled without a spinner, so
+      // it reads "cannot run right now", not "working".
+      const retry = result.getByLabelText('Try again');
+      expect(retry.props.accessibilityState?.busy).toBeFalsy();
+      expect(retry.props.accessibilityState?.disabled).toBe(true);
       // A genuinely paused query never calls its fetcher.
       expect(fetchActivity).not.toHaveBeenCalled();
     } finally {
@@ -1074,6 +1216,9 @@ describe('lookup branches', () => {
       expect(mockedOpenrouter.fetchGeneration).not.toHaveBeenCalled();
       expect(routerMock.push).not.toHaveBeenCalled();
       expect(result.queryByText(/Nothing was opened/)).toBeNull();
+      // Paused is not loading: the plain submit Button must not spin
+      // forever over a read that cannot start until reconnect.
+      expect(result.getByLabelText('Open request').props.accessibilityState?.busy).toBeFalsy();
     } finally {
       onlineManager.setOnline(true);
     }
@@ -1092,10 +1237,17 @@ describe('lookup branches', () => {
       await waitFor(() =>
         expect(spy).toHaveBeenCalledWith('Clipboard empty or unavailable — type the id manually.')
       );
+      // Sighted counterpart: the failure is also visible, not SR-only.
+      expect(
+        result.getByText('Clipboard is empty or unavailable — type the gen-… id manually.', {
+          includeHiddenElements: true,
+        })
+      ).toBeTruthy();
       expect(field.props.value).toBe('');
       expect(
         result.queryByText(
-          'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
+          'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.',
+          { includeHiddenElements: true }
         )
       ).toBeNull();
       expect(mockedOpenrouter.fetchGeneration).not.toHaveBeenCalled();
@@ -1372,5 +1524,129 @@ describe('model row navigation', () => {
     expect((inert.props as { onPress?: unknown }).onPress).toBeUndefined();
     expect(result.queryByRole('button', { name: /^Model not reported,/ })).toBeNull();
     expect(routerMock.push).not.toHaveBeenCalled();
+  });
+});
+
+/* --------------------------- gauntlet round 7 fixes -- */
+
+describe('honest token and spend figures (round 7)', () => {
+  it('does not present a prompt-only token sum as a definite total', async () => {
+    givenApi({ fetchActivity: [{ ...DATED, completion_tokens: null }] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Spend')).toBeTruthy());
+    // Tokens tile AND Cost-per-request detail each say so (2 stops).
+    await waitFor(() => expect(result.getAllByText('Token counts not reported')).toHaveLength(2));
+    expect(result.queryByText('No requests to average over')).toBeNull();
+  });
+
+  it('falls back to the Requests hero in a free window with unreported tokens', async () => {
+    givenApi({ fetchActivity: [{ ...DATED, usage: 0, completion_tokens: null }] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('All requests free in this window')).toBeTruthy());
+    // Hero overline is 'Requests' (in addition to the tile label) — the
+    // partial prompt-only sum is not promoted into the hero slot.
+    expect(result.getAllByText('Requests').length).toBeGreaterThanOrEqual(2);
+    expect(result.getAllByText('Token counts not reported').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('does not fabricate $0.00 spend when requests fold to zero and usage is unreported', async () => {
+    givenApi({
+      fetchActivity: [{ ...DATED, usage: null, requests: null }],
+    });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Spend')).toBeTruthy());
+    expect(result.getByText('OpenRouter credit spend not reported')).toBeTruthy();
+    expect(result.queryAllByText('$0.00')).toHaveLength(0);
+  });
+
+  it('reserves two label lines on the bottom grid row so values share a baseline', async () => {
+    givenApi({ fetchActivity: [DATED] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Cost per request')).toBeTruthy());
+    // `Text` merges its style array; flatten before reading the reserve.
+    const minHeightOf = (label: string): number | undefined => {
+      const raw = result.getByText(label).props.style as unknown;
+      const walk = (v: unknown): number | undefined => {
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            const found = walk(item);
+            if (found !== undefined) return found;
+          }
+          return undefined;
+        }
+        if (v && typeof v === 'object' && 'minHeight' in v) {
+          return (v as Record<string, unknown>).minHeight as number;
+        }
+        return undefined;
+      };
+      return walk(raw);
+    };
+    expect(minHeightOf('Cost per request')).toBeGreaterThan(0);
+    expect(minHeightOf('Active days')).toBeGreaterThan(0);
+  });
+
+  it('offers the logs as a link-role InlineLink like every other screen', async () => {
+    givenApi({ fetchActivity: [DATED] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Spend')).toBeTruthy());
+    expect(result.getByRole('link', { name: 'Open the logs' })).toBeTruthy();
+  });
+});
+
+describe('lookup secret retention (round 7)', () => {
+  it('discards a bulk-pasted non-credential secret with no gen-id, whatever its shape', async () => {
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(field, 'AIzaSyD1234567890abcdefghijklmnopqrstuv');
+    await waitFor(() => expect(field.props.value).toBe(''));
+    expect(field.props.value).not.toContain('AIza');
+    expect(
+      result.getByText(
+        'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.',
+        { includeHiddenElements: true }
+      )
+    ).toBeTruthy();
+  });
+
+  it('clears a shorter credential pasted over a selection (delta ≤ 1)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const result = await renderScreen(<ActivityScreen />);
+      const field = await waitFor(() => result.getByLabelText('Generation ID'));
+      await fireEvent.changeText(field, 'gen-a-very-long-previous-selection');
+      expect(field.props.value).toBe('gen-a-very-long-previous-selection');
+      await fireEvent.changeText(field, 'sk-or-v1-12345678');
+      await waitFor(() => expect(field.props.value).toBe(''));
+      expect(spy).toHaveBeenCalledWith(
+        'That looks like an API key, not a generation id — nothing was pasted.'
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('retains only the extracted tail of an over-long paste, not the surrounding text', async () => {
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    const longId = `gen-${'a'.repeat(200)}`;
+    await fireEvent.changeText(
+      field,
+      `sk-or-v1-secret https://openrouter.ai/activity/${longId} trailing prose`
+    );
+    await waitFor(() => expect(field.props.value).toBe(longId));
+    expect(field.props.value).not.toContain('sk-or-v1-secret');
+    expect(field.props.value).not.toContain('openrouter.ai');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() =>
+      expect(
+        result.getByText(
+          'That gen-… id is longer than a generation id can be (max 128 characters). Paste the complete id exactly as in the response header or Logs dashboard.',
+          { includeHiddenElements: true }
+        )
+      ).toBeTruthy()
+    );
+    expect(mockedOpenrouter.fetchGeneration).not.toHaveBeenCalled();
   });
 });

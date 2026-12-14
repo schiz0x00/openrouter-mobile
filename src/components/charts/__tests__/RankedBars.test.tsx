@@ -8,8 +8,16 @@
  *   - `__other__`, the `'unknown'` sentinel (and any predicate-excluded
  *     row) is never a button and stays tertiary, while a renamed real
  *     `__other__#name` group keeps full strength;
- *   - the `colors` prop is accepted and ignored — one accent fill;
- *   - the value column is the fixed 84pt right-aligned column on every row.
+ *   - every bar takes the one accent fill (no per-rank colouring);
+ *   - the value column is the fixed 84pt right-aligned column on every row;
+ *   - negative values encode their magnitude in tertiary ink (never an
+ *     empty track pixel-identical to zero, never a collapsed
+ *     all-negative window), the label is capped at 1.3x like the value
+ *     with its two-line height reserved on every row, a settled fill is
+ *     a plain `View` (no permanent `Animated.View`), the font scale
+ *     comes from one shared parent subscription (width-only dimension
+ *     changes re-render no row), and `maxRows` is sanitised with the
+ *     sibling `sanitizeLimit` semantics.
  */
 
 import type { RenderResult } from '@testing-library/react-native';
@@ -23,7 +31,7 @@ import type { RankedItem } from '../../../lib/analytics/series';
 import { formatMoney, formatPercent, formatTokens } from '../../../lib/format/numbers';
 import { themes } from '../../../theme/tokens';
 import { renderScreen } from '../../../testing/screen';
-import { RankedBars } from '../RankedBars';
+import { effectiveRankedMaxRows, RankedBars } from '../RankedBars';
 
 function item(
   key: string,
@@ -406,7 +414,7 @@ describe('RankedBars row rhythm, hints and press lock', () => {
 });
 
 describe('RankedBars colour and columns', () => {
-  it('ignores the `colors` compat prop — a single fill for every bar (charts#6)', async () => {
+  it('uses a single fill for every bar (charts#6)', async () => {
     const result = await renderScreen(
       <RankedBars
         items={[
@@ -415,7 +423,6 @@ describe('RankedBars colour and columns', () => {
           item('c/model', 'c/model', 2),
         ]}
         formatValue={(v) => formatMoney(v)}
-        colors={['#FF0000', '#00FF00', '#0000FF']}
       />
     );
 
@@ -426,11 +433,8 @@ describe('RankedBars colour and columns', () => {
     );
     expect(fills.every((s) => s.width === '100%')).toBe(true);
     expect(fills.length).toBeGreaterThan(0);
-    const colors = new Set(fills.map((s) => s.backgroundColor));
-    expect(colors.has('#FF0000')).toBe(false);
-    expect(colors.has('#00FF00')).toBe(false);
-    expect(colors.has('#0000FF')).toBe(false);
-    expect(colors.size).toBe(1);
+    const fillColors = new Set(fills.map((s) => s.backgroundColor));
+    expect(fillColors.size).toBe(1);
   });
 
   it('caps the value column at 1.3x Dynamic Type and wraps the label to two lines', async () => {
@@ -615,6 +619,43 @@ describe('RankedBars memo bail-out on an unchanged poll', () => {
     });
     expect(leading.mock.calls.length).toBeGreaterThan(callsAfterMount);
     expect(result.getByText('$20.00')).toBeTruthy();
+  });
+
+  it('treats a hasTokens-only change as a change (and an equal hasTokens as unchanged)', async () => {
+    // `hasTokens` decides whether `tokens` may be presented as a total, so
+    // it participates in memo equality: a poll that flips only that flag
+    // must re-render, while a fresh-object poll carrying the same flag
+    // (and the same tokens figure) still bails out.
+    const formatValue = (v: number) => formatMoney(v);
+    const formatDetail = (entry: RankedItem) =>
+      entry.hasShare ? `${formatPercent(entry.share, { decimals: 0 })}` : undefined;
+    const leading = jest.fn((entry: RankedItem) => <RNText>{`logo:${entry.key}`}</RNText>);
+    const initial = [item('a/model', 'a/model', 10, { share: 1, tokens: 120, hasTokens: true })];
+    const polled = [item('a/model', 'a/model', 10, { share: 1, tokens: 120, hasTokens: true })];
+    const changed = [item('a/model', 'a/model', 10, { share: 1, tokens: 120, hasTokens: false })];
+    const result = await renderScreen(
+      <PollHarness
+        initial={initial}
+        polled={polled}
+        changed={changed}
+        formatValue={formatValue}
+        formatDetail={formatDetail}
+        leading={leading}
+      />
+    );
+
+    const callsAfterMount = leading.mock.calls.length;
+    expect(callsAfterMount).toBeGreaterThan(0);
+
+    await act(async () => {
+      await fireEvent(result.getByLabelText('poll unchanged'), 'press');
+    });
+    expect(leading).toHaveBeenCalledTimes(callsAfterMount);
+
+    await act(async () => {
+      await fireEvent(result.getByLabelText('poll changed'), 'press');
+    });
+    expect(leading.mock.calls.length).toBeGreaterThan(callsAfterMount);
   });
 });
 
@@ -850,5 +891,285 @@ describe('RankedBars generated summary', () => {
       expect(summary).toContain(label);
     }
     expect(summary).toContain(formatMoney(10));
+  });
+});
+
+describe('RankedBars negative values', () => {
+  const seriesFills = [themes.dark.series[0] ?? '', themes.light.series[0] ?? ''];
+  const tertiaryFills = [themes.dark.colors.textTertiary, themes.light.colors.textTertiary];
+  /** Fill styles only: height-8 nodes carrying a fill colour and a transform. */
+  const fillStyles = (result: RenderResult) =>
+    barStyles(result).filter((s) => s.backgroundColor !== undefined && s.transform !== undefined);
+
+  it('fills a negative row by magnitude in tertiary ink — never the empty track a true zero draws', async () => {
+    const result = await renderScreen(
+      <RankedBars
+        items={[
+          item('a/model', 'a/model', 100, { share: 1 }),
+          item('refund/model', 'refund/model', -50, { hasShare: false }),
+          item('zero/model', 'zero/model', 0, { hasShare: false }),
+        ]}
+        formatValue={(v) => formatMoney(v)}
+      />
+    );
+
+    // Three tracks (an empty track per row, zero included); two fills:
+    // the positive in the series colour, the negative in tertiary ink.
+    // The zero row's track stays empty — visibly distinct from -$50.
+    expect(barStyles(result)).toHaveLength(5);
+    const fills = fillStyles(result);
+    expect(fills).toHaveLength(2);
+    expect(seriesFills).toContain(fills[0]?.backgroundColor);
+    expect(tertiaryFills).toContain(fills[1]?.backgroundColor);
+    expect(result.getByText('-$50.00')).toBeTruthy();
+  });
+
+  it('keeps every track in an all-negative window instead of collapsing to trackless rows', async () => {
+    const result = await renderScreen(
+      <RankedBars
+        items={[
+          item('a/refund', 'a/refund', -50, { hasShare: false }),
+          item('b/refund', 'b/refund', -1, { hasShare: false }),
+        ]}
+        formatValue={(v) => formatMoney(v)}
+      />
+    );
+
+    // Two tracks + two tertiary fills — pre-fix the scale seeded at 0,
+    // `showTrack` was false, and the whole list lost its bars.
+    expect(barStyles(result)).toHaveLength(4);
+    const fills = fillStyles(result);
+    expect(fills).toHaveLength(2);
+    for (const fill of fills) expect(tertiaryFills).toContain(fill.backgroundColor);
+    const summary = result.getByRole('image').props.accessibilityLabel as string;
+    expect(summary).toContain('2 entries');
+  });
+});
+
+describe('RankedBars label cap and two-line reserve', () => {
+  it('caps the label glyphs at 1.3x and reserves two caption lines at the capped scale', async () => {
+    const spy = mockWindowFontScale(2);
+    try {
+      const result = await renderScreen(
+        <RankedBars
+          items={[item('a/model', 'a/model', 10, { share: 0.5 })]}
+          formatValue={(v) => formatMoney(v)}
+        />
+      );
+
+      const label = result.getByText('a/model');
+      // Same 1.3 glyph cap as the value/detail (and the donut legend):
+      // at scale 2.0 the secondary label must not out-render the primary
+      // ranked figure.
+      expect(label.props.maxFontSizeMultiplier).toBe(1.3);
+      // Two caption lines (2 × 18pt) at the *capped* 1.3 scale, reserved
+      // on the row so a wrapped label cannot push its track down.
+      expect(flattenStyle(label.props.style).minHeight).toBe(Math.round(36 * 1.3));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('reserves the two-line label height at 1x even when no row shows a detail', async () => {
+    const spy = mockWindowFontScale(1);
+    try {
+      const result = await renderScreen(
+        <RankedBars
+          items={[
+            item('meta-llama/llama-3.3-70b-instruct', 'meta-llama/llama-3.3-70b-instruct', 10),
+            item('openai/gpt-5', 'openai/gpt-5', 5),
+          ]}
+          formatValue={(v) => formatMoney(v)}
+        />
+      );
+
+      // Both rows reserve 36pt of label height (the no-detail lists were
+      // the worst stagger: 36pt wrapped vs 18pt unwrapped) — tracks sit
+      // on one rhythm grid regardless of label length.
+      for (const text of ['meta-llama/llama-3.3-70b-instruct', 'openai/gpt-5']) {
+        expect(flattenStyle(result.getByText(text).props.style).minHeight).toBe(36);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('RankedBars settled fill', () => {
+  /**
+   * The mock's `useAnimatedStyle` returns its factory object verbatim, so
+   * wrapping it with a marker makes the animated/plain fill
+   * distinction observable in the rendered tree — the same distinction
+   * the real runtime draws between an `Animated.View` style and a
+   * static one.
+   */
+  function installFillMocks(fireCompletion: boolean) {
+    const reanimated = jest.requireMock('react-native-reanimated') as {
+      withTiming: (...args: unknown[]) => unknown;
+      useAnimatedStyle: (factory: () => Record<string, unknown>) => Record<string, unknown>;
+    };
+    const originalWithTiming = reanimated.withTiming;
+    const originalUseAnimatedStyle = reanimated.useAnimatedStyle;
+    reanimated.useAnimatedStyle = (factory) => ({
+      ...originalUseAnimatedStyle(factory),
+      __animatedFillStyle: true,
+    });
+    reanimated.withTiming = (...args: unknown[]) => {
+      if (fireCompletion) {
+        const callback = args[2] as ((finished?: boolean) => void) | undefined;
+        callback?.(true);
+      }
+      return args[0];
+    };
+    return () => {
+      reanimated.withTiming = originalWithTiming;
+      reanimated.useAnimatedStyle = originalUseAnimatedStyle;
+    };
+  }
+
+  const fillStyles = (result: RenderResult) =>
+    barStyles(result).filter((s) => s.backgroundColor !== undefined && s.transform !== undefined);
+
+  it('renders the animated fill only while the animation is in flight', async () => {
+    const restore = installFillMocks(false);
+    try {
+      const result = await renderScreen(
+        <RankedBars items={[item('a/model', 'a/model', 10)]} formatValue={(v) => formatMoney(v)} />
+      );
+      const fills = fillStyles(result);
+      expect(fills).toHaveLength(1);
+      expect(fills[0]?.__animatedFillStyle).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  it('swaps to a plain static fill once the animation finishes', async () => {
+    const restore = installFillMocks(true);
+    try {
+      const result = await renderScreen(
+        <RankedBars
+          items={[item('a/model', 'a/model', 10), item('b/model', 'b/model', 5)]}
+          formatValue={(v) => formatMoney(v)}
+        />
+      );
+
+      // No `Animated.View` fill remains mounted: both fills are plain
+      // Views carrying their final static scaleX (1 and 0.5).
+      const fills = fillStyles(result);
+      expect(fills).toHaveLength(2);
+      for (const fill of fills) expect(fill.__animatedFillStyle).toBeUndefined();
+      expect(fills[0]?.transform).toEqual([{ scaleX: 1 }]);
+      expect(fills[1]?.transform).toEqual([{ scaleX: 0.5 }]);
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe('RankedBars shared font-scale subscription', () => {
+  it('ignores width-only dimension changes but refreshes on a font-scale change', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    const formatValue = (v: number) => formatMoney(v);
+    const leading = jest.fn((entry: RankedItem) => <RNText>{`logo:${entry.key}`}</RNText>);
+    const setDims = (width: number, fontScale: number) => {
+      const win = { width, height: 800, scale: 2, fontScale };
+      Dimensions.set({ window: win, screen: win } as never);
+    };
+    try {
+      await act(async () => {
+        setDims(360, 1);
+      });
+      const result = await renderScreen(
+        <RankedBars
+          items={[item('a/model', 'a/model', 10), item('b/model', 'b/model', 5)]}
+          formatValue={formatValue}
+          leading={leading}
+        />
+      );
+      expect(result.getByText('a/model')).toBeTruthy();
+      const callsAfterMount = leading.mock.calls.length;
+      expect(callsAfterMount).toBeGreaterThan(0);
+
+      // Width-only change (rotation / foldable / web resize drag): the
+      // font scale — the only dimension-derived row input — is
+      // unchanged, so no row re-renders; the leading renderer is not
+      // even re-invoked.
+      await act(async () => {
+        setDims(520, 1);
+      });
+      expect(leading).toHaveBeenCalledTimes(callsAfterMount);
+
+      // An actual Dynamic Type change still reaches the rows through the
+      // parent's one subscription: rows re-render and the value column
+      // takes its capped 1.3x width.
+      await act(async () => {
+        setDims(520, 1.6);
+      });
+      expect(leading.mock.calls.length).toBeGreaterThan(callsAfterMount);
+      const widths = allHosts(result).map((node) => flattenStyle(node.props.style).width);
+      expect(widths.some((w) => typeof w === 'number' && Math.abs(w - 84 * 1.3) < 0.01)).toBe(true);
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
+  });
+});
+
+describe('RankedBars maxRows sanitising', () => {
+  it('mirrors the sibling sanitizeLimit semantics', () => {
+    expect(effectiveRankedMaxRows(undefined)).toBe(8);
+    expect(effectiveRankedMaxRows(Number.NaN)).toBe(Number.POSITIVE_INFINITY);
+    expect(effectiveRankedMaxRows(Number.POSITIVE_INFINITY)).toBe(Number.POSITIVE_INFINITY);
+    expect(effectiveRankedMaxRows(-1)).toBe(0);
+    expect(effectiveRankedMaxRows(Number.NEGATIVE_INFINITY)).toBe(0);
+    expect(effectiveRankedMaxRows(0)).toBe(0);
+    expect(effectiveRankedMaxRows(2.9)).toBe(2);
+    expect(effectiveRankedMaxRows(100)).toBe(100);
+  });
+
+  const threeItems = [
+    item('a/model', 'a/model', 30),
+    item('b/model', 'b/model', 20),
+    item('c/model', 'c/model', 10),
+  ];
+
+  it('renders no rows for a negative maxRows instead of dropping the tail row', async () => {
+    const result = await renderScreen(
+      <RankedBars items={threeItems} formatValue={(v) => formatMoney(v)} maxRows={-1} />
+    );
+
+    // Raw `slice(0, -1)` would have shown the first two rows; the
+    // sanitised cap is 0, and the summary honestly says there is
+    // nothing to rank.
+    expect(result.queryByText('a/model')).toBeNull();
+    expect(result.queryByText('b/model')).toBeNull();
+    expect(result.getByRole('image').props.accessibilityLabel).toBe('No data to rank');
+  });
+
+  it('renders every row for a NaN maxRows instead of emptying the list', async () => {
+    const result = await renderScreen(
+      <RankedBars items={threeItems} formatValue={(v) => formatMoney(v)} maxRows={Number.NaN} />
+    );
+
+    expect(result.getByText('a/model')).toBeTruthy();
+    expect(result.getByText('c/model')).toBeTruthy();
+    const summary = result.getByRole('image').props.accessibilityLabel as string;
+    expect(summary).toContain('3 entries');
+  });
+
+  it('truncates a fractional maxRows and tolerates a cap beyond the length', async () => {
+    const fractional = await renderScreen(
+      <RankedBars items={threeItems} formatValue={(v) => formatMoney(v)} maxRows={2.9} />
+    );
+    expect(fractional.getByText('b/model')).toBeTruthy();
+    expect(fractional.queryByText('c/model')).toBeNull();
+
+    const beyond = await renderScreen(
+      <RankedBars items={threeItems} formatValue={(v) => formatMoney(v)} maxRows={100} />
+    );
+    expect(beyond.getByText('c/model')).toBeTruthy();
   });
 });

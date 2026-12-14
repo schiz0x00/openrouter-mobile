@@ -34,6 +34,17 @@
  * per instance — so a dozen chart-row chevrons mounted together paid a dozen
  * effect+promise+commit cycles during the data-land cluster. Standalone
  * icons keep `SymbolView`; per-row disclosure glyphs use `RowChevron`.
+ * The same split now covers the other per-row glyphs that render by the
+ * dozen — `RowCheck`, `RowClose` and `RowExternal` below (the `ListRow`
+ * external-link affordance used to pay a `SymbolView` font load on every
+ * settings row instance).
+ *
+ * `copy` is dispatched the same way inside `Icon` itself (the RowChevron
+ * pattern, but a filled Path because the Material `content_copy` mark is a
+ * fill, not a stroke, so the shared stroke renderer cannot draw it): it
+ * renders in repeated rows (the keys list, model detail), so it must not
+ * pay a per-instance font load either. `SymbolView` is reserved for the
+ * standalone icons.
  */
 
 import { SymbolView, type AndroidSymbol, type SFSymbol } from 'expo-symbols';
@@ -78,7 +89,15 @@ interface IconSpec {
  * so the app reads as native on both rather than as an iOS app with Android
  * glyphs or vice versa.
  */
-const ICONS: Record<IconName, IconSpec> = {
+/**
+ * The Material `content_copy` fill path, drawn as a static SVG `Path` by
+ * `Icon` (see the file header). `copy` is deliberately absent from `ICONS`:
+ * it never reaches `SymbolView`.
+ */
+const COPY_PATH =
+  'M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z';
+
+const ICONS: Record<Exclude<IconName, 'copy'>, IconSpec> = {
   usage: { ios: 'chart.bar.fill', android: 'bar_chart' },
   // The management-key tier glyph on the connect screen (vs `key` below for
   // the inference-key tier) — a live caller, so it stays.
@@ -88,7 +107,6 @@ const ICONS: Record<IconName, IconSpec> = {
   delete: { ios: 'trash', android: 'delete' },
   warning: { ios: 'exclamationmark.triangle.fill', android: 'warning' },
   lock: { ios: 'lock.fill', android: 'lock' },
-  copy: { ios: 'doc.on.doc', android: 'content_copy' },
   external: { ios: 'arrow.up.right.square', android: 'open_in_new' },
   chevron: { ios: 'chevron.right', android: 'chevron_right' },
   info: { ios: 'info.circle.fill', android: 'info' },
@@ -136,7 +154,6 @@ export function Icon({
   accessibilityLabel,
 }: IconProps) {
   const theme = useTheme();
-  const spec = ICONS[name];
   const resolved = color ?? TONE_MAP[tone](theme);
 
   // Decorative by default: the control around it carries the label. These
@@ -154,13 +171,22 @@ export function Icon({
         ? ({ 'aria-hidden': true } as Record<string, unknown>)
         : null)}
     >
-      <SymbolView
-        name={spec}
-        size={size}
-        tintColor={resolved}
-        type="hierarchical"
-        fallback={null}
-      />
+      {name === 'copy' ? (
+        // Static filled path, no font load (see the file header) — the
+        // RowChevron pattern inside the same owned wrapper, so the
+        // accessibility semantics above apply unchanged.
+        <Svg width={size} height={size} viewBox="0 0 24 24">
+          <Path d={COPY_PATH} fill={resolved} />
+        </Svg>
+      ) : (
+        <SymbolView
+          name={ICONS[name]}
+          size={size}
+          tintColor={resolved}
+          type="hierarchical"
+          fallback={null}
+        />
+      )}
     </View>
   );
 }
@@ -173,27 +199,43 @@ export interface RowChevronProps {
   style?: StyleProp<ViewStyle>;
 }
 
+/** The shared props of every static per-row glyph (`RowChevron` family). */
+export type StaticGlyphProps = RowChevronProps;
+
 /**
- * The disclosure chevron for rows that render by the dozen (ranked bars,
- * donut legend, remedy rows). A static SVG stroke: no font load, no effect,
+ * One static-SVG stroke glyph: the shared renderer behind `RowChevron` and
+ * the `RowCheck`/`RowClose`/`RowExternal` family. No font load, no effect,
  * no second commit when data lands, and an exact `size` box at any scale.
- * Always decorative — the row carrying it owns the label — and flipped under
- * RTL here, so callers must not wrap it in their own scaleX flip.
+ * Always decorative — the row carrying it owns the label. `flipInRTL` glyphs
+ * (chevron, external arrow) mirror themselves under RTL here, so callers
+ * must not wrap them in their own scaleX flip; check/close are symmetric
+ * marks and never flip.
  */
-export function RowChevron({ size = 16, tone = 'tertiary', color, style }: RowChevronProps) {
+function StaticGlyph({
+  d,
+  size = 16,
+  tone = 'tertiary',
+  color,
+  style,
+  flipInRTL = false,
+}: StaticGlyphProps & { d: string; flipInRTL?: boolean }) {
   const theme = useTheme();
   const resolved = color ?? TONE_MAP[tone](theme);
 
   return (
     <View
-      style={[styles.rowChevron, I18nManager.isRTL ? styles.rowChevronRtl : null, style]}
+      style={[
+        styles.rowChevron,
+        flipInRTL && I18nManager.isRTL ? styles.rowChevronRtl : null,
+        style,
+      ]}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
       {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
     >
       <Svg width={size} height={size} viewBox="0 0 24 24">
         <Path
-          d="M9 4.5L16.5 12L9 19.5"
+          d={d}
           fill="none"
           stroke={resolved}
           strokeWidth={2.4}
@@ -204,6 +246,45 @@ export function RowChevron({ size = 16, tone = 'tertiary', color, style }: RowCh
     </View>
   );
 }
+
+/**
+ * The disclosure chevron for rows that render by the dozen (ranked bars,
+ * donut legend, remedy rows). Flipped under RTL here, so callers must not
+ * wrap it in their own scaleX flip.
+ */
+export function RowChevron(props: RowChevronProps) {
+  return <StaticGlyph {...props} d="M9 4.5L16.5 12L9 19.5" flipInRTL />;
+}
+
+/** The static check stroke (Settings capability/fact rows, selected states). */
+export function RowCheck(props: RowChevronProps) {
+  return <StaticGlyph {...props} d="M4.5 12.5l5 5L19.5 6.5" />;
+}
+
+/** The static close stroke (clear/dismiss affordances in repeated rows). */
+export function RowClose(props: RowChevronProps) {
+  return <StaticGlyph {...props} d="M6 6l12 12M18 6L6 18" />;
+}
+
+/**
+ * The static external-link stroke (`ListRow`'s leaving-the-app affordance).
+ * Flipped under RTL here, like `RowChevron`: the arrow must keep pointing
+ * out of the trailing edge.
+ */
+export function RowExternal(props: RowChevronProps) {
+  return (
+    <StaticGlyph
+      {...props}
+      d="M14 4h6v6M20 4L11 13M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"
+      flipInRTL
+    />
+  );
+}
+
+/** Aliases under the `Static*` names the Settings screen's local glyphs used. */
+export const StaticCheck = RowCheck;
+export const StaticClose = RowClose;
+export const StaticExternal = RowExternal;
 
 const styles = StyleSheet.create({
   icon: { flexShrink: 0 },

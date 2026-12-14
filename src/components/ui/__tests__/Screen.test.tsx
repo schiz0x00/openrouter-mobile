@@ -315,6 +315,79 @@ describe('Screen scroll chrome', () => {
     expect(control?.enabled).toBe(true);
   });
 
+  it('retires refreshDisabledUntil at its deadline without a parent re-render', async () => {
+    // The deadline form exists because a caller-computed boolean stays
+    // `true` until the parent happens to re-render; Screen must hold the
+    // one wake itself and re-enable the pill when the wait ends.
+    jest.useFakeTimers();
+    try {
+      setPlatformOS('web');
+      const onRefresh = jest.fn();
+      const result = await renderScreen(
+        <Screen
+          onRefresh={onRefresh}
+          refreshing={false}
+          refreshDisabledUntil={Date.now() + 30_000}
+          refreshTitle={undefined}
+        >
+          <ScreenTitle title="Overview" />
+        </Screen>
+      );
+      const pill = result.getByTestId('screen-web-refresh');
+      expect(pressablePropsOf(pill)?.disabled).toBe(true);
+      expect(pill.props.accessibilityState).toEqual({ disabled: true, busy: false });
+      await fireEvent.press(pill);
+      expect(onRefresh).not.toHaveBeenCalled();
+
+      await act(async () => {
+        jest.advanceTimersByTime(30_000);
+      });
+      const enabled = result.getByTestId('screen-web-refresh');
+      expect(pressablePropsOf(enabled)?.disabled).toBe(false);
+      await fireEvent.press(enabled);
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('disables pull-to-refresh until refreshDisabledUntil, and not once it has passed', async () => {
+    const future = await renderScreen(
+      <Screen
+        testID="the-screen"
+        onRefresh={() => {}}
+        refreshing={false}
+        refreshDisabledUntil={Date.now() + 60_000}
+        refreshTitle={undefined}
+      >
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const controlOf = (testID: string) =>
+      (
+        future.getByTestId(testID).props.refreshControl as
+          { props: { enabled?: boolean } } | undefined
+      )?.props;
+    expect(controlOf('the-screen')?.enabled).toBe(false);
+
+    const past = await renderScreen(
+      <Screen
+        testID="the-screen"
+        onRefresh={() => {}}
+        refreshing={false}
+        refreshDisabledUntil={Date.now() - 1_000}
+        refreshTitle={undefined}
+      >
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const pastControl = (
+      past.getByTestId('the-screen').props.refreshControl as
+        { props: { enabled?: boolean } } | undefined
+    )?.props;
+    expect(pastControl?.enabled).toBe(true);
+  });
+
   // react-native-web supplies `hovered` to the style callback at runtime;
   // the host element's style arrives pre-resolved at rest, so drive the
   // composite Pressable's own callback directly (the `Display.test`

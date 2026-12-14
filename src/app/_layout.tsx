@@ -37,25 +37,27 @@ import {
   AccessibilityInfo,
   AppState,
   findNodeHandle,
-  InteractionManager,
   Platform,
   Pressable,
+  ScrollView,
   Text,
   View,
   useColorScheme,
 } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { isApiError, shouldRetryQuery } from '../lib/api/errors';
 import { acquireScreenCaptureProtection, useScreenCaptureProtection } from '../lib/screenCapture';
+import { subscribeWipeGeneration } from '../lib/storage/clearAll';
 import { clearIfExpired } from '../lib/storage/clipboardSecret';
 import {
-  PERSIST_MAX_DEFERRAL_MS,
+  clearPublicQueryCache,
   isPublicQueryKey,
   persistPublicQueryCache,
   restorePublicQueryCache,
 } from '../lib/storage/queryCache';
+import { suppressAppStorageWrites } from '../lib/storage/storageWriteSuppression';
 import { primeVault } from '../lib/storage/vault';
 import { useAppVisibilityStore } from '../state/appVisibility';
 import { setQueryClient, useCredentialStore, type ConnectionStatus } from '../state/credential';
@@ -68,6 +70,15 @@ import {
 } from '../theme/ThemeProvider';
 import { announce } from '../components/ui/States';
 import { themes } from '../theme/tokens';
+import {
+  crossTabWipeIsNewerThanSession,
+  markCrossTabSessionConnected,
+  markCrossTabWipeHandled,
+  publishCrossTabWipe,
+  readCrossTabWipeSentinel,
+  subscribeCrossTabWipe,
+  type CrossTabWipeKind,
+} from './crossTabWipe';
 
 /**
  * The splash is pinned here, before the first render, so the user never sees a
@@ -117,12 +128,14 @@ if (Platform.OS !== 'web') {
  * The stored public catalog is deliberately *not* in this gate: it is a
  * megabyte-scale parse the first tab (Overview) never reads, and gating
  * first paint on it cost tens-to-hundreds of milliseconds on low-end Android
- * for rows the Models tab would not show for seconds. It is likewise never
- * started during the first-paint window at all: the mount effect below
- * defers it behind `InteractionManager.runAfterInteractions` (bounded by
- * `PERSIST_MAX_DEFERRAL_MS`, the same bound the write side's
- * `armInteractionFlush` uses), so the synchronous `JSON.parse` + `hydrate`
- * lands after the first frame has committed instead of inside it.
+ * for rows the Models tab would not show for seconds. The mount effect below
+ * starts the (async) native read immediately, and the restore layer's own
+ * per-bucket `deferRestoreHydrate` keeps the synchronous `JSON.parse` +
+ * `hydrate` off the first-paint window, bounded once by
+ * `PERSIST_MAX_DEFERRAL_MS`. That inner deferral is the only one: an outer
+ * `InteractionManager` deferral here stacked a second, independent 3s bound
+ * in front of it, so continuous interaction from launch could push the warm
+ * catalog to ~6s for a job the inner bound already covers.
  */
 
 // The keychain read, started now rather than from the credential store's
@@ -159,6 +172,97 @@ function probeAfterAuthFailure(): void {
   void s.verify({ force: true }).finally(() => {
     if (authProbeEpoch === s.epoch) authProbeEpoch = null;
   });
+}
+
+/**
+ * Cross-tab wipe propagation (web; see `crossTabWipe.ts`).
+ *
+ * Publishing happens here, in the one component subscribed to both signals:
+ * the wipe generation (`clearAllLocalData` claims it synchronously at wipe
+ * start, before Settings' follow-up `disconnect()`) and the credential
+ * store's own transitions into `disconnected` (the plain Disconnect button).
+ * For a Delete-all the two fire seconds apart (the wipe awaits its sweeps
+ * before Settings disconnects), so both publish — deliberately un-deduped:
+ * receivers handle each timestamp once and no-op once disconnected, while a
+ * dedupe window could swallow a genuine second wipe that followed a quick
+ * reconnect.
+ *
+ * Receiving is deliberately *not* a second `clearAllLocalData`: the wiping
+ * tab already swept the shared storage, and re-running the full wipe here
+ * would re-bump the generation and re-publish forever. What this tab still
+ * holds is only its in-memory secret and its query cache, and `disconnect()`
+ * clears both (and suppresses this process's preference/profile writes, so a
+ * theme toggle here cannot resurrect a key the wipe just deleted).
+ * `suppressCrossTabPublish` covers the disconnect this receipt triggers, so
+ * handling a wipe never re-publishes it to a third tab.
+ *
+ * The two publish sites carry different kinds (see `CrossTabWipeKind`): the
+ * wipe-generation subscription is `clearAllLocalData`'s synchronous claim —
+ * the lib-layer wipe cannot import this app-layer helper, so its
+ * generation broadcast is how the wipe path publishes — and announces
+ * `'wipe'`; the store's own transition into `disconnected` announces
+ * `'disconnect'`. A Delete-all therefore publishes a wipe followed seconds
+ * later by a disconnect, and receipt acts on the kind: only a `'wipe'`
+ * receipt also clears this process's public query cache (suppressing its
+ * persist and deleting the bucket files the wipe just removed), because a
+ * plain disconnect leaves the public catalog intact in the publishing tab
+ * and must do the same here.
+ */
+let suppressCrossTabPublish = false;
+
+function publishCrossTabWipeOnce(kind: CrossTabWipeKind): void {
+  publishCrossTabWipe(Date.now(), kind);
+}
+
+/**
+ * Acts on another tab's wipe. Returns true only when this tab actually held
+ * a credential to drop — a tab that never connected (or a stale sentinel
+ * from before its own connection) has nothing to wipe and must not suppress
+ * its writes or churn its store.
+ */
+function handleCrossTabWipe(at: number, kind: CrossTabWipeKind = 'disconnect'): boolean {
+  if (!markCrossTabWipeHandled(at)) return false;
+  if (!crossTabWipeIsNewerThanSession(at)) return false;
+  if (kind === 'wipe') {
+    // The publishing tab's Delete-all deleted the shared public-catalog
+    // files; suppress this process's public-cache persist and delete its
+    // bucket files too, or the next public refetch here resurrects them
+    // behind the wipe's back. Runs even when this tab holds no credential
+    // (the catalog is public — a never-connected tab's persist can
+    // recreate the files just as well); the return contract below still
+    // reports only whether a credential was actually dropped. A plain
+    // `'disconnect'` receipt deliberately skips this, matching the
+    // publishing tab, whose disconnect leaves the catalog intact.
+    void clearPublicQueryCache().catch(() => undefined);
+  }
+  const s = useCredentialStore.getState();
+  if (s.status === 'disconnected' && s.profile === null) return false;
+  suppressAppStorageWrites();
+  suppressCrossTabPublish = true;
+  try {
+    void s
+      .disconnect()
+      .catch(() => false)
+      .finally(() => {
+        suppressCrossTabPublish = false;
+      });
+  } catch {
+    // A synchronously-throwing disconnect must not strand the suppress flag
+    // (every later genuine disconnect in this tab would go unpublished).
+    suppressCrossTabPublish = false;
+  }
+  return true;
+}
+
+/**
+ * The foreground sweep's re-check: the sentinel the broadcast may have missed.
+ * The sentinel is timestamp-only, so this receipt carries no kind and takes
+ * `handleCrossTabWipe`'s `'disconnect'` default — it drops the credential
+ * but cannot prove a Delete-all, so it never clears the public catalog.
+ */
+function handleCrossTabWipeFromSentinel(): boolean {
+  const at = readCrossTabWipeSentinel();
+  return at !== null && handleCrossTabWipe(at);
 }
 
 export function createQueryClient(): QueryClient {
@@ -220,15 +324,35 @@ export function createQueryClient(): QueryClient {
  * balance, per-key spend and limits), the Usage tab (per-key spend and
  * identifiers), the Keys tab (account total and per-key spend), Key detail
  * (usage, limit remaining), Activity (the 30-day spend rollup plus its
- * generation-id lookup) and Workspaces (the per-workspace cap amounts — the
- * same kind of dollar figure as a per-key limit). Members joins them for a
- * different reason: it is the one screen listing *other people's* email
- * addresses, and a screenshot or recents thumbnail of the roster exposes
- * third parties who never consented to that capture. The same figures
- * cannot be protected on one route and capturable on the next, so the
- * predicate is by figure, not by tab.
+ * generation-id lookup), Workspaces (the per-workspace cap amounts — the
+ * same kind of dollar figure as a per-key limit) and Guardrails (every row
+ * renders its dollar cap at rest — `$100 / daily`, `$20 total` — in the
+ * primary tone). BYOK joins them not for a figure but for the snippet: every
+ * list row permanently renders the masked label, i.e. the first/last four
+ * characters of the stored provider secret itself, plus provider, scope and
+ * allowlist — the create sheet's reveal already held its own protection, but
+ * the list route held none. Members joins them for a different reason: it is
+ * the one screen listing *other people's* email addresses, and a screenshot
+ * or recents thumbnail of the roster exposes third parties who never
+ * consented to that capture. Generation detail (`/generation/…`) joins
+ * them by figure too: it renders the charged cost of a single request
+ * beside its generation id and routing identifiers (provider/model/upstream,
+ * `http_referer`) — a money figure and its lookup keys, capturable on that
+ * route while protected everywhere else they appear. The whole detail is
+ * held from navigation; the stored-content reveal inside it keeps its own
+ * capture gate as the reveal sequencer. The same figures cannot be
+ * protected on one route and capturable on the next, so the predicate is
+ * by figure, not by tab.
  * The public catalog (`/models`, `/model/…`) stays exempt — it is public
  * data, and `FLAG_SECURE` there would only block legitimate sharing of it.
+ * Settings is a deliberate, audited exemption: its account card shows only
+ * the already-masked key label (first/last four, the same mask the protected
+ * Keys surface shows), the tier word and a last-verified time — no balance,
+ * spend or cap figure — so blocking capture there would buy nothing the
+ * by-figure rule covers. Likewise BYOK's budgets step (the create sheet's
+ * include-in-limit/include-in-budgets toggles) names no amounts; the route
+ * is protected for the list's snippets, and the sheet's own reveal hold
+ * stacks on top through the same guard.
  *
  * Native capture protection is engaged at the root for exactly these
  * paths, through the shared ref-counted guard in `lib/screenCapture`
@@ -254,7 +378,10 @@ export function isScreenCaptureProtectedPath(pathname: string | null): boolean {
     pathname === '/keys' ||
     pathname === '/members' ||
     pathname === '/workspaces' ||
-    pathname.startsWith('/key/')
+    pathname === '/guardrails' ||
+    pathname === '/byok' ||
+    pathname.startsWith('/key/') ||
+    pathname.startsWith('/generation/')
   );
 }
 
@@ -317,94 +444,113 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
     runRetry();
   };
 
+  // Scrollable, centred by `flexGrow` rather than laid out centred in a
+  // fixed-height column: RN `Text` sizes scale with `fontScale`, so at 2x
+  // Dynamic Type in landscape (iPhone XR ≈414pt) or a ~400dp split-screen the
+  // title + body + two buttons are taller than the viewport, and a centred
+  // non-scrolling column clips *both* ends — including the recovery buttons
+  // a low-vision user most needs to reach. `+not-found` already fixed the
+  // identical composition this way. Insets deliberately come from the fixed
+  // `xl` horizontal padding alone: `SafeAreaProvider` lives inside the tree
+  // that just failed, so `useSafeAreaInsets` here would read the zero
+  // default — the `xl` gutter is what keeps landscape content off the notch.
   return (
     <View
       testID="root-error-boundary"
       style={{
         flex: 1,
         backgroundColor: theme.colors.background,
-        justifyContent: 'center',
-        paddingHorizontal: theme.spacing.xl,
-        paddingVertical: theme.spacing.xxxl,
-        gap: theme.spacing.lg,
       }}
     >
-      <Text
-        accessibilityRole="header"
-        style={{
-          color: theme.colors.text,
-          fontSize: theme.type.title3.fontSize,
-          lineHeight: theme.type.title3.lineHeight,
-          fontWeight: theme.type.title3.fontWeight,
-        }}
-      >
-        Something went wrong
-      </Text>
-      <Text
-        style={{
-          color: theme.colors.textSecondary,
-          fontSize: theme.type.body.fontSize,
-          lineHeight: theme.type.body.lineHeight,
-        }}
-      >
-        This screen couldn’t be shown. Try again, or head back to Overview — your key and everything
-        else in the app are untouched.
-      </Text>
-      <Pressable
-        testID="root-error-retry"
-        accessibilityRole="button"
-        accessibilityLabel="Try again"
-        onPress={runRetry}
-        style={{
-          backgroundColor: theme.colors.accent,
-          borderRadius: theme.radius.pill,
-          paddingVertical: theme.spacing.md,
+      <ScrollView
+        testID="root-error-scroll"
+        style={{ flex: 1 }}
+        contentContainerStyle={{
+          flexGrow: 1,
+          justifyContent: 'center',
           paddingHorizontal: theme.spacing.xl,
-          alignSelf: 'flex-start',
+          paddingVertical: theme.spacing.xxxl,
+          gap: theme.spacing.lg,
         }}
       >
         <Text
-          style={{
-            color: theme.colors.onAccent,
-            fontSize: theme.type.bodyStrong.fontSize,
-            lineHeight: theme.type.bodyStrong.lineHeight,
-            fontWeight: theme.type.bodyStrong.fontWeight,
-          }}
-        >
-          Try again
-        </Text>
-      </Pressable>
-      <Pressable
-        testID="root-error-home"
-        accessibilityRole="button"
-        accessibilityLabel="Back to Overview"
-        onPress={goHome}
-        style={{
-          borderColor: theme.colors.borderStrong,
-          borderWidth: theme.hairline,
-          borderRadius: theme.radius.pill,
-          paddingVertical: theme.spacing.md,
-          paddingHorizontal: theme.spacing.xl,
-          alignSelf: 'flex-start',
-        }}
-      >
-        <Text
+          accessibilityRole="header"
           style={{
             color: theme.colors.text,
-            fontSize: theme.type.bodyStrong.fontSize,
-            lineHeight: theme.type.bodyStrong.lineHeight,
-            fontWeight: theme.type.bodyStrong.fontWeight,
+            fontSize: theme.type.title3.fontSize,
+            lineHeight: theme.type.title3.lineHeight,
+            fontWeight: theme.type.title3.fontWeight,
           }}
         >
-          Back to Overview
+          Something went wrong
         </Text>
-      </Pressable>
+        <Text
+          style={{
+            color: theme.colors.textSecondary,
+            fontSize: theme.type.body.fontSize,
+            lineHeight: theme.type.body.lineHeight,
+          }}
+        >
+          This screen couldn’t be shown. Try again, or head back to Overview — your key and
+          everything else in the app are untouched.
+        </Text>
+        <Pressable
+          testID="root-error-retry"
+          accessibilityRole="button"
+          accessibilityLabel="Try again"
+          onPress={runRetry}
+          style={{
+            backgroundColor: theme.colors.accent,
+            borderRadius: theme.radius.pill,
+            paddingVertical: theme.spacing.md,
+            paddingHorizontal: theme.spacing.xl,
+            alignSelf: 'flex-start',
+          }}
+        >
+          <Text
+            style={{
+              color: theme.colors.onAccent,
+              fontSize: theme.type.bodyStrong.fontSize,
+              lineHeight: theme.type.bodyStrong.lineHeight,
+              fontWeight: theme.type.bodyStrong.fontWeight,
+            }}
+          >
+            Try again
+          </Text>
+        </Pressable>
+        <Pressable
+          testID="root-error-home"
+          accessibilityRole="button"
+          accessibilityLabel="Back to Overview"
+          onPress={goHome}
+          style={{
+            borderColor: theme.colors.borderStrong,
+            borderWidth: theme.hairline,
+            borderRadius: theme.radius.pill,
+            paddingVertical: theme.spacing.md,
+            paddingHorizontal: theme.spacing.xl,
+            alignSelf: 'flex-start',
+          }}
+        >
+          <Text
+            style={{
+              color: theme.colors.text,
+              fontSize: theme.type.bodyStrong.fontSize,
+              lineHeight: theme.type.bodyStrong.lineHeight,
+              fontWeight: theme.type.bodyStrong.fontWeight,
+            }}
+          >
+            Back to Overview
+          </Text>
+        </Pressable>
+      </ScrollView>
     </View>
   );
 }
 
 function RootNavigator() {
   const theme = useTheme();
+  const insets = useSafeAreaInsets();
   // Unknown (`null`) counts as active, matching `useTabWarm`'s
   // `getAppActiveSnapshot`: the app simply starting up may fire no AppState
   // transition at all, so treating the initial unknown as backgrounded
@@ -438,14 +584,31 @@ function RootNavigator() {
   // release can never clear the flag under a stacked secret screen still
   // holding its own — nor theirs under this route.
   const pathname = usePathname();
+  // Keyed on protected-*ness*, not the raw pathname: `/` → `/usage` → `/keys`
+  // are all protected, and a pathname-keyed effect released the hold (count
+  // to zero → platform `allow…` enqueued) and immediately re-acquired it
+  // (`prevent…` enqueued behind) on every such switch — a window, however
+  // brief, where the money screen sat on screen with `FLAG_SECURE` / the iOS
+  // secure canvas off mid-transition, plus two bridge calls per switch.
+  // Holding through protected→protected keeps the one engage in place.
+  const captureProtected = isScreenCaptureProtectedPath(pathname);
+  // A failed engage is not announce-only: a sighted user got no signal at all
+  // that the screen in front of them was capturable. The banner below renders
+  // the same neutral sentence the announcement speaks, and a later successful
+  // acquire clears it.
+  const [captureUnavailable, setCaptureUnavailable] = useState(false);
   useEffect(() => {
-    if (!isScreenCaptureProtectedPath(pathname)) return;
+    if (!captureProtected) return;
     let cancelled = false;
     let release: (() => void) | null = null;
     void acquireScreenCaptureProtection()
       .then((rel) => {
-        if (cancelled) rel();
-        else release = rel;
+        if (cancelled) {
+          rel();
+          return;
+        }
+        release = rel;
+        setCaptureUnavailable(false);
       })
       .catch(() => {
         if (!cancelled) {
@@ -453,6 +616,7 @@ function RootNavigator() {
           // limits, totals, cap amounts) — and Members shows other people's
           // email addresses, no figure at all — so neither "balances" nor
           // "figures" names what is at risk on every protected route.
+          setCaptureUnavailable(true);
           announce('Screen-capture protection is unavailable, so this screen can be captured.');
         }
       });
@@ -460,7 +624,7 @@ function RootNavigator() {
       cancelled = true;
       release?.();
     };
-  }, [pathname]);
+  }, [captureProtected]);
 
   useEffect(() => {
     void SplashScreen.hideAsync().catch(() => {
@@ -519,6 +683,43 @@ function RootNavigator() {
   useEffect(() => {
     void hydrateAppVisibility();
   }, [hydrateAppVisibility]);
+
+  // Cross-tab wipe propagation (web only — the helper no-ops elsewhere): this
+  // tab publishes when its own wipe generation bumps or its credential drops
+  // to `disconnected`, and disconnects when another tab's wipe arrives. A
+  // successful connection clears the sentinel and re-baselines this tab, so
+  // a stale sentinel cannot disconnect a fresh session; the mount-time
+  // sentinel check covers a wipe that landed while this tab was loading.
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    let prevStatus = useCredentialStore.getState().status;
+    const unsubscribeStore = useCredentialStore.subscribe((state) => {
+      const status = state.status;
+      if (status === prevStatus) return;
+      const was = prevStatus;
+      prevStatus = status;
+      if (status === 'connected') {
+        markCrossTabSessionConnected();
+      } else if (status === 'disconnected' && was !== 'disconnected') {
+        if (!suppressCrossTabPublish) publishCrossTabWipeOnce('disconnect');
+      }
+    });
+    const unsubscribeWipe = subscribeWipeGeneration(() => {
+      // `clearAllLocalData`'s generation claim — this subscription is the
+      // wipe path's publish (the lib-layer wipe cannot import the app-layer
+      // helper), so it announces kind `'wipe'`, not a plain disconnect.
+      if (!suppressCrossTabPublish) publishCrossTabWipeOnce('wipe');
+    });
+    const unsubscribeChannel = subscribeCrossTabWipe((at, kind) => {
+      handleCrossTabWipe(at, kind);
+    });
+    handleCrossTabWipeFromSentinel();
+    return () => {
+      unsubscribeStore();
+      unsubscribeWipe();
+      unsubscribeChannel();
+    };
+  }, []);
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
@@ -595,6 +796,44 @@ function RootNavigator() {
         <Stack.Screen name="+not-found" options={{ title: '' }} />
       </Stack>
       {/*
+       * Visible half of a capture-protection failure: the announcement alone
+       * left a sighted user with no signal the screen could be captured.
+       * Pointer-transparent (a failure notice must never block the screen it
+       * warns about), below the safe-area inset, and gone again as soon as a
+       * later acquire succeeds or the route stops being protected.
+       */}
+      {captureProtected && captureUnavailable ? (
+        <View
+          testID="capture-protection-unavailable"
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            top: insets.top + theme.spacing.sm,
+            left: theme.spacing.lg,
+            right: theme.spacing.lg,
+            backgroundColor: theme.colors.warningSubtle,
+            borderColor: theme.colors.warning,
+            borderWidth: theme.hairline,
+            borderRadius: theme.radius.md,
+            paddingHorizontal: theme.spacing.md,
+            paddingVertical: theme.spacing.sm,
+            zIndex: 10,
+          }}
+        >
+          <Text
+            style={{
+              color: theme.colors.text,
+              fontSize: theme.type.captionStrong.fontSize,
+              lineHeight: theme.type.captionStrong.lineHeight,
+              fontWeight: theme.type.captionStrong.fontWeight,
+              textAlign: 'center',
+            }}
+          >
+            Screen-capture protection is unavailable, so this screen can be captured.
+          </Text>
+        </View>
+      ) : null}
+      {/*
        * The connected → invalid transition heading (#16, iOS only — other
        * platforms announce instead; see the effect above). Mounted only
        * while `invalid`, visually hidden, never interactive: it exists so
@@ -646,10 +885,12 @@ function RootNavigator() {
  *  - the credential is re-verified on the *foreground* path, so a key
  *    verified seconds ago (a shade peek, an app-switcher round trip) is
  *    covered by the store's recency guard instead of a fresh probe;
- *  - account queries refetch through React Query's focus manager, wired to
- *    `AppState` at module scope above — queries opt in per-hook with
- *    `refetchOnWindowFocus`, and the public catalog, which never opts in,
- *    is excluded from the forced refetch;
+ *  - account return refetches are owned by the Retry-After-gated per-hook
+ *    return edge in `src/hooks/queries.ts` (every account hook sets the
+ *    focus booleans `false`, so React Query's focus manager never
+ *    force-refetches them); the public catalog, model detail and vendor
+ *    icons opt in with focused booleans, so they — not the account
+ *    queries — refresh through the focus manager on return;
  *  - app-visibility hydration retries, if its first read failed and left
  *    the store un-hydrated (a successful read makes this a no-op);
  *  - a copied secret whose 60s clipboard deadline passed while the app was
@@ -678,6 +919,11 @@ function useForegroundVerification(): null {
     });
     const sweep = () => {
       void clearIfExpired();
+      // Another tab's wipe first: re-verifying here would resurrect the very
+      // session that tab deleted (the server still accepts the key). The
+      // sentinel re-check covers a broadcast this tab missed while frozen;
+      // handling it disconnects this tab instead of verifying.
+      if (handleCrossTabWipeFromSentinel()) return;
       void verify({ source: 'foreground' });
       void hydrateAppVisibility();
     };
@@ -726,41 +972,22 @@ export default function RootLayout() {
   // the very launch where it matters most.
   setQueryClient(queryClient);
 
-  // Fire-and-forget catalog restore, deferred behind
-  // `InteractionManager.runAfterInteractions` so its megabyte-scale
-  // `JSON.parse` + `hydrate` never runs inside the first-paint window: the
-  // native read may resolve instantly, and racing the *wait* against a soft
-  // deadline (the previous shape) still executed that synchronous parse the
-  // moment the read landed. The deferral is bounded by
-  // `PERSIST_MAX_DEFERRAL_MS` — the same bound `armInteractionFlush` gives
-  // the write side — so a permanently busy interaction thread cannot starve
-  // the warm catalog past ~3s. The boot gate never awaits any of this.
+  // Fire-and-forget catalog restore, started directly from this mount
+  // effect. The native/file read is async; the synchronous megabyte
+  // `JSON.parse` + `hydrate` is deferred per bucket inside
+  // `restorePublicQueryCache` (`deferRestoreHydrate`, bounded once by
+  // `PERSIST_MAX_DEFERRAL_MS`), which already guarantees the parse never
+  // lands in the first-paint window. An outer `InteractionManager` deferral
+  // here only stacked a second independent 3s bound in front of that one:
+  // under continuous interaction from launch the read itself waited ~3s and
+  // the parse could land at ~6s, for one job. The boot gate never awaits
+  // any of this, and there is no timer/handle left to outlive the effect.
   useEffect(() => {
-    let cancelled = false;
-    let started = false;
-    const startRestore = () => {
-      if (cancelled || started) return;
-      started = true;
-      void restorePublicQueryCache(queryClient).catch(() => {
-        // `restorePublicQueryCache` never rejects by contract; this only
-        // keeps a future regression there from becoming an unhandled
-        // rejection.
-      });
-    };
-    const handle = InteractionManager.runAfterInteractions(startRestore);
-    const maxTimer = setTimeout(() => {
-      handle.cancel();
-      startRestore();
-    }, PERSIST_MAX_DEFERRAL_MS);
-    // Neither the deferred task nor the bound timer may outlive the
-    // effect: a fired-after-unmount restore (or an uncleared 3s handle)
-    // is exactly the kind of dangling work that keeps a jest worker alive
-    // and hydrates a client nobody owns any more.
-    return () => {
-      cancelled = true;
-      handle.cancel();
-      clearTimeout(maxTimer);
-    };
+    void restorePublicQueryCache(queryClient).catch(() => {
+      // `restorePublicQueryCache` never rejects by contract; this only
+      // keeps a future regression there from becoming an unhandled
+      // rejection.
+    });
   }, [queryClient]);
 
   // The boot gate. Nothing renders until the theme preference has answered

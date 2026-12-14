@@ -29,6 +29,16 @@ interface ThemePreferenceContextValue {
   /** The user's stored preference, which may be `system`. */
   preference: ThemePreference;
   setPreference: (p: ThemePreference) => void;
+  /**
+   * True when the most recent attempt to persist the preference FAILED
+   * (storage full/unavailable), so the in-memory choice above will NOT be
+   * remembered across a relaunch. Cleared by the next successful write.
+   * Settings reads this to warn instead of claiming the choice is
+   * remembered; deliberately NOT set for the post-wipe suppression skip,
+   * which Settings already reports through
+   * `isAppStorageWriteSuppressed()`.
+   */
+  persistFailed: boolean;
 }
 
 /**
@@ -226,6 +236,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [preference, setPreferenceState] = useState<ThemePreference>(
     () => storedPreference ?? 'system'
   );
+  // The last persistence attempt's outcome (see `persistFailed` on the
+  // context value). Component state, so a remount starts clean — the write
+  // chain below is what would re-report a still-failing store.
+  const [persistFailed, setPersistFailed] = useState(false);
   // Native children wait for the stored preference, so the first frame they
   // paint is the right palette. The splash is still up while this is pending.
   // On web the children render at once and the preference lands afterwards.
@@ -324,10 +338,17 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       try {
         if (next === 'system') await AsyncStorage.removeItem(THEME_STORAGE_KEY);
         else await AsyncStorage.setItem(THEME_STORAGE_KEY, next);
+        setPersistFailed(false);
       } catch {
-        // A failed preference write is non-fatal: the in-memory choice
-        // above still governs this session (the visibility preference's
-        // contract in `lib/storage/preferences.ts`).
+        // A failed preference write is non-fatal to the session — the
+        // in-memory choice above still governs it (the visibility
+        // preference's contract in `lib/storage/preferences.ts`) — but it
+        // is no longer swallowed silently: `persistFailed` records it so
+        // Settings can warn that this choice will not be remembered
+        // instead of claiming persistence that never happened. The write
+        // chain still never rejects (below), so later toggles keep
+        // serialising — and the next success clears the flag.
+        setPersistFailed(true);
       }
     });
     // The chain must never reject: one failed write would otherwise poison
@@ -349,7 +370,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   // stored preference hydrated. Dropping the metas' `media` attributes and
   // writing the resolved background leaves a single value that wins
   // regardless of OS scheme; the inline document background overrides the
-  // stylesheet's scheme-matched one the same way.
+  // stylesheet's scheme-matched one the same way. The `color-scheme` metas
+  // and the root element's `colorScheme` are synced to the same resolved
+  // name, so built-in controls (scrollbars, form widgets) also render for
+  // the forced theme rather than following the OS scheme.
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof document === 'undefined') return;
     const background = themes[resolvedName].colors.background;
@@ -360,16 +384,20 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       meta.removeAttribute('media');
       meta.setAttribute('content', background);
     });
+    document.querySelectorAll?.('meta[name="color-scheme"]').forEach((meta) => {
+      meta.setAttribute('content', resolvedName);
+    });
     if (document.documentElement?.style) {
       document.documentElement.style.backgroundColor = background;
+      document.documentElement.style.colorScheme = resolvedName;
     }
     if (document.body?.style) document.body.style.backgroundColor = background;
   }, [resolvedName]);
 
   const value = useMemo<ThemeContextValue>(() => ({ theme: themes[resolvedName] }), [resolvedName]);
   const preferenceValue = useMemo<ThemePreferenceContextValue>(
-    () => ({ preference, setPreference }),
-    [preference, setPreference]
+    () => ({ preference, setPreference, persistFailed }),
+    [preference, setPreference, persistFailed]
   );
 
   return (
@@ -442,10 +470,10 @@ export function useTheme(): Theme {
   return ctx.theme;
 }
 
-export function useThemePreference(): [ThemePreference, (p: ThemePreference) => void] {
+export function useThemePreference(): [ThemePreference, (p: ThemePreference) => void, boolean] {
   const ctx = useContext(ThemePreferenceContext);
   if (!ctx) throw new Error('useThemePreference must be used inside <ThemeProvider>');
-  return [ctx.preference, ctx.setPreference];
+  return [ctx.preference, ctx.setPreference, ctx.persistFailed];
 }
 
 export function useReduceMotion(): boolean {

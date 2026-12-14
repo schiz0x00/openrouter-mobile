@@ -20,11 +20,12 @@
  * one docs link and one Create/Paste row.
  */
 
-import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { Dimensions, Linking, Platform, StyleSheet } from 'react-native';
 
 import { areManagementGatePropsEqual, ManagementGate } from '@/components/ManagementGate';
+import { ThemeProvider } from '@/theme/ThemeProvider';
 import { TypeScale, themes } from '@/theme/tokens';
 import {
   MANAGEMENT_KEYS_DOCS_URL,
@@ -32,40 +33,17 @@ import {
   MANAGEMENT_REQUIRED_COPY,
   MANAGEMENT_REQUIRED_STATE,
 } from '@/lib/api/capabilities';
-import { renderScreen, routerMock } from '@/testing/screen';
+import { renderScreen, routerMock, setIsFocused } from '@/testing/screen';
 
-// The shared expo-router stub in `jest.setup.ts` predates the gate's
-// `useFocusEffect` reset (it stubs only the hooks screens used when it was
-// written), so this suite — the one that renders the gate and pins the
-// Paste guard — carries its own stub with the focus effect added: run the
-// callback on mount, as a focused screen would, and on each new callback
-// identity. The spillover to `jest.setup.ts` (adding the same export
-// there) is recorded with this fix; until it lands, every other suite
-// rendering the gate needs it too.
-jest.mock('expo-router', () => {
-  const ReactForMock = require('react') as typeof import('react');
-  const { getSearchParams } =
-    require('../../testing/routerParams') as typeof import('../../testing/routerParams');
-  const router = {
-    push: jest.fn(),
-    back: jest.fn(),
-    replace: jest.fn(),
-    dismiss: jest.fn(),
-    canGoBack: jest.fn(() => true),
-  };
-  return {
-    router,
-    useRouter: () => router,
-    useLocalSearchParams: () => getSearchParams(),
-    useIsFocused: () => true,
-    useFocusEffect: (effect: () => void | (() => void)) => {
-      ReactForMock.useEffect(() => effect(), [effect]);
-    },
-    Link: ({ children }: { children: unknown }) =>
-      ReactForMock.createElement(ReactForMock.Fragment, null, children as React.ReactNode),
-    Stack: { Screen: () => null },
-  };
-});
+// No local `expo-router` mock: the shared stub in `jest.setup.ts` now
+// provides the focus-gated `useFocusEffect` this suite used to shim
+// bespoke (run the effect only while focused, re-run it on refocus, read
+// through `src/testing/routerFocus`), alongside `router`/`useRouter`/
+// `useLocalSearchParams`/`useIsFocused`/`Link`/`Stack`. The bespoke stub
+// pinned `useIsFocused` to always-true and ran the focus effect on
+// identity change only, so it could not express blur→refocus at all —
+// which is exactly the transition the Paste guard's re-arm depends on
+// (see the refocus test below).
 
 describe('ManagementGate', () => {
   it('opens OpenRouter’s Management-key page for "Create a management key"', async () => {
@@ -188,13 +166,61 @@ describe('ManagementGate', () => {
     });
   });
 
+  it('re-arms Paste after blur→refocus, so returning from /connect can push again', async () => {
+    // The guard's reset rides `useFocusEffect`: if refocus stopped
+    // re-arming `connectPushedRef`, Paste would become a permanent silent
+    // no-op after first use with the gate still mounted beneath /connect.
+    // The double-tap test above never leaves the focus session, so it
+    // cannot catch that. Model the real round trip: press (pushes), press
+    // again (still one push), blur under the pushed /connect, refocus,
+    // press again (a second push — a fresh intent).
+    //
+    // The stub has no focus subscription (see `src/testing/routerFocus`),
+    // so each flip is paired with a rerender; a fresh `style` identity
+    // defeats the gate's memo (its comparator compares `style` by
+    // identity) so the inner `useFocusEffect` re-reads the focus value.
+    // Plain `render` + `ThemeProvider` suffices: the gate reads no
+    // credential store, query client or safe area.
+    const gate = (marginTop: number) => (
+      <ThemeProvider>
+        <ManagementGate capability="analytics.query" style={{ marginTop }} />
+      </ThemeProvider>
+    );
+    const result = await render(gate(0));
+    const paste = () => screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey);
+
+    await fireEvent.press(paste());
+    await fireEvent.press(paste());
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+
+    setIsFocused(false);
+    try {
+      await result.rerender(gate(1));
+      setIsFocused(true);
+      await result.rerender(gate(2));
+
+      await fireEvent.press(paste());
+      expect(routerMock.push).toHaveBeenCalledTimes(2);
+      expect(routerMock.push).toHaveBeenLastCalledWith({
+        pathname: '/connect',
+        params: { intent: 'management' },
+      });
+    } finally {
+      setIsFocused(true);
+    }
+  });
+
   it('explains itself in a Notice when no browser handles the Create tap', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockRejectedValue(new Error('no handler'));
     await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
 
     await fireEvent.press(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey));
 
-    await waitFor(() => expect(screen.getByText("Couldn't open your browser")).toBeTruthy());
+    // The title names the page, not the browser: on web a blocked popup
+    // resolves `false` while the browser is already open (the app runs in
+    // it), so "your browser" misdiagnosed the failure.
+    await waitFor(() => expect(screen.getByText("Couldn't open that page")).toBeTruthy());
+    expect(screen.queryByText("Couldn't open your browser")).toBeNull();
     expect(screen.getByText('Go to openrouter.ai/settings/management-keys yourself.')).toBeTruthy();
     openURL.mockRestore();
   });
@@ -208,7 +234,7 @@ describe('ManagementGate', () => {
 
     await fireEvent.press(screen.getByText('How Management keys work'));
 
-    await waitFor(() => expect(screen.getByText("Couldn't open your browser")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("Couldn't open that page")).toBeTruthy());
     expect(
       screen.getByText(
         'Go to openrouter.ai/docs/guides/overview/auth/management-api-keys yourself.'
@@ -293,6 +319,37 @@ describe('ManagementGate', () => {
     ).toBe(true);
   });
 
+  it('gives the key-glyph disc a visible border in both themes', async () => {
+    const result = await renderScreen(<ManagementGate capability="analytics.query" />, {
+      tier: 'regular',
+    });
+
+    // The glyph sits in a `surfaceSunken` disc on the card's `surface` —
+    // ~1.05:1 in both themes, so the fill alone draws no boundary and the
+    // glyph floats. The disc needs the same `borderStrong` hairline the
+    // member Avatar carries (members.tsx) and every other sunken well
+    // pairs with its fill.
+    const sunkens = [themes.dark.colors.surfaceSunken, themes.light.colors.surfaceSunken];
+    const borderStrongs = [themes.dark.colors.borderStrong, themes.light.colors.borderStrong];
+    const discs: Record<string, unknown>[] = [];
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const props = (node as { props?: Record<string, unknown> }).props;
+      if (props?.style) {
+        const flat = (StyleSheet.flatten(props.style as never) ?? {}) as Record<string, unknown>;
+        if (sunkens.includes(flat.backgroundColor as string)) discs.push(flat);
+      }
+      const children = (node as { children?: unknown[] }).children;
+      if (Array.isArray(children)) children.forEach(walk);
+    };
+    walk(result.root);
+    expect(discs.length).toBeGreaterThan(0);
+    for (const disc of discs) {
+      expect(disc.borderWidth).toBe(StyleSheet.hairlineWidth);
+      expect(borderStrongs).toContain(disc.borderColor);
+    }
+  });
+
   it('leads the secondary slot with the failure Notice, above the docs link', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockRejectedValue(new Error('no handler'));
     try {
@@ -303,7 +360,7 @@ describe('ManagementGate', () => {
       await fireEvent.press(
         screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey)
       );
-      await waitFor(() => expect(screen.getByText("Couldn't open your browser")).toBeTruthy());
+      await waitFor(() => expect(screen.getByText("Couldn't open that page")).toBeTruthy());
 
       // Document order: the Notice sits directly under the primary pair
       // (after Paste) and before the docs link, so a failed Create tap
@@ -321,7 +378,7 @@ describe('ManagementGate', () => {
       };
       walk(result.root);
       const pasteAt = texts.indexOf(MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey);
-      const noticeAt = texts.indexOf("Couldn't open your browser");
+      const noticeAt = texts.indexOf("Couldn't open that page");
       const docsAt = texts.indexOf('How Management keys work');
       expect(pasteAt).toBeGreaterThan(-1);
       expect(noticeAt).toBeGreaterThan(pasteAt);

@@ -61,10 +61,9 @@ const TRACK_WIDTH = 46;
 const TRACK_HEIGHT = 28;
 const THUMB_SIZE = 22;
 const TRACK_PADDING = 2;
-// Thumb travel: from the padded start to the padded end of the track
-// (track width minus both borders, both paddings and the thumb).
-const TRACK_BORDER = 0.5;
-const THUMB_TRAVEL = TRACK_WIDTH - THUMB_SIZE - TRACK_PADDING * 2 - TRACK_BORDER * 2;
+// Thumb travel is derived at render from the theme hairline (see below):
+// from the padded start to the padded end of the track (track width minus
+// both borders, both paddings and the thumb).
 
 export function ToggleRow({
   label,
@@ -112,8 +111,12 @@ export function ToggleRow({
   // translateX would push it ~19px outside the track. Mirroring the sign
   // keeps the thumb on the track in both directions.
   const travelSign = I18nManager.isRTL ? -1 : 1;
+  // The track border is the single-sourced hairline token (one physical
+  // pixel at the device density), not a fixed 0.5dp literal — so thumb
+  // travel derives from it here rather than from a module constant.
+  const thumbTravel = TRACK_WIDTH - THUMB_SIZE - TRACK_PADDING * 2 - theme.hairline * 2;
   const thumbTransform = useAnimatedStyle(() => ({
-    transform: [{ translateX: progress.value * THUMB_TRAVEL * travelSign }],
+    transform: [{ translateX: progress.value * thumbTravel * travelSign }],
   }));
 
   const onTrackColor = tone === 'danger' ? theme.colors.danger : theme.colors.accent;
@@ -220,6 +223,7 @@ export function ToggleRow({
             paddingHorizontal: TRACK_PADDING,
             backgroundColor: trackBackground,
             borderColor: trackBorder,
+            borderWidth: theme.hairline,
           },
         ]}
       >
@@ -243,6 +247,6 @@ export function ToggleRow({
 const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center' },
   text: { flex: 1, gap: 2 },
-  track: { borderWidth: TRACK_BORDER, justifyContent: 'flex-start' },
+  track: { justifyContent: 'flex-start' },
   thumb: {},
 });

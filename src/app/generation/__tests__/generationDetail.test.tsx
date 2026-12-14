@@ -25,10 +25,17 @@ import * as ScreenCapture from 'expo-screen-capture';
 import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
-import { AccessibilityInfo, InteractionManager } from 'react-native';
+import {
+  AccessibilityInfo,
+  Dimensions,
+  InteractionManager,
+  Linking,
+  StyleSheet,
+} from 'react-native';
 
 import GenerationDetailScreen from '../[id]';
 import { ApiError } from '../../../lib/api/errors';
+import { generationSchema } from '../../../lib/api/schemas';
 import { useCredentialStore } from '../../../state/credential';
 import { themes } from '../../../theme/tokens';
 import {
@@ -37,6 +44,7 @@ import {
   mockedOpenrouter,
   renderScreen,
   routerMock,
+  setIsFocused,
   setSearchParams,
   waitFor,
 } from '../../../testing/screen';
@@ -57,6 +65,8 @@ jest.mock('expo-clipboard', () => ({
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
   allowScreenCaptureAsync: jest.fn(async () => undefined),
+  enableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
+  disableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
 }));
 jest.mock('expo-splash-screen', () => ({
   preventAutoHideAsync: jest.fn(async () => undefined),
@@ -77,6 +87,8 @@ const mockedClipboard = Clipboard as unknown as {
 const mockedScreenCapture = ScreenCapture as unknown as {
   preventScreenCaptureAsync: jest.Mock<Promise<void>, []>;
   allowScreenCaptureAsync: jest.Mock<Promise<void>, []>;
+  enableAppSwitcherProtectionAsync: jest.Mock<Promise<void>, []>;
+  disableAppSwitcherProtectionAsync: jest.Mock<Promise<void>, []>;
 };
 
 const GEN_ID = 'gen-9f8e7d6c5b4a3210fedcba9876543210';
@@ -183,6 +195,45 @@ async function renderGeneration(content: object) {
   // the header title, a waterfall attempt and an endpoint chip).
   await waitFor(() => expect(result.getByText(GEN_ID)).toBeTruthy());
   return result;
+}
+
+type TestNode = {
+  parent: TestNode | null;
+  props: Record<string, unknown>;
+  children?: unknown;
+};
+
+function ancestorsOf(node: { parent: unknown }): TestNode[] {
+  const chain: TestNode[] = [];
+  let current = node.parent as TestNode | null;
+  while (current) {
+    chain.push(current);
+    current = current.parent as TestNode | null;
+  }
+  return chain;
+}
+
+/** The test window's font scale, sanitized the way the screens sanitize it. */
+function windowFontScale(): number {
+  const fontScale = Dimensions.get('window').fontScale;
+  return Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+}
+
+/** Every flattened numeric `height` style in a rendered tree, in order. */
+function renderedHeights(result: { toJSON: () => unknown }): number[] {
+  const heights: number[] = [];
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    const host = node as { props?: { style?: unknown }; children?: unknown };
+    const style = host.props?.style
+      ? (StyleSheet.flatten(host.props.style as never) as Record<string, unknown>)
+      : null;
+    if (typeof style?.height === 'number') heights.push(style.height);
+    const children = host.children;
+    if (Array.isArray(children)) children.forEach(walk);
+  };
+  walk(result.toJSON());
+  return heights;
 }
 
 describe('the header verdict', () => {
@@ -356,14 +407,15 @@ describe('field notes', () => {
     await waitFor(() =>
       expect(
         result.getByText(
-          'You paid this much more than the provider charged OpenRouter — OpenRouter margin, before any cache discount.'
+          'You paid this much more than the provider charged OpenRouter — OpenRouter margin, after any cache discount.'
         )
       ).toBeTruthy()
     );
+    expect(result.queryByText(/before any cache discount/)).toBeNull();
     // The full sentence is the rendered text (not just the accessibility
     // label), and no numberOfLines cap cuts it off at two lines.
     const note = result.getByText(
-      'You paid this much more than the provider charged OpenRouter — OpenRouter margin, before any cache discount.'
+      'You paid this much more than the provider charged OpenRouter — OpenRouter margin, after any cache discount.'
     );
     expect(note.props.numberOfLines).toBeUndefined();
     const upstreamNote = result.getByText(
@@ -1051,6 +1103,35 @@ describe('copy confirmations and screen capture', () => {
       mockedScreenCapture.preventScreenCaptureAsync.mockImplementation(async () => undefined);
     }
   });
+
+  it('warns and announces when only the app-switcher engage fails, though screenshots block', async () => {
+    // `acquireScreenCaptureProtection` still resolves here (screenshots are
+    // blocked); only the iOS recents blur is missing. The screen must not
+    // read that resolve as fully blocked — it settles the gate as
+    // protection-unavailable so the existing header warning + announce
+    // fire, while the payload itself still shows.
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    mockedScreenCapture.enableAppSwitcherProtectionAsync.mockRejectedValueOnce(
+      new Error('unavailable')
+    );
+    try {
+      const result = await renderGeneration(STORED);
+      await waitFor(() =>
+        expect(result.getByText(/Screen-capture protection could not be blocked/)).toBeTruthy()
+      );
+      expect(spy).toHaveBeenCalledWith(
+        'Screen-capture protection could not be blocked on this device — stored content below can be captured.'
+      );
+      expect(result.getByText('Say hello')).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+      mockedScreenCapture.enableAppSwitcherProtectionAsync.mockImplementation(
+        async () => undefined
+      );
+    }
+  });
 });
 
 /* --------------------------------------- spillover: deferral, paused, copy -- */
@@ -1114,7 +1195,7 @@ describe('heavy payload deferral', () => {
 });
 
 describe('paused post-error retry is not idle', () => {
-  it('shows the offline waiting state, announces it, and keeps retry busy', async () => {
+  it('shows the offline waiting state, announces it, and keeps retry disabled without a spinner', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -1149,7 +1230,9 @@ describe('paused post-error retry is not idle', () => {
       // The stale server error is no longer also standing as a second verdict.
       expect(result.queryByText('Boom.')).toBeNull();
       const retry = result.getByLabelText('Try again');
-      expect(retry.props.accessibilityState).toMatchObject({ disabled: true, busy: true });
+      // Paused, not busy: disabled so the tap cannot no-op, but no spinner
+      // (`busy`/`loading`) over a read that is not running.
+      expect(retry.props.accessibilityState).toMatchObject({ disabled: true, busy: false });
     } finally {
       onlineManager.setOnline(true);
       spy.mockRestore();
@@ -1196,12 +1279,10 @@ describe('credential gates (#7)', () => {
       useCredentialStore.setState({
         status: 'checking',
         profile: null,
-        error: new ApiError({ kind: 'unknown', message: 'Secure store unavailable. Try again.' }),
+        error: new ApiError({ kind: 'unknown', message: 'Secure store unavailable.' }),
       } as never);
     });
-    await waitFor(() =>
-      expect(result.getByText('Secure store unavailable. Try again.')).toBeTruthy()
-    );
+    await waitFor(() => expect(result.getByText('Secure store unavailable.')).toBeTruthy());
     expect(result.queryByText('Connect a key')).toBeNull();
   });
 
@@ -1234,12 +1315,22 @@ describe('credential gates (#7)', () => {
 });
 
 describe('malformed id recovery (#5)', () => {
-  it('offers a Back to Activity action that navigates there', async () => {
+  it('goes back when the stack can go back (no pushed Activity loop)', async () => {
     setSearchParams({ id: 'not-a-gen-id' });
     const result = await renderScreen(<GenerationDetailScreen />);
     await waitFor(() => expect(result.getByText('That is not a generation id')).toBeTruthy());
     await fireEvent.press(result.getByLabelText('Back to Activity'));
-    expect(routerMock.push).toHaveBeenCalledWith('/activity');
+    expect(routerMock.back).toHaveBeenCalled();
+    expect(routerMock.push).not.toHaveBeenCalledWith('/activity');
+  });
+
+  it('replaces to Activity on a cold start with nowhere to go back to', async () => {
+    (routerMock.canGoBack as jest.Mock).mockReturnValueOnce(false);
+    setSearchParams({ id: 'not-a-gen-id' });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await waitFor(() => expect(result.getByText('That is not a generation id')).toBeTruthy());
+    await fireEvent.press(result.getByLabelText('Back to Activity'));
+    expect(routerMock.replace).toHaveBeenCalledWith('/activity');
   });
 });
 
@@ -1262,6 +1353,22 @@ describe('offline retained content (#1)', () => {
       expect(result.getByText('Say hello')).toBeTruthy();
       expect(result.queryByText('Content unread — you are offline')).toBeNull();
       expect(result.queryByText('You are offline.')).toBeNull();
+      // The paused PartialNotice retry is disabled, not a live no-op tap.
+      const noticeRetry = result.getByLabelText("Couldn't refresh the content — Retry");
+      expect(noticeRetry.props.accessibilityState?.disabled).toBe(true);
+      // Breathing room below the notice stack: md above the caption and
+      // md above the retained payload it qualifies.
+      const captionStyle = StyleSheet.flatten(
+        result.getByText('Showing last loaded content — refresh paused offline.').props
+          .style as never
+      ) as Record<string, unknown>;
+      expect(captionStyle.marginTop).toBe(themes.dark.spacing.md);
+      const payloadAncestorStyles = ancestorsOf(result.getByText('Say hello')).map((ancestor) =>
+        StyleSheet.flatten(ancestor.props.style as never)
+      ) as Record<string, unknown>[];
+      expect(
+        payloadAncestorStyles.some((style) => style.marginTop === themes.dark.spacing.md)
+      ).toBe(true);
     } finally {
       onlineManager.setOnline(true);
     }
@@ -1449,5 +1556,454 @@ describe('copied check contrast (#0)', () => {
     expect(
       tints.some((t) => t === themes.dark.colors.onAccent || t === themes.light.colors.onAccent)
     ).toBe(true);
+  });
+});
+
+/* ------------------------------------------------------- round-7 pins -- */
+
+describe('error message tone (#0)', () => {
+  it('renders the recorded failure message in primary tone, not a danger wall', async () => {
+    const result = await renderGeneration(FAILED);
+    const message = await waitFor(() => result.getByText('Provider exploded'));
+    // ui/Text consumes variant/tone into the base style, so assert on the
+    // resolved ink: primary text colour, never the danger colour.
+    const flat = StyleSheet.flatten(message.props.style as never) as Record<string, unknown>;
+    expect([themes.dark.colors.text, themes.light.colors.text]).toContain(flat.color);
+    expect([themes.dark.colors.danger, themes.light.colors.danger]).not.toContain(flat.color);
+  });
+});
+
+describe('header honesty round 7 (#9/#12/#15)', () => {
+  it('shows Not reported instead of a bare dash when created_at is missing', async () => {
+    const result = await renderWith({ ...GENERATION, created_at: null }, STORED);
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    expect(result.queryByText('—')).toBeNull();
+    expect(result.getAllByText('Not reported').length).toBeGreaterThan(0);
+  });
+
+  it('labels the service-tier chip and its spoken form', async () => {
+    const result = await renderWith({ ...GENERATION, service_tier: 'priority' }, STORED);
+    await waitFor(() => expect(result.getByText('Tier: priority')).toBeTruthy());
+    expect(result.getByLabelText(/Tier priority/)).toBeTruthy();
+  });
+
+  it('describes the debug-summary exclusions exactly as built', async () => {
+    const result = await renderGeneration(STORED);
+    const hint = result.getByTestId('copy-debug-summary').props.accessibilityHint as string;
+    expect(hint).toContain('(no stored content, external user id, user agent or referer)');
+    expect(hint).not.toContain('personal identifiers excluded');
+  });
+});
+
+describe('cost and token copy round 7 (#6/#7/#13/#28)', () => {
+  it('does not blame BYOK exclusivity when a BYOK upstream cost simply was not sent', async () => {
+    const gen = { ...GENERATION, is_byok: true, upstream_inference_cost: null };
+    const result = await renderWith(gen, STORED);
+    await waitFor(() => expect(result.getByText('Not reported for this request.')).toBeTruthy());
+    expect(result.queryByText(/only sent for BYOK requests/)).toBeNull();
+  });
+
+  it('narrows the no-native-counts claim to the prompt/completion pair and explains partial totals', async () => {
+    const bothNull = {
+      ...GENERATION,
+      native_tokens_prompt: null,
+      native_tokens_completion: null,
+      native_tokens_reasoning: 7,
+    };
+    const first = await renderWith(bothNull, STORED);
+    await waitFor(() =>
+      expect(first.getByText(/no native prompt or completion counts reported/)).toBeTruthy()
+    );
+    expect(first.getByLabelText(/Native reasoning tokens: 7/)).toBeTruthy();
+  });
+
+  it('explains a partial-pair native total instead of leaving it bare', async () => {
+    const partial = { ...GENERATION, native_tokens_prompt: 10, native_tokens_completion: null };
+    const result = await renderWith(partial, STORED);
+    await waitFor(() => expect(result.getByText(/not derived from a partial pair/)).toBeTruthy());
+    expect(result.getByLabelText(/Total native tokens: Not reported/)).toBeTruthy();
+  });
+
+  it('calls generation time a streaming window only for streamed requests', async () => {
+    const plain = await renderWith({ ...GENERATION, streamed: false }, STORED);
+    await waitFor(() => expect(plain.getByText('First byte to last token.')).toBeTruthy());
+    expect(plain.queryByText(/Streaming window/)).toBeNull();
+
+    const streamed = await renderWith({ ...GENERATION, streamed: true }, STORED);
+    await waitFor(() =>
+      expect(streamed.getByText('Streaming window — first byte to last token.')).toBeTruthy()
+    );
+  });
+
+  it('leaves the cost and tokens captions uncapped for large type', async () => {
+    const result = await renderGeneration(STORED);
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    expect(
+      result.getByText('Usage and total_cost match on this request.').props.numberOfLines
+    ).toBeUndefined();
+    expect(
+      result.getByText(/OpenRouter counts tokens for billing/).props.numberOfLines
+    ).toBeUndefined();
+  });
+});
+
+describe('routing and attempt labels round 7 (#3/#16)', () => {
+  it('styles stacked routing fields like sibling fields (callout label, primary value)', async () => {
+    const result = await renderWith({ ...GENERATION, request_id: 'req_abc123' }, STORED);
+    const label = await waitFor(() => result.getByText('Request id'));
+    // Variant/tone resolve into the base style: callout is the 16pt step
+    // (an overline label would be 11pt) in the secondary ink.
+    const labelStyle = StyleSheet.flatten(label.props.style as never) as Record<string, unknown>;
+    expect(labelStyle.fontSize).toBe(16);
+    expect([themes.dark.colors.textSecondary, themes.light.colors.textSecondary]).toContain(
+      labelStyle.color
+    );
+    const value = result.getByText('req_abc123');
+    const valueStyle = StyleSheet.flatten(value.props.style as never) as Record<string, unknown>;
+    expect(valueStyle.fontFamily).toBeTruthy();
+    expect([themes.dark.colors.text, themes.light.colors.text]).toContain(valueStyle.color);
+  });
+
+  it('speaks a status-less attempt as "no status reported", never "status no status"', async () => {
+    const gen = {
+      ...GENERATION,
+      provider_responses: [makeAttempt({ id: 'a1', status: null, provider_name: 'B' })],
+    };
+    const result = await renderWith(gen, STORED);
+    await waitFor(() => expect(result.getByLabelText(/no status reported/)).toBeTruthy());
+    expect(result.queryByLabelText(/status no status/)).toBeNull();
+  });
+});
+
+describe('message list round 7 (#14/#20)', () => {
+  it('counts only the next page in the show-more label', async () => {
+    const messages = Array.from({ length: 120 }, (_, i) => ({
+      role: 'user',
+      content: `message-body-${i}`,
+    }));
+    const result = await renderWith(GENERATION, {
+      input: { messages },
+      output: { completion: 'ok', reasoning: null },
+      error: null,
+    });
+    await waitFor(() => expect(result.getByText('Show more messages (40 more)')).toBeTruthy());
+    expect(result.queryByText('Show more messages (80 more)')).toBeNull();
+  });
+
+  it('sanitises and caps an oversized or spoofing role like every other server string', async () => {
+    const messages = [
+      { role: 'r'.repeat(5000), content: 'body-one' },
+      { role: 'user\nFAKE · admin', content: 'body-two' },
+    ];
+    const result = await renderWith(GENERATION, {
+      input: { messages },
+      output: { completion: 'ok', reasoning: null },
+      error: null,
+    });
+    await waitFor(() => expect(result.getByText(`Message 1 · ${'r'.repeat(255)}…`)).toBeTruthy());
+    expect(result.getByText('Message 2 · user FAKE · admin')).toBeTruthy();
+  });
+});
+
+describe('error-card remedies and announcements round 7 (#11/#22/#25)', () => {
+  it('aligns the 401 body with the connect-a-different-key action', async () => {
+    givenApi({ fetchGenerationContent: STORED });
+    givenApiFailure(
+      'fetchGeneration',
+      new ApiError({ kind: 'unauthorized', message: 'Unauthorized.' })
+    );
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await waitFor(() => expect(result.getByText('This key cannot read the request')).toBeTruthy());
+    expect(result.getByText(/Connect a key it accepts and try again/)).toBeTruthy();
+    expect(result.queryByText(/Reconnect the account/)).toBeNull();
+  });
+
+  it('never prescribes a Management key for a management-hinted 403 on this route', async () => {
+    givenApi({ fetchGenerationContent: STORED });
+    givenApiFailure(
+      'fetchGeneration',
+      new ApiError({
+        kind: 'forbidden_management_key',
+        message: 'This feature requires a Management API key.',
+      })
+    );
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await waitFor(() => expect(result.getByText('This key cannot see this request')).toBeTruthy());
+    expect(result.queryByText(/Management API key/)).toBeNull();
+    expect(result.getByLabelText('Open your logs on openrouter.ai')).toBeTruthy();
+  });
+
+  it('announces the settled 404 card that replaces the skeleton', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchGenerationContent: STORED });
+      givenApiFailure(
+        'fetchGeneration',
+        new ApiError({ kind: 'not_found', message: 'No generation.' })
+      );
+      setSearchParams({ id: GEN_ID });
+      const result = await renderScreen(<GenerationDetailScreen />);
+      await waitFor(() => expect(result.getByText('That request was not found')).toBeTruthy());
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith(expect.stringContaining('That request was not found'))
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('disconnected copy hedge (#10)', () => {
+  it('no longer states the exact-key rule categorically', async () => {
+    givenApi({ fetchGeneration: GENERATION, fetchGenerationContent: STORED });
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'disconnected',
+        profile: null,
+        error: null,
+      } as never);
+    });
+    await waitFor(() =>
+      expect(result.getByText(/readable with the key that made the request/)).toBeTruthy()
+    );
+    expect(result.queryByText(/returned only to the key that made the request/)).toBeNull();
+  });
+});
+
+describe('external exits announce failure (#5)', () => {
+  it('says where to go when no browser handles the logs URL', async () => {
+    const openSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true as never);
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      openSpy.mockResolvedValue(false as never);
+      const result = await renderWith(GENERATION, {
+        input: { prompt: 'x'.repeat(2000) },
+        output: { completion: 'ok', reasoning: null },
+        error: null,
+      });
+      await waitFor(() =>
+        expect(result.getByText('Open the OpenRouter logs page for the full text')).toBeTruthy()
+      );
+      await fireEvent.press(result.getByText('Open the OpenRouter logs page for the full text'));
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          "Couldn't open that page — go to openrouter.ai/logs yourself."
+        )
+      );
+    } finally {
+      openSpy.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+});
+
+describe('recovery refetches both queries (#23)', () => {
+  it('one retry gesture after a both-queries failure reveals the stored payload', async () => {
+    givenApiFailure(
+      'fetchGeneration',
+      new ApiError({ kind: 'server', message: 'Boom gen.', status: 500 })
+    );
+    givenApiFailure(
+      'fetchGenerationContent',
+      new ApiError({ kind: 'server', message: 'Boom content.', status: 500 })
+    );
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await waitFor(() => expect(result.getByText('Boom gen.')).toBeTruthy());
+
+    const fetchContent = mockedOpenrouter.fetchGenerationContent as unknown as jest.Mock;
+    const contentCallsBefore = fetchContent.mock.calls.length;
+
+    givenApi({ fetchGeneration: GENERATION, fetchGenerationContent: STORED });
+    await fireEvent.press(result.getByLabelText('Try again'));
+
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    expect(fetchContent.mock.calls.length).toBeGreaterThan(contentCallsBefore);
+  });
+});
+
+describe('late and error-only reveal announcements (#24)', () => {
+  it('announces the failure verdict when the heavy reveal finally lands', async () => {
+    let reveal: (() => void) | null = null;
+    const heavySpy = jest
+      .spyOn(InteractionManager, 'runAfterInteractions')
+      .mockImplementation((task) => {
+        reveal = task as () => void;
+        return { cancel: jest.fn() } as never;
+      });
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const result = await renderWith(GENERATION, FAILED);
+      await waitFor(() => expect(result.getByText('Provider exploded')).toBeTruthy());
+      expect(announceSpy.mock.calls.some((c) => String(c[0]).includes('Failed after'))).toBe(false);
+
+      await act(async () => {
+        reveal?.();
+      });
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Failed after 3 attempts — see error')
+        )
+      );
+    } finally {
+      heavySpy.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+});
+
+describe('heavy reveal focus gate (#18)', () => {
+  it('defers the payload while unfocused and reveals it on refocus', async () => {
+    setIsFocused(false);
+    try {
+      const result = await renderWith(GENERATION, STORED);
+      await waitFor(() => expect(result.getByText('Cost')).toBeTruthy());
+      expect(result.queryByText('Say hello')).toBeNull();
+
+      setIsFocused(true);
+      await act(async () => {
+        onlineManager.setOnline(false);
+      });
+      await act(async () => {
+        onlineManager.setOnline(true);
+      });
+      await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy(), { timeout: 4000 });
+    } finally {
+      setIsFocused(true);
+      onlineManager.setOnline(true);
+    }
+  });
+});
+
+describe('capture deadline (#21)', () => {
+  it('settles as protection-unavailable when the platform engage hangs', async () => {
+    let releasePlatform: (() => void) | null = null;
+    mockedScreenCapture.preventScreenCaptureAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releasePlatform = resolve;
+        })
+    );
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const result = await renderWith(GENERATION, STORED);
+      await waitFor(() => expect(result.getByText(GEN_ID)).toBeTruthy());
+      await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy(), { timeout: 6000 });
+      expect(
+        announceSpy.mock.calls.some((c) =>
+          String(c[0]).includes('Screen-capture protection could not be blocked')
+        )
+      ).toBe(true);
+    } finally {
+      const releaseHungFlight = releasePlatform as (() => void) | null;
+      releaseHungFlight?.();
+      mockedScreenCapture.preventScreenCaptureAsync.mockImplementation(async () => undefined);
+      announceSpy.mockRestore();
+    }
+  }, 15000);
+});
+
+describe('paused-waiting dedupe (#32)', () => {
+  it('announces the offline wait exactly once when both queries pause together', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApiFailure(
+        'fetchGeneration',
+        new ApiError({ kind: 'server', message: 'Boom gen.', status: 500 })
+      );
+      givenApiFailure(
+        'fetchGenerationContent',
+        new ApiError({ kind: 'server', message: 'Boom content.', status: 500 })
+      );
+      setSearchParams({ id: GEN_ID });
+      const result = await renderScreen(<GenerationDetailScreen />);
+      await waitFor(() => expect(result.getByText('Boom gen.')).toBeTruthy());
+      spy.mockClear();
+
+      onlineManager.setOnline(false);
+      await fireEvent.press(result.getByLabelText('Try again'));
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      const waitingCalls = spy.mock.calls.filter((c) =>
+        String(c[0]).includes('Waiting for connection')
+      );
+      expect(waitingCalls).toHaveLength(1);
+    } finally {
+      onlineManager.setOnline(true);
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('server-id schema degradation (#30)', () => {
+  it('parses a generation whose server id is empty or garbage as degraded, not failed', () => {
+    for (const badId of ['', 'not-a-generation-id', 'gen-']) {
+      const parsed = generationSchema.safeParse({ data: { id: badId } });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.data.id).toBeNull();
+    }
+    const good = generationSchema.safeParse({ data: { id: GEN_ID } });
+    expect(good.success).toBe(true);
+    if (good.success) expect(good.data.data.id).toBe(GEN_ID);
+  });
+});
+
+/* ------------------------------ spillover round 7: skeleton scaling -- */
+
+describe('skeleton heights scale with fontScale', () => {
+  it('sizes the first-load hero on scaled token line boxes, not raw dp literals', async () => {
+    givenApi({ fetchGeneration: GENERATION, fetchGenerationContent: STORED });
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await waitFor(() => expect(result.getByText(GEN_ID)).toBeTruthy());
+    // Re-enter the credential-checking skeleton through the store, the same
+    // gate the credential test above drives.
+    await act(async () => {
+      useCredentialStore.setState({ status: 'checking', profile: null, error: null } as never);
+    });
+    await waitFor(() => expect(result.getAllByLabelText('Loading').length).toBeGreaterThan(0));
+
+    // Real texts scale their line boxes with fontScale; the skeleton blocks
+    // standing in for them must scale too, or every line jumps a full line
+    // when the data lands at large Dynamic Type.
+    const scale = windowFontScale();
+    const heights = renderedHeights(result);
+    expect(heights).toContain(themes.dark.type.overline.lineHeight * scale);
+    expect(heights).toContain(themes.dark.type.bodyStrong.lineHeight * scale);
+    expect(heights).toContain(themes.dark.type.caption.lineHeight * scale);
+    expect(heights).toContain(themes.dark.type.display.lineHeight * scale);
+    expect(heights).toContain(themes.dark.type.body.lineHeight * scale);
+    expect(heights).not.toContain(11);
+    expect(heights).not.toContain(17);
+    expect(heights).not.toContain(40);
+  });
+
+  it('sizes the stored-content pending skeleton on scaled token line boxes', async () => {
+    givenApi({ fetchGeneration: GENERATION });
+    mockedOpenrouter.fetchGenerationContent.mockImplementation(() => new Promise(() => {}));
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await waitFor(() => expect(result.getByText(GEN_ID)).toBeTruthy());
+    await waitFor(() => expect(result.getAllByLabelText('Loading').length).toBeGreaterThan(0));
+
+    const scale = windowFontScale();
+    const heights = renderedHeights(result);
+    expect(heights).toContain(themes.dark.type.overline.lineHeight * scale);
+    // The stored-text blocks stand in for ~3 body lines.
+    expect(heights).toContain(themes.dark.type.body.lineHeight * 3 * scale);
+    expect(heights).not.toContain(64);
   });
 });

@@ -145,7 +145,7 @@ describe('request: the credential is pinned for the whole logical request', () =
 
     expect(error.kind).toBe('unknown');
     expect(error.retryable).toBe(true);
-    expect(error.message).toBe('Secure store unavailable. Try again.');
+    expect(error.message).toBe('Secure store unavailable.');
     expect(mockLoadCredential).toHaveBeenCalledTimes(1);
     expect(calls).toHaveLength(0);
   });

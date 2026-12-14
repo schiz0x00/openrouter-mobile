@@ -20,8 +20,6 @@
  * dead link, so the app is honest about the gap instead of hiding it.
  */
 
-import { Platform } from 'react-native';
-
 const LEGAL_DOMAIN = '';
 
 /**
@@ -130,9 +128,11 @@ export const AFFILIATION_NOTICE =
  * the Management-key additions. An "only usage and limits" clause for the
  * regular tier would be false of the app's own Activity screen.
  *
- * Exported as a builder so both platform branches are testable — the
- * module-level constant below can only ever take one of them in a given
- * build.
+ * Exported as a builder (rather than a module-level constant) so both
+ * branches are testable and Settings can pass the vault's
+ * `isEphemeralStorage()` (`secureStore() === null`) rather than a
+ * `Platform.OS` guess, which would misdisclose native builds lacking a
+ * secure store.
  */
 export function buildDataSummary(ephemeralStorage: boolean): string {
   return [
@@ -140,13 +140,11 @@ export function buildDataSummary(ephemeralStorage: boolean): string {
       ? 'Your API key is held in memory for this browsing session only — the web build has no secure store. It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.'
       : 'Your API key is stored in this device’s secure keystore (iOS Keychain / Android Keystore). It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.',
     ephemeralStorage
-      ? 'The key’s label, type and account id are kept in memory for this session only on the web; your theme and marketplace-visibility choices are stored on this device. The public model catalog and provider logos are kept in memory only on the web — no account data. The only credential-derived item ever written on web is a one-way SHA-256 hash of a copied key — never the key itself — kept in sessionStorage solely so the clipboard copy can be cleared after a reload past its 60-second deadline; it is deleted when the copy is cleared or when all local data is deleted.'
+      ? 'The key’s label, type and account id are kept in memory for this session only on the web; your theme and marketplace-visibility choices are stored on this device. The public model catalog and provider logos are kept in memory only on the web — no account data. The only credential-derived item ever written on web is a one-way SHA-256 hash of a copied key (amounts copied from figures on this screen are never hashed to storage — they are covered only in memory for 60 seconds) — never the key itself — kept in sessionStorage solely so the clipboard copy can be cleared after a reload past its 60-second deadline; it is deleted when the copy is cleared or when all local data is deleted.'
       : 'The key’s label, type and account id are stored in this app’s storage on this device; your theme and marketplace-visibility choices are stored alongside them. The public model catalog and provider logos are cached on this device — no account data.',
     'With a regular key the app reads that key’s usage and limits, the public catalog and endpoints, and a single generation record you look up by id — including its stored prompt and completion content where OpenRouter stored it (Input & Output Logging on when the request ran). With a Management key it additionally reads your account balance, usage, activity and analytics, the list of keys on the account, BYOK credential metadata, workspaces and their budgets, organization members, and guardrails and their assignments.',
-    'Lab logos are fetched from openrouter.ai: hosted icons directly, favicons through its image-proxy (which retrieves them from Google’s t0.gstatic.com faviconV2 service using only a lab’s public homepage URL), and public https lab/provider icon URLs from OpenRouter’s provider list through the same proxy. Only public https icon URLs are proxied — literal-IP, localhost and private-network targets are rejected by the app before fetching. No account data or API key is sent to a logo host.',
+    'Lab logos are fetched from openrouter.ai: hosted icons directly, favicons through its image-proxy (which retrieves them from Google’s t0.gstatic.com faviconV2 service using only a lab’s public homepage URL), and public https lab/provider icon URLs from OpenRouter’s provider list through the same proxy. Only public https icon URLs are proxied — literal-IP, localhost and metadata-host targets are rejected by the app before fetching (syntactic checks only, no DNS resolution); whether the proxy refuses targets resolving to private addresses is OpenRouter server behaviour not verified by the app. No account data or API key is sent to a logo host.',
     'The app embeds no analytics, no crash reporting, no advertising, and no third-party tracking.',
     'Your OpenRouter account, usage and billing are governed by OpenRouter’s own terms and privacy policy, not this app’s.',
   ].join('\n');
 }
-
-export const DATA_SUMMARY = buildDataSummary(Platform.OS === 'web');

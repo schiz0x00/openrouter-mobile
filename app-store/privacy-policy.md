@@ -1,6 +1,6 @@
 # Privacy Policy — OpenRouter Mobile
 
-**Last updated:** 13 December 2026
+**Last updated:** 14 December 2026
 **Applies to:** OpenRouter Mobile for iOS and Android (bundle id / package `ai.openrouter.mobile`)
 **Contact:** makan.midyaty@gmail.com
 
@@ -15,9 +15,12 @@ it keeps that credential in your device's own keychain. Lab logos also load from
 retrieves them from Google's `t0.gstatic.com` faviconV2 service using only a lab's
 public homepage URL), and public https lab/provider icon URLs from OpenRouter's
 provider list through the same proxy. Only public https icon URLs are proxied —
-literal-IP, localhost and private-network targets are rejected by the app before
-fetching. No account data or API key is sent on a logo request. There is no analytics,
-no crash reporting, no advertising, and no tracking of any kind.
+literal-IP, localhost and metadata-host targets are rejected by the app before
+fetching (syntactic checks only, no DNS resolution); whether the proxy refuses
+targets resolving to private addresses is OpenRouter server behaviour not
+verified by the app. No account data or API key is sent on a logo request.
+There is no analytics, no crash reporting, no advertising, and no tracking of
+any kind.
 
 ---
 
@@ -41,19 +44,35 @@ What the app *does* transmit is covered in section 3: your OpenRouter API key, s
 identifier is different: OpenRouter returns it when it reports on your key, the app
 stores it on the device only, and it is never sent anywhere (see section 3).
 
-Because the credential leaves the device, the app's store listing and its Apple privacy
-manifest declare **two** types: **Credentials** (the API key itself) and
-**Identifiers → User ID** (the OpenRouter account id). Both are declared
-**for app functionality, linked to you, not used to track you**. The User ID declaration
-rests on what actually leaves the device — the API key, which OpenRouter resolves to
-your account server-side — and on the account identifier the app holds on-device
-against that real account, even though the identifier itself is never transmitted.
+Because the credential leaves the device, each store instrument declares it in its own
+terms — they do not all declare the same thing:
+
+- **Google Play Data Safety** declares **one** type: **Personal info → User IDs**,
+  collected and shared for app functionality. Play has no "Credentials" category, so
+  the API key — the bearer form of the account's key identifier, resolved server-side
+  to your account — is declared there as User IDs.
+- **Apple's App Privacy label** (App Store Connect) currently declares **one** type:
+  **Identifiers → User ID**, linked to you, for app functionality, not used to track
+  you.
+- **Only the shipped Apple privacy manifest** (`PrivacyInfo.xcprivacy` in the binary)
+  declares **two** types: **Credentials** (the API key itself) and **Identifiers →
+  User ID** (the OpenRouter account id), both linked to you, for app functionality,
+  not used to track you.
+
+The User ID declaration rests on what actually leaves the device — the API key, which
+OpenRouter resolves to your account server-side — and on the account identifier the app
+holds on-device against that real account, even though the identifier itself is never
+transmitted. That the manifest declares two types while the App Privacy label declares
+one is a known, recorded gap: the pending election — declare Credentials in the label
+as well, or narrow the manifest to User ID only, at the next App Store Connect filing —
+is documented in `privacy-nutrition-label.md`, and until it is made the manifest stays
+as shipped; declaring more is the safe side to be wrong on.
 
 That is deliberately the conservative answer. The stricter reading — that the developer
 collects nothing at all, so nothing is declared — is arguable, and was the original
 answer here. It was dropped because it contradicted the Google Play Data safety form,
 which has no "credentials" category and requires the same value declared as *Personal
-info → User IDs, Collected, Shared*. A reviewer shown two store declarations that
+info → User IDs, Collected, Shared*. A reviewer shown declarations that appear to
 disagree concludes the developer is not tracking its own app. Over-declaring is never a
 rejection; under-declaring is. **The developer still receives none of it either way.**
 
@@ -88,9 +107,11 @@ retrieves it from Google's faviconV2 service on `t0.gstatic.com` using only the 
 public homepage URL. The same proxy also fetches public https lab/provider icon URLs
 from OpenRouter's provider list, retrieving those images from the provider hosts
 that serve them. Only public https icon URLs are proxied — literal-IP, localhost
-and private-network targets are rejected by the app before fetching. The device
-itself still contacts only `openrouter.ai` for logos; the retrievals above happen
-server-side at the proxy. Logo requests carry no `Authorization` header — only a
+and metadata-host targets are rejected by the app before fetching (syntactic
+checks only, no DNS resolution); whether the proxy refuses targets resolving
+to private addresses is OpenRouter server behaviour not verified by the app.
+The device itself still contacts only `openrouter.ai` for logos; the retrievals
+above happen server-side at the proxy. Logo requests carry no `Authorization` header — only a
 `User-Agent` naming the app — so no account data or API key is sent to a logo host.
 
 Every authenticated account request sends your OpenRouter API key in the
@@ -168,26 +189,33 @@ recipients of anything from this app are reached only through OpenRouter's
 image-proxy, server-side: Google's favicon service (`t0.gstatic.com`), only with a
 lab's public homepage URL, and the provider hosts serving public https lab/provider
 icon URLs from OpenRouter's provider list — only public https icon URLs are proxied,
-and literal-IP, localhost and private-network targets are rejected by the app before
-fetching. No user data is sent to any of them.
+and literal-IP, localhost and metadata-host targets are rejected by the app before
+fetching (syntactic checks only, no DNS resolution); whether the proxy refuses
+targets resolving to private addresses is OpenRouter server behaviour not verified
+by the app. No user data is sent to any of them.
 
 ## 6. How to delete your data
 
 **Delete everything the app holds on this device (recommended):**
 Open the app, go to **Settings → Privacy → Delete all local data**, and confirm. This is
 the complete wipe. It removes the key from your device's keychain and any copies of the
-key on the clipboard, removes the stored key label, key type and account id, clears
-every cached account figure from memory, resets your theme preference and your
+key on the clipboard that this app registered — including, where it captured one, a
+copy of the connected key — removes the stored key label, key type and account id,
+clears every cached account figure from memory, resets your theme preference and your
 marketplace-visibility preference, removes the credential-free public catalog files held
 on disk and the lab-logo disk cache (expo-image), and then tells you exactly what it
-removed. If any part of that fails, the app says so rather than reporting a clean sweep.
+removed. A copy still on your clipboard from elsewhere, which this app cannot
+identify, may remain — clear it from your clipboard app. If any part of that fails,
+the app says so rather than reporting a clean sweep.
 
 **Delete just the key from this app:**
 **Settings → Disconnect** removes the key from your device's keychain, the stored key
-label and account id, anything copied from the clipboard, and every cached account
-figure from memory, and resets your marketplace-visibility preference to off — but it
-is not the complete wipe. It leaves your theme preference and the public caches
-described below in place.
+label and account id, copies of the key on the clipboard that this app registered —
+including, where it captured one, a copy of the connected key — and every cached
+account figure from memory, and resets your marketplace-visibility preference to off
+— but it is not the complete wipe. It leaves your theme preference and the public
+caches described below in place. A copy still on your clipboard from elsewhere,
+which this app cannot identify, may remain — clear it from your clipboard app.
 
 **Revoke the key entirely:**
 Neither of the above cancels the key at OpenRouter. To make it genuinely dead, delete
@@ -242,8 +270,10 @@ over HTTPS; favicon images are retrieved by its image-proxy from Google's `t0.gs
 faviconV2 service (using only a lab's public homepage URL), and public https
 lab/provider icon URLs from OpenRouter's provider list are proxied the same way —
 only public https icon URLs are proxied, with literal-IP, localhost and
-private-network targets rejected by the app before fetching. No API key or account
-data is sent on a logo request.
+metadata-host targets rejected by the app before fetching (syntactic checks
+only, no DNS resolution), and whether the proxy refuses targets resolving to
+private addresses is OpenRouter server behaviour not verified by the app. No
+API key or account data is sent on a logo request.
 
 Two further facts, because a security section that only reassures is not a security
 section. There is no biometric prompt: the key is protected by the keychain and the

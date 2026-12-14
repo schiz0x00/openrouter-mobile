@@ -21,6 +21,58 @@ import { isAppStorageWriteSuppressed } from './storageWriteSuppression';
 export const APP_VISIBILITY_KEY = 'or.appVisibility.v1';
 
 /**
+ * The deadline on every native preference operation — the same 5s bound
+ * `vault.ts` puts on its keychain ops (`VAULT_OP_TIMEOUT_MS`), applied here
+ * because a wedged AsyncStorage call is otherwise indistinguishable from a
+ * slow one and the failure mode is a hang, not an error: an unbounded read
+ * strands hydration at "unknown" for the whole session (the `null` read-then
+ * -retry path is only reachable when the read *settles*), and an unbounded
+ * write wedges the serialised `writeQueue` below so no later toggle ever
+ * reaches disk. On timeout the read resolves as a failed read (`null`) and
+ * the write resolves as a swallowed failure, exactly like a rejection.
+ *
+ * Accepted trade-off, mirroring the vault's: the abandoned native call may
+ * still land after its caller stopped waiting (a slow `setItem` overtaken
+ * by a later `removeItem`). The in-session value and the caller's read-back
+ * confirmation carry the user-visible truth in the meantime, and the next
+ * cold read reconciles against whatever actually landed.
+ */
+const PREFERENCE_OP_TIMEOUT_MS = 5_000;
+
+class PreferenceTimeoutError extends Error {
+  constructor() {
+    super('Preference storage operation timed out.');
+    this.name = 'PreferenceTimeoutError';
+  }
+}
+
+/** Invokes a native op, converting a synchronous throw into a rejection. */
+function invokeNative<T>(op: () => Promise<T>): Promise<T> {
+  try {
+    return op();
+  } catch (err) {
+    return Promise.reject(err);
+  }
+}
+
+/**
+ * Races a native operation against {@link PREFERENCE_OP_TIMEOUT_MS} (the
+ * `vault.ts` `withVaultTimeout` shape): the abandoned operation may settle
+ * long after the race is lost, and that late rejection must not surface as
+ * unhandled, so it is caught-and-dropped before racing.
+ */
+function withPreferenceTimeout<T>(operation: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new PreferenceTimeoutError()), PREFERENCE_OP_TIMEOUT_MS);
+  });
+  operation.catch(() => {});
+  return Promise.race([operation, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/**
  * Reads the stored preference.
  *
  * Returns `true` for the stored `'hidden'`, `false` for "nothing stored"
@@ -36,7 +88,14 @@ export const APP_VISIBILITY_KEY = 'or.appVisibility.v1';
  */
 export async function loadAppVisibility(): Promise<boolean | null> {
   try {
-    return (await AsyncStorage.getItem(APP_VISIBILITY_KEY)) === 'hidden';
+    // Deadline-bounded: a hung `getItem` must settle as a failed read
+    // (`null`, "unknown") so hydration can mark the read failed and retry
+    // on the next foreground, instead of stranding the toggle at unknown
+    // for the whole session.
+    const stored = await withPreferenceTimeout(
+      invokeNative(() => AsyncStorage.getItem(APP_VISIBILITY_KEY))
+    );
+    return stored === 'hidden';
   } catch {
     return null;
   }
@@ -76,8 +135,20 @@ export function saveAppVisibility(hidden: boolean): Promise<void> {
     // the chain still resolves, so the never-rejects contract holds.
     if (isAppStorageWriteSuppressed()) return;
     try {
-      if (hidden) await AsyncStorage.setItem(APP_VISIBILITY_KEY, 'hidden');
-      else await AsyncStorage.removeItem(APP_VISIBILITY_KEY);
+      // Deadline-bounded *inside* the queue callback: a never-settling
+      // `setItem` resolves (as a swallowed timeout) after 5s, so the chain
+      // advances to the next toggle instead of wedging forever, and an
+      // awaiting caller (the store's read-back confirmation) still runs
+      // and can report the write as failed.
+      if (hidden) {
+        await withPreferenceTimeout(
+          invokeNative(() => AsyncStorage.setItem(APP_VISIBILITY_KEY, 'hidden'))
+        );
+      } else {
+        await withPreferenceTimeout(
+          invokeNative(() => AsyncStorage.removeItem(APP_VISIBILITY_KEY))
+        );
+      }
     } catch {
       /* non-fatal — see above */
     }

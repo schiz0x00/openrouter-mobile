@@ -27,7 +27,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
-import { isAppStorageWriteSuppressed } from './storageWriteSuppression';
+import { clearPersistSuppressed } from './queryCache';
+import {
+  clearAppStorageWritesSuppressed,
+  isAppStorageWriteSuppressed,
+} from './storageWriteSuppression';
 
 // The credential supersession token lives in its own module so the wipe can
 // claim it without importing `state/`; re-exported here for the modules that
@@ -81,9 +85,18 @@ const CLOCK_SKEW_MS = 5 * 60_000;
  * retry) and a wedged write/delete wedges the serialised queue behind it —
  * connect/disconnect/wipe never advance. ~5s matches the clipboard budget:
  * far above a healthy keychain round trip, far below "wait forever".
- * A timed-out operation is abandoned, not cancelled (the native call may
- * still land later); callers reconcile on the next cold read/delete rather
- * than trusting a mirror committed on a write that never confirmed.
+ * A timed-out operation is abandoned *by its caller*, not cancelled (the
+ * native call may still land later). Crucially it is not abandoned by the
+ * mutation queue: `serialise` chains the queue tail — and the
+ * `appliedGeneration` bump reads are gated on — onto the underlying native
+ * promise itself, so no later mutation can overtake a write that is still in
+ * flight and then be silently undone when that write lands. A save that
+ * times out for its caller commits no mirror; when the abandoned native
+ * write lands, the next cold read reconciles against what is actually in the
+ * keychain. Reads awaiting the queue are deadline-bounded separately
+ * (`awaitAppliedMutations` throws `VaultReadUnavailable`), so a wedged native
+ * op surfaces as retryable-unavailable rather than hanging launch — but
+ * mutations still apply strictly in request order behind it.
  */
 const VAULT_OP_TIMEOUT_MS = 5_000;
 
@@ -91,6 +104,15 @@ class VaultTimeoutError extends Error {
   constructor() {
     super('Secure store operation timed out.');
     this.name = 'VaultTimeoutError';
+  }
+}
+
+/** Invokes a native op, converting a synchronous throw into a rejection. */
+function invokeNative<T>(op: () => Promise<T>): Promise<T> {
+  try {
+    return op();
+  } catch (err) {
+    return Promise.reject(err);
   }
 }
 
@@ -229,20 +251,58 @@ const READ_ATTEMPTS = 3;
  */
 let mutationQueue: Promise<unknown> = Promise.resolve();
 
-function serialise<T>(generation: number, mutation: () => Promise<T>): Promise<T> {
+/**
+ * What a mutation slot hands back: the caller-facing `result`, plus the
+ * underlying native operation it races. The two settle at different times on
+ * purpose — `result` rejects at the 5s caller deadline, while `underlying`
+ * settles only when the native call itself does (which may be seconds later,
+ * or, for a wedged keychain, much later). The queue tail and the
+ * `appliedGeneration` bump chain onto `underlying`, never onto `result`:
+ * releasing the slot when the *race* times out would let a later
+ * disconnect/wipe complete (and report success) in the gap, after which the
+ * abandoned write lands and resurrects the very credential the user deleted —
+ * the next cold load reads it straight back out of the keychain. Chaining on
+ * the native promise makes "last requested mutation is the state left at
+ * rest" hold even across timeouts; the inverse hole (an abandoned delete
+ * landing after a later save, silently emptying the vault) closes the same
+ * way. `underlying` is pre-swallowed (never rejects) when handed over.
+ */
+interface SerialisedMutation<T> {
+  result: Promise<T>;
+  underlying?: Promise<unknown>;
+}
+
+function serialise<T>(generation: number, mutation: () => SerialisedMutation<T>): Promise<T> {
+  let underlying: Promise<unknown> | undefined;
   const run = mutationQueue.then(async () => {
-    try {
-      return await mutation();
-    } finally {
-      // The slot applied its mutation (or failed trying): either way it is no
-      // longer pending, and a read waiting on the tail may now trust the
-      // mirror this slot left behind.
-      if (generation > appliedGeneration) appliedGeneration = generation;
-    }
+    const handle = mutation();
+    underlying = handle.underlying;
+    return handle.result;
   });
+  // The queue tail advances — and this generation counts as applied — only
+  // once the underlying native op has settled, however long after the
+  // caller-facing race gave up. Reads waiting on the tail cannot hang
+  // forever behind a wedged op: `awaitAppliedMutations` bounds its own wait
+  // and throws `VaultReadUnavailable`. Later *mutations* do wait, by design:
+  // applying them out of order is how a deleted credential resurrects.
+  const applied = run
+    .then(
+      () => undefined,
+      () => undefined
+    )
+    .then(async () => {
+      if (underlying) {
+        try {
+          await underlying;
+        } catch {
+          /* `underlying` arrives pre-swallowed; this guards a racing mutation */
+        }
+      }
+      if (generation > appliedGeneration) appliedGeneration = generation;
+    });
   // The queue must never reject: one failed write would otherwise make every
   // later mutation reject with a stale error.
-  mutationQueue = run.then(
+  mutationQueue = applied.then(
     () => undefined,
     () => undefined
   );
@@ -260,7 +320,18 @@ function serialise<T>(generation: number, mutation: () => Promise<T>): Promise<T
 async function awaitAppliedMutations(): Promise<void> {
   while (appliedGeneration < requestedGeneration) {
     const tail = mutationQueue;
-    await tail;
+    try {
+      // Bounded separately from the queue itself: the tail now waits on the
+      // underlying native op, which may outlive the caller's 5s deadline by
+      // seconds on a wedged Keystore. A read surfaces that as retryable
+      // `VaultReadUnavailable` instead of hanging behind it — callers map it
+      // to a non-auth error that preserves the session (contrast a genuine
+      // `null`, which reads as authoritative absence).
+      await withVaultTimeout(tail);
+    } catch (err) {
+      if (err instanceof VaultTimeoutError) throw new VaultReadUnavailable(err);
+      throw err;
+    }
     if (mutationQueue === tail) break;
   }
 }
@@ -331,26 +402,106 @@ function readProfileShared(): SharedRead<string | null> {
 }
 
 /**
- * The stored-label rules, mirroring the schema boundary (`schemas.ts`): strip
- * C0/C1 controls and the bidi marks/overrides/isolates (U+200E/U+200F,
- * U+202A-U+202E, U+2066-U+2069, U+FEFF) that let a crafted label visually
- * reorder or spoof the text beside it, trim, and cap at 256 code points.
+ * The stored-label rules, mirroring the schema boundary (`schemas.ts`
+ * `DISPLAY_CONTROL_RE`) exactly: strip C0/C1 controls, the bidi
+ * marks/overrides/isolates (U+061C, U+200E/U+200F, U+202A-U+202E,
+ * U+2066-U+2069, U+FEFF) and the zero-display spoofers (U+00AD, U+180E,
+ * U+200B, U+2060-U+2064, U+20D0-U+20FF, Unicode tags U+E0001/U+E0020-U+E007F)
+ * that let a crafted label visually reorder or spoof the text beside it —
+ * tag characters can even encode invisible ASCII inside the rendered label —
+ * trim, and cap at 256 code points via a bounded scan.
  * Returns `undefined` when nothing usable remains — the schema boundary's
  * "label dropped" outcome, which is what makes the caller's mask fallback
  * fire instead of a blank ever being persisted or rendered.
  */
-const STORED_LABEL_INVISIBLE_RE = /[\u0000-\u001F\u007F-\u009F‎‏‪-‮⁦-⁩﻿]/gu;
+const STORED_LABEL_INVISIBLE_RE =
+  /[\u0000-\u001F\u007F-\u009F­؜᠎​‎‏‪-‮⁠-⁤⁦-⁩⃐-⃿﻿\u{E0001}\u{E0020}-\u{E007F}]/gu;
 
 const STORED_LABEL_MAX_CODE_POINTS = 256;
 
+/** Mirrors `DISPLAY_CONTROL_RE` in `schemas.ts` for one code point. */
+function isStoredStrippedCodePoint(cp: number): boolean {
+  return (
+    cp <= 0x1f ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    cp === 0x00ad ||
+    cp === 0x061c ||
+    cp === 0x180e ||
+    cp === 0x200b ||
+    cp === 0x200e ||
+    cp === 0x200f ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x2064) ||
+    (cp >= 0x2066 && cp <= 0x2069) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    cp === 0xfeff ||
+    cp === 0xe0001 ||
+    (cp >= 0xe0020 && cp <= 0xe007f)
+  );
+}
+
+const STORED_WHITESPACE_CP_RE = /^\s$/u;
+
+/**
+ * Strips invisibles, trims, and caps at `maxCodePoints` without materialising
+ * the whole stored string as a code-point array (the old `[...stripped]`
+ * cap allocated one array entry per code point of an arbitrarily long
+ * crafted/legacy value). Mirrors `sanitizeBoundedString` in `schemas.ts`:
+ * values within the cap take the plain replace+trim path; longer values are
+ * scanned code point by code point and the scan stops once the cap is kept
+ * — O(cap) memory, trailing whitespace held back so it never fills the cap.
+ */
+function sanitiseStoredBoundedString(value: string, maxCodePoints: number): string {
+  if (value.length <= maxCodePoints) {
+    return value.replace(STORED_LABEL_INVISIBLE_RE, '').trim();
+  }
+  let out = '';
+  let count = 0;
+  let pendingWs = '';
+  let truncated = false;
+  for (const cp of value) {
+    if (isStoredStrippedCodePoint(cp.codePointAt(0)!)) continue;
+    if (STORED_WHITESPACE_CP_RE.test(cp)) {
+      if (count > 0 && pendingWs.length < maxCodePoints) pendingWs += cp;
+      continue;
+    }
+    for (const ws of pendingWs) {
+      if (count >= maxCodePoints) {
+        truncated = true;
+        break;
+      }
+      out += ws;
+      count += 1;
+    }
+    pendingWs = '';
+    if (truncated || count >= maxCodePoints) {
+      truncated = true;
+      break;
+    }
+    out += cp;
+    count += 1;
+  }
+  return out;
+}
+
 function sanitiseStoredLabel(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const stripped = value.replace(STORED_LABEL_INVISIBLE_RE, '').trim();
-  if (!stripped) return undefined;
-  const codePoints = [...stripped];
-  return codePoints.length > STORED_LABEL_MAX_CODE_POINTS
-    ? codePoints.slice(0, STORED_LABEL_MAX_CODE_POINTS).join('')
-    : stripped;
+  const sanitised = sanitiseStoredBoundedString(value, STORED_LABEL_MAX_CODE_POINTS);
+  return sanitised ? sanitised : undefined;
+}
+
+/**
+ * `userId` is a machine string, so it gets the schema boundary's machine
+ * treatment (`strOrNull` in `schemas.ts`): same invisible-strip, trim, and a
+ * 4096-code-point cap, blank degrading to `null` rather than passing a
+ * crafted/legacy value through verbatim into the connected identity.
+ */
+const STORED_USER_ID_MAX_CODE_POINTS = 4096;
+
+function sanitiseStoredUserId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const sanitised = sanitiseStoredBoundedString(value, STORED_USER_ID_MAX_CODE_POINTS);
+  return sanitised ? sanitised : null;
 }
 
 /** Structured-clone-safe shape handed to anything that must not see the key. */
@@ -365,7 +516,7 @@ function sanitiseProfile(profile: CredentialProfile): CredentialProfile {
     // blank/control-laden value.
     label: sanitiseStoredLabel(profile.label) as string,
     tier: profile.tier,
-    userId: profile.userId ?? null,
+    userId: sanitiseStoredUserId(profile.userId),
     // Never mirror or persist a verification time the device clock cannot
     // mean: a future/negative `verifiedAt` handed in here would re-seed the
     // same absurd value on every cold launch (see `validVerifiedAt`).
@@ -410,7 +561,7 @@ function parseStoredProfile(raw: unknown): CredentialProfile | null {
   return {
     label,
     tier: record.tier,
-    userId: typeof record.userId === 'string' ? record.userId : null,
+    userId: sanitiseStoredUserId(record.userId),
     verifiedAt: validVerifiedAt(record.verifiedAt),
   };
 }
@@ -424,21 +575,29 @@ function parseStoredProfile(raw: unknown): CredentialProfile | null {
  * own slot — queueing a second mutation from inside a slot would deadlock
  * against itself. `persistProfile` is the queued public form.
  */
+/**
+ * The raw profile write, or `undefined` when no write should happen: web
+ * (AsyncStorage is localStorage and the profile must not persist there — the
+ * memory mirror serves the session), and post-wipe suppression (a queued
+ * write landing after the wipe sweep must not resurrect
+ * `or.credentialProfile.v1`; see `storageWriteSuppression.ts`). Returning the
+ * raw promise lets `persistProfile` hand it to `serialise` as the underlying
+ * op the queue tail waits on, so a slow profile write cannot be overtaken by
+ * a later clear's remove.
+ */
+function profileWriteUnderlying(profile: CredentialProfile): Promise<void> | undefined {
+  if (isWeb) return undefined;
+  if (isAppStorageWriteSuppressed()) return undefined;
+  return invokeNative(() =>
+    AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)))
+  );
+}
+
 async function writeProfileToStorage(profile: CredentialProfile): Promise<void> {
-  // Web: AsyncStorage is localStorage. The profile (redacted label revealing
-  // first/last 4 chars, tier, userId) must not persist there indefinitely —
-  // the memory mirror serves the session instead (item 48).
-  if (isWeb) return;
-  // Post-wipe suppression: a queued `persistProfile`/`saveCredential` write
-  // landing after the wipe sweep must not resurrect `or.credentialProfile.v1`.
-  // Callers have already updated the in-memory mirror, so this no-op is
-  // harmless — relaunch defaults apply and the wipe sweep removes the key
-  // anyway (see `storageWriteSuppression.ts`).
-  if (isAppStorageWriteSuppressed()) return;
+  const underlying = profileWriteUnderlying(profile);
+  if (!underlying) return;
   try {
-    await withVaultTimeout(
-      AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)))
-    );
+    await withVaultTimeout(underlying);
   } catch {
     // The profile is a cache for UI speed; losing it is not fatal.
   }
@@ -458,9 +617,22 @@ async function writeProfileToStorage(profile: CredentialProfile): Promise<void> 
 export function persistProfile(profile: CredentialProfile): Promise<void> {
   const generation = claimGeneration();
   const clean = sanitiseProfile(profile);
-  return serialise(generation, async () => {
-    memoryProfile = clean;
-    await writeProfileToStorage(clean);
+  return serialise(generation, () => {
+    const underlying = profileWriteUnderlying(clean);
+    const result = (async () => {
+      memoryProfile = clean;
+      if (underlying) {
+        try {
+          await withVaultTimeout(underlying);
+        } catch {
+          // The profile is a cache for UI speed; losing it is not fatal. The
+          // queue tail still waits on `underlying` below, so this write
+          // cannot land after a later clear's remove and resurrect the
+          // profile on disk.
+        }
+      }
+    })();
+    return { result, underlying: underlying ? underlying.catch(() => {}) : undefined };
   });
 }
 
@@ -491,33 +663,62 @@ export function isEphemeralStorage(): boolean {
  */
 export function saveCredential(secret: string, profile: CredentialProfile): Promise<void> {
   const generation = claimGeneration();
-  return serialise(generation, async () => {
-    const store = secureStore();
-    if (store) {
-      // Deadline-bounded inside the slot: a hung keychain write must reject
-      // (connect surfaces the failure) and let the queue advance, instead of
-      // wedging every later mutation behind it. On timeout the mirror below
-      // is deliberately NOT committed — the abandoned native write may still
-      // land later, and a later cold read/delete reconciles; publishing the
-      // secret here would let the app authenticate with a credential the
-      // durable write never confirmed.
-      await withVaultTimeout(
-        store.setItemAsync(SECRET_KEY, secret, {
-          keychainService: KEYCHAIN_SERVICE,
-          // Readable only while the device is unlocked, and never migrated to a
-          // new device by a backup restore. A credential that rides a backup onto
-          // another phone is a credential the user never meant to share.
-          keychainAccessible: (
-            SecureStore as unknown as { WHEN_UNLOCKED_THIS_DEVICE_ONLY?: unknown }
-          ).WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-        })
-      );
-    }
-    // Only now is the credential actually stored (or, on web, deliberately
-    // session-only). Nothing above this line may mutate the mirror.
-    memorySecret = secret;
-    memoryProfile = sanitiseProfile(profile);
-    await writeProfileToStorage(profile);
+  return serialise(generation, () => {
+    let underlying: Promise<unknown> | undefined;
+    const result = (async () => {
+      const store = secureStore();
+      if (store) {
+        // Deadline-bounded for the caller inside the slot: a hung keychain
+        // write rejects (connect surfaces the failure) instead of hanging the
+        // connect attempt forever. But the queue tail waits on the underlying
+        // native write (handed to `serialise` below), NOT on this race: on
+        // timeout the mirror is deliberately NOT committed — the abandoned
+        // native write may still land later, and a later mutation (a
+        // disconnect/wipe clear) must not complete in the gap only for that
+        // write to resurrect the credential afterwards. When the native write
+        // does land, it lands *inside* its queue slot — before any later
+        // mutation's slot starts — and a cold read reconciles against the
+        // keychain; publishing the secret here would let the app authenticate
+        // with a credential the durable write never confirmed.
+        const nativeWrite = invokeNative(() =>
+          store.setItemAsync(SECRET_KEY, secret, {
+            keychainService: KEYCHAIN_SERVICE,
+            // Readable only while the device is unlocked, and never migrated to a
+            // new device by a backup restore. A credential that rides a backup onto
+            // another phone is a credential the user never meant to share.
+            keychainAccessible: (
+              SecureStore as unknown as { WHEN_UNLOCKED_THIS_DEVICE_ONLY?: unknown }
+            ).WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+          })
+        );
+        underlying = nativeWrite.catch(() => {});
+        await withVaultTimeout(nativeWrite);
+      }
+      // Only now is the credential actually stored (or, on web, deliberately
+      // session-only). Nothing above this line may mutate the mirror.
+      memorySecret = secret;
+      memoryProfile = sanitiseProfile(profile);
+      // A successful (re)connect after a wipe: the wipe suppressed app-storage
+      // writes and public-query-cache persistence for the rest of the process
+      // (see `storageWriteSuppression.ts` / `queryCache.ts`), which would
+      // otherwise strand this reconnected session unable to persist the
+      // profile mirrored below or any later preference until relaunch. Clear
+      // both — but only if this save is still the current mutation
+      // (`requestedGeneration` unchanged since this save was claimed): a
+      // disconnect/wipe requested while the keychain write was in flight
+      // superseded this save, and its slot must not undo that wipe's
+      // suppression.
+      if (requestedGeneration === generation) {
+        clearAppStorageWritesSuppressed();
+        clearPersistSuppressed();
+      }
+      await writeProfileToStorage(profile);
+      // Web: a successful connect invalidates any cross-tab clear tombstone, so
+      // a stale tombstone in a fresh/another tab cannot instantly re-wipe this
+      // session (see the cross-tab section below).
+      if (isWeb) broadcastCredentialConnected();
+    })();
+    return { result, underlying };
   });
 }
 
@@ -534,8 +735,13 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
  * With nothing pending, the mirror short-circuits; a cold read falls through
  * to the keychain under a generation guard, so a value read before a mutation
  * was requested is never published over that mutation's result. Bounded by
- * `READ_ATTEMPTS` as a fail-closed backstop: a read that keeps losing races
- * returns `null`, which every caller treats as "no credential".
+ * `READ_ATTEMPTS` as a fail-closed backstop: a read that keeps losing
+ * generation races to mutations claimed during it has no stable answer, so
+ * it throws `VaultReadUnavailable` — like the timeout/throw path above —
+ * rather than returning the `null` that genuine absence returns. Callers
+ * branch on `null` as authoritative absence (delete the stored profile,
+ * settle disconnected), and a merely inconclusive read must not be allowed
+ * to strand a valid stored credential until relaunch.
  */
 export async function loadCredential(): Promise<string | null> {
   const store = secureStore();
@@ -573,7 +779,13 @@ export async function loadCredential(): Promise<string | null> {
       return value;
     }
   }
-  return null;
+  // Attempt exhaustion is inconclusive, not absence: every read we issued was
+  // overtaken by a mutation claimed during it, so none of the values (or
+  // non-values) we saw can be trusted as the current state. Only a
+  // generation-matched read above may return `null`. Throwing the typed
+  // unavailable keeps callers retryable instead of deleting the stored
+  // profile and stranding a valid credential on disconnected screens.
+  throw new VaultReadUnavailable();
 }
 
 /**
@@ -595,7 +807,16 @@ export async function removeStoredProfileBestEffort(): Promise<void> {
 export async function loadProfile(): Promise<CredentialProfile | null> {
   for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
     if (appliedGeneration < requestedGeneration) {
-      await awaitAppliedMutations();
+      try {
+        await awaitAppliedMutations();
+      } catch {
+        // Fail-soft, deliberately unlike `loadCredential`: the profile is a
+        // cache, and a wedged queue must degrade to `null` (cold re-verify)
+        // here rather than rejecting `hydrate()`'s `Promise.all` — the
+        // exhaustion consequence for the profile is only a slower launch,
+        // never a stranded credential, because the secret read is separate.
+        return null;
+      }
       if (memoryProfile) return memoryProfile;
       continue;
     }
@@ -672,33 +893,263 @@ export function clearCredential(): Promise<boolean> {
   const generation = claimGeneration();
   memorySecret = null;
   memoryProfile = null;
-  return serialise(generation, async () => {
-    memorySecret = null;
-    memoryProfile = null;
-    const store = secureStore();
-    let keychainCleared = true;
-    if (store) {
-      try {
-        // Deadline-bounded inside the slot: a hung delete reports
-        // `keychainCleared: false` (the entry may still be there; a later
-        // cold delete reconciles) and lets the serialised queue advance,
-        // instead of wedging disconnect/retry/wipe behind it forever.
-        await withVaultTimeout(
-          store.deleteItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE })
-        );
-      } catch {
-        // The in-memory copy is already gone, but the keychain entry may not be.
-        keychainCleared = false;
+  return serialise(generation, () => {
+    let underlying: Promise<unknown> | undefined;
+    const result = (async () => {
+      memorySecret = null;
+      memoryProfile = null;
+      const store = secureStore();
+      let keychainCleared = true;
+      if (store) {
+        try {
+          // Deadline-bounded for the caller inside the slot: a hung delete
+          // reports `keychainCleared: false` (the entry may still be there; a
+          // later cold delete reconciles) instead of hanging
+          // disconnect/retry/wipe forever. The queue tail, however, waits on
+          // the underlying native delete handed to `serialise` below — not
+          // on this race. Releasing the slot at the deadline would let a
+          // later save complete in the gap, after which the abandoned delete
+          // lands and silently empties the vault under a connected session
+          // (and, mirrored, releasing a save's slot at its deadline is how a
+          // timed-out save resurrects a credential after a wipe).
+          const nativeDelete = invokeNative(() =>
+            store.deleteItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE })
+          );
+          underlying = nativeDelete.catch(() => {});
+          await withVaultTimeout(nativeDelete);
+        } catch {
+          // The in-memory copy is already gone, but the keychain entry may not be.
+          keychainCleared = false;
+        }
       }
-    }
-    try {
-      await withVaultTimeout(AsyncStorage.removeItem(PROFILE_KEY));
-    } catch {
-      /* non-fatal — the profile holds no secret, and the wipe sweeps it anyway */
-    }
-    return keychainCleared;
+      try {
+        await withVaultTimeout(AsyncStorage.removeItem(PROFILE_KEY));
+      } catch {
+        /* non-fatal — the profile holds no secret, and the wipe sweeps it anyway */
+      }
+      // Web: tell every other tab of this origin that the session credential
+      // is gone, so no sibling tab keeps authenticating with it after this
+      // tab reported disconnect/wipe complete (see cross-tab section below).
+      if (isWeb) broadcastCredentialCleared();
+      return keychainCleared;
+    })();
+    return { result, underlying };
   });
 }
+
+/**
+ * Cross-tab coordination, web only.
+ *
+ * On web the vault persists nothing: the secret lives in this tab's
+ * `memorySecret` heap alone. A second tab of the same origin therefore kept
+ * authenticating (and could re-copy a revealed key) after the first tab
+ * reported disconnect / "delete all local data" complete — `sessionStorage`
+ * is per-tab by spec, so the wipe sweep never reached it either. To close
+ * that, a successful clear broadcasts on a `BroadcastChannel` and writes a
+ * `localStorage` tombstone (the `storage` event is the cross-tab fallback
+ * for contexts without `BroadcastChannel`); sibling tabs receiving either
+ * drop their mirror and notify listeners registered via
+ * `onCredentialClearedExternally`, which is where the credential store
+ * settles itself disconnected, drops its cache, and resets the clipboard
+ * registry — the vault cannot import `state/` without a cycle, so the
+ * callback is registered from the store side.
+ *
+ * The tombstone carries only a random nonce + timestamp (never the secret).
+ * A successful connect clears it and broadcasts `connected`, so a stale
+ * tombstone left by an earlier wipe cannot instantly re-wipe a later
+ * session in a fresh tab; receivers of `connected` do nothing (they never
+ * resurrect a secret they do not hold). Own-tab echoes are impossible
+ * (`BroadcastChannel`/`storage` do not deliver to the sender) and are
+ * nonce-guarded regardless.
+ */
+const CROSS_TAB_CHANNEL = 'or.credential.v1';
+const CROSS_TAB_TOMBSTONE_KEY = 'or.credentialCleared.v1';
+
+interface CrossTabMessage {
+  type: 'cleared' | 'connected';
+  nonce: string;
+  at: number;
+}
+
+interface CrossTabChannelLike {
+  postMessage(message: unknown): void;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  /** Node-only (SSR/tests): let the process exit despite the open channel. */
+  unref?: () => void;
+}
+
+interface CrossTabStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+interface CrossTabStorageEventLike {
+  key: string | null;
+  newValue: string | null;
+}
+
+interface CrossTabGlobalLike {
+  BroadcastChannel?: new (name: string) => CrossTabChannelLike;
+  localStorage?: CrossTabStorageLike | null;
+  addEventListener?: (type: string, listener: (event: CrossTabStorageEventLike) => void) => void;
+}
+
+let lastClearNonce: string | null = null;
+let crossTabChannel: CrossTabChannelLike | null = null;
+let crossTabListening = false;
+const externalClearListeners = new Set<() => void>();
+
+/**
+ * Registers a callback for "another tab cleared the credential" (web only).
+ * The credential store registers here at init to settle disconnected and
+ * drop session state; the clipboard registry reset is likewise the
+ * listener's job. Returns the unsubscribe function.
+ */
+export function onCredentialClearedExternally(listener: () => void): () => void {
+  externalClearListeners.add(listener);
+  ensureCrossTabListener();
+  return () => {
+    externalClearListeners.delete(listener);
+  };
+}
+
+function newCrossTabNonce(): string {
+  try {
+    const cryptoLike = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+    if (cryptoLike?.randomUUID) return cryptoLike.randomUUID();
+  } catch {
+    /* fall through to the timestamp nonce */
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function crossTabStorage(): CrossTabStorageLike | null {
+  try {
+    return (globalThis as CrossTabGlobalLike).localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function crossTabChannelOrNull(): CrossTabChannelLike | null {
+  try {
+    const BC = (globalThis as CrossTabGlobalLike).BroadcastChannel;
+    if (!BC) return null;
+    crossTabChannel ??= new BC(CROSS_TAB_CHANNEL);
+    try {
+      crossTabChannel.unref?.();
+    } catch {
+      /* browser channels have no unref; nothing to release */
+    }
+    return crossTabChannel;
+  } catch {
+    return null;
+  }
+}
+
+function postCrossTab(message: CrossTabMessage): void {
+  try {
+    crossTabChannelOrNull()?.postMessage(message);
+  } catch {
+    /* coordination is best-effort; the storage tombstone still lands */
+  }
+}
+
+function broadcastCredentialCleared(): void {
+  if (!isWeb) return;
+  const nonce = newCrossTabNonce();
+  lastClearNonce = nonce;
+  const message: CrossTabMessage = { type: 'cleared', nonce, at: Date.now() };
+  postCrossTab(message);
+  try {
+    crossTabStorage()?.setItem(CROSS_TAB_TOMBSTONE_KEY, JSON.stringify(message));
+  } catch {
+    /* storage unavailable (private mode): the channel message still lands */
+  }
+}
+
+function broadcastCredentialConnected(): void {
+  if (!isWeb) return;
+  lastClearNonce = null;
+  try {
+    crossTabStorage()?.removeItem(CROSS_TAB_TOMBSTONE_KEY);
+  } catch {
+    /* best-effort invalidation */
+  }
+  postCrossTab({ type: 'connected', nonce: newCrossTabNonce(), at: Date.now() });
+}
+
+function parseCrossTabMessage(raw: unknown): CrossTabMessage | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    (record.type !== 'cleared' && record.type !== 'connected') ||
+    typeof record.nonce !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    type: record.type,
+    nonce: record.nonce,
+    at: typeof record.at === 'number' ? record.at : 0,
+  };
+}
+
+function applyExternalClear(nonce: string): void {
+  if (!nonce || nonce === lastClearNonce) return;
+  lastClearNonce = nonce;
+  memorySecret = null;
+  memoryProfile = null;
+  // Advance both generations together: the mirror now describes the cleared
+  // state, so no read may wait on (or publish over) a phantom queued slot.
+  requestedGeneration += 1;
+  appliedGeneration = requestedGeneration;
+  for (const listener of externalClearListeners) {
+    try {
+      listener();
+    } catch {
+      /* one listener failing must not stop the others settling */
+    }
+  }
+}
+
+function ensureCrossTabListener(): void {
+  if (!isWeb || crossTabListening) return;
+  crossTabListening = true;
+  try {
+    const channel = crossTabChannelOrNull();
+    if (channel) {
+      channel.onmessage = (event) => {
+        const message = parseCrossTabMessage(event.data);
+        if (message?.type === 'cleared') applyExternalClear(message.nonce);
+        // `connected` is deliberately a no-op in receivers: a sibling tab
+        // connecting must not resurrect (or invent) a secret here.
+      };
+    }
+  } catch {
+    /* the storage listener below still covers cross-tab clears */
+  }
+  try {
+    (globalThis as CrossTabGlobalLike).addEventListener?.('storage', (event) => {
+      if (event.key !== CROSS_TAB_TOMBSTONE_KEY || !event.newValue) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(event.newValue) as unknown;
+      } catch {
+        return;
+      }
+      const message = parseCrossTabMessage(parsed);
+      if (message?.type === 'cleared') applyExternalClear(message.nonce);
+    });
+  } catch {
+    /* no DOM event target (SSR/tests): the channel above still applies */
+  }
+}
+
+// Listen from module load on web so a sibling tab's clear drops this tab's
+// mirror even before the store registers its callback.
+ensureCrossTabListener();
 
 /**
  * Starts the keychain and profile reads without waiting for them.

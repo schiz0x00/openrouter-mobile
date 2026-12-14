@@ -42,7 +42,7 @@
  */
 
 import { useQueryClient } from '@tanstack/react-query';
-import { useIsFocused, useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import {
   AccessibilityInfo,
   Animated,
@@ -58,7 +58,7 @@ import {
 } from 'react-native';
 import React, { forwardRef, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { Icon } from '../components/ui/Icon';
+import { Icon, RowChevron } from '../components/ui/Icon';
 import { FreshnessNote } from '../components/FreshnessNote';
 import { ManagementGate } from '../components/ManagementGate';
 import {
@@ -105,7 +105,11 @@ import {
   formatPercentValue,
   parseAmountInput,
 } from '../lib/format/numbers';
-import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
+import {
+  currentWipeGeneration,
+  isWipeGenerationCurrent,
+  subscribeWipeGeneration,
+} from '../lib/storage/clearAll';
 import {
   useCredentialEpoch,
   useCredentialPending,
@@ -204,9 +208,109 @@ function workspaceDisplayName(workspace: Workspace): string {
   return workspace.name?.trim() || workspace.slug?.trim() || workspace.id;
 }
 
-/** A budget row is a cap when the server reported a non-zero limit — lifetime included. */
+/**
+ * The canonical cadence key for a reported budget: trimmed + lowercased, with
+ * null/blank read as the lifetime budget. The schema passes `reset_interval`
+ * through verbatim (an open enum), so a server `'Daily'`/`' daily'` would
+ * otherwise land in the unknown-cadence rows beside an editable Daily row
+ * reporting no cap — the card contradicting itself about a containment
+ * control. Every comparison on this screen (grouping, seed, patch, clear)
+ * goes through here so they share one key even before the schema boundary
+ * normalizes (the schema-side fix is tracked as spillover).
+ */
+function canonicalCadence(raw: string | null | undefined): string {
+  const cleaned = (raw ?? '').trim().toLowerCase();
+  return cleaned === '' ? 'lifetime' : cleaned;
+}
+
+/**
+ * A budget row is a cap only when the server reported a positive limit —
+ * lifetime included. Zero means no cap (see the module note); a negative
+ * limit cannot be written (`PUT` requires > 0) and enforces nothing, so it
+ * must not count or display as an active cap either.
+ */
 function isCapped(budget: WorkspaceBudget | undefined): boolean {
-  return budget !== undefined && budget.limit_usd !== 0;
+  return budget !== undefined && budget.limit_usd > 0;
+}
+
+/**
+ * The cap value as shown on a row. `formatCap` owns the boundary labels —
+ * `NO_SPEND_CAP_LABEL` for null/undefined/0 and `CAP_UNAVAILABLE_LABEL` for a
+ * negative limit — so every surface reads the same wording and a negative
+ * stored cap can never render as `-$500.00`. The editor seed is unaffected:
+ * it reads `decimalSeed` directly and keeps its negative-cap Remove path.
+ */
+function capLabel(limit: number | null | undefined): string {
+  return formatCap(limit);
+}
+
+/**
+ * Credential guard for the direct load-more read, mirroring
+ * `membersReadGuard` in `./members` (and `credentialWriteGuard` in
+ * `hooks/queries`, which is not exported): the request's retry loop pins the
+ * credential before its first attempt and replays it across backoff sleeps,
+ * so the settle-time epoch/wipe checks alone cannot stop a retry from
+ * presenting a wiped or swapped credential after the wipe reported complete.
+ * Binding the fetch to this signal — aborted the moment the epoch changes,
+ * the wipe generation bumps, or the store leaves `connected` — makes the
+ * sleep and the next attempt stop instead. Disposed when the page settles,
+ * like `withCredentialGuard`.
+ */
+function workspacesReadGuard(): { signal: AbortSignal; dispose: () => void } {
+  const capturedEpoch = useCredentialStore.getState().epoch;
+  const capturedWipe = currentWipeGeneration();
+  const controller = new AbortController();
+  const check = () => {
+    if (controller.signal.aborted) return;
+    if (
+      useCredentialStore.getState().epoch !== capturedEpoch ||
+      !isWipeGenerationCurrent(capturedWipe) ||
+      useCredentialStore.getState().status !== 'connected'
+    ) {
+      controller.abort();
+    }
+  };
+  check();
+  const unsubscribeEpoch = useCredentialStore.subscribe(check);
+  const unsubscribeWipe = subscribeWipeGeneration(check);
+  let disposed = false;
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      unsubscribeEpoch();
+      unsubscribeWipe();
+    },
+  };
+}
+
+/** The subtitle under a budget row's title, shared by the row and its a11y label. */
+function budgetRowSubtitle(state: IntervalState, capped: boolean): string {
+  if (state === 'lifetime') {
+    return capped
+      ? 'One total. It never refills. Set on the account; this app cannot edit it'
+      : 'One total. It never refills, but no amount is reported here. This app cannot edit it';
+  }
+  return capped ? INTERVAL_CADENCE[state] : `${INTERVAL_CADENCE[state]}. No cap set`;
+}
+
+/**
+ * The `ListRow`-style composed label for one budget row
+ * (title, subtitle, value, detail), with `, disabled` appended for the
+ * read-only rows. The editor's `returnFocus` label is frozen from this at
+ * open time so the row the sheet returns to is named exactly as it reads.
+ */
+function budgetRowLabel(state: IntervalState, limit: number | null, readOnly = false): string {
+  const capped = limit !== null && limit > 0;
+  const parts = [
+    INTERVAL_LABEL[state],
+    budgetRowSubtitle(state, capped),
+    capLabel(limit),
+    capped ? 'Spend not shown' : undefined,
+    readOnly ? 'disabled' : undefined,
+  ];
+  return parts.filter(Boolean).join(', ');
 }
 
 /** Input chrome, entirely from the theme so it is legible in both schemes. */
@@ -277,7 +381,7 @@ const CardHeading = memo(function CardHeading({ title, body }: { title: string; 
         {title}
       </Text>
       {body ? (
-        <Text variant="micro" tone="tertiary">
+        <Text variant="caption" tone="secondary">
           {body}
         </Text>
       ) : null}
@@ -303,31 +407,35 @@ const BudgetRow = memo(
     const limit = budget?.limit_usd ?? null;
     const capped = isCapped(budget);
 
-    const subtitle = lifetime
-      ? capped
-        ? 'One total. It never refills. Set on the account; this app cannot edit it'
-        : 'One total. It never refills, but no amount is reported here. This app cannot edit it'
-      : capped
-        ? INTERVAL_CADENCE[state]
-        : `${INTERVAL_CADENCE[state]}. No cap set`;
+    const subtitle = budgetRowSubtitle(state, capped);
 
     // `ListRow` composes its own accessible label from title, subtitle, value and
     // detail, so a second hand-built one here would only make the row announce
     // itself twice. The hint carries the one thing those four do not say. No
     // trailing Chip: it overflowed the 16pt trailing slot and squeezes the
     // subtitle that explains a disabled row; the value/detail already state it.
+    //
+    // The lifetime row is read-only content: `disabled` announces the state
+    // and blocks presses, while `readOnly` keeps every ink slot on its
+    // enabled tone — a plain disabled row maps all ink to `textDisabled`
+    // (~3.3:1, below the AA floor for this text) and would grey a capped
+    // lifetime amount to the same tone as 'No spend cap', erasing the capped
+    // emphasis the header states in primary. The explicit label still ends
+    // in ', disabled' (the unknown-cadence rows' pattern).
     return (
       <ListRow
         ref={ref}
         title={INTERVAL_LABEL[state]}
         subtitle={subtitle}
-        subtitleLines={lifetime ? 3 : 2}
-        value={formatCap(limit)}
+        subtitleLines={lifetime ? 5 : 2}
+        value={capLabel(limit)}
         valueTone={capped ? 'primary' : 'tertiary'}
         detail={capped ? 'Spend not shown' : undefined}
-        onPress={onEdit}
-        navigates={!lifetime}
+        onPress={lifetime ? undefined : onEdit}
         disabled={lifetime}
+        readOnly={lifetime}
+        navigates={!lifetime}
+        accessibilityLabel={lifetime ? budgetRowLabel(state, limit, true) : undefined}
         accessibilityHint={
           lifetime
             ? 'This budget cannot be changed from this app'
@@ -368,6 +476,7 @@ function BudgetEditorSheet({
   onClear,
   onClose,
   onDismiss,
+  returnFocus,
   pending,
   saveError,
   clearError,
@@ -387,20 +496,34 @@ function BudgetEditorSheet({
   /** Removes the cap outright. A separate call, not `onSave(0)`. */
   onClear: () => void;
   onClose: () => void;
-  /** After dismissal completes: the screen returns focus to the invoking row. */
+  /** After dismissal completes: the screen clears its invoker ref (the Sheet's `returnFocus` already ran). */
   onDismiss?: () => void;
+  /**
+   * Where focus/announcement returns on dismiss, passed straight to the
+   * Sheet: the invoking budget row's host ref + its label frozen at open.
+   * The Sheet chains this before `onDismiss`, so every exit (Save, Cancel,
+   * Discard, scrim/back) lands the same way on iOS, Android and web.
+   */
+  returnFocus?: { ref: React.RefObject<unknown>; label?: string };
   pending: boolean;
   /** Split by panel: a failed save must not be attributed to the clear panel. */
   saveError: ApiError | null;
   clearError: ApiError | null;
 }) {
   const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
   const seedAmount = currentLimit !== null && currentLimit !== 0 ? decimalSeed(currentLimit) : '';
   const [amount, setAmount] = useState(seedAmount);
   const [confirmingClear, setConfirmingClear] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
 
   const parsed = useMemo(() => parseAmountInput(amount), [amount]);
+  // The formatted-amount preview owns a permanently reserved caption line
+  // (scaled by fontScale, the members match-count precedent): mounting it on
+  // the first valid keystroke used to push Save/Cancel/Remove ~30dp down a
+  // keyboard-open sheet while the user was typing.
+  const previewSlotHeight =
+    theme.type.caption.lineHeight * (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1);
   // Numeric dirty: retyping the seeded cap equivalently ('50.0', '050',
   // '$50') is not a change worth a discard warning.
   const isDirty = !(
@@ -533,6 +656,7 @@ function BudgetEditorSheet({
       onBackRequest={requestClose}
       onBlockedBack={() => announce('Saving the cap...')}
       onDismiss={onDismiss}
+      returnFocus={returnFocus}
       dismissible={!pending}
       testID={`budget-editor-${state}`}
     >
@@ -663,11 +787,13 @@ function BudgetEditorSheet({
             }
             testID={`budget-input-${state}`}
           />
-          {parsed !== null ? (
-            <Text variant="caption" tone="secondary">
-              {formatMoney(parsed)}
-            </Text>
-          ) : null}
+          <View testID={`budget-preview-slot-${state}`} style={{ minHeight: previewSlotHeight }}>
+            {parsed !== null ? (
+              <Text variant="caption" tone="secondary">
+                {formatMoney(parsed)}
+              </Text>
+            ) : null}
+          </View>
 
           {saveError ? <ErrorState error={saveError} compact /> : null}
 
@@ -773,6 +899,7 @@ const WorkspaceCardHeader = memo(function WorkspaceCardHeader({
   capValue,
   capPrimary,
   chipLabel,
+  capsPaused = false,
   chevron,
   onToggleExpanded,
 }: {
@@ -783,6 +910,8 @@ const WorkspaceCardHeader = memo(function WorkspaceCardHeader({
   capValue: string;
   capPrimary: boolean;
   chipLabel: 'Caps stale' | 'Unread' | null;
+  /** The 'Caps stale' chip is a paused (offline) read, not a failed one. */
+  capsPaused?: boolean;
   chevron: React.ReactNode;
   onToggleExpanded: (workspaceId: string) => void;
 }) {
@@ -800,7 +929,9 @@ const WorkspaceCardHeader = memo(function WorkspaceCardHeader({
   // label never reaches it, so the wording joins the accessible name (#21).
   const chipSuffix =
     chipLabel === 'Caps stale'
-      ? 'caps stale, last read failed'
+      ? capsPaused
+        ? 'caps stale, offline'
+        : 'caps stale, last read failed'
       : chipLabel === 'Unread'
         ? 'caps unread'
         : null;
@@ -811,7 +942,9 @@ const WorkspaceCardHeader = memo(function WorkspaceCardHeader({
       accessibilityRole="button"
       accessibilityLabel={[displayName, slugLine, capValue, chipSuffix].filter(Boolean).join(', ')}
       accessibilityHint={
-        expanded ? 'Hides defaults, flags and spend caps' : 'Shows defaults, flags and spend caps'
+        expanded
+          ? 'Hides this workspace’s defaults, logging settings and spend caps'
+          : 'Shows this workspace’s defaults, logging settings and spend caps'
       }
       accessibilityState={{ expanded }}
       {...(Platform.OS === 'web'
@@ -919,10 +1052,8 @@ const WorkspaceCard = memo(function WorkspaceCard(props: WorkspaceCardProps) {
           capPrimary={false}
           chipLabel={null}
           chevron={
-            <View
-              style={{ transform: [{ rotate: '0deg' }, { scaleX: I18nManager.isRTL ? -1 : 1 }] }}
-            >
-              <Icon name="chevron" size={16} tone="tertiary" />
+            <View testID={`workspace-chevron-${props.workspace.id}`}>
+              <RowChevron size={16} tone="tertiary" />
             </View>
           }
           onToggleExpanded={props.onToggleExpanded}
@@ -948,6 +1079,10 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
   // A pending read paused by the query layer is the offline case; NetInfo's
   // `online` no longer reaches every card, so a flap cannot churn them all.
   const offlinePending = budgets.isPending && budgets.fetchStatus === 'paused';
+  // Retained caps whose re-read is paused offline are stale, exactly like a
+  // failed refetch over retained data — except this one is *paused*, not
+  // errored, so `isError` never fires and the card must say so itself.
+  const capsPaused = budgets.data !== undefined && budgets.fetchStatus === 'paused';
 
   /**
    * One request per workspace, on first expand. The budgets route is a
@@ -956,16 +1091,39 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
    * workspace id, and reopening a workspace re-reads the cache rather than
    * the network.
    */
-  // Keyed by the raw cadence string, not `IntervalState`: the schema parses
-  // `reset_interval` as an open enum, so a future cadence ('yearly', say)
-  // arrives verbatim. Typing the map narrowly used to drop it on the floor.
+  // Keyed by the canonical cadence string, not `IntervalState`: the schema
+  // parses `reset_interval` as an open enum, so a future cadence ('yearly',
+  // say) arrives verbatim, and a case/whitespace variant ('Daily') must land
+  // on the same key as 'daily' (see `canonicalCadence`). Typing the map
+  // narrowly used to drop future cadences on the floor.
+  //
+  // Precedence, made explicit: the *first* row per cadence feeds the editable
+  // row (and the editor seed/patch address that first match). Later rows for
+  // the same cadence are not dropped — they surface below as read-only rows,
+  // and the header count is computed from the raw rows — so nothing the
+  // server reported is invisible and a removal that only clears the first
+  // can never be followed by a surprise second cap appearing from nowhere.
   const byInterval = useMemo(() => {
     const map = new Map<string, WorkspaceBudget>();
     for (const budget of budgets.data ?? []) {
-      const key = budget.reset_interval ?? 'lifetime';
+      const key = canonicalCadence(budget.reset_interval);
       if (!map.has(key)) map.set(key, budget);
     }
     return map;
+  }, [budgets.data]);
+
+  const duplicateBudgets = useMemo(() => {
+    const seen = new Set<string>();
+    const duplicates: WorkspaceBudget[] = [];
+    for (const budget of budgets.data ?? []) {
+      const key = canonicalCadence(budget.reset_interval);
+      if (seen.has(key)) {
+        duplicates.push(budget);
+      } else {
+        seen.add(key);
+      }
+    }
+    return duplicates;
   }, [budgets.data]);
 
   // A lifetime budget is real and the server may return one, so it is listed —
@@ -997,11 +1155,14 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
 
   // A lifetime cap is a cap. Counting it (and saying so) is the difference
   // between "uncapped" and a containment control nobody mentioned. Unknown
-  // cadences count the same way.
-  const cappedRows = rows.filter((row) => isCapped(row.budget));
-  const cappedCount = cappedRows.length + unknownBudgets.filter(isCapped).length;
+  // cadences count the same way, and the count is over the *raw* reported
+  // rows — duplicates included — so the header never understates what the
+  // server holds merely because the editable rows show the first per cadence.
+  const cappedCount = (budgets.data ?? []).filter(isCapped).length;
   const anyCapped = cappedCount > 0;
-  const hasLifetimeCapped = isCapped(lifetime);
+  const hasLifetimeCapped = (budgets.data ?? []).some(
+    (budget) => canonicalCadence(budget.reset_interval) === 'lifetime' && isCapped(budget)
+  );
 
   /**
    * Whether this card is allowed to state anything about its caps yet.
@@ -1047,21 +1208,43 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
       useNativeDriver: true,
     }).start();
   }, [chevronRotation, expanded, reduceMotion]);
+  // `RowChevron` pre-flips its glyph west under RTL itself (no caller scaleX —
+  // keeping the old manual flip would double-flip it), so the opened rotation
+  // there is -90deg: +90deg from west points up, -90deg points down. LTR is
+  // +90deg from east. Either way the opened chevron points down.
   const chevronStyle = useMemo(
     () => ({
       transform: [
         {
           rotate: chevronRotation.interpolate({
             inputRange: [0, 90],
-            outputRange: ['0deg', '90deg'],
+            outputRange: ['0deg', I18nManager.isRTL ? '-90deg' : '90deg'],
           }),
         },
-        // RTL: a closed chevron must point the other way, as Disclosure/ListRow do.
-        { scaleX: I18nManager.isRTL ? -1 : 1 },
       ],
     }),
     [chevronRotation]
   );
+  // Memoized as an element: `WorkspaceCardHeader` is memo'd, and a fresh
+  // chevron element per Inner render (every budgets-observer fetch flip)
+  // silently defeated that bail-out for the header half of every opened card.
+  // The glyph is the static `RowChevron` SVG, not a per-instance `SymbolView`
+  // (async font load + a second commit per card, by the dozen).
+  const chevron = useMemo(
+    () => (
+      <Animated.View testID={`workspace-chevron-${workspace.id}`} style={chevronStyle}>
+        <RowChevron size={16} tone="tertiary" />
+      </Animated.View>
+    ),
+    [chevronStyle, workspace.id]
+  );
+
+  // Skeleton line boxes scale with Dynamic Type like `SkeletonList`'s, so the
+  // in-card budgets skeleton lands at the loaded rows' height at any type size.
+  const { fontScale } = useWindowDimensions();
+  const typeScale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  const skeletonBodyLineHeight = theme.type.body.lineHeight * typeScale;
+  const skeletonCaptionLineHeight = theme.type.caption.lineHeight * typeScale;
 
   const byokState = triState(workspace.include_byok_in_budgets);
   const loggingState = triState(workspace.is_observability_io_logging_enabled);
@@ -1102,13 +1285,43 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
     return refs;
   }, [budgetRowNodesRef, workspace.id]);
 
+  // The BYOK flag body is two clauses: what OpenRouter reported (the
+  // inclusion setting, plural 'your own provider keys' throughout) and what
+  // that means for the caps actually on this workspace. Definite 'these caps'
+  // copy on a workspace with no caps — or whose caps are still unread —
+  // claimed behaviour for caps that may not exist.
+  const byokInclusion =
+    byokState === 'on'
+      ? 'Requests served with your own provider keys are counted in this workspace’s spend.'
+      : byokState === 'off'
+        ? 'Requests served with your own provider keys are not counted in this workspace’s spend.'
+        : 'OpenRouter did not report whether requests served with your own provider keys are counted in this workspace’s spend.';
+  const byokBody = !capsKnown
+    ? byokInclusion
+    : anyCapped
+      ? byokState === 'on'
+        ? `${byokInclusion} That spend is charged against the caps below, so a capped workspace stops your own-key traffic too.`
+        : byokState === 'off'
+          ? `${byokInclusion} The caps below will not stop them, however much they cost.`
+          : `${byokInclusion} The caps below may or may not cover your own provider keys’ traffic.`
+      : `${byokInclusion} There is no cap here for it to count against.`;
+
+  const broadcastState = workspace.is_observability_broadcast_enabled ?? null;
+  const discountLoggingState = workspace.is_data_discount_logging_enabled ?? null;
+
   // Logging copy is qualified by the sampling rate: below 100% (0% stores
   // nothing) "stores prompt and completion text" is false, and with logging
   // unreported the rate may not even apply.
   let loggingBody: string;
   if (loggingState === 'off') {
+    // Qualified when OpenRouter also reports a per-key logging list: the
+    // unqualified 'not stored' would overclaim for keys on that list, whose
+    // exact semantics the API does not document here.
+    const loggingKeyIds = workspace.io_logging_api_key_ids ?? [];
     loggingBody =
-      'Prompt and completion text is not stored for this workspace. The Request screen can still show a request here, but never the words that were sent.';
+      loggingKeyIds.length > 0
+        ? 'Prompt and completion text is not stored for this workspace’s general logging. OpenRouter also lists specific keys with their own logging scope, so text sent with one of those keys may still be stored.'
+        : 'Prompt and completion text is not stored for this workspace. The Request screen can still show a request here, but never the words that were sent.';
   } else if (loggingState === 'unknown') {
     loggingBody =
       'OpenRouter did not report the logging setting, so the Request screen may or may not have text for a request made here.';
@@ -1152,11 +1365,13 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
       : offlinePending
         ? 'You are offline, so this workspace’s caps have not been read. Nothing here says whether a cap is set.'
         : 'Reading this workspace’s caps from OpenRouter. Until that answers, nothing on this card says whether a cap is set.'
-    : budgets.isError
-      ? 'These are the last caps OpenRouter reported; the latest re-read failed, so they may be out of date. OpenRouter reports the cap, not the spend against it.'
-      : anyCapped
-        ? 'OpenRouter reports the cap, not the spend against it. Spend is not shown here.'
-        : 'No cap is set on this workspace, so nothing here limits what it can spend.';
+    : capsPaused
+      ? 'These are the last caps OpenRouter reported; you are offline, so they may be out of date. OpenRouter reports the cap, not the spend against it.'
+      : budgets.isError
+        ? 'These are the last caps OpenRouter reported; the latest re-read failed, so they may be out of date. OpenRouter reports the cap, not the spend against it.'
+        : anyCapped
+          ? 'OpenRouter reports the cap, not the spend against it. Spend is not shown here.'
+          : 'No spend cap is set on this workspace. Other limits — a key’s own limit, a guardrail cap, or an empty balance — can still stop its requests.';
 
   // The expanded body as one flat, keyed row array: `RowGroup` puts its
   // hairline between children, so the rows have to arrive as siblings —
@@ -1191,12 +1406,17 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
             </View>,
           ]
         : []),
-      ...(budgets.isError && budgets.data !== undefined
+      ...(budgets.data !== undefined && (budgets.isError || capsPaused)
         ? [
             <PartialNotice
               key="budgets-partial"
               failedCount={1}
               noun="cap list"
+              phrase={
+                capsPaused && !budgets.isError
+                  ? 'You’re offline — showing the last caps we loaded. They may be out of date.'
+                  : undefined
+              }
               onRetry={() => void budgets.refetch()}
               busy={budgets.isFetching}
               paused={budgets.fetchStatus === 'paused'}
@@ -1223,20 +1443,36 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
         : []),
       ...(budgets.isPending && !offlinePending
         ? [
-            <View
-              key="budgets-loading"
-              style={{
-                paddingHorizontal: theme.spacing.lg,
-                paddingVertical: theme.spacing.md,
-                gap: theme.spacing.md,
-              }}
-              accessibilityLabel="Loading budgets"
-              accessible
-            >
-              <SkeletonPulse accessibilityLabel={null} style={{ gap: theme.spacing.md }}>
-                <Skeleton width="100%" height={14} />
-                <Skeleton width="100%" height={14} />
-                <Skeleton width="100%" height={14} />
+            <View key="budgets-loading" accessibilityLabel="Loading budgets" accessible>
+              <SkeletonPulse accessibilityLabel={null}>
+                {[0, 1, 2].map((index) => (
+                  <View
+                    key={index}
+                    testID={`budget-skeleton-${index}`}
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      minHeight: 56,
+                      paddingHorizontal: theme.spacing.lg,
+                      paddingVertical: theme.spacing.md,
+                      gap: theme.spacing.md,
+                      ...(index > 0
+                        ? {
+                            borderTopWidth: StyleSheet.hairlineWidth,
+                            borderTopColor: theme.colors.border,
+                          }
+                        : null),
+                    }}
+                  >
+                    <View style={{ flex: 1, minWidth: 0, gap: theme.spacing.xxs }}>
+                      <Skeleton width="55%" height={skeletonBodyLineHeight} />
+                      <Skeleton width="75%" height={skeletonCaptionLineHeight * 2} />
+                    </View>
+                    <Skeleton width={56} height={skeletonCaptionLineHeight} />
+                  </View>
+                ))}
               </SkeletonPulse>
             </View>,
           ]
@@ -1253,10 +1489,12 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
           ))
         : []),
       // Unknown cadences: read-only plain rows (no editor — the PUT cannot
-      // address them), humanised title, counted as caps above.
+      // address them), humanised title, counted as caps above. `disabled`
+      // announces the state; `readOnly` keeps the tones readable, for the
+      // same ink reason as the lifetime row.
       ...unknownBudgets.map((budget) => {
         const capped = isCapped(budget);
-        const cadence = budget.reset_interval ?? '';
+        const cadence = canonicalCadence(budget.reset_interval);
         return (
           <ListRow
             key={`unknown-${cadence}`}
@@ -1267,12 +1505,39 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
                 ? 'Set on the account. OpenRouter does not accept an edit for it through this app'
                 : 'No cap was reported at this interval. OpenRouter does not accept an edit for it through this app'
             }
-            subtitleLines={3}
-            value={formatCap(budget.limit_usd)}
+            subtitleLines={5}
+            value={capLabel(budget.limit_usd)}
             valueTone={capped ? 'primary' : 'tertiary'}
             detail={capped ? 'Spend not shown' : undefined}
             disabled
-            accessibilityLabel={`${humaniseCadence(cadence)}, ${formatCap(budget.limit_usd)}${
+            readOnly
+            accessibilityLabel={`${humaniseCadence(cadence)}, ${capLabel(budget.limit_usd)}${
+              capped ? ', Spend not shown' : ''
+            }, disabled`}
+            accessibilityHint="This budget cannot be changed from this app"
+          />
+        );
+      }),
+      // Later rows for a cadence whose first row is shown (and edited) above:
+      // surfaced read-only rather than silently dropped, so the header count
+      // and the rows always agree about what the server reported.
+      ...duplicateBudgets.map((budget, index) => {
+        const capped = isCapped(budget);
+        const cadence = canonicalCadence(budget.reset_interval);
+        const title = humaniseCadence(cadence);
+        return (
+          <ListRow
+            key={`duplicate-${cadence}-${index}`}
+            testID={`budget-duplicate-${cadence}-${index}`}
+            title={title}
+            subtitle="Another budget at this interval was reported. Only the first one listed above can be edited here."
+            subtitleLines={5}
+            value={capLabel(budget.limit_usd)}
+            valueTone={capped ? 'primary' : 'tertiary'}
+            detail={capped ? 'Spend not shown' : undefined}
+            disabled
+            readOnly
+            accessibilityLabel={`${title}, ${capLabel(budget.limit_usd)}${
               capped ? ', Spend not shown' : ''
             }, disabled`}
             accessibilityHint="This budget cannot be changed from this app"
@@ -1281,6 +1546,29 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
       }),
     ];
     expandedRows.push([
+      // The full slug/id, spelled out in the body: the collapsed header's
+      // `slug · uuid` line ellipsizes the UUID tail at standard phone widths
+      // beside the fixed cap column, and the body never repeated it — the
+      // full identifier was visible nowhere except the a11y label. Rows here
+      // guarantee it without making every collapsed card taller.
+      ...(workspace.slug?.trim() && workspace.slug.trim() !== workspace.id
+        ? [
+            <ListRow
+              key="workspace-slug"
+              title="Slug"
+              value={workspace.slug.trim()}
+              valueLines={3}
+              accessibilityLabel={`Slug, ${workspace.slug.trim()}`}
+            />,
+          ]
+        : []),
+      <ListRow
+        key="workspace-id"
+        title="Workspace ID"
+        value={workspace.id}
+        valueLines={3}
+        accessibilityLabel={`Workspace ID, ${workspace.id}`}
+      />,
       ...(workspace.description
         ? [
             <View
@@ -1301,10 +1589,10 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
             <ListRow
               key="default-text-model"
               title="Default text model"
-              subtitle="The model a request gets when it does not name one itself."
+              subtitle="The model a request gets when it does not name one."
               value={workspace.default_text_model ?? undefined}
               valueLines={2}
-              accessibilityLabel={`Default text model, The model a request gets when it does not name one itself., ${workspace.default_text_model ?? ''}`}
+              accessibilityLabel={`Default text model, The model a request gets when it does not name one., ${workspace.default_text_model ?? ''}`}
             />,
           ]
         : []),
@@ -1313,10 +1601,10 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
             <ListRow
               key="default-image-model"
               title="Default image model"
-              subtitle="The image model an image request gets when it does not name one itself."
+              subtitle="The image model when an image request names none."
               value={workspace.default_image_model ?? undefined}
               valueLines={2}
-              accessibilityLabel={`Default image model, The image model an image request gets when it does not name one itself., ${workspace.default_image_model ?? ''}`}
+              accessibilityLabel={`Default image model, The image model when an image request names none., ${workspace.default_image_model ?? ''}`}
             />,
           ]
         : []),
@@ -1325,10 +1613,10 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
             <ListRow
               key="provider-order"
               title="Provider order"
-              subtitle="How this workspace ranks providers when several serve the same model."
+              subtitle="How providers are ranked for the same model."
               value={workspace.default_provider_sort ?? undefined}
               valueLines={2}
-              accessibilityLabel={`Provider order, How this workspace ranks providers when several serve the same model., ${workspace.default_provider_sort ?? ''}`}
+              accessibilityLabel={`Provider order, How providers are ranked for the same model., ${workspace.default_provider_sort ?? ''}`}
             />,
           ]
         : []),
@@ -1337,10 +1625,10 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
             <ListRow
               key="default-guardrail"
               title="Default guardrail"
-              subtitle="The guardrail applied to requests in this workspace when one is not named."
+              subtitle="Guardrail used when a request does not name one."
               value={workspace.default_guardrail_id ?? undefined}
               valueLines={2}
-              accessibilityLabel={`Default guardrail, The guardrail applied to requests in this workspace when one is not named., ${workspace.default_guardrail_id ?? ''}`}
+              accessibilityLabel={`Default guardrail, Guardrail used when a request does not name one., ${workspace.default_guardrail_id ?? ''}`}
             />,
           ]
         : []),
@@ -1355,31 +1643,31 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
             />,
           ]
         : []),
+      // BYOK spend attribution is a charging rule, not a recording setting,
+      // so it stands above the 'What this workspace records' heading, which
+      // now introduces only the logging flags beneath it.
+      <Flag
+        key="flag-byok"
+        label="BYOK spend in budgets"
+        state={byokState}
+        warnWhenOff
+        stateLabel={
+          byokState === 'on' ? 'Counted' : byokState === 'off' ? 'Not counted' : 'Not reported'
+        }
+        body={byokBody}
+      />,
       <React.Fragment key="flags-block">
         <CardHeading title="What this workspace records" />
         <Flag
-          label="BYOK spend in budgets"
-          state={byokState}
-          warnWhenOff
+          key="flag-logging"
+          label="Prompt & completion logging"
+          state={loggingState}
           stateLabel={
-            byokState === 'on' ? 'Counted' : byokState === 'off' ? 'Not counted' : 'Not reported'
+            loggingState === 'on' ? 'On' : loggingState === 'off' ? 'Off' : 'Not reported'
           }
-          body={
-            byokState === 'on'
-              ? 'Requests served with your own provider key are charged against these caps, so a capped workspace stops your own-key traffic too.'
-              : byokState === 'off'
-                ? 'Requests served with your own provider key are not charged against these caps. The cap will not stop them, however much they cost.'
-                : 'OpenRouter did not report whether your own provider keys count against these caps, so the cap may or may not cover your own provider key traffic.'
-          }
+          body={loggingBody}
         />
       </React.Fragment>,
-      <Flag
-        key="flag-logging"
-        label="Prompt & completion logging"
-        state={loggingState}
-        stateLabel={loggingState === 'on' ? 'On' : loggingState === 'off' ? 'Off' : 'Not reported'}
-        body={loggingBody}
-      />,
       ...(rate !== null
         ? [
             <Flag
@@ -1388,6 +1676,39 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
               state="neutral"
               stateLabel={samplingLabel(rate)}
               body={samplingBody}
+            />,
+          ]
+        : []),
+      // The other two parsed recording-scope flags, shown only when reported
+      // (the sample-rate row's non-null precedent): bodies state only what
+      // was reported, without inventing semantics the API does not document.
+      ...(broadcastState !== null
+        ? [
+            <Flag
+              key="flag-broadcast"
+              label="Observability broadcast"
+              state={triState(broadcastState)}
+              stateLabel={broadcastState ? 'On' : 'Off'}
+              body={
+                broadcastState
+                  ? 'OpenRouter reports observability broadcast is on for this workspace.'
+                  : 'OpenRouter reports observability broadcast is off for this workspace.'
+              }
+            />,
+          ]
+        : []),
+      ...(discountLoggingState !== null
+        ? [
+            <Flag
+              key="flag-discount-logging"
+              label="Data-discount logging"
+              state={triState(discountLoggingState)}
+              stateLabel={discountLoggingState ? 'On' : 'Off'}
+              body={
+                discountLoggingState
+                  ? 'OpenRouter reports data-discount logging is on for this workspace.'
+                  : 'OpenRouter reports data-discount logging is off for this workspace.'
+              }
             />,
           ]
         : []),
@@ -1420,17 +1741,14 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
         capValue={capValue}
         capPrimary={capsKnown && anyCapped}
         chipLabel={
-          capsKnown && budgets.isError
+          capsKnown && (budgets.isError || capsPaused)
             ? 'Caps stale'
             : !capsKnown && budgets.isError
               ? 'Unread'
               : null
         }
-        chevron={
-          <Animated.View style={chevronStyle}>
-            <Icon name="chevron" size={16} tone="tertiary" />
-          </Animated.View>
-        }
+        capsPaused={capsPaused}
+        chevron={chevron}
         onToggleExpanded={onToggleExpanded}
       />
       {expandedRows}
@@ -1500,20 +1818,20 @@ function WorkspacesScreenInner() {
   const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
   const verifyCredential = useCredentialStore((s) => s.verify);
   const client = useQueryClient();
-  const isFocused = useIsFocused();
   // Single-entry Connect: the first press arms the ref, further presses are
   // dropped until the screen regains focus (the user came back from /connect,
   // so a press now is a fresh intent). Resetting on the focus *transition*
   // rather than a fixed timestamp means a legitimately fast round-trip —
   // push, back, press again — is never blocked (the ManagementGate pattern).
+  // `useFocusEffect`, not a stateful `useIsFocused` subscription: this ref
+  // reset is the only focus consumer, and a stateful subscription re-rendered
+  // the whole screen on every blur/focus flip during push/pop transitions.
   const connectPushedRef = useRef(false);
-  const wasFocusedRef = useRef(isFocused);
-  useEffect(() => {
-    if (isFocused && !wasFocusedRef.current) {
+  useFocusEffect(
+    useCallback(() => {
       connectPushedRef.current = false;
-    }
-    wasFocusedRef.current = isFocused;
-  }, [isFocused]);
+    }, [])
+  );
   const handleConnectKey = useCallback(() => {
     if (connectPushedRef.current) return;
     connectPushedRef.current = true;
@@ -1611,6 +1929,11 @@ function WorkspacesScreenInner() {
     prevAnchorRef.current = anchoredPage;
     loadMoreGenRef.current += 1;
     loadingMoreRef.current = false;
+    // The in-flight fetch's `finally` skips its clear on this generation
+    // mismatch, and the render-phase reset below only fires once extras or
+    // a cursor exist — during a *first* load-more neither does, so without
+    // this the spinner stayed latched forever behind a disabled button.
+    setLoadingMore(false);
   }, [anchoredPage]);
   if (anchoredPage !== query.data) {
     setAnchoredPage(query.data);
@@ -1633,7 +1956,17 @@ function WorkspacesScreenInner() {
       seen.add(w.id);
       return true;
     });
-    return [...page, ...extraWorkspaces.filter((w) => !seen.has(w.id))];
+    // Extras dedupe keep-first against a *growing* seen set: a load-more page
+    // carrying the same id twice must not render two cards (duplicate keys,
+    // one shared expansion state chasing one budget row).
+    return [
+      ...page,
+      ...extraWorkspaces.filter((w) => {
+        if (seen.has(w.id)) return false;
+        seen.add(w.id);
+        return true;
+      }),
+    ];
   }, [query.data, extraWorkspaces]);
 
   /*
@@ -1659,25 +1992,27 @@ function WorkspacesScreenInner() {
     seedLimit: number | null;
     /** BYOK inclusion as frozen at open, so the editor copy can qualify itself. */
     byokState: TriState;
+    /**
+     * The invoking row's composed accessibility label, frozen at open from
+     * the seeded cap: the Sheet's `returnFocus` announces exactly this on
+     * Android/web and moves focus to that row on iOS, on every dismissal.
+     */
+    returnFocusLabel: string;
   } | null>(null);
 
   // Budget-row host nodes (`${workspaceId}:${interval}` → node), filled by
   // each card's ref callbacks. The invoking row's node is captured at open
-  // and refocused when the editor's Modal finishes dismissing (`onDismiss`),
-  // so VoiceOver/TalkBack users land back on the cap row they tapped rather
-  // than wherever the dismissed sheet drops focus. iOS-only in effect:
-  // `setAccessibilityFocus` is an empty stub on Android, whose success
-  // announcement already orients the user.
+  // and handed to the editor Sheet as `returnFocus`: the Sheet moves
+  // VoiceOver focus on iOS, announces the invoker's label on Android and
+  // DOM-focuses it on web when dismissal completes — on *every* exit route
+  // (Save, Cancel, Discard, scrim/back), not only the announced successes.
+  // The screen's `onDismiss` then runs (chained after `returnFocus`) purely
+  // to clear the captured ref for the next open.
   const budgetRowNodesRef = useRef(new Map<string, View | null>());
   const editorReturnFocusRef = useRef<View | null>(null);
 
-  const restoreEditorFocus = useCallback(() => {
-    const node = editorReturnFocusRef.current;
+  const clearEditorReturnFocus = useCallback(() => {
     editorReturnFocusRef.current = null;
-    if (!node || Platform.OS !== 'ios') return;
-    const handle = findNodeHandle(node);
-    const target = handle ?? node;
-    AccessibilityInfo.setAccessibilityFocus(target as never);
   }, []);
 
   const closeEditor = useCallback(() => setEditingTarget(null), []);
@@ -1710,13 +2045,16 @@ function WorkspacesScreenInner() {
       ]);
       const seedLimit =
         cached?.find(
-          (budget) => budget.reset_interval === (interval === 'lifetime' ? null : interval)
+          (budget) =>
+            canonicalCadence(budget.reset_interval) ===
+            (interval === 'lifetime' ? 'lifetime' : interval)
         )?.limit_usd ?? null;
       editorReturnFocusRef.current =
         budgetRowNodesRef.current.get(`${workspaceId}:${interval}`) ?? null;
       setEditingTarget({
         workspaceId,
         interval,
+        returnFocusLabel: budgetRowLabel(interval, seedLimit),
         // Defence in depth for the editor copy: a blank frozen name would
         // read "The most  can spend…", so fall back to the id the card
         // header already shows (the card passes slug-or-id via its own
@@ -1760,11 +2098,18 @@ function WorkspacesScreenInner() {
         !isWipeGenerationCurrent(wipeGeneration) ||
         useCredentialStore.getState().epoch !== epochAtCall
       ) {
-        return { previous: undefined, wipeGeneration, epochAtCall, superseded: true as const };
+        return {
+          previous: undefined,
+          optimistic: undefined,
+          wipeGeneration,
+          epochAtCall,
+          superseded: true as const,
+        };
       }
       const previous = client.getQueryData<WorkspaceBudget[]>(budgetsKey);
-      if (previous) client.setQueryData<WorkspaceBudget[]>(budgetsKey, update(previous));
-      return { previous, wipeGeneration, epochAtCall, superseded: false as const };
+      const optimistic = previous ? update(previous) : undefined;
+      if (previous && optimistic) client.setQueryData<WorkspaceBudget[]>(budgetsKey, optimistic);
+      return { previous, optimistic, wipeGeneration, epochAtCall, superseded: false as const };
     },
     [client]
   );
@@ -1773,14 +2118,26 @@ function WorkspacesScreenInner() {
     (
       workspaceId: string,
       previous: WorkspaceBudget[] | undefined,
+      optimistic: WorkspaceBudget[] | undefined,
       wipeGeneration: number,
       epochAtCall: number
     ) =>
       () => {
         if (!isWipeGenerationCurrent(wipeGeneration)) return;
         if (useCredentialStore.getState().epoch !== epochAtCall) return;
-        if (previous) {
-          client.setQueryData(['workspaces', 'budgets', workspaceId, epochAtCall], previous);
+        const budgetsKey = ['workspaces', 'budgets', workspaceId, epochAtCall] as const;
+        // Restore the pre-patch snapshot only while the cache still holds
+        // *this* patch (reference equality): a refetch that landed between
+        // patch and error replaced the array with fresher truth, and rolling
+        // back over it would resurrect the stale cap as current. Anything
+        // else invalidates instead, so the next read re-reads the server —
+        // which also covers a PUT that committed but whose response was lost.
+        if (client.getQueryData<WorkspaceBudget[]>(budgetsKey) === optimistic) {
+          if (previous) {
+            client.setQueryData(budgetsKey, previous);
+          }
+        } else {
+          void client.invalidateQueries({ queryKey: budgetsKey });
         }
       },
     [client]
@@ -1793,7 +2150,7 @@ function WorkspacesScreenInner() {
       if (state === 'lifetime' || submittingRef.current) return;
       const token = beginSubmission();
       void patchBudgets(workspaceId, (rows) => {
-        const index = rows.findIndex((budget) => budget.reset_interval === state);
+        const index = rows.findIndex((budget) => canonicalCadence(budget.reset_interval) === state);
         const existing = index >= 0 ? rows[index] : undefined;
         const optimistic: WorkspaceBudget = existing
           ? { ...existing, limit_usd: limitUsd }
@@ -1808,7 +2165,7 @@ function WorkspacesScreenInner() {
         return existing
           ? rows.map((budget, i) => (i === index ? optimistic : budget))
           : [...rows, optimistic];
-      }).then(({ previous, wipeGeneration, epochAtCall, superseded }) => {
+      }).then(({ previous, optimistic, wipeGeneration, epochAtCall, superseded }) => {
         if (
           superseded ||
           !isWipeGenerationCurrent(wipeGeneration) ||
@@ -1824,7 +2181,13 @@ function WorkspacesScreenInner() {
         upsertMutate(
           { workspaceId, interval: state, limitUsd },
           {
-            onError: rollbackBudgets(workspaceId, previous, wipeGeneration, epochAtCall),
+            onError: rollbackBudgets(
+              workspaceId,
+              previous,
+              optimistic,
+              wipeGeneration,
+              epochAtCall
+            ),
             // The hook solely owns the epoch-qualified budgets invalidation on
             // success; repeating it here also fired an unqualified key.
             onSettled: () => {
@@ -1856,8 +2219,8 @@ function WorkspacesScreenInner() {
       if (state === 'lifetime' || submittingRef.current) return;
       const token = beginSubmission();
       void patchBudgets(workspaceId, (rows) =>
-        rows.filter((budget) => budget.reset_interval !== state)
-      ).then(({ previous, wipeGeneration, epochAtCall, superseded }) => {
+        rows.filter((budget) => canonicalCadence(budget.reset_interval) !== state)
+      ).then(({ previous, optimistic, wipeGeneration, epochAtCall, superseded }) => {
         if (
           superseded ||
           !isWipeGenerationCurrent(wipeGeneration) ||
@@ -1874,7 +2237,13 @@ function WorkspacesScreenInner() {
             // and its response was lost) is settled as success inside the
             // delete hook's mutationFn, so it arrives via onSuccess below —
             // no converged special-case here. Genuine errors roll back.
-            onError: rollbackBudgets(workspaceId, previous, wipeGeneration, epochAtCall),
+            onError: rollbackBudgets(
+              workspaceId,
+              previous,
+              optimistic,
+              wipeGeneration,
+              epochAtCall
+            ),
             // The hook solely owns the epoch-qualified budgets invalidation on
             // success; repeating it here also fired an unqualified key.
             onSettled: () => {
@@ -1954,11 +2323,17 @@ function WorkspacesScreenInner() {
     // writing rows back into the just-cleared screen state.
     const wipeGenerationAtCall = currentWipeGeneration();
     const generation = loadMoreGenRef.current;
+    // Bind the fetch to a credential guard signal: the client's retry loop
+    // pins the credential and replays it across backoff sleeps, so without a
+    // signal a wipe/disconnect mid-backoff still fired the next attempt
+    // presenting the wiped credential (the mutations' `withCredentialGuard`
+    // precedent in `hooks/queries`, mirrored by the members load-more).
+    const guard = workspacesReadGuard();
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
       const offset = fetchedOffset ?? query.data?.length ?? workspaces.length;
-      const page = await fetchWorkspaces({ offset, limit: 100 });
+      const page = await fetchWorkspaces({ offset, limit: 100 }, guard.signal);
       // A pull-refresh (or epoch swap) during this fetch owns the list now:
       // appending its mixed-generation page would resurrect deleted rows and
       // skip inserted ones. Only the epoch was checked before.
@@ -1979,16 +2354,25 @@ function WorkspacesScreenInner() {
       // stall (the cursor fell behind a shifted page 1), never exhaustion:
       // latching here made the footer claim no further rows existed.
       if (rows.length === 0) {
-        const dedupedShown = workspaces.length;
-        if (page.totalCount != null && page.totalCount > dedupedShown) {
+        // The load-more page may omit its total while page 1 reported one:
+        // fall back to it (the members twin does) before declaring the end,
+        // or a total-less empty page falsely exhausts a list known to be short.
+        const knownTotal = page.totalCount ?? totalCount;
+        if (knownTotal !== null && knownTotal > workspaces.length) {
           setLoadMoreStalled(true);
         } else {
           setLoadMoreExhausted(true);
         }
       } else {
         setLoadMoreStalled(false);
+        // Keep-first against a growing set: the same id twice inside one
+        // load-more page must append once, not twice (duplicate keys).
         const known = new Set(workspaces.map((w) => w.id));
-        const fresh = rows.filter((w) => !known.has(w.id));
+        const fresh = rows.filter((w) => {
+          if (known.has(w.id)) return false;
+          known.add(w.id);
+          return true;
+        });
         if (fresh.length > 0) {
           setExtraWorkspaces((current) => [...current, ...fresh]);
           // Announce the growth (the members/guardrails load-more
@@ -2008,6 +2392,7 @@ function WorkspacesScreenInner() {
       }
     } catch (error) {
       if (
+        guard.signal.aborted ||
         useCredentialStore.getState().epoch !== epochAtCall ||
         generation !== loadMoreGenRef.current ||
         !isWipeGenerationCurrent(wipeGenerationAtCall)
@@ -2022,6 +2407,7 @@ function WorkspacesScreenInner() {
       // connected until some cached query happens to fail.
       if (loadError.kind === 'unauthorized') void useCredentialStore.getState().verify();
     } finally {
+      guard.dispose();
       if (generation === loadMoreGenRef.current) {
         loadingMoreRef.current = false;
         setLoadingMore(false);
@@ -2033,58 +2419,20 @@ function WorkspacesScreenInner() {
     loadMoreGenRef.current += 1;
     loadingMoreRef.current = false;
     setLoadingMore(false);
-    // Snapshot the loaded pages: a refetch that fails (or pauses offline)
-    // keeps page 1 in the query, so the extras must come back unless page 1
-    // genuinely advanced (#15, the BYOK/guardrails pattern).
-    const epochAtStart = useCredentialStore.getState().epoch;
-    const wipeAtStart = currentWipeGeneration();
-    const updatedAtAtStart = query.dataUpdatedAt;
-    const snapshot = {
-      extraWorkspaces,
-      fetchedTotal,
-      fetchedOffset,
-      loadMoreExhausted,
-      loadMoreError,
-      loadMoreStalled,
-    };
-    setExtraWorkspaces([]);
-    setFetchedTotal(null);
-    setFetchedOffset(null);
-    setLoadMoreExhausted(false);
-    setLoadMoreError(null);
-    setLoadMoreStalled(false);
+    // Loaded pages 2+ stay on screen for the whole refresh: clearing them at
+    // the start blanked the tail (counts dropped, scroll collapsed, an empty
+    // page 1 flashed the full empty state) for as long as a slow refetch
+    // merely took. No restore is needed either — if the refetch fails or
+    // pauses offline, page 1 in the query never advanced, so the extras are
+    // still anchored to it; if it genuinely lands a new page 1, the
+    // anchoredPage identity reset above discards them exactly then.
     setRefreshing(true);
     try {
       await settleOrPaused(client, [client.invalidateQueries({ queryKey: ['workspaces'] })]);
     } finally {
       setRefreshing(false);
-      const advancedAt =
-        client.getQueryState(['workspaces', tier ?? 'none', epochAtStart])?.dataUpdatedAt ??
-        updatedAtAtStart;
-      const superseded =
-        useCredentialStore.getState().epoch !== epochAtStart ||
-        !isWipeGenerationCurrent(wipeAtStart) ||
-        advancedAt > updatedAtAtStart;
-      if (!superseded) {
-        setExtraWorkspaces(snapshot.extraWorkspaces);
-        setFetchedTotal(snapshot.fetchedTotal);
-        setFetchedOffset(snapshot.fetchedOffset);
-        setLoadMoreExhausted(snapshot.loadMoreExhausted);
-        setLoadMoreError(snapshot.loadMoreError);
-        setLoadMoreStalled(snapshot.loadMoreStalled);
-      }
     }
-  }, [
-    client,
-    tier,
-    query.dataUpdatedAt,
-    extraWorkspaces,
-    fetchedTotal,
-    fetchedOffset,
-    loadMoreExhausted,
-    loadMoreError,
-    loadMoreStalled,
-  ]);
+  }, [client]);
 
   const renderItem = useCallback(
     ({ item }: { item: Workspace }) => (
@@ -2127,6 +2475,12 @@ function WorkspacesScreenInner() {
   const queryError = query.error as ApiError | null;
   const refetchWorkspaces = query.refetch;
   const workspacesListRefreshing = refreshing || (query.isRefetching && !query.isPending);
+  // Retained-roster refresh trouble (failed, or paused offline) needs an
+  // operable Retry in the header — pull-to-refresh is a gesture a
+  // screen-reader user cannot perform, and the FreshnessNote line's own
+  // action only toggles its timestamp (the members pattern).
+  const listRefreshFailed = queryHasData && queryIsError;
+  const listRefreshPaused = queryHasData && (queryFetchStatus === 'paused' || !online);
 
   const listHeader = useMemo(
     () => (
@@ -2138,30 +2492,45 @@ function WorkspacesScreenInner() {
             <Text variant="caption" tone="tertiary" tabular>
               {summary}
             </Text>
-            <FreshnessNote
-              timestamp={queryDataUpdatedAt || null}
-              suffix=""
-              error={queryHasData && queryIsError ? (queryError as ApiError) : null}
-            />
+            {/* Only once something has loaded: before that, this line just
+                restated the summary's loading/offline state a second time
+                ('Loading workspaces…' over 'Not loaded yet'). */}
+            {queryDataUpdatedAt > 0 ? (
+              <FreshnessNote
+                timestamp={queryDataUpdatedAt}
+                suffix=""
+                error={queryHasData && queryIsError ? (queryError as ApiError) : null}
+              />
+            ) : null}
+            {listRefreshFailed || listRefreshPaused ? (
+              <PartialNotice
+                failedCount={1}
+                phrase={
+                  listRefreshPaused && !listRefreshFailed
+                    ? 'You’re offline — showing the last workspace list we loaded. It may be out of date.'
+                    : 'Couldn’t refresh the workspace list'
+                }
+                onRetry={() => void refreshWorkspaces()}
+                retryAccessibilityLabel="Retry workspace list"
+                busy={queryIsFetching}
+                paused={queryFetchStatus === 'paused'}
+              />
+            ) : null}
           </View>
         ) : null}
 
         {canManage ? (
           <View style={{ gap: theme.spacing.xs }}>
             <Text variant="callout" tone="secondary">
-              Workspaces spend against any caps and other limits set on them; requests made with
-              your own provider keys may not count against those caps. This app does not switch
-              workspaces: it lists{' '}
-              {hasShortfall || totalUnknown
-                ? 'the workspaces loaded here'
-                : 'the workspaces on the account'}
-              .
+              {`Workspaces spend against any caps and other limits set on them; requests made with your own provider keys may not count against those caps. This screen always shows the workspaces of the connected key${
+                hasShortfall || totalUnknown ? ' loaded here' : ' on the account'
+              }. To use another account, connect its key.`}
             </Text>
             <Disclosure title="Why this matters">
               <Text variant="caption" tone="secondary">
-                A key resolves to a workspace, and the spend behind that key is the workspace’s.
-                Caps are shown without spend: OpenRouter returns the cap itself, and this screen
-                does not query per-workspace activity, so no percentage against the cap is invented.
+                Each key belongs to one workspace, so its spend is that workspace’s spend. Caps are
+                shown without spend: OpenRouter returns the cap itself, and this screen does not
+                query per-workspace activity, so there is no percent-of-cap to show here.
               </Text>
             </Disclosure>
           </View>
@@ -2191,6 +2560,11 @@ function WorkspacesScreenInner() {
       queryHasData,
       queryIsError,
       queryError,
+      queryIsFetching,
+      queryFetchStatus,
+      listRefreshFailed,
+      listRefreshPaused,
+      refreshWorkspaces,
       hasShortfall,
       totalUnknown,
       totalCount,
@@ -2453,7 +2827,11 @@ function WorkspacesScreenInner() {
           editingTarget && clearBudget(editingTarget.workspaceId, editingTarget.interval)
         }
         onClose={closeEditor}
-        onDismiss={restoreEditorFocus}
+        onDismiss={clearEditorReturnFocus}
+        returnFocus={{
+          ref: editorReturnFocusRef,
+          label: editingTarget?.returnFocusLabel,
+        }}
         pending={editorPending}
         saveError={saveError}
         clearError={clearError}

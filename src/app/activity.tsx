@@ -32,9 +32,9 @@
  */
 
 import * as Clipboard from 'expo-clipboard';
-import { Link, useIsFocused, useRouter } from 'expo-router';
+import { useIsFocused, useRouter } from 'expo-router';
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { TextInput, View } from 'react-native';
+import { TextInput, useWindowDimensions, View } from 'react-native';
 
 import { RankedBars } from '../components/charts';
 import { VendorLogo } from '../components/VendorLogo';
@@ -46,6 +46,7 @@ import {
   Disclosure,
   EmptyState,
   ErrorState,
+  InlineLink,
   isOfflinePending,
   IconButton,
   ListRow,
@@ -72,9 +73,15 @@ import type { RankedItem } from '../lib/analytics/series';
 import { summarizeActivity, validCalendarDay } from '../lib/analytics/summary';
 import { formatDayLabel, formatLastUpdated } from '../lib/format/dates';
 import { formatInteger, formatMoney, formatPercent, formatTokens } from '../lib/format/numbers';
-import { useActivity, useGeneration, useProviderIcons } from '../hooks/queries';
+import {
+  useActivity,
+  useGeneration,
+  useProviderIcons,
+  useProviderIconsUpdatedAt,
+} from '../hooks/queries';
 import { useIsOnline } from '../hooks/useTabWarm';
 import { LOGS_URL as LOGS } from '../lib/api/capabilities';
+import { openExternalOrSay } from '../lib/external';
 import {
   extractGenerationId,
   GENERATION_ID_MAX_LENGTH,
@@ -82,6 +89,7 @@ import {
 } from './activity-generation-id';
 import {
   useCan,
+  useCredentialEpoch,
   useCredentialPending,
   useCredentialStore,
   useCredentialTier,
@@ -221,6 +229,8 @@ const LookupSection = memo(function LookupSection() {
     isFocusedRef.current = isFocused;
   }, [isFocused]);
 
+  const epoch = useCredentialEpoch();
+  const prevEpochRef = useRef(epoch);
   const [input, setInput] = useState('');
   const [lookup, setLookup] = useState<string | null>(null);
   const [formatError, setFormatError] = useState<string | null>(null);
@@ -237,6 +247,20 @@ const LookupSection = memo(function LookupSection() {
   useEffect(() => {
     lookupRef.current = lookup;
   }, [lookup]);
+  useEffect(() => {
+    if (prevEpochRef.current === epoch) return;
+    prevEpochRef.current = epoch;
+    // Same-tier credential replacement keeps this section mounted (the
+    // store stays `connected` through the probe) and bumps the epoch, so a
+    // lookup submitted under the old account would otherwise re-key to the
+    // new epoch and auto-navigate under it with no fresh intent. Clear the
+    // submitted lookup (typed input survives for a deliberate re-submit)
+    // and invalidate any in-flight refetch for the old credential.
+    submitTokenRef.current += 1;
+    navigated.current = null;
+    lookupRef.current = null;
+    setLookup(null);
+  }, [epoch]);
 
   const query = useGeneration(lookup);
   const { refetch } = query;
@@ -245,6 +269,14 @@ const LookupSection = memo(function LookupSection() {
   const open = useCallback(
     (id: string, data: { id?: string | null } | undefined) => {
       if (!isFocusedRef.current) return;
+      // Sole owner of the navigated latch: every delivery path (the effect
+      // below and a same-id refetch's `.then`) funnels through here, so a
+      // lookup opens exactly once per explicit submit. Setting the latch
+      // only when actually pushing means a blur-delivered lookup is not
+      // consumed early, while a refocus after returning from detail (or a
+      // changed-data effect racing the refetch) cannot push a second copy.
+      if (navigated.current === id) return;
+      navigated.current = id;
       // Server-id discipline, mirroring the detail screen: the returned id
       // is trusted only when it is itself a valid generation id (trimmed,
       // `gen-` shape, within the shared length bound); an empty, padded-
@@ -272,18 +304,34 @@ const LookupSection = memo(function LookupSection() {
       // field. Single-keystroke typing (delta of one, no whitespace,
       // within the length bound) is stored exactly as typed.
       const isBulkInsert = text.length - input.length > 1;
+      // Credential shape is checked on *every* change, independent of the
+      // length delta: a paste replacing a selection with a credential no
+      // longer than the replaced text has a delta ≤ 1 and would otherwise
+      // slip through stored verbatim. Typed `gen-…` ids never match the
+      // credential shapes, so this cannot clear an in-progress id.
+      const credentialLike = looksLikeCredential(text);
       const isSuspicious =
-        isBulkInsert || text.length > GENERATION_ID_MAX_LENGTH || /\s/.test(text);
+        isBulkInsert || credentialLike || text.length > GENERATION_ID_MAX_LENGTH || /\s/.test(text);
       if (isSuspicious) {
         const extractedNow = extractGenerationId(text);
-        if (extractedNow && extractedNow.length <= GENERATION_ID_MAX_LENGTH) {
+        if (extractedNow) {
+          if (extractedNow.length > GENERATION_ID_MAX_LENGTH) {
+            // Retain only the extracted tail, never the surrounding text
+            // (a long URL/prose paste), so submitting surfaces the length
+            // error without keeping the rest verbatim in the field.
+            setInput(extractedNow);
+            setFormatError(null);
+            if (lookup && extractedNow.trim() !== lookup) setLookup(null);
+            return;
+          }
           if (extractedNow !== text) {
             setInput(extractedNow);
             setFormatError(null);
             if (lookup && extractedNow.trim() !== lookup) setLookup(null);
             return;
           }
-        } else if (!extractedNow && isBulkInsert && looksLikeCredential(text)) {
+          // Extracted id is exactly the text: fall through to plain store.
+        } else if (credentialLike) {
           // Clear without echoing the secret anywhere (field, error, log).
           setInput('');
           setFormatError(
@@ -291,6 +339,16 @@ const LookupSection = memo(function LookupSection() {
           );
           setLookup(null);
           announce('That looks like an API key, not a generation id — nothing was pasted.');
+          return;
+        } else if (isBulkInsert) {
+          // A bulk paste with no gen-id in it has no business in this
+          // field regardless of shape (an `AIza…` key, a bare token, a
+          // long URL): the field holds only ids, so retain none of it.
+          setInput('');
+          setFormatError(
+            'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
+          );
+          setLookup(null);
           return;
         }
       }
@@ -318,6 +376,7 @@ const LookupSection = memo(function LookupSection() {
         if (submitTokenRef.current !== tokenAtStart) return;
         const slice = (text ?? '').slice(0, 4096);
         if (!slice) {
+          setFormatError('Clipboard is empty or unavailable — type the gen-… id manually.');
           announce('Clipboard empty or unavailable — type the id manually.');
           return;
         }
@@ -344,6 +403,7 @@ const LookupSection = memo(function LookupSection() {
         inputRef.current?.focus();
       } catch {
         if (submitTokenRef.current !== tokenAtStart) return;
+        setFormatError('Clipboard is empty or unavailable — type the gen-… id manually.');
         announce('Clipboard empty or unavailable — type the id manually.');
       }
     })();
@@ -377,7 +437,6 @@ const LookupSection = memo(function LookupSection() {
     }
     setFormatError(null);
     if (extracted !== input) setInput(extracted);
-    navigated.current = null;
     // A second press with the same id changes no state, so `setLookup(extracted)`
     // is a no-op and the effect below never runs again: "Open request" was a
     // dead button after a failed lookup (where the user has nothing else to
@@ -392,10 +451,14 @@ const LookupSection = memo(function LookupSection() {
     // flight (the Button's `loading` disables only the Button), so the
     // same-id re-read is skipped mid-flight; switching to a *new* id
     // mid-flight is still allowed, and React Query answers by key change.
-    submitTokenRef.current += 1;
-    const token = submitTokenRef.current;
+    // The token bump and latch reset sit *below* the mid-flight guard: doing
+    // them first invalidated the in-flight refetch's `.then` and left the
+    // button dead until a third press.
     if (extracted === lookup) {
       if (isFetching || query.fetchStatus === 'paused') return;
+      navigated.current = null;
+      submitTokenRef.current += 1;
+      const token = submitTokenRef.current;
       const id = extracted;
       void refetch().then((result) => {
         if (!mountedRef.current || submitTokenRef.current !== token || lookupRef.current !== id)
@@ -404,19 +467,20 @@ const LookupSection = memo(function LookupSection() {
       });
       return;
     }
+    navigated.current = null;
+    submitTokenRef.current += 1;
     setLookup(extracted);
   }, [input, isFetching, lookup, open, refetch, query.fetchStatus]);
 
   useEffect(() => {
     if (!lookup || !query.isSuccess) return;
-    if (navigated.current === lookup) return;
-    // Consume the latch only when actually opening: spending it before the
-    // focus check silently dropped a lookup that completed while Activity
-    // was blurred (the refocus re-run then saw `navigated === lookup` and
-    // never delivered). Leaving it unconsumed lets the `isFocused` dep
-    // deliver the navigation on refocus.
+    // The latch lives in `open` alone: this effect only *offers* the settled
+    // lookup, and `open` decides (focus + latch) whether to push. Spending
+    // the latch here — before `open`'s focus check — silently dropped a
+    // lookup that completed while blurred, while a refetch `.then` racing
+    // this effect double-pushed. Leaving it unconsumed lets the `isFocused`
+    // dep deliver the navigation on refocus, exactly once.
     if (!isFocused) return;
-    navigated.current = lookup;
     open(lookup, query.data);
   }, [lookup, open, query.isSuccess, query.data, isFocused]);
 
@@ -491,7 +555,7 @@ const LookupSection = memo(function LookupSection() {
               input.trim().length === 0 ||
               (lookup !== null && query.isError && toApiError(query.error).retryable)
             }
-            loading={query.isFetching || query.fetchStatus === 'paused'}
+            loading={query.isFetching}
             onPress={submit}
             accessibilityHint="Fetches the request from OpenRouter, then opens its detail page"
           />
@@ -503,7 +567,8 @@ const LookupSection = memo(function LookupSection() {
               compact
               error={toApiError(query.error)}
               onRetry={() => void query.refetch()}
-              busy={query.isFetching || query.fetchStatus === 'paused'}
+              busy={query.isFetching}
+              paused={query.fetchStatus === 'paused'}
             />
             <Text variant="micro" tone="tertiary" center style={{ marginTop: theme.spacing.sm }}>
               {[
@@ -548,20 +613,17 @@ const LookupSection = memo(function LookupSection() {
           <Text variant="micro" tone="tertiary" style={{ flex: 1 }}>
             Looking for an id you do not have? It is in every row of the Logs dashboard.
           </Text>
-          {/* A bare `Text` inside a `Link` is a ~20pt hit area. The wrapper
-            carries the 44pt minimum; padding on the text itself would be
-            clipped by the footer's own padding. */}
-          <Link
-            href={LOGS_URL}
-            accessibilityRole="link"
-            accessibilityLabel="Open the logs"
+          {/* Same `InlineLink` treatment as every other logs link (Generation):
+            pressed/hover underline, focus outline and the external glyph.
+            The explicit 44pt style is needed on native, where InlineLink's
+            own 44pt box is web-only and it relies on hitSlop alone. */}
+          <InlineLink
+            role="link"
+            label="Open the logs"
             accessibilityHint="Opens openrouter.ai in your browser"
             style={{ minHeight: 44, justifyContent: 'center' }}
-          >
-            <Text variant="captionStrong" tone="accent">
-              Open the logs
-            </Text>
-          </Link>
+            onPress={() => void openExternalOrSay(LOGS_URL, announce, 'openrouter.ai/logs')}
+          />
         </View>
       </Surface>
     </View>
@@ -619,13 +681,35 @@ function RollupSection({
   const theme = useTheme();
   const router = useRouter();
   const online = useIsOnline();
-  // Hoisted once here (not per row) and threaded into the model rows'
-  // VendorLogo below, so each logo subscribes to neither focus nor online.
-  const isFocused = useIsFocused();
+  const { fontScale } = useWindowDimensions();
   const providerIcons = useProviderIcons(enabled);
+  const providerIconsUpdatedAt = useProviderIconsUpdatedAt(enabled);
 
   const rows = useMemo<ActivityItem[]>(() => query.data ?? [], [query.data]);
   const summary = useMemo(() => summarizeActivity(rows), [rows]);
+
+  // The settled-empty EmptyState below carries no live region, and it
+  // mounts asynchronously in place of the skeleton — so announce the
+  // empty verdict on the pending→settled edge only (mirroring
+  // `GenerationErrorCard` on the detail screen), instead of leaving a
+  // focused "Loading" pulse to unmount into silence. A mount that is
+  // already settled (cached data) never announces: there was no pulse
+  // to replace, and re-announcing on every later render would speak
+  // over the reader. The copy mirrors the EmptyState body below.
+  const wasPendingRef = useRef(query.isPending);
+  const settledEmpty = summary.isEmpty && query.data !== undefined;
+  const emptyIsStale = query.isError || query.fetchStatus === 'paused';
+  useEffect(() => {
+    const wasPending = wasPendingRef.current;
+    wasPendingRef.current = query.isPending;
+    if (wasPending && !query.isPending && settledEmpty) {
+      announce(
+        emptyIsStale
+          ? "No activity in the last 30 days. This is the last loaded result, and it may be out of date. Covers the last 30 completed UTC days — today's requests show up tomorrow."
+          : "No activity in the last 30 days. Covers the last 30 completed UTC days — today's requests show up tomorrow."
+      );
+    }
+  }, [query.isPending, settledEmpty, emptyIsStale]);
   const modelDisplay = useMemo(() => revalueActivityBars(summary.topModels), [summary.topModels]);
   const providerDisplay = useMemo(
     () => revalueActivityBars(summary.topProviders),
@@ -738,6 +822,16 @@ function RollupSection({
     },
     [modelDisplay.metric]
   );
+  // No focused/online props: with the signals omitted each logo subscribes
+  // itself (`VendorLogoSignalled`) via the shared-module stores, so a
+  // focus/connectivity flip re-renders only the ≤9 logo leaves. Passing the
+  // signals made this callback change identity on every flip, busting
+  // RankedBars' memo equality and re-rendering every model row (with a
+  // throwaway probe call per row) mid-transition. The icons stamp rides
+  // along as `retryKey` (deps included): a successful icons refetch that
+  // returns the same URLs must re-enable transiently failed URIs, and only
+  // the stamp changing says so — the map identity cannot under structural
+  // sharing.
   const renderModelLeading = useCallback(
     (item: RankedItem) => {
       const id = item.key.trim();
@@ -749,13 +843,12 @@ function RollupSection({
           vendor={id.split('/')[0] ?? id}
           size={20}
           icons={providerIcons}
+          retryKey={providerIconsUpdatedAt}
           transitionMs={0}
-          focused={isFocused ?? true}
-          online={online}
         />
       );
     },
-    [providerIcons, isFocused, online]
+    [providerIcons, providerIconsUpdatedAt]
   );
   const isModelPressable = useCallback((item: RankedItem) => {
     const id = item.key.trim();
@@ -792,10 +885,18 @@ function RollupSection({
       <ErrorState
         error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
         onRetry={() => void query.refetch()}
-        busy={query.isFetching || query.fetchStatus === 'paused'}
+        busy={query.isFetching}
+        paused={query.fetchStatus === 'paused'}
       />
     );
   }
+
+  // Skeleton heights are fontScale-scaled token line heights: RN scales a
+  // real Text's line box with Dynamic Type but never a dp style value, so a
+  // raw token height matches the settled text only at 1x (the same rule as
+  // `useScaledLineHeight` in ui/States and `scaledLineHeight` in ui/Display).
+  const scaledLineHeight = (lineHeight: number) =>
+    lineHeight * (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1);
 
   if (query.isPending) {
     // Mirrors the settled geometry box for box, at real line-box heights, so
@@ -818,11 +919,11 @@ function RollupSection({
           <SectionHeader title="Last 30 completed days" />
           <SkeletonPulse>
             <Surface level="base" padding={theme.spacing.lg}>
-              <Skeleton width={56} height={theme.type.overline.lineHeight} />
-              <Skeleton width="38%" height={theme.type.display.lineHeight} />
+              <Skeleton width={56} height={scaledLineHeight(theme.type.overline.lineHeight)} />
+              <Skeleton width="38%" height={scaledLineHeight(theme.type.display.lineHeight)} />
               <Skeleton
                 width="52%"
-                height={theme.type.caption.lineHeight}
+                height={scaledLineHeight(theme.type.caption.lineHeight)}
                 style={{ marginTop: theme.spacing.xxs }}
               />
               <View
@@ -841,24 +942,27 @@ function RollupSection({
                       paddingBottom: i < 2 ? theme.spacing.lg : 0,
                     }}
                   >
-                    <Skeleton width={56} height={theme.type.overline.lineHeight} />
+                    <Skeleton
+                      width={56}
+                      height={scaledLineHeight(theme.type.overline.lineHeight)}
+                    />
                     <Skeleton
                       width={84}
-                      height={theme.type.title2.lineHeight}
+                      height={scaledLineHeight(theme.type.title2.lineHeight)}
                       style={{ marginTop: 6 }}
                     />
                     <Skeleton
                       width="72%"
-                      height={theme.type.caption.lineHeight}
+                      height={scaledLineHeight(theme.type.caption.lineHeight)}
                       style={{ marginTop: theme.spacing.xxs }}
                     />
                   </View>
                 ))}
               </View>
               <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.xxs }}>
-                <Skeleton width="100%" height={theme.type.micro.lineHeight} />
-                <Skeleton width="86%" height={theme.type.micro.lineHeight} />
-                <Skeleton width="58%" height={theme.type.micro.lineHeight} />
+                <Skeleton width="100%" height={scaledLineHeight(theme.type.micro.lineHeight)} />
+                <Skeleton width="86%" height={scaledLineHeight(theme.type.micro.lineHeight)} />
+                <Skeleton width="58%" height={scaledLineHeight(theme.type.micro.lineHeight)} />
               </View>
             </Surface>
           </SkeletonPulse>
@@ -880,14 +984,14 @@ function RollupSection({
                   }}
                 >
                   <View style={{ flex: 1 }}>
-                    <Skeleton width="36%" height={theme.type.body.lineHeight} />
+                    <Skeleton width="36%" height={scaledLineHeight(theme.type.body.lineHeight)} />
                     <Skeleton
                       width="48%"
-                      height={theme.type.caption.lineHeight}
+                      height={scaledLineHeight(theme.type.caption.lineHeight)}
                       style={{ marginTop: theme.spacing.xxs }}
                     />
                   </View>
-                  <Skeleton width={56} height={theme.type.body.lineHeight} />
+                  <Skeleton width={56} height={scaledLineHeight(theme.type.body.lineHeight)} />
                 </View>
               ))}
             </RowGroup>
@@ -902,7 +1006,8 @@ function RollupSection({
       <ErrorState
         error={toApiError(query.error)}
         onRetry={() => void query.refetch()}
-        busy={query.isFetching || query.fetchStatus === 'paused'}
+        busy={query.isFetching}
+        paused={query.fetchStatus === 'paused'}
       />
     );
   }
@@ -911,7 +1016,7 @@ function RollupSection({
   // that somehow reaches here has measured nothing.
   if (summary.isEmpty && query.data !== undefined) {
     return (
-      <View>
+      <View style={{ gap: theme.spacing.md }}>
         <FreshnessNote timestamp={query.dataUpdatedAt || null} suffix="" />
         {query.isError ? (
           <PartialNotice
@@ -989,7 +1094,7 @@ function RollupSection({
           // slot and the zero spend is stated in words, mirroring
           // Overview/Usage.
           <View testID="activity-spend-stat" style={{ width: '100%' }}>
-            {summary.promptTokens + summary.completionTokens > 0 ? (
+            {summary.hasTokens && summary.promptTokens + summary.completionTokens > 0 ? (
               <>
                 <Text variant="overline" tone="tertiary">
                   Tokens
@@ -1021,10 +1126,12 @@ function RollupSection({
               {`${formatInteger(summary.requests)} ${summary.requests === 1 ? 'request' : 'requests'} · ${formatMoney(0)} spend`}
             </Text>
           </View>
-        ) : summary.requests > 0 && summary.totalCost === 0 && anyUsageUnreported ? (
+        ) : summary.totalCost === 0 && anyUsageUnreported ? (
           // Credit spend was folded from unreported (`null`) usage: a
           // measured "$0.00" would be fabricated, so the hero says the
           // figure was not reported (MoneyDisplay renders null as a dash).
+          // Not gated on requests: a window can fold requests to 0 while
+          // tokens keep it non-empty, and must not fall through to $0.00.
           <View testID="activity-spend-stat" style={{ width: '100%' }}>
             <Text variant="overline" tone="tertiary">
               Spend
@@ -1067,11 +1174,17 @@ function RollupSection({
           <StatGridItem
             style={cellStyleTopRight}
             label="Tokens"
-            value={formatTokens(summary.promptTokens + summary.completionTokens)}
+            value={
+              summary.hasTokens
+                ? formatTokens(summary.promptTokens + summary.completionTokens)
+                : '—'
+            }
             detail={
-              summary.hasReasoning
-                ? `${formatTokens(summary.reasoningTokens)} reasoning token${summary.reasoningTokens === 1 ? '' : 's'}`
-                : 'Reasoning not reported'
+              summary.hasTokens
+                ? summary.hasReasoning
+                  ? `${formatTokens(summary.reasoningTokens)} reasoning token${summary.reasoningTokens === 1 ? '' : 's'}`
+                  : 'Reasoning not reported'
+                : 'Token counts not reported'
             }
           />
           <StatGridItem
@@ -1079,16 +1192,20 @@ function RollupSection({
             label="Active days"
             value={`${summary.activeDays}/30`}
             detail="Days with at least one request"
+            reserveLabelLines
           />
           <StatGridItem
             style={{ width: '50%' as const }}
             label="Cost per request"
+            reserveLabelLines
             value={formatMoney(anyUsageUnreported ? null : summary.costPerRequest)}
             detail={
               anyUsageUnreported
                 ? 'Spend not reported'
                 : summary.tokensPerRequest === null
-                  ? 'No requests to average over'
+                  ? summary.requests === 0
+                    ? 'No requests to average over'
+                    : 'Token counts not reported'
                   : `with ${formatTokens(summary.tokensPerRequest)} token${summary.tokensPerRequest === 1 ? '' : 's'}`
             }
           />
@@ -1301,15 +1418,18 @@ function StatGridItem({
   value,
   detail,
   style,
+  reserveLabelLines = false,
 }: {
   label: string;
   value: string;
   detail: string;
   style?: React.ComponentProps<typeof View>['style'];
+  /** Forwarded to `Stat`: bottom-row tiles share one value baseline. */
+  reserveLabelLines?: boolean;
 }) {
   return (
     <View style={style}>
-      <Stat label={label} value={value} detail={detail} />
+      <Stat label={label} value={value} detail={detail} reserveLabelLines={reserveLabelLines} />
     </View>
   );
 }

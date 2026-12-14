@@ -32,7 +32,13 @@ export default function Root({ children }: PropsWithChildren) {
             these metas' `media` and rewrites them (plus the document
             background) to the resolved theme once the stored in-app
             preference lands, so a forced Always Light/Dark is not stuck
-            behind opposite-scheme browser chrome for the whole session. */}
+            behind opposite-scheme browser chrome for the whole session.
+            The `color-scheme` meta below is likewise only the
+            pre-hydration value (`light dark`): ThemeProvider rewrites it
+            to the resolved scheme name (and sets
+            `document.documentElement.style.colorScheme`) in the same
+            effect, so scrollbars/form widgets follow the in-app theme
+            rather than staying keyed to the OS scheme. */}
         <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FCFCFE" />
         <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#03080A" />
         <meta name="color-scheme" content="light dark" />

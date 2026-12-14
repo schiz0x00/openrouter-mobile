@@ -190,6 +190,29 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
     expect(contrast(theme.colors.skeleton, theme.colors.surface)).toBeGreaterThanOrEqual(1.2);
   });
 
+  it('keeps the sunken pressed fill visible on surfaceSunken (>= 1.2:1)', () => {
+    // A ListRow pressed inside a sunken well filled with `surfacePressed`,
+    // which measures only ~1.04:1 (light) / ~1.19:1 (dark) against
+    // `surfaceSunken` — the press read as no press at all. The sunken
+    // token steps one step further from that ground (#D9D9DE light,
+    // #161F23 dark, pinned literally so a palette tweak argues with the
+    // measured ratios below rather than drifting silently). It is a
+    // transient press ground, not a resting `SURFACES` ground: primary
+    // and secondary ink on it still clear 4.5:1 in both themes.
+    expect(theme.colors.surfacePressedSunken).toBe(theme.name === 'light' ? '#D9D9DE' : '#161F23');
+    const sunkenPressed = contrast(theme.colors.surfacePressedSunken, theme.colors.surfaceSunken);
+    expect(sunkenPressed).toBeGreaterThanOrEqual(1.2);
+    expect(sunkenPressed).toBeGreaterThan(
+      contrast(theme.colors.surfacePressed, theme.colors.surfaceSunken)
+    );
+    expect(contrast(theme.colors.text, theme.colors.surfacePressedSunken)).toBeGreaterThanOrEqual(
+      4.5
+    );
+    expect(
+      contrast(theme.colors.textSecondary, theme.colors.surfacePressedSunken)
+    ).toBeGreaterThanOrEqual(4.5);
+  });
+
   it('names the tab colours for the tab bar', () => {
     expect(theme.colors.tabIconInactive).toBe(theme.colors.textSecondary);
     // The indicator is a step further from the bar ground than the subtle

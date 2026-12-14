@@ -1,7 +1,10 @@
 /**
  * GroupedList contracts (W1-5):
  *   - RowGroup is one surface+border+radius container; dividers sit strictly
- *     between children — never after the last.
+ *     between children — never after the last. Its outline defaults to the
+ *     plain `border` token; `borderTone="borderStrong"` selects the strong
+ *     token for sheet-contained groups (on the Sheet's elevated ground the
+ *     plain border is ~1.03:1 in dark — effectively no outline).
  *   - RowDivider is a theme.hairline separator in the separator token, inset
  *     to the text column (lg comfortable / md compact).
  *   - Compact density context tightens descendant ListRows (see Controls).
@@ -32,6 +35,7 @@ function innerChildren(outer: { children: unknown[] }): unknown[] {
 const eitherSeparator = [themes.light.colors.separator, themes.dark.colors.separator];
 const eitherSurface = [themes.light.colors.surface, themes.dark.colors.surface];
 const eitherBorder = [themes.light.colors.border, themes.dark.colors.border];
+const eitherBorderStrong = [themes.light.colors.borderStrong, themes.dark.colors.borderStrong];
 
 describe('RowGroup', () => {
   it('wraps rows in a surface/border/radius container', async () => {
@@ -51,6 +55,30 @@ describe('RowGroup', () => {
     expect(style.borderWidth).toBe(themes.light.hairline);
     expect(style.borderRadius).toBe(themes.light.radius.md);
     expect(style.overflow).toBe('hidden');
+  });
+
+  it('defaults to the plain border token — the global default is unchanged', async () => {
+    await renderInTheme(
+      <RowGroup testID="group">
+        <RNText>One</RNText>
+      </RowGroup>
+    );
+    const style = flatten(screen.getByTestId('group').children[0] as never);
+    expect(eitherBorder).toContain(style.borderColor);
+    // The strong token is a different value under either scheme, so this
+    // also proves the default did not silently become the strong outline.
+    expect(eitherBorderStrong).not.toContain(style.borderColor);
+  });
+
+  it('borderTone="borderStrong" outlines the group in the strong token (sheet-contained groups)', async () => {
+    await renderInTheme(
+      <RowGroup testID="group" borderTone="borderStrong">
+        <RNText>One</RNText>
+      </RowGroup>
+    );
+    const style = flatten(screen.getByTestId('group').children[0] as never);
+    expect(eitherBorderStrong).toContain(style.borderColor);
+    expect(eitherBorder).not.toContain(style.borderColor);
   });
 
   it('carries card elevation and the caller style on the outer wrapper, unclipped', async () => {
@@ -185,5 +213,33 @@ describe('RowDivider', () => {
     expect(flatten(screen.getByTestId('rule', { includeHiddenElements: true })).marginStart).toBe(
       themes.light.spacing.xl
     );
+  });
+
+  it('is memoized, so RowGroup re-renders with no props do not re-execute every divider', async () => {
+    // `RowGroup` mints a fresh `<RowDivider/>` per row pair inside `.map`
+    // (the compiler cannot cache elements there) and passes no props, so
+    // the memo's shallow compare is what stops every parent re-render —
+    // poll flips, whole-screen Settings updates — from re-running each
+    // divider's theme/density hooks on a low-end JS thread.
+    expect((RowDivider as unknown as { $$typeof?: symbol }).$$typeof).toBe(
+      Symbol.for('react.memo')
+    );
+  });
+
+  it('still follows density context through the memo (context bypasses the bailout)', async () => {
+    const group = (density: 'comfortable' | 'compact') => (
+      <ThemeProvider>
+        <RowGroup density={density} testID="group">
+          <RNText>One</RNText>
+          <RNText>Two</RNText>
+        </RowGroup>
+      </ThemeProvider>
+    );
+    const { rerender } = await render(group('compact'));
+    const dividerStyle = () => flatten(innerChildren(screen.getByTestId('group'))[1] as never);
+    expect(dividerStyle().marginStart).toBe(themes.light.spacing.md);
+
+    await rerender(group('comfortable'));
+    expect(dividerStyle().marginStart).toBe(themes.light.spacing.lg);
   });
 });

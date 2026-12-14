@@ -47,7 +47,7 @@ An audit of `src/` establishes:
 - **No** profanity, crude humour, or user-visible free text other than what the user themselves
   types into their own key field.
 - The single most adult-adjacent thing in the app is that it handles an **API credential** that
-  can create and delete keys on a real account. That is not a content-rating concern — it is a
+  can create, edit and delete keys on a real account. That is not a content-rating concern — it is a
   target-audience concern, handled in section 3.
 
 Google's own warning applies: *"Misrepresentation of your app's content may result in its removal
@@ -147,7 +147,7 @@ Rationale, and it is a real one rather than a hedge:
 1. The app's core function is showing a user's OpenRouter **balance, spend, per-model analytics and
    API key inventory**. That is a personal financial and administrative view of a real account.
 2. The app requires the user to supply a live bearer credential with account-admin potential — a
-   Management key can create and delete every key on the account. The app says so on the Connect
+   Management key can create, edit and delete every key on the account. The app says so on the Connect
    screen before accepting one.
 3. The audience is developers with a paid OpenRouter account, i.e. adults.
 4. `18 and over` as the only group enables Play's **Restrict Minor Access** feature, which blocks

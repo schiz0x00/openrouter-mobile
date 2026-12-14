@@ -4,8 +4,10 @@
  * The right form for "top N by X": the category label is longer than any sane
  * x-axis, so putting it beside the bar and letting the bar encode only the
  * *magnitude* reads faster than a vertical chart with rotated labels. Bars are
- * sorted descending and normalised to the largest item, not to the total, so
- * the top bar is always full width and the comparison is between items.
+ * sorted descending and normalised to the largest magnitude, not to the
+ * total, so the largest-|value| bar is always full width and the comparison
+ * is between items (a negative refund/credit row fills its magnitude in
+ * tertiary ink against the same scale).
  *
  * Labels sit outside the bar and values are direct-labelled at the end, so no
  * legend and no axis are needed at all.
@@ -19,14 +21,15 @@
  *     ungrouped stream of fragments with nothing saying what is being compared.
  */
 
-import React, { memo, useCallback, useMemo, useRef, type ReactNode } from 'react';
-import { I18nManager, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
+import React, { memo, useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
+import { I18nManager, Pressable, StyleSheet, View } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
   withDelay,
   withTiming,
 } from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
 
 import type { RankedItem } from '../../lib/analytics/series';
 import { easeOut } from '../../theme/motion';
@@ -34,6 +37,7 @@ import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { useTabFocused } from '../../hooks/useTabWarm';
 import { Text } from '../ui/Text';
 import { RowChevron } from '../ui/Icon';
+import { useChartFontScale } from './useChartFontScale';
 
 const AnimatedView = Animated.createAnimatedComponent(View);
 
@@ -76,6 +80,15 @@ export interface RankedBarsProps {
    *
    * A caller using `buildRanked({ limit, collapseRest: true })` must therefore
    * pass `limit + 1`, so the trailing `__other__` row survives.
+   *
+   * Sanitised with the same semantics as `buildRanked`'s limit
+   * (`sanitizeLimit` in `lib/analytics/series`): `undefined` means the
+   * default of 8, `NaN`/`+Infinity` mean unbounded, negatives behave as
+   * `0`, and fractions truncate toward zero — see
+   * {@link effectiveRankedMaxRows}. Raw `Array.slice` semantics are never
+   * exposed: `slice(0, -1)` would silently drop the tail row instead of
+   * showing none, and `slice(0, NaN)` would empty the list while items
+   * exist.
    */
   maxRows?: number;
   /**
@@ -92,14 +105,6 @@ export interface RankedBarsProps {
   accessibilityLabel?: string;
   /** Hint announced on pressable rows. */
   accessibilityHint?: string;
-  /**
-   * Compat shim, deliberately **ignored**: categorical colour by rank is the
-   * failure §6.4 forbids ("colour follows the entity, not its rank"), and
-   * every bar in a ranked list encodes the same measure. Accepted so
-   * existing callsites that pass `colors={theme.series}` keep compiling
-   * until they are migrated; removal is deferred.
-   */
-  colors?: readonly string[];
   /**
    * A single colour for every bar. Falls back to series slot 1.
    *
@@ -134,6 +139,23 @@ const OTHER_KEY = '__other__';
 const PERCENT_SEGMENT = /^-?<?[\d][\d,]*(\.\d+)?%$/;
 
 /**
+ * The row cap after sanitising `maxRows`, mirroring `sanitizeLimit` in
+ * `lib/analytics/series` with this component's default basis: `undefined`
+ * means the default of 8, `NaN` and `+Infinity` mean unbounded, negatives
+ * (including `-Infinity`) behave as `0`, and fractions truncate toward
+ * zero. The result is what `items.slice(0, …)` receives, so no caller
+ * value can slice backwards (dropping the tail row) or empty the list
+ * while items exist.
+ */
+export function effectiveRankedMaxRows(maxRows: number | undefined): number {
+  if (maxRows === undefined) return 8;
+  if (Number.isNaN(maxRows) || maxRows === Number.POSITIVE_INFINITY) {
+    return Number.POSITIVE_INFINITY;
+  }
+  return Math.max(0, Math.trunc(maxRows));
+}
+
+/**
  * The detail a row may show, with the share suppressed when the item has
  * none. `hasShare === false` (zero grand total) means `share` is the compat
  * shim `0` meaning "undefined", never a measured 0% — so a bare `0%` detail
@@ -163,7 +185,8 @@ function rankedItemEqual(a: RankedItem, b: RankedItem): boolean {
     Object.is(a.share, b.share) &&
     Object.is(a.hasShare, b.hasShare) &&
     Object.is(a.requestCount, b.requestCount) &&
-    Object.is(a.tokens, b.tokens)
+    Object.is(a.tokens, b.tokens) &&
+    Object.is(a.hasTokens, b.hasTokens)
   );
 }
 
@@ -178,8 +201,7 @@ function rankedItemEqual(a: RankedItem, b: RankedItem): boolean {
  * lets an unchanged poll (or a re-render for an unrelated sibling) bail out
  * of the whole list. Context reads inside the component (theme, reduced
  * motion, tab focus) are unaffected: a changed subscription still re-renders
- * a memoised component. `colors` is deliberately absent — it is accepted
- * and ignored (see the prop doc), so it must not force renders either.
+ * a memoised component.
  */
 function rankedBarsPropsEqual(prev: RankedBarsProps, next: RankedBarsProps): boolean {
   if (prev.items !== next.items) {
@@ -196,7 +218,10 @@ function rankedBarsPropsEqual(prev: RankedBarsProps, next: RankedBarsProps): boo
     prev.onPressItem === next.onPressItem &&
     prev.isItemPressable === next.isItemPressable &&
     prev.leading === next.leading &&
-    (prev.maxRows ?? 8) === (next.maxRows ?? 8) &&
+    // Sanitised comparison: equivalent raw caps (`undefined`/`8`, `NaN`/
+    // `+Infinity`, `-1`/`0`, `2.9`/`2`) render identically, so they must
+    // not bust the memo chasing a difference nobody can see.
+    effectiveRankedMaxRows(prev.maxRows) === effectiveRankedMaxRows(next.maxRows) &&
     prev.accessibilityLabel === next.accessibilityLabel &&
     prev.accessibilityHint === next.accessibilityHint &&
     prev.color === next.color
@@ -210,34 +235,49 @@ export const RankedBars = memo(function RankedBars({
   onPressItem,
   isItemPressable,
   leading,
-  maxRows = 8,
+  maxRows,
   accessibilityLabel,
   accessibilityHint,
-  // `colors` is intentionally not destructured: accepted for compat and
-  // ignored (see the prop comment). Destructuring it only to drop it would
-  // leave a dead binding behind.
   color,
 }: RankedBarsProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const focused = useTabFocused();
-  // The entrance gate reaches rows through one stable ref object, written
-  // during render (the `VendorLogo`/`ToggleRow` precedent) so a row effect
-  // reading it in the same commit sees the current value. Passing the gate
-  // as a boolean prop instead put it in `rankedBarPropsEqual`: every tab
-  // switch flipped `animate` on every row, busting each row's memo and
-  // re-executing row bodies (leading logos included) to change nothing
-  // visual once entrances have settled. The ref identity never changes, so
-  // a focus flip re-renders only this cheap parent shell and the memoised
-  // rows bail out; a row reads the gate only when its effect next runs (a
-  // ratio change), which is the only moment it can matter.
-  const animateRef = useRef(!reduceMotion && focused);
-  animateRef.current = !reduceMotion && focused;
+  // The one font-scale subscription for the whole list (see
+  // `useChartFontScale`): a Dynamic Type change re-renders this cheap
+  // parent shell and passes the new clamped primitive to the rows, whose
+  // memo equality keys on it; a width-only dimension change never reaches
+  // here at all.
+  const fontScale = useChartFontScale();
+  // The entrance gate reaches rows as a boolean prop that
+  // `rankedBarPropsEqual` deliberately ignores: every tab switch flips
+  // it, and comparing it would bust each row's memo and re-execute row
+  // bodies (leading logos included) to change nothing visual once
+  // entrances have settled. Excluded from the equality, a focus flip
+  // re-renders only this cheap parent shell and the memoised rows bail
+  // out; a row reads the gate only when it next renders for a real
+  // reason (a ratio change) — in its mount seed and in the effect that
+  // runs for that change — which is the only moment it can matter. (An
+  // earlier form passed the gate through a ref written during render;
+  // the prop-plus-ignored-equality form carries identical semantics
+  // without ref access during render.)
+  const animate = !reduceMotion && focused;
 
-  const rows = useMemo(() => items.slice(0, maxRows), [items, maxRows]);
-  const max = useMemo(
+  const rowCap = effectiveRankedMaxRows(maxRows);
+  const rows = useMemo(() => items.slice(0, rowCap), [items, rowCap]);
+  // Normalisation scale is the largest *magnitude*, not the largest
+  // value: a negative (refund/credit-adjustment) row encodes |value|
+  // against the same scale as every positive row, so an all-negative
+  // window keeps its tracks and relative magnitudes instead of
+  // collapsing to trackless rows, and a -$50 row can never draw
+  // pixel-identical to a true $0.
+  const scale = useMemo(
     () =>
-      rows.reduce((m, item) => (Number.isFinite(item.value) && item.value > m ? item.value : m), 0),
+      rows.reduce((m, item) => {
+        if (!Number.isFinite(item.value)) return m;
+        const magnitude = Math.abs(item.value);
+        return magnitude > m ? magnitude : m;
+      }, 0),
     [rows]
   );
 
@@ -287,18 +327,16 @@ export const RankedBars = memo(function RankedBars({
   }, [accessibilityLabel, rows, details, formatValue, onPressItem]);
 
   /**
-   * One colour for the whole list, not one per row.
-   *
-   * This used to walk `colors[index % colors.length]` by default, so a ranked
-   * list came out striped. §6.4 forbids it: categorical hues mean "this is a
-   * different entity", and a rank is not an entity — every row *is* the same
-   * measure, and giving the top bar a different hue from the second bar claims
-   * a categorical identity the data does not have. It is also unstable: the
-   * colours re-flow on every re-sort, so "orange is Anthropic" for thirty
-   * seconds and "orange is Meta" the moment the user changes the range. A
-   * single-series ranking is slot 1 for every row. The folded `__other__`
-   * tail — and the `'unknown'` sentinel for missing data — is muted to the
-   * tertiary ink, since neither is an entity.
+   * One colour for the whole list, not one per row. §6.4 forbids categorical
+   * hues by rank: hues mean "this is a different entity", and a rank is not
+   * an entity — every row *is* the same measure, and giving the top bar a
+   * different hue from the second bar claims a categorical identity the
+   * data does not have. Per-rank hues would also be unstable: they re-flow
+   * on every re-sort, so "orange is Anthropic" for thirty seconds and
+   * "orange is Meta" the moment the user changes the range. A single-series
+   * ranking is slot 1 for every row. The folded `__other__` tail — and the
+   * `'unknown'` sentinel for missing data — is muted to the tertiary ink,
+   * since neither is an entity.
    */
   const seriesColor = color ?? theme.series[0] ?? theme.colors.accent;
   const pressablePredicate =
@@ -326,7 +364,8 @@ export const RankedBars = memo(function RankedBars({
           <RankedBar
             key={item.key}
             item={item}
-            max={max}
+            scale={scale}
+            fontScale={fontScale}
             index={index}
             color={isOther ? theme.colors.textTertiary : seriesColor}
             formatValue={formatValue}
@@ -335,11 +374,11 @@ export const RankedBars = memo(function RankedBars({
             reserveLeading={hasLeading}
             reserveChevron={onPressItem !== undefined}
             reserveDetail={reserveDetail}
+            animate={animate}
             interactive={onPressItem !== undefined}
             accessibilityHint={accessibilityHint}
             pressable={onPressItem !== undefined && pressablePredicate(item)}
             onPressItem={handlePressItem}
-            animateRef={animateRef}
           />
         );
       })}
@@ -362,7 +401,15 @@ export const RankedBars = memo(function RankedBars({
 
 interface RankedBarOwnProps {
   item: RankedItem;
-  max: number;
+  /** Largest finite magnitude across the rendered rows (see `scale` above). */
+  scale: number;
+  /**
+   * The clamped `[1, 2]` Dynamic Type scale, subscribed once by the parent
+   * (`useChartFontScale`) and passed down as a primitive — never read
+   * per-row from `useWindowDimensions`, so a width-only dimension change
+   * cannot re-render rows whose geometry does not depend on width.
+   */
+  fontScale: number;
   index: number;
   color: string;
   formatValue: (value: number) => string;
@@ -378,19 +425,23 @@ interface RankedBarOwnProps {
   reserveLeading?: boolean;
   reserveChevron?: boolean;
   reserveDetail?: boolean;
+  /**
+   * The entrance gate at the parent's *current* render
+   * (`!reduceMotion && focused`). Deliberately excluded from the memo
+   * equality: a focus flip alone must not re-render rows. But it is
+   * read on any render the row does take (a ratio change): while the
+   * gate is closed no animation runs for the new target, so the fill
+   * is settled by definition and renders static immediately instead of
+   * mounting an `Animated.View` nobody will ever animate; while it is
+   * open the row's effect animates and its completion callback settles
+   * the fill. The mount-time shared-value seed is the one other read.
+   */
+  animate: boolean;
   interactive?: boolean;
   accessibilityHint?: string;
   pressable: boolean;
   /** The parent's single stable, press-locked handler — no per-row closure. */
   onPressItem?: (item: RankedItem) => void;
-  /**
-   * The parent's stable entrance-gate ref (`!reduceMotion && focused`),
-   * read inside the row effect — never compared in the memo equality and
-   * never a render input, so a focus flip cannot bust the row memo. The
-   * single exception is the mount-time shared-value seed, which reads it
-   * once, before the row's first commit exists.
-   */
-  animateRef: { readonly current: boolean };
 }
 
 /**
@@ -399,20 +450,21 @@ interface RankedBarOwnProps {
  * rows compare field-by-field and the leading slot by its renderer's
  * identity. A `true` here means the visible row — label, value, detail,
  * bar ratio inputs, leading logo — is identical, so skipping the render
- * cannot stale anything. Font scale is deliberately absent: the leaf's
- * `useWindowDimensions` subscription re-renders it on a Dynamic Type
- * change past this equality, which is exactly how the value column
- * refreshes mid-session.
+ * cannot stale anything. Font scale is a compared primitive: the parent's
+ * single shared-store subscription re-renders the list shell on a Dynamic
+ * Type change (and only then — width-only changes notify nobody), and the
+ * new value reaches the row through this equality, which is exactly how
+ * the value column and the label reserve refresh mid-session.
  */
 function rankedBarPropsEqual(prev: RankedBarOwnProps, next: RankedBarOwnProps): boolean {
-  // `animateRef` is deliberately absent: it is one stable object for the
-  // list's whole life, so comparing it could only ever say "equal" — and
-  // the boolean gate it replaced flipped on every tab switch, which is
-  // exactly what busting announced. An equality that cannot vary is not
-  // an equality.
+  // `animate` is deliberately absent: the entrance gate flips on every
+  // tab switch, and comparing it would bust every row's memo to change
+  // nothing visual once entrances have settled. A row reads the gate
+  // only on renders it takes for other reasons (see the prop doc).
   return (
     rankedItemEqual(prev.item, next.item) &&
-    Object.is(prev.max, next.max) &&
+    Object.is(prev.scale, next.scale) &&
+    Object.is(prev.fontScale, next.fontScale) &&
     prev.index === next.index &&
     prev.color === next.color &&
     prev.formatValue === next.formatValue &&
@@ -430,7 +482,8 @@ function rankedBarPropsEqual(prev: RankedBarOwnProps, next: RankedBarOwnProps): 
 
 const RankedBar = memo(function RankedBar({
   item,
-  max,
+  scale,
+  fontScale,
   index,
   color,
   formatValue,
@@ -439,25 +492,46 @@ const RankedBar = memo(function RankedBar({
   reserveLeading,
   reserveChevron,
   reserveDetail,
+  animate,
   interactive,
   accessibilityHint,
   pressable,
   onPressItem,
-  animateRef,
 }: RankedBarOwnProps) {
   const theme = useTheme();
   const isOther = item.key === OTHER_KEY || item.key === 'unknown';
-  // A zero max means every item is zero. There is no magnitude to encode, so
+  // A zero scale means every item is zero. There is no magnitude to encode, so
   // the row collapses to a compact label/value line with **no track at all** —
   // the old full-width empty pill read as a 100% bar encoding nothing, twelve
   // times over (visual#2/#18/#35). The detail (tokens/requests) is the
   // surviving signal and stays.
-  const showTrack = max > 0;
-  const ratio =
-    showTrack && Number.isFinite(item.value) && Number.isFinite(max) && max > 0
-      ? Math.max(0, Math.min(1, item.value / max))
+  const showTrack = scale > 0;
+  // Magnitude ratio against the largest |value| in the list: a negative
+  // (refund/credit-adjustment) row fills |value|/scale of its track in
+  // the tertiary ink below — never clamped to the empty track a true
+  // zero draws — and an all-negative window keeps every track.
+  const magnitudeRatio =
+    showTrack && Number.isFinite(item.value) && Number.isFinite(scale)
+      ? Math.min(1, Math.abs(item.value) / scale)
       : 0;
-  const progress = useSharedValue(animateRef.current ? 0 : ratio);
+  const fillColor =
+    Number.isFinite(item.value) && item.value < 0 ? theme.colors.textTertiary : color;
+  const progress = useSharedValue(animate ? 0 : magnitudeRatio);
+  // Settled = the entrance/ratio animation has finished for this exact
+  // target (`settledRatio`, set only from the animation completion
+  // callback below), or no animation is running at all (`!animate`:
+  // Reduce Motion / blurred tab — the effect then snaps straight to the
+  // ratio). A settled row renders a plain `View` fill with the static
+  // scaleX and keeps no `Animated.View` mounted for its whole life —
+  // every row sits in an always-mounted tab, so the animated fill's
+  // native node and full-width GPU layer would otherwise be retained
+  // ~9 rows per list for an animation that can only ever run again if
+  // the ratio changes (a new target ≠ `settledRatio` reopens the
+  // animated fill). The shared value and hooks stay in the row: both
+  // fills are `View`s, only the style/animation differs, and hook order
+  // is preserved across the swap.
+  const [settledRatio, setSettledRatio] = useState<number | null>(null);
+  const fillSettled = !animate || settledRatio === magnitudeRatio;
   // The index stagger is a first-mount entrance only: replaying it on every
   // ratio change (range/metric switch) made in-memory switches wipe in for
   // half a second precisely while the user was comparing shapes
@@ -465,13 +539,16 @@ const RankedBar = memo(function RankedBar({
   const hasAnimatedRef = useRef(false);
 
   React.useEffect(() => {
-    const animate = animateRef.current;
     if (!animate) {
-      progress.value = ratio;
+      // No animation will ever run for this target, and the derived
+      // `fillSettled` already reads true on this render (`!animate`):
+      // the row renders the plain static fill, not a permanent
+      // `Animated.View` parked at its final value.
+      progress.value = magnitudeRatio;
       hasAnimatedRef.current = true;
       return;
     }
-    if (progress.value === ratio) {
+    if (progress.value === magnitudeRatio) {
       // The bar already sits at its ratio — but a delayed entrance armed at
       // mount may still be pending behind `progress.value` (it reads the
       // pre-delay value, which is exactly why this branch was taken).
@@ -479,20 +556,37 @@ const RankedBar = memo(function RankedBar({
       // returning without it let the stale mount-ratio timing fire anyway,
       // painting the old magnitude beside the new label until the next
       // ratio change.
-      progress.value = ratio;
+      progress.value = magnitudeRatio;
       hasAnimatedRef.current = true;
+      // The pending animation this assignment just cancelled was the
+      // only thing that could have settled this target, and none will
+      // run now — settle it (scheduled, like the completion callback,
+      // so no state write lands synchronously in the effect).
+      scheduleOnRN(setSettledRatio, magnitudeRatio);
       return;
     }
+    // Completion settles the row into its static plain-`View` fill (see
+    // `settledRatio` above). A cancelled/superseded timing reports
+    // `finished: false` and must not settle the *new* target behind its
+    // back, so the flag flips only on a genuine finish, scheduled back
+    // onto the JS thread like the Donut/TimeSeries entrances.
+    const onAnimationFinished = (finished?: boolean) => {
+      if (finished) scheduleOnRN(setSettledRatio, magnitudeRatio);
+    };
     if (!hasAnimatedRef.current) {
       hasAnimatedRef.current = true;
       progress.value = withDelay(
         index * 45,
-        withTiming(ratio, { duration: 420, easing: easeOut(theme) })
+        withTiming(magnitudeRatio, { duration: 420, easing: easeOut(theme) }, onAnimationFinished)
       );
       return;
     }
-    progress.value = withTiming(ratio, { duration: 420, easing: easeOut(theme) });
-  }, [ratio, index, animateRef, progress, theme]);
+    progress.value = withTiming(
+      magnitudeRatio,
+      { duration: 420, easing: easeOut(theme) },
+      onAnimationFinished
+    );
+  }, [magnitudeRatio, index, animate, progress, theme]);
 
   const fillStyle = useAnimatedStyle(() => ({
     transform: [{ scaleX: progress.value }],
@@ -505,13 +599,19 @@ const RankedBar = memo(function RankedBar({
   // as `anthropic/claude-…` shows its author and its tail at any Dynamic
   // Type size instead of being permanently ellipsised into the single line
   // a 360dp row and the scaled value column left it. Short labels still
-  // occupy one line — `numberOfLines` is a cap, not a height. The scale is
-  // read through `useWindowDimensions`, not a one-shot `PixelRatio` read:
-  // the hook subscription inside this memoised leaf forces its own
-  // re-render on a Dynamic Type change, past `rankedBarPropsEqual`.
-  const { fontScale: fontScaleRaw } = useWindowDimensions();
-  const fontScale = Number.isFinite(fontScaleRaw) ? Math.min(2, Math.max(1, fontScaleRaw)) : 1;
+  // occupy one line — `numberOfLines` is a cap, not a height — but the
+  // two-line height is *reserved* on every row (see `labelMinHeight`
+  // below), so a row whose label wraps cannot push its bar track below
+  // the shared rhythm grid the other rows sit on. `fontScale` is the
+  // parent's single shared-store read (`useChartFontScale`), already
+  // clamped to `[1, 2]`; no per-row dimension subscription lives here.
   const valueColumnWidth = VALUE_COLUMN_WIDTH * Math.min(1.3, fontScale);
+  // Two caption lines at the label's effective (1.3-capped, matching its
+  // `maxFontSizeMultiplier` below) scale — reserving at the uncapped
+  // scale would over-reserve past the glyph cap, reserving one line
+  // staggers tracks by label length (a wrapped `meta-llama/…` slug sat
+  // its track a full line below an unwrapped `openai/gpt-5`).
+  const labelMinHeight = Math.round(2 * theme.type.caption.lineHeight * Math.min(1.3, fontScale));
   const leadingNode = renderLeading?.(item);
 
   const content = (
@@ -527,7 +627,8 @@ const RankedBar = memo(function RankedBar({
           tone={isOther ? 'tertiary' : 'secondary'}
           numberOfLines={2}
           ellipsizeMode="middle"
-          style={styles.label}
+          maxFontSizeMultiplier={1.3}
+          style={[styles.label, { minHeight: labelMinHeight }]}
         >
           {item.label}
         </Text>
@@ -591,18 +692,34 @@ const RankedBar = memo(function RankedBar({
             { backgroundColor: theme.colors.track, borderRadius: BAR_HEIGHT / 2 },
           ]}
         >
-          {ratio > 0 ? (
-            <AnimatedView
-              style={[
-                styles.fill,
-                {
-                  backgroundColor: color,
-                  borderRadius: BAR_HEIGHT / 2,
-                  transformOrigin: I18nManager.isRTL ? 'right center' : 'left center',
-                },
-                fillStyle,
-              ]}
-            />
+          {magnitudeRatio > 0 ? (
+            fillSettled ? (
+              // Settled: a plain `View` at the final magnitude — no
+              // animated node or GPU layer retained for the row's life.
+              <View
+                style={[
+                  styles.fill,
+                  {
+                    backgroundColor: fillColor,
+                    borderRadius: BAR_HEIGHT / 2,
+                    transformOrigin: I18nManager.isRTL ? 'right center' : 'left center',
+                    transform: [{ scaleX: magnitudeRatio }],
+                  },
+                ]}
+              />
+            ) : (
+              <AnimatedView
+                style={[
+                  styles.fill,
+                  {
+                    backgroundColor: fillColor,
+                    borderRadius: BAR_HEIGHT / 2,
+                    transformOrigin: I18nManager.isRTL ? 'right center' : 'left center',
+                  },
+                  fillStyle,
+                ]}
+              />
+            )
           ) : null}
         </View>
       ) : null}

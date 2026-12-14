@@ -480,6 +480,29 @@ describe('persistPublicQueryCache + clearPublicQueryCache', () => {
     stop();
   });
 
+  it('clearPersistSuppressed re-enables persistence after a wipe (the reconnect path)', async () => {
+    const { qc, fs } = freshQueryCache();
+    const client = persistClient();
+    const stop = qc.persistPublicQueryCache(client);
+
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
+    await qc.clearPublicQueryCache();
+    fs.writeAsStringAsync.mockClear();
+
+    // A fresh catalog success after the wipe still resurrects nothing...
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt-again' }]);
+    await jest.advanceTimersByTimeAsync(3_000);
+    expect(fs.writeAsStringAsync).not.toHaveBeenCalled();
+
+    // ...until an explicit reconnect clears the suppression (the vault's
+    // saveCredential does this), after which the next success persists.
+    qc.clearPersistSuppressed();
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt-reconnected' }]);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledWith(MODELS_URI, expect.any(String));
+    stop();
+  });
+
   it('clear awaits the in-flight write chain before deleting', async () => {
     const { qc, fs } = freshQueryCache();
     const client = persistClient();

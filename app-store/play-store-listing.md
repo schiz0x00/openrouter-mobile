@@ -34,9 +34,10 @@ Three facts put the name at risk:
 None of that is automatically a violation — third-party clients for real services are legitimate
 and common — but it only passes review if the listing is *obviously* an unofficial fan/client tool.
 That is why the copy below leads with "Unofficial" in the first four words of both descriptions and
-disclaims affiliation in the title itself. **Do not remove those disclaimers to make the listing
-more appealing.** If review rejects the name, fall back to the "OpenRouter Companion" variant given
-below.
+disclaims affiliation there. The recommended title itself carries no such disclaimer — neither
+does the "OpenRouter Companion" fallback — so do not rely on the title alone. **Do not remove
+those disclaimers to make the listing more appealing.** If review rejects the name, fall back to
+the "OpenRouter Companion" variant given below.
 
 The real fix is an explicit right to the name. If the publisher is not affiliated with OpenRouter,
 the safest listing name does not contain the brand at all.
@@ -108,28 +109,21 @@ Alternates, all within 80:
 
 ## Full description
 
-Copy this verbatim (verified: 3,690 characters joined with newlines, within
-the 4,000 character limit — 310 spare; re-count after any edit — Google counts
+Copy this verbatim (verified: 3,689 characters joined with newlines, within
+the 4,000 character limit — 311 spare; re-count after any edit — Google counts
 full- and half-width characters alike, and this copy is plain ASCII except the
 seven em dashes in the WHAT YOU GET rows, which count once each, so the count
 is exact):
 
 ```
-An unofficial, open-source Android client for OpenRouter. Not affiliated with,
-endorsed by, or supported by OpenRouter. Your account, your keys, your data.
+An unofficial, open-source Android client for OpenRouter. Not affiliated with, endorsed by, or supported by OpenRouter. Your account, your keys, your data.
 
-Bring your own OpenRouter API key and see your balance, spend and per-model
-analytics on your phone. The app talks directly to OpenRouter's public API -
-no server, no account, no analytics of its own. Nothing about you ever reaches
-the developer.
+Bring your own OpenRouter API key and see your balance, spend and per-model analytics on your phone. The app talks directly to OpenRouter's public API - no server, no account, no analytics of its own. Nothing about you ever reaches the developer.
 
 CONNECT A KEY
-Paste the API key you created at openrouter.ai/settings/keys. It is stored in
-the Android Keystore, encrypted, readable only while unlocked and excluded
-from backup. It is read at request time and never written to logs or a database.
+Paste the API key you created at openrouter.ai/settings/keys. It is stored in the Android Keystore, encrypted, readable only while unlocked and excluded from backup. It is read at request time and never written to logs or a database.
 
-Revoke it any time at openrouter.ai. Settings > Delete all local data erases
-only the app's copy; deleting the app does not revoke a key.
+Revoke it any time at openrouter.ai. Settings > Delete all local data erases only the app's copy; deleting the app does not revoke a key.
 
 TWO CREDENTIAL CLASSES, NOT ONE
 OpenRouter has two kinds of key, and a regular key cannot do everything:
@@ -144,48 +138,31 @@ OpenRouter has two kinds of key, and a regular key cannot do everything:
   - Can create, edit, and delete every key on the account
   - Cannot run completions
 
-The app detects which kind you supplied and unlocks only the screens it
-supports, so no empty dashboard leaves you guessing.
+The app detects which kind you supplied and unlocks only the screens it supports, so no empty dashboard leaves you guessing.
 
 WHAT YOU GET
   Balance and credits — Credit balance and spend, refreshed when you open or pull; for management keys
   Analytics — Credits, spend, token counts and latency, broken down by model, by provider and by key
   Per-model breakdown — Which models you actually use, and what they cost
   30-day activity rollup — Spend, requests and tokens per completed UTC day, grouped by model and provider
-  Request lookup — One request in full: cost, tokens, timings and the provider fallback chain, given its gen- id
+  Request lookup — One request in full: cost, tokens, timings and the provider fallback chain, given its generation id
   Key inventory — The keys on your account, their limits and their spend
   Model catalog — The full model list with pricing, per-provider endpoints and context windows, browsable with no key
 
 WHAT THIS APP CANNOT DO
-  OpenRouter offers no endpoint listing requests, so there is no request log
-  and none is faked. The activity view is a daily aggregate; one request is
-  readable only given its gen- id.
+  OpenRouter offers no endpoint listing requests, so there is no request log and none is faked. The activity view is a daily aggregate; one request is readable only given its generation id.
 
 DESIGNED TO BE HONEST
-A regular key cannot see your balance. Rather than showing zeros the app says
-which key class you connected and why the rest is empty. Any number the API
-does not report is a dash, never a zero, and a capped analytics query says so
-instead of understating spend. Settings is plain about its limits: it raises
-the bar against casual extraction, but anyone with your unlocked device can
-still read the Keystore. Set a spend cap and expiry with a Management key in
-the app, or at openrouter.ai for a regular key.
+A regular key cannot see your balance. Rather than showing zeros the app says which key class you connected and why the rest is empty. Any number the API does not report is a dash, never a zero, and a capped analytics query says so instead of understating spend. Settings is plain about its limits: it raises the bar against casual extraction, but anyone with your unlocked device can still read the Keystore. Set a spend cap and expiry with a Management key in the app, or at openrouter.ai for a regular key.
 
 PRIVACY
   - Your API key is stored only on your device, in the Android Keystore.
-  - It is sent only to openrouter.ai, over HTTPS, to run the request you asked
-    for, plus two fixed attribution headers that contain nothing about you (and,
-    only if you enable it in Settings, a marketplace-visibility header).
-  - The developer collects nothing. No analytics SDK, no crash reporting;
-    lab logos load via openrouter.ai's image proxy (Google favicons), with
-    no key or account data sent.
-  - The app asks for no runtime permissions at all. There is no permission
-    prompt, and it never asks for your location, contacts, camera, microphone,
-    or files.
-  - Uninstalling removes the stored key. Revoking it at openrouter.ai is what
-    actually kills it.
+  - It is sent only to openrouter.ai, over HTTPS, to run the request you asked for, plus two fixed attribution headers that contain nothing about you (and, only if you enable it in Settings, a marketplace-visibility header).
+  - The developer collects nothing. No analytics SDK, no crash reporting; lab logos load via openrouter.ai's image proxy (Google favicons and provider icons), with no key or account data sent.
+  - The app asks for no runtime permissions at all. There is no permission prompt, and it never asks for your location, contacts, camera, microphone, or files.
+  - Uninstalling removes the stored key. Revoking it at openrouter.ai is what actually kills it.
 
-Requires an OpenRouter account and API key. OpenRouter is a separate service with
-its own terms, pricing and privacy policy, available at openrouter.ai.
+Requires an OpenRouter account and API key. OpenRouter is a separate service with its own terms, pricing and privacy policy, available at openrouter.ai.
 ```
 
 ---

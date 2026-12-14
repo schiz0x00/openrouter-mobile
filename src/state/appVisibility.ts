@@ -19,8 +19,10 @@
  * of bug where the toggle says one thing and the wire says another.
  */
 
+import { useCallback, useEffect, useRef } from 'react';
 import { create } from 'zustand';
 
+import { announce } from '../components/ui/States';
 import { setAppVisibility } from '../lib/api/client';
 import { loadAppVisibility, saveAppVisibility } from '../lib/storage/preferences';
 
@@ -46,7 +48,8 @@ interface AppVisibilityState {
    * alone — which is also the pre-first-read state — so the UI can show the
    * failed-read truth immediately (e.g. Settings on first paint) instead of
    * only discovering it after a pull-to-refresh retries the read. Read via
-   * `useAppVisibilityStore`; the `useAppVisibility` tuple stays 4-arity.
+   * `useAppVisibilityStore` / `useAppVisibilitySection`; the
+   * `useAppVisibility` tuple stays 4-arity.
    */
   readFailed: boolean;
   hydrate: () => Promise<void>;
@@ -138,4 +141,83 @@ export function useAppVisibility(): [boolean, (hidden: boolean) => void, boolean
   const saveFailed = useAppVisibilityStore((s) => s.saveFailed);
   const setHidden = useAppVisibilityStore((s) => s.setHidden);
   return [hidden, setHidden, hydrated, saveFailed];
+}
+
+/** Spoken + shown when a toggle could not be confirmed persisted. */
+export const APP_VISIBILITY_SAVE_FAILED_MESSAGE =
+  'Could not save this choice; it may revert next launch.';
+
+/** Toggle detail when the persisted choice could not be read (retryable in place). */
+export const APP_VISIBILITY_READ_FAILED_DETAIL =
+  'Could not read your saved choice — tap Try again to retry.';
+
+/** Toggle detail while the first read has neither landed nor failed. */
+export const APP_VISIBILITY_READING_DETAIL = 'Unknown — still reading your saved choice.';
+
+export interface AppVisibilitySectionState {
+  hidden: boolean;
+  /** The persisted value is known (read landed, or the user just toggled). */
+  hydrated: boolean;
+  /** The latest toggle could not be confirmed on disk. */
+  saveFailed: boolean;
+  /** The persisted value could not be read at hydrate time. */
+  readFailed: boolean;
+  /**
+   * `!hydrated && readFailed`: the value is unknown *because the read
+   * failed*, as opposed to still in flight. True on first paint after a
+   * failed launch read — no pull-to-refresh needs to happen first.
+   */
+  readFailedUnknown: boolean;
+  setHidden: (hidden: boolean) => void;
+  /**
+   * Re-runs `hydrate()`. A no-op once hydrated; while `readFailedUnknown`
+   * it retries the storage read in place, so recovery never depends on
+   * pull-to-refresh (which is disarmed while disconnected).
+   */
+  retryHydrate: () => Promise<void>;
+}
+
+/**
+ * Everything the Settings attribution section needs, including the two
+ * failure truths the 4-arity tuple cannot carry:
+ *
+ *  - `readFailedUnknown` distinguishes "read failed" from "still reading"
+ *    on first paint, so the toggle can show the failed-read detail (with
+ *    an in-place retry) for the whole visit instead of sitting disabled
+ *    at "unknown" until a foreground sweep or a manual refresh re-runs
+ *    the read. The store's `readFailed` is set by `hydrate()` itself, so
+ *    a refresh-driven retry lands here too — no screen-local retry flag.
+ *  - `saveFailed` announces on its false→true edge. `setHidden` applies
+ *    the toggle synchronously (the switch speaks the new value at once)
+ *    and only later read-backs from disk may flip `saveFailed`; without
+ *    the edge announcement that late flip is a caption a screen-reader
+ *    user never hears. Mount is seeded, not announced: a stale failure
+ *    rendered on entry is visible truth, not news.
+ */
+export function useAppVisibilitySection(): AppVisibilitySectionState {
+  const hidden = useAppVisibilityStore((s) => s.hidden);
+  const hydrated = useAppVisibilityStore((s) => s.hydrated);
+  const saveFailed = useAppVisibilityStore((s) => s.saveFailed);
+  const readFailed = useAppVisibilityStore((s) => s.readFailed);
+  const setHidden = useAppVisibilityStore((s) => s.setHidden);
+  const hydrate = useAppVisibilityStore((s) => s.hydrate);
+
+  const prevSaveFailedRef = useRef(saveFailed);
+  useEffect(() => {
+    const prevSaveFailed = prevSaveFailedRef.current;
+    prevSaveFailedRef.current = saveFailed;
+    if (!prevSaveFailed && saveFailed) announce(APP_VISIBILITY_SAVE_FAILED_MESSAGE);
+  }, [saveFailed]);
+
+  const retryHydrate = useCallback(() => hydrate(), [hydrate]);
+
+  return {
+    hidden,
+    hydrated,
+    saveFailed,
+    readFailed,
+    readFailedUnknown: !hydrated && readFailed,
+    setHidden,
+    retryHydrate,
+  };
 }

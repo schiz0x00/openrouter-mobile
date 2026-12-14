@@ -40,7 +40,9 @@ import {
   PixelRatio,
   Platform,
   StyleSheet,
+  useWindowDimensions,
   View,
+  type Text as RNText,
 } from 'react-native';
 
 import { FreshnessNote } from '../../components/FreshnessNote';
@@ -71,12 +73,12 @@ import {
 } from '../../components/ui';
 import { Icon } from '../../components/ui/Icon';
 import { useGeneration, useGenerationContent } from '../../hooks/queries';
-import { useIsOnline } from '../../hooks/useTabWarm';
+import { useIsAppActive, useIsOnline, useTabFocused } from '../../hooks/useTabWarm';
 import { LOGS_URL } from '../../lib/api/capabilities';
 import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import { validGenerationId, type Generation, type GenerationContent } from '../../lib/api/schemas';
-import { openExternal } from '../../lib/external';
+import { openExternalOrSay } from '../../lib/external';
 import { formatLastUpdated, formatRelative, formatTimestamp } from '../../lib/format/dates';
 import {
   formatDuration,
@@ -92,7 +94,7 @@ import {
   useCredentialStore,
   useIsRevalidating,
 } from '../../state/credential';
-import { acquireScreenCaptureProtection } from '../../lib/screenCapture';
+import { acquireScreenCaptureProtection, hasCaptureProtectionGap } from '../../lib/screenCapture';
 
 /* ------------------------------------------------------------ placeholders -- */
 
@@ -112,6 +114,21 @@ const WAITING_FOR_CONNECTION =
 
 /** Real public OpenRouter pages, opened when the API cannot answer something. */
 const DOCS_URL = 'https://openrouter.ai/docs/api-reference/generation/get-generation';
+const LOGS_DESTINATION = 'openrouter.ai/logs';
+const DOCS_DESTINATION = 'openrouter.ai/docs/api-reference/generation/get-generation';
+
+/**
+ * Every external exit goes through `openExternalOrSay` so a browser-less
+ * device announces the failure instead of leaving a dead tap — the hint on
+ * these links promises "Opens openrouter.ai in your browser", and on the
+ * 404/403 recovery cards these buttons are the only way out.
+ */
+function openLogsPage(): void {
+  void openExternalOrSay(LOGS_URL, announce, LOGS_DESTINATION);
+}
+function openDocsPage(): void {
+  void openExternalOrSay(DOCS_URL, announce, DOCS_DESTINATION);
+}
 
 /**
  * Single-line metadata hygiene (#2): server strings that land in a chip, a
@@ -230,12 +247,12 @@ function StackedField({
       accessible
       accessibilityLabel={`${label}: ${value}${note ? `. ${note}` : ''}`}
     >
-      <Text variant="overline" tone="tertiary">
+      <Text variant="callout" tone="secondary">
         {label}
       </Text>
       <Text
         variant="mono"
-        tone={unavailable ? 'tertiary' : 'secondary'}
+        tone={unavailable ? 'tertiary' : 'primary'}
         selectable
         style={{ marginTop: 4 }}
       >
@@ -321,7 +338,7 @@ function ContentBlock({
               role="link"
               label="Open the OpenRouter logs page for the full text"
               accessibilityHint="Opens openrouter.ai in your browser"
-              onPress={() => openExternal(LOGS_URL)}
+              onPress={openLogsPage}
             />
           </View>
         ) : null}
@@ -377,7 +394,9 @@ const AttemptRow = memo(function AttemptRow({
   const details = [
     `attempt ${position}`,
     provider,
-    `status ${statusLabel(attempt.status)}`,
+    attempt.status === null || attempt.status === undefined
+      ? 'no status reported'
+      : `status ${attempt.status}`,
     latency,
     model,
     attempt.endpoint_id ? `endpoint ${text(attempt.endpoint_id)}` : null,
@@ -574,14 +593,20 @@ function boundedJson(value: unknown): { text: string; total: number; totalIsLowe
 
 /** One message from a `messages[]` array. Shape is detected, never assumed. */
 const MessageItem = memo(
-  forwardRef<View, { index: number; message: unknown }>(function MessageItem(
+  forwardRef<RNText, { index: number; message: unknown }>(function MessageItem(
     { index, message },
     ref
   ) {
     const theme = useTheme();
     const record =
       message !== null && typeof message === 'object' ? (message as Record<string, unknown>) : null;
-    const role = record && typeof record.role === 'string' ? record.role : null;
+    // The role gets the same single-line hygiene as every other server
+    // string on this screen: it is interpolated into the header line, so a
+    // megabyte role or one carrying newlines/BiDi controls must not force
+    // a seconds-long text layout or spoof a fake "Message N ·" header.
+    const cleanedRole =
+      record && typeof record.role === 'string' ? sanitizeSingleLine(record.role) : '';
+    const role = cleanedRole !== '' ? cleanedRole : null;
     const content = record ? record.content : message;
     const bounded = useMemo(
       () =>
@@ -598,7 +623,6 @@ const MessageItem = memo(
 
     return (
       <View
-        ref={ref}
         style={[
           styles.message,
           {
@@ -620,7 +644,21 @@ const MessageItem = memo(
             }`}
           </Text>
         </View>
-        <Text variant="mono" selectable style={{ marginTop: 4 }}>
+        {/*
+         * The forwarded ref lands on the body Text — a genuine accessibility
+         * element — not the container View: on web `focus()` on a
+         * non-focusable div is a no-op without `tabIndex`, and natively
+         * `setAccessibilityFocus` needs an accessible node, so the
+         * show-more focus successor only works when it targets this Text
+         * (the Disclosure tabIndex pattern in States.tsx).
+         */}
+        <Text
+          ref={ref}
+          variant="mono"
+          selectable
+          style={{ marginTop: 4 }}
+          {...(Platform.OS === 'web' ? ({ tabIndex: -1 } as Record<string, unknown>) : null)}
+        >
           {shown}
         </Text>
         {clipped ? (
@@ -672,7 +710,22 @@ function MessageList({ items }: { items: readonly unknown[] }) {
   // Final-page focus successor (#16): the press that reveals the last page
   // unmounts the button itself, so move keyboard/switch focus to the first
   // newly revealed message and leave a standing "all shown" status behind.
-  const itemRefs = useRef<Map<number, View | null>>(new Map());
+  // One stable callback per index: an inline ref closure is a new
+  // identity every render, so React would detach and reattach every
+  // mounted message's ref (Map delete+set churn) on every parent
+  // re-render — for nothing, since the refs are read only here.
+  const itemRefs = useRef<Map<number, RNText | null>>(new Map());
+  // One callback per mounted index, rebuilt only when the visible count
+  // changes (a page turn reattaches refs once — ordinary re-renders keep
+  // identical callback identities, so React never churns detach+attach).
+  const itemRefCallbacks = useMemo(
+    () =>
+      Array.from({ length: visibleCount }, (_, i) => (node: RNText | null) => {
+        if (node) itemRefs.current.set(i, node);
+        else itemRefs.current.delete(i);
+      }),
+    [visibleCount]
+  );
   const focusIndexRef = useRef<number | null>(null);
   useEffect(() => {
     const focusIndex = focusIndexRef.current;
@@ -705,15 +758,7 @@ function MessageList({ items }: { items: readonly unknown[] }) {
         {`Messages · ${formatInteger(items.length)}`}
       </Text>
       {shown.map((message, i) => (
-        <MessageItem
-          key={i}
-          index={i}
-          message={message}
-          ref={(node) => {
-            if (node) itemRefs.current.set(i, node);
-            else itemRefs.current.delete(i);
-          }}
-        />
+        <MessageItem key={i} index={i} message={message} ref={itemRefCallbacks[i]} />
       ))}
       {hidden > 0 ? (
         <View style={{ gap: theme.spacing.xs }}>
@@ -721,7 +766,7 @@ function MessageList({ items }: { items: readonly unknown[] }) {
             {`Showing the first ${formatInteger(shown.length)} of ${formatInteger(items.length)} messages. Show more to page through the rest here, or open them on the OpenRouter logs page for this request.`}
           </Text>
           <Button
-            label={`Show more messages (${formatInteger(hidden)} more)`}
+            label={`Show more messages (${formatInteger(nextCount)} more)`}
             variant="secondary"
             onPress={showMore}
             testID="show-more-messages"
@@ -733,7 +778,7 @@ function MessageList({ items }: { items: readonly unknown[] }) {
             role="link"
             label="Open the OpenRouter logs page for the remaining messages"
             accessibilityHint="Opens openrouter.ai in your browser"
-            onPress={() => openExternal(LOGS_URL)}
+            onPress={openLogsPage}
           />
         </View>
       ) : pages > 1 ? (
@@ -749,16 +794,35 @@ function MessageList({ items }: { items: readonly unknown[] }) {
 
 function RequestSkeleton() {
   const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
+  // Skeleton heights are fontScale-scaled token line heights: RN scales a
+  // real Text's line box with Dynamic Type but never a dp style value, so a
+  // raw dp height matches the settled text only at 1x (the same rule as
+  // `useScaledLineHeight` in ui/States and the activity skeleton). Each
+  // text block takes the line box of the variant it stands in for —
+  // overline label, bodyStrong model/verdict lines, caption
+  // timestamps/notes, the display money hero, body field rows, mono id —
+  // while control chrome (chip pills, the 44pt icon button, the copy
+  // button) keeps its fixed control height (the `SkeletonList` avatar
+  // precedent: non-text blocks do not scale).
+  const scaledLineHeight = (lineHeight: number) =>
+    lineHeight * (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1);
   // Mirrors the populated geometry (#1): overline + two-line model, chips,
   // verdict, timestamp/freshness, money + caption, divider, 44pt id row and
   // the full-width copy button, then label/value/note triplets per section.
-  // SectionHeaders stay OUTSIDE every pulse (#5, mirroring OverviewSkeleton):
+  // SectionHeaders stay OUTSIDE the pulse (#5, mirroring OverviewSkeleton):
   // a labelled pulse groups its descendants into one stop and swallows
-  // descendant headings, so wrapping the whole skeleton made heading
-  // navigation skip all six section titles while loading. The hero Surface
-  // sits inside the one labelled pulse (default "Loading"); each section's
-  // settled SectionHeader is a sibling above a silent (`null`) pulse around
-  // that section's bars, in the order GenerationBody renders them.
+  // descendant headings, so the hero's labelled pulse wraps only the hero
+  // Surface, and each section's settled SectionHeader stands above its
+  // bars in the order GenerationBody renders them. Exactly one pulse
+  // animates the whole skeleton: the hero's. The section bars are static
+  // `Skeleton` blocks (plain by construction outside a pulse) rather than
+  // six more silent pulses — seven concurrent infinite opacity loops
+  // recompositing full-width surfaces was pure frame budget burned on
+  // placeholders on a low-end phone. (A context-sharing `SkeletonPulse`
+  // in States.tsx — nested pulses joining one parent animation without
+  // hiding accessible descendants — would let the section bars pulse
+  // together again; until then one animation is the honest count.)
   const sections: { title: string; fields: number }[] = [
     { title: 'Stored content', fields: 2 },
     { title: 'Provider waterfall', fields: 3 },
@@ -771,19 +835,47 @@ function RequestSkeleton() {
     <Section gap={theme.spacing.xl}>
       <SkeletonPulse>
         <Surface level="base" padding={theme.spacing.lg}>
-          <Skeleton width="18%" height={11} />
-          <Skeleton width="85%" height={17} style={{ marginTop: theme.spacing.xs }} />
-          <Skeleton width="62%" height={17} style={{ marginTop: 4 }} />
+          <Skeleton width="18%" height={scaledLineHeight(theme.type.overline.lineHeight)} />
+          <Skeleton
+            width="85%"
+            height={scaledLineHeight(theme.type.bodyStrong.lineHeight)}
+            style={{ marginTop: theme.spacing.xs }}
+          />
+          <Skeleton
+            width="62%"
+            height={scaledLineHeight(theme.type.bodyStrong.lineHeight)}
+            style={{ marginTop: 4 }}
+          />
           <View style={styles.skeletonChips}>
             <Skeleton width={96} height={22} radius={theme.radius.pill} />
             <Skeleton width={64} height={22} radius={theme.radius.pill} />
             <Skeleton width={78} height={22} radius={theme.radius.pill} />
           </View>
-          <Skeleton width="55%" height={15} style={{ marginTop: theme.spacing.md }} />
-          <Skeleton width="45%" height={12} style={{ marginTop: theme.spacing.md }} />
-          <Skeleton width="35%" height={12} style={{ marginTop: 4 }} />
-          <Skeleton width="42%" height={40} style={{ marginTop: theme.spacing.xl }} />
-          <Skeleton width="55%" height={12} style={{ marginTop: theme.spacing.sm }} />
+          <Skeleton
+            width="55%"
+            height={scaledLineHeight(theme.type.bodyStrong.lineHeight)}
+            style={{ marginTop: theme.spacing.md }}
+          />
+          <Skeleton
+            width="45%"
+            height={scaledLineHeight(theme.type.caption.lineHeight)}
+            style={{ marginTop: theme.spacing.md }}
+          />
+          <Skeleton
+            width="35%"
+            height={scaledLineHeight(theme.type.caption.lineHeight)}
+            style={{ marginTop: 4 }}
+          />
+          <Skeleton
+            width="42%"
+            height={scaledLineHeight(theme.type.display.lineHeight)}
+            style={{ marginTop: theme.spacing.xl }}
+          />
+          <Skeleton
+            width="55%"
+            height={scaledLineHeight(theme.type.caption.lineHeight)}
+            style={{ marginTop: theme.spacing.sm }}
+          />
           <Skeleton width="100%" height={theme.hairline} style={{ marginTop: theme.spacing.lg }} />
           <View
             style={{
@@ -793,7 +885,7 @@ function RequestSkeleton() {
               gap: theme.spacing.sm,
             }}
           >
-            <Skeleton width="68%" height={15} />
+            <Skeleton width="68%" height={scaledLineHeight(theme.type.mono.lineHeight)} />
             <Skeleton width={44} height={44} radius={theme.radius.md} />
           </View>
           <Skeleton
@@ -807,19 +899,17 @@ function RequestSkeleton() {
       {sections.map((section) => (
         <View key={section.title} style={{ gap: theme.spacing.md }}>
           <SectionHeader title={section.title} />
-          <SkeletonPulse accessibilityLabel={null}>
-            <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.md }}>
-              {Array.from({ length: section.fields }, (_, j) => (
-                <View key={j} style={{ gap: 4 }}>
-                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
-                    <Skeleton width="38%" height={15} />
-                    <Skeleton width="22%" height={15} />
-                  </View>
-                  <Skeleton width="80%" height={12} />
+          <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.md }}>
+            {Array.from({ length: section.fields }, (_, j) => (
+              <View key={j} style={{ gap: 4 }}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
+                  <Skeleton width="38%" height={scaledLineHeight(theme.type.body.lineHeight)} />
+                  <Skeleton width="22%" height={scaledLineHeight(theme.type.body.lineHeight)} />
                 </View>
-              ))}
-            </Surface>
-          </SkeletonPulse>
+                <Skeleton width="80%" height={scaledLineHeight(theme.type.caption.lineHeight)} />
+              </View>
+            ))}
+          </Surface>
         </View>
       ))}
     </Section>
@@ -832,12 +922,41 @@ function GenerationErrorCard({
   error,
   onRetry,
   busy = false,
+  paused = false,
 }: {
   error: ApiError;
   onRetry: () => void;
   busy?: boolean;
+  paused?: boolean;
 }) {
   const router = useRouter();
+
+  // The three EmptyState branches below carry only a header-role title —
+  // no live region — and this card mounts asynchronously in place of the
+  // RequestSkeleton, so announce the settled verdict on the
+  // pending->settled edge instead of leaving a focused "Loading" pulse to
+  // unmount into silence (the sibling ErrorState announces its message).
+  const cardCopy =
+    error.kind === 'not_found'
+      ? {
+          title: 'That request was not found',
+          body: 'OpenRouter returned nothing for this id with this key. Check the id was copied exactly; a request made under a different key or account may not be visible here.',
+        }
+      : error.kind === 'unauthorized'
+        ? {
+            title: 'This key cannot read the request',
+            body: 'OpenRouter rejected the credential for this generation. Connect a key it accepts and try again.',
+          }
+        : error.kind === 'forbidden' || error.kind === 'forbidden_management_key'
+          ? {
+              title: 'This key cannot see this request',
+              body: 'OpenRouter returned nothing for this id with this key. Check the id was copied exactly; a request made under a different key or account may not be visible here.',
+            }
+          : null;
+  const announceCopy = cardCopy ? `${cardCopy.title}. ${cardCopy.body}` : null;
+  useEffect(() => {
+    if (announceCopy) announce(announceCopy);
+  }, [announceCopy]);
 
   if (error.kind === 'not_found') {
     return (
@@ -848,7 +967,7 @@ function GenerationErrorCard({
           <Button
             label="Open your logs on openrouter.ai"
             variant="secondary"
-            onPress={() => openExternal(LOGS_URL)}
+            onPress={openLogsPage}
           />
         }
       />
@@ -859,7 +978,7 @@ function GenerationErrorCard({
     return (
       <EmptyState
         title="This key cannot read the request"
-        body="OpenRouter rejected the credential for this generation. Reconnect the account and try again."
+        body="OpenRouter rejected the credential for this generation. Connect a key it accepts and try again."
         action={
           <Button
             label="Connect a different key"
@@ -871,11 +990,15 @@ function GenerationErrorCard({
     );
   }
 
-  if (error.kind === 'forbidden') {
+  if (error.kind === 'forbidden' || error.kind === 'forbidden_management_key') {
     // A 403 on `GET /generation` that is not about the credential class. The
     // shared `forbidden_management_key` remedy ("create a Management key")
     // would be false here — a regular inference key *can* read a generation,
-    // just not one another key made.
+    // just not one another key made. Both 403 kinds land here: the
+    // management-hinted flavour is classified from the server message
+    // alone (errors.ts) and says nothing about this route, which both key
+    // classes can read (capabilities lists generation.detail for regular
+    // and management keys).
     return (
       <EmptyState
         title="This key cannot see this request"
@@ -884,14 +1007,14 @@ function GenerationErrorCard({
           <Button
             label="Open your logs on openrouter.ai"
             variant="secondary"
-            onPress={() => openExternal(LOGS_URL)}
+            onPress={openLogsPage}
           />
         }
       />
     );
   }
 
-  return <ErrorState error={error} onRetry={onRetry} busy={busy} />;
+  return <ErrorState error={error} onRetry={onRetry} busy={busy} paused={paused} />;
 }
 
 /* ------------------------------------------------------------------ screen -- */
@@ -917,13 +1040,20 @@ export default function GenerationDetailScreen() {
 
   // Server id discipline (#2): an empty/mismatched `data.id` must not
   // disable the content query or swap which record's content is shown —
-  // the validated server id wins, otherwise the route id stands.
-  const generation = useMemo(() => {
+  // the validated server id wins, otherwise the route id stands. The
+  // narrowed type is proven here, once: on the branch that renders the
+  // body `validId` is non-null (the malformed-id gate above returns
+  // first), so `serverId` is a real generation id and downstream
+  // consumers can type `id` as `string` instead of re-checking it. A
+  // record with neither a valid server id nor a valid route id yields no
+  // generation here — the malformed-id EmptyState owns that case.
+  const generation = useMemo<(Generation & { id: string }) | null>(() => {
     if (!rawGeneration) return null;
     const serverId = validGenerationId(rawGeneration.id) ?? validId;
-    return serverId && serverId !== rawGeneration.id
+    if (!serverId) return null;
+    return serverId !== rawGeneration.id
       ? { ...rawGeneration, id: serverId }
-      : rawGeneration;
+      : { ...rawGeneration, id: serverId };
   }, [rawGeneration, validId]);
 
   // Stored content is lifted to the screen (keyed by the route id, enabled
@@ -937,11 +1067,20 @@ export default function GenerationDetailScreen() {
   // once (native) so the stale error is not left standing as the verdict.
   useAnnouncePausedWaiting(query.fetchStatus, query.isPending || query.isError);
 
-  const { refetch: refetchGeneration } = query;
   const { refetch: refetchContent } = contentQuery;
   const onRefetchContent = useCallback(() => {
     void refetchContent();
   }, [refetchContent]);
+  // One recovery gesture refetches BOTH queries, unconditionally. The
+  // content query is enabled from mount in parallel with the generation
+  // (keyed by the route id), so both can settle into the same
+  // eventual-consistency 404; a retry that refetched only the generation
+  // resurrected the record over a mount-time "Not logged" verdict that
+  // never re-asked. The pull gate used to read `generation` at gesture
+  // time — pre-recovery null — and silently dropped the content refetch.
+  const refetchBoth = useCallback(() => {
+    void Promise.allSettled([query.refetch(), contentQuery.refetch()]);
+  }, [query, contentQuery]);
   const contentError = useMemo(
     () => (contentQuery.isError ? toApiError(contentQuery.error) : null),
     [contentQuery.isError, contentQuery.error]
@@ -993,7 +1132,7 @@ export default function GenerationDetailScreen() {
           copy={
             invalid
               ? 'OpenRouter did not accept the stored key. Connect a different key to read this request.'
-              : 'Connect a key to read a request. Generation details are per-request data, returned only to the key that made the request.'
+              : 'Connect a key to read a request. Generation details are per-request data, readable with the key that made the request; a different key may not see this one.'
           }
           primaryAction={
             <Button label="Connect a key" block onPress={() => router.push('/connect')} />
@@ -1014,7 +1153,10 @@ export default function GenerationDetailScreen() {
             <Button
               label="Back to Activity"
               variant="secondary"
-              onPress={() => router.push('/activity')}
+              onPress={() => {
+                if (router.canGoBack()) router.back();
+                else router.replace('/activity');
+              }}
             />
           }
         />
@@ -1030,11 +1172,7 @@ export default function GenerationDetailScreen() {
           title="No request id"
           body="This screen reads a single request by its gen-… id. OpenRouter's public API has no endpoint that lists requests, so the id has to come from the response of the call that made it, or from the id in the generation URL."
           action={
-            <Button
-              label="Read the generation docs"
-              variant="secondary"
-              onPress={() => openExternal(DOCS_URL)}
-            />
+            <Button label="Read the generation docs" variant="secondary" onPress={openDocsPage} />
           }
         />
       </Screen>
@@ -1044,12 +1182,7 @@ export default function GenerationDetailScreen() {
   return (
     <Screen
       testID="generation-detail"
-      onRefresh={() => {
-        // One gesture, both queries: the generation record and its stored
-        // content settle independently, so refreshing only the record left
-        // stale content under a dismissed spinner.
-        void Promise.allSettled([query.refetch(), ...(generation ? [contentQuery.refetch()] : [])]);
-      }}
+      onRefresh={refetchBoth}
       refreshTitle={query.dataUpdatedAt > 0 ? formatLastUpdated(query.dataUpdatedAt) : undefined}
       // Either query drives the spinner while a generation is on screen.
       // The content term is gated on `!isPending` so its first-load skeleton
@@ -1064,8 +1197,9 @@ export default function GenerationDetailScreen() {
       {isOfflinePending(query.isPending, query.fetchStatus, online) ? (
         <GenerationErrorCard
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-          onRetry={() => void query.refetch()}
-          busy={query.isFetching || query.fetchStatus === 'paused'}
+          onRetry={refetchBoth}
+          busy={query.isFetching}
+          paused={query.fetchStatus === 'paused'}
         />
       ) : query.isPending ? (
         <RequestSkeleton />
@@ -1074,8 +1208,9 @@ export default function GenerationDetailScreen() {
       {query.isError && generation === null ? (
         <GenerationErrorCard
           error={toApiError(query.error)}
-          onRetry={() => void query.refetch()}
-          busy={query.isFetching || query.fetchStatus === 'paused'}
+          onRetry={refetchBoth}
+          busy={query.isFetching}
+          paused={query.fetchStatus === 'paused'}
         />
       ) : null}
 
@@ -1104,7 +1239,6 @@ export default function GenerationDetailScreen() {
           contentFetchStatus={contentQuery.fetchStatus}
           contentIsFetching={contentQuery.isFetching}
           onRefetchContent={onRefetchContent}
-          refetchGeneration={refetchGeneration}
           freshnessTimestamp={query.dataUpdatedAt || null}
           freshnessError={freshnessError}
         />
@@ -1176,6 +1310,9 @@ function headerVerdict(
 /** Bounded wait for the deferred reveal if `transitionEnd` never fires. */
 const HEAVY_REVEAL_TIMEOUT_MS = 1000;
 
+/** Bounded wait for the screen-capture engage before settling as unavailable. */
+const CAPTURE_SETTLE_TIMEOUT_MS = 2500;
+
 interface TransitionEndNavigationLike {
   addListener?: (event: 'transitionEnd', handler: () => void) => () => void;
 }
@@ -1194,15 +1331,43 @@ interface TransitionEndNavigationLike {
  * still appears. The navigation shape is feature-detected like the
  * `beforeRemove` guards elsewhere: the screen-test router stub has no
  * `useNavigation`, and the fallback alone must carry those renders.
+ *
+ * The reveal is also focus/foreground-gated: a bare 1s timer firing while
+ * the user has pressed Home (or covered this stack screen) would run the
+ * bounded-JSON walk and mount dozens of selectable cards for nobody,
+ * spending battery and JS time against the next foreground frame. A
+ * reveal that fires while unfocused/backgrounded is deferred, not
+ * dropped — a pending flag flushes it the moment focus and foreground
+ * return (and an effect cleanup on blur re-arms the race, so the timer
+ * simply restarts on refocus).
  */
 function useHeavyContentReady(): boolean {
   const navigation = useNavigation?.() as unknown as TransitionEndNavigationLike | null | undefined;
+  const focused = useTabFocused();
+  const appActive = useIsAppActive();
   const [ready, setReady] = useState(false);
+  const focusedRef = useRef(focused);
+  const appActiveRef = useRef(appActive);
+  useEffect(() => {
+    focusedRef.current = focused;
+    appActiveRef.current = appActive;
+  }, [focused, appActive]);
+  const pendingRef = useRef(false);
   useEffect(() => {
     if (ready) return;
+    if (pendingRef.current && focused && appActive) {
+      pendingRef.current = false;
+      setReady(true);
+      return;
+    }
+    if (!focused || !appActive) return;
     let settled = false;
     const reveal = () => {
       if (settled) return;
+      if (!focusedRef.current || !appActiveRef.current) {
+        pendingRef.current = true;
+        return;
+      }
       settled = true;
       setReady(true);
     };
@@ -1215,7 +1380,7 @@ function useHeavyContentReady(): boolean {
       handle.cancel();
       clearTimeout(timer);
     };
-  }, [navigation, ready]);
+  }, [navigation, ready, focused, appActive]);
   return ready;
 }
 
@@ -1226,6 +1391,19 @@ function useHeavyContentReady(): boolean {
  * live-region line carries it there, and announcing as well would speak it
  * twice — the same split `ErrorState` uses for its message changes.
  */
+/**
+ * Module-level dedupe for the paused-waiting announcement: this hook is
+ * mounted twice on the generation screen (the generation query at screen
+ * level, the content query inside ContentSection), and when both pause
+ * together each instance saw its own fetching->paused edge and announced
+ * the identical line back-to-back — TalkBack/VoiceOver queue it twice or
+ * truncate the first. One shared last-message + timestamp suppresses an
+ * identical announcement inside a short window, whichever instance wins.
+ */
+let lastPausedWaitingMessage: string | null = null;
+let lastPausedWaitingAt = 0;
+const PAUSED_WAITING_DEDUPE_MS = 1500;
+
 function useAnnouncePausedWaiting(
   fetchStatus: 'fetching' | 'paused' | 'idle',
   active: boolean
@@ -1236,6 +1414,15 @@ function useAnnouncePausedWaiting(
     prevRef.current = fetchStatus;
     if (Platform.OS === 'web') return;
     if (active && prev !== 'paused' && fetchStatus === 'paused') {
+      const now = Date.now();
+      if (
+        lastPausedWaitingMessage === WAITING_FOR_CONNECTION &&
+        now - lastPausedWaitingAt < PAUSED_WAITING_DEDUPE_MS
+      ) {
+        return;
+      }
+      lastPausedWaitingMessage = WAITING_FOR_CONNECTION;
+      lastPausedWaitingAt = now;
       announce(WAITING_FOR_CONNECTION);
     }
   }, [fetchStatus, active]);
@@ -1255,13 +1442,14 @@ const GenerationHeader = memo(function GenerationHeader({
   freshnessError,
   captureFailed,
 }: {
-  g: Generation;
+  g: Generation & { id: string };
   verdict: HeaderVerdict | null;
   freshnessTimestamp: number | null;
   freshnessError: ApiError | null;
   captureFailed: boolean;
 }) {
   const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
   const [copied, setCopied] = useState(false);
   const [idCopied, setIdCopied] = useState(false);
   const mountedRef = useRef(true);
@@ -1347,7 +1535,7 @@ const GenerationHeader = memo(function GenerationHeader({
           g.is_byok ? 'BYOK' : null,
           g.streamed ? 'Streamed' : null,
           g.cancelled ? 'Cancelled' : null,
-          g.service_tier ? text(g.service_tier) : null,
+          g.service_tier ? `Tier ${text(g.service_tier)}` : null,
           g.router ? `Router ${text(g.router)}` : null,
         ]
           .filter(Boolean)
@@ -1357,13 +1545,23 @@ const GenerationHeader = memo(function GenerationHeader({
         {g.is_byok ? <Chip label="BYOK" tone="info" /> : null}
         {g.streamed ? <Chip label="Streamed" /> : null}
         {g.cancelled ? <Chip label="Cancelled" tone="warning" /> : null}
-        {g.service_tier ? <Chip label={text(g.service_tier)} /> : null}
+        {g.service_tier ? <Chip label={`Tier: ${text(g.service_tier)}`} /> : null}
         {g.router ? <Chip label={`Router: ${text(g.router)}`} /> : null}
       </View>
 
       {verdict ? (
         <View style={[styles.verdictRow, { marginTop: theme.spacing.md, gap: theme.spacing.xs }]}>
-          <Icon name={verdict.icon} size={16} tone={verdict.tone} />
+          {/* Top-aligned against the first line, offset by half the scaled
+              leading excess so the 16pt icon sits on the first text line
+              even when the verdict wraps at large Dynamic Type. */}
+          <Icon
+            name={verdict.icon}
+            size={16}
+            tone={verdict.tone}
+            style={{
+              paddingTop: Math.max(0, (theme.type.bodyStrong.lineHeight * fontScale - 16) / 2),
+            }}
+          />
           <Text variant="bodyStrong" tone={verdict.tone} style={styles.verdictText}>
             {verdict.text}
           </Text>
@@ -1372,15 +1570,16 @@ const GenerationHeader = memo(function GenerationHeader({
 
       <View style={{ marginTop: theme.spacing.md, gap: theme.spacing.xxs }}>
         <Text variant="caption" tone="tertiary">
-          {[formatTimestamp(g.created_at), validCreated ? formatRelative(validCreated) : null]
-            .filter(Boolean)
-            .join(' · ')}
+          {validCreated !== null
+            ? `${formatTimestamp(g.created_at)} · ${formatRelative(validCreated)}`
+            : NOT_REPORTED}
         </Text>
         <FreshnessNote timestamp={freshnessTimestamp} suffix="" error={freshnessError} />
         {captureFailed ? (
           <Text variant="caption" tone="warning" accessibilityLiveRegion="polite">
-            Screen-capture protection could not be blocked on this device — stored content below can
-            be captured.
+            {Platform.OS === 'web'
+              ? 'Browser screenshots and screen-sharing cannot be blocked — stored content below can be captured.'
+              : 'Screen-capture protection could not be blocked on this device — stored content below can be captured.'}
           </Text>
         ) : null}
       </View>
@@ -1400,7 +1599,9 @@ const GenerationHeader = memo(function GenerationHeader({
         )}
       </View>
 
-      <Divider />
+      <View style={{ marginTop: theme.spacing.md }}>
+        <Divider />
+      </View>
       <View style={[styles.idRow, { marginTop: theme.spacing.md, gap: theme.spacing.sm }]}>
         <Text variant="mono" tone="secondary" style={styles.generationId}>
           {g.id}
@@ -1429,7 +1630,7 @@ const GenerationHeader = memo(function GenerationHeader({
           leading={copied ? <Icon name="check" size={16} tone="onAccent" /> : undefined}
           onPress={onCopy}
           testID="copy-debug-summary"
-          accessibilityHint={`Copies ids, costs, token counts, routing and timings of this request as plain text (personal identifiers excluded); ${CLIPBOARD_AUTO_CLEAR_CLAIM}.`}
+          accessibilityHint={`Copies ids, costs, token counts, routing and timings of this request as plain text (no stored content, external user id, user agent or referer); ${CLIPBOARD_AUTO_CLEAR_CLAIM}.`}
         />
       </View>
     </Surface>
@@ -1448,7 +1649,7 @@ function GenerationBody({
   freshnessTimestamp,
   freshnessError,
 }: {
-  generation: Generation;
+  generation: Generation & { id: string };
   contentData: GenerationContent | undefined;
   contentIsPending: boolean;
   contentIsError: boolean;
@@ -1456,11 +1657,15 @@ function GenerationBody({
   contentFetchStatus: 'fetching' | 'paused' | 'idle';
   contentIsFetching: boolean;
   onRefetchContent: () => void;
-  refetchGeneration: () => unknown;
   freshnessTimestamp: number | null;
   freshnessError: ApiError | null;
 }) {
   const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
+  // FontScale-scaled token line heights for the error-section skeleton
+  // below (the RequestSkeleton rule): scaled line boxes, never raw dp.
+  const scaledLineHeight = (lineHeight: number) =>
+    lineHeight * (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1);
   const online = useIsOnline();
   const heavyReady = useHeavyContentReady();
   // Ref-counted shared guard (#18): engage through the root counter so this
@@ -1488,23 +1693,51 @@ function GenerationBody({
     if (!sensitiveVisible) return;
     let release: (() => void) | null = null;
     let cancelled = false;
+    let timedOut = false;
+    const CAPTURE_UNAVAILABLE =
+      Platform.OS === 'web'
+        ? 'Browser screenshots and screen-sharing cannot be blocked — stored content below can be captured.'
+        : 'Screen-capture protection could not be blocked on this device — stored content below can be captured.';
+    // Deadline the engage: the platform flight is serialised behind one
+    // shared queue, so a hung native call on a cheap OEM build would
+    // otherwise leave `captureBlockedState` null forever — skeletons
+    // spinning over a payload that already fetched, with no retry short
+    // of leaving the screen. On timeout the gate settles as
+    // protection-unavailable (the existing warning + announce path) and
+    // the late hold is released the moment it lands (release is
+    // idempotent in screenCapture.ts), so nothing leaks or double-clears.
+    const timer = setTimeout(() => {
+      if (cancelled || release || timedOut) return;
+      timedOut = true;
+      setCaptureBlockedState(false);
+      announce(CAPTURE_UNAVAILABLE);
+    }, CAPTURE_SETTLE_TIMEOUT_MS);
     void acquireScreenCaptureProtection()
       .then((rel) => {
-        if (cancelled) rel();
+        clearTimeout(timer);
+        if (cancelled || timedOut) rel();
         else {
+          // A resolve is not proof of full coverage: web resolves a noop
+          // and an iOS app-switcher failure leaves the recents thumbnail
+          // uncovered (see lib/screenCapture). Settling as `false` (not
+          // `true`) on a gap still ends the gate — `captureBlockedState`
+          // is non-null either way, so the payload shows under the
+          // existing header warning instead of claiming blocked.
+          const gap = hasCaptureProtectionGap();
           release = rel;
-          setCaptureBlockedState(true);
+          setCaptureBlockedState(!gap);
+          if (gap) announce(CAPTURE_UNAVAILABLE);
         }
       })
       .catch(() => {
-        if (cancelled) return;
+        clearTimeout(timer);
+        if (cancelled || timedOut) return;
         setCaptureBlockedState(false);
-        announce(
-          'Screen-capture protection could not be blocked on this device — stored content below can be captured.'
-        );
+        announce(CAPTURE_UNAVAILABLE);
       });
     return () => {
       cancelled = true;
+      clearTimeout(timer);
       release?.();
     };
   }, [sensitiveVisible]);
@@ -1522,9 +1755,14 @@ function GenerationBody({
     [contentData, contentIsPending, contentIsError, contentError, contentFetchStatus, online]
   );
 
-  // Announce the deferred reveal once (#15): content landing above the
-  // reader (and the waterfall growing 8 → 40 rows) must not be silent.
-  const prevHeavyRef = useRef(false);
+  // Announce the deferred reveal on its visibility edge (#15, completed):
+  // content landing above the reader (and the waterfall growing 8 → 40
+  // rows) must not be silent whenever it lands. The edge is *visibility*,
+  // not the bare heavyReady flip — heavyReady can fire a full second
+  // before a slow content fetch (or the capture gate) settles, and an
+  // error-only payload has no stored input/output at all, yet carries the
+  // decisive "Failed after N attempts" verdict. A fresh generation id
+  // re-arms the edge so a new record announces again.
   const chainLength = g.provider_responses?.length ?? 0;
   const hasStoredPayload = Boolean(
     contentData &&
@@ -1532,18 +1770,35 @@ function GenerationBody({
       contentData.output?.completion ||
       contentData.output?.reasoning)
   );
+  const nothingStored =
+    !contentIsPending &&
+    !contentIsError &&
+    contentData !== undefined &&
+    contentData.input === null &&
+    contentData.output === null &&
+    (contentData.error === null || contentData.error === undefined);
+  const contentUnavailable =
+    contentError !== null && isContentUnavailable(contentError) && contentData === undefined;
+  const contentVisible =
+    heavyReady &&
+    captureSettled &&
+    (hasStoredPayload || !!contentData?.error || nothingStored || contentUnavailable);
+  const prevVisibleRef = useRef<{ id: string; visible: boolean }>({ id: g.id, visible: false });
+  const hasErrorPayload = !!contentData?.error;
   useEffect(() => {
-    const prev = prevHeavyRef.current;
-    prevHeavyRef.current = heavyReady;
-    if (!prev && heavyReady && (hasStoredPayload || chainLength > FIRST_ATTEMPT_ROWS)) {
-      const parts: string[] = [];
-      if (hasStoredPayload) parts.push('Stored content loaded');
-      if (chainLength > FIRST_ATTEMPT_ROWS) {
-        parts.push(`showing ${Math.min(chainLength, 40)} of ${chainLength} attempts`);
-      }
-      announce(parts.join(' — '));
+    const prev = prevVisibleRef.current;
+    const wasVisible = prev.id === g.id ? prev.visible : false;
+    prevVisibleRef.current = { id: g.id, visible: contentVisible };
+    if (wasVisible || !contentVisible) return;
+    const parts: string[] = [];
+    if (verdict) parts.push(verdict.text);
+    else if (hasStoredPayload || hasErrorPayload) parts.push('Stored content loaded');
+    else return;
+    if (chainLength > FIRST_ATTEMPT_ROWS) {
+      parts.push(`showing ${Math.min(chainLength, 40)} of ${chainLength} attempts`);
     }
-  }, [heavyReady, hasStoredPayload, chainLength]);
+    announce(parts.join(' — '));
+  }, [contentVisible, verdict, hasStoredPayload, hasErrorPayload, chainLength, g.id]);
 
   // Long-press disclosure (#19), hoisted: selectable sensitive text also
   // lives in the error section and the routing ids, not only in the stored
@@ -1581,8 +1836,12 @@ function GenerationBody({
       {contentData?.error && !captureSettled ? (
         <Surface level="base" padding={theme.spacing.lg}>
           <SkeletonPulse>
-            <Skeleton width="40%" height={11} />
-            <Skeleton width="100%" height={48} style={{ marginTop: theme.spacing.md }} />
+            <Skeleton width="40%" height={scaledLineHeight(theme.type.overline.lineHeight)} />
+            <Skeleton
+              width="100%"
+              height={scaledLineHeight(theme.type.bodyStrong.lineHeight) * 2}
+              style={{ marginTop: theme.spacing.md }}
+            />
           </SkeletonPulse>
         </Surface>
       ) : null}
@@ -1673,14 +1932,15 @@ function CostSection({ g }: { g: Generation }) {
 
         <Divider />
 
-        {/* The short reading stays visible (capped at two lines); the full
-            explanation sits behind the disclosure rather than spending the
-            fold on prose. Field names are plain text here — a caption is
-            not markdown, and literal backticks read as a rendering bug. */}
+        {/* The short reading stays visible; the full explanation sits
+            behind the disclosure rather than spending the fold on prose.
+            Uncapped like the Field notes: at 2x Dynamic Type a two-line
+            cap ellipsized these sentences mid-thought for large-type
+            readers. Field names are plain text here — a caption is not
+            markdown, and literal backticks read as a rendering bug. */}
         <Text
           variant="caption"
           tone={agreeState === 'differ' ? 'warning' : 'tertiary'}
-          numberOfLines={2}
           style={styles.explain}
         >
           {agreeState === 'agree'
@@ -1705,7 +1965,9 @@ function CostSection({ g }: { g: Generation }) {
           unavailable={!hasUpstream}
           note={
             !hasUpstream
-              ? 'Not reported — only sent for BYOK requests.'
+              ? g.is_byok
+                ? 'Not reported for this request.'
+                : 'Not reported — only sent for BYOK requests.'
               : g.is_byok
                 ? 'upstream_inference_cost — what the provider billed directly to your own provider key. Not billed by OpenRouter.'
                 : 'upstream_inference_cost — what the provider billed OpenRouter. Not charged to you.'
@@ -1724,7 +1986,7 @@ function CostSection({ g }: { g: Generation }) {
                     ? 'OpenRouter charged this much less than the provider billed your own key.'
                     : 'Charged cost and the provider-billed cost are the same.'
                 : spread > 0
-                  ? 'You paid this much more than the provider charged OpenRouter — OpenRouter margin, before any cache discount.'
+                  ? 'You paid this much more than the provider charged OpenRouter — OpenRouter margin, after any cache discount.'
                   : spread < 0
                     ? 'You paid this much less than the provider charged OpenRouter.'
                     : 'Charged cost and upstream cost are the same.'
@@ -1868,12 +2130,17 @@ function TokenSection({ g }: { g: Generation }) {
                 label="Total native tokens"
                 value={nativeTotal === null ? NOT_REPORTED : formatTokens(nativeTotal, false)}
                 unavailable={nativeTotal === null}
+                note={
+                  nativeTotal === null
+                    ? 'A total is only shown when both counts were reported — it is not derived from a partial pair.'
+                    : undefined
+                }
               />
             </View>
           </View>
         ) : (
           <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xs }}>
-            {NOT_REPORTED} — no native counts reported for this request.
+            {NOT_REPORTED} — no native prompt or completion counts reported for this request.
           </Text>
         )}
 
@@ -1894,12 +2161,7 @@ function TokenSection({ g }: { g: Generation }) {
           </Text>
         )}
 
-        <Text
-          variant="caption"
-          tone="tertiary"
-          numberOfLines={2}
-          style={{ marginTop: theme.spacing.lg }}
-        >
+        <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.lg }}>
           OpenRouter counts tokens for billing; the provider counts natively — the two can differ.
         </Text>
         <Disclosure title="Why the two counts can disagree">
@@ -1948,7 +2210,11 @@ function PerformanceSection({ g }: { g: Generation }) {
           label="Generation time"
           value={num(g.generation_time, (n) => formatDuration(n))}
           unavailable={g.generation_time === null || g.generation_time === undefined}
-          note="Streaming window — first byte to last token."
+          note={
+            g.streamed
+              ? 'Streaming window — first byte to last token.'
+              : 'First byte to last token.'
+          }
         />
         {g.moderation_latency === null || g.moderation_latency === undefined ? null : (
           <Field
@@ -2039,8 +2305,13 @@ function RoutingSection({ g }: { g: Generation }) {
           : null}
 
         {presentLong.length > 0 ? (
-          <View style={{ marginTop: theme.spacing.md, gap: theme.spacing.md }}>
-            <Divider />
+          <View
+            style={{
+              marginTop: present.length > 0 ? theme.spacing.md : undefined,
+              gap: theme.spacing.md,
+            }}
+          >
+            {present.length > 0 ? <Divider /> : null}
             {presentLong.map((entry) => (
               <StackedField
                 key={entry.label}
@@ -2152,7 +2423,6 @@ function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?
       (e) => e && e.status !== null && e.status !== undefined && !isSuccess(e.status)
     ).length;
     const unreportedBefore = before.length - reportedFailedBefore;
-    const earlierSuccessBefore = before.filter((e) => e && isSuccess(e.status)).length;
 
     const allProviders = new Set<string>();
     for (const entry of chain) {
@@ -2168,7 +2438,6 @@ function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?
       unnamedBefore,
       reportedFailedBefore,
       unreportedBefore,
-      earlierSuccessBefore,
     };
   }, [chain]);
 
@@ -2258,7 +2527,7 @@ function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?
               role="link"
               label="Open the OpenRouter logs page for the remaining attempts"
               accessibilityHint="Opens openrouter.ai in your browser"
-              onPress={() => openExternal(LOGS_URL)}
+              onPress={openLogsPage}
             />
           </View>
         ) : null}
@@ -2330,6 +2599,12 @@ function ContentSection({
   heavyReady?: boolean;
 }) {
   const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
+  // FontScale-scaled token line heights for the pending/deferred content
+  // skeletons below (the RequestSkeleton rule): scaled line boxes, never
+  // raw dp heights — overline labels over ~3 body lines of stored text.
+  const scaledLineHeight = (lineHeight: number) =>
+    lineHeight * (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1);
   const online = useIsOnline();
   // Broadened beyond the pending-only helper: a post-error retry tapped
   // while offline is paused (not pending), and leaving the stale error as
@@ -2358,6 +2633,7 @@ function ContentSection({
   // AND a waiting caption stacked over readable content.
   const showOfflineError = offlinePending && !hasRetained;
   const showOfflineRetained = offlinePending && hasRetained;
+  const showRetainedError = error !== null && hasRetained && !showOfflineRetained;
 
   return (
     <View>
@@ -2367,16 +2643,23 @@ function ContentSection({
         <ErrorState
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
           onRetry={onRefetch}
-          busy={isFetching || fetchStatus === 'paused'}
+          busy={isFetching}
+          paused={fetchStatus === 'paused'}
           compact
         />
       ) : null}
 
       {showOfflineRetained ? (
-        <PartialNotice failedCount={1} noun="content refresh" onRetry={onRefetch} />
+        <PartialNotice
+          failedCount={1}
+          noun="content refresh"
+          onRetry={onRefetch}
+          busy={isFetching}
+          paused={fetchStatus === 'paused'}
+        />
       ) : null}
       {showOfflineRetained ? (
-        <Text variant="caption" tone="tertiary">
+        <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
           Showing last loaded content — refresh paused offline.
         </Text>
       ) : null}
@@ -2395,10 +2678,22 @@ function ContentSection({
       {isPending && !offlinePending ? (
         <Surface level="base" padding={theme.spacing.lg}>
           <SkeletonPulse>
-            <Skeleton width="40%" height={11} />
-            <Skeleton width="100%" height={64} style={{ marginTop: theme.spacing.md }} />
-            <Skeleton width="40%" height={11} style={{ marginTop: theme.spacing.lg }} />
-            <Skeleton width="100%" height={64} style={{ marginTop: theme.spacing.md }} />
+            <Skeleton width="40%" height={scaledLineHeight(theme.type.overline.lineHeight)} />
+            <Skeleton
+              width="100%"
+              height={scaledLineHeight(theme.type.body.lineHeight) * 3}
+              style={{ marginTop: theme.spacing.md }}
+            />
+            <Skeleton
+              width="40%"
+              height={scaledLineHeight(theme.type.overline.lineHeight)}
+              style={{ marginTop: theme.spacing.lg }}
+            />
+            <Skeleton
+              width="100%"
+              height={scaledLineHeight(theme.type.body.lineHeight) * 3}
+              style={{ marginTop: theme.spacing.md }}
+            />
           </SkeletonPulse>
         </Surface>
       ) : null}
@@ -2415,12 +2710,19 @@ function ContentSection({
           error={error}
           onRetry={onRefetch}
           compact
-          busy={isFetching || fetchStatus === 'paused'}
+          busy={isFetching}
+          paused={fetchStatus === 'paused'}
         />
       ) : null}
 
-      {error && hasRetained && !showOfflineRetained ? (
-        <PartialNotice failedCount={1} noun="content refresh" onRetry={onRefetch} />
+      {showRetainedError ? (
+        <PartialNotice
+          failedCount={1}
+          noun="content refresh"
+          onRetry={onRefetch}
+          busy={isFetching}
+          paused={fetchStatus === 'paused'}
+        />
       ) : null}
 
       {nothingStored ? (
@@ -2433,13 +2735,25 @@ function ContentSection({
       {hasPayloadShape && !heavyReady ? (
         <Surface level="base" padding={theme.spacing.lg}>
           <SkeletonPulse>
-            <Skeleton width="40%" height={11} />
-            <Skeleton width="100%" height={64} style={{ marginTop: theme.spacing.md }} />
+            <Skeleton width="40%" height={scaledLineHeight(theme.type.overline.lineHeight)} />
+            <Skeleton
+              width="100%"
+              height={scaledLineHeight(theme.type.body.lineHeight) * 3}
+              style={{ marginTop: theme.spacing.md }}
+            />
           </SkeletonPulse>
         </Surface>
       ) : null}
 
-      {hasPayloadShape && heavyReady && data ? <StoredContentPayload data={data} /> : null}
+      {hasPayloadShape && heavyReady && data ? (
+        <View
+          style={
+            showOfflineRetained || showRetainedError ? { marginTop: theme.spacing.md } : undefined
+          }
+        >
+          <StoredContentPayload data={data} />
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -2571,7 +2885,12 @@ function GenerationErrorSection({
           {providerLabel ? <Chip label={providerLabel} tone="warning" /> : null}
         </View>
 
-        <Text variant="bodyStrong" tone="danger" selectable style={{ marginTop: theme.spacing.md }}>
+        <Text
+          variant="bodyStrong"
+          tone="primary"
+          selectable
+          style={{ marginTop: theme.spacing.md }}
+        >
           {messageTruncated.text}
           {messageTruncated.clipped
             ? ` … (clipped, ${formatInteger(messageText.length)} ${messageText.length === 1 ? 'character' : 'characters'} total)`
@@ -2612,7 +2931,7 @@ function GenerationErrorSection({
                     role="link"
                     label="Open the OpenRouter logs page for the remaining earlier attempts"
                     accessibilityHint="Opens openrouter.ai in your browser"
-                    onPress={() => openExternal(LOGS_URL)}
+                    onPress={openLogsPage}
                   />
                 </View>
               ) : null}
@@ -2745,12 +3064,11 @@ const styles = StyleSheet.create({
   field: {},
   fieldRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
   fieldLabel: { flex: 1 },
-  fieldValueWrap: { flex: 1, alignItems: 'flex-end' },
   fieldValue: { textAlign: 'right' },
   stacked: {},
   explain: { marginTop: 4 },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
-  verdictRow: { flexDirection: 'row', alignItems: 'center' },
+  verdictRow: { flexDirection: 'row', alignItems: 'flex-start' },
   verdictText: { flexShrink: 1 },
   idRow: { flexDirection: 'row', alignItems: 'flex-start' },
   generationId: { flex: 1, flexShrink: 1 },

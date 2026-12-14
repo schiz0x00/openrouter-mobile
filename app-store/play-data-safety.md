@@ -50,12 +50,12 @@ installation IDs), which this app never touches.
 | Lab logos load from `openrouter.ai` only (device-side): hosted icons at `/images/icons/…`, favicons and provider logo/favicon URLs through `https://openrouter.ai/api/frontend/v1/image-proxy`, which retrieves them upstream from Google's `t0.gstatic.com/faviconV2` or proxies the public source directly — in every case using only a lab's public logo/favicon URL (https only) | `src/lib/catalog/vendorLogos.ts` + `src/components/VendorLogo.tsx` (`expo-image`, `User-Agent: OpenRouterMobile/1.0`, no `Authorization` header). No API key or account data is sent on a logo request, and the logo/favicon URL is public catalog data, not user data — so logos add **no** data type to this form |
 | Release merged-manifest permissions are `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT` and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` | `android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml` (re-verified 2026-12-13). All normal/install-time; none prompts at runtime. `USE_BIOMETRIC`/`USE_FINGERPRINT` are declared by merged libraries — the app never invokes a biometric prompt. `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES`, `WRITE_EXTERNAL_STORAGE` are blocked in `app.json` and absent from the release merged manifest |
 | Only credential-free public data is persisted to disk: the `models` catalog and `providers` (incl. provider icons) queries, plus the logo image cache | `src/lib/storage/queryCache.ts` — an allow-list predicate on query keys; balances, spend and the key list are never written |
-| The user's OpenRouter API key is sent there as a bearer token | `headers.Authorization = \`Bearer ${secret}\`` in `attempt()`, `src/lib/api/client.ts` line 572 |
-| The key is stored in the Android Keystore | `src/lib/storage/vault.ts:345-351` — `expo-secure-store` `setItemAsync`, with `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` |
+| The user's OpenRouter API key is sent there as a bearer token | `headers.Authorization = \`Bearer ${secret}\`` in `attempt()`, `src/lib/api/client.ts` line 611 |
+| The key is stored in the Android Keystore | `src/lib/storage/vault.ts:684-691` — `expo-secure-store` `setItemAsync`, with `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` |
 | The Keystore entry is excluded from backup | `app.json` sets `configureAndroidBackup: true`; the plugin writes `secure_store_backup_rules.xml` / `secure_store_data_extraction_rules.xml`, both of which contain `<exclude domain="sharedpref" path="SecureStore"/>` |
-| Theme preference goes to AsyncStorage and stays on the device | `src/theme/ThemeProvider.tsx:18` — key `or.theme.v1`. Never transmitted. |
+| Theme preference goes to AsyncStorage and stays on the device | `src/theme/ThemeProvider.tsx:22` — key `or.theme.v1`. Never transmitted. |
 | Marketplace-visibility preference goes to AsyncStorage and is sent to OpenRouter only as the `X-OpenRouter-App-Visibility: hidden` header | `src/lib/storage/preferences.ts` — key `or.appVisibility.v1` (the stored value is the literal `'hidden'`; absent means visible). Transmitted only as that header, and it never identifies the user: it carries no account id, key or device identifier, so it declares no additional data type below |
-| The credential *profile* (redacted label, tier, user id) goes to AsyncStorage | `src/lib/storage/vault.ts:34`, key `or.credentialProfile.v1`. Contains the **masked** key (`sk-or-v1-0e6f…1c96`) via `maskSecret`, never the raw secret, plus `creator_user_id` from `GET /api/v1/key`. That identifier is the "User ID" declared below. |
+| The credential *profile* (redacted label, tier, user id) goes to AsyncStorage | `src/lib/storage/vault.ts:50`, key `or.credentialProfile.v1`. Contains the **masked** key (`sk-or-v1-0e6f…1c96`) via `maskSecret`, never the raw secret, plus `creator_user_id` from `GET /api/v1/key`. That identifier is the "User ID" declared below. |
 | The raw key also lives in a module-level in-memory variable | `src/lib/storage/vault.ts` `memorySecret` — never serialised, cleared on disconnect and on credential change |
 | Nothing is logged | `grep -rn "console\." src/` returns **zero** matches outside tests; `no-console` is an ESLint error-grade guard across `src/` |
 | The Zustand credential store is not persisted | `src/state/credential.ts` — no `persist` middleware, no AsyncStorage backing |
@@ -173,8 +173,11 @@ where "prominent" means it is in normal app usage and not buried in a menu or a 
 
 The app satisfies this: `src/app/connect.tsx` is a dedicated, first-run screen that states, before
 the key is entered, exactly what the key is, where it will be sent, and what it can do. Above the
-paste field it always shows, verbatim: "The key is sent only to openrouter.ai to verify it, then stored only on this device." (`DESTINATION_DISCLOSURE` in `connect.tsx`.) And whenever the
-on-screen guidance is the Management tier, it additionally shows above the field, verbatim: "A Management key can create and delete every key. Add a spend limit and expiry before pasting it." (`MANAGEMENT_CONSEQUENCE` in `connect.tsx`.) The pasting of the key is the affirmative action.
+paste field it shows, verbatim on native: "Only to openrouter.ai to verify; stored here."
+(`DESTINATION_DISCLOSURE` in `connect.tsx`.) On web, where storage is ephemeral, it shows instead,
+verbatim: "Only to openrouter.ai to verify; stored only in memory for this browsing session — any script on this origin could read it."
+(`DESTINATION_DISCLOSURE_EPHEMERAL` in `connect.tsx`.) And whenever the
+on-screen guidance is the Management tier, it additionally shows above the field, verbatim: "A Management key can create, edit and delete every key. Add a spend limit and expiry before pasting it." (`MANAGEMENT_CONSEQUENCE` in `connect.tsx`.) The pasting of the key is the affirmative action.
 Keep that screen text intact — it is a policy artifact, not decoration.
 
 **This form and the Apple App Privacy label now agree.** An earlier draft of this file answered
@@ -198,7 +201,9 @@ i.e. OpenRouter.
 An in-app privacy disclosure **does** exist: Settings → **LEGAL** carries either the
 hosted Privacy policy / Terms of service rows (once `LEGAL_DOMAIN` in
 `src/lib/legal.ts` is configured) or, while it is unset, a "Privacy & terms — shown in
-app" row that expands the policy's substance (`DATA_SUMMARY`) without leaving the app.
+app" row that expands the policy's substance (`buildDataSummary(isEphemeralStorage())` in
+`src/lib/legal.ts`, called from Settings with the vault's ephemeral-storage fact, not
+`Platform.OS`) without leaving the app.
 What is still missing is only the **hosted public URL** itself — there is no `app.json`
 link and `LEGAL_DOMAIN` is still empty, so there is no live `https://…/privacy` to paste
 into Play Console until the developer publishes `privacy-policy.md` on a domain they own

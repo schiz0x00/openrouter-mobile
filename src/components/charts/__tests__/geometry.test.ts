@@ -82,6 +82,24 @@ describe('niceTicks', () => {
     expect(niceTicks(1e18, 1e18 + 128)).toEqual([1e18]);
   });
 
+  it('emits an exact zero tick at the endpoint of an all-negative axis', () => {
+    // Regression (#20): the zero endpoint is reached by repeated addition
+    // (-0.4 + 0.1 + …) and the residue (-2.77e-17) survived `toPrecision(12)`
+    // as an exponential tick label ("-$2.77556e-17") that inflated the axis
+    // gutter. The endpoint must be emitted exactly so the `$0` tick exists.
+    expect(niceTicks(-0.4, 0)).toEqual([-0.4, -0.3, -0.2, -0.1, 0]);
+    expect(niceTicks(-0.04, 0)).toEqual([-0.04, -0.03, -0.02, -0.01, 0]);
+    for (let cents = 2; cents <= 99; cents++) {
+      const ticks = niceTicks(-cents / 100, 0);
+      expect(ticks[ticks.length - 1]).toBe(0);
+      expect(ticks.every((t) => t === 0 || Math.abs(t) > 1e-9)).toBe(true);
+    }
+  });
+
+  it('snaps the accumulated endpoint on a positive axis too', () => {
+    expect(niceTicks(0.1, 0.4)).toEqual([0.1, 0.2, 0.3, 0.4]);
+  });
+
   it('keeps fractional steps for money-sized domains', () => {
     // The count clamp must not leak into the generic axis: a $1 domain
     // legitimately steps by $0.50.

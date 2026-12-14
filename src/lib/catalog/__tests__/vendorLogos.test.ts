@@ -1,6 +1,12 @@
 import {
+  LOADED_URIS,
   buildProviderIconMap,
+  clearLoadedLogoUris,
+  clearVendorLogoCaches,
+  evictLoaded,
   initialsForVendor,
+  loadedEpoch,
+  markLoaded,
   normalizeVendor,
   vendorLogoCandidates,
   type ProviderIconMap,
@@ -76,6 +82,77 @@ describe('initialsForVendor', () => {
       expect(() => initialsForVendor(bad as unknown as string)).not.toThrow();
       expect(initialsForVendor(bad as unknown as string)).toBe('?');
     }
+  });
+});
+
+describe('initialsForVendor segmenter caching', () => {
+  const intl = Intl as unknown as { Segmenter: unknown };
+  const originalSegmenter = intl.Segmenter;
+
+  afterEach(() => {
+    intl.Segmenter = originalSegmenter;
+  });
+
+  function freshModule(): typeof import('../vendorLogos') {
+    let mod: typeof import('../vendorLogos') | undefined;
+    jest.isolateModules(() => {
+      mod = require('../vendorLogos') as typeof import('../vendorLogos');
+    });
+    if (!mod) throw new Error('isolated vendorLogos module did not load');
+    return mod;
+  }
+
+  it('constructs Intl.Segmenter at most once, and never for plain ASCII slugs', () => {
+    let constructions = 0;
+    class CountingSegmenter extends (originalSegmenter as typeof Intl.Segmenter) {
+      constructor() {
+        super(undefined, { granularity: 'grapheme' });
+        constructions += 1;
+      }
+    }
+    intl.Segmenter = CountingSegmenter;
+    const mod = freshModule();
+
+    // ASCII fast path: no segmenter construction at all, however often called.
+    expect(mod.initialsForVendor('anthropic labs')).toBe('AL');
+    expect(mod.initialsForVendor('anthropic labs')).toBe('AL');
+    expect(mod.initialsForVendor('openai')).toBe('O');
+    expect(constructions).toBe(0);
+
+    // Non-ASCII names share the single lazily-built segmenter; repeats hit
+    // the initials memo instead of segmenting again.
+    expect(mod.initialsForVendor('中文实验室')).toBe('中');
+    expect(mod.initialsForVendor('中文实验室')).toBe('中');
+    expect(mod.initialsForVendor('Лаборатория ИИ')).toBe('ЛИ');
+    expect(constructions).toBe(1);
+  });
+
+  it('caches the construction failure and falls back to the first code point', () => {
+    let attempts = 0;
+    class ThrowingSegmenter {
+      constructor() {
+        attempts += 1;
+        throw new Error('no ICU data');
+      }
+    }
+    intl.Segmenter = ThrowingSegmenter;
+    const mod = freshModule();
+
+    expect(mod.initialsForVendor('中文实验室')).toBe('中');
+    expect(mod.initialsForVendor('🚀')).toBe('🚀');
+    expect(mod.initialsForVendor('مختبر النماذج')).toBe('ما');
+    // The failure is memoized: later non-ASCII calls do not retry construction.
+    expect(attempts).toBe(1);
+  });
+
+  it('works when Intl.Segmenter does not exist at all', () => {
+    intl.Segmenter = undefined;
+    const mod = freshModule();
+
+    expect(mod.initialsForVendor('中文实验室')).toBe('中');
+    expect(mod.initialsForVendor('🚀')).toBe('🚀');
+    expect(mod.initialsForVendor('anthropic')).toBe('A');
+    expect(mod.initialsForVendor('')).toBe('?');
   });
 });
 
@@ -410,5 +487,58 @@ describe('prototype-chain safety', () => {
       { slug: 'xai', displayName: 'xAI Inc', icon: { url: '/images/icons/XAI.svg' } },
     ]);
     expect(map['xai']).toBe('/images/icons/XAI.svg');
+  });
+});
+
+describe('loaded-mark cache and clearVendorLogoCaches', () => {
+  it('records loaded URIs, refreshes recency, evicts on error, and caps FIFO', () => {
+    clearVendorLogoCaches();
+    markLoaded('https://openrouter.ai/images/icons/A.svg');
+    expect(LOADED_URIS.has('https://openrouter.ai/images/icons/A.svg')).toBe(true);
+    evictLoaded('https://openrouter.ai/images/icons/A.svg');
+    expect(LOADED_URIS.has('https://openrouter.ai/images/icons/A.svg')).toBe(false);
+
+    // Bounded at 200, oldest evicted first; re-marking refreshes recency.
+    for (let i = 0; i < 200; i += 1) markLoaded(`https://example.com/icon-${i}.svg`);
+    markLoaded('https://example.com/icon-0.svg');
+    markLoaded('https://example.com/icon-200.svg');
+    expect(LOADED_URIS.size).toBe(200);
+    expect(LOADED_URIS.has('https://example.com/icon-0.svg')).toBe(true);
+    expect(LOADED_URIS.has('https://example.com/icon-1.svg')).toBe(false);
+    expect(LOADED_URIS.has('https://example.com/icon-200.svg')).toBe(true);
+  });
+
+  it('empties every logo memo in one clear and bumps the loaded epoch', () => {
+    markLoaded('https://openrouter.ai/images/icons/B.svg');
+    const providers = [{ slug: 'clear-lab', icon: { url: '/images/icons/Clear.svg' } }];
+    const icons = buildProviderIconMap(providers);
+    expect(buildProviderIconMap(providers)).toBe(icons);
+    const candidates = vendorLogoCandidates('clear-lab', icons);
+    expect(vendorLogoCandidates('clear-lab', icons)).toBe(candidates);
+
+    const epochBefore = loadedEpoch();
+    clearVendorLogoCaches();
+
+    expect(LOADED_URIS.size).toBe(0);
+    expect(loadedEpoch()).toBe(epochBefore + 1);
+    // The provider-icon memo is dropped: the same array identity rebuilds a
+    // fresh (equal) map instead of handing back the pre-clear one.
+    const rebuilt = buildProviderIconMap(providers);
+    expect(rebuilt).not.toBe(icons);
+    expect(rebuilt).toEqual(icons);
+    // The candidate memo is dropped with it: even the *same* icons identity
+    // recomputes a fresh candidate list instead of returning the cached one.
+    const freshCandidates = vendorLogoCandidates('clear-lab', icons);
+    expect(freshCandidates).not.toBe(candidates);
+    expect(freshCandidates).toEqual(candidates);
+  });
+
+  it('aliases the clear under the loaded-set name', () => {
+    expect(clearLoadedLogoUris).toBe(clearVendorLogoCaches);
+    markLoaded('https://openrouter.ai/images/icons/C.svg');
+    const epochBefore = loadedEpoch();
+    clearLoadedLogoUris();
+    expect(LOADED_URIS.size).toBe(0);
+    expect(loadedEpoch()).toBe(epochBefore + 1);
   });
 });

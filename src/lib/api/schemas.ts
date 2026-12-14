@@ -62,6 +62,34 @@ const numericRequired = z.union([z.number(), z.string()]).transform((v, ctx) => 
   return n;
 });
 
+/**
+ * A count (requests, tokens, media, fetches): like `numeric`, unparseable
+ * degrades to `null` (unavailable) — but a count is never negative or
+ * fractional, so anything else becomes `null` too instead of rendering
+ * impossible figures (`-5 tokens`, tiles that do not sum to their total).
+ * `'12.0'` parses to the integer 12 and stays; money fields keep plain
+ * `numeric` so legitimate negative refunds survive.
+ */
+const count = numeric.transform((v) => (v !== null && Number.isInteger(v) && v >= 0 ? v : null));
+
+/**
+ * A required non-negative integer count (`assigned_count`): like
+ * `totalCount`'s rule, but as a parse *failure* — these schemas answer a
+ * mutation, so a malformed count must error and roll back rather than fold
+ * a negative/fractional delta into the cached tallies. String values must
+ * be plain decimal (`'0x10'` is not a count).
+ */
+const nonNegativeIntRequired = z.union([z.number(), z.string()]).transform((v, ctx) => {
+  const s = typeof v === 'string' ? v.trim() : v;
+  const n = typeof s === 'number' ? s : Number(s);
+  const isDecimalString = typeof s !== 'string' || /^-?\d+(?:\.\d+)?$/.test(s);
+  if (s === '' || !isDecimalString || !Number.isInteger(n) || n < 0) {
+    ctx.addIssue({ code: 'custom', message: 'Expected a non-negative integer' });
+    return z.NEVER;
+  }
+  return n;
+});
+
 const nullableString = z.string().nullable().optional();
 
 /**
@@ -69,14 +97,23 @@ const nullableString = z.string().nullable().optional();
  * `lib/analytics/rows.ts` (`PROSE_STRIP_RE` / `sanitiseCellText`): strip
  * C0/C1 controls, the bidi marks/overrides/isolates (U+200E/U+200F,
  * U+202A-U+202E, U+2066-U+2069, U+FEFF, U+061C) and the zero-display
- * spoofers (U+00AD, U+180E, U+200B, U+2060-U+2064, U+20D0-U+20FF and the
+ * spoofers (U+00AD, U+034F, U+115F, U+1160, U+17B4-U+17B5, U+180E, U+200B,
+ * U+2060-U+2069, U+20D0-U+20FF, U+3164, U+FFA0, U+FFF9-U+FFFB and the
  * Unicode tags U+E0001, U+E0020-U+E007F) that let a workspace/org-admin-
  * crafted name visually reorder or spoof the text beside it on a member's
  * screen, trim, and cap at 256 code points so a megabyte name cannot jank
  * the screens and accessibility labels it flows into.
  */
 const DISPLAY_CONTROL_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u20D0-\u20FF\uFEFF\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
+/**
+ * The prose variant of the class above: identical except U+0009 (tab) and
+ * U+000A (newline) survive, so a multi-line description keeps its line
+ * breaks and indentation while every spoofing/format code point is still
+ * stripped (see `proseStrOrNull`).
+ */
+const PROSE_DISPLAY_CONTROL_RE =
+  /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
 const WHITESPACE_CP_RE = /^\s$/u;
 
 /** Mirrors `DISPLAY_CONTROL_RE` for one code point (the bounded scan). */
@@ -85,19 +122,30 @@ function isDisplayStrippedCodePoint(cp: number): boolean {
     cp <= 0x1f ||
     (cp >= 0x7f && cp <= 0x9f) ||
     cp === 0x00ad ||
+    cp === 0x034f ||
     cp === 0x061c ||
+    cp === 0x115f ||
+    cp === 0x1160 ||
+    (cp >= 0x17b4 && cp <= 0x17b5) ||
     cp === 0x180e ||
     cp === 0x200b ||
     cp === 0x200e ||
     cp === 0x200f ||
     (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2060 && cp <= 0x2064) ||
-    (cp >= 0x2066 && cp <= 0x2069) ||
+    (cp >= 0x2060 && cp <= 0x2069) ||
     (cp >= 0x20d0 && cp <= 0x20ff) ||
+    cp === 0x3164 ||
     cp === 0xfeff ||
+    cp === 0xffa0 ||
+    (cp >= 0xfff9 && cp <= 0xfffb) ||
     cp === 0xe0001 ||
     (cp >= 0xe0020 && cp <= 0xe007f)
   );
+}
+
+/** Mirrors `PROSE_DISPLAY_CONTROL_RE`: the display class minus tab/newline. */
+function isProseStrippedCodePoint(cp: number): boolean {
+  return cp !== 0x09 && cp !== 0x0a && isDisplayStrippedCodePoint(cp);
 }
 
 /**
@@ -112,9 +160,14 @@ function isDisplayStrippedCodePoint(cp: number): boolean {
  * slice-after-trim shape (a space straddling the cap stays); only a fully
  * scanned result is end-trimmed — the same shape as `sanitiseCellText`.
  */
-function sanitizeBoundedString(value: string, maxCodePoints: number): string {
+function sanitizeBoundedStringWithStrip(
+  value: string,
+  maxCodePoints: number,
+  stripRe: RegExp,
+  isStripped: (cp: number) => boolean
+): string {
   if (value.length <= maxCodePoints) {
-    return value.replace(DISPLAY_CONTROL_RE, '').trim();
+    return value.replace(stripRe, '').trim();
   }
   let out = '';
   let count = 0;
@@ -126,7 +179,7 @@ function sanitizeBoundedString(value: string, maxCodePoints: number): string {
   let pendingWs = '';
   let truncated = false;
   for (const cp of value) {
-    if (isDisplayStrippedCodePoint(cp.codePointAt(0)!)) continue;
+    if (isStripped(cp.codePointAt(0)!)) continue;
     if (WHITESPACE_CP_RE.test(cp)) {
       if (count > 0 && pendingWs.length < maxCodePoints) pendingWs += cp;
       continue;
@@ -150,6 +203,26 @@ function sanitizeBoundedString(value: string, maxCodePoints: number): string {
   return out;
 }
 
+/** Single-line display strip (controls including tab/newline removed). */
+function sanitizeBoundedString(value: string, maxCodePoints: number): string {
+  return sanitizeBoundedStringWithStrip(
+    value,
+    maxCodePoints,
+    DISPLAY_CONTROL_RE,
+    isDisplayStrippedCodePoint
+  );
+}
+
+/** Prose strip: tab/newline preserved, everything else in the class removed. */
+function sanitizeBoundedProseString(value: string, maxCodePoints: number): string {
+  return sanitizeBoundedStringWithStrip(
+    value,
+    maxCodePoints,
+    PROSE_DISPLAY_CONTROL_RE,
+    isProseStrippedCodePoint
+  );
+}
+
 function sanitizeDisplayString(value: string): string {
   return sanitizeBoundedString(value, 256);
 }
@@ -165,7 +238,8 @@ function sanitizeDisplayString(value: string): string {
  * scan above, so one oversized or spoofed machine string cannot be
  * retained whole in cache or screen state. The cap is far above any real
  * id/url/hash; long prose bodies do not use this producer (see
- * `proseStrOrNull` and the generation-content fields, which stay verbatim).
+ * `proseStrOrNull`, which has its own prose-preserving bound, and the
+ * generation-content fields, which stay verbatim).
  */
 const MACHINE_STRING_MAX_CODEPOINTS = 4096;
 const strOrNull = nullableString.transform((v) => {
@@ -175,12 +249,25 @@ const strOrNull = nullableString.transform((v) => {
 });
 
 /**
- * A long prose string (`model.description`) that stays verbatim: vendor
- * descriptions are routinely six-plus lines, so the single-line display
- * strip (which removes newlines/tabs) and the 256-point display cap must
- * not flatten them. Only `''` is coerced to `null`, like `strOrNull`.
+ * A long prose string (`model.description`): vendor descriptions are
+ * routinely six-plus lines, so the single-line display strip and the
+ * 256-point display cap must not flatten them — but the value is still
+ * sanitised at the boundary. The prose strip removes the display-control
+ * class above except tab/newline (line breaks and indentation survive),
+ * the result is trimmed and capped at 8192 code points with the bounded
+ * scan, and a value that is nothing but controls/whitespace becomes
+ * `null`, like `strOrNull`. Without the cap/strip a multi-megabyte
+ * description was retained whole (and re-parsed) in the persisted
+ * catalog; the model screen already strips+caps at render, so this only
+ * bounds retention without changing what renders for real descriptions.
+ * Explicit `null` stays `null` and a missing field stays `undefined`.
  */
-const proseStrOrNull = nullableString.transform((v) => (v === '' ? null : v));
+const PROSE_STRING_MAX_CODEPOINTS = 8192;
+const proseStrOrNull = nullableString.transform((v) => {
+  if (v === null || v === undefined) return v;
+  const sanitized = sanitizeBoundedProseString(v, PROSE_STRING_MAX_CODEPOINTS);
+  return sanitized === '' ? null : sanitized;
+});
 
 /**
  * The generation-id rule, shared by the generation schema below, the
@@ -213,15 +300,43 @@ const generationIdSchema = z.string().transform((v, ctx) => {
 });
 
 /**
+ * Whether a string is well-formed UTF-16 (no unpaired surrogates) — the
+ * same rejection `isCatalogModelId` in the Models tab applies, mirrored
+ * here so this schema boundary drops lone-surrogate ids outright. Such
+ * an id passes every character-class check below, then throws
+ * `URIError: URI malformed` the first time anything percent-encodes it
+ * (detail href, page URL), i.e. it persisted as an untappable row.
+ * `String.prototype.isWellFormed` (ES2024) where the engine has it, with
+ * a surrogate-pair scan as the fallback for older Hermes.
+ */
+function isWellFormedString(value: string): boolean {
+  const candidate = value as string & { isWellFormed?: () => boolean };
+  if (typeof candidate.isWellFormed === 'function') return candidate.isWellFormed();
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Whether a model id is safe to fetch with, echo, copy and build URLs
  * from — an exact mirror of `isSafeIdentifier` in `./openrouter` (bounded
  * length, no whitespace/control/BiDi/format characters, backslash/`%`/`#`/
- * `?`, and no empty or dot segments). Duplicated rather than imported:
+ * `?`, no ill-formed (lone-surrogate) strings, and no empty or dot
+ * segments). Duplicated rather than imported:
  * `openrouter.ts` imports this module, so importing back would be a cycle.
  * Keep the two in agreement when either changes.
  */
 function isSafeModelIdentifier(value: string): boolean {
   if (!value || value.length > 256) return false;
+  if (!isWellFormedString(value)) return false;
   if (/[\s\u0000-\u001F\u007F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\\%#?]/.test(value)) {
     return false;
   }
@@ -294,6 +409,29 @@ const requiredSlug = z.string().transform((v, ctx) => {
     return z.NEVER;
   }
   return sanitized;
+});
+
+/**
+ * A required machine id (`byok.id`, `guardrail.id`, assignment `key_hash` /
+ * `user_id`): numeric ids coerce to string (the `workspaceId` pattern, so
+ * one numeric id cannot fail a whole list), and a blank id *fails* — an
+ * empty id keys FlatList rows at `''`, bleeding row-local state, and turns
+ * actions into degenerate `PATCH /byok/` / `DELETE /guardrails/` calls.
+ * Whole-list parse failure is the honest outcome here, consistent with the
+ * strictness rationale for security-relevant lists (see `isolateRows`): a
+ * malformed policy row must never be silently dropped.
+ */
+const requiredId = z.union([z.string(), z.number()]).transform((v, ctx) => {
+  if (typeof v === 'number' && !Number.isFinite(v)) {
+    ctx.addIssue({ code: 'custom', message: 'Expected a finite id' });
+    return z.NEVER;
+  }
+  const s = String(v).trim();
+  if (s === '') {
+    ctx.addIssue({ code: 'custom', message: 'Expected a non-empty id' });
+    return z.NEVER;
+  }
+  return s;
 });
 
 /**
@@ -391,27 +529,124 @@ function isSecretShapedField(name: string): boolean {
   const n = name.toLowerCase().replace(/[-_\s]/g, '');
   if (n.includes('hash')) return false;
   if (n === 'bearer' || n === 'auth' || n === 'value') return true;
-  return /(?:keys|key|keyvalue|secrets|secret|tokens|token|password|passwd|credentials|credential|plaintext)$/.test(
-    n
-  );
+  if (
+    /(?:keys|key|keyvalue|secrets|secret|tokens|token|password|passwd|credentials|credential|plaintext)$/.test(
+      n
+    )
+  ) {
+    return true;
+  }
+  // The `*_value` / `*_material` family: `token_value`, `secretValue`,
+  // `key_material` normalise to `tokenvalue`/`keymaterial`, matching
+  // neither rule above. A secret-shaped stem + value/material suffix is
+  // key material by another name; a benign stem (`somevalue`) is not.
+  for (const suffix of ['value', 'material'] as const) {
+    if (n.length > suffix.length && n.endsWith(suffix)) {
+      const stem = n.slice(0, -suffix.length);
+      if (/(key|secret|token|password|passwd|credential|auth|bearer|plaintext)/.test(stem)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
- * Recursively delete secret-shaped fields from a parsed `looseObject`
- * record, descending into plain objects and arrays — a shallow top-level
- * strip left `{metadata: {api_key: …}}` retained whole. Applied to the
- * account records the server could otherwise use to park plaintext key
- * material in client state: API keys, org members, workspaces, budgets.
+ * Depth cap for the secret strip below. `JSON.parse` accepts ~30k-deep
+ * nesting; a recursive strip throws `RangeError` long before that, and
+ * Zod propagates a transform throw straight out of `safeParse` (a raw
+ * non-`ApiError` escapes `requestTyped`). The strip is therefore
+ * iterative with an explicit stack, and subtrees beyond this depth —
+ * unknown extras by definition — are replaced with `{}`.
  */
-function stripSecretShapedFields(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stripSecretShapedFields);
-  if (value === null || typeof value !== 'object') return value;
+const SECRET_STRIP_MAX_DEPTH = 64;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object') return false;
   const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return value;
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Delete secret-shaped fields from a parsed `looseObject` record,
+ * descending into plain objects and arrays — a shallow top-level strip
+ * left `{metadata: {api_key: …}}` retained whole. Applied to the account
+ * records the server could otherwise use to park plaintext key material
+ * in client state.
+ *
+ * `knownKeys` exempts the record's own declared fields at the top level
+ * only: `is_management_key` / `is_provisioning_key` normalise to names
+ * ending in `key`, and stripping them broke the Management chip. Nested
+ * objects get no exemption — a secret-shaped field anywhere below the
+ * record root is unknown by definition and is dropped.
+ */
+function stripSecretShapedFields(value: unknown, knownKeys?: ReadonlySet<string>): unknown {
+  if (!Array.isArray(value) && !isPlainRecord(value)) return value;
+  const rootOut: unknown = Array.isArray(value) ? [] : {};
+  const stack: {
+    src: unknown[] | Record<string, unknown>;
+    out: unknown[] | Record<string, unknown>;
+    depth: number;
+  }[] = [
+    {
+      src: value as unknown[] | Record<string, unknown>,
+      out: rootOut as unknown[] | Record<string, unknown>,
+      depth: 0,
+    },
+  ];
+  const place = (
+    out: unknown[] | Record<string, unknown>,
+    key: string | number,
+    child: unknown,
+    depth: number
+  ) => {
+    if (Array.isArray(child) || isPlainRecord(child)) {
+      if (depth + 1 > SECRET_STRIP_MAX_DEPTH) {
+        (out as Record<string, unknown>)[key] = {};
+        return;
+      }
+      const childOut: unknown = Array.isArray(child) ? [] : {};
+      (out as Record<string, unknown>)[key] = childOut;
+      stack.push({
+        src: child as unknown[] | Record<string, unknown>,
+        out: childOut as unknown[] | Record<string, unknown>,
+        depth: depth + 1,
+      });
+      return;
+    }
+    (out as Record<string, unknown>)[key] = child;
+  };
+  while (stack.length > 0) {
+    const { src, out, depth } = stack.pop()!;
+    if (Array.isArray(src)) {
+      for (let i = 0; i < src.length; i += 1) place(out, i, src[i], depth);
+    } else {
+      for (const [k, v] of Object.entries(src)) {
+        if (
+          !(depth === 0 && knownKeys !== undefined && knownKeys.has(k)) &&
+          isSecretShapedField(k)
+        ) {
+          continue;
+        }
+        place(out, k, v, depth);
+      }
+    }
+  }
+  return rootOut;
+}
+
+/**
+ * Allowlist pick (the BYOK treatment): build the parsed record from
+ * `knownKeys` ONLY, dropping every unknown field — secret-shaped or not
+ * (`session`, `cookie`, `invite_url`, `token_value`, …). A suffix
+ * denylist is whack-a-mole; on the PII-densest closed records (members,
+ * workspaces, budgets) the safe direction is to keep exactly the fields
+ * the schema declares and nothing else.
+ */
+function pickKnownFields(v: unknown, knownKeys: ReadonlySet<string>): unknown {
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (isSecretShapedField(k)) continue;
-    out[k] = stripSecretShapedFields(v);
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (knownKeys.has(k)) out[k] = val;
   }
   return out;
 }
@@ -449,8 +684,23 @@ function openReadEnum<const T extends readonly [string, ...string[]]>(values: T)
   return z.union([z.enum(values), z.string()]).transform((v) => v as T[number]);
 }
 
-/** The reset cadences both budget reads accept — now open to future values. */
-const resetIntervalSchema = openReadEnum(['daily', 'weekly', 'monthly']);
+/**
+ * The reset cadences both budget reads accept — open to future values,
+ * but normalised here and only here: `'Daily'`/`' daily '` must land on
+ * the canonical `'daily'` key (the generic `openReadEnum` above stays
+ * verbatim for regions/filters, whose case the server owns), and a
+ * blank string reads as `'lifetime'`. Call sites keep `.nullish()`:
+ * `null` (and a missing field) is the lifetime budget's wire form and
+ * passes through untouched. Unknown cadences (e.g. `'yearly'`) survive
+ * lowercased, cast to the known union exactly as `openReadEnum` shaded
+ * them — display code must still render them verbatim, never assume
+ * exhaustiveness. Workspaces also canonicalises defensively
+ * (`canonicalCadence`), so old cached rows agree with fresh parses.
+ */
+const resetIntervalSchema = z.string().transform((v) => {
+  const n = v.trim().toLowerCase();
+  return (n === '' ? 'lifetime' : n) as 'daily' | 'weekly' | 'monthly';
+});
 
 /**
  * Per-row isolation for the **public catalog** lists (models, providers,
@@ -490,7 +740,20 @@ function isolateRows<T extends z.ZodType>(rowSchema: T) {
  * Unknown values are narrowed at the display/edit boundary instead
  * (`asResetChoice` in `app/key/[hash].tsx`) and surfaced verbatim alongside it.
  */
-export const limitResetSchema = z.string().nullish().catch(null);
+export const limitResetSchema = z
+  .string()
+  .nullish()
+  .transform((v) => {
+    if (v === null || v === undefined) return v;
+    // Sanitise like every other displayed string (`trimmedStrOrNull`):
+    // strip controls/BiDi/format spoofers and cap at 256 code points, so a
+    // drifted/crafted cadence cannot be retained whole in cache or reorder
+    // the sentence it renders into. Empty after stripping reads as `null`
+    // (unsaid), never as a blank cadence. Known cadences pass unchanged.
+    const sanitized = sanitizeDisplayString(v);
+    return sanitized === '' ? null : sanitized;
+  })
+  .catch(null);
 
 /**
  * The free-tier daily quota is display-only, but its `numericRequired`
@@ -514,39 +777,72 @@ export const freeModelQuotaSchema = z
  * call. `is_management_key` replaced the deprecated `is_provisioning_key`; we
  * read the new name and never branch on the old alias.
  */
+/**
+ * Declared `/key` fields, exempt from the secret strip at the record root:
+ * `is_management_key`/`is_provisioning_key` end in `key` and must survive.
+ * `/key` seeds the parsed record straight into the query cache (the
+ * credential probe), so a secret-shaped extra must never ride it there.
+ */
+const KEY_INFO_KNOWN_KEYS = new Set([
+  'label',
+  'limit',
+  'limit_remaining',
+  'limit_reset',
+  'include_byok_in_limit',
+  'usage',
+  'usage_daily',
+  'usage_weekly',
+  'usage_monthly',
+  'byok_usage',
+  'byok_usage_daily',
+  'byok_usage_weekly',
+  'byok_usage_monthly',
+  'is_free_tier',
+  'is_management_key',
+  'is_provisioning_key',
+  'creator_user_id',
+  'organization_id',
+  'workspace_id',
+  'allowed_data_regions',
+  'free_model_daily_requests',
+  'expires_at',
+]);
+
 export const keyInfoSchema = envelope(
-  z.looseObject({
-    // Sanitised display string: a blank/whitespace label becomes `undefined`
-    // so the `info.label ?? maskSecret(secret)` fallback fires instead of
-    // rendering a blank key name, and control/bidi characters in a crafted
-    // label are stripped before it is persisted and displayed.
-    label: trimmedStrOrNull,
-    limit: numeric,
-    limit_remaining: numeric,
-    limit_reset: limitResetSchema,
-    // Fail-soft booleans (`softBool`): a `'true'` string parses, any other
-    // drift becomes null (unavailable) — never a failed `/key` parse. A null
-    // `is_management_key` degrades the tier to regular, which is fail-closed
-    // and preferable to bricking connect/verify over a display field.
-    include_byok_in_limit: softBool.nullish(),
-    usage: numeric,
-    usage_daily: numeric,
-    usage_weekly: numeric,
-    usage_monthly: numeric,
-    byok_usage: numeric,
-    byok_usage_daily: numeric,
-    byok_usage_weekly: numeric,
-    byok_usage_monthly: numeric,
-    is_free_tier: softBool.nullish(),
-    is_management_key: softBool.nullish(),
-    is_provisioning_key: softBool.nullish(),
-    creator_user_id: strOrNull,
-    organization_id: strOrNull,
-    workspace_id: strOrNull,
-    allowed_data_regions: softStringArray.nullish(),
-    free_model_daily_requests: freeModelQuotaSchema,
-    expires_at: softStrOrNull,
-  })
+  z
+    .looseObject({
+      // Sanitised display string: a blank/whitespace label becomes `undefined`
+      // so the `info.label ?? maskSecret(secret)` fallback fires instead of
+      // rendering a blank key name, and control/bidi characters in a crafted
+      // label are stripped before it is persisted and displayed.
+      label: trimmedStrOrNull,
+      limit: numeric,
+      limit_remaining: numeric,
+      limit_reset: limitResetSchema,
+      // Fail-soft booleans (`softBool`): a `'true'` string parses, any other
+      // drift becomes null (unavailable) — never a failed `/key` parse. A null
+      // `is_management_key` degrades the tier to regular, which is fail-closed
+      // and preferable to bricking connect/verify over a display field.
+      include_byok_in_limit: softBool.nullish(),
+      usage: numeric,
+      usage_daily: numeric,
+      usage_weekly: numeric,
+      usage_monthly: numeric,
+      byok_usage: numeric,
+      byok_usage_daily: numeric,
+      byok_usage_weekly: numeric,
+      byok_usage_monthly: numeric,
+      is_free_tier: softBool.nullish(),
+      is_management_key: softBool.nullish(),
+      is_provisioning_key: softBool.nullish(),
+      creator_user_id: strOrNull,
+      organization_id: strOrNull,
+      workspace_id: strOrNull,
+      allowed_data_regions: softStringArray.nullish(),
+      free_model_daily_requests: freeModelQuotaSchema,
+      expires_at: softStrOrNull,
+    })
+    .transform((v) => stripSecretShapedFields(v, KEY_INFO_KNOWN_KEYS) as typeof v)
 );
 
 /* ---------------------------------------------------- GET /api/v1/credits -- */
@@ -612,7 +908,38 @@ export const apiKeySchema = z.looseObject({
  * one-time `key` sibling on `createdApiKeySchema` is added after this
  * transform and therefore survives.
  */
-const apiKeyRecordSchema = apiKeySchema.transform((v) => stripSecretShapedFields(v) as typeof v);
+/** Declared `/keys` fields, exempt from the secret strip at the record root. */
+const API_KEY_KNOWN_KEYS = new Set([
+  'hash',
+  'name',
+  'label',
+  'limit',
+  'limit_remaining',
+  'limit_reset',
+  'usage',
+  'usage_daily',
+  'usage_weekly',
+  'usage_monthly',
+  'byok_usage',
+  'byok_usage_daily',
+  'byok_usage_weekly',
+  'byok_usage_monthly',
+  'is_free_tier',
+  'is_provisioning_key',
+  'is_management_key',
+  'disabled',
+  'include_byok_in_limit',
+  'external_user',
+  'creator_user_id',
+  'workspace_id',
+  'expires_at',
+  'created_at',
+  'updated_at',
+]);
+
+const apiKeyRecordSchema = apiKeySchema.transform(
+  (v) => stripSecretShapedFields(v, API_KEY_KNOWN_KEYS) as typeof v
+);
 export type ApiKeyRecord = z.infer<typeof apiKeyRecordSchema>;
 
 export const apiKeyListSchema = envelope(z.array(apiKeyRecordSchema));
@@ -672,10 +999,11 @@ export const activityItemSchema = z.looseObject({
   provider_name: trimmedStrOrNull.catch(null),
   usage: numeric,
   byok_usage_inference: numeric,
-  requests: numeric,
-  prompt_tokens: numeric,
-  completion_tokens: numeric,
-  reasoning_tokens: numeric,
+  // Counts, not money: negative/fractional values degrade to null (`count`).
+  requests: count,
+  prompt_tokens: count,
+  completion_tokens: count,
+  reasoning_tokens: count,
   workspace_id: softStrOrNull,
 });
 
@@ -837,6 +1165,47 @@ export const modelPricingSchema = z.looseObject({
     .nullish(),
 });
 
+/**
+ * Retention bounds for the `benchmarks` bucket below. The record is
+ * server-shaped `unknown` held whole in the persisted catalog, so a
+ * pathological payload (thousands of groups/metrics, spoofed group
+ * keys) must not be retained — or re-parsed on every restore — without
+ * limit. Both caps sit far above real benchmark sets (a handful of
+ * groups, a dozen metrics) and above what the model screen renders
+ * (12 rows; its own render-side caps bound materialisation regardless).
+ */
+const BENCHMARKS_MAX_GROUPS = 32;
+const BENCHMARKS_MAX_METRICS_PER_GROUP = 32;
+
+/**
+ * Sanitises each group key with the display strip (drop keys blank
+ * after sanitising) and caps group/metric retention. Values stay
+ * `unknown`: an object value keeps its first
+ * {@link BENCHMARKS_MAX_METRICS_PER_GROUP} metric entries and an array
+ * value its first entries; scalars pass through untouched. The model
+ * screen re-sanitises keys and bounds rows at render, so this only
+ * bounds what the persisted bucket retains.
+ */
+function boundBenchmarks(record: Record<string, unknown>): Record<string, unknown> {
+  const entries: [string, unknown][] = [];
+  for (const [rawKey, value] of Object.entries(record)) {
+    if (entries.length >= BENCHMARKS_MAX_GROUPS) break;
+    const key = sanitizeDisplayString(rawKey);
+    if (key === '') continue;
+    let boundedValue = value;
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      const metrics = Object.entries(value as Record<string, unknown>);
+      if (metrics.length > BENCHMARKS_MAX_METRICS_PER_GROUP) {
+        boundedValue = Object.fromEntries(metrics.slice(0, BENCHMARKS_MAX_METRICS_PER_GROUP));
+      }
+    } else if (Array.isArray(value) && value.length > BENCHMARKS_MAX_METRICS_PER_GROUP) {
+      boundedValue = value.slice(0, BENCHMARKS_MAX_METRICS_PER_GROUP);
+    }
+    entries.push([key, boundedValue]);
+  }
+  return Object.fromEntries(entries) as Record<string, unknown>;
+}
+
 export const modelSchema = z.looseObject({
   id: modelIdSchema,
   canonical_slug: trimmedStrOrNull,
@@ -882,7 +1251,7 @@ export const modelSchema = z.looseObject({
   knowledge_cutoff: strOrNull,
   expiration_date: strOrNull,
   links: z.record(z.string(), z.unknown()).nullish().catch(null),
-  benchmarks: z.record(z.string(), z.unknown()).nullish().catch(null),
+  benchmarks: z.record(z.string(), z.unknown()).transform(boundBenchmarks).nullish().catch(null),
   reasoning: z
     .looseObject({
       mandatory: softBool.nullish(),
@@ -1102,6 +1471,9 @@ const memberId = z
     return s === '' ? null : s;
   });
 
+/** The declared member fields — the allowlist the parsed record is picked to. */
+const MEMBER_KNOWN_KEYS = new Set(['id', 'first_name', 'last_name', 'email', 'role']);
+
 /** `GET /api/v1/organization/members` — the only source of member email. */
 export const organizationMemberSchema = z
   .looseObject({
@@ -1111,10 +1483,12 @@ export const organizationMemberSchema = z
     email: trimmedStrOrNull,
     role: trimmedStrOrNull,
   })
-  // Members are the PII-densest record and the schema is loose: strip any
-  // secret-shaped extra field (an invite/reset token a future API might add)
-  // before it can ride into cache or screen state.
-  .transform((v) => stripSecretShapedFields(v) as typeof v);
+  // Members are the PII-densest record and the schema is loose: allowlist-pick
+  // exactly the declared fields (the BYOK treatment) so no unknown extra —
+  // invite/reset token, `session`, `token_value`, … — rides into cache or
+  // screen state. A suffix denylist was bypassed one naming generation at a
+  // time; the pick drops everything undeclared by default.
+  .transform((v) => pickKnownFields(v, MEMBER_KNOWN_KEYS) as typeof v);
 
 /**
  * One roster shape, `total_count` included (`null` when the route does not
@@ -1171,7 +1545,9 @@ const BYOK_KNOWN_KEYS = new Set([
 
 export const byokCredentialSchema = z
   .looseObject({
-    id: z.string(),
+    // Required non-empty (`requiredId`): a blank id keys rows at `''` and
+    // turns actions into `PATCH /byok/` — one blank-id record fails honestly.
+    id: requiredId,
     /** Stable public identifier, a UUID. */
     provider: strOrNull,
     label: trimmedStrOrNull,
@@ -1191,13 +1567,7 @@ export const byokCredentialSchema = z
     sort_order: z.number().nullish(),
     created_at: strOrNull,
   })
-  .transform((v) => {
-    const out: Record<string, unknown> = {};
-    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-      if (BYOK_KNOWN_KEYS.has(k)) out[k] = val;
-    }
-    return out as typeof v;
-  });
+  .transform((v) => pickKnownFields(v, BYOK_KNOWN_KEYS) as typeof v);
 
 export const byokCredentialListSchema = z.looseObject({
   // `data` is required: a 200 envelope that omits it is "server said
@@ -1241,6 +1611,28 @@ const workspaceId = z.union([z.string(), z.number()]).transform((v, ctx) => {
   return s;
 });
 
+/** The declared workspace fields — the allowlist the parsed record is picked to. */
+const WORKSPACE_KNOWN_KEYS = new Set([
+  'id',
+  'name',
+  'slug',
+  'description',
+  'default_text_model',
+  'default_image_model',
+  'default_provider_sort',
+  'default_guardrail_id',
+  'disabled_server_tools',
+  'include_byok_in_budgets',
+  'is_observability_io_logging_enabled',
+  'is_observability_broadcast_enabled',
+  'is_data_discount_logging_enabled',
+  'io_logging_sampling_rate',
+  'io_logging_api_key_ids',
+  'created_at',
+  'updated_at',
+  'created_by',
+]);
+
 export const workspaceSchema = z
   .looseObject({
     id: workspaceId,
@@ -1262,9 +1654,10 @@ export const workspaceSchema = z
     updated_at: strOrNull,
     created_by: strOrNull,
   })
-  // Same secret-strip boundary as the BYOK credential: no secret-shaped
-  // extra field rides a loose workspace record into cache/screen state.
-  .transform((v) => stripSecretShapedFields(v) as typeof v);
+  // Same allowlist boundary as the BYOK credential: exactly the declared
+  // fields survive (`token_value`, `session`, … extras dropped), so no
+  // secret-shaped field rides a loose workspace record into cache state.
+  .transform((v) => pickKnownFields(v, WORKSPACE_KNOWN_KEYS) as typeof v);
 
 export const workspaceListSchema = z.looseObject({
   // Required, like the member list: a missing `data` must surface as an
@@ -1281,6 +1674,16 @@ export const workspaceListSchema = z.looseObject({
  * budget, and it is the answer to "what happens if something goes wrong in this
  * workspace" — the same question the per-key cap answers elsewhere in the app.
  */
+/** The declared budget fields — the allowlist the parsed record is picked to. */
+const WORKSPACE_BUDGET_KNOWN_KEYS = new Set([
+  'id',
+  'workspace_id',
+  'limit_usd',
+  'reset_interval',
+  'created_at',
+  'updated_at',
+]);
+
 export const workspaceBudgetSchema = z
   .looseObject({
     id: strOrNull,
@@ -1294,7 +1697,8 @@ export const workspaceBudgetSchema = z
     created_at: strOrNull,
     updated_at: strOrNull,
   })
-  .transform((v) => stripSecretShapedFields(v) as typeof v);
+  // Allowlist pick of exactly the declared fields (see `workspaceSchema`).
+  .transform((v) => pickKnownFields(v, WORKSPACE_BUDGET_KNOWN_KEYS) as typeof v);
 
 /**
  * `GET /workspaces/{ref}/budgets` answers `{ data: [...], include_byok_in_budgets }`
@@ -1362,45 +1766,81 @@ export const contentFilterEntrySchema = z.looseObject({
   label: strOrNull,
 });
 
-export const guardrailSchema = z.looseObject({
-  id: z.string(),
-  name: displayRequiredString,
-  description: trimmedStrOrNull,
-  /** Null means the guardrail is account-wide rather than workspace-scoped. */
-  workspace_id: strOrNull,
-  limit_usd: numeric,
-  reset_interval: resetIntervalSchema.nullish(),
-  include_byok_in_budgets: z.boolean().nullish(),
-  /**
-   * `allowed_*` is an allow-list and `ignored_*` is a deny-list. Both are
-   * nullable, and null is *not* the same as an empty array: null inherits
-   * OpenRouter's default (everything permitted), while `[]` permits nothing.
-   */
-  allowed_models: z.array(z.string()).nullish(),
-  ignored_models: z.array(z.string()).nullish(),
-  allowed_providers: z.array(z.string()).nullish(),
-  ignored_providers: z.array(z.string()).nullish(),
-  allowed_data_regions: z.array(guardrailDataRegionSchema).nullish(),
-  /** Master ZDR switch, plus the per-provider overrides it can be split into. */
-  enforce_zdr: z.boolean().nullish(),
-  enforce_zdr_openai: z.boolean().nullish(),
-  enforce_zdr_anthropic: z.boolean().nullish(),
-  enforce_zdr_google: z.boolean().nullish(),
-  enforce_zdr_xai: z.boolean().nullish(),
-  enforce_zdr_other: z.boolean().nullish(),
-  /**
-   * Training flags. These decide whether prompts may be used for training,
-   * which is a privacy control rather than a performance one, so each is
-   * nullable (unset) rather than a default-off boolean.
-   */
-  enable_free_model_training: z.boolean().nullish(),
-  enable_paid_model_training: z.boolean().nullish(),
-  enable_free_model_publication: z.boolean().nullish(),
-  content_filters: z.array(contentFilterEntrySchema).nullish(),
-  content_filter_builtins: z.array(contentFilterBuiltinEntrySchema).nullish(),
-  created_at: strOrNull,
-  updated_at: strOrNull,
-});
+/** Declared guardrail fields, exempt from the secret strip at the record root. */
+const GUARDRAIL_KNOWN_KEYS = new Set([
+  'id',
+  'name',
+  'description',
+  'workspace_id',
+  'limit_usd',
+  'reset_interval',
+  'include_byok_in_budgets',
+  'allowed_models',
+  'ignored_models',
+  'allowed_providers',
+  'ignored_providers',
+  'allowed_data_regions',
+  'enforce_zdr',
+  'enforce_zdr_openai',
+  'enforce_zdr_anthropic',
+  'enforce_zdr_google',
+  'enforce_zdr_xai',
+  'enforce_zdr_other',
+  'enable_free_model_training',
+  'enable_paid_model_training',
+  'enable_free_model_publication',
+  'content_filters',
+  'content_filter_builtins',
+  'created_at',
+  'updated_at',
+]);
+
+export const guardrailSchema = z
+  .looseObject({
+    // Required non-empty (`requiredId`): a blank id keys cards at `''` and
+    // turns actions into `DELETE /guardrails/` — fails honestly instead.
+    id: requiredId,
+    name: displayRequiredString,
+    description: trimmedStrOrNull,
+    /** Null means the guardrail is account-wide rather than workspace-scoped. */
+    workspace_id: strOrNull,
+    limit_usd: numeric,
+    reset_interval: resetIntervalSchema.nullish(),
+    include_byok_in_budgets: z.boolean().nullish(),
+    /**
+     * `allowed_*` is an allow-list and `ignored_*` is a deny-list. Both are
+     * nullable, and null is *not* the same as an empty array: null inherits
+     * OpenRouter's default (everything permitted), while `[]` permits nothing.
+     */
+    allowed_models: z.array(z.string()).nullish(),
+    ignored_models: z.array(z.string()).nullish(),
+    allowed_providers: z.array(z.string()).nullish(),
+    ignored_providers: z.array(z.string()).nullish(),
+    allowed_data_regions: z.array(guardrailDataRegionSchema).nullish(),
+    /** Master ZDR switch, plus the per-provider overrides it can be split into. */
+    enforce_zdr: z.boolean().nullish(),
+    enforce_zdr_openai: z.boolean().nullish(),
+    enforce_zdr_anthropic: z.boolean().nullish(),
+    enforce_zdr_google: z.boolean().nullish(),
+    enforce_zdr_xai: z.boolean().nullish(),
+    enforce_zdr_other: z.boolean().nullish(),
+    /**
+     * Training flags. These decide whether prompts may be used for training,
+     * which is a privacy control rather than a performance one, so each is
+     * nullable (unset) rather than a default-off boolean.
+     */
+    enable_free_model_training: z.boolean().nullish(),
+    enable_paid_model_training: z.boolean().nullish(),
+    enable_free_model_publication: z.boolean().nullish(),
+    content_filters: z.array(contentFilterEntrySchema).nullish(),
+    content_filter_builtins: z.array(contentFilterBuiltinEntrySchema).nullish(),
+    created_at: strOrNull,
+    updated_at: strOrNull,
+  })
+  // The containment-policy record (create/update responses included) gets the
+  // same secret-strip boundary as the key records: no secret-shaped extra
+  // rides a loose guardrail into the query cache or optimistic copies.
+  .transform((v) => stripSecretShapedFields(v, GUARDRAIL_KNOWN_KEYS) as typeof v);
 
 export const guardrailListSchema = z.looseObject({
   // Required: a missing `data` must not render as "no guardrails" — the
@@ -1417,69 +1857,122 @@ export const deleteGuardrailResponseSchema = z.looseObject({ deleted: z.literal(
  * The four assignment writes answer a count and nothing else. Required and
  * numeric, so they go through the helper that refuses to invent a 0 — a
  * silently-zeroed count would report "assigned 0 keys" for a policy that is in
- * fact in force.
+ * fact in force. Counts are also non-negative integers
+ * (`nonNegativeIntRequired`): a negative/fractional delta folded into the
+ * cached tallies would decrement on assign or print "Assigned 2.5 keys", so
+ * a malformed count is a parse failure that rolls the mutation back.
  */
-export const assignedCountSchema = z.looseObject({ assigned_count: numericRequired });
-export const unassignedCountSchema = z.looseObject({ unassigned_count: numericRequired });
+export const assignedCountSchema = z.looseObject({ assigned_count: nonNegativeIntRequired });
+export const unassignedCountSchema = z.looseObject({ unassigned_count: nonNegativeIntRequired });
 
 /**
  * Which keys a guardrail governs. The read side denormalises the key's own
  * `name`/`label` onto the assignment, so a list of assignments is readable
  * without a second call to `/keys`.
  */
-export const keyAssignmentSchema = z.looseObject({
-  id: strOrNull,
-  guardrail_id: strOrNull,
-  key_hash: z.string(),
-  key_name: trimmedStrOrNull,
-  key_label: trimmedStrOrNull,
-  assigned_by: strOrNull,
-  created_at: strOrNull,
-});
+/** Declared key-assignment fields, exempt from the secret strip at the root. */
+const KEY_ASSIGNMENT_KNOWN_KEYS = new Set([
+  'id',
+  'guardrail_id',
+  'key_hash',
+  'key_name',
+  'key_label',
+  'assigned_by',
+  'created_at',
+]);
+
+export const keyAssignmentSchema = z
+  .looseObject({
+    id: strOrNull,
+    guardrail_id: strOrNull,
+    // Required non-empty (`requiredId`): assignment rows key by `key_hash`;
+    // a blank one collapses every such row onto `''` and bleeds row state.
+    key_hash: requiredId,
+    key_name: trimmedStrOrNull,
+    key_label: trimmedStrOrNull,
+    assigned_by: strOrNull,
+    created_at: strOrNull,
+  })
+  // Assignment rows denormalise the key's name/label — the exact
+  // neighbourhood where key material would appear — so they get the same
+  // secret-strip boundary as the key records themselves.
+  .transform((v) => stripSecretShapedFields(v, KEY_ASSIGNMENT_KNOWN_KEYS) as typeof v);
+
+/** Declared member-assignment fields, exempt from the secret strip at the root. */
+const MEMBER_ASSIGNMENT_KNOWN_KEYS = new Set([
+  'id',
+  'guardrail_id',
+  'user_id',
+  'organization_id',
+  'assigned_by',
+  'created_at',
+]);
 
 /** Which members a guardrail governs. Carries the org id, unlike the key form. */
-export const memberAssignmentSchema = z.looseObject({
-  id: strOrNull,
-  guardrail_id: strOrNull,
-  user_id: z.string(),
-  organization_id: strOrNull,
-  assigned_by: strOrNull,
-  created_at: strOrNull,
-});
+export const memberAssignmentSchema = z
+  .looseObject({
+    id: strOrNull,
+    guardrail_id: strOrNull,
+    // Required non-empty (`requiredId`), like `key_hash` above.
+    user_id: requiredId,
+    organization_id: strOrNull,
+    assigned_by: strOrNull,
+    created_at: strOrNull,
+  })
+  .transform((v) => stripSecretShapedFields(v, MEMBER_ASSIGNMENT_KNOWN_KEYS) as typeof v);
 
 export const keyAssignmentListSchema = z.looseObject({
-  data: z.array(keyAssignmentSchema).nullish(),
+  // Required, like every sibling list schema: a 200 envelope that omits
+  // `data` is "server said nothing usable", not a genuine "0 assigned" —
+  // coercing it to `[]` would render a guardrail governing nothing on the
+  // containment surface. Genuine empty arrives as `data: []`.
+  data: z.array(keyAssignmentSchema),
   // Nullable: null = unknown total (see `byokCredentialListSchema`).
   total_count: totalCount,
 });
 
 export const memberAssignmentListSchema = z.looseObject({
-  data: z.array(memberAssignmentSchema).nullish(),
+  // Required, like the key form above (see `keyAssignmentListSchema`).
+  data: z.array(memberAssignmentSchema),
   total_count: totalCount,
 });
 
 /* ---------------------------------------------------------- /generation -- */
 
-export const providerResponseSchema = z.looseObject({
-  status: numeric,
-  endpoint_id: softDisplayStrOrNull,
-  id: softDisplayStrOrNull,
-  is_byok: softBool.nullish(),
-  latency: numeric,
-  model_permaslug: softDisplayStrOrNull,
-  /**
-   * A ~160-value closed enum that OpenRouter marks `unknown-values: allow`, so
-   * this stays a plain string and the UI renders unknown providers verbatim.
-   */
-  provider_name: trimmedStrOrNull,
-  /**
-   * Also an open string: the spec declares `enum: ["flex","priority"]` with
-   * `x-speakeasy-unknown-values: allow`, so a new tier would fail the whole
-   * generation response. The only consumer renders the value verbatim as
-   * `${tier} tier`, so it needs no narrowing.
-   */
-  routed_service_tier: softDisplayStrOrNull,
-});
+/** Declared provider-response fields, exempt from the secret strip at the root. */
+const PROVIDER_RESPONSE_KNOWN_KEYS = new Set([
+  'status',
+  'endpoint_id',
+  'id',
+  'is_byok',
+  'latency',
+  'model_permaslug',
+  'provider_name',
+  'routed_service_tier',
+]);
+
+export const providerResponseSchema = z
+  .looseObject({
+    status: numeric,
+    endpoint_id: softDisplayStrOrNull,
+    id: softDisplayStrOrNull,
+    is_byok: softBool.nullish(),
+    latency: numeric,
+    model_permaslug: softDisplayStrOrNull,
+    /**
+     * A ~160-value closed enum that OpenRouter marks `unknown-values: allow`, so
+     * this stays a plain string and the UI renders unknown providers verbatim.
+     */
+    provider_name: trimmedStrOrNull,
+    /**
+     * Also an open string: the spec declares `enum: ["flex","priority"]` with
+     * `x-speakeasy-unknown-values: allow`, so a new tier would fail the whole
+     * generation response. The only consumer renders the value verbatim as
+     * `${tier} tier`, so it needs no narrowing.
+     */
+    routed_service_tier: softDisplayStrOrNull,
+  })
+  .transform((v) => stripSecretShapedFields(v, PROVIDER_RESPONSE_KNOWN_KEYS) as typeof v);
 
 /**
  * `GET /api/v1/generation?id=`. 38 of 44 fields are required, but nearly all
@@ -1495,55 +1988,117 @@ export const providerResponseSchema = z.looseObject({
  * one malformed attempt must not hide the generation (or its error) beside
  * it.
  */
+/** Declared generation fields, exempt from the secret strip at the record root. */
+const GENERATION_KNOWN_KEYS = new Set([
+  'id',
+  'upstream_id',
+  'total_cost',
+  'usage',
+  'cache_discount',
+  'upstream_inference_cost',
+  'created_at',
+  'model',
+  'app_id',
+  'streamed',
+  'cancelled',
+  'provider_name',
+  'latency',
+  'moderation_latency',
+  'generation_time',
+  'first_byte_time',
+  'finish_reason',
+  'native_finish_reason',
+  'service_tier',
+  'tokens_prompt',
+  'tokens_completion',
+  'native_tokens_prompt',
+  'native_tokens_completion',
+  'native_tokens_completion_images',
+  'native_tokens_reasoning',
+  'native_tokens_cached',
+  'num_media_prompt',
+  'num_input_audio_prompt',
+  'num_media_completion',
+  'num_search_results',
+  'num_fetches',
+  'web_search_engine',
+  'origin',
+  'is_byok',
+  'external_user',
+  'api_type',
+  'preset_id',
+  'router',
+  'provider_responses',
+  'user_agent',
+  'http_referer',
+  'data_region',
+  'workspace_id',
+  'request_id',
+  'session_id',
+  'response_cache_source_id',
+]);
+
 export const generationSchema = envelope(
-  z.looseObject({
-    id: generationIdSchema,
-    upstream_id: softDisplayStrOrNull,
-    total_cost: numeric,
-    usage: numeric,
-    cache_discount: numeric,
-    upstream_inference_cost: numeric,
-    created_at: softDisplayStrOrNull,
-    model: softDisplayStrOrNull,
-    app_id: numeric,
-    streamed: softBool.nullish(),
-    cancelled: softBool.nullish(),
-    provider_name: trimmedStrOrNull.catch(null),
-    latency: numeric,
-    moderation_latency: numeric,
-    generation_time: numeric,
-    first_byte_time: numeric,
-    finish_reason: softDisplayStrOrNull,
-    native_finish_reason: softDisplayStrOrNull,
-    service_tier: softDisplayStrOrNull,
-    tokens_prompt: numeric,
-    tokens_completion: numeric,
-    native_tokens_prompt: numeric,
-    native_tokens_completion: numeric,
-    native_tokens_completion_images: numeric,
-    native_tokens_reasoning: numeric,
-    native_tokens_cached: numeric,
-    num_media_prompt: numeric,
-    num_input_audio_prompt: numeric,
-    num_media_completion: numeric,
-    num_search_results: numeric,
-    num_fetches: numeric,
-    web_search_engine: softDisplayStrOrNull,
-    origin: softDisplayStrOrNull,
-    is_byok: softBool.nullish(),
-    external_user: softDisplayStrOrNull,
-    api_type: softDisplayStrOrNull,
-    preset_id: softDisplayStrOrNull,
-    router: softDisplayStrOrNull,
-    provider_responses: isolateRows(providerResponseSchema).nullish().catch(null),
-    user_agent: softDisplayStrOrNull,
-    http_referer: softDisplayStrOrNull,
-    data_region: softDisplayStrOrNull,
-    workspace_id: softDisplayStrOrNull,
-    request_id: softDisplayStrOrNull,
-    session_id: softDisplayStrOrNull,
-    response_cache_source_id: softDisplayStrOrNull,
-  })
+  z
+    .looseObject({
+      // Fail-soft like every sibling field: an empty/garbage/missing
+      // server id degrades to `null` instead of failing the whole fetch
+      // with a parse error. `Generation['id']` is therefore `string | null`;
+      // the detail screen narrows once (`validGenerationId(raw.id) ??
+      // routeId`) before anything treats the id as a real generation id.
+      // (`.nullable()` first so the catch value typechecks and the output
+      // type really is `string | null`; runtime outcomes are identical.)
+      id: generationIdSchema.nullable().catch(null),
+      upstream_id: softDisplayStrOrNull,
+      total_cost: numeric,
+      usage: numeric,
+      cache_discount: numeric,
+      upstream_inference_cost: numeric,
+      created_at: softDisplayStrOrNull,
+      model: softDisplayStrOrNull,
+      app_id: numeric,
+      streamed: softBool.nullish(),
+      cancelled: softBool.nullish(),
+      provider_name: trimmedStrOrNull.catch(null),
+      latency: numeric,
+      moderation_latency: numeric,
+      generation_time: numeric,
+      first_byte_time: numeric,
+      finish_reason: softDisplayStrOrNull,
+      native_finish_reason: softDisplayStrOrNull,
+      service_tier: softDisplayStrOrNull,
+      // Counts, not money: negative/fractional values degrade to null (`count`).
+      tokens_prompt: count,
+      tokens_completion: count,
+      native_tokens_prompt: count,
+      native_tokens_completion: count,
+      native_tokens_completion_images: count,
+      native_tokens_reasoning: count,
+      native_tokens_cached: count,
+      num_media_prompt: count,
+      num_input_audio_prompt: count,
+      num_media_completion: count,
+      num_search_results: count,
+      num_fetches: count,
+      web_search_engine: softDisplayStrOrNull,
+      origin: softDisplayStrOrNull,
+      is_byok: softBool.nullish(),
+      external_user: softDisplayStrOrNull,
+      api_type: softDisplayStrOrNull,
+      preset_id: softDisplayStrOrNull,
+      router: softDisplayStrOrNull,
+      provider_responses: isolateRows(providerResponseSchema).nullish().catch(null),
+      user_agent: softDisplayStrOrNull,
+      http_referer: softDisplayStrOrNull,
+      data_region: softDisplayStrOrNull,
+      workspace_id: softDisplayStrOrNull,
+      request_id: softDisplayStrOrNull,
+      session_id: softDisplayStrOrNull,
+      response_cache_source_id: softDisplayStrOrNull,
+    })
+    // Generation records sit beside stored prompt/content UI state: no
+    // secret-shaped extra rides one into cache or screen state either.
+    .transform((v) => stripSecretShapedFields(v, GENERATION_KNOWN_KEYS) as typeof v)
 );
 
 export const generationContentErrorAttemptSchema = z.looseObject({

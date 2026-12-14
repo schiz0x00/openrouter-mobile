@@ -13,6 +13,10 @@
  * only when the last consumer leaves. Likewise a never-focused tab's
  * warm-up subscription must end at delivery, not outlive it for the whole
  * session checking dead flags.
+ *
+ * The same fan-out pin covers `useTabFocused`: one shared focus/blur pair
+ * per navigation for every consumer under it (screen roots, query hooks,
+ * `VendorLogo` leaves), instead of a pair per call site.
  */
 
 import { act, renderHook } from '@testing-library/react-native';
@@ -21,14 +25,16 @@ import { AppState, Platform } from 'react-native';
 
 jest.mock('expo-router', () => ({
   useIsFocused: jest.fn(),
+  useNavigation: jest.fn(),
 }));
 
 /* eslint-disable import/first -- the mock above must register before the imports below resolve `expo-router` */
-import { useIsFocused } from 'expo-router';
+import { useIsFocused, useNavigation } from 'expo-router';
 
 import {
   useIsAppActive,
   useIsOnline,
+  useTabFocused,
   useTabWarm,
   WARM_AFTER_MS,
   WARM_MAX_DEFERRAL_MS,
@@ -36,6 +42,52 @@ import {
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
+
+interface FakeNavigationRegistration {
+  event: 'focus' | 'blur';
+  handler: () => void;
+  remove: jest.Mock;
+}
+
+interface FakeNavigation {
+  isFocused: jest.Mock<boolean, []>;
+  addListener: jest.Mock<() => void, ['focus' | 'blur', () => void]>;
+  registrations: FakeNavigationRegistration[];
+  setFocused: (next: boolean) => void;
+  fire: (event: 'focus' | 'blur') => void;
+}
+
+/**
+ * A minimal navigation double: `isFocused` reads a mutable flag (so the
+ * store's attach-time re-sync can be driven), `addListener` records every
+ * registration with its own remove spy, and `fire` delivers an event to the
+ * handlers registered for it.
+ */
+function makeFakeNavigation(initialFocused: boolean): FakeNavigation {
+  let focused = initialFocused;
+  const registrations: FakeNavigationRegistration[] = [];
+  const addListener = jest.fn((_event: 'focus' | 'blur', _handler: () => void) => () => undefined);
+  addListener.mockImplementation((event, handler) => {
+    const remove = jest.fn();
+    registrations.push({ event, handler, remove });
+    return remove;
+  });
+  return {
+    isFocused: jest.fn(() => focused),
+    addListener,
+    registrations,
+    setFocused: (next) => {
+      focused = next;
+    },
+    fire: (event) => {
+      for (const registration of registrations) {
+        if (registration.event === event) registration.handler();
+      }
+    },
+  };
+}
+
+const mockUseNavigation = useNavigation as unknown as jest.Mock<FakeNavigation | undefined, []>;
 
 const originalOS = Platform.OS;
 const originalState = AppState.currentState;
@@ -236,5 +288,107 @@ describe('useTabWarm delivery teardown', () => {
       unmount();
     });
     expect(remove).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('useTabFocused shared store', () => {
+  beforeEach(() => {
+    // Default: no navigation to share, so the fallback reads `useIsFocused`
+    // (the router-stub shape every other suite in this repo uses).
+    mockUseNavigation.mockReturnValue(undefined);
+    mockUseIsFocused.mockReturnValue(true);
+  });
+
+  it('shares one focus/blur pair across consumers under the same navigation', async () => {
+    const navigation = makeFakeNavigation(true);
+    mockUseNavigation.mockReturnValue(navigation);
+
+    const first = await renderHook(() => useTabFocused());
+    const second = await renderHook(() => useTabFocused());
+    const third = await renderHook(() => useTabFocused());
+
+    // Three consumers, one subscription pair: the fan-out is the store's
+    // listener set, not the navigation's — the per-logo registration the
+    // subscribing `VendorLogo` fallback used to make for every leaf.
+    expect(navigation.addListener).toHaveBeenCalledTimes(2);
+    expect(navigation.registrations.map((r) => r.event)).toEqual(['focus', 'blur']);
+    expect(first.result.current).toBe(true);
+    expect(second.result.current).toBe(true);
+    expect(third.result.current).toBe(true);
+
+    navigation.setFocused(false);
+    await act(async () => {
+      navigation.fire('blur');
+    });
+    expect(first.result.current).toBe(false);
+    expect(second.result.current).toBe(false);
+    expect(third.result.current).toBe(false);
+
+    navigation.setFocused(true);
+    await act(async () => {
+      navigation.fire('focus');
+    });
+    expect(first.result.current).toBe(true);
+    expect(third.result.current).toBe(true);
+
+    // Unmounting while others remain mounted must not detach the shared
+    // pair out from under them.
+    await act(async () => {
+      first.unmount();
+    });
+    await act(async () => {
+      second.unmount();
+    });
+    for (const registration of navigation.registrations) {
+      expect(registration.remove).not.toHaveBeenCalled();
+    }
+
+    await act(async () => {
+      third.unmount();
+    });
+    for (const registration of navigation.registrations) {
+      expect(registration.remove).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('reads the initial blurred state from isFocused() without an event', async () => {
+    const navigation = makeFakeNavigation(false);
+    mockUseNavigation.mockReturnValue(navigation);
+
+    const { result, unmount } = await renderHook(() => useTabFocused());
+    expect(result.current).toBe(false);
+
+    navigation.setFocused(true);
+    await act(async () => {
+      navigation.fire('focus');
+    });
+    expect(result.current).toBe(true);
+
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('falls back to useIsFocused when there is no navigation to share', async () => {
+    mockUseIsFocused.mockReturnValue(false);
+    const { result, rerender, unmount } = await renderHook(() => useTabFocused());
+    expect(result.current).toBe(false);
+
+    mockUseIsFocused.mockReturnValue(true);
+    await act(async () => {
+      rerender({});
+    });
+    expect(result.current).toBe(true);
+
+    // The unknown (null) state defaults to focused, as before.
+    mockUseIsFocused.mockReturnValue(undefined as never);
+    await act(async () => {
+      rerender({});
+    });
+    expect(result.current).toBe(true);
+
+    await act(async () => {
+      unmount();
+    });
   });
 });

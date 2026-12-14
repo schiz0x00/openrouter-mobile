@@ -29,9 +29,18 @@
  * column header still scroll with the list.
  */
 
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'expo-router';
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentRef,
+} from 'react';
 import {
   AccessibilityInfo,
   findNodeHandle,
@@ -61,8 +70,14 @@ import {
   useScreenInsets,
 } from '../../components/ui';
 import { FreshnessNote } from '../../components/FreshnessNote';
-import { queryKeys, settleOrPaused, useProviderIcons, useModels } from '../../hooks/queries';
-import { ApiError, toApiError } from '../../lib/api/errors';
+import {
+  queryKeys,
+  settleOrPaused,
+  useProviderIcons,
+  useProviderIconsUpdatedAt,
+  useModels,
+} from '../../hooks/queries';
+import { ApiError, retryAfterRemainingMs, toApiError } from '../../lib/api/errors';
 import { subscribeWipeGeneration } from '../../lib/storage/clearAll';
 import { useCredentialEpoch } from '../../state/credential';
 import { useIsOnline, useTabFocused, useTabWarm } from '../../hooks/useTabWarm';
@@ -170,6 +185,32 @@ export function isFreeVariant(id: string): boolean {
  * schema isolated such rows is the other way in, and this filter is the
  * last line for those too.
  */
+/**
+ * Whether a string is well-formed UTF-16 (no unpaired surrogates). A lone
+ * surrogate passes every character-class check in `isCatalogModelId` below,
+ * then throws `URIError: URI malformed` the first time anything percent-
+ * encodes it — expo-router building the detail href on tap, or
+ * `modelPageUrl` on the detail screen — so a hostile/corrupted catalog id
+ * carrying one would render as a permanently untappable (or crash-on-
+ * render) row. `String.prototype.isWellFormed` (ES2024) where the engine
+ * has it, with a surrogate-pair scan as the fallback for older Hermes.
+ */
+function isWellFormedString(value: string): boolean {
+  const candidate = value as string & { isWellFormed?: () => boolean };
+  if (typeof candidate.isWellFormed === 'function') return candidate.isWellFormed();
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function isCatalogModelId(id: string): boolean {
   // Defence-in-depth: the type says `string`, but a row from an in-memory
   // seed or another writer can carry anything — `typeof` first, so `.split`
@@ -178,6 +219,7 @@ export function isCatalogModelId(id: string): boolean {
   // U+200B–U+200F and U+2060–U+206F ranges included, so an invisible format
   // character drops the row here just as the fetch path rejects it.
   if (typeof id !== 'string' || !id || id.length > 256) return false;
+  if (!isWellFormedString(id)) return false;
   if (/[\s\u0000-\u001F\u007F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\\%#?]/.test(id))
     return false;
   return id.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
@@ -190,9 +232,21 @@ export function usableCatalogModels(models: readonly Model[] | null | undefined)
   // from a seed or another writer must drop here instead of throwing on
   // `model.id` (restore revalidation stops these shapes from disk, but
   // in-memory writers bypass it).
-  return models.filter(
-    (model) => model !== null && typeof model === 'object' && isCatalogModelId(model.id)
-  );
+  // First-wins dedupe on the id: a duplicate valid id (live server drift,
+  // or a schema-valid restored payload) would otherwise key-collide in the
+  // list (`keyExtractor=item.id`), inflate the counts, and overwrite the
+  // first twin's search haystack in the id-keyed index. `useModel`'s
+  // `find()` already takes the first match, so first-wins keeps the list
+  // and the detail seed consistent.
+  const seen = new Set<string>();
+  const usable: Model[] = [];
+  for (const model of models) {
+    if (model === null || typeof model !== 'object' || !isCatalogModelId(model.id)) continue;
+    if (seen.has(model.id)) continue;
+    seen.add(model.id);
+    usable.push(model);
+  }
+  return usable;
 }
 
 /**
@@ -202,7 +256,10 @@ export function usableCatalogModels(models: readonly Model[] | null | undefined)
  * to absent, but a cached or fixture row can still carry one.
  */
 export function modelDisplayName(model: Model): string {
-  const name = model.name?.trim();
+  // `typeof` first, as on the id: a numeric/object `name` from a seed or
+  // another writer has no `.trim` — optional chaining on the string type
+  // alone still throws `TypeError` on a non-string receiver.
+  const name = typeof model.name === 'string' ? model.name.trim() : '';
   return name ? name : model.id;
 }
 
@@ -291,7 +348,9 @@ function searchHaystack(model: Model): string {
     ...stringList(model.architecture?.output_modalities),
   ];
   return [
-    model.name?.trim() ?? '',
+    // Same `typeof` guard as `modelDisplayName`: a non-string name from a
+    // seed must index as absent, not throw while building the haystack.
+    typeof model.name === 'string' ? model.name.trim() : '',
     model.id,
     vendorOf(model.id),
     ...modalities,
@@ -299,6 +358,29 @@ function searchHaystack(model: Model): string {
   ]
     .join(' ')
     .toLowerCase();
+}
+
+/**
+ * Return accessibility/DOM focus to a catalog row after the detail pop:
+ * iOS `setAccessibilityFocus` on the row's node, web `.focus()`. Android is
+ * a no-op for `setAccessibilityFocus` (an empty stub there), so TalkBack is
+ * instead told which row it has landed back on by announcement. Mirrors the
+ * guardrails/BYOK screens' focus helpers.
+ */
+function focusRowNode(node: unknown, label: string): void {
+  try {
+    if (Platform.OS === 'ios') {
+      const handle = findNodeHandle(node as never);
+      const target = handle ?? node;
+      if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+    } else if (Platform.OS === 'web') {
+      (node as { focus?: () => void }).focus?.();
+    } else {
+      announce(label);
+    }
+  } catch {
+    // Focus is best-effort: a detached/recycled node must not throw here.
+  }
 }
 
 /* --------------------------------------------------------------- screen -- */
@@ -325,6 +407,13 @@ export default function ModelsScreen() {
   const modelsWarm = useTabWarm(10_000);
   const query = useModels(modelsWarm);
   const online = useIsOnline();
+  // `useTabFocused`, not raw `useIsFocused`: the `null` (unknown) state
+  // defaults to focused once here at the root, and the same boolean is
+  // threaded into every row/logo below so ~50 rows do not each subscribe.
+  // Declared before the catalog memo so the blurred-tab gate on sorting
+  // (below) can read it: `NativeTabs` mounts this screen at launch whether
+  // or not it is the visible tab.
+  const isFocused = useTabFocused();
   const models = query.data;
 
   // Rows whose id the app cannot navigate to are dropped before anything
@@ -340,6 +429,14 @@ export default function ModelsScreen() {
   // query observer and one map build instead of each subscribing — and each
   // rebuilding the same map on the same tick — for themselves.
   const icons = useProviderIcons(modelsWarm);
+  const iconsUpdatedAt = useProviderIconsUpdatedAt(modelsWarm);
+  // `useProviderIcons` swallows its read's error by design (a logo is
+  // decoration), so the Retry-After deadline behind a failed icons read is
+  // read off a disabled observer on the same query key — the `useModel`
+  // catalog-observer pattern in `hooks/queries`. It never fetches; it only
+  // surfaces the shared query's `error` so the refresh gate below can honour
+  // the icons read's cooldown alongside the catalog's.
+  const iconsQuery = useQuery({ queryKey: queryKeys.providerIcons(), enabled: false });
 
   // Offline-safe pull-to-refresh (the house pattern every sibling screen
   // uses): TanStack pauses an offline refetch (`fetchStatus: 'paused'`,
@@ -356,6 +453,11 @@ export default function ModelsScreen() {
   const refreshInFlightRef = useRef(false);
   const handleRefresh = useCallback(async () => {
     if (refreshInFlightRef.current) return;
+    // In-handler Retry-After gate: disabling the pull/List callers alone
+    // leaves the Try again buttons (and the list's own retry paths) live,
+    // so the handler itself refuses while the catalog read's server-named
+    // wait still runs.
+    if (query.error && retryAfterRemainingMs(toApiError(query.error)) > 0) return;
     refreshInFlightRef.current = true;
     setManualRefreshing(true);
     try {
@@ -373,6 +475,19 @@ export default function ModelsScreen() {
   const listRef = useRef<FlatList<Model>>(null);
   const scrollToTop = useCallback(() => {
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
+  }, []);
+
+  // Return-focus bookkeeping for the detail pop (#8): the id of the row
+  // whose tap pushed the detail screen, and every mounted row's host node
+  // keyed by id, so regaining focus can land TalkBack/VoiceOver/web focus
+  // back on the row just read instead of the top of the catalog. The
+  // register callback is one stable two-argument function (never a fresh
+  // per-row closure), so it cannot defeat the rows' `memo` below.
+  const rowNodesRef = useRef(new Map<string, ComponentRef<typeof Pressable> | null>());
+  const lastOpenedIdRef = useRef<string | null>(null);
+  const registerRowNode = useCallback((id: string, node: ComponentRef<typeof Pressable> | null) => {
+    if (node) rowNodesRef.current.set(id, node);
+    else rowNodesRef.current.delete(id);
   }, []);
 
   const [search, setSearch] = useState('');
@@ -393,7 +508,16 @@ export default function ModelsScreen() {
     setSearch('');
     setSortKey('name');
     setFreeOnly(false);
-  }, []);
+    // A reset reorders/refilters the whole list (back to the full,
+    // name-sorted catalog), so it owes the same return-to-top as every
+    // other reorder path below — keeping the old offset would strand the
+    // reader mid-list in a result whose first rows they never saw. The
+    // pending return-focus target goes too: its row may not survive the
+    // reset, and restoring focus onto a reordered list's stale offset
+    // would mislead.
+    lastOpenedIdRef.current = null;
+    scrollToTop();
+  }, [scrollToTop]);
   const previousEpochRef = useRef(credentialEpoch);
   useEffect(() => {
     if (previousEpochRef.current === credentialEpoch) return;
@@ -413,7 +537,7 @@ export default function ModelsScreen() {
   // re-filtering on every character.
   const deferredSearch = useDeferredValue(search);
   // Whitespace-split AND semantics (keys-models#9): every token must match,
-  // so "gpt 4o" finds GPT-4o and "free vision tools" narrows by capability.
+  // so "gpt 4o" finds GPT-4o and "free image tools" narrows by capability.
   // Kept as one joined string so the filter memo keys on its value, not on a
   // fresh array identity per render.
   const needle = deferredSearch.trim().toLowerCase().split(/\s+/).filter(Boolean).join(' ');
@@ -436,34 +560,41 @@ export default function ModelsScreen() {
   }, [catalogModels, hasNeedle]);
 
   // Pre-sorted catalog orders, built once per catalog answer — never per
-  // keystroke. Each row is decorated once with its blended price (unpriced
-  // sorts last via Infinity), and each sort order is computed lazily on
-  // first selection and cached, so catalog load pays no sorts the user never
-  // asked for. Name collation goes through one module-scope `Intl.Collator`
-  // (`compareModels`) instead of a fresh collator per `localeCompare` call.
+  // keystroke. Each sort order is computed lazily on first selection and
+  // cached, so catalog load pays no sorts the user never asked for. The
+  // blended-price decoration is likewise lazy *inside* `sortedFor` and
+  // only for the price key (unpriced sorts last via Infinity): building it
+  // up front charged every catalog change — including a refetch landing
+  // while this mounted-but-blurred tab sits behind another one — for a
+  // sort nobody had requested. Name collation goes through one
+  // module-scope `Intl.Collator` (`compareModels`) instead of a fresh
+  // collator per `localeCompare` call.
   const catalog = useMemo(() => {
-    const decorated = catalogModels.map((model) => ({
-      model,
-      price: blendedPerMillion(model) ?? Number.POSITIVE_INFINITY,
-    }));
     const cache = new Map<SortKey, Model[]>();
+    let decorated: readonly { model: Model; price: number }[] | null = null;
     const sortedFor = (key: SortKey): Model[] => {
       const hit = cache.get(key);
       if (hit) return hit;
-      // Price sorts on the precomputed decoration (no per-comparison
-      // recompute); every other key delegates to `compareModels`. The price
-      // tiebreak is the same collator ordering `compareModels` uses.
-      const sorted =
-        key === 'price'
-          ? [...decorated]
-              .sort((a, b) => {
-                if (a.price === b.price) {
-                  return compareModels(a.model, b.model, 'name');
-                }
-                return a.price < b.price ? -1 : 1;
-              })
-              .map((d) => d.model)
-          : [...decorated].sort((a, b) => compareModels(a.model, b.model, key)).map((d) => d.model);
+      let sorted: Model[];
+      if (key === 'price') {
+        // Price sorts on the precomputed decoration (no per-comparison
+        // recompute); the tiebreak is the same collator ordering
+        // `compareModels` uses.
+        decorated ??= catalogModels.map((model) => ({
+          model,
+          price: blendedPerMillion(model) ?? Number.POSITIVE_INFINITY,
+        }));
+        sorted = [...decorated]
+          .sort((a, b) => {
+            if (a.price === b.price) {
+              return compareModels(a.model, b.model, 'name');
+            }
+            return a.price < b.price ? -1 : 1;
+          })
+          .map((d) => d.model);
+      } else {
+        sorted = [...catalogModels].sort((a, b) => compareModels(a, b, key));
+      }
       cache.set(key, sorted);
       return sorted;
     };
@@ -473,6 +604,13 @@ export default function ModelsScreen() {
   // Filtering preserves order, so the visible list is a pure filter over the
   // pre-sorted array — no sort on any keystroke.
   const visible = useMemo(() => {
+    // Blurred-tab gate: `NativeTabs` mounts this screen at launch, so
+    // asking `sortedFor` for the default name order here would run the
+    // ~3,900-compare collation sort during the startup burst for a tab
+    // nobody is looking at (and again on every refetch identity change
+    // while hidden). While blurred the list simply holds catalog order;
+    // the first focused render pays for the requested sort/filter.
+    if (!isFocused) return catalogModels;
     const tokens = needle ? needle.split(' ') : [];
     const sorted = catalog.sortedFor(sortKey);
     if (tokens.length === 0) {
@@ -483,7 +621,7 @@ export default function ModelsScreen() {
       const haystack = searchIndex.get(model.id) ?? '';
       return tokens.every((token) => haystack.includes(token));
     });
-  }, [catalog, needle, searchIndex, sortKey, freeOnly]);
+  }, [catalog, catalogModels, isFocused, needle, searchIndex, sortKey, freeOnly]);
 
   // Double-tap guard: on a slow device the first tap's transition can lag
   // enough that a second tap reads as "that missed" and pushes the same
@@ -493,10 +631,6 @@ export default function ModelsScreen() {
   // timeout in case the push never navigates.
   const openLockRef = useRef(false);
   const openLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // `useTabFocused`, not raw `useIsFocused`: the `null` (unknown) state
-  // defaults to focused once here at the root, and the same boolean is
-  // threaded into every row/logo below so ~50 rows do not each subscribe.
-  const isFocused = useTabFocused();
   useEffect(() => {
     if (!isFocused) return;
     openLockRef.current = false;
@@ -504,10 +638,24 @@ export default function ModelsScreen() {
       clearTimeout(openLockTimerRef.current);
       openLockTimerRef.current = null;
     }
-  }, [isFocused]);
+    // Return focus to the row that opened the detail screen (#8): without
+    // this, popping back drops TalkBack/web focus at the top of the
+    // catalog and every inspect-and-return cycle re-swipes from the
+    // pinned controls. Consumed exactly once — a later tab switch must
+    // not yank focus back to a stale row — and dropped if the row's node
+    // is gone (unmounted/recycled while the detail was up).
+    const openedId = lastOpenedIdRef.current;
+    if (openedId === null) return;
+    lastOpenedIdRef.current = null;
+    const node = rowNodesRef.current.get(openedId);
+    if (!node) return;
+    const opened = catalogModels.find((model) => model.id === openedId);
+    focusRowNode(node, opened ? modelDisplayName(opened) : openedId);
+  }, [catalogModels, isFocused]);
   const openModel = useCallback(
     (id: string) => {
       if (openLockRef.current) return;
+      lastOpenedIdRef.current = id;
       openLockRef.current = true;
       if (openLockTimerRef.current) clearTimeout(openLockTimerRef.current);
       openLockTimerRef.current = setTimeout(() => {
@@ -568,12 +716,14 @@ export default function ModelsScreen() {
       <ModelRow
         model={item}
         icons={icons}
+        iconsUpdatedAt={iconsUpdatedAt}
         focused={isFocused}
         online={online}
         onPress={openModel}
+        rowRef={registerRowNode}
       />
     ),
-    [icons, isFocused, online, openModel]
+    [icons, iconsUpdatedAt, isFocused, online, openModel, registerRowNode]
   );
 
   const totalCount = catalogModels.length;
@@ -634,13 +784,17 @@ export default function ModelsScreen() {
       lastAnnounced.current = null;
       return;
     }
+    // While blurred `visible` holds raw catalog order (the sort/filter
+    // gate above), so its count would announce a result the reader never
+    // saw; the refocus render re-runs this with the real count.
+    if (!isFocused) return;
     if (lastAnnounced.current === countLine) return;
     const timer = setTimeout(() => {
       lastAnnounced.current = countLine;
       announce(countLine);
     }, ANNOUNCE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [countLine, filtering]);
+  }, [countLine, filtering, isFocused]);
 
   // Searching while scrolled deep must not strand the viewport at the bottom
   // of the shrunken result list (the search is pinned, so typing is possible
@@ -680,12 +834,23 @@ export default function ModelsScreen() {
     />
   );
 
+  // The later of the two reads this screen's refresh re-asks (catalog +
+  // provider icons, both invalidated by `handleRefresh`) Retry-After
+  // deadlines, so the pull control disables until the last wait retires
+  // itself; `undefined` when neither read named a wait.
+  const refreshDisabledUntil =
+    Math.max(
+      query.error ? (toApiError(query.error).retryAfterUntil ?? 0) : 0,
+      iconsQuery.error ? (toApiError(iconsQuery.error).retryAfterUntil ?? 0) : 0
+    ) || undefined;
+
   return (
     <Screen
       scroll={false}
       testID="models-screen"
       onRefresh={() => void handleRefresh()}
       refreshing={refreshing}
+      refreshDisabledUntil={refreshDisabledUntil}
       refreshTitle={query.dataUpdatedAt > 0 ? formatLastUpdated(query.dataUpdatedAt) : undefined}
     >
       {/* Pinned title + search + sort: the heading leads so it is the first
@@ -833,14 +998,16 @@ export default function ModelsScreen() {
                 compact
                 error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                 onRetry={() => void handleRefresh()}
-                busy={query.isFetching || query.fetchStatus === 'paused' || manualRefreshing}
+                busy={query.isFetching || manualRefreshing}
+                paused={query.fetchStatus === 'paused'}
               />
             ) : query.isError && query.error ? (
               <ErrorState
                 compact
                 error={query.error}
                 onRetry={() => void handleRefresh()}
-                busy={query.isFetching || query.fetchStatus === 'paused' || manualRefreshing}
+                busy={query.isFetching || manualRefreshing}
+                paused={query.fetchStatus === 'paused'}
               />
             ) : (
               <CatalogSkeletonList />
@@ -866,7 +1033,7 @@ export default function ModelsScreen() {
                 needle.length > 0 && freeOnly
                   ? 'Search checks the name, id, vendor, modalities and supported parameters. Turning Free only off or clearing search shows matches again.'
                   : needle.length > 0
-                    ? 'Search checks the name, id, vendor, modalities and supported parameters — try fewer words, or a capability like “vision” or “tools”.'
+                    ? 'Search checks the name, id, vendor, modalities and supported parameters — try fewer words, or a capability like “image” or “tools”.'
                     : 'No model in the catalog carries a “:free” variant right now. Turning the filter off shows the full catalog again.'
               }
               action={
@@ -939,6 +1106,29 @@ function CatalogSkeletonList() {
 /* ------------------------------------------------------------------ row -- */
 
 /**
+ * The pricing fields an override entry can reprice. Condition fields
+ * (`min_prompt_tokens`, `utc_start`/`utc_end`, `utc_days`) name *when* an
+ * override applies, never *what* it charges, so they never qualify a
+ * "free" claim on their own — only a finite, non-negative number under one
+ * of these keys does.
+ */
+const OVERRIDE_PRICE_KEYS: readonly string[] = [
+  'prompt',
+  'completion',
+  'request',
+  'input_cache_read',
+  'input_cache_write',
+  'input_cache_write_1h',
+  'input_audio_cache',
+  'internal_reasoning',
+  'image',
+  'image_output',
+  'audio',
+  'audio_output',
+  'web_search',
+];
+
+/**
  * One catalog row. Hand-built rather than `ListRow` for one reason: the price
  * column. `ListRow`'s value column is content-sized, so every row's figures
  * started at a different x and long prices squeezed the name — the primary
@@ -947,20 +1137,33 @@ function CatalogSkeletonList() {
  * right-aligned, tabular column, so the figures align down the list and the
  * name wraps instead of truncating. The accessibility label is composed the
  * same way `ListRow` composes it — one sentence naming the row.
+ *
+ * Memoized: a settled filter/sort change shifts window indices, which
+ * re-renders every shifted cell — but every prop here is identity-stable
+ * across keystrokes (model objects survive filtering, the icon map and
+ * callbacks are referentially stable until the inputs actually change),
+ * so `memo` bails out instead of re-running the surcharge scan, the price
+ * formats and a full `VendorLogo` render per shifted row.
  */
-function ModelRow({
+const ModelRow = memo(function ModelRow({
   model,
   icons,
+  iconsUpdatedAt,
   focused,
   online,
   onPress,
+  rowRef,
 }: {
   model: Model;
   icons: ProviderIconMap;
+  /** The provider-icons read's `dataUpdatedAt`, forwarded as the logo's `retryKey`. */
+  iconsUpdatedAt: number;
   /** Hoisted screen-root signals, forwarded to the logo so a row subscribes to neither itself. */
   focused: boolean;
   online: boolean;
   onPress: (id: string) => void;
+  /** Stable screen-owned registry for the row's host node, keyed by model id (#8 return-focus). */
+  rowRef: (id: string, node: ComponentRef<typeof Pressable> | null) => void;
 }) {
   const theme = useTheme();
   const displayName = modelDisplayName(model);
@@ -975,12 +1178,26 @@ function ModelRow({
   const hasSurcharge = Object.entries(pricingRecord).some(
     ([key, v]) => key !== 'prompt' && key !== 'completion' && typeof v === 'number' && v > 0
   );
+  // A priced override reprices matching requests above the (zero) base
+  // rate, so "Free" needs the same qualifier the detail screen gives it:
+  // any override entry carrying a real price under a price key. Condition
+  // fields and negative sentinels (-1 = not priced) never qualify.
+  const overrideEntries = Array.isArray(pricingRecord.overrides) ? pricingRecord.overrides : [];
+  const hasPricedOverride = overrideEntries.some(
+    (entry) =>
+      typeof entry === 'object' &&
+      entry !== null &&
+      OVERRIDE_PRICE_KEYS.some((key) => {
+        const value = (entry as Record<string, unknown>)[key];
+        return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+      })
+  );
   const context = formatContextLength(model.context_length);
   // No free marker in the subtitle any more: the price column carries the
   // single word "Free" (below), and a green $0.00 In/Out pair here read as a
   // measured winner/savings signal no other free surface makes. The
-  // surcharge qualifier moves to the spoken label (and a "per token"
-  // caption under the visual "Free").
+  // surcharge/override qualifiers move to the spoken label (and an
+  // "at base rate"/"per token" caption under the visual "Free").
   const subtitle = [vendor, context === 'context unknown' ? null : context]
     .filter(Boolean)
     .join(' · ');
@@ -992,9 +1209,11 @@ function ModelRow({
         ? `input not priced, output ${formatPricePer1M(output)} per 1M tokens`
         : `input ${formatPricePer1M(input)}, output not priced, per 1M tokens`
       : freePerToken
-        ? hasSurcharge
-          ? 'free per token'
-          : 'free'
+        ? hasPricedOverride
+          ? 'free at base rate'
+          : hasSurcharge
+            ? 'free per token'
+            : 'free'
         : `input ${formatPricePer1M(input)}, output ${formatPricePer1M(output)}, per 1M tokens`;
   // Large Dynamic Type: the price column scales with the font and the name
   // is uncapped, so identifiers and figures survive 1.3x–2x by growing the
@@ -1004,6 +1223,7 @@ function ModelRow({
   const rowPriceColumnWidth = priceColumnWidthForFontScale(fontScale);
   return (
     <Pressable
+      ref={(node) => rowRef(model.id, node)}
       onPress={() => {
         void haptics.selection();
         onPress(model.id);
@@ -1034,6 +1254,7 @@ function ModelRow({
           transitionMs={0}
           focused={focused}
           online={online}
+          retryKey={iconsUpdatedAt}
         />
         <View style={styles.rowMain}>
           <Text variant="body" numberOfLines={largeType ? undefined : 2}>
@@ -1058,10 +1279,12 @@ function ModelRow({
             </Text>
           ) : incomplete ? (
             // The known side's published figure stays visible as the
-            // callout line (the detail/ProviderCard wording), the missing
-            // side as the caption — two lines inside the column budget,
-            // not a wrapped "Incomplete price" block hiding the one
-            // number the route did publish.
+            // callout line, the missing side as a muted one-line caption
+            // (`In —`/`Out —`), so the row keeps the paid rows' two-line
+            // height — the spelled-out "input/output not priced" measured
+            // wider than the fixed price column and wrapped, spiking
+            // these rows ~16dp taller than their neighbours. The full
+            // sentence still reaches AT in the spoken label above.
             <>
               <Text variant="callout" tone="tertiary" tabular>
                 {input === null
@@ -1069,7 +1292,7 @@ function ModelRow({
                   : `In ${formatPricePer1M(input)}`}
               </Text>
               <Text variant="caption" tone="tertiary" tabular>
-                {input === null ? 'input not priced' : 'output not priced'}
+                {input === null ? 'In —' : 'Out —'}
               </Text>
             </>
           ) : freePerToken ? (
@@ -1077,7 +1300,11 @@ function ModelRow({
               <Text variant="callout" tone="success" tabular>
                 Free
               </Text>
-              {hasSurcharge ? (
+              {hasPricedOverride ? (
+                <Text variant="caption" tone="tertiary" tabular>
+                  at base rate
+                </Text>
+              ) : hasSurcharge ? (
                 <Text variant="caption" tone="tertiary" tabular>
                   per token
                 </Text>
@@ -1097,7 +1324,7 @@ function ModelRow({
       </View>
     </Pressable>
   );
-}
+});
 
 /**
  * The hairline between rows: a plain inset rule, inset to the text column so

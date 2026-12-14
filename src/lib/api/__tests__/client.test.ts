@@ -12,8 +12,10 @@ import { z } from 'zod';
 
 import {
   attempt,
+  bodyTooLarge,
   MAX_RESPONSE_BODY_BYTES,
   parseBody,
+  parseResponseError,
   parseRetryAfter,
   request,
   requestTyped,
@@ -477,7 +479,20 @@ describe('retry taxonomy: one table, one budget', () => {
       (e: unknown) => e
     )) as ApiError;
     expect(error.kind).toBe('parse');
+    // Too large is not "the API changed": no update prescription (generation
+    // content with base64 payloads legitimately exceeds the fixed cap in
+    // every build, so an update could never fix it).
+    expect(error.message).toBe('This response is too large for this app to load.');
+    expect(error.remedy).toBeUndefined();
     expect(calls).toHaveLength(1);
+  });
+
+  it('bodyTooLarge never prescribes an update', () => {
+    const error = bodyTooLarge();
+    expect(error.kind).toBe('parse');
+    expect(error.message).toBe('This response is too large for this app to load.');
+    expect(error.remedy).toBeUndefined();
+    expect(`${error.message} ${error.remedy ?? ''}`).not.toMatch(/Update the app|API changed/);
   });
 });
 
@@ -534,6 +549,8 @@ describe('parseBody: byte cap without a full-size encode on small bodies', () =>
     const text = 'é'.repeat(9_000_000);
     const error = (await parseBody(textResponse(text)).catch((e: unknown) => e)) as ApiError;
     expect(error.kind).toBe('parse');
+    expect(error.message).toBe('This response is too large for this app to load.');
+    expect(error.remedy).toBeUndefined();
   });
 
   it('encodes non-Uint8Array stream chunks through the shared encoder', async () => {
@@ -744,6 +761,10 @@ describe('requestTyped: a schema failure surfaces as a parse ApiError, never a r
     expect(error).toBeInstanceOf(ApiError);
     expect(error.kind).toBe('parse');
     expect(error.message).toBe('OpenRouter returned a response this app could not read.');
+    // The API-changed/update remedy belongs here — a schema mismatch is the
+    // one parse failure a newer build can actually fix — and nowhere else
+    // (see `bodyTooLarge`).
+    expect(error.remedy).toBe('This usually means the API changed. Update the app.');
     expect(calls).toHaveLength(1);
   });
 
@@ -754,6 +775,47 @@ describe('requestTyped: a schema failure surfaces as a parse ApiError, never a r
     await expect(
       requestTyped({ path: '/credits' }, z.looseObject({ value: z.string() }))
     ).resolves.toEqual({ value: 'ok', extra: 1 });
+  });
+
+  it('maps a throwing transform to the same parse ApiError, never a raw throw', async () => {
+    const { calls, queue } = stubFetch();
+    queue({ status: 200, body: { value: 'ok' } });
+
+    // Zod captures validation issues but not callback faults: a transform
+    // that throws escapes `safeParse` raw. Without the try/catch in
+    // `requestTyped` that raw Error would reach React Query as a
+    // non-ApiError and defeat `shouldRetryQuery`'s kind checks.
+    const throwing = z.object({
+      value: z.string().transform(() => {
+        throw new Error('boom transform');
+      }),
+    });
+    const error = (await requestTyped({ path: '/credits' }, throwing).catch(
+      (e: unknown) => e
+    )) as ApiError;
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.kind).toBe('parse');
+    expect(error.message).toBe(parseResponseError().message);
+    expect(error.remedy).toBe(parseResponseError().remedy);
+    expect((error.cause as Error).message).toBe('boom transform');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('parseResponseError is the one shared schema-parse copy, cause optional', () => {
+    const cause = new Error('validation failed');
+    const withCause = parseResponseError(cause);
+    expect(withCause).toBeInstanceOf(ApiError);
+    expect(withCause.kind).toBe('parse');
+    expect(withCause.message).toBe('OpenRouter returned a response this app could not read.');
+    expect(withCause.remedy).toBe('This usually means the API changed. Update the app.');
+    expect(withCause.cause).toBe(cause);
+    // No cause supplied: the spread omits the field rather than stamping
+    // `cause: undefined` as an own property.
+    expect(parseResponseError().cause).toBeUndefined();
+    // Still deliberately distinct from `bodyTooLarge` (no update remedy).
+    expect(bodyTooLarge().message).not.toBe(withCause.message);
+    expect(bodyTooLarge().remedy).toBeUndefined();
   });
 });
 

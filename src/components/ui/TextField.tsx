@@ -25,6 +25,18 @@
  *     whichever hint/error text renders) and, when disabled, `aria-disabled`
  *     with `tabIndex: -1` — mirroring the native composition, gated on web
  *     exactly like ToggleRow/Chip.
+ *   - Inert is `disabled || editable === false` (the pending-mutation
+ *     callers pass only `editable={!pending}`): natively both announce
+ *     `accessibilityState.disabled` and dim the ink, so an in-flight field
+ *     never reads as a live edit box. On web a merely non-editable field
+ *     takes `aria-readonly` instead — its pending value stays tabbable and
+ *     readable, matching `editable` semantics — while `disabled` keeps the
+ *     `aria-disabled` + `tabIndex: -1` house pattern above.
+ *   - Natively the visible label and hint/error hide from assistive tech
+ *     (`accessibilityElementsHidden` + `no-hide-descendants`, the
+ *     ToggleRow/Stat pattern): the input already announces label+hint, so
+ *     leaving them exposed made VoiceOver/TalkBack speak each twice per
+ *     field. On web they stay exposed — `aria-describedby` names them.
  *   - Errors announce on transition only: a ref compares the previous error
  *     string and `announceForAccessibility` fires when it changes to a new
  *     non-empty value — never per keystroke while the same error stands.
@@ -245,12 +257,11 @@ export function TextField(props: TextFieldProps) {
         : isSearch
           ? theme.colors.borderStrong
           : theme.colors.borderStrong;
-  // The search variant rests borderless, but focus (or an error/warning
-  // state) must still be *visible* — the models search field is the primary
-  // web search control, and a borderless field with no focus indication is
-  // a keyboard trap with no tell. A hairline appears only in those states,
-  // so the resting look is unchanged.
-  const searchBorderShown = isSearch && (focused || Boolean(error) || warning);
+  // Inert = `disabled` OR non-editable. Every pending-mutation caller passes
+  // `editable={!pending}` without `disabled`, so keying the announced state
+  // (and the ink) on `disabled` alone announced those fields as fully
+  // enabled edit boxes while typing was already rejected.
+  const inert = disabled || editable === false;
 
   const showClear = isSearch && !trailing && Boolean(onClear) && value.length > 0 && !disabled;
   const showSecureToggle =
@@ -277,10 +288,22 @@ export function TextField(props: TextFieldProps) {
   const descriptionId = useId().replace(/:/g, '');
   const describedById = error || hint ? descriptionId : undefined;
 
+  // Native duplicate-stop hiding for the visible label + hint/error (see the
+  // header): the input's composed label/hint carries everything natively, so
+  // the visible copies hide from assistive tech off-web only — on web they
+  // stay exposed because `aria-describedby` points at the hint/error node.
+  const nativeDuplicateHiding =
+    Platform.OS !== 'web'
+      ? ({
+          accessibilityElementsHidden: true,
+          importantForAccessibility: 'no-hide-descendants',
+        } as const)
+      : null;
+
   const inputTextStyle = {
     flex: 1,
     minWidth: 0,
-    color: disabled ? theme.colors.textDisabled : theme.colors.text,
+    color: inert ? theme.colors.textDisabled : theme.colors.text,
     fontSize: inputFontSize ?? (mono ? theme.type.mono.fontSize : theme.type.body.fontSize),
     lineHeight: mono ? theme.type.mono.lineHeight : theme.type.body.lineHeight,
     fontFamily: mono ? theme.type.mono.fontFamily : undefined,
@@ -291,7 +314,7 @@ export function TextField(props: TextFieldProps) {
   return (
     <View style={[{ gap: theme.spacing.xs }, style]}>
       {label ? (
-        <Text variant="overline" tone="tertiary">
+        <Text variant="overline" tone="tertiary" {...nativeDuplicateHiding}>
           {label}
         </Text>
       ) : null}
@@ -302,7 +325,7 @@ export function TextField(props: TextFieldProps) {
           {
             minHeight: theme.spacing.huge,
             borderRadius: isSearch ? theme.radius.md : theme.radius.sm,
-            borderWidth: isSearch ? (searchBorderShown ? theme.hairline : 0) : theme.hairline,
+            borderWidth: theme.hairline,
             borderColor,
             backgroundColor: theme.colors.surfaceSunken,
             paddingHorizontal: theme.spacing.md,
@@ -339,12 +362,19 @@ export function TextField(props: TextFieldProps) {
           spellCheck={false}
           accessibilityLabel={accessibilityLabel}
           accessibilityHint={[hint, error].filter(Boolean).join(' ') || undefined}
-          accessibilityState={{ disabled }}
+          accessibilityState={{ disabled: inert }}
           {...(Platform.OS === 'web'
             ? ({
                 'aria-invalid': Boolean(error),
                 ...(describedById ? { 'aria-describedby': describedById } : null),
-                ...(disabled ? { 'aria-disabled': true, tabIndex: -1 } : null),
+                // `disabled` keeps the house pattern (out of tab order);
+                // a merely non-editable field takes `aria-readonly` and
+                // stays tabbable/readable, matching `editable` semantics.
+                ...(disabled
+                  ? { 'aria-disabled': true, tabIndex: -1 }
+                  : editable === false
+                    ? { 'aria-readonly': true }
+                    : null),
               } as Record<string, unknown>)
             : null)}
           onFocus={(event) => {
@@ -388,11 +418,11 @@ export function TextField(props: TextFieldProps) {
         </Text>
       ) : null}
       {error ? (
-        <Text variant="caption" tone="danger" nativeID={descriptionId}>
+        <Text variant="caption" tone="danger" nativeID={descriptionId} {...nativeDuplicateHiding}>
           {error}
         </Text>
       ) : hint ? (
-        <Text variant="caption" tone="tertiary" nativeID={descriptionId}>
+        <Text variant="caption" tone="tertiary" nativeID={descriptionId} {...nativeDuplicateHiding}>
           {hint}
         </Text>
       ) : null}

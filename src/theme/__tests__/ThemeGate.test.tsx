@@ -109,6 +109,17 @@ function SchemeProbe() {
   );
 }
 
+function PersistFailedProbe() {
+  const [, setPreference, persistFailed] = useThemePreference();
+  return (
+    <>
+      <Text testID="persist-failed">{String(persistFailed)}</Text>
+      <Text testID="pf-dark" onPress={() => setPreference('dark')} />
+      <Text testID="pf-light" onPress={() => setPreference('light')} />
+    </>
+  );
+}
+
 function Harness({ initiallyFocused }: { initiallyFocused: boolean }) {
   const [, setPreference] = useThemePreference();
   const [label, setLabel] = useState('a');
@@ -305,6 +316,42 @@ test('post-wipe suppression skips theme persistence but not the in-memory choice
     expect(storageMock.removeItem).not.toHaveBeenCalledWith('or.theme.v1');
   } finally {
     mockWritesSuppressed = false;
+  }
+});
+
+test('a failed theme write is recorded as persistFailed until a write succeeds', async () => {
+  // The write failure used to be swallowed in the setPreference catch, so
+  // Settings claimed the choice was remembered when it never reached
+  // storage. The failure is now recorded on the hook's third return value;
+  // the in-memory choice still applies, and the next successful write
+  // clears the flag.
+  const originalSetItem = storageMock.setItem.getMockImplementation();
+  let failWrites = true;
+  storageMock.setItem.mockImplementation(async (key: string, value: string) => {
+    if (failWrites) throw new Error('disk full');
+    storageStore.set(key, value);
+  });
+  try {
+    const r = await render(
+      <ThemeProvider>
+        <PersistFailedProbe />
+      </ThemeProvider>
+    );
+    expect(r.getByTestId('persist-failed').props.children).toBe('false');
+
+    await act(async () => {
+      r.getByTestId('pf-dark').props.onPress();
+    });
+    await waitFor(() => expect(r.getByTestId('persist-failed').props.children).toBe('true'));
+
+    failWrites = false;
+    await act(async () => {
+      r.getByTestId('pf-light').props.onPress();
+    });
+    await waitFor(() => expect(r.getByTestId('persist-failed').props.children).toBe('false'));
+    expect(storageStore.get('or.theme.v1')).toBe('light');
+  } finally {
+    if (originalSetItem) storageMock.setItem.mockImplementation(originalSetItem);
   }
 });
 

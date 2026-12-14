@@ -232,11 +232,44 @@ function assertAuthenticatedBaseUrl(options: RequestOptions): void {
   }
 }
 
-export function bodyTooLarge(): ApiError {
+/**
+ * The one schema-parse failure copy, shared by `requestTyped` below and
+ * `probeKey` in `state/credential.ts` (which bypasses this client so a
+ * candidate key is verified before it reaches the vault). Both validate a
+ * 200 body against a schema and previously hand-wrote this same
+ * message/remedy/cause triple — exactly how the probe's copy drifted to
+ * "for that key" with no remedy while the client's kept the honest
+ * API-changed diagnosis. One constructor here makes that drift impossible.
+ *
+ * Deliberately **not** used by {@link bodyTooLarge}: an oversize body is a
+ * well-formed response this build cannot buffer, not a shape disagreement a
+ * newer build can fix, so it carries its own message and no update remedy
+ * (see there).
+ */
+export function parseResponseError(cause?: unknown): ApiError {
   return new ApiError({
     kind: 'parse',
     message: 'OpenRouter returned a response this app could not read.',
     remedy: 'This usually means the API changed. Update the app.',
+    ...(cause !== undefined ? { cause } : {}),
+  });
+}
+
+/**
+ * The response exceeded {@link MAX_RESPONSE_BODY_BYTES} — declared via
+ * `Content-Length` or counted mid-stream. Deliberately **no** "update the
+ * app" remedy: one trigger is a well-formed body that is legitimately too
+ * large for any build of this app (generation content carrying base64 image
+ * payloads, fetched under the extended large-payload deadline), where the
+ * 16 MB cap is fixed and no update helps — prescribing one sent the user on
+ * a deterministic update loop under a false "the API changed" diagnosis.
+ * The API-changed remedy belongs only to schema-parse failures
+ * (`requestTyped`), where the shape genuinely disagrees with this build.
+ */
+export function bodyTooLarge(): ApiError {
+  return new ApiError({
+    kind: 'parse',
+    message: 'This response is too large for this app to load.',
   });
 }
 
@@ -553,7 +586,7 @@ export async function attempt(
           // trigger the auth probe that disconnects the session).
           throw new ApiError({
             kind: 'unknown',
-            message: 'Secure store unavailable. Try again.',
+            message: 'Secure store unavailable.',
             retryable: true,
             cause: err,
           });
@@ -694,7 +727,7 @@ export async function request(options: RequestOptions): Promise<unknown> {
         if (pinErr instanceof VaultReadUnavailable) {
           throw new ApiError({
             kind: 'unknown',
-            message: 'Secure store unavailable. Try again.',
+            message: 'Secure store unavailable.',
             retryable: true,
             cause: pinErr,
           });
@@ -756,14 +789,20 @@ export async function requestTyped<S extends z.ZodType<any, any, any>>(
   schema: S
 ): Promise<z.infer<S>> {
   const raw = await request(options);
-  const result = schema.safeParse(raw);
+  // `safeParse` is not a guarantee of non-throwing: a `.transform()` /
+  // `.refine()` whose callback throws escapes it as a raw throw (Zod only
+  // captures validation issues, not callback faults). Map any such throw to
+  // the same parse ApiError as a validation miss, so no future transform can
+  // surface as a raw non-ApiError — which would also defeat
+  // `shouldRetryQuery`'s ApiError-kind checks in `errors.ts`.
+  let result: z.ZodSafeParseResult<z.infer<S>>;
+  try {
+    result = schema.safeParse(raw);
+  } catch (err) {
+    throw parseResponseError(err);
+  }
   if (!result.success) {
-    throw new ApiError({
-      kind: 'parse',
-      message: 'OpenRouter returned a response this app could not read.',
-      remedy: 'This usually means the API changed. Update the app.',
-      cause: result.error,
-    });
+    throw parseResponseError(result.error);
   }
   return result.data;
 }

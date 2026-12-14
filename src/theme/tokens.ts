@@ -41,6 +41,17 @@ export interface ThemeColors {
   surfaceSunken: string;
   /** Pressed/selected state for surfaces. */
   surfacePressed: string;
+  /**
+   * Pressed/selected state for a control sitting on `surfaceSunken`.
+   * `surfacePressed` is only ~1.04:1 (light) / ~1.19:1 (dark) against the
+   * sunken ground — effectively invisible, so a pressed row inside a well
+   * read as unpressed. This token steps one step further from the sunken
+   * ground in each theme (#D9D9DE at 1.28:1 on #F4F4F5 light; #161F23 at
+   * 1.22:1 on #010506 dark) so the fill lands. It is a press feedback
+   * ground, not a resting text ground: primary/secondary ink on it stay
+   * above 4.5:1 in both themes (pinned in `tokens.test.ts`).
+   */
+  surfacePressedSunken: string;
 
   /** Hairlines and card outlines. */
   border: string;
@@ -423,6 +434,10 @@ const darkColors: ThemeColors = {
   surfaceElevated: '#111A1C',
   surfaceSunken: '#010506',
   surfacePressed: '#141C1F',
+  // One step beyond `surfacePressed` away from `surfaceSunken` (1.22:1 on
+  // it, vs `surfacePressed`'s 1.19:1): a pressed row inside a sunken well
+  // must still read as pressed.
+  surfacePressedSunken: '#161F23',
 
   border: '#171C1E',
   borderStrong: '#2A3336',
@@ -474,6 +489,10 @@ const lightColors: ThemeColors = {
   surfaceElevated: '#FFFFFF',
   surfaceSunken: '#F4F4F5',
   surfacePressed: '#EFEFF2',
+  // One step beyond `surfacePressed` away from `surfaceSunken` (1.28:1 on
+  // it, vs `surfacePressed`'s 1.04:1): a pressed row inside a sunken well
+  // must still read as pressed.
+  surfacePressedSunken: '#D9D9DE',
 
   border: '#E4E4E7',
   borderStrong: '#C9C9CE',

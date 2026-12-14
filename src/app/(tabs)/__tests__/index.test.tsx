@@ -22,6 +22,11 @@
  *     collapses to one line.
  *   - A regular key renders exactly one combined ManagementGate, after the
  *     Key limits content it can actually use.
+ *   - The mock is wire-faithful: fixture rows are projected onto the metrics
+ *     and dimension the screen actually requested (the real engine never
+ *     returns an unrequested column), and `metadata.truncated` can be staged
+ *     per read — so a dropped metric or a missing capped-total note fails
+ *     here instead of passing behind generous fixtures.
  */
 
 import { act, fireEvent, screen } from '@testing-library/react-native';
@@ -44,6 +49,7 @@ import {
   registerHarnessQueryClient,
   renderScreen,
   routerMock,
+  setIsFocused,
   waitFor,
 } from '@/testing/screen';
 
@@ -68,20 +74,68 @@ function currentWindowStart(): string {
   return toApiTimestamp(buildTimeRange('7d').start);
 }
 
+/** The empty-window remedy's label, derived from the range it opens: the
+ * 90D span is 90–97 days by weekday anchor and time of day, never a hardcoded "90 days". */
+function showNinetyDaysLabel(): string {
+  const label = buildTimeRange('90d').label;
+  return `Show ${label.charAt(0).toLowerCase()}${label.slice(1)}`;
+}
+
+function showingNinetyDays(): string {
+  const label = buildTimeRange('90d').label;
+  return `Showing ${label.charAt(0).toLowerCase()}${label.slice(1)}`;
+}
+
 /** A `/analytics/query` response, in the shape `useAnalytics` returns. */
-function response(rows: Record<string, unknown>[]) {
+function response(rows: Record<string, unknown>[], truncated = false) {
   return {
     data: {
       data: rows,
-      metadata: { query_time_ms: 1, row_count: rows.length, truncated: false },
+      metadata: { query_time_ms: 1, row_count: rows.length, truncated },
     },
   };
+}
+
+/**
+ * Projects a fixture row onto the wire shape the screen actually asked for:
+ * only the requested metrics, the requested dimension (and its `<dim>_label`
+ * companion), and the bucket column survive. The real engine never returns a
+ * column nobody requested — a metric dropped from `MODEL_METRICS` /
+ * `OVERVIEW_STAT_METRICS` reads back absent (zeros / dashes) exactly as on
+ * device. Returning rows verbatim instead made the mock more generous than
+ * the wire: dropping `tokens_completion` from the ranking request still
+ * "passed" the zero-spend ordering tests because the mock handed the column
+ * back anyway (ported from `usage.test.tsx`'s `projectRow`).
+ */
+function projectRow(row: Record<string, unknown>, input: AnalyticsInput): Record<string, unknown> {
+  const dimensions = input.dimensions ?? [];
+  const keep = new Set<string>([...input.metrics, ...dimensions]);
+  const projected: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    const isDimensionLabel = dimensions.some((dimension) => key === `${dimension}_label`);
+    if (
+      keep.has(key) ||
+      isDimensionLabel ||
+      key.startsWith('date__') ||
+      key.startsWith('created_at__')
+    ) {
+      projected[key] = value;
+    }
+  }
+  return projected;
 }
 
 type AnalyticsHandlers = {
   stats?: (input: AnalyticsInput) => Record<string, unknown>[];
   previous?: (input: AnalyticsInput) => Record<string, unknown>[];
   models?: (input: AnalyticsInput) => Record<string, unknown>[];
+};
+
+type RouteAnalyticsOptions = {
+  /** `metadata.truncated` on the current-window stats read (its TruncationNote). */
+  truncatedStats?: boolean;
+  /** `metadata.truncated` on the top-models ranking read (its TruncationNote). */
+  truncatedModels?: boolean;
 };
 
 /**
@@ -91,9 +145,13 @@ type AnalyticsHandlers = {
  * ranking is the only read with a dimension, and the previous-period
  * comparison is the only read whose window starts before the current one.
  * Everything else is the single current-window read behind chart + stats.
- * A handler may throw to simulate a failed read.
+ * A handler may throw to simulate a failed read. Handler rows are projected
+ * onto the requested metrics/dimension (`projectRow`) before responding, and
+ * `options` stages a capped (`truncated`) response per read so both
+ * TruncationNotes are reachable — hardcoding `truncated: false` left the
+ * stats note at zero executions.
  */
-function routeAnalytics(handlers: AnalyticsHandlers) {
+function routeAnalytics(handlers: AnalyticsHandlers, options: RouteAnalyticsOptions = {}) {
   analyticsCalls.length = 0;
   (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
     async (input: AnalyticsInput) => {
@@ -107,14 +165,16 @@ function routeAnalytics(handlers: AnalyticsHandlers) {
         orderBy: input.orderBy ? { ...input.orderBy } : undefined,
       });
       if (input.dimensions?.includes('model')) {
-        return response((handlers.models ?? (() => []))(input));
+        const rows = (handlers.models ?? (() => []))(input).map((row) => projectRow(row, input));
+        return response(rows, options.truncatedModels ?? false);
       }
       const isPrevious = input.timeRange?.start !== currentWindowStart();
       if (isPrevious) {
         const handler = handlers.previous ?? handlers.stats;
-        return response(handler ? handler(input) : []);
+        return response(handler ? handler(input).map((row) => projectRow(row, input)) : []);
       }
-      return response((handlers.stats ?? (() => []))(input));
+      const rows = (handlers.stats ?? (() => []))(input).map((row) => projectRow(row, input));
+      return response(rows, options.truncatedStats ?? false);
     }
   );
 }
@@ -186,7 +246,7 @@ describe('one analytics read feeds the chart and the stats', () => {
     expect(analyticsCalls.filter((call) => call.metrics.length === 1)).toHaveLength(0);
   });
 
-  it('labels the chart caption from the plotted buckets, not the exclusive range end', async () => {
+  it('does not restate the plotted range under the chart — the axis and freshness line carry it', async () => {
     routeAnalytics({
       stats: (input) => [
         {
@@ -202,10 +262,12 @@ describe('one analytics read feeds the chart and the stats', () => {
     await renderScreen(<OverviewScreen />);
 
     const startMs = buildTimeRange('7d').start.getTime();
-    // Seven daily buckets: first start .. first start + 6 days. Labelling
-    // from the exclusive end would claim today (start + 7 days) as data.
+    // The first..last plotted-bucket range. It used to print as a micro line
+    // under every chart, restating the TickAxis labels and the freshness
+    // suffix — Usage's identical slot carries the caption only.
     const expected = formatPointRangeLabel(startMs, startMs + 6 * 86_400_000);
-    await waitFor(() => expect(screen.getByText(expected)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+    expect(screen.queryByText(expected)).toBeNull();
   });
 
   it('collapses a wholly empty window to one panel with a widen-the-period action', async () => {
@@ -224,11 +286,11 @@ describe('one analytics read feeds the chart and the stats', () => {
     await renderScreen(<OverviewScreen />);
 
     await waitFor(() => expect(screen.getByText('No activity in this window')).toBeTruthy());
-    expect(screen.getAllByText('Show last 90 days')).toHaveLength(1);
+    expect(screen.getAllByText(showNinetyDaysLabel())).toHaveLength(1);
     // The three analytics sections collapsed into that one panel.
     expect(screen.queryByText('This period')).toBeNull();
 
-    await fireEvent.press(screen.getByText('Show last 90 days'));
+    await fireEvent.press(screen.getByText(showNinetyDaysLabel()));
     await waitFor(() => expect(useAnalyticsRangeStore.getState().overviewRange).toBe('90d'));
     // Overview's scope only: Usage's window is untouched.
     expect(useAnalyticsRangeStore.getState().usageRange).toBe('30d');
@@ -390,6 +452,60 @@ describe('bounded, neutral volume deltas', () => {
     await renderScreen(<OverviewScreen />);
 
     await waitFor(() => expect(screen.getByText(/↑ 5(\.0)?%/)).toBeTruthy());
+  });
+
+  it('drops the delta when a refetch of the same previous window settles genuinely empty', async () => {
+    // The settled-previous pair must clear on a newly settled *empty*
+    // previous window, not keep the stale non-empty summary eligible for
+    // the delta. Sequence: previous settles non-empty (delta visible),
+    // then the same window is refetched and genuinely returns nothing —
+    // the delta must disappear.
+    let previousSettledEmpty = false;
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 34288,
+          tokens_prompt: 5_000_000_000,
+          tokens_completion: 110_000_000,
+        },
+      ],
+      previous: (input) =>
+        previousSettledEmpty
+          ? []
+          : [
+              {
+                date__day: input.timeRange!.start,
+                total_usage: 0,
+                request_count: 366,
+                tokens_prompt: 366,
+                tokens_completion: 0,
+              },
+            ],
+    });
+
+    // A client owned by the test, so the same-window refetch can be driven
+    // through the public query-cache API (the credits-refetch precedent).
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 0 } },
+    });
+    registerHarnessQueryClient(client);
+    await renderScreen(
+      <QueryClientProvider client={client}>
+        <OverviewScreen />
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText('from 366 requests')).toBeTruthy());
+
+    previousSettledEmpty = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ['analytics', 'query'] });
+    });
+
+    await waitFor(() => expect(screen.queryByText('from 366 requests')).toBeNull());
+    expect(screen.queryByText('from 366 tok')).toBeNull();
   });
 });
 
@@ -588,11 +704,10 @@ describe('a range switch keeps the previous window on its own axis', () => {
     await renderScreen(<OverviewScreen />);
     await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
 
-    const start7d = buildTimeRange('7d').start.getTime();
-    const start30d = buildTimeRange('30d').start.getTime();
-    const expectedRangeLabel = formatPointRangeLabel(start7d, start7d + 6 * 86_400_000);
-    const rebasedRangeLabel = formatPointRangeLabel(start30d, start30d + 29 * 86_400_000);
-    expect(screen.getByText(expectedRangeLabel)).toBeTruthy();
+    // The plotted-range micro line under the chart is gone (the TickAxis and
+    // the freshness suffix carry the window now), so the frozen window's
+    // identity is pinned through the freshness suffix instead.
+    expect(screen.getByText(new RegExp(buildTimeRange('7d').label))).toBeTruthy();
 
     // The next window never answers, parking the screen in placeholder data.
     (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
@@ -608,11 +723,11 @@ describe('a range switch keeps the previous window on its own axis', () => {
           screen.getAllByText('Previous window', { includeHiddenElements: true }).length
         ).toBeGreaterThan(0);
         expect(screen.queryByText('Showing previous window')).toBeNull();
-        // Still the previous window's plotted range and total...
-        expect(screen.getByText(expectedRangeLabel)).toBeTruthy();
+        // Still the previous window's total and window label...
         expect(screen.getByText(/\$12\.50 total/)).toBeTruthy();
-        // ...not the new window's range with the old total clamped into it.
-        expect(screen.queryByText(rebasedRangeLabel)).toBeNull();
+        expect(screen.getByText(new RegExp(buildTimeRange('7d').label))).toBeTruthy();
+        // ...not the new window's label with the old total clamped into it.
+        expect(screen.queryByText(new RegExp(buildTimeRange('30d').label))).toBeNull();
       },
       { timeout: 5_000 }
     );
@@ -783,11 +898,117 @@ describe('round-5 honesty pins', () => {
     expect(ranking?.limit).toBe(7);
     expect(ranking?.groupLimit).toBeUndefined();
     expect(ranking?.orderBy).toEqual({ field: 'total_usage', direction: 'desc' });
+    // Exact metric lists, as literals (not the exported constants): dropping
+    // `tokens_completion` from MODEL_METRICS or `reasoning_tokens` from
+    // OVERVIEW_STAT_METRICS must fail here — row projection means the
+    // fixtures can no longer hand the dropped column back to mask it.
+    expect(ranking?.metrics).toEqual([
+      'total_usage',
+      'request_count',
+      'tokens_prompt',
+      'tokens_completion',
+    ]);
     // Contrast: the series read DOES send its bucket granularity.
     const seriesCall = analyticsCalls.find(
       (call) => !call.dimensions && call.timeRange?.start === currentWindowStart()
     );
     expect(seriesCall?.granularity).toBe('day');
+    expect(seriesCall?.metrics).toEqual([
+      'total_usage',
+      'request_count',
+      'tokens_prompt',
+      'tokens_completion',
+      'reasoning_tokens',
+      // `byok_usage` rides along so `summarizeRows`' free-spend gate can
+      // engage its BYOK limb (a BYOK-only window must not read as free).
+      'byok_usage',
+    ]);
+  });
+
+  it('renders the stats TruncationNote when the stats read reports truncated', async () => {
+    routeAnalytics(
+      {
+        stats: (input) => [
+          {
+            date__day: input.timeRange!.start,
+            total_usage: 12.5,
+            request_count: 7,
+            tokens_prompt: 100,
+            tokens_completion: 50,
+          },
+        ],
+        models: () => [
+          { model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 },
+        ],
+      },
+      { truncatedStats: true }
+    );
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/claude-sonnet/)).toBeTruthy());
+    // Exactly one capped-total note — the stats one under the stat tiles.
+    await waitFor(() =>
+      expect(screen.getAllByText(/capped this breakdown at the largest groups/)).toHaveLength(1)
+    );
+    expect(screen.getAllByText('Partial total')).toHaveLength(1);
+  });
+
+  it('renders the top-models TruncationNote when the ranking read reports truncated', async () => {
+    routeAnalytics(
+      {
+        stats: (input) => [
+          {
+            date__day: input.timeRange!.start,
+            total_usage: 12.5,
+            request_count: 7,
+            tokens_prompt: 100,
+            tokens_completion: 50,
+          },
+        ],
+        models: () => [
+          { model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 },
+        ],
+      },
+      { truncatedModels: true }
+    );
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/claude-sonnet/)).toBeTruthy());
+    // Exactly one capped-total note — the ranking one under Top models.
+    await waitFor(() =>
+      expect(screen.getAllByText(/capped this breakdown at the largest groups/)).toHaveLength(1)
+    );
+    expect(screen.getAllByText('Partial total')).toHaveLength(1);
+  });
+
+  it('renders both TruncationNotes when both reads report truncated', async () => {
+    routeAnalytics(
+      {
+        stats: (input) => [
+          {
+            date__day: input.timeRange!.start,
+            total_usage: 12.5,
+            request_count: 7,
+            tokens_prompt: 100,
+            tokens_completion: 50,
+          },
+        ],
+        models: () => [
+          { model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 },
+        ],
+      },
+      { truncatedStats: true, truncatedModels: true }
+    );
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/claude-sonnet/)).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getAllByText(/capped this breakdown at the largest groups/)).toHaveLength(2)
+    );
+    expect(screen.getAllByText('Partial total')).toHaveLength(2);
   });
 
   it('reports spend as not reported — never free/$0 — when the spend column is absent', async () => {
@@ -924,7 +1145,7 @@ describe('round-5 honesty pins', () => {
       focusSpy.mockClear();
       announceSpy.mockClear();
 
-      await fireEvent.press(screen.getByText('Show last 90 days'));
+      await fireEvent.press(screen.getByText(showNinetyDaysLabel()));
 
       await waitFor(() => expect(focusSpy).toHaveBeenCalled());
       // Exact announce sequence: the remedy's own announce, then the
@@ -936,7 +1157,7 @@ describe('round-5 honesty pins', () => {
       await waitFor(() => expect(announceSpy.mock.calls.length).toBe(2), { timeout: 5_000 });
       const announced = announceSpy.mock.calls.map(([message]) => String(message));
       expect(announced).toHaveLength(2);
-      expect(announced[0]).toBe('Showing last 90 days');
+      expect(announced[0]).toBe(showingNinetyDays());
       expect(announced[1]).toMatch(/^Now showing the Last \d+ days trend$/);
     } finally {
       focusSpy.mockRestore();
@@ -1353,7 +1574,7 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
         });
         if (input.dimensions?.includes('model')) return response([]);
         if (input.timeRange?.start !== currentWindowStart()) return response([]);
-        return response(await heroRows);
+        return response((await heroRows).map((row) => projectRow(row, input)));
       }
     );
 
@@ -1363,8 +1584,9 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
     // The hero could paint, but neither below-fold read has fired yet.
     expect(analyticsCalls).toHaveLength(1);
     expect(analyticsCalls[0]?.dimensions).toBeUndefined();
-    // A management key can render logos, so the icons read is enabled.
-    expect(mockedOpenrouter.fetchProviderIcons).toHaveBeenCalled();
+    // The icons read waits for the same latch: no logo can render until the
+    // ranking lands, so the full provider list must not join the hero burst.
+    expect(mockedOpenrouter.fetchProviderIcons).not.toHaveBeenCalled();
 
     releaseHero([
       {
@@ -1383,6 +1605,8 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
         (call) => call.dimensions === undefined && call.timeRange?.start !== currentWindowStart()
       )
     ).toBe(true);
+    // The latch released, so the icons read fires with the ranking it serves.
+    await waitFor(() => expect(mockedOpenrouter.fetchProviderIcons).toHaveBeenCalled());
   });
 
   it('does not fetch provider icons for a regular key that can never render a logo', async () => {
@@ -1418,7 +1642,7 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
         if (input.timeRange?.start === start30d) {
           throw new ApiError({ kind: 'server', message: 'New window unavailable.' });
         }
-        return response([fundedRow(input)]);
+        return response([fundedRow(input)].map((row) => projectRow(row, input)));
       }
     );
     try {
@@ -1587,7 +1811,7 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
       await renderScreen(<OverviewScreen />);
       await waitFor(() => expect(screen.getByText('$20.48 of $20.00 used')).toBeTruthy());
       await fireEvent.press(screen.getByText('Add credits at openrouter.ai/settings/credits'));
-      await waitFor(() => expect(screen.getByText("Couldn't open your browser")).toBeTruthy());
+      await waitFor(() => expect(screen.getByText("Couldn't open that page")).toBeTruthy());
       expect(screen.getByText(/Go to openrouter\.ai\/settings\/credits yourself\./)).toBeTruthy();
     } finally {
       openURL.mockRestore();
@@ -1724,5 +1948,372 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
     );
     expect(screen.getByText(/-\$5\.00 in the current partial week/)).toBeTruthy();
     expect(screen.queryByText('Current week to date shows spend')).toBeNull();
+  });
+});
+
+/**
+ * Production-pass residuals: the latch's 3s fallback and tab-return re-arm
+ * scaffolding, the free/token honesty gates, silent-failure surfaces, the
+ * cached-switch announcement, pre-load headings and the external-open guard.
+ */
+describe('fix-5 production-pass residuals', () => {
+  const fundedRow = (input: AnalyticsInput) => ({
+    date__day: input.timeRange!.start,
+    total_usage: 12.5,
+    request_count: 7,
+    tokens_prompt: 100,
+    tokens_completion: 50,
+  });
+
+  it('releases the below-fold reads after the bounded 3s fallback when the hero never settles', async () => {
+    jest.useFakeTimers();
+    try {
+      analyticsCalls.length = 0;
+      (mockedOpenrouter.fetchProviderIcons as jest.Mock).mockClear();
+      (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+        async (input: AnalyticsInput) => {
+          analyticsCalls.push({
+            metrics: [...input.metrics],
+            dimensions: input.dimensions ? [...input.dimensions] : undefined,
+            timeRange: input.timeRange,
+            granularity: input.granularity,
+            limit: input.limit,
+            groupLimit: input.groupLimit,
+            orderBy: input.orderBy ? { ...input.orderBy } : undefined,
+          });
+          if (input.dimensions?.includes('model')) return response([]);
+          if (input.timeRange?.start !== currentWindowStart()) return response([]);
+          // The hero hangs forever: only the fallback can release the latch.
+          return response(await new Promise<Record<string, unknown>[]>(() => undefined));
+        }
+      );
+
+      await renderScreen(<OverviewScreen />);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(analyticsCalls).toHaveLength(1);
+      expect(mockedOpenrouter.fetchProviderIcons).not.toHaveBeenCalled();
+
+      await act(async () => {
+        jest.advanceTimersByTime(2_900);
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(analyticsCalls.some((call) => call.dimensions?.includes('model'))).toBe(false);
+
+      await act(async () => {
+        jest.advanceTimersByTime(200);
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(analyticsCalls.some((call) => call.dimensions?.includes('model'))).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('re-arms the Connect single-entry latch after a blur→focus return', async () => {
+    await renderScreen(<OverviewScreen />, { tier: null });
+    const action = await waitFor(() => screen.getByText('Connect a key'));
+    (routerMock.push as jest.Mock).mockClear();
+
+    await fireEvent.press(action);
+    await fireEvent.press(action);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+
+    // Leave and come back (the user backed out of /connect): the focus edge
+    // must clear the latch, or Connect is dead for the whole session.
+    setIsFocused(false);
+    await act(async () => {
+      useCredentialStore.setState({ isRevalidating: true });
+    });
+    setIsFocused(true);
+    await act(async () => {
+      useCredentialStore.setState({ isRevalidating: false });
+    });
+
+    const freshAction = await waitFor(() => screen.getByText('Connect a key'));
+    await fireEvent.press(freshAction);
+    expect(routerMock.push).toHaveBeenCalledTimes(2);
+    expect(routerMock.push).toHaveBeenCalledWith('/connect');
+  });
+
+  it('dashes the free-spend hero tokens when the token pair is half-reported', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 100,
+          tokens_prompt: 5_000_000,
+          // No tokens_completion column: the prompt-only sum is not a total.
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('All requests free in this window')).toBeTruthy());
+    expect(screen.getByLabelText('Tokens not reported')).toBeTruthy();
+    expect(screen.queryByText('5M')).toBeNull();
+  });
+
+  it('does not call a net-zero refund window free', async () => {
+    const dayMs = 86_400_000;
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 5,
+          request_count: 50,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+        {
+          date__day: new Date(new Date(input.timeRange!.start).getTime() + dayMs).toISOString(),
+          total_usage: -5,
+          request_count: 50,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    // Charges and refunds cancel to $0.00, but that is not a measured free
+    // request: the chart plots the real (netting) window and nothing claims
+    // "free" anywhere on screen.
+    await waitFor(() => expect(screen.getByText(/\$0\.00 total/)).toBeTruthy());
+    expect(screen.queryByText('All requests free in this window')).toBeNull();
+    expect(screen.queryAllByText('All requests free')).toHaveLength(0);
+  });
+
+  it('says output tokens were not reported — not "no output tokens" — for prompt-only rows', async () => {
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 5,
+          request_count: 5,
+          tokens_prompt: 100,
+          // No tokens_completion column at all.
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('Output tokens not reported')).toBeTruthy());
+    expect(screen.queryByText('No output tokens')).toBeNull();
+  });
+
+  it('states a failed range switch inline with a retry instead of failing silently', async () => {
+    routeAnalytics({ stats: (input) => [fundedRow(input)] });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+
+    const start30d = toApiTimestamp(buildTimeRange('30d').start);
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (input: AnalyticsInput) => {
+        if (input.dimensions?.includes('model')) return response([]);
+        if (input.timeRange?.start === start30d) {
+          throw new ApiError({ kind: 'server', message: 'New window unavailable.' });
+        }
+        return response([fundedRow(input)].map((row) => projectRow(row, input)));
+      }
+    );
+    await fireEvent.press(screen.getByText('30D'));
+
+    await waitFor(
+      () =>
+        expect(
+          screen.getByText(
+            new RegExp(`Couldn't load ${buildTimeRange('30d').label} — showing the previous window`)
+          )
+        ).toBeTruthy(),
+      { timeout: 5_000 }
+    );
+    expect(screen.getByText(/\$12\.50 total/)).toBeTruthy();
+
+    const retry = screen.getByLabelText('Retry loading the requested window');
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockClear();
+    await fireEvent.press(retry);
+    await waitFor(() => expect(mockedOpenrouter.queryAnalytics).toHaveBeenCalled());
+  });
+
+  it('keeps the retained Top models rows on screen when the ranking switch fails', async () => {
+    // The ranking freezes with the hero: a failed switch must render the
+    // retained rows under "Previous window", not discard them for the
+    // section's ErrorState while the hero keeps its previous window.
+    routeAnalytics({
+      stats: (input) => [fundedRow(input)],
+      models: () => [
+        {
+          model: 'anthropic/claude-sonnet-4.5',
+          total_usage: 3,
+          request_count: 10,
+          tokens_prompt: 1000,
+          tokens_completion: 500,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/claude-sonnet/)).toBeTruthy());
+
+    const start30d = toApiTimestamp(buildTimeRange('30d').start);
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (input: AnalyticsInput) => {
+        if (input.dimensions?.includes('model')) {
+          throw new ApiError({ kind: 'server', message: 'Ranking unavailable.' });
+        }
+        if (input.timeRange?.start === start30d) {
+          throw new ApiError({ kind: 'server', message: 'New window unavailable.' });
+        }
+        return response([fundedRow(input)].map((row) => projectRow(row, input)));
+      }
+    );
+    await fireEvent.press(screen.getByText('30D'));
+
+    await waitFor(
+      () => {
+        // The retained ranking row is still on screen…
+        expect(screen.getByText(/claude-sonnet/)).toBeTruthy();
+        // …the ranking's own failure never replaces it with an ErrorState…
+        expect(screen.queryByText('Ranking unavailable.')).toBeNull();
+        // …and the headed sections say which window is showing: chart,
+        // stats and Top models all carry the retained window's scope.
+        expect(
+          screen.getAllByText('Previous window', { includeHiddenElements: true }).length
+        ).toBeGreaterThanOrEqual(3);
+      },
+      { timeout: 5_000 }
+    );
+  });
+
+  it('refetches every analytics query from the Top models retry', async () => {
+    routeAnalytics({
+      stats: (input) => [fundedRow(input)],
+      models: () => {
+        throw new ApiError({ kind: 'server', message: 'Ranking unavailable.' });
+      },
+    });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Ranking unavailable.')).toBeTruthy());
+
+    const currentStatsCalls = () =>
+      analyticsCalls.filter(
+        (call) => !call.dimensions && call.timeRange?.start === currentWindowStart()
+      ).length;
+    const previousCalls = () =>
+      analyticsCalls.filter(
+        (call) => !call.dimensions && call.timeRange?.start !== currentWindowStart()
+      ).length;
+    const currentBefore = currentStatsCalls();
+    const previousBefore = previousCalls();
+
+    await fireEvent.press(screen.getByText('Try again'));
+
+    // The ranking shares its window with the hero read and the previous-
+    // period comparison: pressing its retry re-reads all three, so the
+    // sections cannot disagree about freshness after the press.
+    await waitFor(() => expect(currentStatsCalls()).toBeGreaterThan(currentBefore));
+    await waitFor(() => expect(previousCalls()).toBeGreaterThan(previousBefore));
+  });
+
+  it('marks a failed previous-period read instead of silently dropping the deltas', async () => {
+    routeAnalytics({
+      stats: (input) => [fundedRow(input)],
+      previous: () => {
+        throw new ApiError({ kind: 'server', message: 'Previous unavailable.' });
+      },
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Couldn't load the previous period/)).toBeTruthy());
+    expect(screen.getByLabelText('Retry loading the previous period')).toBeTruthy();
+  });
+
+  it('announces a range switch served straight from fresh cache', async () => {
+    routeAnalytics({ stats: (input) => [fundedRow(input)] });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    try {
+      await fireEvent.press(screen.getByText('30D'));
+      await waitFor(
+        () =>
+          expect(
+            announceSpy.mock.calls.some(
+              ([message]) =>
+                String(message) === `Now showing the ${buildTimeRange('30d').label} trend`
+            )
+          ).toBe(true),
+        { timeout: 5_000 }
+      );
+      announceSpy.mockClear();
+
+      // Back to 7D within gcTime: no placeholder flip ever happens, but the
+      // displayed window changed — the settle announce must still fire.
+      await fireEvent.press(screen.getByText('7D'));
+      await waitFor(
+        () =>
+          expect(
+            announceSpy.mock.calls.some(
+              ([message]) =>
+                String(message) === `Now showing the ${buildTimeRange('7d').label} trend`
+            )
+          ).toBe(true),
+        { timeout: 5_000 }
+      );
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('carries the Overview heading while the credential is still checking', async () => {
+    await renderScreen(<OverviewScreen />, { hydrated: false });
+
+    await waitFor(() => expect(screen.getByText('Overview')).toBeTruthy());
+    expect(screen.getByText('Spend over time')).toBeTruthy();
+  });
+
+  it('fires one browser open for a double-tapped remedy row', async () => {
+    givenApi({ fetchCredits: { total_credits: 20, total_usage: 20.48 } });
+    routeAnalytics({});
+    const openURL = jest
+      .spyOn(Linking, 'openURL')
+      .mockImplementation(() => new Promise<boolean>(() => undefined));
+    try {
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() => expect(screen.getByText('$20.48 of $20.00 used')).toBeTruthy());
+
+      const row = screen.getByText('Add credits at openrouter.ai/settings/credits');
+      await fireEvent.press(row);
+      await fireEvent.press(row);
+
+      expect(openURL).toHaveBeenCalledTimes(1);
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('renders the Top-models empty state as a compact panel like its siblings', async () => {
+    routeAnalytics({ stats: (input) => [fundedRow(input)], models: () => [] });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('No models recorded in this window')).toBeTruthy());
+    expect(
+      screen.getByText('No spend or requests were recorded for any model in this window.')
+    ).toBeTruthy();
   });
 });

@@ -13,9 +13,11 @@
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { AppState } from 'react-native';
 import { QueryClient } from '@tanstack/query-core';
 import * as SecureStore from 'expo-secure-store';
 import * as Clipboard from 'expo-clipboard';
+import { LOADED_URIS, loadedEpoch, markLoaded } from '../../catalog/vendorLogos';
 import { rememberCopiedSecret, resetClipboardSecretRegistry } from '../clipboardSecret';
 
 import {
@@ -112,6 +114,12 @@ beforeEach(() => {
   const { secure, async: asyncStorage } = rawStores();
   secure.clear();
   asyncStorage.clear();
+  // A wipe is always launched from the foreground Settings UI, so the app
+  // is active — and an empty clipboard then reads as conclusively "the user
+  // replaced it", not as Android's backgrounded-read inconclusive ''. RN's
+  // jest environment leaves `currentState` undefined, which the clipboard
+  // sweep (correctly, on a real device) refuses to treat as conclusive.
+  Object.defineProperty(AppState, 'currentState', { value: 'active', configurable: true });
 });
 
 describe('clearAllLocalData', () => {
@@ -472,6 +480,122 @@ describe('clearAllLocalData', () => {
     expect(result.cacheCleared).toBe(false);
     expect(result.errors.join(' ')).toMatch(/in memory/i);
   });
+
+  describe('AsyncStorage deadlines', () => {
+    const getAllKeysMock = (AsyncStorage as unknown as { getAllKeys: jest.Mock }).getAllKeys;
+    const multiRemoveMock = (AsyncStorage as unknown as { multiRemove: jest.Mock }).multiRemove;
+    const neverSettles = () => new Promise<never>(() => {});
+
+    /**
+     * Drives a wipe whose store calls only settle when the fake 5s deadlines
+     * fire. Each advance flushes microtasks between timers, so the wipe
+     * proceeds deadline-to-deadline instead of hanging on the first one.
+     */
+    async function runWedgeScenario<T>(wiping: Promise<T>): Promise<T> {
+      let settled = false;
+      void wiping.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        }
+      );
+      for (let i = 0; i < 30 && !settled; i++) {
+        await jest.advanceTimersByTimeAsync(5_000);
+      }
+      expect(settled).toBe(true);
+      return wiping;
+    }
+
+    it('does not hang on a wedged inventory: times out, still clears the keychain, sweeps the known keys unverified', async () => {
+      await saveCredential(RAW_KEY, PROFILE);
+      const { secure, async: asyncStorage } = rawStores();
+      asyncStorage.set('or.theme.v1', 'dark');
+      asyncStorage.set('or.appVisibility.v1', 'hidden');
+      expect(secure.size).toBe(1);
+
+      const client = makeClient();
+      const originalGetAllKeys = getAllKeysMock.getMockImplementation();
+      getAllKeysMock.mockImplementation(neverSettles);
+      jest.useFakeTimers();
+      try {
+        const result = await runWedgeScenario(clearAllLocalData(client));
+
+        // The wipe completed despite an inventory that never settles.
+        expect(result.ok).toBe(false);
+        expect(result.errors.join(' ')).toMatch(/enumerate stored app data in time/i);
+        // The keychain step ran (it sits behind the bounded inventory).
+        expect(result.keychainCleared).toBe(true);
+        expect(secure.size).toBe(0);
+        expect(result.cacheCleared).toBe(true);
+        // Fallback sweep targets are the enumerated persisted keys...
+        expect(multiRemoveMock).toHaveBeenCalledWith(
+          expect.arrayContaining([...PERSISTED_STORAGE_KEYS])
+        );
+        expect(asyncStorage.has('or.theme.v1')).toBe(false);
+        expect(asyncStorage.has('or.appVisibility.v1')).toBe(false);
+        // ...but nothing was verified present, so nothing is counted removed.
+        expect(result.storageKeysRemoved).toEqual([]);
+      } finally {
+        jest.useRealTimers();
+        if (originalGetAllKeys) getAllKeysMock.mockImplementation(originalGetAllKeys);
+      }
+    });
+
+    it('does not hang on a wedged sweep: multiRemove times out, is reported, and the rest of the wipe still completes', async () => {
+      const { async: asyncStorage } = rawStores();
+      asyncStorage.set('or.theme.v1', 'dark');
+      asyncStorage.set('or.appVisibility.v1', 'hidden');
+
+      const client = makeClient();
+      const originalMultiRemove = multiRemoveMock.getMockImplementation();
+      multiRemoveMock.mockImplementation(neverSettles);
+      jest.useFakeTimers();
+      try {
+        const result = await runWedgeScenario(clearAllLocalData(client));
+
+        expect(result.ok).toBe(false);
+        expect(result.errors.join(' ')).toMatch(/remove stored app data in time/i);
+        expect(result.keychainCleared).toBe(true);
+        expect(result.cacheCleared).toBe(true);
+        // The removal never landed within the bound, so nothing is counted.
+        expect(result.storageKeysRemoved).toEqual([]);
+        expect(asyncStorage.has('or.theme.v1')).toBe(true);
+      } finally {
+        jest.useRealTimers();
+        if (originalMultiRemove) multiRemoveMock.mockImplementation(originalMultiRemove);
+      }
+    });
+
+    it('counts only sweep-verified keys when the baseline inventory wedges but re-enumeration succeeds', async () => {
+      const { async: asyncStorage } = rawStores();
+      asyncStorage.set('or.theme.v1', 'dark');
+
+      const client = makeClient();
+      const originalGetAllKeys = getAllKeysMock.getMockImplementation();
+      let calls = 0;
+      getAllKeysMock.mockImplementation(async () => {
+        calls += 1;
+        if (calls === 1) return neverSettles();
+        return Array.from(asyncStorage.keys());
+      });
+      jest.useFakeTimers();
+      try {
+        const result = await runWedgeScenario(clearAllLocalData(client));
+
+        expect(result.ok).toBe(false);
+        expect(result.errors.join(' ')).toMatch(/enumerate stored app data in time/i);
+        // Only the key the successful sweep enumeration saw is counted; the
+        // fallback persisted keys that were absent are swept, not reported.
+        expect(result.storageKeysRemoved).toEqual(['or.theme.v1']);
+        expect(asyncStorage.has('or.theme.v1')).toBe(false);
+      } finally {
+        jest.useRealTimers();
+        if (originalGetAllKeys) getAllKeysMock.mockImplementation(originalGetAllKeys);
+      }
+    });
+  });
 });
 
 describe('wipe with a registered clipboard secret', () => {
@@ -497,6 +621,40 @@ describe('wipe with a registered clipboard secret', () => {
     expect(result.ok).toBe(false);
     expect(result.errors.join(' ')).toMatch(/clipboard/i);
     // Registration survived the failed wipe for a later retry.
+    clip.getStringAsync.mockResolvedValue(RAW_KEY);
+    resetClipboardSecretRegistry();
+  });
+
+  it('compare-clears a prior-process copy of the connected key even with an empty registry', async () => {
+    // The copy was made in an earlier process (or before any registration):
+    // no registry entry and no stored comparator exist, so the empty-registry
+    // path alone would report a clean sweep without ever looking. The wipe
+    // captures the connected secret before the keychain delete and
+    // compare-clears against it, so the still-pasteable key is removed.
+    await saveCredential(RAW_KEY, PROFILE);
+    const clip = Clipboard as unknown as { __state: { current: string } };
+    clip.__state.current = RAW_KEY;
+    resetClipboardSecretRegistry();
+    const result = await clearAllLocalData(makeClient());
+    expect(result.ok).toBe(true);
+    expect(result.errors.join(' ')).not.toMatch(/clipboard/i);
+    expect(clip.__state.current).toBe('');
+    resetClipboardSecretRegistry();
+  });
+
+  it('reports the clipboard failure for a prior-process copy when the compare read fails', async () => {
+    await saveCredential(RAW_KEY, PROFILE);
+    const clip = Clipboard as unknown as {
+      __state: { current: string };
+      getStringAsync: jest.Mock;
+    };
+    clip.__state.current = RAW_KEY;
+    resetClipboardSecretRegistry();
+    clip.getStringAsync.mockRejectedValueOnce(new Error('clipboard busy'));
+    const result = await clearAllLocalData(makeClient());
+    expect(result.ok).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/clipboard/i);
+    expect(clip.__state.current).toBe(RAW_KEY);
     clip.getStringAsync.mockResolvedValue(RAW_KEY);
     resetClipboardSecretRegistry();
   });
@@ -541,5 +699,19 @@ describe('wipe with a registered clipboard secret', () => {
       resetClipboardSecretRegistry();
       globals.sessionStorage = savedStorage;
     }
+  });
+});
+
+describe('wipe with vendor logo caches', () => {
+  it('clears the module-level loaded set alongside the expo-image caches', async () => {
+    // The loaded set describes entries in the disk/memory caches the wipe
+    // clears; left behind, a remounted cell would skip its initials while
+    // re-downloading. Step 3c clears it in the same try as the image clears.
+    markLoaded('https://example.test/logo.png');
+    const epochBefore = loadedEpoch();
+    const result = await clearAllLocalData(makeClient());
+    expect(result.errors.join(' ')).not.toMatch(/cached images/i);
+    expect(LOADED_URIS.has('https://example.test/logo.png')).toBe(false);
+    expect(loadedEpoch()).toBe(epochBefore + 1);
   });
 });

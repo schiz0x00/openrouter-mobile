@@ -42,7 +42,12 @@
  *     the first programmatically-focusable descendant in DOM order — the
  *     panel renders before the scrim (see the focus-trap note below), so
  *     that is the Close button, and the scrim is `tabIndex={-1}` +
- *     `aria-hidden` so it is neither tabbable nor announced.
+ *     `aria-hidden` so it is neither tabbable nor announced. Because that
+ *     trap landing is context-free ("Close, button" with no sheet identity
+ *     or subtitle consequence), web announces the composed title/subtitle
+ *     through `announce` (the live region; `announceForAccessibility` is an
+ *     RNW stub) in the same `onShow` move, mirroring Android — the trap
+ *     keeps focus where it is, the announcement supplies the context.
  *   - `onBackRequest` is distinct from `onRequestClose`: the Modal callback
  *     (Android hardware/predictive back) routes to `onBackRequest` when one
  *     is supplied — wizard/dirty sheets step back or confirm instead of
@@ -51,7 +56,8 @@
  *     flight) dismissal stays blocked, but the back callback routes to
  *     `onBlockedBack` when supplied so the blocked press is announced
  *     instead of silently swallowed; the same Modal callback covers web
- *     Escape.
+ *     Escape, and scrim taps while blocked route to that same handler
+ *     rather than going dead.
  *   - Width is capped at the house measure (640 pt, the same cap `Screen`
  *     applies): the host centres the panel and the panel itself is
  *     `width: '100%', maxWidth: 640`, so on tablet/desktop web the panel —
@@ -84,9 +90,24 @@
  *         presentation of each showing; a caller's own post-reveal move
  *         (keys announces + focuses its warning) is never overridden or
  *         doubled by the remount.
- *       · **Scroll survives.** The body ScrollView's offset is tracked
- *         continuously and restored into the remounted ScrollView, so an
- *         in-place Show/Hide toggle on a long form does not jump home.
+ *       · **Scroll survives — unless the caller reset it.** The body
+ *         ScrollView's offset is tracked and restored into the remounted
+ *         ScrollView, so an in-place Show/Hide toggle on a long form does
+ *         not jump home. The tracked offset is keyed to `resetKey`,
+ *         though: a `resetKey` change is the caller's explicit
+ *         start-at-top (the ScrollView remounts at offset 0), so the
+ *         offset is stamped with the `resetKey` it was captured under
+ *         and the restore only applies it when that stamp still matches
+ *         the current `resetKey` — a reveal that flips `resetKey` and
+ *         `secure` together (keys create → "shown once") must open at
+ *         the top, never resurrected to the deep form offset the user
+ *         scrolled to while filling it in.
+ *         Capture is also gated: non-secure sheets get no `onScroll`
+ *         stream at all (only the cheap end-of-drag/momentum events, so
+ *         a later flip-to-secure still has the pre-flip offset) and an
+ *         undefined `scrollEventThrottle`, so no scroll events bridge to
+ *         JS at all for an offset nobody reads; secure sheets stream at
+ *         16 ms.
  *     The epoch resets in the Modal `onDismiss` wrapper (not on the
  *     `visible` flip, which would interrupt the slide-out), so the
  *     *next* presentation of a long-lived sheet slides again instead of
@@ -111,7 +132,7 @@
  * web `aria-hidden` (`accessibilityElementsHidden` is not mapped by RNW).
  */
 
-import React, { useEffect, useRef, useState, type RefObject } from 'react';
+import React, { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import {
   AccessibilityInfo,
   KeyboardAvoidingView,
@@ -130,11 +151,22 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { acquireScreenCaptureProtection } from '../../lib/screenCapture';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
-import type { Theme } from '../../theme/tokens';
+import { Spacing, type Theme } from '../../theme/tokens';
 import { IconButton } from './Button';
 import { Icon } from './Icon';
 import { announce } from './States';
 import { Text } from './Text';
+
+/**
+ * Horizontal padding inside the sheet panel (`paddingHorizontal` below) —
+ * the single source of truth for it. The keys screen's reveal chunking
+ * (`src/app/(tabs)/keys.tsx` `revealedChunkSize`) subtracts this exact
+ * token (×2) from the sheet width when sizing the hand-copyable
+ * revealed-key lines, so a change to the panel padding here cannot
+ * silently corrupt that arithmetic by drifting from a duplicated
+ * `Spacing.lg` in the keys screen.
+ */
+export const SHEET_PANEL_PADDING_X = Spacing.lg;
 
 export interface SheetProps {
   visible: boolean;
@@ -322,7 +354,14 @@ export function Sheet({
   // iOS-only in RN (an empty stub on Android), so Android announces the
   // composed `title. subtitle` string instead (`TYPE_ANNOUNCEMENT`, parity
   // with the iOS header label) and TalkBack's initial focus is wherever
-  // the Modal lands it. Web's focus trap owns its landing.
+  // the Modal lands it. Web's focus trap lands on the Close button (the
+  // first focusable descendant — module note), which says nothing about
+  // which sheet opened or what its subtitle warns; web therefore
+  // announces the same composed string through `announce` (the live
+  // region — `announceForAccessibility` is an RNW stub) alongside the
+  // trap's landing, mirroring Android. The heading is deliberately not
+  // DOM-focused instead: racing the trap for focus would be fragile, and
+  // the announcement achieves parity without moving focus.
   const focusTitle = () => {
     if (Platform.OS === 'ios') {
       const node = headerRef.current ? findNodeHandle(headerRef.current) : null;
@@ -334,6 +373,8 @@ export function Sheet({
       }
     } else if (Platform.OS === 'android') {
       AccessibilityInfo.announceForAccessibility(subtitle ? `${title}. ${subtitle}` : title);
+    } else if (Platform.OS === 'web') {
+      announce(subtitle ? `${title}. ${subtitle}` : title);
     }
   };
 
@@ -385,19 +426,49 @@ export function Sheet({
 
   // Body scroll tracking for the secure remount: the remounted
   // ScrollView starts at the top, and an in-place reveal toggle on a
-  // long form must not teleport the user back there. Offset is captured
-  // continuously and restored after the epoch bump (effect below);
-  // reset on dismiss so a later presentation starts at the top as usual.
+  // long form must not teleport the user back there. The handler is a
+  // memoized ref-write (a fresh closure per render churned the
+  // ScrollView prop on every keystroke of the forms this scrolls) whose
+  // only dependency is `resetKey`, which it stamps alongside the offset:
+  // the restore applies the offset only when the stamp still matches the
+  // current `resetKey`, so a `resetKey` change — the caller's explicit
+  // start-at-top, whose remounted ScrollView fires no scroll event to
+  // overwrite the ref — discards the previous body's offset instead of
+  // resurrecting it (the keys reveal opening scrolled to the deep form
+  // offset, past the "shown once" warning). The handler is wired two
+  // ways (see the ScrollView below): secure sheets stream `onScroll`
+  // throttled at 16 ms — continuous capture, so a reveal tap landing
+  // during momentum still restores near-exactly — while non-secure
+  // sheets get no `onScroll` stream at all and an undefined
+  // `scrollEventThrottle` (the tracked offset is only ever read by the
+  // secure-remount restore, and opting a ScrollView into JS scroll
+  // events costs ~60 native→JS payloads/sec through every fling on the
+  // low-end phones this targets). Non-secure sheets still record the resting offset
+  // via `onScrollEndDrag` + `onMomentumScrollEnd` (two events per
+  // fling, not sixty), so a flip-to-secure reveal (BYOK's eye toggle)
+  // keeps its pre-flip position; a flip that also changes `resetKey`
+  // (keys create → reveal) discards it via the stamp check. Reset on
+  // dismiss so a later presentation starts at the top as usual.
   const bodyScrollRef = useRef<ScrollView>(null);
   const bodyScrollOffsetRef = useRef(0);
-  const handleBodyScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    bodyScrollOffsetRef.current = event.nativeEvent.contentOffset.y;
-  };
+  const bodyScrollKeyRef = useRef(resetKey);
+  const handleBodyScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      bodyScrollKeyRef.current = resetKey;
+      bodyScrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+    },
+    [resetKey]
+  );
   useEffect(() => {
     if (secureEpoch > 0 && visible) {
-      bodyScrollRef.current?.scrollTo({ y: bodyScrollOffsetRef.current, animated: false });
+      // A changed `resetKey` is an explicit start-at-top and wins over
+      // the remount restore: an offset stamped under any other key is
+      // the previous body's, so restore 0 (the new ScrollView's own
+      // starting position) rather than resurrecting it.
+      const y = bodyScrollKeyRef.current === resetKey ? bodyScrollOffsetRef.current : 0;
+      bodyScrollRef.current?.scrollTo({ y, animated: false });
     }
-  }, [secureEpoch, visible]);
+  }, [secureEpoch, visible, resetKey]);
 
   // Modal `onDismiss` wrapper (fires after dismissal completes — the
   // underlying screen is presented again, so focus moves are safe here
@@ -407,6 +478,7 @@ export function Sheet({
     setSecureEngaged(false);
     headerFocusedRef.current = false;
     bodyScrollOffsetRef.current = 0;
+    bodyScrollKeyRef.current = resetKey;
     restoreReturnFocus();
     onDismiss?.();
   };
@@ -463,7 +535,7 @@ export function Sheet({
                 borderTopLeftRadius: theme.radius.xl,
                 borderTopRightRadius: theme.radius.xl,
                 paddingTop: theme.spacing.lg,
-                paddingHorizontal: theme.spacing.lg,
+                paddingHorizontal: SHEET_PANEL_PADDING_X,
                 paddingBottom: Math.max(insets.bottom, theme.spacing.lg),
                 gap: theme.spacing.md,
               },
@@ -502,8 +574,18 @@ export function Sheet({
             <ScrollView
               key={resetKey}
               ref={bodyScrollRef}
-              onScroll={handleBodyScroll}
-              scrollEventThrottle={16}
+              // `onScroll` stream ONLY for secure sheets (the only readers
+              // of the tracked offset), throttled at 16 ms, with an
+              // undefined throttle for non-secure sheets so their scroll
+              // events never bridge to JS for the unread ref; every sheet
+              // records its resting offset on drag/momentum end so a
+              // flip-to-secure reveal can still restore it. Non-secure
+              // bodies pay no per-frame JS scroll events while typing or
+              // flinging (see the tracking note above).
+              onScroll={secure ? handleBodyScroll : undefined}
+              onScrollEndDrag={handleBodyScroll}
+              onMomentumScrollEnd={handleBodyScroll}
+              scrollEventThrottle={secure ? 16 : undefined}
               style={styles.body}
               contentContainerStyle={{ paddingBottom: theme.spacing.xs }}
               keyboardShouldPersistTaps="handled"
@@ -525,14 +607,18 @@ export function Sheet({
             on the first programmatically-focusable descendant, so the panel
             (zIndex above) must precede the scrim in DOM order. Paint order
             is unaffected — the host's zIndex keeps the panel on top. */}
+        {/* While `!dismissible` the scrim routes to the blocked handler
+            exactly like the X/back do (never silent, never dismissing):
+            it is the largest dismissal target on screen, so a dead tap
+            there during a pending mutation read as a hung sheet. It is
+            AT-hidden, so routing the press costs nothing there. */}
         <Pressable
           testID={testID ? `${testID}-scrim` : undefined}
           style={[StyleSheet.absoluteFill, { backgroundColor: theme.colors.scrim }]}
-          onPress={dismissible ? onRequestClose : undefined}
+          onPress={dismissible ? onRequestClose : handleBlockedBack}
           accessibilityElementsHidden
           importantForAccessibility="no-hide-descendants"
           focusable={false}
-          disabled={!dismissible}
           {...(Platform.OS === 'web'
             ? ({ tabIndex: -1, 'aria-hidden': true } as Record<string, unknown>)
             : null)}

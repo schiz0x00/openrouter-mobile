@@ -234,6 +234,11 @@ describe('tab screen headings', () => {
     expect(result.getByText('No account connected')).toBeTruthy();
   });
 
+  it('Overview carries its title in the checking state too', async () => {
+    const result = await renderScreen(<OverviewScreen />, { hydrated: false });
+    await waitFor(() => expect(findHeading(result, 'Overview')).toBeTruthy());
+  });
+
   it('SectionHeader carries the header role', async () => {
     const result = await renderScreen(<SectionHeader title="Limits" />);
     expect(findHeading(result, 'Limits')).toBeTruthy();

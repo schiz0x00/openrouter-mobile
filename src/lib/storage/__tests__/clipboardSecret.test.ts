@@ -30,6 +30,8 @@ import {
   rememberCopiedSecret,
   rememberCopiedSecretIfSlotFree,
   rememberCopiedSecretSecondary,
+  rememberCopiedText,
+  resetClipboardSecretRegistries,
   resetClipboardSecretRegistry,
 } from '../clipboardSecret';
 /* eslint-enable import/first */
@@ -207,6 +209,21 @@ describe('secondary (pasted-secret) slot', () => {
     expect(await Clipboard.getStringAsync()).toBe('');
   });
 
+  it('secondary registration preserves primary coverage: a wipe clear still clears the primary-held clipboard (#8a)', async () => {
+    // Connect registers the pasted key via the replace API into the
+    // secondary slot; that must never displace the primary registration
+    // covering the app-copied key the clipboard actually holds — otherwise
+    // the wipe clear would compare only against the secondary, mismatch,
+    // and report "cleared" while the primary secret stayed pasteable.
+    // `clearSnapshot` compares both slots; this pins it for the
+    // `rememberCopiedSecretSecondary` registration Connect uses.
+    rememberCopiedSecret(SECRET);
+    rememberCopiedSecretSecondary(PASTED);
+    mockState.current = SECRET;
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe('');
+  });
+
   it('refuses a second pasted secret while the secondary slot is occupied', async () => {
     expect(rememberCopiedSecretIfSlotFree(PASTED)).toBe(true);
     expect(rememberCopiedSecretIfSlotFree(SECRET_B)).toBe(false);
@@ -271,6 +288,47 @@ describe('past-deadline retry', () => {
       mockState.getImpl = null;
       await expect(clearCopiedSecretNow()).resolves.toBe(true);
       expect(mockState.current).toBe('');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('rememberCopiedText (non-credential copied text)', () => {
+  const BALANCE = '$12.34';
+
+  it('gets the same in-session compare-then-clear coverage as a copied key', async () => {
+    rememberCopiedText(BALANCE, { persistComparator: false });
+    mockState.current = BALANCE;
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe('');
+
+    // Finalized like a credential registration: if the same text reappears,
+    // nothing is registered any more and a later clear touches nothing.
+    mockState.current = BALANCE;
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe(BALANCE);
+  });
+
+  it('reset cancels every pending timer and drops both slots without touching the clipboard', async () => {
+    jest.useFakeTimers();
+    try {
+      rememberCopiedText(BALANCE, { persistComparator: false });
+      rememberCopiedSecretSecondary(SECRET_B);
+      resetClipboardSecretRegistries();
+
+      // Both entries' 60s timers were cancelled: advancing past both
+      // deadlines fires nothing and leaves the clipboard exactly as found.
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(jest.getTimerCount()).toBe(0);
+      mockState.current = BALANCE;
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(mockState.current).toBe(BALANCE);
+
+      // And no registration survives the reset: a clear reports true but
+      // touches nothing.
+      await expect(clearCopiedSecretNow()).resolves.toBe(true);
+      expect(mockState.current).toBe(BALANCE);
     } finally {
       jest.useRealTimers();
     }
@@ -449,6 +507,46 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
       expect(await Clipboard.getStringAsync()).toBe(SECRET);
     });
 
+    it('rememberCopiedText with persistComparator:false writes no comparator (and drops a superseded one) but still clears in-session', async () => {
+      const BALANCE = '$12.34';
+
+      // A credential comparator exists first…
+      rememberCopiedSecret(SECRET);
+      await flushComparator();
+      expect(backing.has('openrouter.clipboard-secret-comparator')).toBe(true);
+
+      // …then a non-persisting copied-text registration supersedes it: the
+      // superseded comparator is dropped synchronously, and no SHA-256 of
+      // the amount is ever written — an exact cent-precision balance is
+      // brute-forceable from its hash, unlike a high-entropy key.
+      rememberCopiedText(BALANCE, { persistComparator: false });
+      expect(backing.has('openrouter.clipboard-secret-comparator')).toBe(false);
+
+      // Give any (incorrectly started) async digest ample time to land,
+      // then re-check: still nothing stored, under any key.
+      const settleDeadline = Date.now() + 300;
+      while (Date.now() < settleDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      expect(backing.size).toBe(0);
+
+      // In-session coverage is unaffected: the wipe clear still removes the
+      // copied amount from the clipboard.
+      mockState.current = BALANCE;
+      await expect(clearCopiedSecretNow()).resolves.toBe(true);
+      expect(await Clipboard.getStringAsync()).toBe('');
+    });
+
+    it('rememberCopiedText with persistComparator:true persists under the primary key like a credential registration', async () => {
+      rememberCopiedText('$12.34', { persistComparator: true });
+      await flushComparator();
+
+      const stored = onlyStoredEntry();
+      expect(stored.key).toBe('openrouter.clipboard-secret-comparator');
+      expect(stored.hash).toMatch(/^[0-9a-f]{64}$/);
+      expect([...backing.values()][0]).not.toContain('$12.34');
+    });
+
     it('after a reload (memory gone, comparator kept), an expired sweep clears a hash-matching clipboard', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
@@ -625,5 +723,84 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
         globals.crypto = saved;
       }
     });
+  });
+});
+
+describe('sibling-tab credential wipe (web)', () => {
+  it('a sibling tab clearing its credential resets this tab registry, timers included', async () => {
+    // A fresh registry+vault pair in a `web` isolate (the pattern
+    // credential.test uses): registration happens at module load, and only
+    // a web vault listens for sibling-tab clears. Without the reset, this
+    // tab's surviving registry could still act on clipboard content from
+    // the session the sibling tab just wiped.
+    const channels: { name: string; onmessage: ((e: { data: unknown }) => void) | null }[] = [];
+    class FakeChannel {
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+
+      constructor(readonly name: string) {
+        channels.push(this);
+      }
+
+      postMessage(message: unknown): void {
+        for (const peer of channels) {
+          if (peer !== this && peer.name === this.name) peer.onmessage?.({ data: message });
+        }
+      }
+    }
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const previous = {
+      BroadcastChannel: globals.BroadcastChannel,
+      localStorage: globals.localStorage,
+      addEventListener: globals.addEventListener,
+    };
+    const storageMap = new Map<string, string>();
+    globals.BroadcastChannel = FakeChannel;
+    globals.localStorage = {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, value: string) => void storageMap.set(key, value),
+      removeItem: (key: string) => void storageMap.delete(key),
+    };
+    globals.addEventListener = () => undefined;
+    // The platform stub must land on the isolate's own `react-native`
+    // instance (required inside the isolate, as in credential.test): the
+    // outer registry's copy is a different object, and a web vault is what
+    // listens for sibling-tab clears at all.
+    let platform: { OS: string } | null = null;
+    let originalOS = '';
+    let freshRegistry: typeof import('../clipboardSecret') | null = null;
+    try {
+      jest.isolateModules(() => {
+        platform = (require('react-native') as { Platform: { OS: string } }).Platform;
+        originalOS = platform.OS;
+        jest.replaceProperty(platform, 'OS', 'web');
+        freshRegistry = require('../clipboardSecret') as typeof import('../clipboardSecret');
+      });
+      // Assigned inside the isolate callback, so TS cannot see the writes:
+      // read them back through an explicit cast rather than narrowing.
+      const registryModule = freshRegistry as unknown as typeof import('../clipboardSecret');
+
+      // Both slots armed (a copied key + a pasted secret), clipboard
+      // holding the primary.
+      registryModule.rememberCopiedSecret(SECRET);
+      registryModule.rememberCopiedSecretSecondary(SECRET_B);
+      mockState.current = SECRET;
+
+      // The sibling tab wipes its credential and broadcasts the clear.
+      const peer = new FakeChannel('or.credential.v1');
+      peer.postMessage({ type: 'cleared', nonce: 'sibling-nonce', at: 1 });
+
+      // This tab's registry was reset by the external-clear listener: a
+      // wipe clear now reports true (nothing registered, no comparator)
+      // but leaves the clipboard exactly as found — had any registration
+      // or timer survived, the clear would have removed SECRET.
+      await expect(registryModule.clearCopiedSecretNow()).resolves.toBe(true);
+      expect(mockState.current).toBe(SECRET);
+    } finally {
+      const p = platform as unknown as { OS: string } | null;
+      if (p) jest.replaceProperty(p, 'OS', originalOS);
+      globals.BroadcastChannel = previous.BroadcastChannel;
+      globals.localStorage = previous.localStorage;
+      globals.addEventListener = previous.addEventListener;
+    }
   });
 });

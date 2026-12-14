@@ -67,7 +67,7 @@
  *     double-tap must not stack browser intents/choosers), and a settlement
  *     token ensures only the latest press may set that Notice — a slow
  *     failure settling after a later success must not resurrect a stale
- *     "Couldn't open your browser".
+ *     "Couldn't open that page".
  *
  * The gate is also memoized (`areManagementGatePropsEqual` below): Overview
  * re-renders on every 30–60s poll while a regular-key user stares at this
@@ -220,7 +220,7 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
   // is still in flight; it is cleared in `finally`. The token is the
   // second half: only the latest press may settle the failure Notice, so a
   // slow failure resolving after a later success cannot resurrect a stale
-  // "Couldn't open your browser" (and vice versa). Unmount bumps the token
+  // "Couldn't open that page" (and vice versa). Unmount bumps the token
   // to invalidate a settlement that lands after the card is gone.
   const externalPendingRef = useRef(false);
   const externalTokenRef = useRef(0);
@@ -234,7 +234,10 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
   // `openExternal` resolves `false` on every failure shape — including a web
   // `window.open` resolving `false` for a blocked popup rather than
   // rejecting. Treat that like any other failure: name the address in a
-  // Notice instead of leaving a tap that does literally nothing.
+  // Notice instead of leaving a tap that does literally nothing. The
+  // Notice title says "that page", never "your browser": on web the app
+  // already runs in a browser, so a blocked popup misdiagnosed as a
+  // browser failure sends the reader hunting for a culprit that is open.
   const handleOpenExternal = useCallback(async (url: string, destination: string) => {
     if (externalPendingRef.current) return;
     externalPendingRef.current = true;
@@ -336,7 +339,7 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
       {externalFailure ? (
         <Notice
           tone="warning"
-          title="Couldn't open your browser"
+          title="Couldn't open that page"
           body={`Go to ${externalFailure} yourself.`}
           alert
         />

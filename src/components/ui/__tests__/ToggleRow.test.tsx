@@ -162,21 +162,24 @@ describe('ToggleRow', () => {
     return found;
   }
 
-  it('signed thumb travel: the on thumb travels +19 in LTR', async () => {
+  // Travel derives from the theme hairline token: 46 track − 22 thumb −
+  // 4 padding − both hairline borders.
+  const expectedTravel = 46 - 22 - 4 - StyleSheet.hairlineWidth * 2;
+
+  it('signed thumb travel: the on thumb travels the hairline-derived distance in LTR', async () => {
     const original = I18nManager.isRTL;
     I18nManager.isRTL = false;
     try {
       const ltr = await renderInTheme(
         <ToggleRow label="Flag" value onToggle={jest.fn()} testID="toggle" />
       );
-      // 46 track − 22 thumb − 4 padding − 1 border = 19 of travel, positive.
-      expect(thumbTranslateX(ltr.root)).toBe(19);
+      expect(thumbTranslateX(ltr.root)).toBe(expectedTravel);
     } finally {
       I18nManager.isRTL = original;
     }
   });
 
-  it('signed thumb travel: the on thumb travels −19 in RTL, inside the track', async () => {
+  it('signed thumb travel: the on thumb travels negative in RTL, inside the track', async () => {
     const original = I18nManager.isRTL;
     I18nManager.isRTL = true;
     try {
@@ -184,11 +187,30 @@ describe('ToggleRow', () => {
         <ToggleRow label="Flag" value onToggle={jest.fn()} testID="toggle" />
       );
       // In RTL the thumb rests at the right and travels left; an unsigned
-      // +19 would push it outside the track.
-      expect(thumbTranslateX(rtl.root)).toBe(-19);
+      // positive travel would push it outside the track.
+      expect(thumbTranslateX(rtl.root)).toBe(-expectedTravel);
     } finally {
       I18nManager.isRTL = original;
     }
+  });
+
+  it('paints the track border at the theme hairline, not a fixed 0.5 literal', async () => {
+    await renderInTheme(<ToggleRow label="Flag" value={false} onToggle={jest.fn()} />);
+    const row = screen.getByRole('switch');
+    const stack: { props: { style?: unknown }; children?: unknown[] }[] = [row as never];
+    let trackStyle: Record<string, unknown> | null = null;
+    while (stack.length > 0) {
+      const node = stack.pop() as { props: { style?: unknown }; children?: unknown[] };
+      if (!node || typeof node !== 'object' || !node.props) continue;
+      const style = flatten(node);
+      if (style.width === 46 && style.height === 28) trackStyle = style;
+      (node.children ?? []).forEach((c) =>
+        stack.push(c as { props: { style?: unknown }; children?: unknown[] })
+      );
+    }
+    expect(trackStyle).not.toBeNull();
+    const eitherHairline = [themes.light.hairline, themes.dark.hairline];
+    expect(eitherHairline).toContain(trackStyle?.borderWidth);
   });
 
   /**

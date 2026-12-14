@@ -41,6 +41,7 @@ export {
   Disclosure,
   announce,
   isOfflinePending,
+  useScaledLineHeight,
 } from './States';
 export {
   Screen,

@@ -39,7 +39,10 @@
  */
 
 import { openExternalOrSay } from '../lib/external';
-import { clearCopiedSecretNow, rememberCopiedSecret } from '../lib/storage/clipboardSecret';
+import {
+  clearCopiedSecretNow,
+  rememberCopiedSecretSecondary,
+} from '../lib/storage/clipboardSecret';
 import * as Clipboard from 'expo-clipboard';
 import { router, useLocalSearchParams, useNavigation } from 'expo-router';
 import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
@@ -50,10 +53,11 @@ import {
   Platform,
   Pressable,
   StyleSheet,
+  useWindowDimensions,
   View,
 } from 'react-native';
 
-import { acquireScreenCaptureProtection } from '../lib/screenCapture';
+import { acquireScreenCaptureProtection, hasCaptureProtectionGap } from '../lib/screenCapture';
 import { Icon } from '../components/ui/Icon';
 import {
   announce,
@@ -71,7 +75,7 @@ import {
   Text,
   TextField,
 } from '../components/ui';
-import { ApiError, toApiError } from '../lib/api/errors';
+import { ApiError, retryAfterRemainingMs, toApiError } from '../lib/api/errors';
 import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../lib/api/capabilities';
 import {
   isEphemeralStorage,
@@ -109,7 +113,7 @@ const TIER_COPY: Record<CredentialTier, TierCopy> = {
     verdict: 'Management: balance, analytics and key control — no completions.',
     summary: 'Reads balance and analytics; manages keys. Cannot run completions.',
     unlocks:
-      'Reads the account balance, the 30-day activity rollup, and the full analytics query engine; manages API keys (create, edit and delete), BYOK provider credentials, workspace budgets, organization members and guardrails.',
+      'Reads the account balance, the 30-day activity rollup, and the full analytics query engine; manages API keys (create, edit and delete), BYOK provider credentials, workspace budgets and guardrails; reads the organization member list.',
     cannot: 'Cannot run inference — a Management key is rejected by /chat/completions.',
     nextWhenNoBack: 'Next: see your balance and analytics on Overview.',
   },
@@ -117,11 +121,37 @@ const TIER_COPY: Record<CredentialTier, TierCopy> = {
 
 const NEXT_WHEN_BACK = 'Head back to pick up where you left off.';
 
-/** Pre-submission Management consequence, shown above the field whenever the
- *  management guidance is on screen so the warning precedes entry for every
- *  arrival type (prominent-disclosure requirement), not only in GET A KEY. */
+/** Pre-submission Management consequence. It rides inside the tier-swapped
+ *  verdict block directly above the field whenever the management guidance
+ *  is on screen, so the warning precedes entry for every arrival type
+ *  (prominent-disclosure requirement) without a separately inserted row
+ *  pushing the Connect button down when the tier flips. */
 const MANAGEMENT_CONSEQUENCE =
   'A Management key can create, edit and delete every key. Add a spend limit and expiry before pasting it.';
+/** Footer notice texts, kept as constants so the visual notice and the
+ *  ticking announcements say the same words. */
+const FORMAT_WARNING =
+  'This does not look like an OpenRouter key. You can still try — OpenRouter has the final say.';
+const KEYBOARD_WARNING = 'While shown, your keyboard app can also see what you type.';
+const CAPTURE_AND_KEYBOARD_WARNING =
+  'Screen-capture protection is unavailable, so this key can be captured while shown. Your keyboard app can also see what you type.';
+/** The revealed + off-pattern combination, shortened ("OpenRouter has the
+ *  final say" is dropped) so it fits the same three-line footer slot as
+ *  every other notice at 360dp instead of overflowing it. */
+const FORMAT_AND_KEYBOARD_WARNING =
+  'This does not look like an OpenRouter key. You can still try. While shown, your keyboard app can also see what you type.';
+
+/** The caption line height scaled by the user's font scale — the unit every
+ *  reserved notice slot below is sized in (`lineHeight × wrapped lines`), so a
+ *  slot does not under-reserve at raised font scales where a raw token
+ *  line height would match the real text only at 1x (the `States.tsx`
+ *  `useScaledLineHeight` pattern). */
+function useScaledCaptionLineHeight(): number {
+  const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
+  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  return theme.type.caption.lineHeight * scale;
+}
 /** One line at 360dp: the preamble above the field stays short enough that
  *  Connect clears the keyboard on small phones (see the header note). */
 const DESTINATION_DISCLOSURE = 'Only to openrouter.ai to verify; stored here.';
@@ -155,6 +185,8 @@ export default function ConnectScreen() {
   // Reactive, not a mount-frozen read: a profile that lands after late
   // hydration must still surface the replacement notice below.
   const profile = useCredentialStore((s) => s.profile);
+  const hydrated = useCredentialStore((s) => s.hydrated);
+  const scaledCaptionLineHeight = useScaledCaptionLineHeight();
 
   const params = useLocalSearchParams<{ intent?: string | string[] }>();
   const navigation = useNavigation?.() as unknown as NavigationLike | null | undefined;
@@ -181,44 +213,12 @@ export default function ConnectScreen() {
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const pasteSeqRef = useRef(0);
-  const [liveMessage, setLiveMessage] = useState('');
-  // The web live region's last-sent message and any pending repeat-clear.
-  // Native renders no region, so `say` must not write state there: the write
-  // alone re-rendered the whole screen per keystroke for an invisible node,
-  // while `announce` speaks immediately on its own. On web, re-sending the
-  // identical string leaves the DOM unchanged and browsers fire no second
-  // announcement, so a repeat clears the region first and re-sets the
-  // message next frame to force a mutation.
-  const liveMessageRef = useRef('');
-  const sayRepeatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (sayRepeatTimerRef.current) clearTimeout(sayRepeatTimerRef.current);
-    },
-    []
-  );
+  // One announcement mechanism on every platform: `announce()` speaks
+  // natively and, on web, writes the singleton aria-live region (repeats
+  // re-announce via its alternated suffix), so this screen carries no live
+  // region of its own — a second region spoke every message twice on web.
   const say = useCallback((msg: string) => {
-    if (Platform.OS !== 'web') {
-      announce(msg);
-      return;
-    }
     announce(msg);
-    if (sayRepeatTimerRef.current) {
-      clearTimeout(sayRepeatTimerRef.current);
-      sayRepeatTimerRef.current = null;
-    }
-    if (msg === liveMessageRef.current) {
-      liveMessageRef.current = '';
-      setLiveMessage('');
-      sayRepeatTimerRef.current = setTimeout(() => {
-        sayRepeatTimerRef.current = null;
-        liveMessageRef.current = msg;
-        setLiveMessage(msg);
-      }, 50);
-      return;
-    }
-    liveMessageRef.current = msg;
-    setLiveMessage(msg);
   }, []);
   // Arrival intent: management-gated screens navigate here with
   // `intent: 'management'` (plain no-key prompts may pass 'regular' or
@@ -250,6 +250,37 @@ export default function ConnectScreen() {
   // (effect below) so a remount does not reseed and re-show it.
   const [error, setError] = useState<ApiError | null>(() => useCredentialStore.getState().error);
   const seededErrorRef = useRef(error);
+  // A server Retry-After wait must not be editable away: the ErrorState
+  // countdown only ever gated its own button, so the deadline carried by
+  // the retained error gates Connect itself. The error is kept on screen
+  // (and kept by `handleSecretChange`) for the whole wait; `retryNow`
+  // ticks on the same adaptive cadence ErrorState uses (minute boundaries
+  // above a minute, then per-second to the deadline) so Connect
+  // re-enables exactly when the wait the user was shown expires.
+  const [retryNow, setRetryNow] = useState(() => Date.now());
+  const errorRetryUntil = error?.retryAfterUntil;
+  useEffect(() => {
+    if (!errorRetryUntil) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (): void => {
+      const remaining = errorRetryUntil - Date.now();
+      if (remaining <= 0) {
+        setRetryNow(Date.now());
+        return;
+      }
+      const delay =
+        remaining > 60_000 ? remaining - (Math.ceil(remaining / 60_000) - 1) * 60_000 : 1000;
+      timer = setTimeout(() => {
+        setRetryNow(Date.now());
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [errorRetryUntil]);
+  const retryWaiting = errorRetryUntil !== undefined && errorRetryUntil > retryNow;
   useEffect(() => {
     if (seededErrorRef.current) clearError();
   }, [clearError]);
@@ -281,8 +312,8 @@ export default function ConnectScreen() {
       const target = node ?? successRef.current;
       if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
     } else {
-      // Native announce only: the web live-region message is set at the
-      // success site in onConnect (setting state here would cascade).
+      // `announce()` owns web too (the singleton live region), so this one
+      // call is the whole non-iOS announcement.
       announce(`Connected — ${TIER_COPY[connectedTier].title}`);
     }
   }, [connectedTier]);
@@ -329,7 +360,18 @@ export default function ConnectScreen() {
             return;
           }
           captureReleaseRef.current = release;
-          setCaptureBlocked(false);
+          // A resolved acquire is not proof of full protection: web resolves
+          // a noop (no native flag exists there) and a failed iOS
+          // app-switcher engage leaves the recents thumbnail uncovered.
+          // Reconcile against the gap report and warn honestly — the reveal
+          // still proceeds below, and `captureBlocked` swaps the footer to
+          // the capture+keyboard warning while the key is shown.
+          const gap = hasCaptureProtectionGap();
+          setCaptureBlocked(gap);
+          if (gap)
+            say(
+              'Screen-capture protection is unavailable, so this key can be captured while shown.'
+            );
         } catch {
           if (!mountedRef.current) return;
           setCaptureBlocked(true);
@@ -361,7 +403,7 @@ export default function ConnectScreen() {
   // The server stays authoritative: an off-pattern key can still be submitted
   // (the pattern is a local heuristic, not a proof), it just *looks* different
   // while the user decides — see the warning hint below.
-  const canSubmit = trimmed.length > 0 && !busy;
+  const canSubmit = trimmed.length > 0 && !busy && !retryWaiting;
   const formatState: 'empty' | 'warning' | 'looks-valid' =
     trimmed.length === 0 ? 'empty' : showWarning ? 'warning' : 'looks-valid';
   const previousFormatStateRef = useRef(formatState);
@@ -405,7 +447,12 @@ export default function ConnectScreen() {
   const handleSecretChange = useCallback((next: string) => {
     pasteSeqRef.current += 1;
     setSecret(next.slice(0, SECRET_MAX_LENGTH));
-    setError(null);
+    // A Retry-After error survives an edit: clearing it here let the user
+    // re-probe inside the very wait the error named, with the countdown
+    // gone. The corrected key can be prepared during the wait; Connect
+    // stays disabled (and `onConnect` refuses) until it expires. Every
+    // other error still clears on the first correction, as before.
+    setError((prev) => (prev && retryAfterRemainingMs(prev) > 0 ? prev : null));
   }, []);
 
   const onPaste = useCallback(async () => {
@@ -443,6 +490,11 @@ export default function ConnectScreen() {
       );
       return;
     }
+    // Store-level waits are gated here as well as in the button: the
+    // keyboard-submit path funnels through this handler, so an active
+    // Retry-After wait refuses without probing and keeps the retained
+    // error (with its countdown) on screen.
+    if (error && retryAfterRemainingMs(error) > 0) return;
     busyRef.current = true;
     setBusy(true);
     setError(null);
@@ -451,7 +503,13 @@ export default function ConnectScreen() {
       await connect(trimmed);
       const after = useCredentialStore.getState();
       if (after.status !== 'connected' || !after.profile) return;
-      rememberCopiedSecret(trimmed);
+      // Secondary slot, never the primary: the pasted key may be a different
+      // secret from an earlier in-app copy still sitting in the clipboard
+      // under a live primary registration. Registering into the primary
+      // would evict that earlier copy's only wipe coverage while the
+      // clipboard still holds it; the secondary slot covers this paste
+      // alongside it, and `clearCopiedSecretNow` compares both slots.
+      rememberCopiedSecretSecondary(trimmed);
       void clearCopiedSecretNow();
       void haptics.success();
       setSecret('');
@@ -459,8 +517,6 @@ export default function ConnectScreen() {
       captureReleaseRef.current?.();
       captureReleaseRef.current = null;
       setRevealed(false);
-      liveMessageRef.current = `Connected — ${TIER_COPY[after.profile.tier].title}`;
-      setLiveMessage(liveMessageRef.current);
       setConnectedTier(after.profile.tier);
     } catch (err) {
       const apiErr = toApiError(err);
@@ -473,7 +529,7 @@ export default function ConnectScreen() {
       setConfirmingBusy(false);
       setConfirmingDiscard(false);
     }
-  }, [clearError, connect, trimmed]);
+  }, [clearError, connect, error, trimmed]);
 
   const handleKeepEditing = useCallback(() => {
     pendingRemoveActionRef.current = null;
@@ -505,7 +561,6 @@ export default function ConnectScreen() {
     const primaryDestination = connectedTier === 'management' ? '/' : '/(tabs)/models';
     return (
       <Screen testID="connect-success">
-        <LiveRegion message={liveMessage} />
         <ResultNotice tier={connectedTier} canGoBack={canGoBack} headingRef={successRef} />
         {canGoBack ? (
           // A returning user (add/replace a key from Settings) goes back to
@@ -543,20 +598,35 @@ export default function ConnectScreen() {
 
   return (
     <Screen testID="connect">
-      <LiveRegion message={liveMessage} />
       <Section gap={theme.spacing.sm}>
         <Text variant="title2" accessibilityRole="header">
           Connect an OpenRouter account
         </Text>
         <Text variant="callout" tone="secondary">
           {guidanceCopy.verdict}
+          {guidanceTier === 'management' ? ` ${MANAGEMENT_CONSEQUENCE}` : ''}
         </Text>
-        {profile ? (
-          <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
-            <Icon name="warning" size={16} color={theme.colors.warning} />
-            <Text variant="caption" tone="warning" style={styles.hintText}>
-              A key is already stored on this device — connecting another replaces it.
-            </Text>
+        {/* Reserved slot (two caption lines) while a stored key exists or is
+            still hydrating: the late-hydration arrival of this warning then
+            swaps into space that was already there instead of pushing the
+            field and Connect down. Once hydration settles with no stored
+            key the slot is not rendered at all, so a genuine first run
+            pays no blank height for a warning that cannot come. */}
+        {profile || !hydrated ? (
+          <View
+            style={[
+              styles.hintRow,
+              { gap: theme.spacing.sm, minHeight: scaledCaptionLineHeight * 2 },
+            ]}
+          >
+            {profile ? (
+              <>
+                <Icon name="warning" size={16} color={theme.colors.warning} />
+                <Text variant="caption" tone="warning" style={styles.hintText}>
+                  A key is already stored on this device — connecting another replaces it.
+                </Text>
+              </>
+            ) : null}
           </View>
         ) : null}
       </Section>
@@ -566,14 +636,6 @@ export default function ConnectScreen() {
         <Text variant="caption" tone="tertiary">
           {isEphemeralStorage() ? DESTINATION_DISCLOSURE_EPHEMERAL : DESTINATION_DISCLOSURE}
         </Text>
-        {guidanceTier === 'management' ? (
-          <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
-            <Icon name="warning" size={16} color={theme.colors.warning} />
-            <Text variant="caption" tone="warning" style={styles.hintText}>
-              {MANAGEMENT_CONSEQUENCE}
-            </Text>
-          </View>
-        ) : null}
         <TextField
           accessibilityLabel="OpenRouter API key"
           mono
@@ -628,10 +690,21 @@ export default function ConnectScreen() {
         />
 
         {error ? (
-          <View style={{ marginTop: theme.spacing.lg }}>
+          <View>
+            {/* Start-aligned inside this left-aligned form: the centred
+                full-screen composition (24dp side padding, 20dp vertical
+                padding, centred text and retry) broke the form's left
+                edge. The style override stands in until `ErrorState`
+                grows a proper start-aligned variant. */}
             <ErrorState
               error={error}
               compact
+              style={{
+                alignItems: 'flex-start',
+                justifyContent: 'flex-start',
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+              }}
               onRetry={
                 // A seeded (mount) error with an empty field must keep its
                 // explanation: an unconditional retry fires `onConnect`
@@ -739,15 +812,6 @@ export default function ConnectScreen() {
 
 /* ------------------------------------------------------------ fragments -- */
 
-function LiveRegion({ message }: { message: string }) {
-  if (Platform.OS !== 'web') return null;
-  return (
-    <Text accessibilityLiveRegion="polite" style={styles.srOnly} testID="connect-live-region">
-      {message}
-    </Text>
-  );
-}
-
 /** GET A KEY reference, rendered below the paste action for every arrival so
  *  field + Connect sit directly under the verdict. Memoized: rebuilt from
  *  stable callbacks only, so per-keystroke renders skip it entirely. */
@@ -760,7 +824,7 @@ const GetKeySection = memo(function GetKeySection({
 }) {
   const theme = useTheme();
   return (
-    <Section gap={theme.spacing.xxs}>
+    <Section gap={theme.spacing.md}>
       <SectionHeader title="GET A KEY" />
       {/* RowGroup, not a hand-rolled Surface: bordered and radius-clipped
           (a pressed row's fill cannot paint square corners over the card
@@ -809,32 +873,44 @@ const SecretFooter = memo(function SecretFooter({
   onToggleReveal: () => void;
 }) {
   const theme = useTheme();
+  const scaledCaptionLineHeight = useScaledCaptionLineHeight();
+  // One reserved notice slot (three scaled caption lines — the longest
+  // notice at 360dp) carries whichever notice is current: the off-pattern
+  // warning swaps against the one-line hint, and revealing swaps in the
+  // keyboard/capture warning. Because the slot's height never changes,
+  // none of those swaps push Paste/Show or the Connect button below them
+  // at the moment the user reaches for Connect. Priority while revealed:
+  // capture+keyboard, then format+keyboard, then keyboard alone; the
+  // format hint is the only casualty, and only while the key is shown.
+  const notice =
+    captureBlocked && revealed
+      ? { warning: true, text: CAPTURE_AND_KEYBOARD_WARNING }
+      : revealed && showWarning
+        ? { warning: true, text: FORMAT_AND_KEYBOARD_WARNING }
+        : revealed
+          ? { warning: true, text: KEYBOARD_WARNING }
+          : showWarning
+            ? { warning: true, text: FORMAT_WARNING }
+            : {
+                warning: false,
+                text: isEmpty
+                  ? 'The key is checked against OpenRouter before it is saved.'
+                  : 'Looks like an OpenRouter key. It will be verified before it is stored.',
+              };
   return (
     <View style={{ gap: theme.spacing.xs }}>
-      {showWarning ? (
-        <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
-          <Icon name="warning" size={16} color={theme.colors.warning} />
-          <Text variant="caption" tone="warning" style={styles.hintText}>
-            This does not look like an OpenRouter key. You can still try — OpenRouter has the final
-            say.
-          </Text>
-        </View>
-      ) : (
-        <Text variant="caption" tone="tertiary">
-          {isEmpty
-            ? 'The key is checked against OpenRouter before it is saved.'
-            : 'Looks like an OpenRouter key. It will be verified before it is stored.'}
+      <View
+        style={[styles.hintRow, { gap: theme.spacing.sm, minHeight: scaledCaptionLineHeight * 3 }]}
+      >
+        {notice.warning ? <Icon name="warning" size={16} color={theme.colors.warning} /> : null}
+        <Text
+          variant="caption"
+          tone={notice.warning ? 'warning' : 'tertiary'}
+          style={styles.hintText}
+        >
+          {notice.text}
         </Text>
-      )}
-      {captureBlocked && revealed ? (
-        <View style={[styles.hintRow, { gap: theme.spacing.sm }]}>
-          <Icon name="warning" size={16} color={theme.colors.warning} />
-          <Text variant="caption" tone="warning" style={styles.hintText}>
-            Screen-capture protection is unavailable on this device, so this key can be captured
-            while it is shown.
-          </Text>
-        </View>
-      ) : null}
+      </View>
       <View style={[styles.footerActions, { gap: theme.spacing.sm }]}>
         <Button
           label="Paste"
@@ -900,7 +976,13 @@ const KeyTypeRow = memo(function KeyTypeRow({
       testID={`key-tier-${tier}`}
       onPress={() => {
         void haptics.selection();
-        if (!active) (onAnnounce ?? announce)(copy.verdict);
+        // Always announce — including a re-press of the active row, which
+        // is how a reader re-hears the guidance — and for Management
+        // include the above-the-field consequence, which appears far
+        // earlier in traversal than the row that caused it.
+        (onAnnounce ?? announce)(
+          tier === 'management' ? `${copy.verdict} ${MANAGEMENT_CONSEQUENCE}` : copy.verdict
+        );
         onSelect(tier);
       }}
       disabled={disabled}
@@ -930,22 +1012,33 @@ const KeyTypeRow = memo(function KeyTypeRow({
       ]}
     >
       <View style={{ padding: theme.spacing.lg, gap: theme.spacing.sm }}>
-        <View style={styles.cardHeader}>
+        {/* Two-line floor for both tiers: the regular title wraps at 360dp
+            (and both wrap at raised font scales), so reserving two
+            bodyStrong lines keeps the sibling cards equal height, the gap
+            keeps the title clear of the pill, and the pill's top margin
+            aligns it to the first title line instead of the midpoint of
+            a two-line title. */}
+        <View
+          style={[
+            styles.cardHeader,
+            {
+              gap: theme.spacing.sm,
+              minHeight: theme.type.bodyStrong.lineHeight * 2,
+            },
+          ]}
+        >
           <Icon
             name={tier === 'management' ? 'keys' : 'key'}
             size={20}
             tone={disabled ? 'disabled' : recommended ? 'accent' : 'secondary'}
           />
-          <Text
-            variant="bodyStrong"
-            tone={disabled ? 'disabled' : 'primary'}
-            style={{ marginStart: theme.spacing.sm, flex: 1 }}
-          >
+          <Text variant="bodyStrong" tone={disabled ? 'disabled' : 'primary'} style={{ flex: 1 }}>
             {copy.title}
           </Text>
           {recommended ? (
             <View
               style={{
+                marginTop: theme.spacing.xxs,
                 paddingHorizontal: theme.spacing.sm,
                 paddingVertical: theme.spacing.xxs,
                 backgroundColor: theme.colors.accentSubtle,
@@ -1047,22 +1140,11 @@ const styles = StyleSheet.create({
   hintRow: { flexDirection: 'row', alignItems: 'flex-start' },
   hintText: { flex: 1 },
   footerActions: { flexDirection: 'row', justifyContent: 'flex-end' },
-  cardHeader: { flexDirection: 'row', alignItems: 'center' },
+  cardHeader: { flexDirection: 'row', alignItems: 'flex-start' },
   bullet: { flexDirection: 'row', marginTop: 10 },
   bulletIcon: { width: 18, paddingTop: 2 },
   bulletText: { flex: 1 },
-  retryRow: { alignItems: 'center' },
-  // Visually hidden but kept in the accessibility tree (never display:none):
-  // the web live region mirroring ui/TextField's srOnly treatment.
-  srOnly: {
-    position: 'absolute',
-    width: 1,
-    height: 1,
-    left: -9999,
-    top: 0,
-    opacity: 0,
-    overflow: 'hidden',
-  },
+  retryRow: { alignItems: 'flex-start' },
   resultIcon: { alignItems: 'center' },
   resultChip: { alignItems: 'center', marginTop: 12 },
 });

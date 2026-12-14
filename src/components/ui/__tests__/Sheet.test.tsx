@@ -8,9 +8,14 @@
  *   - Hardware/predictive back (`onBackRequest`, the Modal callback) is
  *     distinct from close (`onRequestClose`): scrim/X close, back steps back.
  *   - The sheet carries the elevated shadow token.
- *   - Blocked dismissal (`!dismissible`) is never silent: back/Escape and
- *     the Close X announce (caller copy when given, a throttled generic
- *     default otherwise).
+ *   - Blocked dismissal (`!dismissible`) is never silent: back/Escape,
+ *     the Close X and the scrim announce (caller copy when given, a
+ *     throttled generic default otherwise).
+ *   - On web the title/subtitle is announced on open (the focus trap
+ *     lands on Close, which carries no sheet context).
+ *   - Secure-remount scroll restore is keyed to `resetKey` (a resetKey
+ *     change starts at the top), and non-secure bodies stream no
+ *     `onScroll` (resting offset only, via drag/momentum end).
  *   - `returnFocus` moves accessibility focus back to the invoker on
  *     dismiss (iOS focus, Android/web announcement), before `onDismiss`.
  *   - Secure sheets: no revealed children until capture protection +
@@ -22,7 +27,14 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import * as ScreenCapture from 'expo-screen-capture';
 import React from 'react';
-import { AccessibilityInfo, Platform, StyleSheet, Text as RNText, View } from 'react-native';
+import {
+  AccessibilityInfo,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text as RNText,
+  View,
+} from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { themes } from '@/theme/tokens';
@@ -135,6 +147,26 @@ function findModalNode(root: unknown): TreeNode {
 function fireModalDismiss(root: unknown): void {
   const node = findModalNode(root);
   (node.props?.onDismiss as (() => void) | undefined)?.();
+}
+
+/** The body ScrollView node (identified by its scroll-end handlers). */
+function findBodyScrollView(root: unknown): TreeNode {
+  const holder: { node: TreeNode | null } = { node: null };
+  walk(root, (node) => {
+    if (!holder.node && typeof node.props?.onMomentumScrollEnd === 'function') {
+      holder.node = node;
+    }
+  });
+  expect(holder.node).not.toBeNull();
+  return holder.node as TreeNode;
+}
+
+/** Records a resting scroll offset through the drag-end handler. */
+function fireScrollEndDrag(root: unknown, y: number): void {
+  const node = findBodyScrollView(root);
+  (node.props?.onScrollEndDrag as ((e: unknown) => void) | undefined)?.({
+    nativeEvent: { contentOffset: { x: 0, y } },
+  });
 }
 
 function findStyleWith(
@@ -455,6 +487,34 @@ describe('Sheet back vs close', () => {
     expect(onRequestClose).not.toHaveBeenCalled();
   });
 
+  it('routes scrim taps to the blocked handler while dismissible is false, never closing', async () => {
+    // Regression pin: the scrim used to be `disabled` + handlerless while
+    // blocked, so tapping the largest dismissal target during a pending
+    // mutation was silent — indistinguishable from a hung sheet. It now
+    // routes to the same blocked handler as X/back (it is AT-hidden, so
+    // the press costs nothing there).
+    const onRequestClose = jest.fn();
+    const onBlockedBack = jest.fn();
+    await renderSheet(
+      <Sheet
+        visible
+        dismissible={false}
+        testID="sheet"
+        title="New key"
+        onRequestClose={onRequestClose}
+        onBlockedBack={onBlockedBack}
+      >
+        <RNText>Sheet body</RNText>
+      </Sheet>
+    );
+    const scrim = screen.getByTestId('sheet-scrim', { includeHiddenElements: true });
+    expect(scrim.props.disabled).not.toBe(true);
+
+    await fireEvent.press(scrim);
+    expect(onBlockedBack).toHaveBeenCalledTimes(1);
+    expect(onRequestClose).not.toHaveBeenCalled();
+  });
+
   it('ignores onBlockedBack while dismissible', async () => {
     const onRequestClose = jest.fn();
     const onBackRequest = jest.fn();
@@ -632,6 +692,58 @@ describe('Sheet web scrim focus order', () => {
     // Paint order is the panel's job now that it renders first: host zIndex.
     const host = findStyleWith(root, (s) => s.zIndex === 1 && s.maxHeight === '92%');
     expect(host).not.toBeNull();
+  });
+
+  it('announces the title+subtitle on open on web, where the trap lands on Close', async () => {
+    // Regression pin: RNW's ModalFocusTrap focuses the first focusable
+    // descendant — the Close button — so a web screen-reader user landed
+    // on a bare "Close, button" with no sheet identity or subtitle
+    // consequence. The onShow move now announces the composed
+    // title/subtitle through `announce` (the web live region; the native
+    // announcer is an RNW stub and must not double-speak).
+    setPlatformOS('web');
+    const nativeAnnounce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const node = {
+      textContent: '',
+      style: { cssText: '' },
+      setAttribute: jest.fn(),
+    };
+    const originalDocument = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        createElement: () => node,
+        body: { appendChild: jest.fn(), contains: () => true },
+        documentElement: { appendChild: jest.fn() },
+      },
+      configurable: true,
+    });
+    try {
+      const { root } = await renderSheet(
+        <Sheet
+          visible
+          testID="sheet"
+          title="Budget"
+          subtitle="Changes apply to the whole workspace."
+          onRequestClose={jest.fn()}
+        >
+          <RNText>Sheet body</RNText>
+        </Sheet>
+      );
+      expect(node.textContent).toBe('');
+
+      fireOnShow(root);
+
+      expect(node.textContent).toContain('Budget. Changes apply to the whole workspace.');
+      expect(nativeAnnounce).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(globalThis, 'document', {
+        value: originalDocument,
+        configurable: true,
+      });
+      nativeAnnounce.mockRestore();
+    }
   });
 
   it('does not stamp web-only scrim props on native', async () => {
@@ -854,18 +966,137 @@ describe('Sheet secure (screen-capture protection)', () => {
     expect(findModalNode(root).props?.animationType).toBe('slide');
   });
 
-  it('tracks body scroll on the ScrollView so the remount can restore it', async () => {
+  it('streams no onScroll for a non-secure sheet, but records the resting offset on drag/momentum end', async () => {
+    // The tracked offset is only read by the secure-remount restore, so a
+    // plain sheet must not opt its ScrollView into ~60 JS scroll events/sec
+    // through every fling/keystroke on a low-end phone. Drag/momentum-end
+    // capture (two events per fling) still records the resting offset a
+    // later flip-to-secure reveal needs.
     const { root } = await renderSheet(
       <Sheet visible testID="sheet" title="Plain" onRequestClose={jest.fn()}>
         <RNText>Sheet body</RNText>
       </Sheet>
     );
-    let sawScrollTracking = false;
-    walk(root, (node) => {
-      if (typeof node.props?.onScroll === 'function' && node.props?.scrollEventThrottle === 16) {
-        sawScrollTracking = true;
-      }
-    });
-    expect(sawScrollTracking).toBe(true);
+    const body = findBodyScrollView(root);
+    expect(body.props?.onScroll).toBeUndefined();
+    expect(body.props?.scrollEventThrottle).toBeUndefined();
+    expect(typeof body.props?.onScrollEndDrag).toBe('function');
+    expect(typeof body.props?.onMomentumScrollEnd).toBe('function');
+  });
+
+  it('streams onScroll throttled at 16ms with a stable handler for a secure sheet', async () => {
+    const { root, rerender } = await renderSheet(
+      <Sheet visible secure testID="sheet" title="Your new key" onRequestClose={jest.fn()}>
+        <RNText>secret</RNText>
+      </Sheet>
+    );
+    await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+    const before = findBodyScrollView(root);
+    expect(typeof before.props?.onScroll).toBe('function');
+    expect(before.props?.scrollEventThrottle).toBe(16);
+
+    // The ref-only handler is memoized: re-renders (every form keystroke)
+    // must not churn the ScrollView's onScroll prop.
+    await rerender(
+      <SafeAreaProvider initialMetrics={METRICS}>
+        <ThemeProvider>
+          <Sheet visible secure testID="sheet" title="Renamed" onRequestClose={jest.fn()}>
+            <RNText>secret</RNText>
+          </Sheet>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+    const after = findBodyScrollView(root);
+    expect(after.props?.onScroll).toBe(before.props?.onScroll);
+  });
+
+  it('opens the reveal at the top when resetKey and secure flip together (no resurrected form offset)', async () => {
+    // Regression pin: keys create flips resetKey 'form'→'revealed' in the
+    // same commit as secure; the secure-remount restore used to scroll the
+    // reveal back to the deep form offset captured while filling the form,
+    // past the "shown once" warning. A changed resetKey is an explicit
+    // start-at-top and must win.
+    const scrollTo = jest.spyOn(ScrollView.prototype, 'scrollTo').mockImplementation(() => {});
+    try {
+      const { root, rerender } = await renderSheet(
+        <Sheet visible resetKey="form" testID="sheet" title="New key" onRequestClose={jest.fn()}>
+          <RNText>form body</RNText>
+        </Sheet>
+      );
+      // The user scrolled deep through the long form to reach Create key.
+      await act(async () => {
+        fireScrollEndDrag(root, 240);
+      });
+      scrollTo.mockClear();
+
+      await rerender(
+        <SafeAreaProvider initialMetrics={METRICS}>
+          <ThemeProvider>
+            <Sheet
+              visible
+              resetKey="revealed"
+              secure
+              testID="sheet"
+              title="Your new key"
+              onRequestClose={jest.fn()}
+            >
+              <RNText>secret</RNText>
+            </Sheet>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      );
+      await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+      await waitFor(() => expect(scrollTo).toHaveBeenCalled());
+      expect(scrollTo).not.toHaveBeenCalledWith(expect.objectContaining({ y: 240 }));
+      expect(scrollTo).toHaveBeenLastCalledWith({ y: 0, animated: false });
+    } finally {
+      scrollTo.mockRestore();
+    }
+  });
+
+  it('restores the pre-flip offset for an in-place secure toggle with an unchanged resetKey', async () => {
+    // The BYOK eye toggle: secure flips without a resetKey change, so the
+    // resting offset captured on drag-end (before the flip, while no
+    // onScroll stream was attached) must survive the remount — gating
+    // capture on `secure` alone would have lost it and jumped home.
+    const scrollTo = jest.spyOn(ScrollView.prototype, 'scrollTo').mockImplementation(() => {});
+    try {
+      const { root, rerender } = await renderSheet(
+        <Sheet
+          visible
+          resetKey="body"
+          testID="sheet"
+          title="Provider key"
+          onRequestClose={jest.fn()}
+        >
+          <RNText>form body</RNText>
+        </Sheet>
+      );
+      await act(async () => {
+        fireScrollEndDrag(root, 240);
+      });
+      scrollTo.mockClear();
+
+      await rerender(
+        <SafeAreaProvider initialMetrics={METRICS}>
+          <ThemeProvider>
+            <Sheet
+              visible
+              resetKey="body"
+              secure
+              testID="sheet"
+              title="Provider key"
+              onRequestClose={jest.fn()}
+            >
+              <RNText>secret</RNText>
+            </Sheet>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      );
+      await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+      await waitFor(() => expect(scrollTo).toHaveBeenCalledWith({ y: 240, animated: false }));
+    } finally {
+      scrollTo.mockRestore();
+    }
   });
 });

@@ -377,6 +377,9 @@ export async function restorePublicQueryCache(client: QueryClient): Promise<bool
  * starts a fresh module and may persist again), never merely until the next
  * fetch: the still-mounted Models tab refetching the public catalog seconds
  * after a wipe must not resurrect the file the wipe just reported deleted.
+ * The one exception is `clearPersistSuppressed`, called by the vault's
+ * `saveCredential` after a successful (re)connect — an explicit reconnect
+ * in the same process re-enables persistence (see that function).
  */
 let persistClient: QueryClient | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -643,6 +646,19 @@ export function persistPublicQueryCache(client: QueryClient): () => void {
 }
 
 /**
+ * Re-enables persisting the public query cache after a wipe. Called by the
+ * vault's `saveCredential` once a credential is durably stored and that
+ * save is still the current mutation: a reconnect after "delete all local
+ * data" in the same process must be able to cache the public catalog again
+ * (the next launches would otherwise re-download it cold until relaunch).
+ * A bare refetch after a wipe deliberately does NOT clear this — only an
+ * explicit reconnect does (see `persistSuppressed` above).
+ */
+export function clearPersistSuppressed(): void {
+  persistSuppressed = false;
+}
+
+/**
  * Removes the stored copies — and keeps them removed for this process.
  *
  * Order is the contract: suppress first (synchronously, so no write armed
@@ -651,6 +667,13 @@ export function persistPublicQueryCache(client: QueryClient): () => void {
  * write chain, and only then delete — the legacy file and both bucket files.
  * A write already serialising when the wipe starts therefore lands *before*
  * the deletes, never after them. Idempotent; part of the local-data wipe.
+ *
+ * Also called from `_layout.tsx`'s cross-tab receipt handler, but only for
+ * a `'wipe'`-kind message (another tab's Delete-all): this process's module
+ * state is its own, so without the call its `persistSuppressed` would stay
+ * false and its next public refetch would re-persist the very bucket files
+ * the other tab's wipe deleted. A plain cross-tab disconnect does not call
+ * it — disconnect leaves the public catalog intact, here and there.
  */
 export async function clearPublicQueryCache(): Promise<void> {
   persistSuppressed = true;

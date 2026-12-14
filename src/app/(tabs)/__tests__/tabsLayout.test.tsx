@@ -608,4 +608,43 @@ describe('web tab layout', () => {
       dimensionsSpy.mockRestore();
     }
   });
+
+  it('only tightens the pills when a resize crosses the 480px boundary, not on every tick', async () => {
+    // The primitive-boolean snapshot: a resize staying wide must not
+    // re-render the bar (mobile browsers fire resize continuously while
+    // scrolling); crossing into dense tightens every pill at once.
+    let windowWidth = 1024;
+    const getSpy = jest
+      .spyOn(Dimensions, 'get')
+      .mockImplementation(() => ({ width: windowWidth, height: 768, scale: 1, fontScale: 1 }));
+    const changeHandlers: (() => void)[] = [];
+    const addSpy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: unknown
+    ) => {
+      if (type === 'change') changeHandlers.push(handler as () => void);
+      return { remove: jest.fn() };
+    }) as never);
+    const paddings = () =>
+      screen.getAllByRole('link').map((pill) => flatStyleOf(pill.props.style).paddingHorizontal);
+    try {
+      await renderScreen(<WebTabsLayout />);
+      expect(paddings().every((padding) => padding === Spacing.xl)).toBe(true);
+
+      windowWidth = 900;
+      await act(async () => {
+        changeHandlers.forEach((handler) => handler());
+      });
+      expect(paddings().every((padding) => padding === Spacing.xl)).toBe(true);
+
+      windowWidth = 360;
+      await act(async () => {
+        changeHandlers.forEach((handler) => handler());
+      });
+      expect(paddings().every((padding) => padding === Spacing.md)).toBe(true);
+    } finally {
+      getSpy.mockRestore();
+      addSpy.mockRestore();
+    }
+  });
 });

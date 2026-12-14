@@ -143,6 +143,15 @@ export function formatMoney(value: number | null | undefined, options: MoneyOpti
   // a RangeError out of `toLocaleString`; now it falls back to the adaptive
   // bands below. The cap (10) is above the 6 dp form fields legitimately ask
   // for (`formatMoney(0.0042, {decimals: 6})`) and below anything that throws.
+  // A finite huge magnitude (the finite-only money fields admit 1e308) would
+  // otherwise expand to a hundreds-of-digits grouped string on the
+  // fixed-decimals and non-compact paths — the exact failure the
+  // `formatPricePer1M` guard below exists for, in a tile instead of a fact
+  // slot. Name the magnitude exponentially instead, at the same 1e21 seam.
+  // (The default compact path needs no guard of its own here: it delegates
+  // to `compactNumber`, which leaves the T band at 1e15.)
+  if (abs >= 1e21) return `${sign}${symbol}${trimmedExponential(abs, false)}${unit}`;
+
   const places = sanitiseDecimals(decimals, undefined, 10);
   if (places !== undefined) {
     return `${sign}${symbol}${grouped(abs, places, places)}${unit}`;
@@ -287,6 +296,13 @@ export function compactNumber(value: number): string {
   if (!Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
   if (abs < 1000) return String(value);
+  // At the top unit there is nowhere left to promote to: 1e15 scales to
+  // `1000T`, 1e18 to `1000000T`, 1e21 to `1000000000T` — a suffix nobody
+  // reads, overflowing the hero/tile this formatter exists to protect. Name
+  // the magnitude exponentially instead (the `formatPricePer1M` precedent),
+  // from 1e15 up rather than waiting for JS's own exponent switch past
+  // ~1e24, so the whole 1e15–1e21 band is covered.
+  if (abs >= 1e15) return `${value < 0 ? '-' : ''}${trimmedExponential(abs, false)}`;
   for (let index = 0; index < COMPACT_UNITS.length; index += 1) {
     const [threshold, suffix] = COMPACT_UNITS[index]!;
     if (abs >= threshold) {
@@ -298,14 +314,18 @@ export function compactNumber(value: number): string {
       const rounded = Number(scaled.toFixed(digits));
       // Rounding can carry into the next unit: 999,999 scales to 1000.00K, and
       // "1000K" is both wider than the figure it replaces and a unit nobody
-      // reads. One promotion step fixes the whole family (999.999M, 999.999B),
-      // and the loop keeps `1e15`-and-up on the largest unit that exists rather
-      // than inventing a suffix.
+      // reads. One promotion step fixes the whole family (999.999M, 999.999B).
+      // At the largest unit there is no promotion left, so a rounded carry
+      // (999,999,999,999,999 → "1000T") goes exponential with the 1e15 band
+      // above rather than printing the unpromotable thousand.
       const larger = COMPACT_UNITS[index - 1];
       if (Math.abs(rounded) >= 1000 && larger) {
         const promoted = value / larger[0];
         const promotedDigits = Math.abs(promoted) < 100 ? 2 : 0;
         return `${Number(promoted.toFixed(promotedDigits))}${larger[1]}`;
+      }
+      if (Math.abs(rounded) >= 1000) {
+        return `${value < 0 ? '-' : ''}${trimmedExponential(abs, false)}`;
       }
       return `${rounded}${suffix}`;
     }
@@ -316,6 +336,12 @@ export function compactNumber(value: number): string {
 /** `1,234,567` with grouping. */
 export function formatInteger(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  // Same huge-magnitude seam as `formatMoney`/`formatPricePer1M`: a grouped
+  // 309-digit integer names nothing in a stat slot that the exponent does
+  // not, at a readable width. (`formatTokens(…, false)` reaches this path.)
+  if (Math.abs(value) >= 1e21) {
+    return `${value < 0 ? '-' : ''}${trimmedExponential(Math.abs(value), false)}`;
+  }
   const rounded = Math.round(value);
   return grouped(rounded === 0 ? 0 : rounded, 0, 0);
 }
@@ -477,33 +503,16 @@ export function formatTickValue(
   return compactNumber(value);
 }
 
-/** What kind of axis a tick is being formatted for. */
-export type TickKind = 'money' | 'count' | 'tokens' | 'duration';
-
-/**
- * Decimal places an axis over `[0, max]` needs for its labels to tell
- * adjacent gridlines apart.
- *
- * The failure this prevents is a sub-cent money domain: `niceTicks(0, 0.004)`
- * steps by `0.001`, and a formatter fixed at cents prints `<$0.01` four
- * times beside four different gridlines. Money therefore derives its places
- * from the domain — one guard digit past the place the (rough, four-to-a-
- * domain) step itself occupies, so neighbouring ticks can never round
- * together — clamped to `0..12`. Counts and token axes are integers (`0`);
- * a duration axis shows whole milliseconds under a second and one decimal
- * of a second up to a minute (`formatDurationAxis` carries its own
- * precision; this is for callers formatting a raw axis generically). An
- * unusable `max` falls back to the kind's everyday default (cents for
- * money, integers otherwise) rather than throwing.
- */
 /**
  * The uncapped decimal places a money axis over `[0, domain]` needs: one
  * guard digit past the place the (rough, four-to-a-domain) step occupies, so
- * neighbouring ticks can never round together. Shared by
- * `tickDecimalsForMax` (which clamps the result for fixed notation) and
- * `formatMoneyAxis` (which must see the uncapped count to know when fixed
- * notation can name no more places at all) — one formula, two consumers,
- * rather than a copy that can drift from the clamped one.
+ * neighbouring ticks can never round together. `formatMoneyAxis` is the
+ * consumer: it must see the uncapped count to know when fixed notation can
+ * name no more places at all (and switch to exponential) instead of
+ * clamping into duplicate labels. The failure this prevents is a sub-cent
+ * money domain: `niceTicks(0, 0.004)` steps by `0.001`, and a formatter
+ * fixed at cents prints `<$0.01` four times beside four different
+ * gridlines.
  */
 function moneyPlaces(domain: number): number {
   const step = domain / 4;
@@ -512,23 +521,12 @@ function moneyPlaces(domain: number): number {
   return Math.ceil(-Math.log10(step)) + 1;
 }
 
-export function tickDecimalsForMax(max: number, kind: TickKind = 'count'): number {
-  if (kind === 'count' || kind === 'tokens') return 0;
-  if (!Number.isFinite(max) || max <= 0) return kind === 'money' ? 2 : 0;
-  const absMax = Math.abs(max);
-  if (kind === 'duration') {
-    if (absMax < 1000) return 0;
-    return absMax < 60_000 ? 1 : 0;
-  }
-  return Math.min(12, Math.max(0, moneyPlaces(absMax)));
-}
-
 /**
  * A money axis tick that never repeats itself down an axis.
  *
  * `0` is `$0`. At or above a thousand the compact form takes over (`$2.5K`).
  * Below that the tick is written with the decimals its domain needs
- * (`tickDecimalsForMax(domainMax, 'money')`, trailing zeros trimmed), so a
+ * (`moneyPlaces(domainMax)`, trailing zeros trimmed), so a
  * sub-cent domain reads `$0.001 / $0.002 / $0.003 / $0.004` instead of four
  * identical `<$0.01` labels. The second argument is the axis **domain max**
  * (not a decimals count); omit it for a lone tick, and this tick's own
@@ -557,7 +555,7 @@ export function formatMoneyAxis(value: number | null | undefined, domainMax?: nu
   const places = Math.min(12, uncappedPlaces);
   const text = grouped(abs, 0, places);
   // A tick too small for its domain's places would round to a false "$0";
-  // with the guard digit in `tickDecimalsForMax` this needs a domain vastly
+  // with the guard digit in `moneyPlaces` this needs a domain vastly
   // wider than the tick, but name the magnitude rather than asserting zero.
   if (text.replace(/,/g, '') === '0') return `${sign}$${trimmedExponential(abs, false)}`;
   return `${sign}$${text}`;
@@ -586,6 +584,10 @@ export function formatDurationAxis(ms: number | null | undefined): string {
   const minutes = seconds / 60;
   const roundedMinutes = round1(minutes);
   if (roundedMinutes < 60) return `${sign}${trimTrailingZeros(roundedMinutes.toFixed(1))}m`;
+  // Past display widths the hours figure itself switches to exponential
+  // mid-label (`2.777…e+301h`) — name the magnitude in ms instead, as
+  // `formatDuration` does on the same seam.
+  if (roundedMs >= 1e15) return `${sign}${trimmedExponential(roundedMs, false)}ms`;
   return `${sign}${trimTrailingZeros(round1(minutes / 60).toFixed(1))}h`;
 }
 
@@ -598,6 +600,11 @@ export function formatDuration(ms: number | null | undefined): string {
   // "0 ms" (the latency twin of `formatRate`'s bound): name the bound and
   // keep exact zero as "0 ms" below.
   if (absMs > 0 && absMs < 0.5) return `${sign}<1 ms`;
+  // A finite huge latency (1e308 ms is admitted by the finite-only schemas)
+  // would otherwise decompose into an exponent *inside* the figure —
+  // `2.777…e+301 h 10 m`. Past 1e15 ms even the hours count is unwieldy, so
+  // name the magnitude exponentially in the input unit instead.
+  if (absMs >= 1e15) return `${sign}${trimmedExponential(absMs, false)} ms`;
   const roundedMs = Math.round(absMs);
   if (roundedMs < 1000) return `${sign}${roundedMs} ms`;
   const totalSeconds = Math.round(absMs / 1000);
@@ -629,6 +636,11 @@ export function formatRate(value: number | null | undefined, unit: string): stri
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
   if (abs > 0 && abs < 0.05) return `${value < 0 ? '-' : ''}<0.1 ${unit}`;
+  // Past 1e15 a fixed-decimal rendering is a sixteen-plus-digit string in a
+  // tile (and past 1e21 `toFixed` switches to exponential by accident, with
+  // the full mantissa). Name the magnitude exponentially, trimmed, on the
+  // same seam `compactNumber` leaves the T band.
+  if (abs >= 1e15) return `${value < 0 ? '-' : ''}${trimmedExponential(abs, false)} ${unit}`;
   // Decide precision on the *rounded* value: 9.96 at 1 dp is "10.0" beside
   // the "10" at exactly 10 — same figure, different precision across the seam.
   const places = Math.round(abs * 10) / 10 >= 10 ? 0 : 1;
@@ -648,10 +660,29 @@ export function formatRate(value: number | null | undefined, unit: string): stri
  * `$0.00` would assert the expensive thing — a cap that has been fully consumed
  * — about the one value that cannot mean it. `null` remains the documented
  * "no cap", and both render the same way.
+ *
+ * A **negative** cap is neither: it is invalid stored data, and rendering it
+ * through `formatMoney` would present `-$5.00` as a functioning cap. It
+ * renders as `CAP_UNAVAILABLE_LABEL` instead.
  */
+/**
+ * The standing wording for a stored cap that cannot be a real cap (below).
+ * One string for every surface, exactly as `NO_SPEND_CAP_LABEL` is one
+ * string for the uncapped state.
+ */
+export const CAP_UNAVAILABLE_LABEL = 'Cap unavailable';
+
 export function formatCap(limitUsd: number | null | undefined): string {
   if (limitUsd === null || limitUsd === undefined) return NO_SPEND_CAP_LABEL;
-  if (limitUsd === 0) return NO_SPEND_CAP_LABEL;
+  // One non-positive boundary, so no caller can render a negative amount:
+  // `0` is a cleared cap (the no-cap label above), while a negative stored
+  // cap is invalid data, not a functioning cap — `formatMoney(-5)` is
+  // `-$5.00`, which reads as containment that does not exist. Say the cap
+  // is unavailable instead of asserting the amount; the guardrail card
+  // already pre-guarded this exact case with the same wording, and the
+  // shared formatter now owns it so no surface (workspace budget rows and
+  // `formatCapWithPeriod` included) can present a negative cap as real.
+  if (limitUsd <= 0) return limitUsd === 0 ? NO_SPEND_CAP_LABEL : CAP_UNAVAILABLE_LABEL;
   return formatMoney(limitUsd);
 }
 

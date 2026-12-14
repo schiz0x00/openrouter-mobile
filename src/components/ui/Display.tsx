@@ -17,7 +17,6 @@ import {
   Pressable,
   StyleSheet,
   View,
-  useWindowDimensions,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
@@ -37,7 +36,9 @@ import { IconButton } from './Button';
 import { Icon } from './Icon';
 import { Text, type TextTone } from './Text';
 import { announce } from './States';
-import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
+import { useDisplayFontScale } from './useDisplayFontScale';
+import { clearCopiedSecretNow, rememberCopiedText } from '../../lib/storage/clipboardSecret';
+import { useCredentialStore } from '../../state/credential';
 
 /**
  * Re-exported for existing importers of this module; the canonical
@@ -52,10 +53,12 @@ export { NO_SPEND_CAP_LABEL };
  * `MoneyDisplay` caption slot). RN scales a `Text` line box with
  * `fontScale` but never scales a dp style value, so a raw token height
  * reserves a 1x slot for a 2x line — exactly the stagger/shift the slot
- * exists to prevent. Same rule as the unexported `useScaledLineHeight` in
- * `States` (the `PreviousWindowNote` precedent); kept local because
- * `States` does not export it and this module already imports from there
- * only for `announce`.
+ * exists to prevent. Same rule as the exported `useScaledLineHeight` hook
+ * in `States` (the `PreviousWindowNote` precedent); this pure form stays
+ * local because `StatBody` receives its scale as a prop, so the hook runs
+ * once in the `Stat` wrapper rather than per leaf. The shared
+ * subscription itself lives in `useDisplayFontScale.ts` — a leaf module,
+ * so `States` can consume it without a `Display <-> States` cycle.
  */
 function scaledLineHeight(lineHeight: number, fontScale: number): number {
   const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
@@ -95,6 +98,16 @@ export interface StatProps {
    */
   reserveLabelLines?: boolean;
   /**
+   * Reserve the full two-line value height (opt-in, grid/trio contexts
+   * only). The value allows two lines, so at Dynamic Type ≥1.3x a long
+   * money value wraps in one tile while its sibling fits one line —
+   * pushing that tile's detail a line below its siblings. Reserving two
+   * `title2` lines here aligns the details; off by default because a
+   * standalone stat has no sibling to align with and the second line
+   * would be dead height on every 1x render.
+   */
+  reserveValueLines?: boolean;
+  /**
    * Reserve the detail block when no `detail` is given — and hold real
    * details to the same reserved height — so a detail-less tile in a grid
    * does not end a caption line above its siblings (only `Reasoning`
@@ -106,7 +119,24 @@ export interface StatProps {
   detailLines?: number;
 }
 
-export function Stat({
+export function Stat(props: StatProps) {
+  // Only a stat that reserves a label/value/detail block reads
+  // `fontScale` at all, so the subscription lives in the reserved branch
+  // component: most stats never subscribe, and the ones that do read the
+  // shared primitive snapshot (see `useDisplayFontScale`) instead of a
+  // fresh window-dimensions object per resize.
+  if (props.reserveLabelLines || props.reserveValueLines || props.reserveDetailSlot) {
+    return <StatWithFontScale {...props} />;
+  }
+  return <StatBody {...props} fontScale={undefined} />;
+}
+
+function StatWithFontScale(props: StatProps) {
+  const fontScale = useDisplayFontScale();
+  return <StatBody {...props} fontScale={fontScale} />;
+}
+
+function StatBody({
   label,
   value,
   detail,
@@ -119,21 +149,28 @@ export function Stat({
   style,
   reserveDeltaSlot = false,
   reserveLabelLines = false,
+  reserveValueLines = false,
   reserveDetailSlot = false,
   detailLines = 2,
-}: StatProps) {
+  fontScale,
+}: StatProps & { fontScale: number | undefined }) {
   const theme = useTheme();
-  const { fontScale } = useWindowDimensions();
   // Reserved-block heights, fontScale-scaled (see `scaledLineHeight`): the
   // real overline/caption lines scale with Dynamic Type, so the reserves
   // must too or they stop reserving anything at exactly the sizes (≥1.3x)
   // where labels start wrapping unevenly.
-  const reservedLabelHeight = reserveLabelLines
-    ? scaledLineHeight(theme.type.overline.lineHeight, fontScale) * 2
-    : undefined;
-  const reservedDetailHeight = reserveDetailSlot
-    ? scaledLineHeight(theme.type.caption.lineHeight, fontScale) * detailLines
-    : undefined;
+  const reservedLabelHeight =
+    reserveLabelLines && fontScale !== undefined
+      ? scaledLineHeight(theme.type.overline.lineHeight, fontScale) * 2
+      : undefined;
+  const reservedValueHeight =
+    reserveValueLines && fontScale !== undefined
+      ? scaledLineHeight(theme.type.title2.lineHeight, fontScale) * 2
+      : undefined;
+  const reservedDetailHeight =
+    reserveDetailSlot && fontScale !== undefined
+      ? scaledLineHeight(theme.type.caption.lineHeight, fontScale) * detailLines
+      : undefined;
   return (
     <View
       style={[
@@ -164,7 +201,10 @@ export function Stat({
         tone={tone}
         tabular={tabular}
         numberOfLines={2}
-        style={{ marginTop: 6, textAlign: align }}
+        style={[
+          { marginTop: 6, textAlign: align },
+          reservedValueHeight !== undefined ? { minHeight: reservedValueHeight } : null,
+        ]}
       >
         {value}
       </Text>
@@ -268,14 +308,19 @@ export function Delta({
   const good = flat ? null : rising === higherIsBetter;
   const color = tone === 'neutral' ? theme.colors.textTertiary : deltaColor(theme, good);
   const arrow = flat ? '→' : rising ? '↑' : '↓';
+  // A flat arrow beside a precise nonzero percent ("→ 0.09%") contradicts
+  // itself: the arrow asserts no change, the figure asserts some. Name the
+  // sub-0.1% band honestly instead — exact zero keeps the formatter's "0%",
+  // which is a true claim, where "<0.1%" for it would not be.
+  const percentText = flat && ratio !== 0 ? '<0.1%' : formatPercent(Math.abs(ratio));
 
   return (
     <Text
       variant={size}
       style={{ color, marginTop: 2 }}
-      accessibilityLabel={`${arrow} ${formatPercent(Math.abs(ratio))} versus the previous period`}
+      accessibilityLabel={`${arrow} ${percentText} versus the previous period`}
     >
-      {arrow} {formatPercent(Math.abs(ratio))}
+      {arrow} {percentText}
     </Text>
   );
 }
@@ -307,6 +352,15 @@ export interface ProgressMeterProps {
    * unmeasured/$0.
    */
   noLimit?: boolean;
+  /**
+   * Animate the fill between refreshes (default `true`). `false` renders
+   * the identical static geometry with no Reanimated at all — no shared
+   * value, animated style or effect — for per-row list meters, where a
+   * screenful of rows each paying the animation allocation is pure waste
+   * on the low-end Android this targets. Detail/overview meters keep the
+   * default animation.
+   */
+  animate?: boolean;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -341,6 +395,7 @@ export function ProgressMeter({
   caption,
   accessibilityLabel,
   noLimit = false,
+  animate = true,
   style,
 }: ProgressMeterProps) {
   // Measured-ness and the clamped geometry are pure arithmetic, computed
@@ -384,13 +439,34 @@ export function ProgressMeter({
   // drives, so crossing the cap animates the fill back as the overflow
   // segment appears.
   const fillFraction = clamped * (1 - overflowShare);
+  const percent = formatPercent(measuredValue <= 0 ? 0 : measuredValue, { decimals: 0 });
+
+  // The `animate={false}` branch is taken between component types exactly
+  // like the no-cap branch above: the static measured meter never mounts
+  // the animated component, so a per-row list meter allocates no shared
+  // value, animated style or animation effect at all.
+  if (!animate) {
+    return (
+      <StaticMeasuredProgressMeter
+        fillFraction={fillFraction}
+        clamped={clamped}
+        overflowShare={overflowShare}
+        percent={percent}
+        name={name}
+        tone={tone}
+        height={height}
+        caption={caption}
+        style={style}
+      />
+    );
+  }
 
   return (
     <AnimatedProgressMeter
       fillFraction={fillFraction}
       clamped={clamped}
       overflowShare={overflowShare}
-      percent={formatPercent(measuredValue <= 0 ? 0 : measuredValue, { decimals: 0 })}
+      percent={percent}
       name={name}
       tone={tone}
       height={height}
@@ -443,6 +519,139 @@ function StaticProgressMeter({
       <Text variant="caption" tone="secondary" tabular numberOfLines={2}>
         {noLimit ? NO_SPEND_CAP_LABEL : '—'}
       </Text>
+    </View>
+  );
+}
+
+/**
+ * The measured meter without animation (`animate={false}`): identical
+ * geometry to `AnimatedProgressMeter` — caption row, track, fill and (past
+ * the cap) the ticked overflow segment — but the fill is a plain `View`
+ * carrying its final `scaleX` directly, so a refresh lands instantly with
+ * no shared value, animated style or effect allocated. This is the branch
+ * per-row list meters take; the only hook it pays is the theme context
+ * every meter already reads.
+ */
+function StaticMeasuredProgressMeter({
+  fillFraction,
+  clamped,
+  overflowShare,
+  percent,
+  name,
+  tone,
+  height,
+  caption,
+  style,
+}: {
+  /** The fill's share of the track, 0..1 (see `ProgressMeter`). */
+  fillFraction: number;
+  /** The capped fraction, for the `progressbar` value. */
+  clamped: number;
+  /** Reserved overflow share past the cap; 0 at or below it. */
+  overflowShare: number;
+  /** True percentage from the unclamped ratio, caption and label alike. */
+  percent: string;
+  name: string;
+  tone: NonNullable<ProgressMeterProps['tone']>;
+  height: number;
+  caption?: string;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const theme = useTheme();
+  const fill =
+    tone === 'accent'
+      ? theme.colors.accent
+      : tone === 'success'
+        ? theme.colors.success
+        : tone === 'warning'
+          ? theme.colors.warning
+          : theme.colors.danger;
+  const over = overflowShare > 0;
+  const isRTL = I18nManager.isRTL;
+
+  return (
+    <View style={style}>
+      {caption ? (
+        <View
+          style={styles.meterCaption}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
+        >
+          <Text variant="caption" tone="tertiary" numberOfLines={2} style={styles.meterCaptionText}>
+            {caption}
+          </Text>
+          <Text variant="caption" tone="secondary" tabular numberOfLines={1}>
+            {percent}
+          </Text>
+        </View>
+      ) : null}
+      <View
+        testID="progress-track"
+        accessible
+        style={[
+          styles.track,
+          { height, borderRadius: height / 2, backgroundColor: theme.colors.track },
+        ]}
+        accessibilityRole="progressbar"
+        accessibilityLabel={over ? `${name}: ${percent} used, over the limit` : name}
+        accessibilityValue={{
+          min: 0,
+          max: 100,
+          now: Math.round(clamped * 100),
+          text: over ? `${name}: ${percent} used, over the limit` : `${name}, ${percent}`,
+        }}
+        {...(Platform.OS === 'web'
+          ? ({
+              'aria-valuemin': 0,
+              'aria-valuemax': 100,
+              'aria-valuenow': Math.round(clamped * 100),
+              'aria-valuetext': over
+                ? `${name}: ${percent} used, over the limit`
+                : `${name}, ${percent}`,
+            } as Record<string, unknown>)
+          : null)}
+      >
+        <View
+          testID="progress-fill"
+          style={{
+            width: '100%',
+            height: '100%',
+            borderRadius: height / 2,
+            backgroundColor: fill,
+            // Grow from the start edge: left in LTR, right in RTL, so the
+            // scaled fill always anchors where the meter starts filling.
+            transformOrigin: isRTL ? 'right center' : 'left center',
+            transform: [{ scaleX: fillFraction }],
+          }}
+        />
+        {over ? (
+          <View
+            testID="progress-overflow"
+            style={{
+              position: 'absolute',
+              // The logical end edge: in RTL the fill starts at the right,
+              // so the overflow segment belongs at the left — anchoring it
+              // physically right there would overlap the fill it marks past.
+              ...(isRTL ? { left: 0 } : { right: 0 }),
+              top: 0,
+              bottom: 0,
+              width: `${overflowShare * 100}%`,
+              backgroundColor: fill,
+              flexDirection: 'row',
+              justifyContent: 'space-evenly',
+              overflow: 'hidden',
+            }}
+          >
+            {[0, 1, 2].map((tick) => (
+              <View
+                key={tick}
+                style={{ width: 2, height: '100%', backgroundColor: theme.colors.track }}
+              />
+            ))}
+          </View>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -643,8 +852,12 @@ export function Chip({
    * `false` — the chip is a toggle: `checkbox` role (multi-select, the
    * guardrails region selector) or `radio` (single-select), announced in
    * `accessibilityState.selected`/`checked`, and shown with a check glyph
-   * and bold label so selection is never tone-colour alone. Omit it for a
-   * plain button chip. Non-pressable chips are badges and ignore it.
+   * so selection is never tone-colour alone. The check slot (11pt) and the
+   * label weight are constant across selected/unselected — an unselected
+   * toggle reserves the slot with a transparent placeholder — so toggling
+   * a region chip never widens it or pushes/wraps its neighbours. Omit it
+   * for a plain button chip. Non-pressable chips are badges and ignore
+   * it: they never grow a check slot.
    */
   selected?: boolean;
   /** Toggle semantics when `selected` is set. Defaults to `checkbox`. */
@@ -695,6 +908,13 @@ export function Chip({
   const c = disabled ? { bg: theme.colors.surfacePressed, fg: theme.colors.textDisabled } : base;
   const isToggle = selected !== undefined;
   const showCheck = isToggle && selected && Boolean(onPress);
+  // Only a pressable toggle reserves the check slot: an unselected one
+  // renders a transparent 11pt placeholder where the check will land, so
+  // selecting it swaps glyph-for-placeholder at identical width instead
+  // of growing the pill and pushing/wrapping its neighbours in a dense
+  // region row. Static badges (and plain button chips, which never show
+  // a check) render no slot and do not grow.
+  const reserveCheckSlot = isToggle && Boolean(onPress);
   // Press/hover state for the pill's own fill wash. Tracked here (the
   // `InlineLink` hover-state precedent in `States`) because the wash
   // lands on the inner pill `View`, which the outer `Pressable` style
@@ -721,7 +941,14 @@ export function Chip({
         {
           borderRadius: theme.radius.pill,
           backgroundColor: effectiveBg,
-          ...(showCheck ? { borderWidth: theme.hairline, borderColor: c.fg } : null),
+          // Toggle chips reserve the hairline border in both states (transparent
+          // when unselected), so the selected outline never grows the pill either.
+          ...(reserveCheckSlot
+            ? {
+                borderWidth: theme.hairline,
+                borderColor: showCheck ? c.fg : 'transparent',
+              }
+            : null),
           // Pressable chips sit centered in their 44pt-minimum target box
           // (below); a bare minWidth would leave the pill left-aligned with
           // the invisible extension on one side only.
@@ -729,19 +956,34 @@ export function Chip({
         },
       ]}
     >
-      {showCheck ? <Icon name="check" size={11} color={c.fg} /> : null}
+      {reserveCheckSlot ? (
+        showCheck ? (
+          <Icon name="check" size={11} color={c.fg} />
+        ) : (
+          // Transparent check-sized placeholder (see `reserveCheckSlot`):
+          // layout, not content, so hidden from AT.
+          <View
+            testID="chip-check-placeholder"
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            {...(Platform.OS === 'web'
+              ? ({ 'aria-hidden': true } as Record<string, unknown>)
+              : null)}
+            style={{ width: 11, height: 11 }}
+          />
+        )
+      ) : null}
       <Text
         variant="micro"
-        numberOfLines={1}
-        ellipsizeMode="tail"
         style={{
           color: c.fg,
           // Shrinkable within the pill's `maxWidth: '100%'` so a long label
-          // ellipsises inside its card instead of pushing the pill past
-          // the card edge; short labels are unaffected.
+          // wraps inside its card — the pill grows in height — instead of
+          // truncating its tail value at large Dynamic Type; short labels
+          // are unaffected. Constant weight in both toggle states (the
+          // `micro` variant's), so selection never widens the label.
           flexShrink: 1,
           minWidth: 0,
-          ...(showCheck ? { fontWeight: '700' as const } : null),
         }}
       >
         {label}
@@ -897,7 +1139,7 @@ export function PressableCard({
 /**
  * The single honest wording for the clipboard auto-clear every copy claims.
  *
- * `rememberCopiedSecret` compare-then-clears the clipboard 60s after a copy,
+ * the clipboard registry compare-then-clears the clipboard 60s after a copy,
  * but only while the app stays open to run that timer (a foreground sweep
  * clears an expired registration later), and a keyboard's own clipboard
  * history may still retain a copy after the system clipboard is cleared.
@@ -923,23 +1165,30 @@ export function MoneyDisplay({
   align?: 'left' | 'center';
 }) {
   const theme = useTheme();
-  const { fontScale } = useWindowDimensions();
+  const fontScale = useDisplayFontScale();
   const isWeb = Platform.OS === 'web';
   const [showExact, setShowExact] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
   const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Caption-slot reservation (below): the wrapped line counts of the two
-  // texts that can occupy the slot under the figure, measured once at
-  // mount by hidden measurer texts so the copied confirmation — much
-  // longer than any caption — can swap in without growing the hero.
-  const [copiedLines, setCopiedLines] = React.useState(1);
+  const mountedRef = React.useRef(false);
+  // Caption-slot reservation (below): only the real caption's wrapped line
+  // count is reserved (capped at two lines), measured by one hidden
+  // measurer when a caption exists. The copied confirmation is allowed to
+  // grow the slot once on copy — reserving its ~129 characters permanently
+  // left a dead void under every hero.
   const [captionLines, setCaptionLines] = React.useState(1);
-  React.useEffect(
-    () => () => {
+  // Layout effect, deliberately: the mounted flag must clear
+  // synchronously on unmount. A passive cleanup is flushed on React's
+  // schedule, which a pending clipboard promise's microtask continuation
+  // can beat — announcing success over the replacement screen.
+  React.useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (timer.current) clearTimeout(timer.current);
-    },
-    []
-  );
+    };
+  }, []);
   const canInspect = amount !== null && Number.isFinite(amount);
   const compactText = formatMoney(amount);
   const exactText = formatExact(amount, { compact: false });
@@ -949,31 +1198,70 @@ export function MoneyDisplay({
   // shared auto-clear claim: the two can never diverge again (the caption
   // previously omitted both caveats the announcement is supposed to carry).
   const copiedMessage = `Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`;
+  // Visible on failure, not announce-only: a sighted user whose copy was
+  // refused sees the caption unchanged and reasonably concludes the amount
+  // was copied, then pastes whatever the clipboard already held. Same
+  // sentence for the ear and the eye, as on the success path.
+  const failedMessage = 'Copy failed — the clipboard refused the copy';
   const copyExact = React.useCallback(() => {
     if (amount === null) return;
     const formatted = formatExact(amount, { compact: false });
+    // Capture liveness at press time: the clipboard write is async (on web
+    // it can pend), and a continuation landing after unmount or a credential
+    // swap must not announce success over the replacement screen — or, on
+    // an epoch change, leave the previous account's figure pasteable after
+    // a wipe already reported clean.
+    const pressEpoch = useCredentialStore.getState().epoch;
+    const isLive = () => mountedRef.current && useCredentialStore.getState().epoch === pressEpoch;
+    const scheduleSlotRestore = () => {
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(() => {
+        setCopied(false);
+        setFailed(false);
+      }, 2200);
+    };
     void Clipboard.setStringAsync(formatted)
       .then((ok) => {
         if (ok === false) throw new Error('refused');
-        rememberCopiedSecret(formatted);
+        // Always register for auto-clear coverage — the figure *is* on the
+        // clipboard now, mounted or not — but an amount never earns a
+        // persisted web comparator (see `rememberCopiedText`).
+        rememberCopiedText(formatted, { persistComparator: false });
+        if (useCredentialStore.getState().epoch !== pressEpoch) {
+          // The account changed while the write was in flight: clear the
+          // just-written figure immediately rather than leaving it covered
+          // for a fresh minute under the new account.
+          void clearCopiedSecretNow();
+          return;
+        }
+        if (!mountedRef.current) return;
+        setFailed(false);
         setCopied(true);
         // Success haptic on copy *completion* (the primitive owns it):
         // the figure toggle stays silent — not every press here is a
         // completed action worth a notification.
         void haptics.success();
         announce(copiedMessage);
-        if (timer.current) clearTimeout(timer.current);
-        timer.current = setTimeout(() => setCopied(false), 2200);
+        scheduleSlotRestore();
       })
-      .catch(() => announce('Copy failed'));
-  }, [amount, copiedMessage]);
+      .catch(() => {
+        if (!isLive()) return;
+        setCopied(false);
+        setFailed(true);
+        void haptics.warning();
+        announce(failedMessage);
+        scheduleSlotRestore();
+      });
+  }, [amount, copiedMessage, failedMessage]);
   // One activation for the figure on every platform: toggle when the two
   // formats differ; on web, where long-press and custom accessibility
   // actions do not exist in react-native-web, activation copies when
-  // there is nothing to toggle (Enter reaches here via RNW's native
-  // button activation, Space via the hand-wired handler below — the
-  // `ToggleRow`/`Chip` precedent). Native keeps toggle-or-nothing here:
-  // its copy path is long-press / the custom accessibility action.
+  // there is nothing to toggle. Enter and Space both reach `onPress`
+  // exactly once through RNW's button activation (the figure carries the
+  // `button` role) — no hand-wired key handler: one on top of RNW's would
+  // fire on keydown *and* keyup, toggling twice (net zero) or copying
+  // twice. Native keeps toggle-or-nothing here: its copy path is
+  // long-press / the custom accessibility action.
   const activateFigure = React.useCallback(() => {
     if (toggleDiffers) {
       setShowExact((v) => !v);
@@ -981,16 +1269,21 @@ export function MoneyDisplay({
       copyExact();
     }
   }, [toggleDiffers, isWeb, copyExact]);
-  // The caption slot always reserves the tallest of the texts that can
-  // occupy it (the ~127-char copied confirmation vs the usual one-line
-  // caption), measured at the slot's real width by the hidden measurers
-  // below and scaled by fontScale — so swapping caption → copied message
-  // on copy changes the words, never the hero's height. Before the first
-  // measurement lands the slot reserves one line (the pre-reserve
-  // behaviour); measurement happens on mount, long before any copy.
-  const slotLines = Math.max(copiedLines, caption ? captionLines : 1);
+  // The caption slot reserves only the real caption's height (capped at
+  // two lines), measured at the slot's real width by the hidden measurer
+  // below and scaled by fontScale. The copied confirmation — much longer
+  // than any caption — grows the slot once, on the rare copy, instead of
+  // reserving its full wrapped height as a permanent void under every
+  // hero. The full message still shows: shortening it to fit one line
+  // would drop the auto-clear caveat for sighted users. Before the first
+  // measurement lands the slot reserves one line.
+  const slotLines = caption ? Math.min(captionLines, 2) : 0;
   const slotMinHeight = slotLines * scaledLineHeight(theme.type.caption.lineHeight, fontScale);
-  const slotText = copied ? copiedMessage : caption;
+  const slotText = copied ? copiedMessage : failed ? failedMessage : caption;
+  // No caption and nothing transient to say: no slot at all, rather than
+  // an empty reserved band. A non-inspectable figure (`amount=null`) can
+  // never copy, so it reserves only a real caption's height.
+  const showSlot = Boolean(caption) || copied || failed;
   const measureLines =
     (measure: React.Dispatch<React.SetStateAction<number>>) =>
     (event: { nativeEvent: { lines: unknown[] } }) => {
@@ -1068,19 +1361,11 @@ export function MoneyDisplay({
           onAccessibilityAction={(event) => {
             if (event.nativeEvent.actionName === 'copyExact') copyExact();
           }}
-          {...(isWeb && canInspect
-            ? ({
-                // Space scrolls a div-button in RNW instead of activating
-                // it (Enter activates natively) — wired by hand exactly as
-                // `ToggleRow`/`Chip` do, key-repeat ignored.
-                onKeyDown: (e: { key: string; preventDefault?: () => void; repeat?: boolean }) => {
-                  if (e.key === ' ' && !e.repeat) {
-                    e.preventDefault?.();
-                    activateFigure();
-                  }
-                },
-              } as Record<string, unknown>)
-            : null)}
+          // No hand-wired Space handler (the `ToggleRow`/`Chip` precedent
+          // is for switch/checkbox/radio roles, where Space does not
+          // activate): this figure is a `button`, and RNW's PressResponder
+          // already activates button-role elements on Space keyup — a
+          // custom keydown handler would double-fire every activation.
           onPress={activateFigure}
           onLongPress={copyExact}
         >
@@ -1103,7 +1388,7 @@ export function MoneyDisplay({
           </IconButton>
         ) : null}
       </View>
-      {caption || canInspect ? (
+      {showSlot ? (
         <View
           testID="money-display-caption-slot"
           style={[styles.moneyCaptionSlot, { marginTop: 2, minHeight: slotMinHeight }]}
@@ -1117,18 +1402,13 @@ export function MoneyDisplay({
               {slotText}
             </Text>
           ) : null}
-          {/* Hidden measurers: absolute, so they never add height, but
+          {/* One hidden measurer, for the caption only (and only when a
+              caption exists — a figure that can never copy has nothing
+              else to reserve for): absolute, so it never adds height, but
               constrained to the slot width so `onTextLayout` reports the
-              exact wrapped line count each text would take here. */}
-          <Text
-            variant="caption"
-            tone="tertiary"
-            {...measurerProps}
-            style={measurerStyle}
-            onTextLayout={measureLines(setCopiedLines)}
-          >
-            {copiedMessage}
-          </Text>
+              exact wrapped line count the reserve is sized from. The
+              copied/failed texts reserve nothing; they grow the slot
+              when they appear. */}
           {caption ? (
             <Text
               variant="caption"
@@ -1245,7 +1525,8 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     alignSelf: 'flex-start',
     // Never wider than its card: with the label's `flexShrink`/`minWidth: 0`
-    // a long label ellipsises inside the pill instead of overflowing.
+    // a long label wraps inside the pill (which grows taller) instead of
+    // overflowing its card or truncating its tail.
     maxWidth: '100%',
   },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },

@@ -4,10 +4,13 @@
  *     fill + accent label — never tablist/tab.
  *   - ListRow subtitle wraps to 2 lines and the row grows (minHeight, never a
  *     fixed height) instead of clipping at large Dynamic Type.
- *   - A disabled row maps every text slot to textDisabled with NO opacity dim.
+ *   - A disabled row maps every text slot — and the trailing chevron/external
+ *     glyphs — to textDisabled with NO opacity dim.
  *   - density/inset are first-class (compact padding, zero horizontal inset),
  *     expanded merges into accessibilityState, external shows glyph+chevron,
- *     and the chevron flips in RTL.
+ *     the chevron is the shared RowChevron SVG and flips in RTL, wrapped
+ *     Segmented tracks carry a row gap, and Segmented's horizontal arrows
+ *     flip under RTL (vertical/Home/End do not).
  */
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
@@ -19,6 +22,7 @@ import { ThemeProvider } from '@/theme/ThemeProvider';
 
 import { Avatar, ListRow, Segmented } from '../Controls';
 import { RowGroup } from '../GroupedList';
+import { Surface } from '../Surface';
 
 function renderInTheme(element: React.ReactElement) {
   return render(<ThemeProvider>{element}</ThemeProvider>);
@@ -44,7 +48,70 @@ const eitherAccent = [themes.light.colors.accent, themes.dark.colors.accent];
 const eitherSelected = [themes.light.colors.selectedSubtle, themes.dark.colors.selectedSubtle];
 const eitherDisabledInk = [themes.light.colors.textDisabled, themes.dark.colors.textDisabled];
 const eitherPressedFill = [themes.light.colors.surfacePressed, themes.dark.colors.surfacePressed];
+const eitherPressedSunkenFill = [
+  themes.light.colors.surfacePressedSunken,
+  themes.dark.colors.surfacePressedSunken,
+];
 const eitherBorderStrong = [themes.light.colors.borderStrong, themes.dark.colors.borderStrong];
+const eitherTertiaryInk = [themes.light.colors.textTertiary, themes.dark.colors.textTertiary];
+
+type TreeNode = { props?: Record<string, unknown>; children?: unknown[]; type?: unknown };
+
+function walkTree(node: unknown, visit: (node: TreeNode) => void): void {
+  if (!node || typeof node !== 'object') return;
+  const current = node as TreeNode;
+  visit(current);
+  (Array.isArray(current.children) ? current.children : []).forEach((child) =>
+    walkTree(child, visit)
+  );
+}
+
+function hostsOfType(root: unknown, type: string): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  walkTree(root, (node) => {
+    if (node.type === type) found.push(node.props ?? {});
+  });
+  return found;
+}
+
+/** Every `tintColor` a SymbolView glyph in the tree resolved to. */
+function allTintColors(root: unknown): unknown[] {
+  const found: unknown[] = [];
+  walkTree(root, (node) => {
+    if (node.props && 'tintColor' in node.props) found.push(node.props.tintColor);
+  });
+  return found;
+}
+
+/** react-native-svg folds a hex stroke to an ARGB brush payload (0xFFRRGGBB). */
+function strokeMatches(root: unknown, candidates: readonly string[]): boolean {
+  const paths = hostsOfType(root, 'RNSVGPath');
+  const argbOf = (hex: string) => {
+    const rgb = Number.parseInt(hex.slice(1), 16);
+    const argb = (0xff000000 | rgb) >>> 0;
+    return [argb, argb | 0].map(String);
+  };
+  const expected = candidates.flatMap(argbOf);
+  return paths.some((props) => {
+    const stroke = JSON.stringify(props.stroke);
+    return expected.some((candidate) => stroke.includes(candidate));
+  });
+}
+
+/** True when any node in the tree carries the given flattened style key/value. */
+function treeHasFlattenedStyle(root: unknown, key: string, value: unknown): boolean {
+  let found = false;
+  walkTree(root, (node) => {
+    if (found || !node.props || node.props.style === undefined) return;
+    try {
+      const flat = flatten(node as unknown as StyleNode) as Record<string, unknown>;
+      if (flat[key] === value) found = true;
+    } catch {
+      // A style function this probe cannot drive does not carry the key.
+    }
+  });
+  return found;
+}
 
 function findByAccessibilityRole(root: unknown, role: string): StyleNode | undefined {
   let found: StyleNode | undefined;
@@ -231,6 +298,51 @@ describe('Segmented', () => {
     }
   });
 
+  it('flips only the horizontal arrows under RTL on web', async () => {
+    const originalOS = Platform.OS;
+    const originalRTL = I18nManager.isRTL;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    I18nManager.isRTL = true;
+    try {
+      const onChange = jest.fn();
+      await renderInTheme(
+        <Segmented
+          options={[
+            { value: 'a', label: 'A' },
+            { value: 'b', label: 'B', disabled: true, disabledReason: 'B is unavailable' },
+            { value: 'c', label: 'C' },
+            { value: 'd', label: 'D' },
+          ]}
+          value="c"
+          onChange={onChange}
+        />
+      );
+      const key = (node: unknown, k: string) =>
+        fireEvent(node as never, 'onKeyDown', { key: k, preventDefault: jest.fn() });
+      const third = screen.getByRole('radio', { name: 'C' });
+      // The flex row mirrors under RTL, so index+1 sits visually LEFT of the
+      // focused segment: ArrowRight must travel rightwards to the previous
+      // enabled index (skipping disabled B), and ArrowLeft to the next.
+      await key(third, 'ArrowRight');
+      expect(onChange.mock.calls.at(-1)).toEqual(['a']);
+      await key(third, 'ArrowLeft');
+      expect(onChange.mock.calls.at(-1)).toEqual(['d']);
+      // Vertical arrows are direction-agnostic and do not flip.
+      await key(third, 'ArrowDown');
+      expect(onChange.mock.calls.at(-1)).toEqual(['d']);
+      await key(third, 'ArrowUp');
+      expect(onChange.mock.calls.at(-1)).toEqual(['a']);
+      // Home/End are unchanged under RTL.
+      await key(third, 'Home');
+      expect(onChange.mock.calls.at(-1)).toEqual(['a']);
+      await key(third, 'End');
+      expect(onChange.mock.calls.at(-1)).toEqual(['d']);
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+      I18nManager.isRTL = originalRTL;
+    }
+  });
+
   it('keeps the group reachable on web when no option is selected', async () => {
     const originalOS = Platform.OS;
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
@@ -332,6 +444,96 @@ describe('ListRow', () => {
     }
   });
 
+  it('a readOnly disabled row keeps enabled ink but stays disabled and inert', async () => {
+    const onPress = jest.fn();
+    await renderInTheme(
+      <ListRow
+        title="Lifetime"
+        subtitle="sub"
+        value="$50.00"
+        valueTone="primary"
+        detail="Spend not shown"
+        disabled
+        readOnly
+        onPress={onPress}
+      />
+    );
+    const eitherPrimaryInk = [themes.light.colors.text, themes.dark.colors.text];
+    // Every text slot resolves as the enabled branch: title/value in their
+    // tones, subtitle/detail tertiary — none of them the disabled ink.
+    expect(eitherPrimaryInk).toContain(textColor('Lifetime'));
+    expect(eitherTertiaryInk).toContain(textColor('sub'));
+    expect(eitherPrimaryInk).toContain(textColor('$50.00'));
+    expect(eitherTertiaryInk).toContain(textColor('Spend not shown'));
+    for (const ink of ['Lifetime', 'sub', '$50.00', 'Spend not shown']) {
+      expect(eitherDisabledInk).not.toContain(textColor(ink));
+    }
+    // Disabled semantics are untouched: announced disabled, press blocked.
+    const row = screen.getByRole('button');
+    expect(row.props.accessibilityState).toEqual(expect.objectContaining({ disabled: true }));
+    await fireEvent.press(row);
+    expect(onPress).not.toHaveBeenCalled();
+  });
+
+  it('a static readOnly disabled row announces disabled with readable ink', async () => {
+    await renderInTheme(
+      <ListRow
+        title="Yearly"
+        subtitle="sub"
+        value="$10.00"
+        valueTone="primary"
+        disabled
+        readOnly
+        testID="readonly-static-row"
+      />
+    );
+    const eitherPrimaryInk = [themes.light.colors.text, themes.dark.colors.text];
+    expect(eitherPrimaryInk).toContain(textColor('Yearly'));
+    expect(eitherPrimaryInk).toContain(textColor('$10.00'));
+    expect(eitherDisabledInk).not.toContain(textColor('Yearly'));
+    expect(eitherDisabledInk).not.toContain(textColor('$10.00'));
+    expect(screen.getByTestId('readonly-static-row').props.accessibilityState).toEqual({
+      disabled: true,
+    });
+  });
+
+  it('titleTone recolours only the title, leaving disabled semantics untouched', async () => {
+    await renderInTheme(
+      <ListRow
+        title="Old key"
+        subtitle="sub"
+        value="$0.00"
+        titleTone="secondary"
+        disabled
+        onPress={jest.fn()}
+      />
+    );
+    const eitherSecondaryInk = [
+      themes.light.colors.textSecondary,
+      themes.dark.colors.textSecondary,
+    ];
+    expect(eitherSecondaryInk).toContain(textColor('Old key'));
+    // The other slots still follow the disabled mapping …
+    expect(eitherDisabledInk).toContain(textColor('sub'));
+    expect(eitherDisabledInk).toContain(textColor('$0.00'));
+    // … and the row still announces (and behaves) disabled.
+    expect(screen.getByRole('button').props.accessibilityState).toEqual(
+      expect.objectContaining({ disabled: true })
+    );
+  });
+
+  it('titleTone de-emphasises an enabled row title without disabling it', async () => {
+    await renderInTheme(<ListRow title="Old key" titleTone="secondary" onPress={jest.fn()} />);
+    const eitherSecondaryInk = [
+      themes.light.colors.textSecondary,
+      themes.dark.colors.textSecondary,
+    ];
+    expect(eitherSecondaryInk).toContain(textColor('Old key'));
+    expect(screen.getByRole('button').props.accessibilityState).toEqual(
+      expect.objectContaining({ disabled: false })
+    );
+  });
+
   it('merges expanded into accessibilityState', async () => {
     await renderInTheme(<ListRow title="Logs" expanded onPress={jest.fn()} />);
     expect(screen.getByRole('button').props.accessibilityState).toEqual({
@@ -373,6 +575,70 @@ describe('ListRow', () => {
     expect(plainStyle.borderRadius).toBeUndefined();
   });
 
+  it('presses to the sunken fill inside a sunken surface, the base fill elsewhere', async () => {
+    await renderInTheme(
+      <Surface level="sunken">
+        <ListRow title="Sunken" testID="sunkenrow" onPress={jest.fn()} />
+      </Surface>
+    );
+    // `surfacePressed` on `surfaceSunken` is ~1.04:1 in light — the press
+    // was invisible inside a well. The enclosing Surface level (context,
+    // beside the RowGroup density read) swaps in `surfacePressedSunken`
+    // for both press and web hover. Drive the press through Pressability
+    // (the Segmented precedent above): the host style is the *resolved*
+    // resting style, so calling the style function on it proves nothing.
+    const touchEvent = {
+      persist: () => {},
+      stopPropagation: () => {},
+      preventDefault: () => {},
+      nativeEvent: {
+        timestamp: 1,
+        locationX: 10,
+        locationY: 10,
+        pageX: 10,
+        pageY: 10,
+        target: 1,
+        touches: [],
+        changedTouches: [],
+      },
+    };
+    const row = screen.getByTestId('sunkenrow');
+    expect(flatten(row as unknown as StyleNode).backgroundColor).toBeUndefined();
+    await fireEvent(row, 'responderGrant', touchEvent);
+    expect(eitherPressedSunkenFill).toContain(flatten(row as unknown as StyleNode).backgroundColor);
+    expect(eitherPressedFill).not.toContain(flatten(row as unknown as StyleNode).backgroundColor);
+    // Hover needs no separate pin: the style function fills
+    // `pressedFill` for `pressed || hovered` in one expression, so the
+    // press assertion above pins the hover token choice as well (web
+    // hover itself is unreachable through Pressability in this env, and
+    // the host tree only ever carries the resolved style).
+  });
+
+  it('presses to the base fill with no enclosing sunken surface', async () => {
+    await renderInTheme(<ListRow title="Plain" testID="plainpressrow" onPress={jest.fn()} />);
+    const touchEvent = {
+      persist: () => {},
+      stopPropagation: () => {},
+      preventDefault: () => {},
+      nativeEvent: {
+        timestamp: 1,
+        locationX: 10,
+        locationY: 10,
+        pageX: 10,
+        pageY: 10,
+        target: 1,
+        touches: [],
+        changedTouches: [],
+      },
+    };
+    const row = screen.getByTestId('plainpressrow');
+    await fireEvent(row, 'responderGrant', touchEvent);
+    expect(eitherPressedFill).toContain(flatten(row as unknown as StyleNode).backgroundColor);
+    expect(eitherPressedSunkenFill).not.toContain(
+      flatten(row as unknown as StyleNode).backgroundColor
+    );
+  });
+
   it('inherits compact density from an enclosing RowGroup', async () => {
     await renderInTheme(
       <RowGroup density="compact">
@@ -384,21 +650,76 @@ describe('ListRow', () => {
   });
 
   it('shows the external glyph with the chevron for leaving-the-app rows', async () => {
-    await renderInTheme(<ListRow title="Docs" external onPress={jest.fn()} />);
-    expect(screen.getByText('›')).toBeTruthy();
+    const { root } = await renderInTheme(<ListRow title="Docs" external onPress={jest.fn()} />);
+    // No platform-font '›' glyph any more: the chevron is the shared static
+    // SVG RowChevron (an RNSVGPath stroke), like the chart rows.
+    expect(screen.queryByText('›')).toBeNull();
+    // Both trailing glyphs are static SVG strokes now: the chevron plus the
+    // `RowExternal` arrow — and no SymbolView tint host anywhere, so a
+    // leaving-the-app row pays no per-instance Android font load.
+    expect(hostsOfType(root, 'RNSVGPath')).toHaveLength(2);
+    const ds = hostsOfType(root, 'RNSVGPath').map((path) => String(path.d));
+    expect(ds.some((d) => d.includes('16.5'))).toBe(true);
+    expect(ds.some((d) => d.includes('M20 4'))).toBe(true);
+    expect(allTintColors(root)).toHaveLength(0);
   });
 
   it('flips the chevron under RTL', async () => {
     const original = I18nManager.isRTL;
     I18nManager.isRTL = true;
     try {
-      await renderInTheme(<ListRow title="Next" navigates onPress={jest.fn()} />);
-      const glyph = screen.getByText('›');
-      const wrapper = flatten(glyph.parent as unknown as StyleNode);
-      expect(wrapper.transform).toEqual([{ scaleX: -1 }]);
+      const { root } = await renderInTheme(<ListRow title="Next" navigates onPress={jest.fn()} />);
+      // RowChevron owns the flip itself: its wrapper carries scaleX -1.
+      expect(screen.queryByText('›')).toBeNull();
+      // The transform value is an array; compare via JSON for the flip probe.
+      let flipped = false;
+      walkTree(root, (node) => {
+        if (!node.props?.style) return;
+        try {
+          const flat = flatten(node as unknown as StyleNode) as Record<string, unknown>;
+          if (JSON.stringify(flat.transform) === JSON.stringify([{ scaleX: -1 }])) {
+            flipped = true;
+          }
+        } catch {
+          // Style functions this probe cannot drive carry no flip.
+        }
+      });
+      expect(flipped).toBe(true);
     } finally {
       I18nManager.isRTL = original;
     }
+  });
+
+  it('drops the chevron to the disabled tone on a disabled navigates row', async () => {
+    const { root } = await renderInTheme(
+      <ListRow title="Capped" navigates disabled onPress={jest.fn()} />
+    );
+    expect(strokeMatches(root, eitherDisabledInk)).toBe(true);
+    expect(strokeMatches(root, eitherTertiaryInk)).toBe(false);
+  });
+
+  it('keeps the chevron tertiary on an enabled navigates row', async () => {
+    const { root } = await renderInTheme(<ListRow title="Live" navigates onPress={jest.fn()} />);
+    expect(strokeMatches(root, eitherTertiaryInk)).toBe(true);
+    expect(strokeMatches(root, eitherDisabledInk)).toBe(false);
+  });
+
+  it('drops the external glyph to the disabled tone on a disabled row', async () => {
+    const enabled = await renderInTheme(<ListRow title="Docs" external onPress={jest.fn()} />);
+    // The external glyph is a static stroke now: enabled reads tertiary,
+    // with no SymbolView tint host in the tree at all.
+    expect(allTintColors(enabled.root)).toHaveLength(0);
+    expect(strokeMatches(enabled.root, eitherTertiaryInk)).toBe(true);
+    expect(strokeMatches(enabled.root, eitherDisabledInk)).toBe(false);
+
+    const disabledRow = await renderInTheme(
+      <ListRow title="Gone" external disabled onPress={jest.fn()} />
+    );
+    expect(allTintColors(disabledRow.root)).toHaveLength(0);
+    expect(strokeMatches(disabledRow.root, eitherDisabledInk)).toBe(true);
+    expect(strokeMatches(disabledRow.root, eitherTertiaryInk)).toBe(false);
+    // And its chevron follows the same disabled mapping.
+    expect(strokeMatches(disabledRow.root, eitherDisabledInk)).toBe(true);
   });
 });
 
@@ -479,7 +800,10 @@ describe('Segmented wraps four options onto two rows at large font scale', () =>
         <Segmented options={resetOptions} value="daily" onChange={jest.fn()} />
       );
       const track = findByAccessibilityRole(root, 'radiogroup');
-      expect(flatten(track as StyleNode).flexWrap).toBe('wrap');
+      const trackStyle = flatten(track as StyleNode);
+      expect(trackStyle.flexWrap).toBe('wrap');
+      // Wrapped rows get a gutter so row 2 does not sit flush against row 1.
+      expect(trackStyle.gap).toBe(themes.light.spacing.xxs);
       const segment = flatten(
         screen.getByRole('radio', { name: 'Monthly' }) as unknown as StyleNode
       );
@@ -496,7 +820,10 @@ describe('Segmented wraps four options onto two rows at large font scale', () =>
         <Segmented options={resetOptions} value="daily" onChange={jest.fn()} />
       );
       const track = findByAccessibilityRole(root, 'radiogroup');
-      expect(flatten(track as StyleNode).flexWrap).toBe('nowrap');
+      const trackStyle = flatten(track as StyleNode);
+      expect(trackStyle.flexWrap).toBe('nowrap');
+      // Single-row geometry is pixel-identical: no gutter is introduced.
+      expect(trackStyle.gap).toBe(0);
       const segment = flatten(
         screen.getByRole('radio', { name: 'Monthly' }) as unknown as StyleNode
       );
@@ -786,13 +1113,11 @@ describe('ListRow caller trailing shrink-wraps', () => {
   });
 
   it('keeps the 16pt slot for the internal chevron', async () => {
-    await renderInTheme(<ListRow title="Next" navigates onPress={jest.fn()} />);
-    const glyph = screen.getByText('›');
-    // glyph -> RTL scaleX wrapper -> trailing slot View.
-    const slot = flatten(
-      (glyph.parent as unknown as { parent: unknown }).parent as unknown as StyleNode
-    );
-    expect(slot.minWidth).toBe(16);
+    const { root } = await renderInTheme(<ListRow title="Next" navigates onPress={jest.fn()} />);
+    // The fixed trailing slot that aligns the glyph column between rows
+    // survives the move from glyph Text to RowChevron.
+    expect(screen.queryByText('›')).toBeNull();
+    expect(treeHasFlattenedStyle(root, 'minWidth', 16)).toBe(true);
   });
 });
 

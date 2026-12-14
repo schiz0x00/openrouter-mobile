@@ -27,9 +27,22 @@
  * deadline; the wipe path clears on a match at any time. The comparators
  * exist only where `crypto.subtle` + sessionStorage are available (secure
  * web contexts); with neither, the comparator path never clears.
+ *
+ * Non-credential copied text (`rememberCopiedText` with
+ * `persistComparator: false`, e.g. an exact balance copied from Display)
+ * gets the same in-memory 60s coverage but never persists a comparator:
+ * a cent-precision amount is brute-forceable from its SHA-256, and an
+ * amount has no reload-recovery need justifying that exposure.
+ *
+ * On web, a sibling tab's credential wipe (disconnect / "delete all")
+ * resets this registry via the vault's external-clear listener (registered
+ * at the bottom of this module): timers surviving in a just-wiped tab must
+ * not keep acting on clipboard content from the wiped session.
  */
 import * as Clipboard from 'expo-clipboard';
 import { AppState } from 'react-native';
+
+import { onCredentialClearedExternally } from './vault';
 
 export const CLIPBOARD_SECRET_CLEAR_MS = 60_000;
 
@@ -447,14 +460,21 @@ async function clearFromStoredComparator(requireExpired: boolean): Promise<boole
 // Public registry API
 // ---------------------------------------------------------------------------
 
-export function rememberCopiedSecret(secret: string): void {
+/**
+ * Shared primary registration. The superseded entry's stored comparator is
+ * always dropped first — including for a non-persisting registration, so a
+ * copied amount landing over a copied key drops the key's comparator (and
+ * bumps its generation, invalidating any in-flight persist) instead of
+ * leaving a hash of no-longer-current clipboard content behind.
+ */
+function registerPrimary(text: string, persist: boolean): void {
   generation += 1;
   // Replacement: the superseded secret's comparator must not survive.
   deleteStoredComparator();
   if (primary) detach(primary);
   const entry: Entry = {
     kind: 'primary',
-    secret,
+    secret: text,
     deadline: Date.now() + CLIPBOARD_SECRET_CLEAR_MS,
     generation,
     timer: null,
@@ -462,9 +482,29 @@ export function rememberCopiedSecret(secret: string): void {
   };
   primary = entry;
   armTimer(entry);
-  // Captured AFTER `deleteStoredComparator()` above bumped the primary
-  // comparator generation: this persist is the live one.
-  persistComparator(secret, entry.deadline, primaryComparatorGeneration);
+  if (persist) {
+    // Captured AFTER `deleteStoredComparator()` above bumped the primary
+    // comparator generation: this persist is the live one.
+    persistComparator(text, entry.deadline, primaryComparatorGeneration);
+  }
+}
+
+export function rememberCopiedSecret(secret: string): void {
+  registerPrimary(secret, true);
+}
+
+/**
+ * Register copied *text* that is not a credential (e.g. an exact balance
+ * copied from Display) into the primary slot with the same 60s
+ * compare-then-clear coverage as a copied key. With
+ * `persistComparator: false` no SHA-256 of the text is ever written to
+ * web sessionStorage — a cent-precision amount is brute-forceable from
+ * its hash, and an amount has no reload-recovery need that would justify
+ * the exposure. In-session coverage (timer, foreground sweep, wipe clear)
+ * is identical either way.
+ */
+export function rememberCopiedText(text: string, opts: { persistComparator: boolean }): void {
+  registerPrimary(text, opts.persistComparator);
 }
 
 /**
@@ -558,7 +598,12 @@ export async function clearIfExpired(): Promise<boolean> {
   return clearFromStoredComparator(true);
 }
 
-/** Test seam: drop registrations without touching the clipboard. */
+/**
+ * Drop every registration without touching the clipboard: cancel all
+ * pending copy-clear timers (`detach` clears each entry's timer), detach
+ * both slots, and delete both stored comparators. Besides the test seam,
+ * this is the sibling-tab wipe path (see the registration below).
+ */
 export function resetClipboardSecretRegistry(): void {
   generation += 1;
   if (primary) detach(primary);
@@ -566,3 +611,27 @@ export function resetClipboardSecretRegistry(): void {
   deleteStoredComparator();
   deleteStoredSecondaryComparator();
 }
+
+/** Alias for `resetClipboardSecretRegistry`: resets *both* registries
+ * (primary and secondary), cancelling every pending timer and dropping
+ * all in-memory and stored-comparator state. */
+export function resetClipboardSecretRegistries(): void {
+  resetClipboardSecretRegistry();
+}
+
+/**
+ * Sibling-tab wipe (web): another tab's disconnect / "delete all" clears
+ * the credential and broadcasts the clear; this tab settles disconnected
+ * via the credential store's listener. This tab's clipboard registry must
+ * settle too — left armed, its surviving timers and entries would keep
+ * covering (and acting on) clipboard content from the wiped session, so a
+ * sibling tab that was just wiped could still end up re-copying a newly
+ * revealed key into a clipboard this registry claims to own. Resetting
+ * both slots and both comparators here closes that half of the cross-tab
+ * leak. Registered directly rather than from the credential store:
+ * `vault.ts` does not import this module, so this edge is cycle-free, and
+ * the reset is idempotent alongside the store's own settle listener.
+ */
+onCredentialClearedExternally(() => {
+  resetClipboardSecretRegistry();
+});

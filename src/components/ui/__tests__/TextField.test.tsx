@@ -10,13 +10,20 @@
  *     the visible label as its accessibilityLabel.
  *   - The error announces on string transition only (ref compare), never
  *     per keystroke while the same error stands.
- *   - Search variant is borderless with a clear button gated on
+ *   - Search variant rests with a visible hairline like the other variants
+ *     (focus only recolours it to accent), with a clear button gated on
  *     value && onClear; the secure toggle calls onSecureToggle.
  */
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { AccessibilityInfo, Platform, StyleSheet, type TextInput } from 'react-native';
+import {
+  AccessibilityInfo,
+  Platform,
+  StyleSheet,
+  Text as RNText,
+  type TextInput,
+} from 'react-native';
 
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
@@ -256,7 +263,7 @@ describe('TextField error announcement', () => {
 });
 
 describe('TextField variants', () => {
-  it('search variant is borderless and shows clear only with value + onClear', async () => {
+  it('search variant rests with a hairline and shows clear only with value + onClear', async () => {
     const onClear = jest.fn();
     const { rerender } = await renderInTheme(
       <ThemeProvider>
@@ -271,7 +278,9 @@ describe('TextField variants', () => {
         />
       </ThemeProvider>
     );
-    expect(flatten(screen.getByTestId('search').parent as never).borderWidth).toBe(0);
+    expect(flatten(screen.getByTestId('search').parent as never).borderWidth).toBe(
+      themes.light.hairline
+    );
     expect(screen.queryByLabelText('Clear text')).toBeNull();
 
     await rerender(
@@ -331,7 +340,7 @@ describe('TextField variants', () => {
     }
   });
 
-  it('search variant shows a hairline accent border only while focused', async () => {
+  it('search variant keeps its hairline at rest and recolours to accent on focus', async () => {
     await renderInTheme(
       <TextField
         variant="search"
@@ -344,17 +353,19 @@ describe('TextField variants', () => {
     );
     const input = screen.getByTestId('search');
     const row = () => flatten(input.parent as never);
-    // Resting: borderless, exactly as before.
-    expect(row().borderWidth).toBe(0);
+    // Resting: a visible borderStrong hairline, exactly like the field
+    // variant — the field never reads as a borderless guess.
+    expect(row().borderWidth).toBe(themes.light.hairline);
+    expect(eitherBorderStrong).toContain(row().borderColor);
 
     await fireEvent(input, 'focus');
-    // Focused: the hairline appears in the accent — keyboard focus on the
-    // primary web search control is visible, not a borderless guess.
+    // Focused: the same hairline recolours to the accent — keyboard focus
+    // on the primary web search control is visible in the colour change.
     expect(row().borderWidth).toBe(themes.light.hairline);
     expect(eitherAccent).toContain(row().borderColor);
 
     await fireEvent(input, 'blur');
-    expect(row().borderWidth).toBe(0);
+    expect(row().borderWidth).toBe(themes.light.hairline);
   });
 
   it('search variant shows the danger hairline while an error stands, unfocused', async () => {
@@ -648,6 +659,111 @@ describe('TextField web semantics', () => {
     // Native keeps the hint composition instead.
     expect(input.props.accessibilityHint).toContain('Invalid key');
     expect(input.props.accessibilityState).toEqual({ disabled: false });
+  });
+});
+
+describe('TextField inert (editable) semantics + native duplicate stops', () => {
+  const eitherDisabled = [themes.light.colors.textDisabled, themes.dark.colors.textDisabled];
+  const nativeHiding = {
+    accessibilityElementsHidden: true,
+    importantForAccessibility: 'no-hide-descendants',
+  };
+
+  function withWebOS<T>(run: () => Promise<T>): Promise<T> {
+    const platform = Platform as unknown as { OS: string };
+    const original = platform.OS;
+    platform.OS = 'web';
+    return run().finally(() => {
+      platform.OS = original;
+    });
+  }
+
+  it('announces editable={false} as disabled natively and dims the ink (the pending-mutation path)', async () => {
+    // Every pending-mutation caller (guardrails, connect, BYOK) passes
+    // `editable={!pending}` and never `disabled`; keying the announced
+    // state on `disabled` alone read as a live edit box while typing was
+    // already rejected — invisible in every modality.
+    await renderInTheme(
+      <TextField
+        label="API key"
+        editable={false}
+        value="sk-or-x"
+        onChangeText={jest.fn()}
+        placeholder="sk-or-…"
+        testID="field"
+      />
+    );
+    const input = screen.getByTestId('field');
+    expect(input.props.accessibilityState).toEqual({ disabled: true });
+    expect(input.props.editable).toBe(false);
+    expect(eitherDisabled).toContain(flatten(input).color);
+  });
+
+  it('hides the visible label + error from native assistive tech — the input announces them composed, once', async () => {
+    await renderInTheme(field('Invalid key'));
+    expect(screen.getByText('API key', { includeHiddenElements: true }).props).toMatchObject(
+      nativeHiding
+    );
+    expect(screen.getByText('Invalid key', { includeHiddenElements: true }).props).toMatchObject(
+      nativeHiding
+    );
+    // The single announcement still rides the input itself.
+    const input = screen.getByTestId('field');
+    expect(input.props.accessibilityLabel).toBe('API key');
+    expect(input.props.accessibilityHint).toContain('Invalid key');
+  });
+
+  it('hides the visible hint natively when no error stands', async () => {
+    await renderInTheme(field(null));
+    expect(screen.getByText('Paste the key', { includeHiddenElements: true }).props).toMatchObject(
+      nativeHiding
+    );
+  });
+
+  it('keeps the footer exposed natively — hiding covers only the duplicated label/hint/error', async () => {
+    await renderInTheme(
+      <TextField
+        label="API key"
+        value=""
+        onChangeText={jest.fn()}
+        placeholder="sk-or-…"
+        testID="field"
+        footer={<RNText>Format note</RNText>}
+      />
+    );
+    expect(screen.getByText('Format note').props.accessibilityElementsHidden).toBeUndefined();
+    expect(screen.getByText('Format note').props.importantForAccessibility).toBeUndefined();
+  });
+
+  it('web: editable={false} takes aria-readonly and stays tabbable — never aria-disabled/tabIndex -1', async () => {
+    await withWebOS(async () => {
+      await renderInTheme(
+        <TextField
+          label="API key"
+          editable={false}
+          value="sk-or-x"
+          onChangeText={jest.fn()}
+          placeholder="sk-or-…"
+          testID="field"
+        />
+      );
+      const input = screen.getByTestId('field');
+      expect(input.props['aria-readonly']).toBe(true);
+      expect(input.props['aria-disabled']).toBeUndefined();
+      expect(input.props.tabIndex).toBeUndefined();
+      expect(eitherDisabled).toContain(flatten(input).color);
+    });
+  });
+
+  it('web: visible label + hint/error stay exposed, because aria-describedby names the hint/error node', async () => {
+    await withWebOS(async () => {
+      await renderInTheme(field(null));
+      expect(screen.getByText('API key').props.accessibilityElementsHidden).toBeUndefined();
+      const hint = screen.getByText('Paste the key');
+      expect(hint.props.accessibilityElementsHidden).toBeUndefined();
+      expect(hint.props.nativeID).toBeTruthy();
+      expect(screen.getByTestId('field').props['aria-describedby']).toBe(hint.props.nativeID);
+    });
   });
 });
 

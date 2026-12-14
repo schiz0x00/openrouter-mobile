@@ -12,6 +12,8 @@
  * or a read in flight while a later mutation lands.
  */
 
+import { keyInfoSchema } from '../../api/schemas';
+
 const SECRET_STORAGE_KEY = 'or.credential.v1';
 const PROFILE_STORAGE_KEY = 'or.credentialProfile.v1';
 
@@ -387,6 +389,74 @@ describe('stored profile validation', () => {
     expect(await vault.loadProfile()).toMatchObject({ label: 'abcd', tier: 'regular' });
   });
 
+  it('strips the full schema display-control set, matching keyInfoSchema exactly', async () => {
+    // Every zero-display spoofer range `schemas.ts` strips must also be
+    // stripped on the cold-restore path — this sanitiser is the only one
+    // standing between a crafted/legacy AsyncStorage profile and the
+    // optimistic connected identity rendered at launch. Tag characters
+    // (U+E0001, U+E0020-U+E007F) can even encode invisible ASCII.
+    const spoofers = [
+      '\u0000',
+      '\u009F',
+      '­',
+      '؜',
+      '᠎',
+      '​',
+      '‎',
+      '‮',
+      '⁠',
+      '⁤',
+      '⁦',
+      '⃐',
+      '⃿',
+      '﻿',
+      '\u{E0001}',
+      '\u{E0020}',
+      '\u{E0041}',
+      '\u{E007F}',
+    ];
+    for (const spoofer of spoofers) {
+      const label = `a${spoofer}b`;
+      const schemaParsed = keyInfoSchema.safeParse({ data: { label } });
+      expect(schemaParsed.success).toBe(true);
+      if (schemaParsed.success) expect(schemaParsed.data.data.label).toBe('ab');
+
+      const { vault, storage } = freshVault();
+      storage.__store.set(PROFILE_STORAGE_KEY, JSON.stringify({ label, tier: 'regular' }));
+      expect(await vault.loadProfile()).toMatchObject({ label: 'ab' });
+    }
+  });
+
+  it('bounded-scans an oversized invisibles-laden label instead of materialising it', async () => {
+    const { vault, storage } = freshVault();
+    storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: '​'.repeat(1000) + 'ab', tier: 'regular' })
+    );
+
+    expect(await vault.loadProfile()).toMatchObject({ label: 'ab' });
+  });
+
+  it('sanitises userId on restore and persist (strip, trim, blank to null)', async () => {
+    const restored = freshVault();
+    restored.storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: 'l', tier: 'regular', userId: '  u​s\u{E0041}er  ' })
+    );
+    expect(await restored.vault.loadProfile()).toMatchObject({ userId: 'user' });
+
+    const blank = freshVault();
+    blank.storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ label: 'l', tier: 'regular', userId: ' ⁠ ' })
+    );
+    expect(await blank.vault.loadProfile()).toMatchObject({ userId: null });
+
+    const persisted = freshVault();
+    await persisted.vault.persistProfile({ ...PROFILE_A, userId: ' ⁠x ' });
+    expect(JSON.parse(persisted.storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').userId).toBe('x');
+  });
+
   it('caps the stored label at 256 code points', async () => {
     const { vault, storage } = freshVault();
     storage.__store.set(
@@ -549,6 +619,54 @@ describe('post-wipe storage-write suppression', () => {
     // ...but the in-memory mirror still serves this session.
     expect(await vault.loadProfile()).toMatchObject({ label: 'renamed-after-wipe' });
   });
+
+  it('a successful save after suppression clears it and writes the profile', async () => {
+    // The reconnect-after-wipe path: saveCredential durably stores the
+    // credential, then clears the process-lifetime suppression BEFORE
+    // mirroring the profile — without the clear, writeProfileToStorage
+    // would no-op and this session could never persist again until
+    // relaunch.
+    const { vault, storage, suppressWrites } = freshVault();
+    suppressWrites();
+
+    await vault.saveCredential(KEY_A, PROFILE_A);
+
+    expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(true);
+    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe(
+      PROFILE_A.label
+    );
+    // Later writes are no longer gated either.
+    await vault.persistProfile({ ...PROFILE_A, label: 'after-reconnect' });
+    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe(
+      'after-reconnect'
+    );
+  });
+
+  it('a save superseded by a clear during its keychain write does not clear suppression', async () => {
+    // The generation guard: the save is claimed first, its keychain write
+    // is held, and a disconnect claims the next generation in the gap. When
+    // the held write lands, the save is no longer current — it must not
+    // undo the suppression, or the profile write below would resurrect
+    // `or.credentialProfile.v1` after the disconnect removed it.
+    const { vault, secure, storage, suppressWrites } = freshVault();
+    suppressWrites();
+    let releaseWrite!: () => void;
+    secure.setItemAsync.mockImplementationOnce(async (key: string, value: string) => {
+      await new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      secure.__store.set(key, value);
+    });
+
+    const saving = vault.saveCredential(KEY_A, PROFILE_A);
+    await settle();
+    const clearing = vault.clearCredential();
+    releaseWrite();
+    await Promise.all([saving, clearing]);
+
+    await vault.persistProfile({ ...PROFILE_A, label: 'should-not-persist' });
+    expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+  });
 });
 
 describe('credential supersession primitives re-exported from the vault', () => {
@@ -614,6 +732,44 @@ describe('a transient keychain read failure is not "no credential"', () => {
   it('still resolves null for a genuine absence', async () => {
     const { vault } = freshVault();
     await expect(vault.loadCredential()).resolves.toBeNull();
+  });
+
+  it('throws VaultReadUnavailable when mutations overtake every read attempt', async () => {
+    // Exhaustion is inconclusive, not absence: every native read was
+    // overtaken by a mutation claimed during it, so returning `null` would
+    // make verify()/hydrate() delete the stored profile and strand a valid
+    // credential on the disconnected screens until relaunch.
+    const { vault, secure } = freshVault();
+    secure.__store.set(SECRET_STORAGE_KEY, KEY_A);
+    const reads: Deferred<string | null>[] = [];
+    secure.getItemAsync.mockImplementation(() => {
+      const read = defer<string | null>();
+      reads.push(read);
+      return read.promise;
+    });
+
+    const loading = vault.loadCredential();
+    const assertion = expect(loading).rejects.toBeInstanceOf(vault.VaultReadUnavailable);
+    let settled = false;
+    void loading.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+    for (let attempt = 0; attempt < 3 && !settled; attempt++) {
+      while (reads.length <= attempt && !settled) await settle();
+      if (settled) break;
+      // Claim a generation while this attempt's read is out, and let that
+      // mutation apply before the read lands — the read is stale either way.
+      const persisting = vault.persistProfile(PROFILE_B);
+      reads[attempt]?.resolve(KEY_A);
+      await persisting;
+      await settle();
+    }
+    await assertion;
   });
 });
 
@@ -722,44 +878,234 @@ describe('a hung native vault operation is deadline-bounded', () => {
     }
   });
 
-  it('a hung save rejects, does not commit the mirror, and the queue advances', async () => {
+  it('a timed-out save rejects without committing the mirror, and the queue holds until the native write settles', async () => {
     jest.useFakeTimers();
     try {
       const { vault, secure } = freshVault();
-      secure.setItemAsync.mockImplementationOnce(() => never());
+      const write = defer<void>();
+      secure.setItemAsync.mockImplementationOnce(() =>
+        write.promise.then(() => {
+          secure.__store.set(SECRET_STORAGE_KEY, KEY_A);
+        })
+      );
 
       const saving = vault.saveCredential(KEY_A, PROFILE_A);
       const assertion = expect(saving).rejects.toThrow(/timed out/i);
       await jest.advanceTimersByTimeAsync(5_000);
       await assertion;
 
+      // While the abandoned write is still in flight, a read cannot be
+      // handed the unconfirmed mirror (nor a confident `null`): awaiting the
+      // queue is deadline-bounded and surfaces retryable-unavailable…
+      const loading = vault.loadCredential();
+      const loadingAssertion = expect(loading).rejects.toBeInstanceOf(vault.VaultReadUnavailable);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await loadingAssertion;
+
+      // …and a later mutation does not overtake the abandoned write: its
+      // slot has not even started its native op yet. Releasing the queue at
+      // the caller's 5s race is what let a timed-out save land *after* a
+      // wipe and resurrect the deleted credential.
+      const savingB = vault.saveCredential(KEY_B, PROFILE_B);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(secure.setItemAsync).toHaveBeenCalledTimes(1);
+
       jest.useRealTimers();
-      // The mirror was not committed on the unconfirmed write…
-      expect(await vault.loadCredential()).toBeNull();
-      // …and the serialised queue is not wedged behind the abandoned write.
-      await vault.saveCredential(KEY_B, PROFILE_B);
+      write.resolve();
+      await savingB;
       expect(await vault.loadCredential()).toBe(KEY_B);
     } finally {
       jest.useRealTimers();
     }
   });
 
-  it('a hung delete reports keychainCleared=false and the queue advances', async () => {
+  it('a wipe requested behind a timed-out save still deletes the credential that save lands', async () => {
+    jest.useFakeTimers();
+    try {
+      const { vault, secure } = freshVault();
+      const write = defer<void>();
+      secure.setItemAsync.mockImplementationOnce(() =>
+        write.promise.then(() => {
+          secure.__store.set(SECRET_STORAGE_KEY, KEY_A);
+        })
+      );
+
+      const saving = vault.saveCredential(KEY_A, PROFILE_A);
+      const assertion = expect(saving).rejects.toThrow(/timed out/i);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await assertion;
+
+      // The user was told the connect failed, then runs "delete all local
+      // data". The clear must wait for the abandoned write inside its own
+      // queue slot and only then delete — reporting `keychainCleared: true`
+      // before the write lands would resurrect the secret at next launch.
+      const clearing = vault.clearCredential();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(secure.deleteItemAsync).not.toHaveBeenCalled();
+
+      jest.useRealTimers();
+      write.resolve();
+      await expect(clearing).resolves.toBe(true);
+      expect(secure.__store.has(SECRET_STORAGE_KEY)).toBe(false);
+      expect(await vault.loadCredential()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a hung delete reports keychainCleared=false, and a later save applies only after the abandoned delete settles', async () => {
     const { vault, secure } = freshVault();
     await vault.saveCredential(KEY_A, PROFILE_A);
 
     jest.useFakeTimers();
     try {
-      secure.deleteItemAsync.mockImplementationOnce(() => never());
+      const deletion = defer<void>();
+      secure.deleteItemAsync.mockImplementationOnce(() =>
+        deletion.promise.then(() => {
+          secure.__store.delete(SECRET_STORAGE_KEY);
+        })
+      );
       const clearing = vault.clearCredential();
       await jest.advanceTimersByTimeAsync(5_000);
       await expect(clearing).resolves.toBe(false);
+
+      // The mirror is gone, but the queue must not let a later save complete
+      // in the gap the abandoned delete would then land in and silently
+      // empty the vault under the connected session.
+      const saving = vault.saveCredential(KEY_B, PROFILE_B);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(secure.setItemAsync).toHaveBeenCalledTimes(1);
+
+      jest.useRealTimers();
+      deletion.resolve();
+      await saving;
+      expect(secure.__store.get(SECRET_STORAGE_KEY)).toBe(KEY_B);
+      expect(await vault.loadCredential()).toBe(KEY_B);
     } finally {
       jest.useRealTimers();
     }
+  });
+});
 
-    // A later mutation is not queued behind the abandoned delete forever.
-    await vault.saveCredential(KEY_B, PROFILE_B);
-    expect(await vault.loadCredential()).toBe(KEY_B);
+describe('web cross-tab clear coordination', () => {
+  interface FakeTabGlobals {
+    BroadcastChannel: new (name: string) => FakeChannel;
+    restore(): void;
+    storageMap: Map<string, string>;
+    dispatchStorage(event: { key: string | null; newValue: string | null }): void;
+  }
+
+  class FakeChannel {
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+
+    constructor(
+      readonly name: string,
+      private readonly registry: FakeChannel[]
+    ) {
+      registry.push(this);
+    }
+
+    postMessage(message: unknown): void {
+      for (const peer of this.registry) {
+        if (peer !== this && peer.name === this.name) peer.onmessage?.({ data: message });
+      }
+    }
+  }
+
+  function installFakeTabGlobals(): FakeTabGlobals {
+    const registry: FakeChannel[] = [];
+    const storageMap = new Map<string, string>();
+    const storageHandlers: ((event: { key: string | null; newValue: string | null }) => void)[] =
+      [];
+    class TabBroadcastChannel extends FakeChannel {
+      constructor(name: string) {
+        super(name, registry);
+      }
+    }
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const previous = {
+      BroadcastChannel: globals.BroadcastChannel,
+      localStorage: globals.localStorage,
+      addEventListener: globals.addEventListener,
+    };
+    globals.BroadcastChannel = TabBroadcastChannel;
+    globals.localStorage = {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, value: string) => void storageMap.set(key, value),
+      removeItem: (key: string) => void storageMap.delete(key),
+    };
+    globals.addEventListener = (type: string, handler: (event: never) => void) => {
+      if (type === 'storage') storageHandlers.push(handler as never);
+    };
+    return {
+      BroadcastChannel: TabBroadcastChannel,
+      storageMap,
+      dispatchStorage: (event) => {
+        for (const handler of storageHandlers) handler(event);
+      },
+      restore: () => {
+        globals.BroadcastChannel = previous.BroadcastChannel;
+        globals.localStorage = previous.localStorage;
+        globals.addEventListener = previous.addEventListener;
+      },
+    };
+  }
+
+  it('another tab’s clear drops this tab’s mirror and notifies listeners', async () => {
+    const tabs = installFakeTabGlobals();
+    try {
+      const { vault } = freshVault('web');
+      await vault.saveCredential(KEY_A, PROFILE_A);
+      expect(await vault.loadCredential()).toBe(KEY_A);
+
+      const onClearedExternally = jest.fn();
+      vault.onCredentialClearedExternally(onClearedExternally);
+
+      // A sibling tab wipes: BroadcastChannel first…
+      const otherTab = new tabs.BroadcastChannel('or.credential.v1');
+      otherTab.postMessage({ type: 'cleared', nonce: 'tab-b-nonce', at: 1 });
+      expect(onClearedExternally).toHaveBeenCalledTimes(1);
+      expect(await vault.loadCredential()).toBeNull();
+
+      // …then, after a reconnect here, the localStorage tombstone path.
+      await vault.saveCredential(KEY_B, PROFILE_B);
+      expect(await vault.loadCredential()).toBe(KEY_B);
+      tabs.dispatchStorage({
+        key: 'or.credentialCleared.v1',
+        newValue: JSON.stringify({ type: 'cleared', nonce: 'tab-b-nonce-2', at: 2 }),
+      });
+      expect(onClearedExternally).toHaveBeenCalledTimes(2);
+      expect(await vault.loadCredential()).toBeNull();
+    } finally {
+      tabs.restore();
+    }
+  });
+
+  it('own clear broadcasts and tombstones; a later connect invalidates the tombstone', async () => {
+    const tabs = installFakeTabGlobals();
+    try {
+      const { vault } = freshVault('web');
+      const received: unknown[] = [];
+      const tabB = new tabs.BroadcastChannel('or.credential.v1');
+      tabB.onmessage = (event) => received.push(event.data);
+
+      await vault.saveCredential(KEY_A, PROFILE_A);
+      received.length = 0;
+
+      await vault.clearCredential();
+      expect(received).toContainEqual(
+        expect.objectContaining({ type: 'cleared', nonce: expect.any(String) })
+      );
+      const tombstone = JSON.parse(tabs.storageMap.get('or.credentialCleared.v1') ?? '{}');
+      expect(tombstone.type).toBe('cleared');
+
+      // A subsequent connect must not be instantly re-wiped by the stale
+      // tombstone this tab (or a fresh tab) still carries.
+      await vault.saveCredential(KEY_B, PROFILE_B);
+      expect(tabs.storageMap.has('or.credentialCleared.v1')).toBe(false);
+      expect(await vault.loadCredential()).toBe(KEY_B);
+    } finally {
+      tabs.restore();
+    }
   });
 });

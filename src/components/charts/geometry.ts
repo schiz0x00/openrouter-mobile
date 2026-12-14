@@ -67,8 +67,21 @@ export function niceTicks(min: number, max: number, targetCount = 4): number[] {
   let v = first;
   let guard = 0;
   while (v <= max + step * 1e-9 && guard++ < 10000) {
-    // Re-round to kill floating point dust like 0.30000000000000004.
-    ticks.push(Number(v.toPrecision(12)));
+    // Re-round to kill floating point dust like 0.30000000000000004. But when
+    // the accumulated value lands within tolerance of an endpoint, emit the
+    // endpoint itself: on an all-negative axis the zero endpoint is reached
+    // by repeated addition (-0.4 + 0.1 + …) and the residue (-2.77e-17) is
+    // *smaller than the dust*, so `toPrecision(12)` faithfully preserves the
+    // error as an exponential tick label instead of `$0`. `-0` normalises to
+    // `0` so the exact-zero tick filter downstream sees it.
+    let tick = Number(v.toPrecision(12));
+    if (Math.abs(v - min) <= step * 1e-9) {
+      tick = min === 0 ? 0 : min;
+    } else if (Math.abs(v - max) <= step * 1e-9) {
+      tick = max === 0 ? 0 : max;
+    }
+    if (tick === 0) tick = 0;
+    ticks.push(tick);
     const next = v + step;
     if (next === v) break;
     v = next;

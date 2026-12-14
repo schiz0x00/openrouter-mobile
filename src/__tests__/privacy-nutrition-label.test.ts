@@ -21,7 +21,7 @@
  *   - lab/provider logos really do include public https icon URLs from
  *     OpenRouter's provider list fetched through the same `image-proxy`
  *     as favicons (`src/lib/catalog/vendorLogos.ts`), with literal-IP,
- *     localhost and private-network targets rejected before fetching —
+ *     localhost and metadata-host targets rejected before fetching —
  *     in all three places the label describes the proxy, not just one.
  *
  * This test runs in Jest's Node environment, where `fs`, `__dirname` and
@@ -89,7 +89,9 @@ describe('privacy nutrition label — storage table', () => {
     // And `false` really means removal, not a stored 'visible' literal:
     // saveAppVisibility(false) removes the persisted key.
     const preferences = read('../lib/storage/preferences.ts');
-    expect(preferences).toContain('else await AsyncStorage.removeItem(APP_VISIBILITY_KEY);');
+    expect(preferences).toContain(
+      'invokeNative(() => AsyncStorage.removeItem(APP_VISIBILITY_KEY))'
+    );
   });
 });
 
@@ -112,7 +114,7 @@ describe('privacy nutrition label — image-proxy disclosures', () => {
         .length - 1;
     expect(widened).toBe(3);
     const rejected =
-      normalized.split('literal-IP, localhost and private-network targets are rejected').length - 1;
+      normalized.split('literal-IP, localhost and metadata-host targets are rejected').length - 1;
     expect(rejected).toBe(3);
   });
 

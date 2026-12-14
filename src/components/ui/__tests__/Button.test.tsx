@@ -7,6 +7,10 @@
  *   - `selected` is announced in accessibilityState; `filledDanger` is a
  *     solid danger fill for destructive sheet confirms.
  *   - Pressed reads scale press.scale (0.97); hover reads the pressed wash.
+ *   - One stable host tree in every state: disabled/loading/Reduce-Motion
+ *     flips never remount the Pressable, so keyboard/AT focus survives.
+ *   - Secondary rests on `surfacePressed`, so its press/hover wash steps
+ *     to `track` instead of painting the resting fill over itself.
  */
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
@@ -32,6 +36,38 @@ function flatten(
   const resolved =
     typeof style === 'function' ? (style as (s: Record<string, unknown>) => unknown)(state) : style;
   return (StyleSheet.flatten(resolved as never) ?? {}) as Record<string, unknown>;
+}
+
+/**
+ * Flatten the composite `Pressable`'s style callback for `host` at a given
+ * press/hover state (the `Display.test.tsx` pattern): RNTL's tree is
+ * host-only and the host's style arrives pre-resolved at idle, so walk the
+ * fiber chain to the nearest `Pressable` fiber carrying the function style
+ * and invoke it directly. `hovered`/`focused` are web-runtime supplies —
+ * invoking the callback with them is the contract under test on native.
+ */
+function flatPressableStyle(
+  host: unknown,
+  state: { pressed: boolean; hovered?: boolean; focused?: boolean }
+): Record<string, unknown> {
+  type Fiber = {
+    type?: unknown;
+    memoizedProps?: Record<string, unknown>;
+    return?: Fiber | null;
+  };
+  let fiber = (host as { unstable_fiber?: Fiber }).unstable_fiber;
+  while (fiber) {
+    if (
+      typeof fiber.type === 'function' &&
+      (fiber.type as { name?: string }).name === 'Pressable' &&
+      typeof fiber.memoizedProps?.style === 'function'
+    ) {
+      const styleFn = fiber.memoizedProps.style as (s: typeof state) => unknown;
+      return (StyleSheet.flatten(styleFn(state) as never) ?? {}) as Record<string, unknown>;
+    }
+    fiber = fiber.return ?? undefined;
+  }
+  throw new Error('no Pressable style callback found above host');
 }
 
 /**
@@ -71,6 +107,8 @@ const eitherAccent = [themes.light.colors.accent, themes.dark.colors.accent];
 const eitherSurface = [themes.light.colors.surface, themes.dark.colors.surface];
 const eitherText = [themes.light.colors.text, themes.dark.colors.text];
 const eitherTertiary = [themes.light.colors.textTertiary, themes.dark.colors.textTertiary];
+const eitherTrack = [themes.light.colors.track, themes.dark.colors.track];
+const eitherAccentSubtle = [themes.light.colors.accentSubtle, themes.dark.colors.accentSubtle];
 
 /** Every `tintColor` in the rendered tree (the leading glyph's `SymbolView`). */
 function collectTints(root: unknown): unknown[] {
@@ -238,11 +276,11 @@ describe('Button states', () => {
   });
 });
 
-describe('Button animated/plain branch', () => {
+describe('Button stable host tree (focus preservation)', () => {
   const wrapperStyle = () =>
     flatten(screen.getByTestId('btn').parent as unknown as { props: { style?: unknown } });
 
-  it('allocates the press-scale shared value only for an enabled button', async () => {
+  it('allocates the press-scale shared value for an enabled button', async () => {
     const hooks = countReanimatedHooks();
     try {
       await renderInTheme(<Button label="Go" testID="btn" onPress={jest.fn()} />);
@@ -256,35 +294,93 @@ describe('Button animated/plain branch', () => {
     }
   });
 
-  it('retains no shared value, subscription or animated wrapper while disabled', async () => {
+  it('keeps the animated wrapper at scale 1 while disabled, never moving it', async () => {
     const hooks = countReanimatedHooks();
     try {
-      await renderInTheme(<Button label="Save" disabled testID="btn" onPress={jest.fn()} />);
-      expect(hooks.sharedSpy).not.toHaveBeenCalled();
-      expect(hooks.animatedStyleSpy).not.toHaveBeenCalled();
-      // The plain wrapper carries layout only — no animated transform.
-      expect(wrapperStyle().transform).toBeUndefined();
+      const ref = React.createRef<View>();
+      await renderInTheme(
+        <Button ref={ref} label="Save" disabled testID="btn" onPress={jest.fn()} />
+      );
+      // One shared value per mounted Button, retained for host identity —
+      // but gated off: the wrapper sits at rest scale and never animates.
+      expect(hooks.sharedSpy).toHaveBeenCalled();
+      expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
       expect(screen.getByText('Save')).toBeTruthy();
+      expect(ref.current).not.toBeNull();
     } finally {
       hooks.restore();
     }
   });
 
-  it('takes the plain branch while loading (loading counts as disabled)', async () => {
+  it('keeps the same wrapper at scale 1 and the label while loading', async () => {
     const hooks = countReanimatedHooks();
     try {
       await renderInTheme(<Button label="Re-verify key" loading testID="btn" />);
-      expect(hooks.sharedSpy).not.toHaveBeenCalled();
-      expect(hooks.animatedStyleSpy).not.toHaveBeenCalled();
-      expect(wrapperStyle().transform).toBeUndefined();
-      // …and the retained label survives the branch crossing.
+      expect(hooks.sharedSpy).toHaveBeenCalled();
+      expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
+      // …and the retained label survives the loading flip.
       expect(screen.getByText('Re-verify key')).toBeTruthy();
+      expect(screen.getByTestId('btn').props.accessibilityState).toEqual(
+        expect.objectContaining({ busy: true, disabled: true })
+      );
     } finally {
       hooks.restore();
     }
   });
 
-  it('drops the animated branch under Reduce Motion and restores it after', async () => {
+  it('preserves Pressable host identity across loading/disabled flips (focus survives)', async () => {
+    // The forwarded ref lands on the host Pressable: if any flip remounted
+    // it (the old Animated.View <-> View branch swap), `ref.current` would
+    // be a new host object — and on web/native the focused DOM/a11y node
+    // would have been destroyed with the old one. Identity here is the
+    // test-double proxy for "the focused node was never unmounted".
+    const ref = React.createRef<View>();
+    const onPress = jest.fn();
+    const { rerender } = await renderInTheme(
+      <Button ref={ref} label="Try again" testID="btn" onPress={onPress} />
+    );
+    // Let the provider's async Reduce Motion read settle (enabled) — this
+    // startup flip alone used to remount every button under the branch.
+    for (let i = 0; i < 5; i++) await act(async () => {});
+    const before = ref.current;
+    expect(before).not.toBeNull();
+    expect((before as unknown as { props: Record<string, unknown> }).props.testID).toBe('btn');
+
+    // Press -> parent sets loading (every ErrorState retry / Save path).
+    await rerender(
+      <ThemeProvider>
+        <Button ref={ref} label="Try again" loading testID="btn" onPress={onPress} />
+      </ThemeProvider>
+    );
+    expect(ref.current).toBe(before);
+    expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
+
+    // Failure flips busy back off — the second old remount.
+    await rerender(
+      <ThemeProvider>
+        <Button ref={ref} label="Try again" testID="btn" onPress={onPress} />
+      </ThemeProvider>
+    );
+    expect(ref.current).toBe(before);
+
+    // A caller-side disabled flip (e.g. a form becoming invalid) too.
+    await rerender(
+      <ThemeProvider>
+        <Button ref={ref} label="Try again" disabled testID="btn" onPress={onPress} />
+      </ThemeProvider>
+    );
+    expect(ref.current).toBe(before);
+    expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
+
+    await rerender(
+      <ThemeProvider>
+        <Button ref={ref} label="Try again" testID="btn" onPress={onPress} />
+      </ThemeProvider>
+    );
+    expect(ref.current).toBe(before);
+  });
+
+  it('keeps the same Pressable at scale 1 under Reduce Motion and restores animation after', async () => {
     // Capture the provider's `reduceMotionChanged` listener (the
     // ThemeGate-suite pattern) so the OS flip can be driven directly.
     const originalAddEventListener = AccessibilityInfo.addEventListener;
@@ -296,32 +392,60 @@ describe('Button animated/plain branch', () => {
       if (type === 'reduceMotionChanged') handlers.push(handler);
       return { remove: jest.fn() };
     }) as never);
-    const hooks = countReanimatedHooks();
     try {
-      await renderInTheme(<Button label="Go" testID="btn" onPress={jest.fn()} />);
+      const ref = React.createRef<View>();
+      await renderInTheme(<Button ref={ref} label="Go" testID="btn" onPress={jest.fn()} />);
       for (let i = 0; i < 5; i++) await act(async () => {});
       expect(handlers.length).toBeGreaterThan(0);
       expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
+      const before = ref.current;
+      expect(before).not.toBeNull();
 
-      hooks.sharedSpy.mockClear();
-      hooks.animatedStyleSpy.mockClear();
       await act(async () => {
         for (const handler of handlers) handler(true);
       });
-      // Plain branch: no retained shared value, no animated wrapper.
-      expect(hooks.sharedSpy).not.toHaveBeenCalled();
-      expect(hooks.animatedStyleSpy).not.toHaveBeenCalled();
-      expect(wrapperStyle().transform).toBeUndefined();
+      // Reduce Motion on: same host node (no branch swap), resting scale.
+      expect(ref.current).toBe(before);
+      expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
+      expect(screen.getByText('Go')).toBeTruthy();
 
       await act(async () => {
         for (const handler of handlers) handler(false);
       });
-      expect(hooks.sharedSpy).toHaveBeenCalled();
+      // Motion restored: still the same node, press animation available.
+      expect(ref.current).toBe(before);
       expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
     } finally {
-      hooks.restore();
       AccessibilityInfo.addEventListener = originalAddEventListener;
     }
+  });
+
+  it('settles the press scale back to 1 when loading flips on mid-press', async () => {
+    const ref = React.createRef<View>();
+    const onPress = jest.fn();
+    const { rerender } = await renderInTheme(
+      <Button ref={ref} label="Save changes" testID="btn" onPress={onPress} />
+    );
+    for (let i = 0; i < 5; i++) await act(async () => {});
+    const before = ref.current;
+    // Drive the press in (scale down), then the parent flips loading on.
+    await fireEvent(screen.getByTestId('btn'), 'pressIn');
+    await rerender(
+      <ThemeProvider>
+        <Button ref={ref} label="Save changes" loading testID="btn" onPress={onPress} />
+      </ThemeProvider>
+    );
+    expect(ref.current).toBe(before);
+    // The settle effect ran after that commit; the mock animated style is a
+    // render-time snapshot, so re-render once to observe the settled value
+    // (the real runtime updates the wrapper on the UI thread).
+    await rerender(
+      <ThemeProvider>
+        <Button ref={ref} label="Save changes" loading testID="btn" onPress={onPress} />
+      </ThemeProvider>
+    );
+    expect(ref.current).toBe(before);
+    expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
   });
 });
 
@@ -395,18 +519,107 @@ describe('Button press feedback', () => {
   });
 });
 
+describe('Button secondary pressed fill', () => {
+  it('steps one token beyond its resting fill in both themes (track premise)', () => {
+    // The fix rests on `track` differing from `surfacePressed` in each
+    // theme; pin the tokens themselves so a future palette edit that
+    // merges them fails here instead of silently reviving the no-wash bug.
+    for (const theme of [themes.light, themes.dark]) {
+      expect(theme.colors.track).not.toBe(theme.colors.surfacePressed);
+    }
+  });
+
+  it('press and hover wash differ from the resting fill', async () => {
+    await renderInTheme(
+      <Button label="Cancel" variant="secondary" testID="btn" onPress={jest.fn()} />
+    );
+    const host = screen.getByTestId('btn');
+    const resting = flatPressableStyle(host, { pressed: false }).backgroundColor;
+    const pressed = flatPressableStyle(host, { pressed: true }).backgroundColor;
+    const hovered = flatPressableStyle(host, { pressed: false, hovered: true }).backgroundColor;
+    expect(eitherPressed).toContain(resting);
+    expect(eitherTrack).toContain(pressed);
+    expect(pressed).not.toBe(resting);
+    expect(hovered).toBe(pressed);
+  });
+
+  it('keeps the wash under Reduce Motion (the only feedback that cohort gets)', async () => {
+    const originalAddEventListener = AccessibilityInfo.addEventListener;
+    const handlers: ((enabled: boolean) => void)[] = [];
+    jest.spyOn(AccessibilityInfo, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: (enabled: boolean) => void
+    ) => {
+      if (type === 'reduceMotionChanged') handlers.push(handler);
+      return { remove: jest.fn() };
+    }) as never);
+    try {
+      const ref = React.createRef<View>();
+      await renderInTheme(
+        <Button ref={ref} label="Cancel" variant="secondary" testID="btn" onPress={jest.fn()} />
+      );
+      for (let i = 0; i < 5; i++) await act(async () => {});
+      const before = ref.current;
+      await act(async () => {
+        for (const handler of handlers) handler(true);
+      });
+      // Same node, and the fill wash (which needs no motion) still applies.
+      expect(ref.current).toBe(before);
+      const host = screen.getByTestId('btn');
+      const resting = flatPressableStyle(host, { pressed: false }).backgroundColor;
+      const pressed = flatPressableStyle(host, { pressed: true }).backgroundColor;
+      expect(eitherTrack).toContain(pressed);
+      expect(pressed).not.toBe(resting);
+    } finally {
+      AccessibilityInfo.addEventListener = originalAddEventListener;
+    }
+  });
+
+  it('selected secondary keeps the surfacePressed wash (accent ink would fail on track)', async () => {
+    await renderInTheme(
+      <Button label="No limit" variant="secondary" selected testID="btn" onPress={jest.fn()} />
+    );
+    const host = screen.getByTestId('btn');
+    const resting = flatPressableStyle(host, { pressed: false }).backgroundColor;
+    const pressed = flatPressableStyle(host, { pressed: true }).backgroundColor;
+    expect(eitherAccentSubtle).toContain(resting);
+    expect(eitherPressed).toContain(pressed);
+    expect(eitherTrack).not.toContain(pressed);
+    expect(pressed).not.toBe(resting);
+  });
+
+  it('ghost keeps the surfacePressed wash on its transparent rest', async () => {
+    await renderInTheme(<Button label="More" variant="ghost" testID="btn" onPress={jest.fn()} />);
+    const host = screen.getByTestId('btn');
+    expect(flatPressableStyle(host, { pressed: false }).backgroundColor).toBe('transparent');
+    expect(eitherPressed).toContain(flatPressableStyle(host, { pressed: true }).backgroundColor);
+  });
+
+  it('disabled secondary gets no wash (pressed reads as resting)', async () => {
+    await renderInTheme(
+      <Button label="Cancel" variant="secondary" disabled testID="btn" onPress={jest.fn()} />
+    );
+    const host = screen.getByTestId('btn');
+    const resting = flatPressableStyle(host, { pressed: false }).backgroundColor;
+    expect(flatPressableStyle(host, { pressed: true }).backgroundColor).toBe(resting);
+    expect(flatPressableStyle(host, { pressed: false, hovered: true }).backgroundColor).toBe(
+      resting
+    );
+  });
+});
+
 describe('Button / IconButton forwarded ref', () => {
-  it('forwards the Button ref to the host Pressable (animated branch)', async () => {
+  it('forwards the Button ref to the host Pressable (enabled)', async () => {
     const ref = React.createRef<View>();
     await renderInTheme(<Button ref={ref} label="Create key" testID="btn" onPress={jest.fn()} />);
-    // Let the provider's async Reduce Motion read settle (enabled branch).
+    // Let the provider's async Reduce Motion read settle (enabled).
     for (let i = 0; i < 5; i++) await act(async () => {});
     expect(ref.current).not.toBeNull();
     const host = ref.current as unknown as { props: Record<string, unknown> };
     expect(host.props.testID).toBe('btn');
   });
 
-  it('forwards the Button ref on the plain (disabled) branch too', async () => {
+  it('forwards the Button ref while disabled too', async () => {
     const ref = React.createRef<View>();
     await renderInTheme(
       <Button ref={ref} label="Save" disabled testID="btn" onPress={jest.fn()} />

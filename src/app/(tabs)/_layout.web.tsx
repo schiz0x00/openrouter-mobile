@@ -35,11 +35,17 @@
 
 import { usePathname } from 'expo-router';
 import { TabList, TabSlot, TabTrigger, Tabs } from 'expo-router/ui';
-import { forwardRef, useEffect, type ForwardRefExoticComponent, type RefAttributes } from 'react';
 import {
+  forwardRef,
+  useEffect,
+  useSyncExternalStore,
+  type ForwardRefExoticComponent,
+  type RefAttributes,
+} from 'react';
+import {
+  Dimensions,
   Pressable,
   StyleSheet,
-  useWindowDimensions,
   type GestureResponderEvent,
   type PressableProps,
   type PressableStateCallbackType,
@@ -100,11 +106,11 @@ interface TabPillProps extends ViewProps {
   onPress?: (event: GestureResponderEvent) => void;
   label: string;
   /**
-   * Below-480px tight padding, decided once by the layout (the single
-   * `useWindowDimensions` subscription owned there) and passed down, so
-   * five pills do not each subscribe to window resizes — mobile browsers
-   * fire resize continuously while scrolling, which re-rendered every
-   * pill on every scroll tick.
+   * Below-480px tight padding, decided once by the layout (its one
+   * primitive-boolean `useSyncExternalStore` subscription, below) and
+   * passed down, so five pills do not each subscribe to window resizes —
+   * mobile browsers fire resize continuously while scrolling, which
+   * re-rendered every pill on every scroll tick.
    */
   dense?: boolean;
 }
@@ -172,14 +178,71 @@ const TabPill = forwardRef<View, TabPillProps>(function TabPill(
   );
 });
 
+/**
+ * The dense-padding bit as a primitive-boolean external store (the
+ * `useDisplayFontScale` pattern): one refcounted module-level `Dimensions`
+ * `change` listener feeds whatever subscribes, and the snapshot is the
+ * boolean itself, so React bails via `Object.is` whenever a resize does
+ * not cross the 480px boundary. `useWindowDimensions` handed back a fresh
+ * `{width, height, scale, fontScale}` object on *every* change, so the
+ * continuous resize ticks a mobile browser fires while scrolling
+ * re-rendered the whole bar (and every pill) per tick even though the
+ * padding decision had not moved. The snapshot computes from
+ * `Dimensions.get('window')` directly rather than caching the width; the
+ * cached boolean exists only so the shared listener notifies subscribers
+ * when the boundary is actually crossed.
+ */
+const DENSE_BREAKPOINT_PX = 480;
+
+const denseWindowListeners = new Set<() => void>();
+let lastNotifiedDense: boolean | null = null;
+let denseWindowSubscription: { remove: () => void } | null = null;
+
+function subscribeDenseWindow(onChange: () => void): () => void {
+  denseWindowListeners.add(onChange);
+  if (denseWindowListeners.size === 1) {
+    // Re-sync on (re)subscribe: the width may have crossed the boundary
+    // while no consumer was mounted, and the cached boolean is what the
+    // next change is compared against.
+    lastNotifiedDense = getDenseWindowSnapshot();
+    denseWindowSubscription = Dimensions.addEventListener('change', () => {
+      const next = getDenseWindowSnapshot();
+      if (lastNotifiedDense === next) return;
+      lastNotifiedDense = next;
+      for (const listener of [...denseWindowListeners]) listener();
+    });
+  }
+  return () => {
+    denseWindowListeners.delete(onChange);
+    if (denseWindowListeners.size === 0) {
+      denseWindowSubscription?.remove();
+      denseWindowSubscription = null;
+      lastNotifiedDense = null;
+    }
+  };
+}
+
+function getDenseWindowSnapshot(): boolean {
+  return Dimensions.get('window').width < DENSE_BREAKPOINT_PX;
+}
+
+function getServerDenseWindowSnapshot(): boolean {
+  return false;
+}
+
 export default function WebTabsLayout() {
   const theme = useTheme();
   const pathname = usePathname();
   const insets = useSafeAreaInsets();
   // The one window-dimensions subscription for the whole bar: its only use
-  // is the pills' dense-padding bit, passed down as `dense` below.
-  const { width } = useWindowDimensions();
-  const dense = width < 480;
+  // is the pills' dense-padding bit, passed down as `dense` below. The
+  // primitive boolean snapshot means a resize that stays on the same side
+  // of 480px never re-renders the bar.
+  const dense = useSyncExternalStore(
+    subscribeDenseWindow,
+    getDenseWindowSnapshot,
+    getServerDenseWindowSnapshot
+  );
 
   /**
    * The pill scrolls horizontally on narrow screens, and the active tab is

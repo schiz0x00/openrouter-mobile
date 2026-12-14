@@ -50,7 +50,7 @@
  */
 
 import { useQueryClient } from '@tanstack/react-query';
-import { Stack, useIsFocused, useRouter } from 'expo-router';
+import { Stack, useFocusEffect, useRouter } from 'expo-router';
 import React, {
   memo,
   useCallback,
@@ -97,9 +97,12 @@ import type { OrganizationMember } from '../lib/api/schemas';
 import { formatInteger } from '../lib/format/numbers';
 import { formatLastUpdated } from '../lib/format/dates';
 import { settleOrPaused, useOrganizationMembers } from '../hooks/queries';
-import { queryKeys } from '../hooks/queryKeys';
 import { fetchOrganizationMembers } from '../lib/api/openrouter';
-import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
+import {
+  currentWipeGeneration,
+  isWipeGenerationCurrent,
+  subscribeWipeGeneration,
+} from '../lib/storage/clearAll';
 import { useIsOnline } from '../hooks/useTabWarm';
 import {
   useCan,
@@ -123,6 +126,46 @@ const NO_ROLE = 'Role not reported';
 
 /** Pause after the last keystroke before the result count is announced. */
 const ANNOUNCE_DEBOUNCE_MS = 500;
+
+/**
+ * Credential guard for the direct load-more read, mirroring
+ * `credentialWriteGuard` in `hooks/queries` (which is not exported): the
+ * request's retry loop pins the credential before its first attempt and
+ * replays it across backoff sleeps, so the settle-time epoch/wipe checks
+ * alone cannot stop a retry from presenting a wiped or swapped credential
+ * after the wipe reported complete. Binding the fetch to this signal —
+ * aborted the moment the epoch changes, the wipe generation bumps, or the
+ * store leaves `connected` — makes the sleep and the next attempt stop
+ * instead. Disposed when the page settles, like `withCredentialGuard`.
+ */
+function membersReadGuard(): { signal: AbortSignal; dispose: () => void } {
+  const capturedEpoch = useCredentialStore.getState().epoch;
+  const capturedWipe = currentWipeGeneration();
+  const controller = new AbortController();
+  const check = () => {
+    if (controller.signal.aborted) return;
+    if (
+      useCredentialStore.getState().epoch !== capturedEpoch ||
+      !isWipeGenerationCurrent(capturedWipe) ||
+      useCredentialStore.getState().status !== 'connected'
+    ) {
+      controller.abort();
+    }
+  };
+  check();
+  const unsubscribeEpoch = useCredentialStore.subscribe(check);
+  const unsubscribeWipe = subscribeWipeGeneration(check);
+  let disposed = false;
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      unsubscribeEpoch();
+      unsubscribeWipe();
+    },
+  };
+}
 
 /** Stable navigation options: one object identity for every render. */
 const MEMBERS_SCREEN_OPTIONS = { title: 'Members' } as const;
@@ -490,22 +533,28 @@ function MembersScreenInner() {
   // style value, so the slot scales the caption token the same way.
   const { fontScale } = useWindowDimensions();
   const fontScaleSafe = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
-  const matchCountSlotHeight = theme.type.caption.lineHeight * fontScaleSafe;
+  // Two scaled lines, not one: the longest match line wraps to a second
+  // line at fontScale ≳1.3 on a narrow phone, and a one-line slot (a
+  // `minHeight`) grows a full line the moment the settled search lands —
+  // shoving the roster while the user is still typing in the pinned field.
+  // The cost is one blank pinned line while no search is applied, the
+  // `PreviousWindowNote` precedent.
+  const matchCountSlotHeight = theme.type.caption.lineHeight * fontScaleSafe * 2;
   const router = useRouter();
-  const isFocused = useIsFocused();
   // Single-entry Connect: the first press arms the ref, further presses are
   // dropped until the screen regains focus (the user came back from /connect,
   // so a press now is a fresh intent). Resetting on the focus *transition*
   // rather than a fixed timestamp means a legitimately fast round-trip —
   // push, back, press again — is never blocked (the ManagementGate pattern).
+  // `useFocusEffect`, not a stateful `useIsFocused` subscription: this ref
+  // reset is the only focus consumer, and a stateful subscription re-rendered
+  // the whole screen on every blur/focus flip during push/pop transitions.
   const connectPushedRef = useRef(false);
-  const wasFocusedRef = useRef(isFocused);
-  useEffect(() => {
-    if (isFocused && !wasFocusedRef.current) {
+  useFocusEffect(
+    useCallback(() => {
       connectPushedRef.current = false;
-    }
-    wasFocusedRef.current = isFocused;
-  }, [isFocused]);
+    }, [])
+  );
   const handleConnectKey = useCallback(() => {
     if (connectPushedRef.current) return;
     connectPushedRef.current = true;
@@ -554,6 +603,12 @@ function MembersScreenInner() {
     prevAnchorRef.current = anchoredPage;
     loadMoreGenRef.current += 1;
     loadingMoreRef.current = false;
+    // The in-flight fetch's `finally` skips its clear on this generation
+    // mismatch, and the render-phase reset below only fires once extras or
+    // a cursor exist — during a *first* load-more neither does, so without
+    // this the spinner stayed latched forever behind a disabled button
+    // (the workspaces precedent).
+    setLoadingMore(false);
   }, [anchoredPage]);
   if (anchoredPage !== query.data) {
     setAnchoredPage(query.data);
@@ -678,7 +733,9 @@ function MembersScreenInner() {
       ? `of ${formatInteger(totalCount)} total`
       : totalUnproven
         ? `${formatInteger(members.length)} loaded`
-        : 'In the response OpenRouter returned';
+        : totalCount !== null && totalCount >= members.length
+          ? `of ${formatInteger(totalCount)} total`
+          : 'All loaded';
   const roleStatValue = formatInteger(statsRolesReported);
   const roleStatDetail = filtering
     ? statsSource.length === 0
@@ -722,30 +779,15 @@ function MembersScreenInner() {
     loadMoreGenRef.current += 1;
     loadingMoreRef.current = false;
     setLoadingMore(false);
-    // Snapshot the loaded pages (#15, the BYOK/guardrails/workspaces
-    // pattern): a failed or paused-offline refetch keeps page 1 in the
-    // query, so the extras must come back unless page 1 genuinely
-    // advanced past refresh start (a paused settle is not a success) or
-    // the credential epoch / wipe generation changed underneath us.
-    // Bumping the generation also invalidates any in-flight Load-more
-    // page (#17).
-    const epochAtStart = useCredentialStore.getState().epoch;
-    const wipeAtStart = currentWipeGeneration();
-    const updatedAtAtStart = query.dataUpdatedAt;
-    const snapshot = {
-      extras: extraMembers,
-      fetchedTotal,
-      fetchedOffset,
-      exhausted: loadMoreExhausted,
-      error: loadMoreError,
-      stalled: loadMoreStalled,
-    };
-    setExtraMembers([]);
-    setFetchedTotal(null);
-    setFetchedOffset(null);
-    setLoadMoreExhausted(false);
-    setLoadMoreError(null);
-    setLoadMoreStalled(false);
+    // Loaded pages 2+ stay on screen for the whole refresh: clearing them at
+    // the start blanked the tail (counts dropped, scroll collapsed, an empty
+    // page 1 flashed the full empty state and unmounted the pinned search)
+    // for as long as a slow refetch merely took. No restore is needed
+    // either — if the refetch fails or pauses offline, page 1 in the query
+    // never advanced, so the extras are still anchored to it; if it
+    // genuinely lands a new page 1, the anchoredPage identity reset above
+    // discards them exactly then. Bumping the generation also invalidates
+    // any in-flight Load-more page.
     setRefreshing(true);
     try {
       // `settleOrPaused` keeps the latch from hanging forever on a
@@ -754,34 +796,8 @@ function MembersScreenInner() {
       await settleOrPaused(queryClient, [refetchQuery()]);
     } finally {
       setRefreshing(false);
-      const advancedAt =
-        queryClient.getQueryState(queryKeys.organizationMembers(tier, epochAtStart))
-          ?.dataUpdatedAt ?? updatedAtAtStart;
-      const superseded =
-        useCredentialStore.getState().epoch !== epochAtStart ||
-        !isWipeGenerationCurrent(wipeAtStart) ||
-        advancedAt > updatedAtAtStart;
-      if (!superseded) {
-        setExtraMembers(snapshot.extras);
-        setFetchedTotal(snapshot.fetchedTotal);
-        setFetchedOffset(snapshot.fetchedOffset);
-        setLoadMoreExhausted(snapshot.exhausted);
-        setLoadMoreError(snapshot.error);
-        setLoadMoreStalled(snapshot.stalled);
-      }
     }
-  }, [
-    queryClient,
-    refetchQuery,
-    tier,
-    query.dataUpdatedAt,
-    extraMembers,
-    fetchedTotal,
-    fetchedOffset,
-    loadMoreExhausted,
-    loadMoreError,
-    loadMoreStalled,
-  ]);
+  }, [queryClient, refetchQuery]);
 
   const loadMoreMembers = useCallback(async () => {
     if (loadingMoreRef.current) return;
@@ -794,11 +810,17 @@ function MembersScreenInner() {
     // writing rows back into the just-cleared screen state.
     const wipeGenerationAtCall = currentWipeGeneration();
     const generation = loadMoreGenRef.current;
+    // Bind the fetch to a credential guard signal: the client's retry loop
+    // pins the credential and replays it across backoff sleeps, so without a
+    // signal a wipe/disconnect mid-backoff still fired the next attempt
+    // presenting the wiped credential (the mutations' `withCredentialGuard`
+    // precedent in `hooks/queries`).
+    const guard = membersReadGuard();
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
       const offset = fetchedOffset ?? query.data?.length ?? members.length;
-      const page = await fetchOrganizationMembers({ offset, limit: 100 });
+      const page = await fetchOrganizationMembers({ offset, limit: 100 }, guard.signal);
       // A pull-refresh (or epoch swap) during this fetch owns the list now:
       // appending its mixed-generation page would resurrect deleted rows and
       // skip inserted ones. Only the epoch was checked before.
@@ -854,6 +876,7 @@ function MembersScreenInner() {
       }
     } catch (error) {
       if (
+        guard.signal.aborted ||
         useCredentialStore.getState().epoch !== epochAtCall ||
         generation !== loadMoreGenRef.current ||
         !isWipeGenerationCurrent(wipeGenerationAtCall)
@@ -868,6 +891,7 @@ function MembersScreenInner() {
       // screen presented as connected until some cached query happens to fail.
       if (loadError.kind === 'unauthorized') void useCredentialStore.getState().verify();
     } finally {
+      guard.dispose();
       if (generation === loadMoreGenRef.current) {
         loadingMoreRef.current = false;
         setLoadingMore(false);
@@ -926,6 +950,15 @@ function MembersScreenInner() {
   const showIntro = members.length > 0;
   const showHeaderStats = members.length > 0;
   const showSearch = members.length > 0;
+  // Retained-data refresh trouble over a non-empty roster: the read failed
+  // (or paused offline) while page 1 stays on screen. The FreshnessNote
+  // timestamp line alone offers no operable retry (its action only
+  // toggles the timestamp), and pull-to-refresh is a gesture a
+  // screen-reader user cannot perform — so the header carries the same
+  // PartialNotice the retained empty roster gets in `listEmpty` (the
+  // workspaces precedent).
+  const retainedRefreshFailed = Boolean(queryHasData && apiError && !isNotVisible);
+  const showRetainedRefreshNotice = retainedRefreshFailed || isPausedOfflineRefresh;
 
   const listHeader = useMemo(
     () => (
@@ -945,14 +978,16 @@ function MembersScreenInner() {
                   label={membersStatLabel}
                   value={membersStatValue}
                   detail={membersStatDetail}
-                  detailLines={4}
+                  detailLines={6}
+                  reserveLabelLines
                   style={styles.statCell}
                 />
                 <Stat
                   label="With a role"
                   value={roleStatValue}
                   detail={roleStatDetail}
-                  detailLines={4}
+                  detailLines={6}
+                  reserveLabelLines
                   style={styles.statCell}
                 />
               </View>
@@ -965,6 +1000,21 @@ function MembersScreenInner() {
                 />
               </View>
             </Surface>
+
+            {showRetainedRefreshNotice ? (
+              <PartialNotice
+                failedCount={1}
+                phrase={
+                  isPausedOfflineRefresh && !retainedRefreshFailed
+                    ? "You're offline — showing the last member list we loaded. It may be out of date."
+                    : "Couldn't refresh the member list"
+                }
+                onRetry={refreshMembers}
+                retryAccessibilityLabel="Retry member list"
+                busy={queryIsFetching}
+                paused={queryFetchStatus === 'paused'}
+              />
+            ) : null}
 
             {hasShortfall && !filtering && totalCount !== null ? (
               <Notice
@@ -1002,6 +1052,12 @@ function MembersScreenInner() {
       totalUnproven,
       members.length,
       shortfall,
+      showRetainedRefreshNotice,
+      retainedRefreshFailed,
+      isPausedOfflineRefresh,
+      refreshMembers,
+      queryIsFetching,
+      queryFetchStatus,
     ]
   );
 
@@ -1058,7 +1114,11 @@ function MembersScreenInner() {
               <Button
                 label="Check again"
                 variant="secondary"
-                loading={queryIsFetching || queryFetchStatus === 'paused'}
+                loading={queryIsFetching}
+                disabled={queryFetchStatus === 'paused'}
+                accessibilityHint={
+                  queryFetchStatus === 'paused' ? 'Unavailable while offline' : undefined
+                }
                 onPress={refreshMembers}
               />
             }
@@ -1107,32 +1167,40 @@ function MembersScreenInner() {
     }
     if (zeroMatch) {
       return (
-        <EmptyState
-          compact
-          title={`No members match “${deferredSearch.trim()}”`}
-          body={
-            hasShortfall
-              ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} members shown here. ${formatInteger(shortfall)} more ${shortfall === 1 ? 'is' : 'are'} not loaded yet — load more members to search the rest of the roster.`
-              : totalUnproven
-                ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} members loaded here. Load more members to search any beyond those loaded.`
-                : 'Search checks the name each member is listed under and their email address.'
-          }
-          action={
-            <View style={styles.emptyActions}>
-              {countsQualified && !loadMoreExhausted ? (
-                <Button
-                  label="Load more members"
-                  variant="secondary"
-                  loading={loadingMore}
-                  disabled={loadingMore}
-                  onPress={() => void loadMoreMembers()}
-                  accessibilityHint="Fetches the next page of members from OpenRouter"
-                />
-              ) : null}
-              <Button label="Clear search" variant="secondary" onPress={clearSearch} />
-            </View>
-          }
-        />
+        <View style={{ gap: theme.spacing.md }}>
+          {/* The Load-more failure surfaces beside the button that produced
+              it (the empty page above): in the footer it sat below the fold,
+              unannounced, while this button silently returned to idle. */}
+          {loadMoreError ? (
+            <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreMembers()} />
+          ) : null}
+          <EmptyState
+            compact
+            title={`No members match “${deferredSearch.trim()}”`}
+            body={
+              hasShortfall
+                ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} members shown here. ${formatInteger(shortfall)} more ${shortfall === 1 ? 'is' : 'are'} not loaded yet — load more members to search the rest of the roster.`
+                : totalUnproven
+                  ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} members loaded here. Load more members to search any beyond those loaded.`
+                  : 'Search checks the name each member is listed under and their email address.'
+            }
+            action={
+              <View style={styles.emptyActions}>
+                {countsQualified && !loadMoreExhausted ? (
+                  <Button
+                    label="Load more members"
+                    variant="secondary"
+                    loading={loadingMore}
+                    disabled={loadingMore}
+                    onPress={() => void loadMoreMembers()}
+                    accessibilityHint="Fetches the next page of members from OpenRouter"
+                  />
+                ) : null}
+                <Button label="Clear search" variant="secondary" onPress={clearSearch} />
+              </View>
+            }
+          />
+        </View>
       );
     }
     return null;
@@ -1173,7 +1241,10 @@ function MembersScreenInner() {
               latches exhausted and the terminal line below replaces it). */}
           {hasShortfall || totalCount === null ? (
             <View style={{ gap: theme.spacing.sm }}>
-              {loadMoreError ? (
+              {/* Under a zero-match search the error renders in the empty
+                  state beside its button (mirroring that button's
+                  suppression below), not down here below the fold. */}
+              {loadMoreError && !zeroMatch ? (
                 <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreMembers()} />
               ) : null}
               {loadMoreStalled ? (
@@ -1333,10 +1404,11 @@ function MembersScreenInner() {
             testID="members-search"
           />
           {/* Reserved slot (the `PreviousWindowNote` precedent): always
-              mounted at exactly the caption line height, empty and hidden
-              from assistive technology while no search is applied, so the
-              settled match line appearing a commit after the first
-              keystroke no longer shoves the roster down 26pt mid-typing. */}
+              mounted at the reserved two-line height (`matchCountSlotHeight`),
+              empty and hidden from assistive technology while no search is
+              applied, so the settled match line appearing a commit after the
+              first keystroke no longer shoves the roster down mid-typing —
+              even when it wraps to two lines at large Dynamic Type. */}
           <View
             testID="members-match-slot"
             style={{ minHeight: matchCountSlotHeight }}

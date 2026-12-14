@@ -28,6 +28,9 @@ import {
   useKeyInfo,
   useNowBucket,
   useOverviewAnalytics,
+  queryKeys,
+  useProviderIcons,
+  useProviderIconsUpdatedAt,
   useTabFocused,
   useUpdateByokCredential,
 } from '../queries';
@@ -356,6 +359,37 @@ describe('useNowBucket', () => {
   });
 });
 
+describe('useProviderIconsUpdatedAt', () => {
+  it('shares the icons read with useProviderIcons and stamps an identical-payload refetch', async () => {
+    mockedOpenrouter.fetchProviderIcons.mockResolvedValue([] as never);
+    const client = makeClient();
+    const icons = await renderHook(() => useProviderIcons(), { wrapper: wrapper(client) });
+    const stamp = await renderHook(() => useProviderIconsUpdatedAt(), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    // One deduped read for both observers.
+    expect(mockedOpenrouter.fetchProviderIcons).toHaveBeenCalledTimes(1);
+    expect(icons.result.current).toEqual({});
+    const firstStamp = stamp.result.current;
+    expect(firstStamp).toBeGreaterThan(0);
+
+    // A refetch returning the identical payload keeps the same (empty) map
+    // under structural sharing — only the stamp can say it succeeded.
+    await act(async () => {
+      jest.advanceTimersByTime(5_000);
+      await client.invalidateQueries({ queryKey: queryKeys.providerIcons() });
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchProviderIcons).toHaveBeenCalledTimes(2);
+    expect(icons.result.current).toEqual({});
+    expect(stamp.result.current).toBeGreaterThan(firstStamp);
+    client.clear();
+  });
+});
+
 describe('useOverviewAnalytics', () => {
   it('issues one analytics call and derives the series from its spend column', async () => {
     jest.setSystemTime(new Date('2026-01-08T12:00:00.000Z'));
@@ -394,7 +428,7 @@ describe('useOverviewAnalytics', () => {
     expect(mockedOpenrouter.queryAnalytics).toHaveBeenCalledTimes(1);
     const input = mockedOpenrouter.queryAnalytics.mock.calls[0]?.[0];
     expect(input?.metrics).toEqual(
-      expect.arrayContaining(['total_usage', 'request_count', 'tokens_prompt'])
+      expect.arrayContaining(['total_usage', 'request_count', 'tokens_prompt', 'byok_usage'])
     );
     expect(result.current.data?.series.total).toBe(3);
     expect(result.current.data?.adaptedRows).toHaveLength(2);

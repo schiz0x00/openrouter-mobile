@@ -31,6 +31,7 @@ import Constants from 'expo-constants';
 import { router } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
 import { Platform, View } from 'react-native';
+import Svg, { Path } from 'react-native-svg';
 
 import {
   Button,
@@ -71,6 +72,7 @@ import {
   type Capability,
 } from '../../lib/api/capabilities';
 import { ATTRIBUTION_HEADERS } from '../../lib/api/client';
+import { retryAfterRemainingMs } from '../../lib/api/errors';
 import { formatLastUpdated } from '../../lib/format/dates';
 import {
   AFFILIATION_NOTICE,
@@ -80,10 +82,22 @@ import {
   TERMS_OF_SERVICE_URL,
 } from '../../lib/legal';
 import { clearAllLocalData, type ClearAllResult } from '../../lib/storage/clearAll';
-import { useTabWarm } from '../../hooks/useTabWarm';
+import { isAppStorageWriteSuppressed } from '../../lib/storage/storageWriteSuppression';
+import { useIsAppActive, useTabFocused, useTabWarm } from '../../hooks/useTabWarm';
 import { isEphemeralStorage, type CredentialTier } from '../../lib/storage/vault';
-import { useAppVisibility, useAppVisibilityStore } from '../../state/appVisibility';
-import { useCan, useCredentialStore, useIsRevalidating } from '../../state/credential';
+import {
+  APP_VISIBILITY_READ_FAILED_DETAIL,
+  APP_VISIBILITY_READING_DETAIL,
+  APP_VISIBILITY_SAVE_FAILED_MESSAGE,
+  useAppVisibilitySection,
+  useAppVisibilityStore,
+} from '../../state/appVisibility';
+import {
+  CLIPBOARD_CLEAR_ERROR_MESSAGE,
+  useCan,
+  useCredentialStore,
+  useIsRevalidating,
+} from '../../state/credential';
 import {
   haptics,
   useTheme,
@@ -120,7 +134,7 @@ const TIER_COPY: Record<CredentialTier, TierCopy> = {
   management: {
     title: 'Management key',
     unlocks:
-      'Reads balance, activity and analytics, and can create, edit and delete every API key. Also manages BYOK provider credentials, workspace budgets, organization members and guardrails.',
+      'Reads balance, activity and analytics, and can create, edit and delete every API key. Also manages BYOK provider credentials, workspace budgets and guardrails; reads the organization member list.',
     cannot: 'Cannot run inference — OpenRouter rejects a Management key on /chat/completions.',
   },
 };
@@ -180,12 +194,11 @@ const CAPABILITY_SHORT: Partial<Record<Capability, string>> = {
 
 export default function SettingsScreen() {
   const theme = useTheme();
-  const [preference, setPreference] = useThemePreference();
+  const [preference, setPreference, themePersistFailed] = useThemePreference();
   // The preference genuinely applies: ThemeProvider persists it and resolves
   // every palette from it, so the Segmented stays a real control — with a
   // caption that says it applies now, instead of undercutting itself.
   const setHiddenFromMarketplace = useAppVisibilityStore((s) => s.setHidden);
-  const [visibilityRetryFailed, setVisibilityRetryFailed] = useState(false);
   const queryClient = useQueryClient();
 
   const status = useCredentialStore((s) => s.status);
@@ -193,15 +206,73 @@ export default function SettingsScreen() {
   const profile = useCredentialStore((s) => s.profile);
   const verify = useCredentialStore((s) => s.verify);
   const disconnect = useCredentialStore((s) => s.disconnect);
+  const storeError = useCredentialStore((s) => s.error);
+
+  // Retry-After gate (#5): while the store error's server-named wait is
+  // still running, Re-verify, the DATA & PRIVACY refresh button and
+  // pull-to-refresh must all disarm. The account card's ErrorState
+  // countdown is not the only retry on this screen — leaving the others
+  // live lets the same screen bypass the wait it displays, and every
+  // early retry earns a fresh 429 carrying a brand-new full deadline
+  // (the Overview precedent). The tick mirrors ErrorState's own
+  // countdown cadence: gated on tab focus + app active (NativeTabs
+  // keeps every tab mounted, so an ungated timer re-rendered an
+  // invisible subtree all session), sleeping to the next visible label
+  // change (1s under a minute, the next minute boundary above), and
+  // snapped to the deadline on regaining view and on a new error.
+  const tabFocused = useTabFocused();
+  const appActive = useIsAppActive();
+  const countdownActive = tabFocused && appActive;
+  const [waitNow, setWaitNow] = useState(() => Date.now());
+  const [prevCountdownActive, setPrevCountdownActive] = useState(countdownActive);
+  if (countdownActive !== prevCountdownActive) {
+    setPrevCountdownActive(countdownActive);
+    if (countdownActive) {
+      // eslint-disable-next-line react-hooks/purity -- a focus edge is an external event; the read is stable for the frame it adjusts (the ErrorState snap precedent)
+      setWaitNow(Date.now());
+    }
+  }
+  const retryUntil = storeError?.retryAfterUntil;
+  const [prevRetryUntil, setPrevRetryUntil] = useState(retryUntil);
+  if (retryUntil !== prevRetryUntil) {
+    setPrevRetryUntil(retryUntil);
+    // eslint-disable-next-line react-hooks/purity -- a new error is an external event; snap the wait clock to its deadline in the same render (the ErrorState precedent)
+    setWaitNow(Date.now());
+  }
+  const retryWaiting = storeError ? retryAfterRemainingMs(storeError, waitNow) > 0 : false;
+  React.useEffect(() => {
+    if (!retryWaiting || !countdownActive || !storeError) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const remaining = retryAfterRemainingMs(storeError);
+      if (remaining <= 0) {
+        setWaitNow(Date.now());
+        return;
+      }
+      const delay =
+        remaining > 60_000 ? remaining - (Math.ceil(remaining / 60_000) - 1) * 60_000 : 1000;
+      timer = setTimeout(() => {
+        setWaitNow(Date.now());
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [storeError, countdownActive, retryWaiting]);
 
   const [dataNote, setDataNote] = useState<{ text: string; tone: TextTone } | null>(null);
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [disconnectError, setDisconnectError] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  // Sheet return-focus targets: the Button invokers do not forward refs, so
-  // each is wrapped in a plain View held here; Sheet moves accessibility
-  // focus back to it (and announces its label) when the sheet dismisses.
+  // Sheet return-focus targets: Button forwards its ref to the host
+  // Pressable (Button.tsx), so the refs attach directly to the Buttons.
+  // Sheet moves accessibility focus back to that host (and announces its
+  // label) when the sheet dismisses; a plain View wrapper is not an
+  // accessibility element on iOS and is unfocusable on web, so it would
+  // silently break restoration.
   const disconnectInvokerRef = React.useRef<View | null>(null);
   const deleteInvokerRef = React.useRef<View | null>(null);
 
@@ -256,27 +327,40 @@ export default function SettingsScreen() {
    */
   const refreshInFlightRef = React.useRef(false);
   const refresh = useCallback(async () => {
+    // Retry-After gate (#5): the handler itself refuses while the store
+    // error's server-named wait is still running — pull-to-refresh and the
+    // DATA & PRIVACY button both land here, so neither can bypass the
+    // account card's ErrorState countdown from the same screen. The
+    // disabled controls above are the visible half; this is the
+    // correctness layer for any path that still reaches the handler.
+    const currentError = useCredentialStore.getState().error;
+    if (currentError && retryAfterRemainingMs(currentError) > 0) return;
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
     setDataNote(null);
     setBulkRefreshing(true);
+    // Epoch guard (#9): capture the credential epoch (not verify()'s
+    // supersession token, which verify itself claims). If a reconnect or
+    // disconnect supersedes this refresh while its probe is in flight, the
+    // epoch moves and the late settle must neither invalidate nor announce
+    // a result computed for the previous account.
+    const refreshEpoch = useCredentialStore.getState().epoch;
+    const epochChanged = () => useCredentialStore.getState().epoch !== refreshEpoch;
     // #24: Settings' own refresh retries the gated visibility read, instead
-    // of leaving recovery to an undiscoverable foreground sweep.
-    void useAppVisibilityStore
-      .getState()
-      .hydrate()
-      .then(() => {
-        setVisibilityRetryFailed(!useAppVisibilityStore.getState().hydrated);
-      })
-      .catch(() => setVisibilityRetryFailed(true));
+    // of leaving recovery to an undiscoverable foreground sweep. The
+    // store's own `readFailed` now drives the attribution detail for both
+    // the launch read and this retry — no screen-local retry flag.
+    void useAppVisibilityStore.getState().hydrate();
     let outcome: string = 'skipped';
     let matchedRefreshKeys: readonly (readonly unknown[])[] = [];
     try {
       outcome = await verify();
       // Only refetch account data when the probe did not fail; invalidating
       // after a rejected key is wasted work. A skipped probe (already
-      // checking) still refreshes the data it can.
-      if (outcome !== 'failed') {
+      // checking, same epoch) still refreshes the data it can. A probe
+      // superseded by a credential change returns 'skipped' too, but with
+      // a moved epoch — that path must not invalidate under the new account.
+      if (!epochChanged() && outcome !== 'failed') {
         // #8: precompute the matched keys (invalidateQueries does not return
         // them) so the verdict below can be scoped to this refresh instead
         // of flagging any stale inactive error anywhere in the cache.
@@ -294,6 +378,10 @@ export default function SettingsScreen() {
     } finally {
       refreshInFlightRef.current = false;
       setBulkRefreshing(false);
+      // Superseded mid-refresh: the epoch-change effect already cleared
+      // stale notes for the new account; writing this refresh's verdict
+      // now would leave a wrong note under it with nothing to clear it.
+      if (epochChanged()) return;
       const after = useCredentialStore.getState();
       let note: { text: string; tone: TextTone };
       if (after.status === 'disconnected') {
@@ -350,6 +438,12 @@ export default function SettingsScreen() {
         void haptics.warning();
         return;
       }
+      const disconnectError = useCredentialStore.getState().error;
+      announce(
+        disconnectError
+          ? `Disconnected. The key was removed from this device. ${disconnectError.message}`
+          : 'Disconnected. The key was removed from this device.'
+      );
       setHiddenFromMarketplace(false);
       void haptics.warning();
       setConfirmingDisconnect(false);
@@ -479,6 +573,8 @@ export default function SettingsScreen() {
       bulkRefreshing={bulkRefreshing}
       checking={checking}
       refreshEnabled={Boolean(profile || status === 'checking')}
+      refreshDisabled={retryWaiting}
+      refreshDisabledUntil={storeError?.retryAfterUntil}
       onRefresh={() => void refresh()}
     >
       <ScreenTitle title="Settings" />
@@ -491,6 +587,7 @@ export default function SettingsScreen() {
           status={status}
           hydrated={hydrated}
           profile={profile}
+          retryWaiting={retryWaiting}
           grantedCapabilities={grantedCapabilities}
           lockedShort={lockedShort}
         />
@@ -514,7 +611,11 @@ export default function SettingsScreen() {
             {preference === 'system'
               ? `Following the system — currently ${theme.name === 'dark' ? 'dark' : 'light'}.`
               : `Always ${preference}.`}{' '}
-            Applies immediately and is remembered on this device.
+            {isAppStorageWriteSuppressed()
+              ? 'Applies immediately. It will be remembered once you reconnect or relaunch the app.'
+              : themePersistFailed
+                ? 'Applies immediately. The last change could not be saved on this device, so it may reset next launch.'
+                : 'Applies immediately and is remembered on this device.'}
           </Text>
         </Surface>
       </Section>
@@ -540,7 +641,7 @@ export default function SettingsScreen() {
         sits below them, trimmed to two lines, with the full caveat behind a
         disclosure beside the toggle it qualifies.
       */}
-      <AttributionSection visibilityRetryFailed={visibilityRetryFailed} />
+      <AttributionSection />
 
       {/* ----------------------------------------------------------- data -- */}
       {/*
@@ -561,6 +662,7 @@ export default function SettingsScreen() {
           <DataPrivacyRefresh
             bulkRefreshing={bulkRefreshing}
             checking={checking}
+            refreshDisabled={retryWaiting}
             onRefresh={() => void refresh()}
             dataNote={dataNote}
           />
@@ -653,6 +755,7 @@ export default function SettingsScreen() {
           <ListRow
             title="Look up a request"
             subtitle="Lookup by gen-id; rollup needs a Management key"
+            subtitleLines={3}
             navigates={Boolean(tier && can(tier, 'generation.detail'))}
             disabled={!tier || !can(tier, 'generation.detail')}
             onPress={() => {
@@ -722,10 +825,10 @@ export default function SettingsScreen() {
                 </Text>
               ) : (
                 <Text variant="caption" tone="tertiary">
-                  Anyone with an unlocked device — or with malware, a jailbreak, or a compromised
-                  backup — can read it. The platform keychain raises the bar against casual
-                  extraction. It does not create a boundary, and this app is not sandboxed against
-                  an attacker who already owns the phone.
+                  Anyone with an unlocked device — or with malware or a jailbreak — can read it. The
+                  platform keychain raises the bar against casual extraction. It does not create a
+                  boundary, and this app is not sandboxed against an attacker who already owns the
+                  phone.
                 </Text>
               )
             ) : isEphemeralStorage() ? (
@@ -794,21 +897,20 @@ export default function SettingsScreen() {
             <Text variant="callout" tone="secondary">
               Removes the key from this device only. It doesn&apos;t revoke the key at OpenRouter.
             </Text>
-            <View ref={disconnectInvokerRef}>
-              <Button
-                label="Disconnect"
-                variant="destructive"
-                onPress={() => {
-                  void haptics.warning();
-                  setDisconnectError(null);
-                  setConfirmingDisconnect(true);
-                }}
-                disabled={!profile}
-                block
-                style={{ marginTop: theme.spacing.lg }}
-                accessibilityHint="Asks for confirmation before removing the stored key"
-              />
-            </View>
+            <Button
+              ref={disconnectInvokerRef}
+              label="Disconnect"
+              variant="destructive"
+              onPress={() => {
+                void haptics.warning();
+                setDisconnectError(null);
+                setConfirmingDisconnect(true);
+              }}
+              disabled={!profile}
+              block
+              style={{ marginTop: theme.spacing.lg }}
+              accessibilityHint="Asks for confirmation before removing the stored key"
+            />
           </Surface>
         </Section>
       ) : null}
@@ -867,7 +969,13 @@ export default function SettingsScreen() {
               external
               inset
               onPress={() => {
-                void openExternalOrSay(KEYS_URL, announce, 'openrouter.ai/settings/keys');
+                void openExternalOrSay(
+                  profile?.tier === 'management' ? MANAGEMENT_KEYS_URL : KEYS_URL,
+                  announce,
+                  profile?.tier === 'management'
+                    ? 'openrouter.ai/settings/management-keys'
+                    : 'openrouter.ai/settings/keys'
+                );
               }}
               accessibilityHint="Opens openrouter.ai in your browser so you can delete the key"
             />
@@ -882,16 +990,15 @@ export default function SettingsScreen() {
             >
               <View style={{ flexDirection: 'row', gap: theme.spacing.sm }}>
                 <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
-                  <Icon
-                    name={deleteResult.ok ? 'check' : 'close'}
-                    size={13}
-                    tone={deleteResult.ok ? 'success' : 'danger'}
-                  />
+                  {deleteResult.ok ? (
+                    <StaticCheck size={13} tone="success" />
+                  ) : (
+                    <StaticClose size={13} tone="danger" />
+                  )}
                 </View>
                 <Text
                   variant="caption"
                   tone={deleteResult.ok ? 'success' : 'danger'}
-                  accessibilityRole="alert"
                   style={{ flex: 1 }}
                 >
                   {deleteResult.ok
@@ -910,7 +1017,10 @@ export default function SettingsScreen() {
                       key={`${index}-${error}`}
                       variant="caption"
                       tone="danger"
-                      style={{ marginTop: theme.spacing.xs }}
+                      style={{
+                        marginStart: theme.spacing.lg + theme.spacing.sm,
+                        marginTop: index === 0 ? theme.spacing.xs : theme.spacing.md,
+                      }}
                     >
                       {error}
                     </Text>
@@ -918,19 +1028,18 @@ export default function SettingsScreen() {
             </Surface>
           ) : null}
 
-          <View ref={deleteInvokerRef}>
-            <Button
-              label="Delete all local data"
-              variant="destructive"
-              onPress={() => {
-                void haptics.warning();
-                setConfirmingDelete(true);
-              }}
-              block
-              style={{ marginTop: theme.spacing.lg }}
-              accessibilityHint="Asks for confirmation, then erases the key, app storage, and cached account data from this device"
-            />
-          </View>
+          <Button
+            ref={deleteInvokerRef}
+            label="Delete all local data"
+            variant="destructive"
+            onPress={() => {
+              void haptics.warning();
+              setConfirmingDelete(true);
+            }}
+            block
+            style={{ marginTop: theme.spacing.lg }}
+            accessibilityHint="Asks for confirmation, then erases the key, app storage, and cached account data from this device"
+          />
         </Surface>
       </Section>
 
@@ -1011,21 +1120,16 @@ export default function SettingsScreen() {
               {buildDataSummary(isEphemeralStorage())
                 .split('\n')
                 .map((line, idx) => (
-                  <View
+                  <Text
                     key={idx}
+                    variant="caption"
+                    tone="secondary"
                     style={{
-                      flexDirection: 'row',
-                      gap: theme.spacing.sm,
-                      marginTop: theme.spacing.sm,
+                      marginTop: idx === 0 ? theme.spacing.sm : theme.spacing.md,
                     }}
                   >
-                    <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
-                      <Icon name="check" size={12} tone="tertiary" />
-                    </View>
-                    <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
-                      {line}
-                    </Text>
-                  </View>
+                    {line}
+                  </Text>
                 ))}
               <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.md }}>
                 OpenRouter&apos;s own terms and privacy policy govern your account, your usage and
@@ -1033,8 +1137,8 @@ export default function SettingsScreen() {
                 {tier === 'management'
                   ? 'This app reads your balance, usage, activity and analytics, the list of keys on the account, BYOK credential metadata, workspaces and their budgets, the organization member list, and guardrails and their assignments, and can also create, edit and delete API keys, create, enable, disable and delete bring-your-own-key provider credentials, create, edit and delete guardrails, and set or clear a workspace spending cap. It never writes to your usage, your balance or your activity.'
                   : tier === 'regular'
-                    ? 'This app reads only your own key usage and limits, the public catalog, and a single generation record you look up by id, including its stored prompt and completion content where OpenRouter stored it (Input & Output Logging on when the request ran). It cannot read your balance or change account settings.'
-                    : 'With a Management key, this app can read your balance, usage, activity and analytics, the list of keys on the account, BYOK credential metadata, workspaces and their budgets, organization members, and guardrails and their assignments; with a regular key it reads that key’s usage and limits, the public catalog and endpoints, and a single generation record you look up by id, including its stored prompt and completion content where OpenRouter stored it.'}
+                    ? 'This app reads only your own key usage and limits, the public catalog and model endpoints, public provider listings for logos, and a single generation record you look up by id, including its stored prompt and completion content where OpenRouter stored it (Input & Output Logging on when the request ran). It cannot read your balance or change account settings.'
+                    : 'With a Management key, this app can read your balance, usage, activity and analytics, the list of keys on the account, BYOK credential metadata, workspaces and their budgets, organization members, and guardrails and their assignments; with a regular key it reads that key’s usage and limits, the public catalog and endpoints, public provider listings for logos, and a single generation record you look up by id, including its stored prompt and completion content where OpenRouter stored it.'}
               </Text>
             </Disclosure>
           )}
@@ -1089,7 +1193,7 @@ export default function SettingsScreen() {
             />
             <FactList
               ok={false}
-              text="The activity rollup and 7/30-day analytics cover completed UTC days and end yesterday. Last 24 hours and 90 days are rolling windows ending now, so today can appear there."
+              text="The activity rollup and 7/30-day analytics cover completed UTC days and end yesterday. The previous 24 completed hours ends at the top of the current hour, so the in-progress hour is not included there; the 90-day window is a rolling window ending now."
             />
             <FactList
               ok
@@ -1100,7 +1204,7 @@ export default function SettingsScreen() {
           <Button
             label="Open openrouter.ai"
             variant="secondary"
-            leading={<Icon name="external" size={14} />}
+            leading={<StaticExternal size={14} />}
             onPress={() => {
               void openExternalOrSay('https://openrouter.ai', announce, 'openrouter.ai');
             }}
@@ -1130,11 +1234,11 @@ export default function SettingsScreen() {
       >
         <Text variant="caption" tone="secondary">
           {profile?.tier === 'management'
-            ? 'This removes the key from this device. Any key on the account can be re-created from openrouter.ai with your account password, so nothing is locked away from you. It does not revoke the key at OpenRouter.'
-            : 'This removes the key from this device. You will need to paste the key again to reconnect. It does not revoke the key at OpenRouter.'}
+            ? 'This removes the key from this device. Copies this app registered on the clipboard are cleared; a copy still on your clipboard from elsewhere may remain — clear it from your clipboard app. Any key on the account can be re-created from openrouter.ai with your account password, so nothing is locked away from you. It does not revoke the key at OpenRouter.'
+            : 'This removes the key from this device. Copies this app registered on the clipboard are cleared; a copy still on your clipboard from elsewhere may remain — clear it from your clipboard app. You will need to paste the key again to reconnect. It does not revoke the key at OpenRouter.'}
         </Text>
         {disconnectError ? (
-          <Text variant="caption" tone="danger" accessibilityRole="alert">
+          <Text variant="caption" tone="danger">
             {disconnectError}
           </Text>
         ) : null}
@@ -1188,8 +1292,8 @@ export default function SettingsScreen() {
             ok
             text={
               isEphemeralStorage()
-                ? 'Copies of the key on the clipboard; catalog and logo caches; and your marketplace-visibility choice. On web this also deletes the one-way SHA-256 comparator held in sessionStorage so a reload could clear the clipboard.'
-                : 'Copies of the key on the clipboard; catalog and logo caches; and your marketplace-visibility choice.'
+                ? 'Copies of the key this app registered on the clipboard; catalog and logo caches; and your marketplace-visibility choice. A copy still on your clipboard from elsewhere may remain — clear it from your clipboard app. On web this also deletes the one-way SHA-256 comparator held in sessionStorage so a reload could clear the clipboard.'
+                : 'Copies of the key this app registered on the clipboard; catalog and logo caches; and your marketplace-visibility choice. A copy still on your clipboard from elsewhere may remain — clear it from your clipboard app.'
             }
           />
           <FactList
@@ -1280,11 +1384,92 @@ function describeWipe(result: ClearAllResult, hadKey: boolean): string {
       `${result.mutationsDiscarded} cached change${result.mutationsDiscarded === 1 ? '' : 's'} discarded`
     );
   }
+  // Clipboard-clearing is capture-compare: it can only remove a copy this
+  // app registered for the connected key, never a manual copy of some
+  // other (or a since-replaced) key — so the success note must claim the
+  // registered copies only, and point at the clipboard app for the rest.
   parts.push(
-    'Any clipboard copy of the key, the cached public catalog and cached logos were cleared'
+    'Copies of the key this app registered were cleared; a copy still on your clipboard from elsewhere may remain — clear it from your clipboard app'
+  );
+  // On web the logo cache is memory-only since the VendorLogo fix, but
+  // browser HTTP-cache entries stored before the upgrade can persist
+  // until they expire — so only the in-app clearing is claimed there.
+  // On native `clearDiskCache` really clears the tier, and the
+  // unconditional wording is true.
+  parts.push(
+    Platform.OS === 'web'
+      ? 'The cached public catalog and cached logos were cleared from the app (your browser may keep copies until they expire)'
+      : 'The cached public catalog and cached logos were cleared'
   );
   return `${parts.join('. ')}.`;
 }
+
+/**
+ * Static-SVG glyphs for the repeated rows on this screen (#7). Every `Icon`
+ * is an expo-symbols `SymbolView`, which on Android/web mounts empty,
+ * async-loads its font in an effect and re-renders per instance; Settings
+ * mounts dozens of check/close/external glyphs in one warm (non-virtualized)
+ * tree, so each paid that cycle at first paint. These strokes render
+ * immediately at an exact size. Decorative, like `Icon`: the carrying row
+ * owns the label. Standalone one-off icons (the account-card key) keep
+ * `SymbolView`.
+ */
+const STATIC_TONE_COLORS: Record<TextTone, (t: ReturnType<typeof useTheme>) => string> = {
+  primary: (t) => t.colors.text,
+  secondary: (t) => t.colors.textSecondary,
+  tertiary: (t) => t.colors.textTertiary,
+  disabled: (t) => t.colors.textDisabled,
+  accent: (t) => t.colors.accent,
+  danger: (t) => t.colors.danger,
+  success: (t) => t.colors.success,
+  warning: (t) => t.colors.warning,
+  info: (t) => t.colors.info,
+  onAccent: (t) => t.colors.onAccent,
+};
+
+function StaticGlyph({
+  size,
+  tone = 'secondary',
+  d,
+}: {
+  size: number;
+  tone?: TextTone;
+  d: string;
+}) {
+  const theme = useTheme();
+  return (
+    <View
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
+    >
+      <Svg width={size} height={size} viewBox="0 0 24 24">
+        <Path
+          d={d}
+          fill="none"
+          stroke={STATIC_TONE_COLORS[tone](theme)}
+          strokeWidth={2.4}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </Svg>
+    </View>
+  );
+}
+
+const StaticCheck = ({ size, tone }: { size: number; tone?: TextTone }) => (
+  <StaticGlyph size={size} tone={tone} d="M4.5 12.5l5 5L19.5 6.5" />
+);
+const StaticClose = ({ size, tone }: { size: number; tone?: TextTone }) => (
+  <StaticGlyph size={size} tone={tone} d="M6 6l12 12M18 6L6 18" />
+);
+const StaticExternal = ({ size, tone }: { size: number; tone?: TextTone }) => (
+  <StaticGlyph
+    size={size}
+    tone={tone}
+    d="M14 4h6v6M20 4L11 13M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"
+  />
+);
 
 /**
  * Where the key actually is, read from the vault rather than asserted. On web
@@ -1305,7 +1490,7 @@ const CapabilityRow = React.memo(function CapabilityRow({ label }: { label: stri
         paddingVertical: theme.spacing.xxs,
       }}
     >
-      <Icon name="check" size={16} tone="tertiary" />
+      <StaticCheck size={16} tone="tertiary" />
       <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
         {label}
       </Text>
@@ -1395,7 +1580,7 @@ const FactList = React.memo(function FactList({ ok, text }: { ok: boolean; text:
       }}
     >
       <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
-        <Icon name={ok ? 'check' : 'close'} size={13} tone={ok ? 'tertiary' : 'warning'} />
+        {ok ? <StaticCheck size={13} tone="tertiary" /> : <StaticClose size={13} tone="warning" />}
       </View>
       <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
         {text}
@@ -1415,12 +1600,16 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
   status,
   hydrated,
   profile,
+  retryWaiting,
   grantedCapabilities,
   lockedShort,
 }: {
   status: ReturnType<typeof useCredentialStore.getState>['status'];
   hydrated: boolean;
   profile: ReturnType<typeof useCredentialStore.getState>['profile'];
+  /** The store error's Retry-After wait is still running (#5): Re-verify
+   * disarms with the card's ErrorState countdown instead of bypassing it. */
+  retryWaiting: boolean;
   grantedCapabilities: readonly { capability: Capability; label: string }[];
   lockedShort: readonly string[];
 }) {
@@ -1439,8 +1628,9 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
         <ErrorState
           error={storeError}
           compact
+          align="start"
           onRetry={
-            storeError.message === 'The copied key could not be cleared from the clipboard.'
+            storeError.message === CLIPBOARD_CLEAR_ERROR_MESSAGE
               ? () => {
                   setClipboardRetrying(true);
                   void retryClipboardClear().finally(() => setClipboardRetrying(false));
@@ -1507,7 +1697,13 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
       ) : null}
 
       {status === 'checking' && !profile && storeError ? (
-        <ErrorState error={storeError} onRetry={() => void verify()} busy={verifying} compact />
+        <ErrorState
+          error={storeError}
+          onRetry={() => void verify()}
+          busy={revalidating}
+          compact
+          align="start"
+        />
       ) : null}
 
       {profile ? (
@@ -1546,8 +1742,11 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
 
           {/* No onRetry here on purpose: the Re-verify button below is the
               single busy/disabled retry control, and ErrorState without one
-              still carries the remedy and announces message changes. */}
-          {storeError ? <ErrorState error={storeError} compact /> : null}
+              still carries the remedy and announces message changes.
+              Start-aligned (#2): this Surface is a left-aligned card, so
+              the centred compact form's floating block broke its left
+              edge and rhythm. */}
+          {storeError ? <ErrorState error={storeError} compact align="start" /> : null}
           <View
             accessible
             accessibilityLabel={`${TIER_COPY[profile.tier].title}. ${TIER_COPY[profile.tier].unlocks} ${TIER_COPY[profile.tier].cannot}`}
@@ -1562,7 +1761,7 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
               style={{ flexDirection: 'row', gap: theme.spacing.sm, marginTop: theme.spacing.xs }}
             >
               <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
-                <Icon name="check" size={12} tone="tertiary" />
+                <StaticCheck size={12} tone="tertiary" />
               </View>
               <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
                 {TIER_COPY[profile.tier].unlocks}
@@ -1572,7 +1771,7 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
               style={{ flexDirection: 'row', gap: theme.spacing.sm, marginTop: theme.spacing.xs }}
             >
               <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
-                <Icon name="close" size={12} tone="warning" />
+                <StaticClose size={12} tone="warning" />
               </View>
               <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
                 {TIER_COPY[profile.tier].cannot}
@@ -1589,7 +1788,7 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
               void verify();
             }}
             loading={verifying}
-            disabled={verifying}
+            disabled={verifying || retryWaiting}
             style={{ alignSelf: 'flex-start', marginTop: theme.spacing.lg, minWidth: 148 }}
             accessibilityHint="Checks the stored key only — pull to refresh all data"
           />
@@ -1632,7 +1831,7 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
                     'openrouter.ai/settings/management-keys'
                   );
                 }}
-                leading={<Icon name="external" size={14} />}
+                leading={<StaticExternal size={14} />}
                 accessibilityHint="Opens openrouter.ai in your browser to create a new Management key"
                 style={{ alignSelf: 'flex-start' }}
               />
@@ -1681,9 +1880,11 @@ const OrganizationSection = React.memo(function OrganizationSection({ show }: { 
       {show ? (
         <Section gap={theme.spacing.md}>
           <SectionHeader title="ORGANIZATION" />
-          <Text variant="caption" tone="secondary">
-            All four need a Management key.
-          </Text>
+          {!(canManageWorkspaces && canManageByok && canReadMembers && canManageGuardrails) ? (
+            <Text variant="caption" tone="tertiary">
+              All four need a Management key.
+            </Text>
+          ) : null}
           <RowGroup>
             <ListRow
               title="Workspaces and budgets"
@@ -1740,18 +1941,16 @@ const OrganizationSection = React.memo(function OrganizationSection({ show }: { 
   );
 });
 
-const AttributionSection = React.memo(function AttributionSection({
-  visibilityRetryFailed,
-}: {
-  visibilityRetryFailed: boolean;
-}) {
+const AttributionSection = React.memo(function AttributionSection() {
   const theme = useTheme();
-  const [
-    hiddenFromMarketplace,
-    setHiddenFromMarketplace,
-    visibilityHydrated,
-    visibilitySaveFailed,
-  ] = useAppVisibility();
+  const {
+    hidden: hiddenFromMarketplace,
+    setHidden: setHiddenFromMarketplace,
+    hydrated: visibilityHydrated,
+    saveFailed: visibilitySaveFailed,
+    readFailedUnknown,
+    retryHydrate,
+  } = useAppVisibilitySection();
   return (
     <>
       <Section gap={theme.spacing.md}>
@@ -1817,18 +2016,28 @@ const AttributionSection = React.memo(function AttributionSection({
             detail={
               visibilityHydrated
                 ? 'Read only when a new app is created.'
-                : visibilityRetryFailed
-                  ? 'Could not read your saved choice — pull to refresh to retry.'
-                  : 'Unknown — still reading your saved choice.'
+                : readFailedUnknown
+                  ? APP_VISIBILITY_READ_FAILED_DETAIL
+                  : APP_VISIBILITY_READING_DETAIL
             }
             value={hiddenFromMarketplace}
             disabled={!visibilityHydrated}
             onToggle={setHiddenFromMarketplace}
             inset
           />
+          {readFailedUnknown ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              label="Try again"
+              accessibilityLabel="Try again: read your saved visibility choice"
+              onPress={() => void retryHydrate()}
+              style={{ marginTop: theme.spacing.xs, alignSelf: 'flex-start' }}
+            />
+          ) : null}
           {visibilitySaveFailed ? (
             <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.xs }}>
-              Could not save this choice; it may revert next launch.
+              {APP_VISIBILITY_SAVE_FAILED_MESSAGE}
             </Text>
           ) : null}
           <Disclosure
@@ -1851,11 +2060,14 @@ const AttributionSection = React.memo(function AttributionSection({
 const DataPrivacyRefresh = React.memo(function DataPrivacyRefresh({
   bulkRefreshing,
   checking,
+  refreshDisabled,
   onRefresh,
   dataNote,
 }: {
   bulkRefreshing: boolean;
   checking: boolean;
+  /** The store error's Retry-After wait is still running (#5). */
+  refreshDisabled: boolean;
   onRefresh: () => void;
   dataNote: { text: string; tone: TextTone } | null;
 }) {
@@ -1878,7 +2090,7 @@ const DataPrivacyRefresh = React.memo(function DataPrivacyRefresh({
         variant="secondary"
         onPress={onRefresh}
         loading={refreshing}
-        disabled={!hasProfile && !checking}
+        disabled={refreshDisabled || (!hasProfile && !checking)}
         block
         style={{ marginTop: theme.spacing.md }}
         accessibilityHint={
@@ -1890,12 +2102,7 @@ const DataPrivacyRefresh = React.memo(function DataPrivacyRefresh({
         }
       />
       {dataNote ? (
-        <Text
-          variant="caption"
-          tone={dataNote.tone}
-          accessibilityRole="alert"
-          style={{ marginTop: theme.spacing.sm }}
-        >
+        <Text variant="caption" tone={dataNote.tone} style={{ marginTop: theme.spacing.sm }}>
           {dataNote.text}
         </Text>
       ) : (
@@ -1915,12 +2122,20 @@ const SettingsScreenShell = React.memo(function SettingsScreenShell({
   bulkRefreshing,
   checking,
   refreshEnabled,
+  refreshDisabled,
+  refreshDisabledUntil,
   onRefresh,
   children,
 }: {
   bulkRefreshing: boolean;
   checking: boolean;
   refreshEnabled: boolean;
+  /** The store error's Retry-After wait is still running (#5): pull-to-
+   * refresh disarms with the rest of the screen's retries. The deadline
+   * rides along so `Screen` can retire the disarm itself at expiry even
+   * if this shell does not re-render first. */
+  refreshDisabled: boolean;
+  refreshDisabledUntil?: number;
   onRefresh: () => void;
   children: React.ReactNode;
 }) {
@@ -1934,6 +2149,8 @@ const SettingsScreenShell = React.memo(function SettingsScreenShell({
       refreshTitle={formatLastUpdated(lastVerifiedAt)}
       onRefresh={refreshEnabled ? onRefresh : undefined}
       refreshing={refreshing}
+      refreshDisabled={refreshDisabled}
+      refreshDisabledUntil={refreshDisabledUntil}
     >
       {children}
     </Screen>

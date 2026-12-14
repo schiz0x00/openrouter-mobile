@@ -26,8 +26,10 @@ operated by OpenRouter.
 proxy, no database, and no telemetry. From the device the app contacts one host,
 `openrouter.ai`: account requests to `https://openrouter.ai/api/v1` — the user's own
 OpenRouter account, authenticated with the user's own API key — plus lab-logo images
-(hosted icons directly, and favicons through OpenRouter's `image-proxy`, which retrieves
-them from Google's `t0.gstatic.com` faviconV2 using only the lab's public homepage URL).
+(hosted icons directly, favicons through OpenRouter's `image-proxy`, which retrieves
+them from Google's `t0.gstatic.com` faviconV2 using only the lab's public homepage URL,
+and public https lab/provider icon URLs from OpenRouter's provider list through the
+same proxy, retrieving from provider hosts).
 Logo requests carry no API key or account data. The developer never receives any user data.
 
 ---
@@ -215,7 +217,9 @@ so "delete the app" is not a revoke.
   does not track and does not present an App Tracking Transparency prompt.
 - The only host contacted from the device is `openrouter.ai`: `https://openrouter.ai/api/v1`
   with the user's own key for account requests, and logo images (hosted icons, plus
-  favicons via its `image-proxy` from `t0.gstatic.com`) with no key or account data.
+  favicons via its `image-proxy` from `t0.gstatic.com`, and public https lab/provider
+  icon URLs from OpenRouter's provider list through the same proxy, retrieving from
+  provider hosts) with no key or account data.
 - Two fixed attribution headers are sent on client requests (`HTTP-Referer`,
   `X-OpenRouter-Title` — `ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` lines
   62-65). They are build-time constants containing no user information; they exist
@@ -304,7 +308,9 @@ web host. The developer must:
    `src/app/(tabs)/settings.tsx`: once `LEGAL_DOMAIN` in `src/lib/legal.ts` is set, its
    Privacy policy and Terms of service rows open the hosted URLs via `Linking.openURL`.
    While no domain is configured it instead shows a "Privacy & terms — shown in app" row
-   expanding the policy's substance (`DATA_SUMMARY`), so the in-app disclosure is never a
+   expanding the policy's substance (`buildDataSummary(isEphemeralStorage())` in
+   `src/lib/legal.ts`, called from Settings with the vault's ephemeral-storage fact,
+   not `Platform.OS`), so the in-app disclosure is never a
    dead link. What remains is publishing the documents and setting `LEGAL_DOMAIN`.
 
 A GitHub Pages or Netlify deploy of the two markdown files is sufficient. The URL does not
@@ -458,7 +464,9 @@ a connected key that was already deleted from the device.
 > NO DEMO ACCOUNT IS REQUIRED. The app has no login, no sign-up, and no account of its
 > own, and it has no server backend. From the device it contacts one host, openrouter.ai:
 > account requests to https://openrouter.ai/api/v1, plus lab-logo images (hosted icons,
-> and favicons through its image-proxy from Google's t0.gstatic.com faviconV2) with no
+> favicons through its image-proxy from Google's t0.gstatic.com faviconV2, and public
+> https lab/provider icon URLs from OpenRouter's provider list through the same proxy,
+> retrieving from provider hosts) with no
 > key or account data sent.
 >
 > The app is fully usable with no credential at all — the public model catalog (including
@@ -480,7 +488,7 @@ a connected key that was already deleted from the device.
 >
 > PLEASE NOTE: OpenRouter has no endpoint that lists individual requests, so this app has
 > no request log and does not pretend to. The Activity screen is a 30-completed-UTC-day
-> rollup by day, model and endpoint, plus a lookup for a single request by its gen- id. The
+> rollup by day, model and endpoint, plus a lookup for a single request by its generation id. The
 > app says so in its own UI (Activity screen, and Settings > About). If you are looking for
 > a per-request list, it does not exist because the API does not expose one.
 >
@@ -499,7 +507,9 @@ a connected key that was already deleted from the device.
 > account data leaving the device is that key, plus two fixed attribution headers
 > (HTTP-Referer, X-OpenRouter-Title) sent to openrouter.ai, and — only when the user
 > enables it in Settings — X-OpenRouter-App-Visibility: hidden; logo requests send
-> only a lab's public logo/favicon URL (https only) to its image-proxy.
+> only a lab's public logo/favicon URL and public https lab/provider icon URLs from
+> OpenRouter's provider list (https only) to its image-proxy, which retrieves those
+> images from the provider hosts that serve them.
 > Account figures are held in memory only and are never written to disk (only the public
 > model catalog and provider icons are persisted). The
 > app ships a valid PrivacyInfo.xcprivacy. Full policy: <PRIVACY_POLICY_URL>

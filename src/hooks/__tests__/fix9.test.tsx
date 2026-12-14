@@ -49,6 +49,7 @@ import {
   isAmbiguousCreateFailure,
   queryKeys,
   settleOrPaused,
+  simpleHash,
   useAllApiKeys,
   useApiKey,
   useAssignKeys,
@@ -348,22 +349,31 @@ describe('useModel seed vs in-flight detail fetch', () => {
 /* ------------------------------------------------- generation gc/evict -- */
 
 describe('generation content retention', () => {
-  it('evicts sibling content entries when a new one lands, retaining only the most recent', async () => {
+  it('evicts older sibling content when a new one lands, retaining the newest two', async () => {
     mockedOpenrouter.fetchGenerationContent.mockResolvedValue({ id: 'gen-g3' } as never);
     const client = makeClient();
-    client.setQueryData(queryKeys.generationContent('gen-g1', EPOCH_BEFORE), { id: 'gen-g1' });
-    client.setQueryData(queryKeys.generationContent('gen-g2', EPOCH_BEFORE), { id: 'gen-g2' });
+    const now = Date.now();
+    client.setQueryData(
+      queryKeys.generationContent('gen-g1', EPOCH_BEFORE),
+      { id: 'gen-g1' },
+      { updatedAt: now - 2_000 }
+    );
+    client.setQueryData(
+      queryKeys.generationContent('gen-g2', EPOCH_BEFORE),
+      { id: 'gen-g2' },
+      { updatedAt: now - 1_000 }
+    );
 
     await renderHook(() => useGenerationContent('gen-g3'), { wrapper: wrapper(client) });
     await flush();
     await flush();
 
+    // The older sibling is evicted; the newest sibling survives alongside
+    // the just-landed entry, so a pop back to it paints from cache.
     expect(
       client.getQueryState(queryKeys.generationContent('gen-g1', EPOCH_BEFORE))
     ).toBeUndefined();
-    expect(
-      client.getQueryState(queryKeys.generationContent('gen-g2', EPOCH_BEFORE))
-    ).toBeUndefined();
+    expect(client.getQueryState(queryKeys.generationContent('gen-g2', EPOCH_BEFORE))).toBeDefined();
     expect(client.getQueryState(queryKeys.generationContent('gen-g3', EPOCH_BEFORE))).toBeDefined();
   });
 
@@ -375,16 +385,29 @@ describe('generation content retention', () => {
     await renderHook(() => useGenerationContent('gen-g1'), { wrapper: wrapper(client) });
     await flush();
 
+    // Resolve the *effective* times: hook options merged with the client
+    // defaults. Neither hook overrides gcTime, so the effective value is
+    // the inherited default — asserting only the raw hook option passed
+    // vacuously on `undefined` and would stay green if the production
+    // default were lowered below the 10m staleTime (rootLayout.test pins
+    // the real `createQueryClient` default; this pins the hooks against
+    // the mirrored one).
+    const defaults = client.getDefaultOptions().queries;
+    expect(defaults?.gcTime).toBe(30 * 60_000);
     for (const key of [
       queryKeys.generation('gen-g1', EPOCH_BEFORE),
       queryKeys.generationContent('gen-g1', EPOCH_BEFORE),
     ]) {
       const options = optionsOf(client, key);
-      // No override: inherits the client default (30m in `_layout`), which
-      // outlives the 10m staleTime. An explicit override must too.
-      expect(options?.gcTime === undefined || options.gcTime >= (options?.staleTime ?? 0)).toBe(
-        true
-      );
+      expect(options).toBeDefined();
+      const defaultStaleTime = defaults?.staleTime;
+      const staleTime =
+        options?.staleTime ?? (typeof defaultStaleTime === 'number' ? defaultStaleTime : 0);
+      const gcTime = options?.gcTime ?? defaults?.gcTime;
+      expect(staleTime).toBe(10 * 60_000);
+      expect(gcTime).toBeDefined();
+      expect(gcTime as number).toBeGreaterThanOrEqual(staleTime);
+      expect(gcTime).toBe(30 * 60_000);
     }
   });
 
@@ -482,6 +505,23 @@ describe('useApiKey hash charset guard (spillover #10)', () => {
     await flush();
     expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalledWith('h1', expect.anything());
   });
+
+  it('an explicit refetch with a malformed hash rejects locally without fetching', async () => {
+    mockedOpenrouter.fetchApiKey.mockResolvedValue({ hash: 'h1' } as never);
+    const client = makeClient();
+    const { result } = await renderHook(() => useApiKey('a.b/c', 'management'), {
+      wrapper: wrapper(client),
+    });
+    await flush();
+    await act(async () => {
+      await result.current.refetch().catch(() => undefined);
+    });
+    await flush();
+    expect(mockedOpenrouter.fetchApiKey).not.toHaveBeenCalled();
+    expect(result.current.error).toMatchObject({
+      message: 'Invalid key identifier.',
+    });
+  });
 });
 
 describe('useWorkspaceBudgetsWithEpoch tab return (spillover #18)', () => {
@@ -503,15 +543,28 @@ describe('useWorkspaceBudgetsWithEpoch tab return (spillover #18)', () => {
     await flush();
     expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(1);
 
-    // Age the budgets past their 60s staleTime, then return to the tab.
+    // Age the budgets past their 5-minute staleTime, then return to the tab.
     await act(async () => {
       client.setQueryData(['workspaces', 'budgets', 'ws_1', EPOCH_BEFORE], [], {
-        updatedAt: Date.now() - 120_000,
+        updatedAt: Date.now() - 6 * 60_000,
       });
     });
+    // The rising edge is staggered per workspace: `(simpleHash(id) % 8) *
+    // 250ms`. It must not have fired one millisecond early.
+    const staggerMs = (simpleHash('ws_1') % 8) * 250;
+    expect(staggerMs).toBeGreaterThan(0);
+    jest.useFakeTimers();
     await act(async () => {
       result.current.setFocused(true);
     });
+    await act(async () => {
+      jest.advanceTimersByTime(staggerMs - 1);
+    });
+    expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      jest.advanceTimersByTime(1);
+    });
+    jest.useRealTimers();
     await flush();
     expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(2);
   });
@@ -581,20 +634,27 @@ describe('focus/reconnect gating on the seven stack-screen hooks', () => {
     expect(optionsOf(client, queryKeys.model('m_1'))?.refetchOnReconnect).toBe(false);
   });
 
-  it('focused: the seven gate both policies on; useModel still never refetches on reconnect', async () => {
+  it('focused: account hooks leave both booleans off (the Retry-After-gated return edge owns them); public ones gate on focus', async () => {
     mockUseIsFocused.mockReturnValue(true);
     const client = makeClient();
     await renderAll(client);
 
+    // The six account keys carry no TanStack focus/reconnect policy: their
+    // return refetches run through `useRefetchOnTabReturn`, which gates on
+    // staleness and on any `Retry-After` deadline — a boolean `true` here
+    // refired inside the server-named wait. `useModelEndpoints` is public
+    // and keeps the focused booleans.
     for (const key of sevenKeys()) {
-      expect(optionsOf(client, key)?.refetchOnWindowFocus).toBe(true);
-      expect(optionsOf(client, key)?.refetchOnReconnect).toBe(true);
+      const expected = JSON.stringify(key) === JSON.stringify(queryKeys.modelEndpoints('m_1'));
+      expect(optionsOf(client, key)?.refetchOnWindowFocus).toBe(expected);
+      expect(optionsOf(client, key)?.refetchOnReconnect).toBe(expected);
     }
     expect(
       optionsOf(client, queryKeys.keyInfo('management', EPOCH_BEFORE))?.refetchOnReconnect
-    ).toBe(true);
-    expect(optionsOf(client, queryKeys.model('m_1'))?.refetchOnReconnect).toBe(false);
-    expect(optionsOf(client, queryKeys.model('m_1'))?.refetchOnWindowFocus).toBe(false);
+    ).toBe(false);
+    // `useModel` is public now: focused booleans, like its endpoints sibling.
+    expect(optionsOf(client, queryKeys.model('m_1'))?.refetchOnReconnect).toBe(true);
+    expect(optionsOf(client, queryKeys.model('m_1'))?.refetchOnWindowFocus).toBe(true);
   });
 });
 
@@ -660,32 +720,49 @@ describe('credentialed mutation write guard', () => {
     return { impl, signal: () => captured };
   }
 
-  it('createApiKey threads a signal that aborts when the store leaves connected (no epoch bump)', async () => {
-    const capture = signalCapturing(new Promise(() => undefined) as Promise<never>);
+  it('createApiKey is exempt from the write guard: a verdict flip mid-flight still delivers the secret', async () => {
+    // The mock honours the AbortSignal exactly as the real client does (it
+    // races the outer signal into every attempt), so a guard abort would
+    // reject the pending POST — the exemption is what saves the delivery.
+    let releaseCreated: () => void = () => {};
+    const capture = signalCapturing(
+      new Promise<{ key: string }>((resolve) => {
+        releaseCreated = () => resolve({ key: 'sk-or-v1-secret' } as never);
+      }) as Promise<never>
+    );
     mockedOpenrouter.createApiKey.mockImplementation(capture.impl);
     const client = makeClient();
     const { result } = await renderHook(() => useCreateApiKey('management'), {
       wrapper: wrapper(client),
     });
     let settled = false;
+    let delivered: unknown;
     await act(async () => {
       void result.current
-        .mutateAsync({} as never)
+        .mutateAsync({} as never, { onSuccess: (created) => (delivered = created) })
         .catch(() => undefined)
         .then(() => {
           settled = true;
         });
     });
     await flush();
-    expect(capture.signal()).toBeDefined();
-    expect(capture.signal()?.aborted).toBe(false);
+    // No guard signal is threaded into the create at all.
+    expect(capture.signal()).toBeUndefined();
 
+    // The stored key is found revoked mid-flight: status leaves
+    // `connected` with no epoch bump. The single-attempt POST must not be
+    // aborted out from under its once-only response.
     await act(async () => {
       useCredentialStore.setState({ status: 'disconnected' });
     });
     await flush();
-    expect(capture.signal()?.aborted).toBe(true);
+    expect(settled).toBe(false);
+
+    releaseCreated();
+    await flush();
+    await flush();
     expect(settled).toBe(true);
+    expect(delivered).toMatchObject({ key: 'sk-or-v1-secret' });
   });
 
   it('assignment writes thread a signal that aborts on an epoch swap', async () => {
@@ -766,6 +843,34 @@ describe('guardrail-id hardening', () => {
     expect(counts?.keyCount).toBe(2);
     expect(Number.isNaN(counts?.byGuardrailId['__proto__']?.keyCount)).toBe(false);
   });
+
+  it.each([1.5, -2])(
+    'a fractional/negative changed-row count (%s) is never folded — counts refetch instead',
+    async (data) => {
+      mockedOpenrouter.assignKeysToGuardrail.mockResolvedValue(data as never);
+      const client = makeClient();
+      jest.spyOn(client, 'invalidateQueries');
+      const countsKey = queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE);
+      const seeded = {
+        byGuardrailId: Object.assign(Object.create(null), {
+          gr_1: { keyCount: 3, memberCount: 0 },
+        }),
+        keyCount: 3,
+        memberCount: 0,
+      };
+      client.setQueryData(countsKey, seeded);
+      const { result } = await renderHook(() => useAssignKeys('management'), {
+        wrapper: wrapper(client),
+      });
+      await act(async () => {
+        await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['h1'] });
+      });
+      // The cached counts are untouched (no fractional/negative fold) and
+      // the one counts refetch is the correction path.
+      expect(client.getQueryData(countsKey)).toEqual(seeded);
+      expect(invalidateCallsWith(client, countsKey).length).toBeGreaterThan(0);
+    }
+  );
 });
 
 /* ------------------------------------- refetchType-none settles -- */
@@ -840,6 +945,7 @@ describe('isAmbiguousCreateFailure', () => {
     ['unknown', err('unknown')],
     ['parse', err('parse')],
     ['bad_request 408', err('bad_request', 408)],
+    ['cancelled', err('cancelled')],
   ] as const)('classifies %s as ambiguous (may have committed)', (_label, error) => {
     expect(isAmbiguousCreateFailure(error)).toBe(true);
   });
@@ -853,7 +959,6 @@ describe('isAmbiguousCreateFailure', () => {
     ['rate_limited', err('rate_limited', 429)],
     ['not_found', err('not_found', 404)],
     ['insufficient_credits', err('insufficient_credits', 402)],
-    ['cancelled', err('cancelled')],
   ] as const)('classifies %s as safe to retry plainly', (_label, error) => {
     expect(isAmbiguousCreateFailure(error)).toBe(false);
   });

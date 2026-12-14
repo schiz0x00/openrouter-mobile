@@ -91,7 +91,7 @@ describe('openExternalOrSay', () => {
     await expect(openExternalOrSay(URL, say, 'openrouter.ai/settings/keys')).resolves.toBe(false);
     expect(say).toHaveBeenCalledTimes(1);
     expect(say).toHaveBeenCalledWith(
-      "Couldn't open your browser — go to openrouter.ai/settings/keys yourself."
+      "Couldn't open that page — go to openrouter.ai/settings/keys yourself."
     );
   });
 
@@ -104,7 +104,7 @@ describe('openExternalOrSay', () => {
     await expect(openExternalOrSay('', say, 'openrouter.ai/keys')).resolves.toBe(false);
     expect(openURL).not.toHaveBeenCalled();
     expect(say).toHaveBeenCalledWith(
-      "Couldn't open your browser — go to openrouter.ai/keys yourself."
+      "Couldn't open that page — go to openrouter.ai/keys yourself."
     );
   });
 });

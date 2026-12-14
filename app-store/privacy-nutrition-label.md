@@ -71,8 +71,10 @@ answering "No" is:
    directly, favicons through OpenRouter's `image-proxy` (which retrieves them from
    Google's `t0.gstatic.com` faviconV2 using only the lab's public homepage URL), and
    public https lab/provider icon URLs from OpenRouter's provider list through the same
-   proxy (only public https URLs are proxied — literal-IP, localhost and private-network
-   targets are rejected before fetching) — with no `Authorization` header, so no key or
+   proxy (only public https URLs are proxied — literal-IP, localhost and metadata-host
+   targets are rejected by the app before fetching (syntactic checks only, no DNS
+   resolution); whether the proxy refuses targets resolving to private addresses is
+   OpenRouter server behaviour not verified by the app) — with no `Authorization` header, so no key or
    account data rides a logo request.
 3. **Apple's own data-type list has no "credential" or "API key" category.** The closest
    is "User ID", and the OpenRouter user id is exactly that — `GET /api/v1/key` returns
@@ -116,7 +118,7 @@ collects nothing for anyone but the user.
 
 | Claim | Evidence in the repository |
 | --- | --- |
-| No backend of any kind | The device contacts one host: `openrouter.ai` — account requests to `https://openrouter.ai/api/v1` (`src/lib/api/client.ts`), the provider-icon list and logo image-proxy under `https://openrouter.ai/api/frontend/v1`, and hosted logos under `https://openrouter.ai/images/icons/` (`src/lib/catalog/vendorLogos.ts`). The image-proxy is OpenRouter's own route; it retrieves favicons upstream from Google's `t0.gstatic.com/faviconV2` using only the lab's public homepage URL, and it likewise proxies public https lab/provider icon URLs from OpenRouter's provider list through the same proxy — only public https URLs are proxied, and literal-IP, localhost and private-network targets are rejected before fetching. Logo requests carry no API key or account data. |
+| No backend of any kind | The device contacts one host: `openrouter.ai` — account requests to `https://openrouter.ai/api/v1` (`src/lib/api/client.ts`), the provider-icon list and logo image-proxy under `https://openrouter.ai/api/frontend/v1`, and hosted logos under `https://openrouter.ai/images/icons/` (`src/lib/catalog/vendorLogos.ts`). The image-proxy is OpenRouter's own route; it retrieves favicons upstream from Google's `t0.gstatic.com/faviconV2` using only the lab's public homepage URL, and it likewise proxies public https lab/provider icon URLs from OpenRouter's provider list through the same proxy — only public https URLs are proxied, and literal-IP, localhost and metadata-host targets are rejected by the app before fetching (syntactic checks only, no DNS resolution); whether the proxy refuses targets resolving to private addresses is OpenRouter server behaviour not verified by the app. Logo requests carry no API key or account data. |
 | No analytics SDK | `package.json` dependencies contain no analytics or crash package. No `@react-native-firebase`, no `sentry`, no `segment`, no `posthog`, no `mixpanel`, no `amplitude`, no `expo-analytics`. |
 | No crash reporter | No crash SDK in dependencies; no unhandled-error reporting call in `src/`. Errors are surfaced in the UI as typed `ApiError` values (`src/lib/api/errors.ts`). |
 | No advertising | No ad SDK in dependencies; no ad surfaces in the UI. |
@@ -129,16 +131,16 @@ collects nothing for anyone but the user.
 
 | Value | Storage | Source |
 | --- | --- | --- |
-| OpenRouter API key | iOS Keychain / Android Keystore, `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` | `src/lib/storage/vault.ts:345-351` |
-| Redacted key label + tier + user id | `AsyncStorage`, key `or.credentialProfile.v1` | `src/lib/storage/vault.ts:34` |
-| Theme preference | `AsyncStorage`, key `or.theme.v1` | `src/theme/ThemeProvider.tsx:18` |
+| OpenRouter API key | iOS Keychain / Android Keystore, `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` | `src/lib/storage/vault.ts:684-691` |
+| Redacted key label + tier + user id | `AsyncStorage`, key `or.credentialProfile.v1` | `src/lib/storage/vault.ts:50` |
+| Theme preference | `AsyncStorage`, key `or.theme.v1` | `src/theme/ThemeProvider.tsx:22` |
 | Marketplace-visibility preference | `AsyncStorage`, key `or.appVisibility.v1` (literal `'hidden'` when on) | `src/lib/storage/preferences.ts` |
 
 The credential profile is the row that makes the "Identifiers → User ID" answer the
 honest one: `creator_user_id` comes back on `GET /api/v1/key` and is written to
 `or.credentialProfile.v1`, where it stays — it is never sent anywhere. What is sent
 on every authenticated request is the API key itself (`Authorization: Bearer …`,
-`attempt()` in `src/lib/api/client.ts` line 578), from which OpenRouter derives the
+`attempt()` in `src/lib/api/client.ts` line 611), from which OpenRouter derives the
 account server-side.
 
 The theme and marketplace-visibility preferences are not account data and are not
@@ -170,7 +172,7 @@ These are OpenRouter's public app-ranking attribution fields. They are set to co
 build time; there is no per-user value, and they are not read from device state. One
 further header is conditional, not constant: `X-OpenRouter-App-Visibility: hidden` is
 sent only when the user turns on the marketplace-visibility toggle in Settings
-(`appHiddenFromMarketplace` in `attempt()` in `src/lib/api/client.ts` line 480). Sent on API
+(`appHiddenFromMarketplace` in `attempt()` in `src/lib/api/client.ts` line 513). Sent on API
 requests — account, public catalog and the connect check; logo loads send neither
 header.
 
@@ -182,7 +184,9 @@ faviconV2 service. A provider-list icon lookup likewise sends only that icon's p
 https URL — nothing about the user — as the `url` parameter to the same image-proxy:
 public https lab/provider icon URLs from OpenRouter's provider list are fetched through
 that proxy, and only public https URLs are proxied (literal-IP, localhost and
-private-network targets are rejected by the app before fetching). Neither lookup is a
+metadata-host targets are rejected by the app before fetching (syntactic checks
+only, no DNS resolution); whether the proxy refuses targets resolving to
+private addresses is OpenRouter server behaviour not verified by the app). Neither lookup is a
 tracking domain: no identifier is sent to either, and neither is used to profile the
 user across apps or sites.
 

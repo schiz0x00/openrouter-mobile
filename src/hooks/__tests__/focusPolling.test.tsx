@@ -5,11 +5,13 @@
  * never; a focused tab polls). This suite pins the other half of the
  * contract — what a *foreground return* does, per query class:
  *
- *   - a credential query that opted in (`useCredits`,
- *     `refetchOnWindowFocus: true`) refetches exactly once when it is stale;
- *   - the public catalog (`useModels`, explicitly `false` since Wave 5)
- *     does not refetch on focus even when stale — the megabyte catalog is
- *     never re-read because the user peeked at the app switcher.
+ *   - a credential query that opted in (`useCredits`, via the
+ *     Retry-After-gated return edge) refetches exactly once when it is stale;
+ *   - the public catalog (`useModels`, focus-gated booleans like
+ *     `useModelEndpoints`) refetches on focus when stale and focused — a
+ *     same-tab foreground return is not a navigation-focus change, so the
+ *     tab-return edge alone left it arbitrarily stale — and never while
+ *     blurred.
  *
  * Foreground return is simulated through React Query's own `focusManager`,
  * the same signal the root layout wires to `AppState`, not through a mock
@@ -212,7 +214,7 @@ describe('foreground return', () => {
     client.clear();
   });
 
-  it('the public catalog does not refetch on focus even when stale', async () => {
+  it('the public catalog refetches on focus when stale (same-tab foreground return)', async () => {
     mockedOpenrouter.fetchModels.mockResolvedValue([] as never);
     const client = makeClient();
 
@@ -228,7 +230,9 @@ describe('foreground return', () => {
       focusManager.setFocused(true);
       await jest.advanceTimersByTimeAsync(0);
     });
-    expect(mockedOpenrouter.fetchModels).toHaveBeenCalledTimes(1);
+    // Stale + focused: exactly one re-read. The 60-minute staleTime, not a
+    // blanket opt-out, is what keeps this from becoming a refetch storm.
+    expect(mockedOpenrouter.fetchModels).toHaveBeenCalledTimes(2);
     client.clear();
   });
 

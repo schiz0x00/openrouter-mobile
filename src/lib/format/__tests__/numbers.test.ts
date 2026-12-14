@@ -25,6 +25,7 @@
  */
 
 import {
+  CAP_UNAVAILABLE_LABEL,
   compactNumber,
   decimalSeed,
   formatCap,
@@ -41,7 +42,6 @@ import {
   formatTickValue,
   formatTokens,
   parseAmountInput,
-  tickDecimalsForMax,
 } from '../numbers';
 
 describe('formatMoney', () => {
@@ -172,6 +172,24 @@ describe('formatMoney', () => {
     expect(formatMoney(Number.POSITIVE_INFINITY)).toBe('—');
   });
 
+  it('names huge finite magnitudes exponentially instead of expanding them', () => {
+    // The finite-only money fields admit 1e308. Unguarded, the compact path
+    // printed `$1000000T` at 1e18 (and `$1e+296T` at 1e308 via the T band),
+    // while the fixed-decimals path expanded to a 415-character grouped
+    // string — the exact failure `formatPricePer1M`'s 1e21 guard exists for.
+    expect(formatMoney(1e15)).toBe('$1e+15');
+    expect(formatMoney(1e18)).toBe('$1e+18');
+    expect(formatMoney(1e21)).toBe('$1e+21');
+    expect(formatMoney(1e308)).toBe('$1e+308');
+    expect(formatMoney(-1e308)).toBe('-$1e+308');
+    // The grouped paths are guarded too: fixed decimals and an explicit
+    // non-compact request both name the magnitude at the 1e21 seam.
+    expect(formatMoney(1e308, { decimals: 2 })).toBe('$1e+308');
+    expect(formatMoney(1e21, { compact: false })).toBe('$1e+21');
+    expect(formatMoney(1e308, { withUnit: true })).toBe('$1e+308 USD');
+    expect(formatMoney(1e308).length).toBeLessThan(20);
+  });
+
   it('honours the bare, decimals and unit options', () => {
     expect(formatMoney(12.3, { bare: true })).toBe('12.30');
     expect(formatMoney(12.3, { decimals: 0 })).toBe('$12');
@@ -277,30 +295,6 @@ describe('formatMoneyAxis', () => {
     // And at a 1e-11 domain (13 places needed) the labels still never repeat.
     const labels11 = [0, 2.5e-12, 5e-12, 7.5e-12, 1e-11].map((t) => formatMoneyAxis(t, 1e-11));
     expect(new Set(labels11).size).toBe(labels11.length);
-  });
-});
-
-describe('tickDecimalsForMax', () => {
-  it('gives sub-cent money domains enough places to tell ticks apart', () => {
-    // One guard digit past the step's own place: 0.004/4 = 0.001 needs 3,
-    // and the guard makes it 4 so adjacent ticks cannot round together.
-    expect(tickDecimalsForMax(0.004, 'money')).toBe(4);
-    expect(tickDecimalsForMax(0.04, 'money')).toBe(3);
-    expect(tickDecimalsForMax(1, 'money')).toBe(2);
-    // Everyday domains stay at everyday precision.
-    expect(tickDecimalsForMax(5000, 'money')).toBe(0);
-    expect(tickDecimalsForMax(100, 'money')).toBe(0);
-  });
-
-  it('keeps counts integral and degrades unusable maxima to defaults', () => {
-    expect(tickDecimalsForMax(5000, 'count')).toBe(0);
-    expect(tickDecimalsForMax(5000, 'tokens')).toBe(0);
-    expect(tickDecimalsForMax(0.004, 'count')).toBe(0);
-    expect(tickDecimalsForMax(Number.NaN, 'money')).toBe(2);
-    expect(tickDecimalsForMax(0, 'money')).toBe(2);
-    expect(tickDecimalsForMax(Number.NEGATIVE_INFINITY, 'count')).toBe(0);
-    expect(tickDecimalsForMax(250, 'duration')).toBe(0);
-    expect(tickDecimalsForMax(5000, 'duration')).toBe(1);
   });
 });
 
@@ -443,6 +437,24 @@ describe('compactNumber', () => {
     expect(compactNumber(999_400)).toBe('999K');
     expect(compactNumber(12_400)).toBe('12.4K');
   });
+
+  it('names magnitudes past the T band exponentially instead of printing 1000T', () => {
+    // T is the largest unit that exists: 1e15 scaled to 1000T, 1e18 to
+    // 1000000T, 1e21 to 1000000000T — wider than the figure replaced and
+    // unreadable in the hero/tile. From 1e15 the magnitude is named
+    // exponentially, sign preserved.
+    expect(compactNumber(1e15)).toBe('1e+15');
+    expect(compactNumber(1.5e15)).toBe('1.5e+15');
+    expect(compactNumber(1e18)).toBe('1e+18');
+    expect(compactNumber(1e21)).toBe('1e+21');
+    expect(compactNumber(1e308)).toBe('1e+308');
+    expect(compactNumber(-1e15)).toBe('-1e+15');
+    // The rounding carry into T's thousand goes exponential too, instead
+    // of the unpromotable `1000T`.
+    expect(compactNumber(999_999_999_999_999)).toBe('1e+15');
+    // Just below the seam the T form still stands.
+    expect(compactNumber(9e14)).toBe('900T');
+  });
 });
 
 describe('formatTokens', () => {
@@ -477,6 +489,14 @@ describe('formatTokens', () => {
     expect(formatTokens(-999.6)).toBe('-1K');
     // Just below the seam it stays exact.
     expect(formatTokens(999.4)).toBe('999');
+  });
+
+  it('names huge token counts exponentially instead of a millionfold T', () => {
+    // Via `compactNumber` on the compact path, via `formatInteger`'s 1e21
+    // seam when forced exact: never `1000000T` or a 309-digit integer.
+    expect(formatTokens(1e30)).toBe('1e+30');
+    expect(formatTokens(1e308)).toBe('1e+308');
+    expect(formatTokens(1e21, false)).toBe('1e+21');
   });
 
   it('rounds fractional token counts below the compact threshold', () => {
@@ -655,6 +675,18 @@ describe('formatDuration', () => {
   it('returns a dash for null', () => {
     expect(formatDuration(null)).toBe('—');
   });
+
+  it('names a huge duration exponentially instead of an exponent mid-figure', () => {
+    // 1e308 ms decomposed to `2.777…e+301 h 10 m` — an exponent stranded
+    // inside the hours figure of the number it was sizing. Past 1e15 ms
+    // the magnitude is named in the input unit on both duration surfaces.
+    expect(formatDuration(1e15)).toBe('1e+15 ms');
+    expect(formatDuration(1e308)).toBe('1e+308 ms');
+    expect(formatDuration(-1e308)).toBe('-1e+308 ms');
+    expect(formatDurationAxis(1e308)).toBe('1e+308ms');
+    // Ordinary magnitudes keep their decomposition.
+    expect(formatDuration(7_200_000)).toBe('2 h 00 m');
+  });
 });
 
 describe('decimalSeed', () => {
@@ -724,6 +756,16 @@ describe('formatRate', () => {
     // Just below the seam the 1 dp form still stands.
     expect(formatRate(9.94, 'tok/s')).toBe('9.9 tok/s');
   });
+
+  it('names a huge rate exponentially instead of a sixteen-digit string', () => {
+    // `toFixed` printed `1e+21` only by accident past 1e21 (with the full
+    // mantissa), and a bare sixteen-digit integer at 1e15. Past 1e15 the
+    // magnitude is named exponentially, trimmed, sign preserved.
+    expect(formatRate(1e15, 'tok/s')).toBe('1e+15 tok/s');
+    expect(formatRate(1.5e21, 'tok/s')).toBe('1.5e+21 tok/s');
+    expect(formatRate(1e308, 'tok/s')).toBe('1e+308 tok/s');
+    expect(formatRate(-1e21, 'tok/s')).toBe('-1e+21 tok/s');
+  });
 });
 
 describe('formatCap', () => {
@@ -736,6 +778,19 @@ describe('formatCap', () => {
     expect(formatCap(0)).toBe('No spend cap');
     expect(formatCap(null)).toBe('No spend cap');
     expect(formatCap(undefined)).toBe('No spend cap');
+  });
+
+  it('never presents a negative (invalid) cap as a functioning cap', () => {
+    // `formatCap(-5)` used to fall through to `formatMoney` and render
+    // `-$5.00` — containment that does not exist, beside a workspace budget
+    // row's "Spend not shown". The shared formatter now owns the guard the
+    // guardrail card carried locally, in that card's wording.
+    expect(formatCap(-5)).toBe('Cap unavailable');
+    expect(formatCap(-5)).toBe(CAP_UNAVAILABLE_LABEL);
+    expect(formatCap(-0.5)).toBe('Cap unavailable');
+    expect(formatCap(-500)).toBe(CAP_UNAVAILABLE_LABEL);
+    expect(formatCap(-5)).not.toContain('-$');
+    expect(formatCap(-500)).not.toContain('-$');
   });
 
   it('renders a real amount as money', () => {

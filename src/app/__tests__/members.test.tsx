@@ -36,14 +36,18 @@ import MembersScreen, {
 } from '../members';
 import { ApiError } from '../../lib/api/errors';
 import type { OrganizationMember } from '../../lib/api/schemas';
+import { queryKeys } from '../../hooks/queryKeys';
 import { useCredentialStore } from '../../state/credential';
+import { themes, TypeScale } from '../../theme/tokens';
 import {
   givenApi,
   givenApiFailure,
+  harnessQueryClients,
   mockedOpenrouter,
   renderScreen,
   resetApi,
   routerMock,
+  setIsFocused,
   waitFor,
 } from '../../testing/screen';
 
@@ -110,6 +114,46 @@ function ancestorsOf(node: { parent: unknown }): TestNode[] {
  */
 function ancestorRoles(node: { parent: unknown }): unknown[] {
   return ancestorsOf(node).map((ancestor) => ancestor.props.accessibilityRole);
+}
+
+type HostNode = { type?: unknown; props?: Record<string, unknown>; children?: unknown[] };
+
+/** All descendant string leaves of a host node, in tree order. */
+function subtreeText(node: unknown): string[] {
+  if (typeof node === 'string') return [node];
+  if (!node || typeof node !== 'object') return [];
+  const children = (node as HostNode).children;
+  return (Array.isArray(children) ? children : []).flatMap(subtreeText);
+}
+
+/**
+ * The deepest host node carrying the given exact text together with an
+ * accessibilityState (a button host) — for pins on host-observable state
+ * (disabled/busy) rather than composite props the host tree does not keep.
+ */
+function hostWithTextAndState(
+  root: unknown,
+  text: string
+): { props: Record<string, unknown> } | undefined {
+  let best: { props: Record<string, unknown> } | undefined;
+  let bestLength = Number.POSITIVE_INFINITY;
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    const current = node as HostNode;
+    const texts = subtreeText(current);
+    const joined = texts.join(' ');
+    if (
+      texts.includes(text) &&
+      current.props?.accessibilityState !== undefined &&
+      joined.length < bestLength
+    ) {
+      best = current as { props: Record<string, unknown> };
+      bestLength = joined.length;
+    }
+    (Array.isArray(current.children) ? current.children : []).forEach(walk);
+  };
+  walk(root);
+  return best;
 }
 
 beforeEach(() => {
@@ -392,6 +436,13 @@ describe('header counts against the reported total', () => {
     expect(result.queryByText(/Showing .* of .* members/)).toBeNull();
     expect(result.queryByText('Members shown')).toBeNull();
     expect(result.getByText('Members')).toBeTruthy();
+    // The complete-roster detail states the proven total, not filler copy.
+    const membersDetail = result.getByText('of 2 total');
+    expect(membersDetail).toBeTruthy();
+    // Six detail lines: at 2.0x Dynamic Type the longest qualifier detail
+    // needs five lines in a 142dp cell and must not ellipsize its tail.
+    expect(membersDetail.props.numberOfLines).toBe(6);
+    expect(result.queryByText(/In the response OpenRouter returned/)).toBeNull();
   });
 
   it('never asserts a total the route did not report, and qualifies to loaded', async () => {
@@ -429,6 +480,10 @@ describe('header counts against the reported total', () => {
     expect(result.getByText('Members')).toBeTruthy();
     expect(result.getByText('Every member carries one')).toBeTruthy();
     expect(result.queryByText(/Showing 2 loaded members/)).toBeNull();
+    // Completeness proven by the empty page (null total): the detail says
+    // everything loaded is shown, rather than filler copy.
+    expect(result.getByText('All loaded')).toBeTruthy();
+    expect(result.queryByText(/In the response OpenRouter returned/)).toBeNull();
   });
 });
 
@@ -501,6 +556,31 @@ describe('credential gates', () => {
       pathname: '/connect',
       params: { intent: 'management' },
     });
+  });
+
+  it('re-arms Connect after blur→refocus, so coming back from /connect can push again', async () => {
+    const result = await renderScreen(<MembersScreen />, { tier: null });
+    await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+    await fireEvent.press(result.getByText('Connect a key'));
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    setIsFocused(false);
+    try {
+      onlineManager.setOnline(false);
+      await act(async () => {});
+      setIsFocused(true);
+      onlineManager.setOnline(true);
+      await act(async () => {});
+      await fireEvent.press(result.getByText('Connect a key'));
+      expect(routerMock.push).toHaveBeenCalledTimes(2);
+      expect(routerMock.push).toHaveBeenLastCalledWith({
+        pathname: '/connect',
+        params: { intent: 'management' },
+      });
+    } finally {
+      setIsFocused(true);
+      onlineManager.setOnline(true);
+    }
   });
 });
 
@@ -662,6 +742,93 @@ describe('load more paging', () => {
     expect(result.getByText('Load more members')).toBeTruthy();
   });
 
+  it('re-enables Load more when page 1 changes during the first load-more fetch (#15)', async () => {
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      (params: { offset?: number }) =>
+        params?.offset === 2
+          ? new Promise((resolve) => {
+              deferred.resolve = resolve;
+            })
+          : Promise.resolve({ data: [ALICE, BOB], totalCount: 3 })
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more members'));
+    const loadMoreState = () =>
+      hostWithTextAndState(result.root, 'Load more members')?.props.accessibilityState as
+        { disabled?: boolean; busy?: boolean } | undefined;
+    await waitFor(() => expect(loadMoreState()).toMatchObject({ disabled: true, busy: true }));
+
+    // Page 1 lands a fresh array identity while the *first* load-more is in
+    // flight (no extras/cursor yet, so the render-phase reset cannot fire):
+    // the stranded-spinner latch must still clear.
+    const client = harnessQueryClients[harnessQueryClients.length - 1];
+    if (!client) throw new Error('harness query client missing');
+    const epoch = useCredentialStore.getState().epoch;
+    await act(async () => {
+      // Changed content, so no structural-sharing ref preservation: this is
+      // the genuinely-new-page-1 case the anchor reset exists for.
+      client.setQueryData(queryKeys.organizationMembers('management', epoch), {
+        data: [{ ...ALICE, first_name: 'Alicia' }, BOB],
+        totalCount: 3,
+      });
+    });
+    await waitFor(() => expect(loadMoreState()).toMatchObject({ disabled: false, busy: false }));
+
+    // The superseded page is discarded, not appended.
+    await act(async () => {
+      deferred.resolve?.({ data: [CAROL], totalCount: 3 });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(result.queryByText('Carol Example')).toBeNull();
+  });
+
+  it('keeps loaded pages on screen during a slow refresh, discards them only if page 1 advances (#20)', async () => {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 2
+          ? { data: [CAROL], totalCount: 3 }
+          : { data: [ALICE, BOB], totalCount: 3 }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy());
+
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      (params: { offset?: number }) =>
+        params?.offset === 2
+          ? Promise.resolve({ data: [CAROL], totalCount: 3 })
+          : new Promise((resolve) => {
+              deferred.resolve = resolve;
+            })
+    );
+    const list = result.getByTestId('members-list');
+    await act(async () => {
+      void list.props.refreshControl.props.onRefresh();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Mid-flight: the tail (and the pinned search over it) has not been
+    // blanked while the refresh merely runs.
+    expect(result.getByText('Carol Example')).toBeTruthy();
+    expect(result.getByTestId('members-search')).toBeTruthy();
+
+    await act(async () => {
+      // A changed name: a byte-identical page 1 keeps structural sharing's
+      // ref and correctly keeps the extras anchored.
+      deferred.resolve?.({
+        data: [{ ...ALICE, first_name: 'Alicia' }, BOB],
+        totalCount: 3,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Page 1 genuinely advanced (new identity): extras are discarded then.
+    await waitFor(() => expect(result.queryByText('Carol Example')).toBeNull());
+    expect(result.getByText('Alicia Example')).toBeTruthy();
+  });
+
   it('drops page-2 rows when the credential epoch changes (account swap)', async () => {
     const frankB = makeMember({
       id: 'm-frank-b',
@@ -789,7 +956,7 @@ describe('load more paging', () => {
     expect(result.getByText('Load more members')).toBeTruthy();
   });
 
-  it('restores loaded extra pages when a pull-to-refresh fails (#15)', async () => {
+  it('keeps loaded extra pages when a pull-to-refresh fails (#20)', async () => {
     let failRefetch = false;
     (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
       async (params: { offset?: number }) => {
@@ -805,8 +972,9 @@ describe('load more paging', () => {
     await fireEvent.press(result.getByText('Load more members'));
     await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy());
 
-    // A failed refetch keeps page 1 in the query, so the snapshot must
-    // restore the loaded extras instead of destroying them.
+    // A failed refetch keeps page 1 in the query, so the loaded extras
+    // stay anchored to it (never cleared at refresh start, so nothing to
+    // restore).
     failRefetch = true;
     const list = result.getByTestId('members-list');
     const refreshControl = list.props.refreshControl as { props: { onRefresh: () => void } };
@@ -934,11 +1102,42 @@ describe('pinned search', () => {
     await fireEvent.press(result.getByText('Load more members'));
     await waitFor(() =>
       expect(mockedOpenrouter.fetchOrganizationMembers).toHaveBeenCalledWith(
-        expect.objectContaining({ offset: 2 })
+        expect.objectContaining({ offset: 2 }),
+        expect.anything()
       )
     );
     await fireEvent.press(result.getByText('Clear search'));
     await waitFor(() => expect(result.getByText('Carol Example')).toBeTruthy(), { timeout: 3000 });
+  });
+
+  it('surfaces a zero-match Load-more failure beside its button, exactly once', async () => {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (params?.offset === 2) {
+          throw new ApiError({ kind: 'server', message: 'The next members page failed.' });
+        }
+        return { data: [ALICE, BOB], totalCount: 40 };
+      }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    await fireEvent.changeText(result.getByTestId('members-search'), 'zzz');
+    await waitFor(() => expect(result.getByText(/No members match/)).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.getAllByText('Load more members')).toHaveLength(1);
+
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText('The next members page failed.')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    // Beside the empty-state button — and not duplicated in the footer,
+    // below the fold where the press produced no visible result.
+    expect(result.getAllByText('The next members page failed.')).toHaveLength(1);
+    expect(result.getByText(/No members match/)).toBeTruthy();
   });
 });
 
@@ -957,13 +1156,28 @@ describe('row grouping, header counts and avatar wells', () => {
     expect(result.getByLabelText('Admin, 1')).toBeTruthy();
 
     const initials = result.getByText('AE', { includeHiddenElements: true });
-    const avatarStyle = ancestorsOf(initials)
-      .map(
-        (ancestor) =>
-          StyleSheet.flatten(ancestor.props.style as never) as Record<string, unknown> | undefined
-      )
-      .find((flat) => flat && 'borderColor' in flat && 'borderWidth' in flat);
+    // Bound to the Avatar container itself — the nearest ancestor host View
+    // directly wrapping the initials — never a search over all ancestors:
+    // the bordered row-card Surface several levels up satisfies any
+    // "some ancestor carries a border" search, so the previous assertion
+    // stayed green even if Avatar's own border (the `MemberRow` style)
+    // regressed away. The shape match pins *which* node this is (Avatar's
+    // fixed centred square), so the border assertions cannot fall through
+    // to the card, and the colour must be `borderStrong` exactly — the
+    // card's `border` colour fails it.
+    const avatar = ancestorsOf(initials)[0];
+    const avatarStyle = StyleSheet.flatten(avatar?.props.style as never) as
+      Record<string, unknown> | undefined;
+    expect(avatarStyle).toMatchObject({
+      width: 36,
+      height: 36,
+      alignItems: 'center',
+      justifyContent: 'center',
+    });
     expect(avatarStyle?.borderWidth).toBeGreaterThan(0);
+    expect([themes.light.colors.borderStrong, themes.dark.colors.borderStrong]).toContain(
+      avatarStyle?.borderColor
+    );
   });
 
   it('lets the role detail wrap to two lines and stat details past two lines', async () => {
@@ -980,7 +1194,9 @@ describe('row grouping, header counts and avatar wells', () => {
     expect(detail).toBeTruthy();
     // The row's one accessible stop still carries the role when ungrouped.
     expect(result.getByLabelText('Dave Example, dave@example.com, Role not reported')).toBeTruthy();
-    expect(result.getByText('1 with no role on the record').props.numberOfLines).toBe(4);
+    // Six lines, not four: at 2.0x Dynamic Type in a 142dp cell the longest
+    // qualifier detail needs five, and four ellipsized its tail away.
+    expect(result.getByText('1 with no role on the record').props.numberOfLines).toBe(6);
   });
 });
 
@@ -1071,6 +1287,73 @@ describe('retained personal-account notices', () => {
       // The paused retry is disabled, not a live tap that would no-op (#19).
       const retry = result.getByLabelText('Retry member list');
       expect(retry.props.accessibilityState?.disabled).toBe(true);
+      // The personal-account "Check again" reads the same way while paused:
+      // disabled-offline, never a perpetual spinner for a read that is not
+      // running (`loading` is also `busy` in Button, so paused-in-spinner
+      // would read as in-flight forever).
+      const checkAgain = result.getByText('Check again');
+      const checkAgainButton = ancestorsOf(checkAgain).find(
+        (ancestor) => ancestor.props.accessibilityState != null
+      );
+      expect(checkAgainButton?.props.accessibilityState).toEqual(
+        expect.objectContaining({ disabled: true, busy: false })
+      );
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+});
+
+/* -------------------------------- retained non-empty roster notices (#22) -- */
+
+describe('retained non-empty roster refresh notices', () => {
+  it('shows a header PartialNotice with a retry when a background refresh fails over a loaded roster', async () => {
+    givenRoster([ALICE], 1);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.queryByText("Couldn't refresh the member list")).toBeNull();
+
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const list = result.getByTestId('members-list');
+    const refreshControl = list.props.refreshControl as { props: { onRefresh: () => void } };
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
+    await waitFor(() => expect(result.getByText("Couldn't refresh the member list")).toBeTruthy(), {
+      timeout: 3000,
+    });
+    // The retained roster stays on screen behind the notice, and its retry
+    // is operable (not busy/paused) once the failed read has settled.
+    expect(result.getByText('Alice Example')).toBeTruthy();
+    const retry = result.getByLabelText('Retry member list');
+    expect(retry.props.accessibilityState?.disabled).not.toBe(true);
+  });
+
+  it('shows the offline header notice when a refresh is paused over a loaded roster', async () => {
+    givenRoster([ALICE], 1);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    onlineManager.setOnline(false);
+    try {
+      const list = result.getByTestId('members-list');
+      const refreshControl = list.props.refreshControl as { props: { onRefresh: () => void } };
+      await act(async () => {
+        refreshControl.props.onRefresh();
+      });
+      await waitFor(() =>
+        expect(result.getByText(/You're offline — showing the last member list/)).toBeTruthy()
+      );
+      expect(result.getByText('Alice Example')).toBeTruthy();
+      // The paused retry is disabled, not a live tap that would no-op.
+      const retry = result.getByLabelText('Retry member list');
+      expect(retry.props.accessibilityState?.disabled).toBe(true);
     } finally {
       onlineManager.setOnline(true);
     }
@@ -1105,6 +1388,47 @@ describe('load-more credential guard', () => {
       });
     } finally {
       useCredentialStore.setState({ verify: originalVerify });
+    }
+  });
+
+  it('binds the paged read to a credential guard signal and aborts it on epoch change', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const epochAtStart = useCredentialStore.getState().epoch;
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }, signal?: AbortSignal) => {
+        if (params?.offset === 2) {
+          capturedSignal = signal;
+          // Hang until the guard aborts, like a backoff sleep would.
+          return await new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () =>
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+            );
+          });
+        }
+        return { data: [ALICE, BOB], totalCount: 40 };
+      }
+    );
+    try {
+      const result = await renderScreen(<MembersScreen />);
+      await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy(), {
+        timeout: 3000,
+      });
+
+      await fireEvent.press(result.getByText('Load more members'));
+      await waitFor(() => expect(capturedSignal).toBeDefined(), { timeout: 3000 });
+      expect(typeof capturedSignal?.aborted).toBe('boolean');
+
+      // An epoch swap mid-flight aborts the signal: the client's retry loop
+      // can no longer replay the pinned credential after the swap.
+      await act(async () => {
+        useCredentialStore.setState({ epoch: epochAtStart + 1 });
+      });
+      await waitFor(() => expect(capturedSignal?.aborted).toBe(true), { timeout: 3000 });
+      // The abort is swallowed by the guard check, never surfaced as a
+      // load-more failure under the new credential's fresh roster.
+      expect(result.queryByText('Aborted')).toBeNull();
+    } finally {
+      useCredentialStore.setState({ epoch: epochAtStart });
     }
   });
 });
@@ -1150,6 +1474,11 @@ describe('match-count reserved slot', () => {
     const flat = StyleSheet.flatten(slot.props.style as never) as Record<string, unknown>;
     expect(typeof flat.minHeight).toBe('number');
     expect(flat.minHeight as number).toBeGreaterThan(0);
+    // Two scaled caption lines, not one: the longest match line wraps to a
+    // second line at fontScale ≳1.3, and a one-line `minHeight` slot would
+    // grow a full line (shoving the roster) the moment a search settles.
+    // (The jest window reports fontScale 2, hence ×2 lines ×2 scale.)
+    expect(flat.minHeight).toBe(TypeScale.caption.lineHeight * 2 * 2);
     expect(result.queryByTestId('members-match-count')).toBeNull();
 
     await fireEvent.changeText(result.getByTestId('members-search'), 'ali');
@@ -1229,7 +1558,8 @@ describe('empty first page with a positive server total', () => {
     });
     // Offset from the raw page-1 length (0 here), not the deduped shown count.
     expect(mockedOpenrouter.fetchOrganizationMembers).toHaveBeenCalledWith(
-      expect.objectContaining({ offset: 0, limit: 100 })
+      expect.objectContaining({ offset: 0, limit: 100 }),
+      expect.anything()
     );
   });
 

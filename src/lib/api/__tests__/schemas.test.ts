@@ -10,6 +10,7 @@
 import {
   GENERATION_ID_MAX_LENGTH,
   activitySchema,
+  assignedCountSchema,
   analyticsQuerySchema,
   apiKeyListSchema,
   byokCredentialListSchema,
@@ -21,6 +22,7 @@ import {
   generationContentSchema,
   generationSchema,
   guardrailListSchema,
+  guardrailSchema,
   keyAssignmentListSchema,
   keyInfoSchema,
   memberAssignmentListSchema,
@@ -30,6 +32,7 @@ import {
   modelPricingSchema,
   organizationMemberListSchema,
   organizationMemberSchema,
+  unassignedCountSchema,
   providerListSchema,
   modelEndpointsEnvelopeSchema,
   zdrEndpointListSchema,
@@ -40,6 +43,7 @@ import {
   workspaceSchema,
 } from '../schemas';
 import { GENERATION_ID_MAX_LENGTH as ACTIVITY_GENERATION_ID_MAX_LENGTH } from '../../../app/activity-generation-id';
+import { INTEGRATIONS_URL, KEYS_URL, WORKSPACES_URL } from '../capabilities';
 import { ApiError } from '../errors';
 import {
   assignKeysToGuardrail,
@@ -1038,6 +1042,53 @@ describe('guardrailListSchema', () => {
     }
   });
 
+  it('canonicalises reset_interval case and padding, blank reading as lifetime (#16)', () => {
+    const guardrail = guardrailListSchema.safeParse({
+      data: [{ ...GUARDRAIL, reset_interval: ' Daily ' }],
+      total_count: 1,
+    });
+    expect(guardrail.success).toBe(true);
+    if (guardrail.success) {
+      expect(guardrail.data.data?.[0]?.reset_interval).toBe('daily');
+    }
+
+    for (const [raw, expected] of [
+      ['WEEKLY', 'weekly'],
+      [' monthly ', 'monthly'],
+      ['', 'lifetime'],
+      ['   ', 'lifetime'],
+    ] as const) {
+      const budget = workspaceBudgetListSchema.safeParse({
+        data: [{ id: 'b1', limit_usd: 10, reset_interval: raw }],
+      });
+      expect(budget.success).toBe(true);
+      if (budget.success && !Array.isArray(budget.data)) {
+        expect(budget.data.data[0]?.reset_interval).toBe(expected);
+      }
+    }
+
+    // Null stays untouched: it is the lifetime budget's wire form
+    // (`.nullish()` call sites), distinct from the blank-string reading.
+    const nulled = workspaceBudgetListSchema.safeParse({
+      data: [{ id: 'b1', limit_usd: 10, reset_interval: null }],
+    });
+    expect(nulled.success).toBe(true);
+    if (nulled.success && !Array.isArray(nulled.data)) {
+      expect(nulled.data.data[0]?.reset_interval).toBeNull();
+    }
+  });
+
+  it('does not normalise other open enums (resetInterval-only scope, #16)', () => {
+    const parsed = guardrailListSchema.safeParse({
+      data: [{ ...GUARDRAIL, allowed_data_regions: ['Europe'] }],
+      total_count: 1,
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.data?.[0]?.allowed_data_regions).toEqual(['Europe']);
+    }
+  });
+
   it('still rejects a non-string enum value', () => {
     // Open means *new strings*, not anything-goes: a region arriving as a
     // number is malformed, not merely unknown.
@@ -1551,6 +1602,7 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
     await expect(deleteApiKey('h1')).rejects.toMatchObject({
       kind: 'bad_request',
       remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/keys.',
+      remedyUrl: KEYS_URL,
     });
     expect(calls).toHaveLength(1);
   });
@@ -1565,6 +1617,11 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
     // irreversible deletion (same positive assertion as the key delete).
     calls = interceptFetch({});
     await expect(deleteByokCredential('b1')).rejects.toMatchObject({ kind: 'bad_request' });
+    await expect(deleteByokCredential('b1')).rejects.toMatchObject({
+      kind: 'bad_request',
+      remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/integrations.',
+      remedyUrl: INTEGRATIONS_URL,
+    });
     calls = interceptFetch({ deleted: false });
     await expect(deleteByokCredential('b1')).rejects.toMatchObject({ kind: 'bad_request' });
   });
@@ -1637,6 +1694,7 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
     await expect(deleteWorkspaceBudget('w1', 'monthly')).rejects.toMatchObject({
       kind: 'bad_request',
       remedy: 'Try again. If it persists, edit the workspace at openrouter.ai/workspaces.',
+      remedyUrl: WORKSPACES_URL,
     });
     interceptFetch({ deleted: false });
     await expect(deleteWorkspaceBudget('w1', 'monthly')).rejects.toMatchObject({
@@ -1745,6 +1803,37 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
         });
       };
       const pending = fetchModels().catch((e: unknown) => e);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(capturedSignal).toBeDefined();
+      jest.advanceTimersByTime(20_000);
+      expect(capturedSignal!.aborted).toBe(false);
+      jest.advanceTimersByTime(40_001);
+      await expect(pending).resolves.toMatchObject({ kind: 'timeout' });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('fetchActivity does not abort a slow 30-day rollup at the 20s default deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      (globalThis as { fetch: unknown }).fetch = (_url: string, init: RequestInit) => {
+        capturedSignal = init.signal as AbortSignal;
+        return new Promise((_resolve, reject) => {
+          capturedSignal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      };
+      const pending = fetchActivity().catch((e: unknown) => e);
+      // The authenticated path pins the credential first; let that settle.
+      await Promise.resolve();
+      await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
@@ -2200,6 +2289,8 @@ describe('list envelopes require data', () => {
     ['byok', byokCredentialListSchema],
     ['workspaces', workspaceListSchema],
     ['guardrails', guardrailListSchema],
+    ['key assignments', keyAssignmentListSchema],
+    ['member assignments', memberAssignmentListSchema],
   ])('%s fails when data is missing or null instead of reading as empty', (_name, schema) => {
     expect(schema.safeParse({ total_count: 1 }).success).toBe(false);
     expect(schema.safeParse({}).success).toBe(false);
@@ -2253,8 +2344,20 @@ describe('generationSchema id field', () => {
     ['a non-gen id', 'not-a-generation'],
     ['over-long', `gen-${'a'.repeat(200)}`],
     ['a numeric id', 42],
-  ])('rejects a server id that is %s instead of handing it to screens verbatim', (_label, id) => {
-    expect(generationSchema.safeParse({ data: { id } }).success).toBe(false);
+    ['null', null],
+  ])(
+    'degrades a server id that is %s to null instead of failing the whole fetch (#30)',
+    (_label, id) => {
+      const parsed = generationSchema.safeParse({ data: { id } });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.data.id).toBeNull();
+    }
+  );
+
+  it('degrades a missing server id to null (#30)', () => {
+    const parsed = generationSchema.safeParse({ data: {} });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.data.id).toBeNull();
   });
 });
 
@@ -2351,6 +2454,136 @@ describe('strOrNull machine-string coercion', () => {
   });
 });
 
+/* --------------------------- prose descriptions sanitised at boundary (#20) -- */
+
+describe('proseStrOrNull sanitisation', () => {
+  it('strips controls/BiDi but preserves newline and tab, trimmed', () => {
+    const parsed = modelDetailSchema.safeParse({
+      data: { id: 'a/b', description: '  Price ‮$5\u0007 today.\n\tSecond line.  ' },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.description).toBe('Price $5 today.\n\tSecond line.');
+  });
+
+  it('reads blank and spoof-only descriptions as null, keeping null/undefined distinct', () => {
+    for (const blank of ['', '   ', '​‮ \n\t']) {
+      const parsed = modelDetailSchema.safeParse({ data: { id: 'a/b', description: blank } });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.data.description).toBeNull();
+    }
+    const explicitNull = modelDetailSchema.safeParse({
+      data: { id: 'a/b', description: null },
+    });
+    expect(explicitNull.success).toBe(true);
+    if (explicitNull.success) expect(explicitNull.data.data.description).toBeNull();
+    const missing = modelDetailSchema.safeParse({ data: { id: 'a/b' } });
+    expect(missing.success).toBe(true);
+    if (missing.success) expect(missing.data.data.description).toBeUndefined();
+  });
+
+  it('caps a description at 8192 code points', () => {
+    const parsed = modelDetailSchema.safeParse({
+      data: { id: 'a/b', description: 'x'.repeat(9000) },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect([...(parsed.data.data.description ?? '')]).toHaveLength(8192);
+  });
+
+  it('caps through the bounded scan while preserving an early newline/tab', () => {
+    const parsed = modelDetailSchema.safeParse({
+      data: { id: 'a/b', description: `a\n\t${'x'.repeat(9000)}` },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const description = parsed.data.data.description ?? '';
+    expect([...description]).toHaveLength(8192);
+    expect(description.startsWith('a\n\t')).toBe(true);
+  });
+});
+
+/* ------------------------------- benchmarks retention bounds (#21) -- */
+
+describe('modelSchema benchmarks bounds', () => {
+  it('sanitises group keys and drops keys blank after sanitising', () => {
+    const parsed = modelDetailSchema.safeParse({
+      data: {
+        id: 'a/b',
+        benchmarks: {
+          ' ‮artificial_analysis​ ': { intelligence_index: 72 },
+          '​‮': { a: 1 },
+          '   ': { b: 2 },
+          clean_group: 5,
+        },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(Object.keys(parsed.data.data.benchmarks ?? {})).toEqual([
+      'artificial_analysis',
+      'clean_group',
+    ]);
+    expect(parsed.data.data.benchmarks).toEqual({
+      artificial_analysis: { intelligence_index: 72 },
+      clean_group: 5,
+    });
+  });
+
+  it('caps retained groups at 32 and object metrics per group at 32', () => {
+    const groups: Record<string, unknown> = {};
+    for (let i = 0; i < 40; i += 1) groups[`g${i}`] = { m: 1 };
+    const parsed = modelDetailSchema.safeParse({ data: { id: 'a/b', benchmarks: groups } });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const keys = Object.keys(parsed.data.data.benchmarks ?? {});
+    expect(keys).toHaveLength(32);
+    expect(keys).toContain('g31');
+    expect(keys).not.toContain('g32');
+
+    const metrics: Record<string, number> = {};
+    for (let i = 0; i < 40; i += 1) metrics[`m${i}`] = i;
+    const withMetrics = modelDetailSchema.safeParse({
+      data: { id: 'a/b', benchmarks: { group: metrics } },
+    });
+    expect(withMetrics.success).toBe(true);
+    if (!withMetrics.success) return;
+    const group = withMetrics.data.data.benchmarks?.group as Record<string, number>;
+    expect(Object.keys(group)).toHaveLength(32);
+    expect(group.m31).toBe(31);
+    expect(group).not.toHaveProperty('m32');
+  });
+
+  it('caps array-valued groups at 32 entries and preserves unknown values', () => {
+    const entries = Array.from({ length: 40 }, (_v, i) => ({ arena: 'a', elo: 100 + i }));
+    const parsed = modelDetailSchema.safeParse({
+      data: { id: 'a/b', benchmarks: { arena_group: entries, note: 'text', score: 42 } },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const benchmarks = parsed.data.data.benchmarks ?? {};
+    expect(benchmarks.arena_group).toHaveLength(32);
+    expect(benchmarks.note).toBe('text');
+    expect(benchmarks.score).toBe(42);
+  });
+
+  it('degrades a non-record benchmarks value to null without failing the model', () => {
+    for (const bad of ['nope', 42]) {
+      const parsed = modelDetailSchema.safeParse({ data: { id: 'a/b', benchmarks: bad } });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.data.benchmarks).toBeNull();
+    }
+    const explicitNull = modelDetailSchema.safeParse({
+      data: { id: 'a/b', benchmarks: null },
+    });
+    expect(explicitNull.success).toBe(true);
+    if (explicitNull.success) expect(explicitNull.data.data.benchmarks).toBeNull();
+    const missing = modelDetailSchema.safeParse({ data: { id: 'a/b' } });
+    expect(missing.success).toBe(true);
+    if (missing.success) expect(missing.data.data.benchmarks).toBeUndefined();
+  });
+});
+
 /* ------------------------------------------------------- model id safety -- */
 
 describe('modelSchema id field', () => {
@@ -2388,6 +2621,35 @@ describe('modelSchema id field', () => {
     expect(modelDetailSchema.safeParse({ data: { id: 'a/../b' } }).success).toBe(false);
     expect(modelDetailSchema.safeParse({ data: { id: 'a b/c' } }).success).toBe(false);
   });
+
+  it('drops lone-surrogate ids alone in the catalog and rejects them on detail (#9)', () => {
+    // Built at runtime: a lone surrogate cannot appear as a literal in
+    // this UTF-8 file, and it passes every character-class check — only
+    // the well-formedness rejection drops it before it persists as an
+    // untappable row (`URIError` on first percent-encode).
+    const loneHigh = String.fromCharCode(0xd800);
+    const loneLow = String.fromCharCode(0xdc00);
+    const parsed = modelListSchema.safeParse({
+      data: [
+        { id: 'openai/gpt-good' },
+        { id: `a/${loneHigh}b` },
+        { id: `a/b${loneLow}` },
+        { id: 'anthropic/claude-good' },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.map((m) => m.id)).toEqual(['openai/gpt-good', 'anthropic/claude-good']);
+    expect(modelDetailSchema.safeParse({ data: { id: `a/${loneHigh}b` } }).success).toBe(false);
+  });
+
+  it('keeps a well-formed astral id (a real surrogate pair is not ill-formed)', () => {
+    const astral = String.fromCodePoint(0x1f600);
+    const parsed = modelListSchema.safeParse({ data: [{ id: `${astral}/x` }] });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.map((m) => m.id)).toEqual([`${astral}/x`]);
+  });
 });
 
 /* ------------------------------------- display strip set + bounded scan -- */
@@ -2398,6 +2660,34 @@ describe('display-string strip set and bounded cap', () => {
     const parsed = keyInfoSchema.safeParse({ data: { label: spoofed } });
     expect(parsed.success).toBe(true);
     if (parsed.success) expect(parsed.data.data.label).toBe('abcdefghi');
+  });
+
+  it('strips the zero-display fillers/anchors added in #6 (short and bounded paths)', () => {
+    // Pinned by code point: U+034F, U+2065 (the extended 2060-2069 range),
+    // U+FFF9-U+FFFB, U+17B4-U+17B5, U+115F, U+1160, U+3164, U+FFA0.
+    const spoofers = [
+      0x034f, 0x2065, 0xfff9, 0xfffa, 0xfffb, 0x17b4, 0x17b5, 0x115f, 0x1160, 0x3164, 0xffa0,
+    ].map((cp) => String.fromCodePoint(cp));
+    const letters = 'abcdefghijkl';
+    const spoofed =
+      spoofers.map((s, i) => `${letters[i]}${s}`).join('') + letters[letters.length - 1];
+    const parsed = keyInfoSchema.safeParse({ data: { label: spoofed } });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.data.label).toBe('abcdefghijkl');
+
+    // Long path (>256 code units) exercises the per-code-point mirror,
+    // not just the regex short path.
+    const chunk = `a${spoofers.slice(0, 4).join('')}`;
+    const long = keyInfoSchema.safeParse({ data: { label: chunk.repeat(200) } });
+    expect(long.success).toBe(true);
+    if (long.success) expect(long.data.data.label).toBe('a'.repeat(200));
+
+    // The prose strip carries the same additions (newline still kept).
+    const prose = modelDetailSchema.safeParse({
+      data: { id: 'a/b', description: `a${spoofers[5]}\nb` },
+    });
+    expect(prose.success).toBe(true);
+    if (prose.success) expect(prose.data.data.description).toBe('a\nb');
   });
 
   it('caps an oversized display string by early-break scan, trimming a long leading run', () => {
@@ -2415,5 +2705,362 @@ describe('display-string strip set and bounded cap', () => {
     });
     expect(parsed.success).toBe(true);
     if (parsed.success) expect(parsed.data.data.label).toBe('a'.repeat(200));
+  });
+});
+
+/* ---------------- limit_reset sanitisation (fix-13 #0) ------------------ */
+
+describe('limit_reset sanitisation', () => {
+  it('keeps known and legitimate unlisted cadences unchanged', () => {
+    for (const cadence of ['daily', 'weekly', 'monthly', 'yearly']) {
+      const parsed = keyInfoSchema.safeParse({ data: { limit_reset: cadence } });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.data.limit_reset).toBe(cadence);
+    }
+  });
+
+  it('strips controls/BiDi spoofers, trims and caps an oversized cadence', () => {
+    const spoofed = keyInfoSchema.safeParse({ data: { limit_reset: ' ‮yearly​⁠ ' } });
+    expect(spoofed.success).toBe(true);
+    if (spoofed.success) expect(spoofed.data.data.limit_reset).toBe('yearly');
+
+    const oversized = apiKeyListSchema.safeParse({
+      data: [{ hash: 'h', limit_reset: 'x'.repeat(1000) }],
+    });
+    expect(oversized.success).toBe(true);
+    if (oversized.success) {
+      expect([...(oversized.data.data[0]?.limit_reset ?? '')]).toHaveLength(256);
+    }
+  });
+
+  it('reads a blank cadence as null (unsaid), never a blank displayed string', () => {
+    for (const blank of ['', '   ', '​']) {
+      const parsed = keyInfoSchema.safeParse({ data: { limit_reset: blank } });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.data.limit_reset).toBeNull();
+    }
+  });
+});
+
+/* ----------------------- counts are never negative/fractional (#1) ------- */
+
+describe('count fields reject negative and fractional values', () => {
+  it('degrades negative/fractional activity counts to null, keeping money signed', () => {
+    const parsed = activitySchema.safeParse({
+      data: [
+        {
+          usage: -1.5,
+          requests: -3,
+          prompt_tokens: 0.6,
+          completion_tokens: '12.0',
+          reasoning_tokens: 7,
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const row = parsed.data.data[0];
+    expect(row?.requests).toBeNull();
+    expect(row?.prompt_tokens).toBeNull();
+    expect(row?.completion_tokens).toBe(12);
+    expect(row?.reasoning_tokens).toBe(7);
+    // Money keeps plain `numeric`: a negative usage (refund) still parses.
+    expect(row?.usage).toBe(-1.5);
+  });
+
+  it('degrades negative/fractional generation token/media counts to null', () => {
+    const parsed = generationSchema.safeParse({
+      data: {
+        id: 'gen-1',
+        total_cost: -0.25,
+        tokens_prompt: -5,
+        tokens_completion: 2.5,
+        native_tokens_reasoning: '9.0',
+        num_media_completion: -1,
+        num_fetches: 4.2,
+        num_search_results: 12,
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const gen = parsed.data.data;
+    expect(gen.tokens_prompt).toBeNull();
+    expect(gen.tokens_completion).toBeNull();
+    expect(gen.native_tokens_reasoning).toBe(9);
+    expect(gen.num_media_completion).toBeNull();
+    expect(gen.num_fetches).toBeNull();
+    expect(gen.num_search_results).toBe(12);
+    expect(gen.total_cost).toBe(-0.25);
+  });
+});
+
+/* ---------------- assigned_count is a non-negative integer (#3/#9) ------- */
+
+describe('assigned_count / unassigned_count validation', () => {
+  it.each([
+    ['assigned', assignedCountSchema, 'assigned_count'],
+    ['unassigned', unassignedCountSchema, 'unassigned_count'],
+  ])(
+    '%s accepts genuine non-negative integers including numeric strings',
+    (_label, schema, field) => {
+      expect(schema.safeParse({ [field]: 0 }).success).toBe(true);
+      expect(schema.safeParse({ [field]: 2 }).success).toBe(true);
+      expect(schema.safeParse({ [field]: ' 3 ' }).data?.[field as 'assigned_count']).toBe(3);
+      expect(schema.safeParse({ [field]: '12.0' }).success).toBe(true);
+    }
+  );
+
+  it.each([
+    ['assigned', assignedCountSchema, 'assigned_count'],
+    ['unassigned', unassignedCountSchema, 'unassigned_count'],
+  ])(
+    '%s rejects negative, fractional and malformed counts as parse failures',
+    (_label, schema, field) => {
+      for (const bad of [-3, 2.5, 'abc', '0x10', '', '   ', null]) {
+        expect(schema.safeParse({ [field]: bad }).success).toBe(false);
+      }
+      expect(schema.safeParse({}).success).toBe(false);
+    }
+  );
+});
+
+/* ---------------- assignment lists require data at the fetcher (#2/#6) --- */
+
+describe('assignment fetchers surface a data-less envelope as a parse error', () => {
+  it('fetchAllKeyAssignments rejects rather than reporting 0 assigned', async () => {
+    interceptFetch({ total_count: 0 });
+    await expect(fetchAllKeyAssignments({ limit: 1 })).rejects.toMatchObject({ kind: 'parse' });
+  });
+
+  it('fetchAllMemberAssignments rejects rather than reporting 0 assigned', async () => {
+    interceptFetch({ data: null, total_count: 0 });
+    await expect(fetchAllMemberAssignments({ limit: 1 })).rejects.toMatchObject({ kind: 'parse' });
+  });
+});
+
+/* ---------------- blank server ids fail honestly (#4) -------------------- */
+
+describe('blank ids on BYOK/guardrail/assignment records', () => {
+  it('fails a blank BYOK credential id', () => {
+    expect(byokCredentialListSchema.safeParse({ data: [{ id: '' }] }).success).toBe(false);
+    expect(byokCredentialListSchema.safeParse({ data: [{ id: '   ' }] }).success).toBe(false);
+    expect(byokCredentialListSchema.safeParse({ data: [{ id: ' c1 ' }] }).success).toBe(true);
+  });
+
+  it('fails a blank guardrail id', () => {
+    expect(guardrailListSchema.safeParse({ data: [{ id: '', name: 'G' }] }).success).toBe(false);
+    expect(guardrailSchema.safeParse({ id: '  ', name: 'G' }).success).toBe(false);
+  });
+
+  it('fails blank assignment key_hash / user_id rows', () => {
+    expect(keyAssignmentListSchema.safeParse({ data: [{ key_hash: '' }] }).success).toBe(false);
+    expect(keyAssignmentListSchema.safeParse({ data: [{ key_hash: '  ' }] }).success).toBe(false);
+    expect(memberAssignmentListSchema.safeParse({ data: [{ user_id: '' }] }).success).toBe(false);
+    expect(memberAssignmentListSchema.safeParse({ data: [{ user_id: '   ' }] }).success).toBe(
+      false
+    );
+    expect(keyAssignmentListSchema.safeParse({ data: [{ key_hash: ' h1 ' }] }).success).toBe(true);
+    expect(memberAssignmentListSchema.safeParse({ data: [{ user_id: ' u1 ' }] }).success).toBe(
+      true
+    );
+  });
+
+  it('trims padded ids and coerces numeric ids like the workspace pattern', () => {
+    const byok = byokCredentialSchema.safeParse({ id: 7 });
+    expect(byok.success).toBe(true);
+    if (byok.success) expect(byok.data.id).toBe('7');
+    const guardrail = guardrailSchema.safeParse({ id: ' g1 ', name: 'G' });
+    expect(guardrail.success).toBe(true);
+    if (guardrail.success) expect(guardrail.data.id).toBe('g1');
+  });
+});
+
+/* ------------- allowlist pick on member/workspace/budget (#5) ------------ */
+
+describe('member/workspace/budget records are allowlist-picked', () => {
+  it('drops non-suffix and *_value extras from member records', () => {
+    const member = organizationMemberSchema.safeParse({
+      id: 'u1',
+      email: 'a@b.c',
+      role: 'admin',
+      session: 'sess-secret',
+      cookie: 'cookie-secret',
+      invite_url: 'https://example.invalid/invite/SECRET',
+      reset_link: 'https://example.invalid/reset/SECRET',
+      token_value: 'tok-secret',
+      raw: 'raw-secret',
+    });
+    expect(member.success).toBe(true);
+    if (!member.success) return;
+    const json = JSON.stringify(member.data);
+    expect(json).not.toContain('sess-secret');
+    expect(json).not.toContain('cookie-secret');
+    expect(json).not.toContain('SECRET');
+    expect(json).not.toContain('tok-secret');
+    expect(json).not.toContain('raw-secret');
+    expect(member.data).toMatchObject({ id: 'u1', email: 'a@b.c', role: 'admin' });
+    expect(Object.keys(member.data).sort()).toEqual(['email', 'id', 'role']);
+  });
+
+  it('drops token_value/session extras from workspace and budget records', () => {
+    const workspace = workspaceSchema.safeParse({
+      id: 'w1',
+      name: 'Prod',
+      token_value: 'ws-secret',
+      session: 'ws-session',
+      secret_value: 'ws-secret-2',
+      io_logging_api_key_ids: [1, 2],
+    });
+    expect(workspace.success).toBe(true);
+    if (workspace.success) {
+      expect(JSON.stringify(workspace.data)).not.toContain('ws-secret');
+      expect(JSON.stringify(workspace.data)).not.toContain('ws-session');
+      expect(workspace.data.io_logging_api_key_ids).toEqual([1, 2]);
+    }
+
+    const budget = workspaceBudgetSchema.safeParse({
+      id: 'b1',
+      limit_usd: 10,
+      password_value: 'budget-secret',
+      invite_token: 'budget-tok',
+    });
+    expect(budget.success).toBe(true);
+    if (budget.success) {
+      expect(JSON.stringify(budget.data)).not.toContain('budget-secret');
+      expect(JSON.stringify(budget.data)).not.toContain('budget-tok');
+      expect(budget.data.limit_usd).toBe(10);
+    }
+  });
+});
+
+/* ------------- secret strip: coverage + _value family + depth (#7/#8) ---- */
+
+describe('secret strip covers guardrail/assignment/keyInfo/generation records', () => {
+  it('strips the *_value/*_material family from apiKey records but keeps is_management_key', () => {
+    const parsed = apiKeyListSchema.safeParse({
+      data: [
+        {
+          hash: 'h1',
+          is_management_key: true,
+          is_provisioning_key: false,
+          token_value: 'S1',
+          secret_value: 'S2',
+          credential_value: 'S3',
+          password_value: 'S4',
+          auth_token_value: 'S5',
+          key_material: 'S6',
+          tokenValue: 'S7',
+          secretValue: 'S8',
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const row = parsed.data.data[0];
+    expect(row?.is_management_key).toBe(true);
+    expect(row?.is_provisioning_key).toBe(false);
+    const json = JSON.stringify(parsed.data);
+    for (const secret of ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8']) {
+      expect(json).not.toContain(secret);
+    }
+  });
+
+  it('strips secret-shaped extras from the /key record while keeping its key flags', () => {
+    const parsed = keyInfoSchema.safeParse({
+      data: {
+        label: 'mine',
+        is_management_key: true,
+        is_provisioning_key: true,
+        token_value: 'KI-SECRET-1',
+        api_key: 'KI-SECRET-2',
+        metadata: { invite_token: 'KI-SECRET-3', keep_me: 'yes' },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.is_management_key).toBe(true);
+    expect(parsed.data.data.is_provisioning_key).toBe(true);
+    const json = JSON.stringify(parsed.data);
+    expect(json).not.toContain('KI-SECRET-1');
+    expect(json).not.toContain('KI-SECRET-2');
+    expect(json).not.toContain('KI-SECRET-3');
+  });
+
+  it('strips secret-shaped extras from guardrail and assignment records', () => {
+    const guardrail = guardrailSchema.safeParse({
+      id: 'g1',
+      name: 'Containment',
+      token_value: 'GR-SECRET',
+      nested: { api_key: 'GR-SECRET-2', keep_me: 'yes' },
+    });
+    expect(guardrail.success).toBe(true);
+    if (guardrail.success) {
+      expect(JSON.stringify(guardrail.data)).not.toContain('GR-SECRET');
+      expect(guardrail.data.name).toBe('Containment');
+    }
+
+    const keyAssignment = keyAssignmentListSchema.safeParse({
+      data: [
+        {
+          id: 'a1',
+          key_hash: 'h1',
+          secret_value: 'KA-SECRET',
+          key_material: 'KA-SECRET-2',
+          metadata: { token: 'KA-SECRET-3' },
+        },
+      ],
+    });
+    expect(keyAssignment.success).toBe(true);
+    if (keyAssignment.success) {
+      expect(JSON.stringify(keyAssignment.data)).not.toContain('KA-SECRET');
+      expect(keyAssignment.data.data[0]?.key_hash).toBe('h1');
+    }
+
+    const memberAssignment = memberAssignmentListSchema.safeParse({
+      data: [{ id: 'a1', user_id: 'u1', password_value: 'MA-SECRET' }],
+    });
+    expect(memberAssignment.success).toBe(true);
+    if (memberAssignment.success) {
+      expect(JSON.stringify(memberAssignment.data)).not.toContain('MA-SECRET');
+      expect(memberAssignment.data.data[0]?.user_id).toBe('u1');
+    }
+  });
+
+  it('strips secret-shaped extras from generation and provider-response records', () => {
+    const parsed = generationSchema.safeParse({
+      data: {
+        id: 'gen-1',
+        secret_value: 'GEN-SECRET',
+        provider_responses: [
+          {
+            status: 200,
+            provider_name: 'OpenAI',
+            token_value: 'PR-SECRET',
+            api_key: 'PR-SECRET-2',
+          },
+        ],
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const json = JSON.stringify(parsed.data);
+    expect(json).not.toContain('GEN-SECRET');
+    expect(json).not.toContain('PR-SECRET');
+    expect(parsed.data.data.provider_responses?.[0]?.provider_name).toBe('OpenAI');
+  });
+
+  it('does not stack-overflow on a ~30k-deep nested record (iterative strip, depth-capped)', () => {
+    let deep: unknown = { token: 'DEEP-SECRET', keep: 'yes' };
+    for (let i = 0; i < 30000; i += 1) deep = { a: deep };
+    const parsed = apiKeyListSchema.safeParse({
+      data: [{ hash: 'h1', metadata: { api_key: 'SHALLOW-SECRET', keep_me: 'yes', deep } }],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const json = JSON.stringify(parsed.data);
+    expect(json).not.toContain('DEEP-SECRET');
+    expect(json).not.toContain('SHALLOW-SECRET');
+    const row = parsed.data.data[0] as unknown as Record<string, unknown>;
+    expect(row.metadata).toMatchObject({ keep_me: 'yes' });
   });
 });

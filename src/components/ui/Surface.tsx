@@ -14,12 +14,26 @@
  * `Surface` call site reads exactly as it did.
  */
 
-import React from 'react';
+import React, { createContext } from 'react';
 import { View, type StyleProp, type ViewProps, type ViewStyle } from 'react-native';
 
 import { useTheme } from '../../theme/ThemeProvider';
 
 export type SurfaceLevel = 'sunken' | 'base' | 'elevated' | 'plain';
+
+/**
+ * The enclosing `Surface` level, mirroring `GroupedDensityContext`
+ * (`GroupedList.tsx`): primitives inside a surface read it instead of
+ * threading a level prop through every screen. `ListRow` is the reader —
+ * a row resting on a `sunken` well presses to `surfacePressedSunken`
+ * (one step further from that ground) where a row on `surface` presses to
+ * `surfacePressed`; without the level, `surfacePressed` on `surfaceSunken`
+ * is ~1.04:1 (light) and the press is invisible. Every `Surface` provides
+ * its own level (never a passthrough), so a `base` card nested inside a
+ * sunken well correctly resets its rows to the base press fill. `null`
+ * outside any `Surface` reads as the base case.
+ */
+export const SurfaceLevelContext = createContext<SurfaceLevel | null>(null);
 
 export interface SurfaceProps extends ViewProps {
   level?: SurfaceLevel;
@@ -54,34 +68,37 @@ export function Surface({
   const borderRadius = radius ?? theme.radius.md;
 
   return (
-    <View
-      {...rest}
-      style={[
-        {
-          backgroundColor: background,
-          borderRadius,
-          padding,
-        },
-        // Elevated separates with the elevated outline plus the elevated
-        // shadow; base separates with the plain border plus the card shadow
-        // (in light, where white cards on the near-white ground would
-        // otherwise read as a hairline alone). Dark elevation is all zeros,
-        // so spreading it costs nothing there.
-        shouldBorder
-          ? {
-              borderWidth: theme.hairline,
-              borderColor: level === 'elevated' ? theme.colors.borderElevated : theme.colors.border,
-            }
-          : null,
-        level === 'elevated'
-          ? theme.elevation.elevated
-          : level === 'base'
-            ? theme.elevation.card
+    <SurfaceLevelContext.Provider value={level}>
+      <View
+        {...rest}
+        style={[
+          {
+            backgroundColor: background,
+            borderRadius,
+            padding,
+          },
+          // Elevated separates with the elevated outline plus the elevated
+          // shadow; base separates with the plain border plus the card shadow
+          // (in light, where white cards on the near-white ground would
+          // otherwise read as a hairline alone). Dark elevation is all zeros,
+          // so spreading it costs nothing there.
+          shouldBorder
+            ? {
+                borderWidth: theme.hairline,
+                borderColor:
+                  level === 'elevated' ? theme.colors.borderElevated : theme.colors.border,
+              }
             : null,
-        style,
-      ]}
-    >
-      {children}
-    </View>
+          level === 'elevated'
+            ? theme.elevation.elevated
+            : level === 'base'
+              ? theme.elevation.card
+              : null,
+          style,
+        ]}
+      >
+        {children}
+      </View>
+    </SurfaceLevelContext.Provider>
   );
 }

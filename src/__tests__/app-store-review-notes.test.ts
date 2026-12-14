@@ -131,3 +131,40 @@ describe('app-store review notes — privacy manifest vs App Privacy label', () 
     );
   });
 });
+
+describe('app-store review notes — generation lookup wording', () => {
+  it('§8 spells out "generation id" with no stray-space typo', () => {
+    expect(notes).toContain('plus a lookup for a single request by its generation id');
+    expect(notes).not.toContain('gen- id');
+  });
+});
+
+describe('play-store listing — verbatim full description', () => {
+  const rawPlay = read('../../app-store/play-store-listing.md');
+  const listingBlock = rawPlay.split('## Full description')[1]!.split('```')[1]!.slice(1, -1);
+
+  it('is unwrapped to one line per paragraph/bullet and its stated count is honest', () => {
+    expect(listingBlock.length).toBe(3689);
+    expect(rawPlay).toContain('3,689 characters');
+    expect(rawPlay).toContain('311 spare');
+    expect(listingBlock).toContain(
+      "lab logos load via openrouter.ai's image proxy (Google favicons and provider icons)"
+    );
+    expect(listingBlock).toContain(
+      'Not affiliated with, endorsed by, or supported by OpenRouter. Your account'
+    );
+    expect(listingBlock).not.toContain('Not affiliated with,\n');
+  });
+
+  it('contains no "gen- id" and does not claim the title disclaims affiliation', () => {
+    expect(rawPlay).not.toContain('gen- id');
+    expect(listingBlock.match(/generation id/g)).toHaveLength(2);
+    expect(playListing).not.toContain('disclaims affiliation in the title');
+    expect(playListing).toContain('The recommended title itself carries no such disclaimer');
+  });
+
+  it('review notes §8 contains no "gen- id"', () => {
+    expect(notes).not.toContain('gen- id');
+    expect(notes).toContain('by its generation id');
+  });
+});

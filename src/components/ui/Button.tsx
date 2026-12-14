@@ -1,4 +1,4 @@
-import React, { forwardRef } from 'react';
+import React, { forwardRef, useEffect } from 'react';
 import {
   ActivityIndicator,
   Platform,
@@ -9,7 +9,12 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
-import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import Animated, {
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 
 import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
@@ -66,46 +71,55 @@ type ButtonPressState = PressableStateCallbackType & {
 };
 
 /**
- * The branch: animated only when a press can actually animate.
+ * One stable host tree for every state — deliberately no animated/plain
+ * branch.
  *
- * Every `Button` used to allocate a Reanimated shared value, an
- * animated-style subscription and a wrapper `Animated.View` for the whole
- * session — including disabled buttons (an `ErrorState` "Try again" held
- * disabled through a minutes-long Retry-After) and *every* button of a
- * Reduce-Motion user, where the press animation is a no-op by construction.
- * With ~135 call sites retained across five tabs that was dozens of
- * permanent native wrappers. `ProgressMeter` already branches this way
- * (`Display.tsx`'s static/animated split, adopted for exactly this
- * per-instance cost); `Button` now does the same. Crossing a branch
- * (disable/enable, Reduce Motion flipping, `loading` toggling — loading
- * counts as disabled) remounts the inner button: the label, palette and
- * layout are identical, only the wrapper's press-scale machinery appears
- * or drops. `IconButton` below needs no branch — it never had one.
+ * The earlier split (animated only when enabled + motion allowed, plain
+ * otherwise) saved one shared value and wrapper per disabled/Reduce-Motion
+ * button, but the two branches wrapped the `Pressable` in different host
+ * types (`Animated.View` vs `View`) under different component types, so
+ * *every* crossing — pressing a button whose parent flips `loading` on,
+ * a failed retry flipping it back, Reduce Motion settling or flipping
+ * mid-session — unmounted and remounted the focused `Pressable`. On web
+ * the focused DOM node was destroyed (focus fell to `<body>` and Tab
+ * restarted at the top of the screen); on native, the VoiceOver/TalkBack
+ * accessibility element vanished and focus reset. Layout was identical
+ * across the swap; focus was not, and every primary action (Save, Create
+ * key, Connect, every `ErrorState` "Try again") crosses it on activation.
+ *
+ * So `Button` now always renders the same component type, always
+ * allocating the press-scale shared value and always wrapping in
+ * `Animated.View`; only the *animation* is gated — `onPressIn` is a no-op
+ * while disabled/loading or Reduce Motion is on, and an effect settles
+ * the scale back to 1 the moment animation becomes unavailable (e.g.
+ * `loading` flips on mid-press). The `Pressable` node identity — and with
+ * it web keyboard focus and native accessibility focus — survives every
+ * `disabled`/`loading`/`reduceMotion` flip. The per-instance shared-value
+ * cost the branch existed to avoid is accepted: it is one value per
+ * mounted `Button` (not per list row), and a disabled-at-rest button
+ * never moves it off 1.
  *
  * Deliberately no `React.memo`: callers pass often-unstable `style`/
  * `leading` identities, so a shallow compare would rarely hit, and the
  * React Compiler already caches unchanged elements.
+ *
+ * The forwarded ref is threaded to the Pressable in `ButtonSurface` so
+ * `Sheet`'s `returnFocus` can capture the exact invoker button and land
+ * accessibility focus back on it after `onDismiss` (the `ListRow`
+ * forwardRef pattern in `Controls.tsx`). Without it there is no node
+ * handle for the button itself — a `testID` reaches the host, but a
+ * testID is not a focus target — and Button-invoked sheets (e.g. the keys
+ * create-key sheet) fell back to focusing a pinned title.
  */
-/**
- * Branch props: the caller's props plus the forwarded host ref, threaded to
- * the Pressable in `ButtonSurface` so `Sheet`'s `returnFocus` can capture
- * the exact invoker button and land accessibility focus back on it after
- * `onDismiss` (the `ListRow` forwardRef pattern in `Controls.tsx`). Without
- * it there is no node handle for the button itself — a `testID` reaches the
- * host, but a testID is not a focus target — and Button-invoked sheets
- * (e.g. the keys create-key sheet) fell back to focusing a pinned title.
- */
-type ButtonBranchProps = ButtonProps & { hostRef?: React.Ref<View> };
-
 export const Button = forwardRef<View, ButtonProps>(function Button(props, ref) {
+  const theme = useTheme();
   const reduceMotion = useReduceMotion();
   const isDisabled = (props.disabled ?? false) || (props.loading ?? false);
-  if (isDisabled || reduceMotion) return <PlainButton {...props} hostRef={ref} />;
-  return <AnimatedButton {...props} hostRef={ref} />;
-});
+  // The press scale may only move while a press can actually animate.
+  // Gating the handlers (rather than the branch) is what keeps the host
+  // tree stable across disabled/loading/Reduce-Motion crossings.
+  const canPressAnimate = !isDisabled && !reduceMotion;
 
-function AnimatedButton(props: ButtonBranchProps) {
-  const theme = useTheme();
   // Press scale is animated on the UI thread from a shared value mutated
   // directly in `onPressIn`/`onPressOut` below — no React state in between.
   // Routing the press through `useState` + an effect forced a full Button
@@ -119,49 +133,64 @@ function AnimatedButton(props: ButtonBranchProps) {
   // margin layouts such as the sheet-row `flexGrow` buttons target the
   // wrapper, which is the box the parent lays out), and the Pressable
   // stretches to fill it (`styles.base`), so layout is identical to the
-  // unwrapped button. This branch mounts only while the button is enabled
-  // and motion is allowed, so no settle effect is needed here: becoming
-  // disabled (or Reduce Motion flipping on) unmounts it and the plain
-  // branch renders at scale 1.
+  // unwrapped button in every state.
   const pressScale = useSharedValue(1);
+
+  // The press handlers are defined before the settle effect below on
+  // purpose: the compiler's immutability rule treats a shared value used
+  // in an effect (or listed as a dependency) as frozen for everything
+  // after that effect, and these UI-thread mutations are the shared
+  // value's whole job (the `TimeSeriesChart` gesture-callback precedent —
+  // `useSharedValue` is a stable ref mutated outside React by design).
   const handlePressIn = () => {
+    if (!canPressAnimate) return;
     pressScale.value = withTiming(theme.press.scale, {
       duration: theme.motion.duration.fast,
       easing: easeOut(theme),
     });
   };
   const handlePressOut = () => {
+    // Always settles toward 1, including a release that lands after the
+    // button became disabled mid-press (the settle effect below may
+    // already have snapped it there; re-targeting 1 is a no-op then).
     pressScale.value = withTiming(1, {
       duration: theme.motion.duration.fast,
       easing: easeOut(theme),
     });
   };
+
+  // Settle to rest the moment animation becomes unavailable — `loading`
+  // flipping on mid-press, or Reduce Motion turning on — so a button can
+  // never sit scaled-down in a state that must not animate. Cancel first:
+  // assigning over a running `withTiming` without cancelling can leave the
+  // in-flight animation to write next.
+  useEffect(() => {
+    if (!canPressAnimate) {
+      cancelAnimation(pressScale);
+      pressScale.value = 1;
+    }
+  }, [canPressAnimate, pressScale]);
   const pressScaleStyle = useAnimatedStyle(() => ({
     transform: [{ scale: pressScale.value }],
   }));
   return (
     <ButtonSurface
       {...props}
+      hostRef={ref}
       theme={theme}
       pressScaleStyle={pressScaleStyle}
       onPressIn={handlePressIn}
       onPressOut={handlePressOut}
     />
   );
-}
-
-function PlainButton(props: ButtonBranchProps) {
-  const theme = useTheme();
-  return <ButtonSurface {...props} theme={theme} pressScaleStyle={null} />;
-}
+});
 
 /**
- * The shared rendering for both branches: palette, dimensions and the
- * Pressable itself. Hook-free — the theme arrives as a prop — so the plain
- * branch allocates no shared value and no animated-style subscription, and
- * wraps in a plain `View` instead of an `Animated.View`. The wrapper is
- * the box the parent lays out (`block`/`style` land on it) in both
- * branches, so layout never moves when a button crosses between them.
+ * The rendering: palette, dimensions and the Pressable itself. Hook-free —
+ * the theme and the (already-gated) press handlers arrive as props from
+ * `Button`. The wrapper is always an `Animated.View` and is the box the
+ * parent lays out (`block`/`style` land on it), so neither layout nor host
+ * identity moves when `disabled`/`loading`/Reduce Motion flips.
  */
 function ButtonSurface({
   label,
@@ -188,8 +217,8 @@ function ButtonSurface({
   /** Forwarded ref for the host `Pressable` (Sheet `returnFocus` target). */
   hostRef?: React.Ref<View>;
   theme: ReturnType<typeof useTheme>;
-  /** The animated wrapper's style, or `null` on the plain branch. */
-  pressScaleStyle: React.ComponentProps<typeof Animated.View>['style'] | null;
+  /** The animated wrapper's style — always present (stable host tree). */
+  pressScaleStyle: React.ComponentProps<typeof Animated.View>['style'];
   onPressIn?: () => void;
   onPressOut?: () => void;
 }) {
@@ -265,12 +294,26 @@ function ButtonSurface({
   const effectiveMinHeight = isWeb ? Math.max(44, sizeStyle.minHeight) : sizeStyle.minHeight;
   const hitSlop = isWeb ? 0 : Math.max(0, Math.round((44 - sizeStyle.minHeight) / 2));
 
+  // Press/hover wash. A secondary button *rests* on `surfacePressed`, so
+  // washing it with the same colour gave its presses (and every web hover,
+  // and every Reduce-Motion press, where scale never moves) zero feedback
+  // — the `Chip` neutral precedent (`Display.tsx`) steps one token beyond
+  // the resting fill for exactly this reason. Secondary therefore steps to
+  // `track` (one step beyond `surfacePressed` in both themes; the `text`
+  // ink clears AA on it by a wide margin) — except when `selected`, whose
+  // resting fill is `accentSubtle` with accent ink that fails AA on
+  // `track` in light, and except when disabled (no wash is applied then
+  // anyway; the guard keeps the token choice honest if that ever changes).
+  // Ghost/destructive rest transparent, so `surfacePressed` *is* a visible
+  // wash for them and stays.
   const pressedFill =
     filledDanger && !isDisabled
       ? theme.colors.danger
       : variant === 'primary' && !isDisabled && !selected
         ? theme.colors.accentPressed
-        : theme.colors.surfacePressed;
+        : variant === 'secondary' && !selected && !isDisabled
+          ? theme.colors.track
+          : theme.colors.surfacePressed;
 
   const pressable = (
     <Pressable
@@ -355,18 +398,17 @@ function ButtonSurface({
     </Pressable>
   );
 
-  // The wrapper is the box the parent lays out in both branches (`block`
-  // and the caller's `style` land on it); only the animated branch scales
-  // it. On the plain branch the Pressable receives no press handlers at
-  // all — there is no shared value for them to drive.
-  if (pressScaleStyle !== null) {
-    return (
-      <Animated.View style={[pressScaleStyle, block ? styles.block : null, style]}>
-        {pressable}
-      </Animated.View>
-    );
-  }
-  return <View style={[block ? styles.block : null, style]}>{pressable}</View>;
+  // The wrapper is always an `Animated.View` — the box the parent lays out
+  // (`block` and the caller's `style` land on it) — in every state. The
+  // press handlers above are gated in `Button`, so when animation is
+  // unavailable the shared value simply never leaves 1. Keeping one host
+  // type here (never swapping `Animated.View` ↔ `View`) is what preserves
+  // the inner Pressable's node identity across disabled/loading flips.
+  return (
+    <Animated.View style={[pressScaleStyle, block ? styles.block : null, style]}>
+      {pressable}
+    </Animated.View>
+  );
 }
 
 const styles = StyleSheet.create({

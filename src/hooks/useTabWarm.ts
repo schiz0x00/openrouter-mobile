@@ -19,12 +19,60 @@
  */
 
 import { onlineManager } from '@tanstack/react-query';
-import { useIsFocused } from 'expo-router';
+import { useIsFocused, useNavigation } from 'expo-router';
 import { AppState, InteractionManager, Platform } from 'react-native';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 
 /** Long enough for the focused tab's first burst of requests to be answered. */
 export const WARM_AFTER_MS = 4_000;
+
+/**
+ * The slice of a navigation object the shared focus store below needs.
+ * `useNavigation?.()` is the connect-screen precedent: the cast keeps the
+ * store tolerant of partial fakes (and of the absent hook in router stubs).
+ */
+interface TabFocusNavigationLike {
+  isFocused?: () => boolean;
+  addListener?: (event: 'focus' | 'blur', handler: () => void) => () => void;
+}
+
+interface TabFocusEntry {
+  focused: boolean;
+  listeners: Set<() => void>;
+  unsubscribeFocus: (() => void) | undefined;
+  unsubscribeBlur: (() => void) | undefined;
+}
+
+/**
+ * One focus entry per navigation object, shared by every `useTabFocused`
+ * consumer under that navigation: the screen roots and query hooks, the
+ * chart leaves, and every `VendorLogo` on the screen. Keyed weakly so an
+ * entry follows its navigation's lifetime.
+ */
+const tabFocusEntries = new WeakMap<object, TabFocusEntry>();
+
+function getTabFocusEntry(navigation: TabFocusNavigationLike): TabFocusEntry {
+  let entry = tabFocusEntries.get(navigation);
+  if (!entry) {
+    entry = {
+      focused: navigation.isFocused?.() ?? true,
+      listeners: new Set(),
+      unsubscribeFocus: undefined,
+      unsubscribeBlur: undefined,
+    };
+    tabFocusEntries.set(navigation, entry);
+  }
+  return entry;
+}
+
+function notifyTabFocusEntry(entry: TabFocusEntry): void {
+  // Iterate a copy: a listener may unsubscribe (unmount) inside its callback.
+  for (const listener of [...entry.listeners]) listener();
+}
+
+function getServerTabFocusSnapshot(): boolean {
+  return true;
+}
 
 /**
  * Whether the calling screen's tab is the one on screen right now.
@@ -36,13 +84,76 @@ export const WARM_AFTER_MS = 4_000;
  * scrolls another tab. Polling hooks gate their interval on this; the warm
  * latch below still governs only the *first* fetch.
  *
+ * Backed by one shared external store per navigation (the `useIsOnline` /
+ * `useIsAppActive` pattern above), not a per-instance `useIsFocused`: each
+ * old call registered its own focus/blur listener pair on the screen's
+ * navigation, so a list's worth of `VendorLogo` leaves (and chart leaves)
+ * fanned dozens of subscriptions out on every tab switch. Now the first
+ * consumer under a navigation attaches the single pair and the rest join
+ * its listener set; semantics are unchanged (the nearest screen's focus),
+ * which is why the store is keyed by navigation rather than one global
+ * boolean — a blurred tab must still read `false` while a sibling reads
+ * `true`.
+ *
  * Defaults to `true` outside native tabs and where the router reports no
  * focus state (a stack route is mounted only while on screen), matching
  * `useTabWarm`'s contract.
  */
 export function useTabFocused(): boolean {
-  const focused = useIsFocused();
-  return focused ?? true;
+  const navigation = useNavigation?.() as unknown as TabFocusNavigationLike | null | undefined;
+  // Stable per navigation identity, so React subscribes once per mount
+  // instead of re-subscribing on every render (the `useIsOnline` rule). The
+  // first consumer under a navigation attaches the single focus/blur pair;
+  // later consumers only join the entry's listener set, and the pair comes
+  // off when the last consumer leaves.
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      if (!navigation?.addListener) return () => undefined;
+      const entry = getTabFocusEntry(navigation);
+      entry.listeners.add(onChange);
+      if (!entry.unsubscribeFocus && !entry.unsubscribeBlur) {
+        const setFocused = (focused: boolean) => () => {
+          if (entry.focused === focused) return;
+          entry.focused = focused;
+          notifyTabFocusEntry(entry);
+        };
+        entry.unsubscribeFocus = navigation.addListener('focus', setFocused(true));
+        entry.unsubscribeBlur = navigation.addListener('blur', setFocused(false));
+        // Re-sync on attach: a transition between the first render and this
+        // subscription would otherwise be missed until the next one.
+        const nowFocused = navigation.isFocused?.();
+        if (nowFocused !== undefined && nowFocused !== entry.focused) {
+          entry.focused = nowFocused;
+          notifyTabFocusEntry(entry);
+        }
+      }
+      return () => {
+        entry.listeners.delete(onChange);
+        if (entry.listeners.size > 0) return;
+        entry.unsubscribeFocus?.();
+        entry.unsubscribeBlur?.();
+        entry.unsubscribeFocus = undefined;
+        entry.unsubscribeBlur = undefined;
+      };
+    },
+    [navigation]
+  );
+  const getSnapshot = useCallback(
+    () => (navigation ? getTabFocusEntry(navigation).focused : true),
+    [navigation]
+  );
+  const sharedFocused = useSyncExternalStore(subscribe, getSnapshot, getServerTabFocusSnapshot);
+  let fallbackFocused: boolean | null | undefined;
+  if (!navigation) {
+    // No navigation to share (a router stub, or a consumer outside any
+    // navigator): read the per-instance hook directly, as before. The
+    // branch is decided by the module shape, which never changes within a
+    // session, so hook order is constant per session even though it
+    // differs between the app and the stubs.
+    // eslint-disable-next-line react-hooks/rules-of-hooks -- environment-stable branch (see above)
+    fallbackFocused = useIsFocused();
+  }
+  return navigation ? sharedFocused : (fallbackFocused ?? true);
 }
 
 /** Maximum deferral of a settled warm-up while interactions are running. */

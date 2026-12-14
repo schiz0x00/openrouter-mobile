@@ -18,20 +18,40 @@ import { act, fireEvent } from '@testing-library/react-native';
 import React, { useState } from 'react';
 import { Platform, Pressable, Text as RNText } from 'react-native';
 
-import { useProviderIcons } from '../../hooks/queries';
+import { useProviderIcons, useProviderIconsUpdatedAt } from '../../hooks/queries';
+import { vendorLogoCandidates } from '../../lib/catalog/vendorLogos';
 import { themes } from '../../theme/tokens';
 import { renderScreen } from '../../testing/screen';
-import { VendorLogo } from '../VendorLogo';
+import { clearVendorLogoCaches, VendorLogo } from '../VendorLogo';
 
-// The subscribing hook is rigged to explode by default: a logo handed an
-// `icons` map must never call it. The fallback test re-arms it explicitly.
+// The subscribing hooks are rigged to explode / stamp zero by default: a
+// logo handed an `icons` map must never call them. The fallback tests
+// re-arm them explicitly.
 jest.mock('../../hooks/queries', () => ({
   useProviderIcons: jest.fn(() => {
     throw new Error('VendorLogo subscribed despite a provided icons map');
   }),
+  useProviderIconsUpdatedAt: jest.fn(() => 0),
 }));
 
+// Count candidate lookups so the memoised core's bail-out is observable:
+// a bailed re-render never reaches `vendorLogoCandidates`, a real one
+// calls it exactly once per render.
+jest.mock('../../lib/catalog/vendorLogos', () => {
+  const actual = jest.requireActual('../../lib/catalog/vendorLogos') as Record<string, unknown>;
+  return {
+    ...actual,
+    vendorLogoCandidates: jest.fn(actual.vendorLogoCandidates as never),
+  };
+});
+
 const mockedUseProviderIcons = useProviderIcons as jest.MockedFunction<typeof useProviderIcons>;
+const mockedUseProviderIconsUpdatedAt = useProviderIconsUpdatedAt as jest.MockedFunction<
+  typeof useProviderIconsUpdatedAt
+>;
+const mockedVendorLogoCandidates = vendorLogoCandidates as jest.MockedFunction<
+  typeof vendorLogoCandidates
+>;
 
 /** Every host node in the tree. */
 function allHosts(result: RenderResult): { type: unknown; props: Record<string, unknown> }[] {
@@ -136,6 +156,7 @@ beforeEach(() => {
   mockedUseProviderIcons.mockImplementation(() => {
     throw new Error('VendorLogo subscribed despite a provided icons map');
   });
+  mockedUseProviderIconsUpdatedAt.mockImplementation(() => 0);
 });
 
 afterEach(() => {
@@ -149,6 +170,7 @@ describe('VendorLogo with a hoisted icons map', () => {
     const result = await renderScreen(<VendorLogo vendor="zzz-unknown" icons={{}} />);
 
     expect(mockedUseProviderIcons).not.toHaveBeenCalled();
+    expect(mockedUseProviderIconsUpdatedAt).not.toHaveBeenCalled();
     expect(result.getByText('ZU', { includeHiddenElements: true })).toBeTruthy();
   });
 
@@ -332,7 +354,55 @@ describe('VendorLogo without a hoisted map', () => {
     const result = await renderScreen(<VendorLogo vendor="zzz-unknown" />);
 
     expect(mockedUseProviderIcons).toHaveBeenCalledTimes(1);
+    // The fallback also subscribes to the read's success stamp, so its
+    // `retryKey` recovers on a successful refetch (pinned below) — and a
+    // hoisted-map logo never reaches either subscription (pinned above).
+    expect(mockedUseProviderIconsUpdatedAt).toHaveBeenCalled();
     expect(result.getByText('ZU', { includeHiddenElements: true })).toBeTruthy();
+  });
+
+  it('retries a transiently failed URI when the subscribing stamp moves', async () => {
+    const TABLE_URI = 'https://openrouter.ai/images/icons/OpenAI.svg';
+    const LIST_URI = 'https://openrouter.ai/images/icons/ChainOpenAI.svg';
+    const stamp = { value: 0 };
+    mockedUseProviderIcons.mockImplementation(() => ({
+      openai: '/images/icons/ChainOpenAI.svg',
+    }));
+    mockedUseProviderIconsUpdatedAt.mockImplementation(() => stamp.value);
+
+    // The subscribing path: no `icons`, no `retryKey` from the caller —
+    // `VendorLogoSubscribed` must supply the stamp itself. Bumping it
+    // (a successful icons refetch returning the same URLs, so the map
+    // identity and candidate list are unchanged) re-enables the failed
+    // first candidate.
+    function SubscribedRetryHarness() {
+      const [tick, setTick] = useState(0);
+      return (
+        <>
+          <VendorLogo vendor="openai" />
+          <RNText>{tick}</RNText>
+          <Pressable
+            accessibilityLabel="bump-stamp"
+            onPress={() => {
+              stamp.value = 1;
+              setTick((t) => t + 1);
+            }}
+          >
+            <RNText>bump-stamp</RNText>
+          </Pressable>
+        </>
+      );
+    }
+    const result = await renderScreen(<SubscribedRetryHarness />);
+    await fireError(imageWithKey(result, TABLE_URI) as never);
+    expect(imageWithKey(result, LIST_URI)).toBeTruthy();
+
+    await act(async () => {
+      await fireEvent(result.getByLabelText('bump-stamp'), 'press');
+    });
+    expect(mockedUseProviderIconsUpdatedAt).toHaveBeenCalled();
+    expect(imageWithKey(result, TABLE_URI)).toBeTruthy();
+    expect(imageWithKey(result, LIST_URI)).toBeUndefined();
   });
 });
 
@@ -637,5 +707,182 @@ describe('VendorLogo loaded state across cell recycling', () => {
     // The recycled instance drops its initials on load (the bystander's
     // failed tile keeps its own).
     expect(result.getAllByText('AV', { includeHiddenElements: true })).toHaveLength(1);
+  });
+});
+
+describe('VendorLogo retryKey (successful icons refetch retries identical URLs)', () => {
+  const TABLE_URI = 'https://openrouter.ai/images/icons/OpenAI.svg';
+  const LIST_URI = 'https://openrouter.ai/images/icons/ChainOpenAI.svg';
+
+  it('re-enables a failed URI when the retry stamp changes, not on a plain rerender', async () => {
+    // One stable icons-map identity for the whole test: the candidate list
+    // never changes, which is exactly the transient-failure case (captive
+    // portal, proxy 500) where a successful icons refetch returns the same
+    // URLs and only the refetch stamp (`dataUpdatedAt`) can say so.
+    function RetryHarness() {
+      const [icons] = useState<Record<string, string>>({
+        openai: '/images/icons/ChainOpenAI.svg',
+      });
+      const [stamp, setStamp] = useState(0);
+      const [tick, setTick] = useState(0);
+      return (
+        <>
+          <VendorLogo vendor="openai" icons={icons} focused online retryKey={stamp} />
+          <RNText>{tick}</RNText>
+          <Pressable accessibilityLabel="rerender-same" onPress={() => setTick((t) => t + 1)}>
+            <RNText>rerender-same</RNText>
+          </Pressable>
+          <Pressable accessibilityLabel="bump-retry" onPress={() => setStamp(1)}>
+            <RNText>bump-retry</RNText>
+          </Pressable>
+        </>
+      );
+    }
+    const result = await renderScreen(<RetryHarness />);
+    await fireError(imageWithKey(result, TABLE_URI) as never);
+    expect(imageWithKey(result, LIST_URI)).toBeTruthy();
+
+    // A rerender with the SAME stamp: the failure stays blocked within the
+    // cycle, exactly as the unchanged-candidate-list case above pins.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('rerender-same'), 'press');
+    });
+    expect(imageWithKey(result, TABLE_URI)).toBeUndefined();
+    expect(imageWithKey(result, LIST_URI)).toBeTruthy();
+
+    // The stamp moves (a successful provider-icons refetch): the identical
+    // first candidate is retried instead of staying blocked until an
+    // offline → online flap or relaunch.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('bump-retry'), 'press');
+    });
+    expect(imageWithKey(result, TABLE_URI)).toBeTruthy();
+    expect(imageWithKey(result, LIST_URI)).toBeUndefined();
+  });
+});
+
+describe('VendorLogo cache clearing (Delete-all pairing)', () => {
+  it('forgets loaded marks so remounted and mounted tiles show initials again', async () => {
+    const icons = { clearcachevendor: '/images/icons/ClearCache.svg' };
+    const uri = 'https://openrouter.ai/images/icons/ClearCache.svg';
+    const result = await renderScreen(<LogoHarness icons={icons} vendorA="clearcache-vendor" />);
+    await fireLoad(imageWithKey(result, uri) as never);
+    expect(result.queryByText('CV', { includeHiddenElements: true })).toBeNull();
+
+    // Blur after load: the loaded latch keeps the mark mounted (the focus
+    // gate contract above)…
+    await act(async () => {
+      await fireEvent(result.getByLabelText('flip-focus'), 'press');
+    });
+    expect(imageWithKey(result, uri)).toBeTruthy();
+
+    // …until the wipe clears the caches. `clearVendorLogoCaches` empties
+    // the cross-instance loaded set AND bumps the epoch folded into the
+    // candidate key, so the mounted tile's next render drops its loaded
+    // latch: initials behind the re-loading image, no blank white plate.
+    await act(async () => {
+      clearVendorLogoCaches();
+    });
+    await act(async () => {
+      await fireEvent(result.getByLabelText('flip-focus'), 'press');
+    });
+    expect(result.getByText('CV', { includeHiddenElements: true })).toBeTruthy();
+    expect(imageWithKey(result, uri)).toBeTruthy();
+    await result.unmount();
+
+    // And a fresh mount no longer skips the initials beat either.
+    const remounted = await renderScreen(
+      <VendorLogo vendor="clearcache-vendor" icons={icons} focused online />
+    );
+    expect(remounted.getByText('CV', { includeHiddenElements: true })).toBeTruthy();
+  });
+
+  it('uses memory-only cache policy on web, memory-disk elsewhere', async () => {
+    // On web the disk tier is the browser HTTP cache, which the wipe's
+    // `clearDiskCache` cannot clear (it resolves false there); memory-only
+    // keeps every web-cached mark inside the cache the wipe does clear.
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      const webResult = await renderScreen(<VendorLogo vendor="openai" icons={{}} />);
+      expect(anyImage(webResult)?.props.cachePolicy).toBe('memory');
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+
+    const nativeResult = await renderScreen(<VendorLogo vendor="openai" icons={{}} />);
+    expect(anyImage(nativeResult)?.props.cachePolicy).toBe('memory-disk');
+  });
+});
+
+describe('VendorLogoCore memo (epoch-aware bail-out)', () => {
+  it('bails on a same-props rerender, renders on a focus flip and on a cache clear', async () => {
+    const icons = { memovendor: '/images/icons/MemoVendor.svg' };
+    const uri = 'https://openrouter.ai/images/icons/MemoVendor.svg';
+
+    function MemoHarness() {
+      const [iconsMap] = useState(icons);
+      const [tick, setTick] = useState(0);
+      const [focused, setFocused] = useState(true);
+      return (
+        <>
+          <VendorLogo vendor="memo-vendor" icons={iconsMap} focused={focused} online />
+          <RNText>{tick}</RNText>
+          <Pressable accessibilityLabel="rerender-same" onPress={() => setTick((t) => t + 1)}>
+            <RNText>rerender-same</RNText>
+          </Pressable>
+          <Pressable accessibilityLabel="flip-focus" onPress={() => setFocused((f) => !f)}>
+            <RNText>flip-focus</RNText>
+          </Pressable>
+          <Pressable
+            accessibilityLabel="clear-cache"
+            onPress={() => {
+              clearVendorLogoCaches();
+            }}
+          >
+            <RNText>clear-cache</RNText>
+          </Pressable>
+        </>
+      );
+    }
+
+    const result = await renderScreen(<MemoHarness />);
+    await fireLoad(imageWithKey(result, uri) as never);
+    expect(result.queryByText('MV', { includeHiddenElements: true })).toBeNull();
+
+    // A parent re-render with identical logo props (a sibling poll, a
+    // metric switch) bails out of the core: no candidate lookup, no image
+    // element churn. The lookup count is the observable.
+    const callsAfterLoad = mockedVendorLogoCandidates.mock.calls.length;
+    await act(async () => {
+      await fireEvent(result.getByLabelText('rerender-same'), 'press');
+    });
+    expect(mockedVendorLogoCandidates.mock.calls.length).toBe(callsAfterLoad);
+
+    // A focus flip is a changed prop, so the leaf — and only the leaf —
+    // re-renders through the memo.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('flip-focus'), 'press');
+    });
+    expect(mockedVendorLogoCandidates.mock.calls.length).toBeGreaterThan(callsAfterLoad);
+    await act(async () => {
+      await fireEvent(result.getByLabelText('flip-focus'), 'press');
+    });
+
+    // The epoch fold survives the memo: after a Delete-all clear, a
+    // same-props re-render must NOT bail — the loaded latch drops and the
+    // initials come back behind the re-loading image instead of a blank
+    // plate over a cleared cache. (A plain shallow memo would fail this:
+    // identical props, stale tile.)
+    const callsBeforeClear = mockedVendorLogoCandidates.mock.calls.length;
+    await act(async () => {
+      await fireEvent(result.getByLabelText('clear-cache'), 'press');
+    });
+    await act(async () => {
+      await fireEvent(result.getByLabelText('rerender-same'), 'press');
+    });
+    expect(mockedVendorLogoCandidates.mock.calls.length).toBeGreaterThan(callsBeforeClear);
+    expect(result.getByText('MV', { includeHiddenElements: true })).toBeTruthy();
+    expect(imageWithKey(result, uri)).toBeTruthy();
   });
 });

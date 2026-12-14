@@ -476,6 +476,63 @@ describe('workspace budget mutations', () => {
     expect(invalidateCallsWith(client, listKey(EPOCH_BEFORE))).toHaveLength(0);
   });
 
+  it('a failed upsert still invalidates budgets in the same epoch (lost-response re-read)', async () => {
+    mockedOpenrouter.upsertWorkspaceBudget.mockRejectedValue(new Error('response lost'));
+    const client = makeClient();
+    jest.spyOn(client, 'invalidateQueries');
+    const { result } = await renderHook(() => useUpsertWorkspaceBudget('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await result.current
+        .mutateAsync({ workspaceId: 'ws_1', interval: 'monthly', limitUsd: 10 })
+        .catch(() => undefined);
+    });
+    await flush();
+    expect(invalidateCallsWith(client, budgetsKey(EPOCH_BEFORE))).toHaveLength(1);
+  });
+
+  it('a failed delete still invalidates budgets in the same epoch', async () => {
+    mockedOpenrouter.deleteWorkspaceBudget.mockRejectedValue(new Error('response lost'));
+    const client = makeClient();
+    jest.spyOn(client, 'invalidateQueries');
+    const { result } = await renderHook(() => useDeleteWorkspaceBudget('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await result.current
+        .mutateAsync({ workspaceId: 'ws_1', interval: 'monthly' })
+        .catch(() => undefined);
+    });
+    await flush();
+    expect(invalidateCallsWith(client, budgetsKey(EPOCH_BEFORE))).toHaveLength(1);
+  });
+
+  it('a failed upsert settling after a swap invalidates nothing', async () => {
+    const pending = deferred<never>();
+    mockedOpenrouter.upsertWorkspaceBudget.mockImplementation(() => pending.promise);
+    const client = makeClient();
+    jest.spyOn(client, 'invalidateQueries');
+    const { result } = await renderHook(() => useUpsertWorkspaceBudget('management'), {
+      wrapper: wrapper(client),
+    });
+    let mutating!: Promise<unknown>;
+    await act(async () => {
+      mutating = result.current
+        .mutateAsync({ workspaceId: 'ws_1', interval: 'monthly', limitUsd: 10 })
+        .catch(() => undefined);
+    });
+    await flush();
+    await swapEpoch();
+    pending.reject(new Error('response lost'));
+    await act(async () => {
+      await mutating;
+    });
+    await flush();
+    expect(invalidateCallsWith(client, budgetsKey(EPOCH_AFTER))).toHaveLength(0);
+    expect(invalidateCallsWith(client, budgetsKey(EPOCH_BEFORE))).toHaveLength(0);
+  });
+
   it('an upsert settling after a swap invalidates nothing', async () => {
     const pending = deferred<never>();
     mockedOpenrouter.upsertWorkspaceBudget.mockImplementation(() => pending.promise);

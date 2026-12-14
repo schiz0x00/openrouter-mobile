@@ -31,9 +31,28 @@
  * caller can say protection is unavailable instead of claiming it. An
  * app-switcher failure alone drops nothing: screenshots/recordings stay
  * blocked by the engaged `prevent…`, and only the recents blur is missing.
+ * Resolution is therefore not proof of *full* protection: web resolves a
+ * noop (no native flag exists there) and the iOS switcher failure above
+ * resolves with only the recents thumbnail uncovered. Callers revealing a
+ * secret must consult `captureProtectionGaps()` after awaiting acquire
+ * and warn when a gap remains, instead of treating any resolve as fully
+ * blocked. The release-function return type deliberately does not change:
+ * the Sheet and root money-route holds rely on the resolving noop.
  * Platform calls are serialised through one queue, so a release landing
  * while its engage is still in flight — and a fresh acquire landing while
  * that release is still queued — can never overtake each other.
+ *
+ * The engage flight carries a deadline (`SCREEN_CAPTURE_ENGAGE_TIMEOUT_MS`,
+ * counted from the `acquire…` call, queue wait included): a hung platform
+ * call on a cheap OEM build otherwise wedges the shared flight — and, with
+ * it, every surface queued behind it — forever. On deadline the flight
+ * rejects through the same error path as a failed engage (each hold drops,
+ * the in-flight slot clears) and the serial queue advances past the
+ * abandoned op. A platform call that lands late is abandoned, not adopted:
+ * the op checks the abandonment predicate after every await, so a late
+ * `prevent…` resolution never flips the engaged flags for holds that were
+ * already dropped (the native flag may still set; the next acquire simply
+ * re-engages, which is idempotent).
  *
  * This module lives outside `_layout.tsx` so `Sheet` and the secret
  * screens can hold through it without importing the root layout (and its
@@ -47,12 +66,48 @@ import { Platform } from 'react-native';
 
 let screenCaptureHoldCount = 0;
 let screenCaptureEngaged = false;
+let screenCaptureScreenshotEngaged = false;
 let screenCaptureAppSwitcherEngaged = false;
 let screenCaptureEngageInFlight: Promise<void> | null = null;
 let screenCapturePlatformQueue: Promise<void> = Promise.resolve();
 
-function enqueueScreenCapturePlatformOp(op: () => Promise<void>): Promise<void> {
-  const run = screenCapturePlatformQueue.then(op, op);
+/**
+ * How long an engage flight may take — queue wait included — before it is
+ * abandoned and rejects. Matches the generation detail's own settle race
+ * (`CAPTURE_SETTLE_TIMEOUT_MS` there), so the shared flight and that
+ * caller's deadline expire together instead of one stranding the other.
+ */
+export const SCREEN_CAPTURE_ENGAGE_TIMEOUT_MS = 2500;
+
+function enqueueScreenCapturePlatformOp(
+  op: (isAbandoned: () => boolean) => Promise<void>,
+  timeoutMs?: number
+): Promise<void> {
+  let abandoned = false;
+  const isAbandoned = () => abandoned;
+  // An op whose deadline fired while it was still queued behind another
+  // platform call never starts at all: the native call is not issued for
+  // holds nobody is waiting on any more.
+  const execute = (): Promise<void> => (abandoned ? Promise.resolve() : op(isAbandoned));
+  const executed = screenCapturePlatformQueue.then(execute, execute);
+  let run = executed;
+  if (timeoutMs !== undefined) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        abandoned = true;
+        reject(new Error('Screen-capture protection timed out'));
+      }, timeoutMs);
+    });
+    // The queue tail derives from the raced promise, so at the deadline the
+    // queue advances even though the abandoned native call may still be
+    // pending — one hung platform op cannot wedge every later surface.
+    run = Promise.race([executed, deadline]);
+    const clearTimer = () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+    run.then(clearTimer, clearTimer);
+  }
   screenCapturePlatformQueue = run.then(
     () => undefined,
     () => undefined
@@ -63,6 +118,7 @@ function enqueueScreenCapturePlatformOp(op: () => Promise<void>): Promise<void> 
 function disengageScreenCaptureIfIdle(): void {
   if (screenCaptureHoldCount > 0 || !screenCaptureEngaged) return;
   screenCaptureEngaged = false;
+  screenCaptureScreenshotEngaged = false;
   void enqueueScreenCapturePlatformOp(async () => {
     if (Platform.OS === 'ios' && screenCaptureAppSwitcherEngaged) {
       screenCaptureAppSwitcherEngaged = false;
@@ -82,9 +138,40 @@ function disengageScreenCaptureIfIdle(): void {
   }).catch(() => {});
 }
 
+/**
+ * Which capture surfaces the current hold actually covers. `acquire…`
+ * resolving does not imply both are blocked: on web neither is (there is
+ * no native flag — browser screenshots and screen-sharing of the visible
+ * tab are simply capturable), and on iOS a failed app-switcher engage
+ * leaves the recents thumbnail uncovered while screenshots stay blocked.
+ * On Android there is no separate app-switcher surface, so that flag
+ * reports `true` (no gap). Before any engage has landed both native flags
+ * report `false`, matching the fact that nothing is blocked yet.
+ */
+export interface CaptureProtectionGaps {
+  screenshotBlocked: boolean;
+  appSwitcherBlocked: boolean;
+}
+
+export function captureProtectionGaps(): CaptureProtectionGaps {
+  if (Platform.OS === 'web') return { screenshotBlocked: false, appSwitcherBlocked: false };
+  return {
+    screenshotBlocked: screenCaptureScreenshotEngaged,
+    appSwitcherBlocked: Platform.OS === 'ios' ? screenCaptureAppSwitcherEngaged : true,
+  };
+}
+
+/** True when any capture surface remains uncovered (see above). */
+export function hasCaptureProtectionGap(): boolean {
+  const gaps = captureProtectionGaps();
+  return !gaps.screenshotBlocked || !gaps.appSwitcherBlocked;
+}
+
 export function acquireScreenCaptureProtection(): Promise<() => void> {
   // Web has no native capture flag to set (the JS background cover is the
-  // web story); resolving with a noop release keeps one code path.
+  // web story); resolving with a noop release keeps one code path for the
+  // Sheet and root holds. Secret-revealing callers reconcile the resolved
+  // noop with `captureProtectionGaps()` and warn accordingly.
   if (Platform.OS === 'web') return Promise.resolve(() => {});
   screenCaptureHoldCount += 1;
   let released = false;
@@ -95,20 +182,27 @@ export function acquireScreenCaptureProtection(): Promise<() => void> {
     disengageScreenCaptureIfIdle();
   };
   if (!screenCaptureEngaged && screenCaptureEngageInFlight === null) {
-    const flight = enqueueScreenCapturePlatformOp(async () => {
+    const flight = enqueueScreenCapturePlatformOp(async (isAbandoned) => {
+      if (isAbandoned()) return;
       await ScreenCapture.preventScreenCaptureAsync();
+      // Deadline passed while the native call was pending: the flight
+      // already rejected and dropped its holds, so a late landing must
+      // not resurrect the engaged flags underneath them.
+      if (isAbandoned()) return;
+      screenCaptureScreenshotEngaged = true;
       if (Platform.OS === 'ios') {
         try {
           await ScreenCapture.enableAppSwitcherProtectionAsync();
-          screenCaptureAppSwitcherEngaged = true;
+          if (!isAbandoned()) screenCaptureAppSwitcherEngaged = true;
         } catch {
           // Recents blur unavailable on this device/build: the engaged
           // `prevent…` still blocks screenshots and recordings, so the
           // hold stands — only the app-switcher thumbnail is uncovered.
         }
       }
+      if (isAbandoned()) return;
       screenCaptureEngaged = true;
-    });
+    }, SCREEN_CAPTURE_ENGAGE_TIMEOUT_MS);
     screenCaptureEngageInFlight = flight;
     const clearFlight = () => {
       if (screenCaptureEngageInFlight === flight) screenCaptureEngageInFlight = null;

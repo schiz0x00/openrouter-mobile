@@ -13,7 +13,7 @@
  */
 
 import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
-import { Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 import Svg, { Circle, Path } from 'react-native-svg';
@@ -26,6 +26,7 @@ import { useTabFocused } from '../../hooks/useTabWarm';
 import { Text } from '../ui/Text';
 import { RowChevron } from '../ui/Icon';
 import { arcPath } from './geometry';
+import { useChartFontScale } from './useChartFontScale';
 
 // react-native-svg elements do not accept an animated `style` prop, so the
 // entrance animates a plain View wrapper instead — same UI-thread animation,
@@ -63,9 +64,46 @@ export function cappedCentreFontScale(systemScale: number): number {
   return Math.min(systemScale, MAX_CENTRE_FONT_SCALE);
 }
 
+/** The diameter the ring thickness and centre type scale from (phone size). */
+const BASE_DONUT_SIZE = 168;
+/** Ring weight as a share of diameter: 13% of 168pt is the long-standing 22pt phone ring. */
+const RING_THICKNESS_RATIO = 0.13;
+const MIN_RING_THICKNESS = 18;
+const MAX_RING_THICKNESS = 34;
+/** Legacy phone thickness, used only when `size` itself is unusable. */
+const FALLBACK_RING_THICKNESS = 22;
+
+/**
+ * The ring thickness to draw. A caller-supplied `thickness` always wins
+ * verbatim; otherwise the ring scales with the diameter —
+ * `clamp(size * 0.13, 18, 34)`, rounded to a whole point so the 168pt phone
+ * size keeps its exact 22pt ring — instead of staying a fixed 22pt while the
+ * caller grows the donut to 248pt on tablet/web (where a fixed ring thins
+ * from 13% to 9% of the diameter and floats around a ~200pt hole).
+ */
+export function effectiveDonutThickness(size: number, thickness?: number): number {
+  if (thickness != null && Number.isFinite(thickness)) return thickness;
+  if (!Number.isFinite(size) || size <= 0) return FALLBACK_RING_THICKNESS;
+  const derived = Math.round(size * RING_THICKNESS_RATIO);
+  return Math.min(MAX_RING_THICKNESS, Math.max(MIN_RING_THICKNESS, derived));
+}
+
+/**
+ * How far the centre type grows with the diameter: `clamp(size / 168, 1, 1.3)`,
+ * so a 248pt donut's centre grows by the same capped 1.3x the font-scale cap
+ * allows instead of staying phone-sized inside a much larger hole. Smaller
+ * donuts never shrink the centre below its token size, and unusable input
+ * reads as 1.
+ */
+export function donutCentreSizeScale(size: number): number {
+  if (!Number.isFinite(size) || size <= 0) return 1;
+  return Math.min(MAX_CENTRE_FONT_SCALE, Math.max(1, size / BASE_DONUT_SIZE));
+}
+
 export interface DonutChartProps {
   items: readonly RankedItem[];
   size?: number;
+  /** Ring weight in points. Omitted: scales with `size` (see `effectiveDonutThickness`). */
   thickness?: number;
   colors?: readonly string[];
   /** Centre headline, usually the total. */
@@ -100,7 +138,10 @@ interface DonutChartInnerProps extends DonutChartProps {
 const DonutChartInner = memo(function DonutChartInner({
   items,
   size = 168,
-  thickness = 22,
+  // No fixed default: an unspecified ring scales with `size` (see
+  // `effectiveDonutThickness`) so a caller growing the diameter past the
+  // 168pt phone size does not get a proportionally spindlier ring.
+  thickness,
   colors,
   centerValue,
   centerLabel,
@@ -113,12 +154,14 @@ const DonutChartInner = memo(function DonutChartInner({
 }: DonutChartInnerProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
-  // Font scale via subscription, not a one-shot `PixelRatio.getFontScale()`
-  // read: this component is memoised with stable props, so a mid-session
-  // Dynamic Type change (which alters no prop) would bail out and leave the
-  // centre/legend geometry stale. A hook subscription inside the memo
-  // component re-renders it directly, past the bail-out.
-  const { fontScale: windowFontScale } = useWindowDimensions();
+  // Font scale via the shared store (`useChartFontScale`, clamped [1, 2]),
+  // not a one-shot `PixelRatio.getFontScale()` read: this component is
+  // memoised with stable props, so a mid-session Dynamic Type change (which
+  // alters no prop) would bail out and leave the centre/legend geometry
+  // stale. A hook subscription inside the memo component re-renders it
+  // directly, past the bail-out — and the shared single native subscription
+  // means a width-only dimension change never reaches here at all.
+  const windowFontScale = useChartFontScale();
 
   // Colour follows the entity, not the rank (charts#6): slots are assigned
   // over the displayed keys sorted alphabetically, so a slice keeps its hue
@@ -129,10 +172,11 @@ const DonutChartInner = memo(function DonutChartInner({
     () => prepareSlices(items, maxSlices, theme.colors.textTertiary, palette),
     [items, maxSlices, theme.colors.textTertiary, palette]
   );
+  const ringThickness = effectiveDonutThickness(size, thickness);
   const cx = size / 2;
   const cy = size / 2;
   const outer = size / 2 - 2;
-  const inner = outer - thickness;
+  const inner = outer - ringThickness;
 
   // The centre total is the sum of the *filtered positives* — the same items
   // the ring is drawn from. A caller-supplied `centerValue` should be that
@@ -202,7 +246,10 @@ const DonutChartInner = memo(function DonutChartInner({
   // (a11y-platform#3) — see `MAX_CENTRE_FONT_SCALE`. The Text below sets
   // `allowFontScaling={false}` so RN does not multiply this already-scaled
   // size by the full system scale a second time.
-  const centreScale = cappedCentreFontScale(windowFontScale);
+  // The size term grows the centre with a larger ring (capped at the same
+  // 1.3x bound); it is 1 at/below the 168pt phone size, so phone type is
+  // unchanged.
+  const centreScale = cappedCentreFontScale(windowFontScale) * donutCentreSizeScale(size);
   const lastPressRef = useRef(0);
   const handleLegendPress = useCallback(
     (key: string) => {
@@ -242,7 +289,23 @@ const DonutChartInner = memo(function DonutChartInner({
     const totalNoun =
       centerLabel != null && /partial/i.test(centerLabel) ? 'Partial total' : 'Total';
     const totalText = `${totalNoun} ${formatExact(total)}${exclusion}`;
-    return `Spend by ${slices.length} ${slices.length === 1 ? 'category' : 'categories'}: ${parts}. ${totalText}`;
+    // The folded "Other" slice is an aggregate, not a category: counting it
+    // in the headline announced e.g. "Spend by 7 categories" for six named
+    // models plus an Other folding six more — a number that is neither the
+    // named count (6) nor the entity count (12). Count only real slices and
+    // name the fold separately; its entity count comes from its label
+    // ("Other · 6 more"), and a fold whose label carries no parseable count
+    // is named without inventing one.
+    const folded = slices.find((s) => isFoldedKey(s.key));
+    const categoryCount = slices.length - (folded ? 1 : 0);
+    const foldedCount = folded ? foldedCountFromLabel(folded.label) : null;
+    const foldedText = folded ? `Other${foldedCount != null ? ` (${foldedCount} more)` : ''}` : '';
+    const headline = !folded
+      ? `Spend by ${categoryCount} ${categoryCount === 1 ? 'category' : 'categories'}`
+      : categoryCount > 0
+        ? `Spend by ${categoryCount} ${categoryCount === 1 ? 'category' : 'categories'} plus ${foldedText}`
+        : `Spend by ${foldedText}`;
+    return `${headline}: ${parts}. ${totalText}`;
   }, [slices, total, hasNegatives, centerLabel]);
 
   // A single non-zero slice is a full ring: drawing a 2π arc degenerates.
@@ -265,7 +328,7 @@ const DonutChartInner = memo(function DonutChartInner({
           cy={cy}
           r={(outer + inner) / 2}
           stroke={slices[0]?.color ?? colors?.[0] ?? theme.colors.accent}
-          strokeWidth={thickness}
+          strokeWidth={ringThickness}
           // Butt, not round: a round cap on a closed ring draws a
           // semicircular knob at the seam point (charts#9).
           strokeLinecap="butt"
@@ -280,7 +343,7 @@ const DonutChartInner = memo(function DonutChartInner({
           />
         ))
       ),
-    [single, slices, cx, cy, outer, inner, thickness, colors, theme.colors.accent]
+    [single, slices, cx, cy, outer, inner, ringThickness, colors, theme.colors.accent]
   );
 
   // Legend rows memoised on the same terms: a tab-focus flip rebuilds
@@ -290,7 +353,7 @@ const DonutChartInner = memo(function DonutChartInner({
   const legendRows = useMemo(
     () =>
       slices.map((slice) => {
-        const isRest = isFoldedKey(slice.key);
+        const isRest = isNeutralKey(slice.key);
         // Only model-id keys route (mirroring Usage's `openModelByKey`):
         // folded sentinels and slash-less keys such as `unknown` stay inert
         // rows — visible and announced, but neither pressable nor chevroned.
@@ -448,7 +511,7 @@ const DonutChartInner = memo(function DonutChartInner({
             cy={cy}
             r={(outer + inner) / 2}
             stroke={theme.chart.baseline}
-            strokeWidth={thickness}
+            strokeWidth={ringThickness}
             fill="none"
           />
           {entranceDone ? sliceElements : null}
@@ -531,6 +594,18 @@ const OTHER_KEY = '__rest__';
  */
 function isFoldedKey(key: string): boolean {
   return key === OTHER_KEY || key === '__other__';
+}
+
+/**
+ * Keys rendered neutral for colour/legend tone only: the folded sentinels
+ * plus the producers' `'unknown'` sentinel for missing data (mirroring
+ * `RankedBars`, which demotes `'unknown'` to the tertiary ink). Deliberately
+ * narrower than folding: `'unknown'` keeps its own slice, its own
+ * "… not reported" label and its place in the spoken category count — only
+ * its hue and legend tone are neutral, and it consumes no palette slot.
+ */
+function isNeutralKey(key: string): boolean {
+  return isFoldedKey(key) || key === 'unknown';
 }
 
 /**
@@ -646,17 +721,34 @@ function prepareSlices(
   // makes the total unknowable, and the label falls back to plain "Other"
   // rather than inventing one.
   let foldedCount: number | null = null;
+  // Token completeness across every merged constituent, mirroring
+  // `collapseRanked`: a legacy item with no `hasTokens` flag is assumed
+  // reported, but any flagged-half constituent (`hasTokens: false`) makes
+  // the fold's token figure unavailable (`0` + `hasTokens: false`), never a
+  // partial sum presented as the tail's total.
+  let foldedHasTokens = true;
   for (const item of rawFinal) {
     if (isFoldedKey(item.key)) {
       const count = foldedCountFromLabel(item.label);
       if (!folded) {
         foldedCount = count;
+        foldedHasTokens = item.hasTokens ?? true;
         folded = { ...item, key: OTHER_KEY, label: foldedLabel(count) };
+        if (!foldedHasTokens) {
+          folded.tokens = 0;
+          folded.hasTokens = false;
+        }
         merged.push(folded);
       } else {
         folded.value += item.value;
         folded.requestCount += item.requestCount;
-        folded.tokens += item.tokens;
+        foldedHasTokens = foldedHasTokens && (item.hasTokens ?? true);
+        if (foldedHasTokens) {
+          folded.tokens += item.tokens;
+        } else {
+          folded.tokens = 0;
+          folded.hasTokens = false;
+        }
         foldedCount = foldedCount != null && count != null ? foldedCount + count : null;
         folded.label = foldedLabel(foldedCount);
       }
@@ -675,7 +767,7 @@ function prepareSlices(
   // a range switch — moves angles but not hues, and every displayed key gets
   // a distinct slot while the set fits the palette (charts#6).
   const sortedKeys = finalItems
-    .filter((item) => !isFoldedKey(item.key))
+    .filter((item) => !isNeutralKey(item.key))
     .map((item) => item.key)
     .sort();
   const slotByKey = new Map<string, number>();
@@ -685,7 +777,7 @@ function prepareSlices(
   return finalItems.map((item) => {
     const sweep = total > 0 ? (item.value / total) * Math.PI * 2 : 0;
     const slice: Slice = { ...item, startAngle: angle, endAngle: angle + sweep };
-    if (isFoldedKey(item.key)) {
+    if (isNeutralKey(item.key)) {
       slice.color = otherColor;
     } else {
       const slot = slotByKey.get(item.key);

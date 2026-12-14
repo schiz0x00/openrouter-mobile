@@ -14,7 +14,7 @@
  * there is no cycle.
  */
 
-import React, { createContext } from 'react';
+import React, { createContext, memo } from 'react';
 import { View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { useTheme } from '../../theme/ThemeProvider';
@@ -30,7 +30,15 @@ export interface RowDividerProps {
   testID?: string;
 }
 
-export function RowDivider({ inset, style, testID }: RowDividerProps) {
+// Memoized: `RowGroup` creates a fresh `<RowDivider/>` per row pair in its
+// `.map` (no props), and the React Compiler cannot cache elements built
+// there — so without `memo` every divider re-ran its theme/density hooks and
+// style allocation on every parent re-render despite identical inputs.
+// RowGroup passes no props, so the shallow compare hits; theme and density
+// arrive via context, which bypasses the memo bailout and still propagates.
+// Explicit callers passing a fresh inline `style` object simply miss the
+// memo, same as `ListRow` today.
+export const RowDivider = memo(function RowDivider({ inset, style, testID }: RowDividerProps) {
   const theme = useTheme();
   const density = React.useContext(GroupedDensityContext);
   const resolvedInset = inset ?? (density === 'compact' ? theme.spacing.md : theme.spacing.lg);
@@ -52,11 +60,20 @@ export function RowDivider({ inset, style, testID }: RowDividerProps) {
       ]}
     />
   );
-}
+});
 
 export interface RowGroupProps {
   children: React.ReactNode;
   density?: GroupedDensity;
+  /**
+   * Which border token outlines the group. Defaults to the plain `border`
+   * — the global default, deliberately unchanged. A group contained in a
+   * `Sheet` passes `'borderStrong'`: on the Sheet's elevated ground the
+   * plain border is ~1.03:1 in dark (Sheet.tsx documents it as
+   * "effectively no outline"), so sheet-contained groups need the stronger
+   * outline, like the sibling picker Surfaces already use.
+   */
+  borderTone?: 'border' | 'borderStrong';
   style?: StyleProp<ViewStyle>;
   testID?: string;
 }
@@ -78,7 +95,13 @@ export interface RowGroupProps {
  * as a faint square halo. The inner view keeps the surface/border/radius/
  * clipping and the rows.
  */
-export function RowGroup({ children, density = 'comfortable', style, testID }: RowGroupProps) {
+export function RowGroup({
+  children,
+  density = 'comfortable',
+  borderTone = 'border',
+  style,
+  testID,
+}: RowGroupProps) {
   const theme = useTheme();
   const rows = React.Children.toArray(children);
 
@@ -91,7 +114,7 @@ export function RowGroup({ children, density = 'comfortable', style, testID }: R
         <View
           style={{
             backgroundColor: theme.colors.surface,
-            borderColor: theme.colors.border,
+            borderColor: theme.colors[borderTone],
             borderWidth: theme.hairline,
             borderRadius: theme.radius.md,
             overflow: 'hidden',

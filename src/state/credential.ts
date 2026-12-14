@@ -14,24 +14,34 @@ import type { QueryCacheLike } from '../lib/storage/clearAll';
 
 import { queryKeys } from '../hooks/queryKeys';
 
-import { capabilitiesFor, type Capability } from '../lib/api/capabilities';
+import {
+  KEYS_URL,
+  MANAGEMENT_KEYS_URL,
+  capabilitiesFor,
+  type Capability,
+} from '../lib/api/capabilities';
 import {
   ATTRIBUTION_HEADERS,
   bodyTooLarge,
   isAppHiddenFromMarketplace,
   MAX_RESPONSE_BODY_BYTES,
   parseBody,
+  parseResponseError,
   parseRetryAfter,
 } from '../lib/api/client';
 import {
   ApiError,
   errorFromResponse,
+  retryAfterRemainingMs,
   toApiError,
   withUnauthorizedTierRemedy,
 } from '../lib/api/errors';
 import { fetchKeyInfo } from '../lib/api/openrouter';
 import { keyInfoSchema, type KeyInfo } from '../lib/api/schemas';
-import { clearCopiedSecretNow } from '../lib/storage/clipboardSecret';
+import {
+  clearCopiedSecretNow,
+  rememberCopiedSecretSecondary,
+} from '../lib/storage/clipboardSecret';
 import {
   claimCredentialSupersession,
   credentialSuperseded,
@@ -42,6 +52,7 @@ import {
   loadCredential,
   loadProfile,
   maskSecret,
+  onCredentialClearedExternally,
   persistProfile,
   removeStoredProfileBestEffort,
   saveCredential,
@@ -49,6 +60,7 @@ import {
   type CredentialProfile,
   type CredentialTier,
 } from '../lib/storage/vault';
+import { useAppVisibilityStore } from './appVisibility';
 
 /**
  * How long a foreground `verify()` may be skipped for. The AppState path
@@ -390,8 +402,14 @@ export type ConnectionStatus =
  */
 export type InvalidOrigin = 'verify' | 'connect' | null;
 
-/** The store error a failed clipboard clear during disconnect leaves behind. */
-const CLIPBOARD_CLEAR_ERROR_MESSAGE = 'The copied key could not be cleared from the clipboard.';
+/**
+ * The store error a failed clipboard clear during disconnect leaves behind.
+ * Exported so screens that branch on it (Settings' retry wiring) compare
+ * against this one definition instead of a hand-copied literal that can
+ * drift from the message `clipboardClearError()` actually writes.
+ */
+export const CLIPBOARD_CLEAR_ERROR_MESSAGE =
+  'The copied key could not be cleared from the clipboard.';
 
 function clipboardClearError(): ApiError {
   return new ApiError({
@@ -535,7 +553,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
           lastVerifiedAt: loadedProfile?.verifiedAt ?? null,
           error: new ApiError({
             kind: 'unknown',
-            message: 'Secure store unavailable. Try again.',
+            message: 'Secure store unavailable.',
             retryable: true,
           }),
         });
@@ -586,6 +604,16 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
   },
 
   connect: async (secret) => {
+    // Server-named Retry-After rests here too, not only behind Connect's
+    // submit gate: probing the candidate inside the wait window earns a
+    // fresh 429 with a new full deadline. Throw the retained error
+    // untouched — claiming the supersession token or flipping any state
+    // for a probe that must not run would only churn the store (and the
+    // token would supersede a legitimate in-flight operation besides).
+    const retainedConnectError = get().error;
+    if (retainedConnectError && retryAfterRemainingMs(retainedConnectError) > 0) {
+      throw retainedConnectError;
+    }
     const mine = claimEpoch();
     connectsInFlight += 1;
     // Set only by the failure path below, read by the `finally`: the launch
@@ -597,6 +625,15 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // must not disown a working credential that is still in the keychain.
     const previousStatus = get().status;
     const hadConnection = get().profile !== null;
+    // Captured before the entry set below clears `error` (first-connect path):
+    // a transport failure restores the previous status and must restore this
+    // error with it. In the settled checking+error shape the error is the only
+    // thing standing between gated screens and a perpetual skeleton — erasing
+    // it here stranded them with no ErrorState and no retry. The origin is
+    // captured for the same reason, and cleared at entry (below) so a restored
+    // 'invalid' cannot re-announce a rejection the announcer already spoke.
+    const previousError = get().error;
+    const previousInvalidOrigin = get().invalidOrigin;
     // Mirror `verify()`'s never-blank rule: replacing a key that is already
     // connected keeps the live session on screen for the whole probe (up to
     // the 20s deadline), with `isRevalidating` carrying the busy state —
@@ -607,7 +644,11 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     if (hadConnection) {
       set({ isRevalidating: true });
     } else {
-      set({ status: 'checking', error: null, isRevalidating: false });
+      // `invalidOrigin` cleared with the error: if this probe fails at
+      // transport level the previous status (possibly 'invalid') is restored
+      // below with its error, and a stale 'verify' origin would make the
+      // root announcer re-speak a rejection it already announced.
+      set({ status: 'checking', error: null, invalidOrigin: null, isRevalidating: false });
     }
     try {
       // Verify *before* persisting, so a typo never lands in the keychain.
@@ -670,7 +711,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         err instanceof VaultReadUnavailable
           ? new ApiError({
               kind: 'unknown',
-              message: 'Secure store unavailable. Try again.',
+              message: 'Secure store unavailable.',
               retryable: true,
             })
           : // Candidate tier unknown (the probe is what would reveal it): a
@@ -696,7 +737,18 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         // rejection: restore the previous status and let the throw surface.
         // `hydrated: true` settles the placeholder even when no stored
         // secret turns up; the re-hydrate above corrects it if one does.
-        set({ status: previousStatus, error: null, isRevalidating: false, hydrated: true });
+        set({
+          status: previousStatus,
+          // Restore the pre-probe error, not null: from a settled
+          // checking+error state, null strands gated screens on the skeleton
+          // branch (their ErrorState gates on checking+no-profile+error).
+          error: previousError,
+          // Cleared at entry and deliberately not restored: a restored
+          // 'invalid' must not re-announce (see entry set above).
+          invalidOrigin: null,
+          isRevalidating: false,
+          hydrated: true,
+        });
       } else if (hadConnection) {
         // The stored credential was never probed and is untouched. Keep
         // describing the key that is actually in the vault. Writing this
@@ -707,7 +759,12 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         // settled hydrate — and setting it again is harmless.)
         set({
           status: previousStatus === 'checking' ? 'connected' : previousStatus,
-          error: null,
+          // The pre-probe error, not null and not this candidate's rejection:
+          // the entry set on this path never cleared it, and a prior
+          // connected-state error (e.g. a failed clipboard clear) must not be
+          // erased by a failed replacement attempt either.
+          error: previousError,
+          invalidOrigin: previousInvalidOrigin,
           isRevalidating: false,
           hydrated: true,
         });
@@ -740,6 +797,18 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
 
   verify: async (opts?: VerifyOptions) => {
     if (get().status === 'disconnected') return 'skipped';
+    // Server-named Retry-After rests here, at the store, so every surface
+    // that funnels into the probe — Settings' Re-verify/Refresh/pull, the
+    // Overview retry, the reconnect sweep — inherits the gate the
+    // Overview's own handler applies, instead of each screen having to
+    // remember it (a missed button gate probed `/key` inside the window
+    // and bought a fresh full-length 429). Returns `'failed'` without
+    // claiming the supersession token or touching `isRevalidating`: the
+    // retained error stays exactly as it was, countdown and all.
+    const retainedVerifyError = get().error;
+    if (retainedVerifyError && retryAfterRemainingMs(retainedVerifyError) > 0) {
+      return 'failed';
+    }
     // Recency guard, foreground path only: a credential verified seconds ago
     // needs no second probe, and skipping it must not claim the supersession
     // token or flip `isRevalidating` — either would churn every screen that
@@ -761,13 +830,18 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     const previousError = get().error;
     const mine = claimEpoch();
     // A credential that is already connected has a screen full of *its* data
-    // behind the gate. Moving `status` to `'checking'` to record "busy" takes
-    // every gated route out of its connected state for the length of the probe
+    // behind the gate — and a settled `'invalid'` is equally settled: flipping
+    // it to `'checking'` for the probe and back made the root announcer
+    // re-speak (and re-focus) the same rejection on every foreground return,
+    // because it keys purely on the checking→invalid transition. Keeping the
+    // status and carrying busy on `isRevalidating` alone avoids both. For
+    // `'connected'`, moving `status` takes every gated route out of its
+    // connected state for the length of the probe
     // — and the probe has a 20s deadline, so a slow network blanks the app for
     // 20 seconds to re-confirm a key that was working. `isRevalidating` carries
     // the "busy" without the blank; only a first check with nothing on screen
     // to preserve still reports `'checking'`.
-    const revalidating = get().status === 'connected';
+    const revalidating = get().status === 'connected' || get().status === 'invalid';
     // Retain any existing error during the probe: outcomes below each write
     // their own error, and clearing here collapsed ErrorState to skeleton.
     // `isRevalidating` is set in *both* branches: the checking/invalid retry
@@ -879,7 +953,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         err instanceof VaultReadUnavailable
           ? new ApiError({
               kind: 'unknown',
-              message: 'Secure store unavailable. Try again.',
+              message: 'Secure store unavailable.',
               retryable: true,
             })
           : // A 401 is rebuilt for the class that was actually rejected: the
@@ -907,6 +981,12 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         // the cache was being torn down would be described as 'invalid' by a
         // verify that no longer owns the credential.
         if (superseded(mine)) return 'skipped';
+        // The rejected key is gone, so the previous account's marketplace
+        // visibility choice must not carry into whatever connects next:
+        // reset it while this operation still owns the store (after the
+        // final supersession check, so a superseded verify cannot touch a
+        // newer account's choice).
+        useAppVisibilityStore.getState().setHidden(false);
         set({
           status: 'invalid',
           profile: null,
@@ -928,7 +1008,12 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         // retained so screens render a retryable ErrorState instead of a
         // perpetual skeleton or a false rejection. With a profile, stay
         // connected and surface only the error.
-        set({ status: get().profile ? 'connected' : 'checking', error });
+        // `wasInvalid` keeps a settled 'invalid' settled (see the
+        // `revalidating` note above): no checking round-trip, no re-announce.
+        set({
+          status: get().profile ? 'connected' : wasInvalid ? 'invalid' : 'checking',
+          error,
+        });
       }
       return 'failed';
     } finally {
@@ -946,14 +1031,42 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // started owns the credential from that moment. Ownership is therefore
     // re-checked after every await below: if superseded, this disconnect
     // aborts (the vault queue already ordered the newer connect's save after
-    // this disconnect's clear, so the new key survives) and reports false.
+    // this disconnect's clear, so the new key survives — for a clear already
+    // claimed; the retry below re-checks before claiming a second one) and
+    // reports false.
     const mine = claimEpoch();
+    // Capture the connected secret *before* the delete, for the clipboard
+    // sweep below: a copy of this key made in an earlier process (or before
+    // any in-session registration existed) has no live registry entry to
+    // compare against, and the empty-registry path's `true` is no evidence
+    // the clipboard is clean — it never looked. Registering the captured
+    // secret after a successful delete gives `clearCopiedSecretNow()` a
+    // live entry to compare-then-clear, so a prior-process copy is cleared
+    // or honestly reported, never silently waved through. Best-effort: a
+    // failed read just leaves the registry/stored-comparator path as the
+    // only coverage, exactly as today.
+    const connectedSecret = await loadCredential().catch(() => null);
+    // The capture awaited, so re-check ownership before claiming anything
+    // in the vault: a connect that landed during it has queued (or will
+    // queue) its save, and a clear claimed now — after that save was
+    // requested — would delete the just-connected credential while the
+    // store still describes it. Superseded: abort without touching the
+    // vault, exactly as the delete retry below re-checks before claiming.
+    if (superseded(mine)) return false;
     // Credential first, clipboard last (matching the wipe's ordering): a hung
     // clipboard call must never stand between the user and removing the key.
     // One retry on a failed keychain delete before declaring failure — a
     // single transient SecureStore throw must not strand the sign-out.
     let keychainCleared = await clearCredential();
     if (!keychainCleared) {
+      // Re-check *before* claiming the retry's vault generation. The queue
+      // guarantee above only holds for a clear already claimed: a connect
+      // that claimed (and queued) its save while this first delete was
+      // failing would be overtaken by a retry claimed now — the save would
+      // land, then the retry would delete the just-connected credential
+      // while the store still says 'connected'. Superseded: abort without
+      // the second delete.
+      if (superseded(mine)) return false;
       keychainCleared = await clearCredential();
     }
     if (superseded(mine)) return false;
@@ -964,6 +1077,7 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       // gates on this return value (and the error) exactly as the wipe gates
       // on `keychainCleared`. Reporting 'disconnected' here silently
       // reconnected the key at next launch.
+      const tier = get().profile?.tier;
       set({
         error: new ApiError({
           kind: 'unknown',
@@ -971,10 +1085,12 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
           // Tier-specific keys page (the retained profile is still in the
           // store on this branch — it is not cleared here): a Management key
           // is revoked under Management Keys, a regular key under API Keys.
+          // The tappable link carries the same tier choice as the text.
           remedy:
-            get().profile?.tier === 'management'
+            tier === 'management'
               ? 'Use Delete all local data in Settings, or revoke the key at openrouter.ai/settings/management-keys.'
               : 'Use Delete all local data in Settings, or revoke the key at openrouter.ai/settings/keys.',
+          remedyUrl: tier === 'management' ? MANAGEMENT_KEYS_URL : KEYS_URL,
           retryable: true,
         }),
         // This disconnect claimed the supersession token, so an in-flight
@@ -987,10 +1103,22 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       });
       return false;
     }
+    // Secondary slot, never the primary: a live primary registration is an
+    // earlier in-app copy with coverage of its own, and the sweep below
+    // compares both slots. Registration happens only on this
+    // keychain-cleared path — a failed delete retains the session above,
+    // and the still-connected key's clipboard copy is the user's to manage
+    // until a disconnect actually lands.
+    if (connectedSecret) rememberCopiedSecretSecondary(connectedSecret);
     const clipboardCleared = await clearCopiedSecretNow().catch(() => false);
     if (superseded(mine)) return false;
     await dropAccountCache();
     if (superseded(mine)) return false;
+    // The signed-out account's marketplace-hiding choice must not leak
+    // into the next account on this device. Placed after every
+    // supersession check: a superseded disconnect returns `false` above
+    // without touching a newer account's visibility choice.
+    useAppVisibilityStore.getState().setHidden(false);
     set({
       status: 'disconnected',
       profile: null,
@@ -1026,8 +1154,46 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     return cleared;
   },
 
-  clearError: () => set({ error: null }),
+  clearError: () => {
+    // No-op in 'checking': the settled checking+error shape renders its
+    // retryable ErrorState *from* this error (screens gate on
+    // checking+no-profile+error), and Connect calls clearError() on mount
+    // (it keeps its own seeded local copy) and on every submit. A blind
+    // clear here stranded every gated screen on the skeleton with no retry
+    // control — and the reconnect sweep, which requires a retryable error,
+    // could never re-probe either.
+    if (get().status === 'checking') return;
+    set({ error: null });
+  },
 }));
+
+// Cross-tab settle (web): a sibling tab's disconnect/wipe already cleared
+// the vault and broadcast the clear, so this tab settles disconnected
+// *without* calling `clearCredential()` again — the sender's tab never
+// receives its own broadcast (and the tombstone is nonce-guarded), so
+// re-clearing could only re-broadcast a fresh clear for no benefit and
+// risk racing a later connect in this tab. Registered exactly once, here
+// at module scope beside the store it settles. The supersession token is
+// claimed first, synchronously, so an in-flight `verify()`/`hydrate()`/
+// `connect()` resume cannot republish the wiped session over this settle;
+// then the store mirrors the disconnect settle minus the keychain delete
+// (the vault's own mirror was already dropped before listeners ran), and
+// the session query cache follows fire-and-forget.
+onCredentialClearedExternally(() => {
+  claimEpoch();
+  const current = useCredentialStore.getState();
+  useCredentialStore.setState({
+    status: 'disconnected',
+    profile: null,
+    hydrated: true,
+    error: null,
+    invalidOrigin: null,
+    isRevalidating: false,
+    epoch: current.epoch + 1,
+    lastVerifiedAt: null,
+  });
+  void dropAccountCache();
+});
 
 /**
  * Reads `GET /api/v1/key` for a specific credential without going through the
@@ -1121,10 +1287,15 @@ async function probeKey(secret: string): Promise<KeyInfo> {
 
     const parsed = keyInfoSchema.safeParse(body);
     if (!parsed.success) {
-      throw new ApiError({
-        kind: 'parse',
-        message: 'OpenRouter returned a response this app could not read for that key.',
-      });
+      // Parity with `requestTyped` in `lib/api/client`, by construction:
+      // `parseResponseError` is the one shared constructor, so the message,
+      // remedy and cause can no longer drift between the two schema-parse
+      // sites. A schema drift is the app/server shape changing, not the
+      // user's key being wrong — blaming "that key" here sent Connect users
+      // to discard a valid key and paste another that would fail
+      // identically, and left verify() with a remedy-less error no retry
+      // screen could act on.
+      throw parseResponseError(parsed.error);
     }
     return parsed.data.data;
   } catch (err) {

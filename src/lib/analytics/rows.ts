@@ -81,24 +81,30 @@ export function firstReported(
  * bidi marks and overrides/isolates (U+200E/U+200F, U+202A\u2013U+202E,
  * U+2066\u2013U+2069), U+FEFF, and the zero-display spoofers a label-length cap
  * alone does not neutralise \u2014 U+200B ZWSP, U+2060 WORD JOINER (with the
- * invisible operators U+2061\u2013U+2064), U+00AD SOFT HYPHEN, U+061C ALM,
- * U+180E, combining enclosing marks (U+20D0\u2013U+20FF) and the Unicode tags
- * (U+E0001, U+E0020\u2013U+E007F). Retaining any of these let two names differing
- * only by an invisible character render identically yet group separately \u2014
- * split spend, or one provider visually impersonating another \u2014 and let a
- * 64-hex key hash interleaved with U+200B slip past the mask test.
+ * invisible operators U+2061\u2013U+2065 and U+2066\u2013U+2069),
+ * U+00AD SOFT HYPHEN, U+034F COMBINING GRAPHEME JOINER, U+061C ALM, U+115F/
+ * U+1160/U+3164/U+FFA0 fillers, U+17B4\u2013U+17B5 inherent Mn marks, U+180E,
+ * variation selectors U+FE00\u2013U+FE0E, the interlinear anchors
+ * U+FFF9\u2013U+FFFB, combining enclosing marks (U+20D0\u2013U+20FF) and the
+ * Unicode tags (U+E0001, U+E0020\u2013U+E007F). Retaining any of these let two
+ * names differing only by an invisible character render identically yet group
+ * separately \u2014 split spend, or one provider visually impersonating another
+ * \u2014 and let a 64-hex key hash interleaved with U+200B slip past the mask
+ * test. The set mirrors the central `apiKey` mask in `series.ts` so a
+ * decorated label is stripped at read time, not only when masked centrally.
  */
 const PROSE_STRIP_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u20D0-\u20FF\uFEFF\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
 /**
  * Extra stripping for the identifier/key path only: U+200C ZWNJ, U+200D ZWJ
- * and variation selectors (U+FE00\u2013U+FE0F, incl. U+FE0F). These are
- * legitimate script characters in prose \u2014 ZWJ/ZWNJ join letters in many
- * scripts and build emoji sequences \u2014 so labels keep them; a raw id/hash
- * never needs them, and there they only defeat grouping and hash masking.
+ * and U+FE0F (completing the variation selectors to U+FE00\u2013U+FE0F).
+ * These are legitimate script characters in prose \u2014 ZWJ/ZWNJ join letters in
+ * many scripts and build emoji sequences \u2014 so labels keep them (and keep
+ * U+FE0F, the emoji-presentation selector); a raw id/hash never needs them,
+ * and there they only defeat grouping and hash masking.
  */
 const IDENTIFIER_STRIP_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u20D0-\u20FF\uFE00-\uFE0F\uFEFF\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
 const WHITESPACE_CP_RE = /^\s$/u;
 
 /** Mirrors the strip regexes above for one code point (the bounded scan). */
@@ -107,19 +113,26 @@ function isStrippedCodePoint(cp: number, identifier: boolean): boolean {
     cp <= 0x1f ||
     (cp >= 0x7f && cp <= 0x9f) ||
     cp === 0x00ad ||
+    cp === 0x034f ||
     cp === 0x061c ||
+    cp === 0x115f ||
+    cp === 0x1160 ||
+    (cp >= 0x17b4 && cp <= 0x17b5) ||
     cp === 0x180e ||
     cp === 0x200b ||
     cp === 0x200e ||
     cp === 0x200f ||
     (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2060 && cp <= 0x2064) ||
-    (cp >= 0x2066 && cp <= 0x2069) ||
+    (cp >= 0x2060 && cp <= 0x2069) ||
     (cp >= 0x20d0 && cp <= 0x20ff) ||
+    cp === 0x3164 ||
+    (cp >= 0xfe00 && cp <= 0xfe0e) ||
     cp === 0xfeff ||
+    cp === 0xffa0 ||
+    (cp >= 0xfff9 && cp <= 0xfffb) ||
     cp === 0xe0001 ||
     (cp >= 0xe0020 && cp <= 0xe007f) ||
-    (identifier && (cp === 0x200c || cp === 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f)))
+    (identifier && (cp === 0x200c || cp === 0x200d || cp === 0xfe0f))
   );
 }
 
@@ -183,18 +196,21 @@ export function readIdentifierString(row: AnalyticsRow, column: string): string 
 }
 
 /**
- * Whether a cell carries a value at all: not `null`/`undefined` and not a
- * blank string. A reported `0` (or `false`) is present — readers such as
- * `parseBucket` judge it themselves — while `null` and `''` are the wire's
- * "absent" spellings every other reader (`readNumber`, `firstReported`)
- * already honours. Bucket probing must use the same line, or a null
- * `date__day` shadows a valid `created_at__day` and the row drops from its
- * chart.
+ * Whether a cell carries a *usable* time bucket: {@link parseBucket} accepts
+ * it and the result is plausibly after the epoch. Presence alone is not
+ * enough: the wire schema admits unknown cells (`z.record(z.string(),
+ * z.unknown())`), so a `date__day` can be `true`/`{}`/`[]`, the string
+ * `'not-a-date'` or an impossible calendar date, or the number `0` — all
+ * "present" to a null/blank test, all rejected by `parseBucket` (or, for
+ * `0`, landing exactly on the epoch). Letting any of those shadow a valid
+ * `created_at__day` dropped the row from its chart and its spend vanished
+ * (`buildTimeSeries` reports unreported/no-data). Null and blank cells fail
+ * here too, via `parseBucket` returning `null`. The `> 0` plausibility line
+ * also rejects pre-1970 nonsense `parseBucket` alone would accept.
  */
-function isPresentCell(value: unknown): boolean {
-  return (
-    value !== null && value !== undefined && !(typeof value === 'string' && value.trim() === '')
-  );
+function isUsableBucketCell(value: unknown): boolean {
+  const parsed = parseBucket(value);
+  return parsed !== null && parsed.getTime() > 0;
 }
 
 /**
@@ -208,11 +224,13 @@ function isPresentCell(value: unknown): boolean {
  */
 export function findBucketColumn(row: AnalyticsRow): string | null {
   const keys = Object.keys(row);
-  const dateColumn = keys.find((k) => k.startsWith('date__') && isPresentCell(row[k]));
+  const dateColumn = keys.find((k) => k.startsWith('date__') && isUsableBucketCell(row[k]));
   if (dateColumn !== undefined) return dateColumn;
-  const createdColumn = keys.find((k) => k.startsWith('created_at__') && isPresentCell(row[k]));
+  const createdColumn = keys.find(
+    (k) => k.startsWith('created_at__') && isUsableBucketCell(row[k])
+  );
   if (createdColumn !== undefined) return createdColumn;
-  return isPresentCell(row.date) ? 'date' : null;
+  return isUsableBucketCell(row.date) ? 'date' : null;
 }
 
 /**
@@ -260,7 +278,17 @@ export function parseBucket(value: unknown): Date | null {
   const raw = value.trim();
   if (raw === '') return null;
   if (calendarPrefixVerdict(raw) === false) return null;
-  const iso = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T00:00:00.000Z` : raw;
+  // Bare dates — padded *or* single-digit (`2026-9-8`, which the verdict
+  // above deliberately accepts) — anchor to UTC midnight. The padded-only
+  // fast path sent non-padded dates to `new Date(raw)`, which parses them as
+  // *local* midnight: east of UTC (e.g. Auckland) that instant floors to the
+  // previous day's bucket, shifting the spend a day early. Rebuild zero-
+  // padded after the verdict, so an impossible date (`2026-2-29`) is already
+  // rejected before it can be padded into a plausible-looking string.
+  const bare = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(raw);
+  const iso = bare
+    ? `${bare[1]}-${bare[2]!.padStart(2, '0')}-${bare[3]!.padStart(2, '0')}T00:00:00.000Z`
+    : raw;
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? null : d;
 }
@@ -276,10 +304,21 @@ export function parseBucket(value: unknown): Date | null {
  * upstream degrades to an empty chart rather than a crash.
  */
 export const METRICS = {
-  /** Spend. This — not `cost`, not `usage` — is the cost metric. */
+  /**
+   * Spend. This — not `cost`, not `usage` — is the cost metric. Per
+   * OpenRouter's analytics schema it is `sum(usage) +
+   * sum(byok_usage_inference)`: true spend across credit and BYOK traffic,
+   * so it does **not** exclude BYOK inference spend (see
+   * `docs/research/user-account-statistics-endpoint-index.md` §2.4).
+   */
   totalUsage: 'total_usage',
   /** Spend charged to OpenRouter credits, as opposed to BYOK. */
   openrouterUsage: 'openrouter_usage',
+  /**
+   * The BYOK component of spend, requested alongside `total_usage` so
+   * `summarizeRows`' free-spend gate can tell a genuinely free window from
+   * a BYOK-funded one even when the columns arrive separately.
+   */
   byokUsage: 'byok_usage',
   creditsUsage: 'credits_usage',
   upstreamUsage: 'usage_upstream',
@@ -327,6 +366,52 @@ export const DIMENSIONS = {
 } as const;
 
 export type DimensionName = (typeof DIMENSIONS)[keyof typeof DIMENSIONS];
+
+/**
+ * What a row with no dimension value says about itself, per dimension. A
+ * missing dimension must never present as a named entity (`Unknown` read as
+ * a model/provider/key in bars, donuts and legends): missing data says so —
+ * the same deliberate sentinel Activity uses (`summary.ts`'s "Model/Provider
+ * not reported"). The grouping key stays `'unknown'`; only the *label*
+ * changes, so distinct-count filters and pressability logic keying off the
+ * key are untouched. Exported so `buildRanked`'s label-repair compares
+ * against these sentinels (see {@link isNotReportedLabel}) rather than a
+ * literal it has to keep in sync by hand.
+ */
+export const NOT_REPORTED_LABELS: Readonly<Record<DimensionName, string>> = Object.freeze({
+  model: 'Model not reported',
+  provider: 'Provider not reported',
+  api_key_id: 'Key not reported',
+  workspace: 'Workspace not reported',
+});
+
+const NOT_REPORTED_LABEL_SET: ReadonlySet<string> = new Set(Object.values(NOT_REPORTED_LABELS));
+
+/**
+ * The not-reported sentinel label for `dimension`, or the generic
+ * `'Dimension not reported'` for a dimension this app does not model — the
+ * fallback {@link readDimensionLabel} uses when a row carries neither a
+ * label, nor a raw id, nor a name.
+ */
+export function dimensionNotReportedLabel(dimension: DimensionName | string): string {
+  switch (dimension) {
+    case DIMENSIONS.model:
+      return NOT_REPORTED_LABELS.model;
+    case DIMENSIONS.provider:
+      return NOT_REPORTED_LABELS.provider;
+    case DIMENSIONS.apiKey:
+      return NOT_REPORTED_LABELS.api_key_id;
+    case DIMENSIONS.workspace:
+      return NOT_REPORTED_LABELS.workspace;
+    default:
+      return 'Dimension not reported';
+  }
+}
+
+/** Whether `label` is one of the {@link NOT_REPORTED_LABELS} sentinels. */
+export function isNotReportedLabel(label: string): boolean {
+  return NOT_REPORTED_LABEL_SET.has(label);
+}
 
 /* --------------------------------------------------------- column naming -- */
 
@@ -401,13 +486,17 @@ export function adaptRows(rows: readonly AnalyticsRow[]): AnalyticsRow[] {
     }
 
     // One `Object.keys` for the whole bucket decision, and a `date__` key
-    // whose value is null/blank counts as absent: it must not shadow a valid
-    // `created_at__` bucket (the normalised copy overwrites the null).
+    // whose value is not a usable bucket (null/blank, wrong JSON type,
+    // garbage or impossible date string, numeric `0`) counts as absent: it
+    // must not shadow a valid `created_at__` bucket (the normalised copy
+    // overwrites the unusable cell).
     const keys = Object.keys(row);
-    const hasDateBucket = keys.some((k) => k.startsWith('date__') && isPresentCell(row[k]));
+    const hasDateBucket = keys.some((k) => k.startsWith('date__') && isUsableBucketCell(row[k]));
     if (!hasDateBucket) {
-      const createdKey = keys.find((k) => k.startsWith('created_at__') && isPresentCell(row[k]));
-      const source = createdKey ?? (isPresentCell(row.created_at) ? 'created_at' : null);
+      const createdKey = keys.find(
+        (k) => k.startsWith('created_at__') && isUsableBucketCell(row[k])
+      );
+      const source = createdKey ?? (isUsableBucketCell(row.created_at) ? 'created_at' : null);
       if (source) {
         const suffix = source.startsWith('created_at__') ? source.slice('created_at__'.length) : '';
         const value = row[source];
@@ -422,7 +511,10 @@ export function adaptRows(rows: readonly AnalyticsRow[]): AnalyticsRow[] {
  * Maps a dimension to the label the app shows. `/analytics/query` enriches
  * dimensions with human-readable labels in the response but requires the
  * underlying ID in filters, so both are read: prefer the label, fall back to
- * the raw id, fall back to "Unknown".
+ * the raw id, fall back to a name column, and finally to the dimension's
+ * not-reported sentinel ({@link dimensionNotReportedLabel}) — never a bare
+ * "Unknown", which presented missing data as a named entity in ranked
+ * bars and donut slices.
  */
 export function readDimensionLabel(
   row: AnalyticsRow,
@@ -440,5 +532,9 @@ export function readDimensionLabel(
   // second time for every row; `null` there means the cell was absent.
   const raw = rawId !== undefined ? rawId : readIdentifierString(row, dimension);
   if (raw) return raw;
-  return readString(row, 'name') ?? readString(row, 'display_name') ?? 'Unknown';
+  return (
+    readString(row, 'name') ??
+    readString(row, 'display_name') ??
+    dimensionNotReportedLabel(dimension)
+  );
 }

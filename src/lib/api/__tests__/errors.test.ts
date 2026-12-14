@@ -10,7 +10,7 @@
  * only ever appeared where it was wrong.
  */
 
-import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../capabilities';
+import { CREDITS_URL, KEYS_URL, MANAGEMENT_KEYS_URL } from '../capabilities';
 import {
   ApiError,
   UNAUTHORIZED_REMEDY_BOTH_PAGES,
@@ -160,6 +160,25 @@ describe('401/403 from a request that carried no credential', () => {
     expect(error.retryable).toBe(false);
   });
 
+  it('answers a key-less 403 that mentions a Management key with neutral copy', () => {
+    // The management-hint test must not run ahead of the unauthenticated
+    // guard: no credential was sent, so "create a Management key" copy —
+    // with its kind-default tappable link — prescribes a credential that
+    // cannot fix a public route, for a possibly disconnected user.
+    const error = errorFromResponse(
+      403,
+      { error: { code: 403, message: 'Only management keys can perform this action' } },
+      undefined,
+      { authenticated: false }
+    );
+    expect(error.kind).toBe('forbidden');
+    expect(error.message).toBe('OpenRouter did not allow this request.');
+    expect(error.message).not.toMatch(/management/i);
+    expect(error.remedyUrl).toBeNull();
+    expect(error.authenticated).toBe(false);
+    expect(error.retryable).toBe(true);
+  });
+
   it('preserves the unauthenticated stamp and remedyUrl through a Retry-After rebuild', () => {
     const refused = errorFromResponse(
       401,
@@ -175,13 +194,39 @@ describe('401/403 from a request that carried no credential', () => {
 });
 
 describe('unknown errors', () => {
-  it('remedies context-free "Try again." — no pull-to-refresh that sheets lack', () => {
-    // The unknown remedy also renders inside Sheets (compact `ErrorState`
-    // beside a mutation's own primary action) and on Connect, where no
-    // pull gesture exists; advising one there is unactionable.
+  it('carries no remedy — the retry button already says "Try again"', () => {
+    // `unknown` is retryable, so `ErrorState` renders a filled "Try again"
+    // button; a literal "Try again." remedy line directly above it printed
+    // the same sentence twice (the secure-store-unavailable stacking was
+    // the same defect via the message). Headline-only, like forbidden.
     const error = new ApiError({ kind: 'unknown', message: 'This could not be loaded.' });
-    expect(error.remedy).toBe('Try again.');
-    expect(error.remedy).not.toMatch(/pull/i);
+    expect(error.remedy).toBeUndefined();
+    expect(error.retryable).toBe(true);
+  });
+
+  it('honours remedy: null as explicit suppression of the kind default', () => {
+    // The `remedyUrl: null` pattern applied to the text: without it a
+    // `server` error could never render remedy-free — `??` resurrected
+    // "OpenRouter had a problem. Try again shortly.".
+    const error = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+      remedy: null,
+    });
+    expect(error.remedy).toBeUndefined();
+  });
+
+  it('keeps a suppressed remedy suppressed through a Retry-After rebuild', () => {
+    const suppressed = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+      remedy: null,
+    });
+    const rebuilt = withRetryAfter(suppressed, 2_000, 0);
+    expect(rebuilt.remedy).toBeUndefined();
+    // A wait past the honoured window still names the real wait.
+    const waited = withRetryAfter(suppressed, 60_000, 0);
+    expect(waited.remedy).toBe('Wait 60 seconds before trying again.');
   });
 });
 
@@ -206,14 +251,33 @@ describe('offline classification of transport phrasings', () => {
 });
 
 describe('400 carrying insufficient-credits server text', () => {
-  it('keeps the credits headline AND the credits remedy', () => {
+  it('keeps the credits headline AND the credits remedy AND its tappable link', () => {
     const error = errorFromResponse(400, {
       error: { code: 400, message: 'Insufficient credits. Add credits to continue.' },
     });
     expect(error.kind).toBe('bad_request');
     expect(error.message).toBe('Your OpenRouter account is out of credits.');
     expect(error.remedy).toBe('Add credits at openrouter.ai/settings/credits.');
+    // Kind `bad_request` is not one of `remedyLinkFor`'s link-deriving
+    // kinds, so the link only renders when the string URL rides along —
+    // without it the credits page was dead prose the user had to transcribe.
+    expect(error.remedyUrl).toBe(CREDITS_URL);
     expect(error.retryable).toBe(false);
+  });
+
+  it('does not blame credits on a request that carried no credential', () => {
+    const error = errorFromResponse(
+      400,
+      { error: { code: 400, message: 'Insufficient credits. Add credits to continue.' } },
+      undefined,
+      { authenticated: false }
+    );
+    expect(error.kind).toBe('bad_request');
+    expect(error.message).toBe('OpenRouter rejected the request.');
+    expect(error.message).not.toMatch(/credits/i);
+    expect(error.remedy).toBeUndefined();
+    expect(error.remedyUrl).toBeUndefined();
+    expect(error.authenticated).toBe(false);
   });
 
   it('gives a non-credits 400 no remedy', () => {
@@ -272,6 +336,9 @@ describe('Retry-After carried on the error', () => {
   it('preserves an explicit retryable flag through the rebuild (the 408 case)', () => {
     const classified = errorFromResponse(408, { error: {} });
     expect(classified.retryable).toBe(true);
+    // No "Try again." remedy: it duplicated the filled retry button this
+    // retryable error renders.
+    expect(classified.remedy).toBeUndefined();
     const rebuilt = withRetryAfter(classified, 60_000, 0);
     expect(rebuilt.retryable).toBe(true);
     expect(rebuilt.retryAfterUntil).toBe(60_000);
@@ -322,6 +389,7 @@ describe('management-hint 403 (retained)', () => {
     });
     expect(error.kind).toBe('forbidden_management_key');
     expect(error.remedy).toMatch(/Management API key/);
+    expect(error.remedyUrl).toBe(MANAGEMENT_KEYS_URL);
     expect(error.retryable).toBe(false);
   });
 });

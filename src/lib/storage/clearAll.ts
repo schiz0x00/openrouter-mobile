@@ -62,6 +62,12 @@
  * Every step runs even if an earlier one threw, and nothing is swallowed. The
  * result reports exactly what was removed and what could not be, so the UI can
  * say "some of it could not be removed" instead of implying a clean sweep.
+ *
+ * Every `AsyncStorage` call below is deadline-bounded (5s, mirroring the
+ * vault's bound): a wedged store must not hang the one action that has to
+ * complete. A timed-out inventory falls back to attempting the known
+ * `PERSISTED_STORAGE_KEYS`, but only keys a successful enumeration actually
+ * saw are ever reported as removed — unverified removals are never counted.
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -69,11 +75,16 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Image } from 'expo-image';
 import { Platform } from 'react-native';
 
-import { clearCopiedSecretNow, deleteStoredClipboardComparator } from './clipboardSecret';
+import { clearVendorLogoCaches } from '../catalog/vendorLogos';
+import {
+  clearCopiedSecretNow,
+  deleteStoredClipboardComparator,
+  rememberCopiedSecretSecondary,
+} from './clipboardSecret';
 import { claimCredentialSupersession } from './credentialSupersession';
 import { clearPublicQueryCache } from './queryCache';
 import { suppressAppStorageWrites } from './storageWriteSuppression';
-import { clearCredential } from './vault';
+import { clearCredential, loadCredential } from './vault';
 
 /**
  * Every AsyncStorage key this app writes starts with this. Enforced by
@@ -294,7 +305,9 @@ export async function clearAllLocalData(
   // one fewer key than the wipe actually deleted, so the count the user reads
   // back would not match their device — and, in the other direction, adding
   // the enumerated list unconditionally reported removals that never
-  // happened for a user who had nothing stored.
+  // happened for a user who had nothing stored. The inventory is
+  // deadline-bounded (`readStorageKeys`): without the bound a wedged store
+  // would hang the wipe here, before the keychain step below ever ran.
   const storageBaseline = await readStorageKeys(errors);
 
   // 1. Stop in-flight requests first — see "Ordering is load-bearing" above.
@@ -309,6 +322,18 @@ export async function clearAllLocalData(
   }
 
   // 2. The keychain. The only secret, and the one that matters.
+  //
+  // Capture the connected secret *before* the delete, for the clipboard
+  // sweep in step 3c: a copy of this key made in an earlier process (or
+  // before any in-session registration existed) has no live registry entry
+  // to compare against, and the empty-registry path's `true` is no evidence
+  // the clipboard is clean — it never looked. Registering the captured
+  // secret in the secondary slot at step 3c (mirroring `disconnect()` in
+  // `state/credential.ts`) gives `clearCopiedSecretNow()` a live entry to
+  // compare-then-clear, so a prior-process copy is cleared or honestly
+  // reported, never silently waved through. Best-effort: a failed read
+  // leaves the registry/stored-comparator path as the only coverage.
+  const connectedSecret = await loadCredential().catch(() => null);
   let keychainCleared = true;
   try {
     keychainCleared = await clearCredential();
@@ -351,6 +376,14 @@ export async function clearAllLocalData(
   // reported as a failure if the registered secret could not be cleared,
   // so a wipe never reports ok while a copied key remains pasteable.
   try {
+    // Secondary slot, never the primary: a live primary registration is an
+    // earlier in-app copy with coverage of its own, and the sweep compares
+    // both slots. Registration is not gated on the keychain outcome —
+    // unlike `disconnect()`, which retains the session on a failed delete,
+    // the wipe runs every step regardless and reports each failure, so the
+    // clipboard verdict must come from an actual compare against the
+    // captured secret, not from an empty registry's say-so.
+    if (connectedSecret) rememberCopiedSecretSecondary(connectedSecret);
     const cleared = await clearCopiedSecretNow();
     if (!cleared) {
       errors.push('A copied key could not be cleared from the clipboard.');
@@ -365,6 +398,12 @@ export async function clearAllLocalData(
     deleteStoredClipboardComparator();
   }
   try {
+    // The module-level loaded set/memos in `vendorLogos` describe entries in
+    // the caches cleared just below; clearing them in the same step keeps
+    // the set from outliving the caches it describes (a remounted cell
+    // would otherwise skip its initials while re-downloading). The leaf
+    // import keeps this cycle-free: `vendorLogos` imports nothing.
+    clearVendorLogoCaches();
     await Image.clearMemoryCache();
     const diskCleared = await Image.clearDiskCache();
     // expo-image resolves false on web always (and Android if the activity
@@ -419,18 +458,70 @@ export async function clearAllLocalData(
  * contract. A key outside the namespace belongs to somebody else and is left
  * alone.
  */
-async function readStorageKeys(errors: string[]): Promise<Set<string>> {
-  try {
-    return new Set(await AsyncStorage.getAllKeys());
-  } catch (err) {
-    errors.push(describe('Could not enumerate stored app data', err));
-    return new Set();
+/** How long the wipe waits for one AsyncStorage inventory/sweep call.
+ * Mirrors the vault's `VAULT_OP_TIMEOUT_MS` bound. */
+const STORAGE_OP_TIMEOUT_MS = 5_000;
+
+class StorageTimeoutError extends Error {
+  constructor() {
+    super('Stored app data operation timed out.');
+    this.name = 'StorageTimeoutError';
   }
 }
 
-async function removeAppStorage(errors: string[], baseline: Set<string>): Promise<string[]> {
-  // Only keys that were on the device when the wipe started are reported, so
-  // the count is the number of things really deleted rather than the number of
+/** Invokes a native op, converting a synchronous throw into a rejection. */
+function invokeStorageOp<T>(op: () => Promise<T>): Promise<T> {
+  try {
+    return op();
+  } catch (err) {
+    return Promise.reject(err);
+  }
+}
+
+/**
+ * Races one AsyncStorage operation against the deadline. The `try/catch`
+ * around the inventory/sweep only ever handled *rejection*; a wedged store
+ * that never settles would hold the compliance wipe open forever — the
+ * baseline inventory is the wipe's first await, before the keychain step —
+ * leaving the confirmation spinner running with nothing deleted. The
+ * abandoned operation may settle (or reject) long after the race is lost;
+ * that late rejection must not surface as unhandled.
+ */
+function withStorageTimeout<T>(operation: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new StorageTimeoutError()), STORAGE_OP_TIMEOUT_MS);
+  });
+  operation.catch(() => {});
+  return Promise.race([operation, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+interface StorageInventory {
+  /** Keys a successful enumeration actually saw. Empty when `complete` is false. */
+  present: Set<string>;
+  /** False when enumeration rejected or timed out — the store's contents are unknown. */
+  complete: boolean;
+}
+
+async function readStorageKeys(errors: string[]): Promise<StorageInventory> {
+  try {
+    const keys = await withStorageTimeout(invokeStorageOp(() => AsyncStorage.getAllKeys()));
+    return { present: new Set(keys), complete: true };
+  } catch (err) {
+    errors.push(
+      err instanceof StorageTimeoutError
+        ? 'Could not enumerate stored app data in time. It may still be on this device.'
+        : describe('Could not enumerate stored app data', err)
+    );
+    return { present: new Set(), complete: false };
+  }
+}
+
+async function removeAppStorage(errors: string[], baseline: StorageInventory): Promise<string[]> {
+  // Only keys a successful enumeration actually saw are reported, so the
+  // count is the number of things really deleted rather than the number of
   // things the app can imagine deleting.
   const removed = new Set<string>();
   // Re-enumerate and union with the start-of-wipe baseline: a namespaced
@@ -443,7 +534,17 @@ async function removeAppStorage(errors: string[], baseline: Set<string>): Promis
   // writers. Together: enumerated-then-written is caught here, still-in-flight
   // is refused there.
   const current = await readStorageKeys(errors);
-  const targets = [...new Set([...baseline, ...current])].filter(
+  const verifiedPresent = new Set<string>([...baseline.present, ...current.present]);
+  const targetSet = new Set<string>(verifiedPresent);
+  // An incomplete inventory (timeout or rejection) means the enumerated set
+  // cannot be trusted as the sweep list: fall back to attempting the known
+  // persisted keys anyway, so the wipe still removes what it can name. Those
+  // fallback targets are *unverified* — they are swept but, below, never
+  // counted as removed unless a successful enumeration saw them.
+  if (!baseline.complete || !current.complete) {
+    for (const key of PERSISTED_STORAGE_KEYS) targetSet.add(key);
+  }
+  const targets = [...targetSet].filter(
     (key) => key.startsWith(STORAGE_NAMESPACE) || PERSISTED_STORAGE_KEYS.includes(key)
   );
 
@@ -451,10 +552,16 @@ async function removeAppStorage(errors: string[], baseline: Set<string>): Promis
     try {
       // `multiRemove` is the 2.x name. 3.x renamed it to `removeMany`, which is
       // the API this project is pinned away from: SDK 57 expects 2.2.0.
-      await AsyncStorage.multiRemove(targets);
-      for (const key of targets) removed.add(key);
+      await withStorageTimeout(invokeStorageOp(() => AsyncStorage.multiRemove(targets)));
+      for (const key of targets) {
+        if (verifiedPresent.has(key)) removed.add(key);
+      }
     } catch (err) {
-      errors.push(describe('Could not remove stored app data', err));
+      errors.push(
+        err instanceof StorageTimeoutError
+          ? 'Could not remove stored app data in time. It may still be on this device.'
+          : describe('Could not remove stored app data', err)
+      );
     }
   }
 

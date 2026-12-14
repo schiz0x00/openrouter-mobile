@@ -23,6 +23,7 @@ const VALID: [string, string][] = [
   ['a third segment', 'a/b/c'],
   ['a provider-tag shape', 'google-vertex/eu'],
   ['exactly at the length bound', 'a'.repeat(256)],
+  ['a well-formed astral pair', 'a😀b/c'],
 ];
 
 const INVALID: [string, string][] = [
@@ -59,6 +60,9 @@ const INVALID: [string, string][] = [
   ['a still-encoded slash', 'amazon%2Fnova-lite-1.0'],
   ['a fragment marker', 'a#b/c'],
   ['a query marker', 'a?b/c'],
+  ['a lone high surrogate', 'a\uD800b/c'],
+  ['a lone low surrogate', 'a\uDC00b/c'],
+  ['a lone surrogate at the end', 'ab/c\uD83D'],
 ];
 
 describe('isSafeIdentifier', () => {

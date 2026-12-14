@@ -337,4 +337,89 @@ describe('FreshnessNote failure announcements', () => {
       expect.stringContaining("Couldn't refresh · showing data from")
     );
   });
+
+  it('does not announce a flip while blurred, then announces it once on refocus', async () => {
+    // The active gate: a flip that happens while the tab is blurred must
+    // not be silently recorded (which would swallow it forever) nor
+    // announced into a tab nobody is looking at — it fires once, on
+    // regaining focus.
+    const result = await render(tree());
+    mockUseIsFocused.mockReturnValue(false);
+    await result.rerender(tree());
+    await result.rerender(tree(offlineError));
+    expect(announceSpy).not.toHaveBeenCalled();
+
+    mockUseIsFocused.mockReturnValue(true);
+    await result.rerender(tree(offlineError));
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Offline · showing data from 2 minutes ago · Last 7 days')
+    );
+
+    // And it does not repeat once recorded.
+    await result.rerender(tree(offlineError));
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('announces the stale→warning escalation once, when the 15-minute threshold is crossed', async () => {
+    const staleTree = (
+      <ThemeProvider>
+        <FreshnessNote timestamp={T0 - 14 * 60_000} suffix=" · Last 7 days" />
+      </ThemeProvider>
+    );
+    await render(staleTree);
+    expect(announceSpy).not.toHaveBeenCalled();
+
+    // 90s of ticks carries the age past 15 minutes: exactly one
+    // announcement, in the relative line's own words.
+    await act(async () => {
+      jest.advanceTimersByTime(90_000);
+    });
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+    expect(announceSpy).toHaveBeenCalledWith(expect.stringContaining('Updated'));
+    expect(announceSpy).toHaveBeenCalledWith(expect.stringContaining('· Last 7 days'));
+
+    // Persisting past the threshold must not repeat it.
+    await act(async () => {
+      jest.advanceTimersByTime(120_000);
+    });
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not announce the stale→warning escalation on mount when already past 15 minutes', async () => {
+    // Mount-seed silence, matching the kind announcer: the first active
+    // run only records the already-warning state.
+    await render(
+      <ThemeProvider>
+        <FreshnessNote timestamp={T0 - 16 * 60_000} suffix="" />
+      </ThemeProvider>
+    );
+    expect(announceSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      jest.advanceTimersByTime(60_000);
+    });
+    expect(announceSpy).not.toHaveBeenCalled();
+  });
+
+  it('announces the stale→warning escalation once on refocus when it was crossed while blurred', async () => {
+    const makeStaleTree = () => (
+      <ThemeProvider>
+        <FreshnessNote timestamp={T0 - 14 * 60_000} suffix=" · Last 7 days" />
+      </ThemeProvider>
+    );
+    const result = await render(makeStaleTree());
+    mockUseIsFocused.mockReturnValue(false);
+    await result.rerender(makeStaleTree());
+    await act(async () => {
+      jest.advanceTimersByTime(5 * 60_000);
+    });
+    expect(announceSpy).not.toHaveBeenCalled();
+
+    // Refocus snaps `now` to the wall clock (age now ~19 min, past the
+    // threshold) and the recorded false→true flip announces once.
+    mockUseIsFocused.mockReturnValue(true);
+    await result.rerender(makeStaleTree());
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+    expect(announceSpy).toHaveBeenCalledWith(expect.stringContaining('Updated'));
+  });
 });

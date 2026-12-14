@@ -15,17 +15,23 @@
  */
 
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
-import { act, fireEvent } from '@testing-library/react-native';
+import { act, fireEvent, type RenderResult } from '@testing-library/react-native';
 import React from 'react';
-import { Linking, StyleSheet, Text } from 'react-native';
+import { AccessibilityInfo, Linking, Platform, StyleSheet, Text } from 'react-native';
 
 import SettingsScreen from '../settings';
 import { queryKeys } from '../../../hooks/queryKeys';
 import { ATTRIBUTION_HEADERS } from '../../../lib/api/client';
 import { ApiError } from '../../../lib/api/errors';
 import { clearAllLocalData } from '../../../lib/storage/clearAll';
+import { suppressAppStorageWrites } from '../../../lib/storage/storageWriteSuppression';
+import * as vault from '../../../lib/storage/vault';
 import { useAppVisibilityStore } from '../../../state/appVisibility';
-import { setQueryClient, useCredentialStore } from '../../../state/credential';
+import {
+  CLIPBOARD_CLEAR_ERROR_MESSAGE,
+  setQueryClient,
+  useCredentialStore,
+} from '../../../state/credential';
 import { useThemePreference } from '../../../theme/ThemeProvider';
 import { Spacing, themes } from '../../../theme/tokens';
 import {
@@ -56,6 +62,16 @@ function flattenStyle(style: unknown): Record<string, unknown> {
 
 function textColor(style: unknown): unknown {
   return flattenStyle(style).color;
+}
+
+/** The `RefreshControl` the screen's ScrollView is actually wired with. */
+function refreshControlOf(result: RenderResult) {
+  const root = result.getByTestId('settings');
+  return (
+    root.props as {
+      refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+    }
+  ).refreshControl;
 }
 
 /**
@@ -905,9 +921,12 @@ describe('round-5 settings fixes', () => {
     await fireEvent.press(await result.findByTestId('delete-confirm'));
 
     const note = await waitFor(() =>
-      result.getByText(/Any clipboard copy of the key, the cached public catalog/)
+      result.getByText(/Copies of the key this app registered were cleared/)
     );
-    expect(note.props.accessibilityRole).toBe('alert');
+    // No alert role (#4): the wipe handler's announce() is the single
+    // spoken mechanism; a live-region role here would double-speak it.
+    expect(note.props.accessibilityRole).not.toBe('alert');
+    expect(note.props.children).toMatch(/The cached public catalog and cached logos were cleared/);
     expect(note.props.children).toMatch(/2 cached changes discarded/);
   });
 });
@@ -1010,15 +1029,117 @@ describe('spillover: retained-profile errors, calm invalid state, visibility sav
     await result.findByTestId('delete-confirm');
 
     expect(result.getByText(present)).toBeTruthy();
-    // Both tier branches name the clipboard/catalog/visibility removals; the
-    // web-only comparator sentence is appended on ephemeral storage only.
+    // Both tier branches name the clipboard/catalog/visibility removals —
+    // qualified to copies this app registered (#8b), with the elsewhere
+    // copy called out; the web-only comparator sentence is appended on
+    // ephemeral storage only.
     expect(
-      result.getByText(/Copies of the key on the clipboard; catalog and logo caches/)
+      result.getByText(
+        /Copies of the key this app registered on the clipboard; catalog and logo caches/
+      )
+    ).toBeTruthy();
+    expect(
+      result.getByText(/A copy still on your clipboard from elsewhere may remain/)
     ).toBeTruthy();
     if (absent) expect(result.queryByText(absent)).toBeNull();
     // A regular/no-key profile never held the Management-only enumeration.
     if (tier !== 'management') {
       expect(result.queryByText(/your balance, the 30-day activity rollup/)).toBeNull();
+    }
+  });
+});
+
+describe('pull-to-refresh wiring and Organization rows (#10)', () => {
+  it('wires no RefreshControl when disconnected or invalid with no profile', async () => {
+    const disconnected = await renderScreen(<SettingsScreen />, { tier: null });
+    await waitFor(() => expect(disconnected.getByText('No account connected')).toBeTruthy());
+    expect(refreshControlOf(disconnected)).toBeUndefined();
+
+    const invalid = await renderScreen(<SettingsScreen />, { tier: null });
+    await act(async () => {
+      useCredentialStore.setState({ status: 'invalid', profile: null, error: null });
+    });
+    await waitFor(() => expect(invalid.getByText('That key was rejected')).toBeTruthy());
+    expect(refreshControlOf(invalid)).toBeUndefined();
+  });
+
+  it('wires a RefreshControl when connected and while checking with no profile', async () => {
+    const connected = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() => expect(connected.getByText('sk-or-v1-test…test')).toBeTruthy());
+    expect(refreshControlOf(connected)?.props.onRefresh).toEqual(expect.any(Function));
+
+    const checking = await renderScreen(<SettingsScreen />, { tier: null });
+    await act(async () => {
+      useCredentialStore.setState({ status: 'checking', profile: null, error: null });
+    });
+    await waitFor(() => expect(checking.getByLabelText('Loading account')).toBeTruthy());
+    expect(refreshControlOf(checking)?.props.onRefresh).toEqual(expect.any(Function));
+  });
+
+  it('navigates from each Organization row under a Management key and disables them under a regular key', async () => {
+    const rows = [
+      ['Workspaces and budgets, Scopes and spending budgets', '/workspaces'],
+      ['Bring-your-own-key, Upstream provider credentials', '/byok'],
+      ['Organization members, Who can access the account', '/members'],
+      ['Guardrails, Limits on models, providers, regions', '/guardrails'],
+    ] as const;
+
+    const managed = await renderScreen(<SettingsScreen />, { tier: 'management' });
+    await waitFor(() => expect(managed.getByText('ORGANIZATION')).toBeTruthy());
+    (routerMock.push as jest.Mock).mockClear();
+    for (const [label, route] of rows) {
+      const row = managed.getByLabelText(label);
+      expect(row.props.accessibilityState).toMatchObject({ disabled: false });
+      await fireEvent.press(row);
+      expect(routerMock.push).toHaveBeenCalledWith(route);
+    }
+
+    const regular = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() => expect(regular.getByText('All four need a Management key.')).toBeTruthy());
+    (routerMock.push as jest.Mock).mockClear();
+    for (const [label, route] of rows) {
+      const row = regular.getByLabelText(label);
+      expect(row.props.accessibilityState).toMatchObject({ disabled: true });
+      await fireEvent.press(row);
+      expect(routerMock.push).not.toHaveBeenCalledWith(route);
+    }
+    expect(routerMock.push).not.toHaveBeenCalled();
+  });
+});
+
+describe('ephemeral-storage (web) wording', () => {
+  // `isEphemeralStorage()` is a module-level Platform fact in the vault
+  // (web has no SecureStore backend), so flipping `Platform.OS` after
+  // import cannot reach the branch — spy on the vault export the screen
+  // reads at render time instead, and restore it in `finally` (the
+  // connect.test.tsx ephemeral block, mirrored here for Settings).
+  it('discloses memory-only storage in the facts, legal summary, security picture and wipe sheet', async () => {
+    const spy = jest.spyOn(vault, 'isEphemeralStorage').mockReturnValue(true);
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      expect(
+        result.getByText(
+          'Memory only, for this browsing session — the web build has no secure store.'
+        )
+      ).toBeTruthy();
+      expect(result.queryByText(/on this device only, and nowhere else/)).toBeNull();
+
+      await fireEvent.press(
+        await waitFor(() => result.getByLabelText('Privacy & terms — shown in app'))
+      );
+      expect(result.getByText(/held in memory for this browsing session only/)).toBeTruthy();
+      expect(result.queryByText(/secure keystore \(iOS Keychain/)).toBeNull();
+
+      await fireEvent.press(result.getByLabelText('The full security picture'));
+      expect(result.getByText(/web build has no secure store to raise that bar/)).toBeTruthy();
+      expect(result.queryByText(/malware or a jailbreak/)).toBeNull();
+
+      await fireEvent.press(result.getByLabelText('Delete all local data'));
+      expect(
+        await result.findByText(/one-way SHA-256 comparator held in sessionStorage/)
+      ).toBeTruthy();
+    } finally {
+      spy.mockRestore();
     }
   });
 });
@@ -1077,6 +1198,11 @@ describe('round-6 settings fixes', () => {
           result.getByText('The stored key could not be removed from this device.')
         ).toBeTruthy()
       );
+      // No alert role (#4): the handler's announce() already spoke it.
+      expect(
+        result.getByText('The stored key could not be removed from this device.').props
+          .accessibilityRole
+      ).not.toBe('alert');
       expect(result.getByTestId('disconnect-confirm')).toBeTruthy();
       expect(routerMock.replace).not.toHaveBeenCalled();
       expect(useAppVisibilityStore.getState().hidden).toBe(true);
@@ -1108,7 +1234,7 @@ describe('round-6 settings fixes', () => {
           retryClipboardClear: retryMock,
           error: new ApiError({
             kind: 'unknown',
-            message: 'The copied key could not be cleared from the clipboard.',
+            message: CLIPBOARD_CLEAR_ERROR_MESSAGE,
             remedy: 'Copy something else to replace the stored key on the clipboard.',
             retryable: true,
           }),
@@ -1155,6 +1281,8 @@ describe('round-6 settings fixes', () => {
       const button = await waitFor(() => result.getByLabelText('Refresh account data'));
       await fireEvent.press(button);
       await waitFor(() => expect(result.getByText(/account data refreshed/)).toBeTruthy());
+      // No alert role (#4): refresh() announces the note itself, once.
+      expect(result.getByText(/account data refreshed/).props.accessibilityRole).not.toBe('alert');
       const before = useCredentialStore.getState();
       await act(async () => {
         useCredentialStore.setState({
@@ -1211,5 +1339,330 @@ describe('round-6 settings fixes', () => {
     });
     await waitFor(() => expect(result.getByLabelText('Loading account')).toBeTruthy());
     expect(result.queryByLabelText('Loading')).toBeNull();
+  });
+
+  it('#0 omits the Management-key caption when all four organization rows are enabled', async () => {
+    const managed = await renderScreen(<SettingsScreen />, { tier: 'management' });
+    await waitFor(() => expect(managed.getByText('ORGANIZATION')).toBeTruthy());
+    expect(managed.queryByText('All four need a Management key.')).toBeNull();
+    const regular = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() => expect(regular.getByText('All four need a Management key.')).toBeTruthy());
+  });
+
+  it('#4 opens the Management Keys page for a Management key revoke', async () => {
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
+      await fireEvent.press(
+        await waitFor(() => result.getByLabelText(/Revoke the key at openrouter\.ai/))
+      );
+      expect(openURL).toHaveBeenCalledWith('https://openrouter.ai/settings/management-keys');
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('#6 drops the compromised-backup vector the key storage already closes', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await fireEvent.press(await waitFor(() => result.getByLabelText('The full security picture')));
+    expect(result.queryByText(/compromised backup/)).toBeNull();
+    expect(result.getByText(/malware or a jailbreak/)).toBeTruthy();
+  });
+
+  it('#3+#11 renders the legal summary as plain paragraphs with a complete regular-reads clause', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await fireEvent.press(
+      await waitFor(() => result.getByLabelText('Privacy & terms — shown in app'))
+    );
+    expect(result.getByText(/governed by OpenRouter/)).toBeTruthy();
+    expect(
+      result.getByText(
+        /reads only your own key usage and limits, the public catalog and model endpoints, public provider listings for logos/
+      )
+    ).toBeTruthy();
+  });
+
+  it('#9 does not invalidate or announce a refresh superseded by an epoch change', async () => {
+    const { result, restoreVerify } = await renderRefreshHarness({
+      verifyImpl: async () => {
+        const current = useCredentialStore.getState();
+        useCredentialStore.setState({ epoch: current.epoch + 1 });
+        return 'verified';
+      },
+    });
+    try {
+      await fireEvent.press(await waitFor(() => result.getByLabelText('Refresh account data')));
+      await waitFor(() =>
+        expect(
+          result.getByLabelText('Refresh account data').props.accessibilityState
+        ).toMatchObject({
+          busy: false,
+        })
+      );
+      expect(result.queryByText(/Credential re-verified/)).toBeNull();
+      expect(result.queryByText(/account data refreshed/)).toBeNull();
+    } finally {
+      restoreVerify();
+    }
+  });
+
+  it('#10 the settled checking+error Try again is enabled and calls verify once', async () => {
+    const originalVerify = useCredentialStore.getState().verify;
+    const verifyMock = jest.fn().mockResolvedValue('verified');
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: null });
+      await act(async () => {
+        useCredentialStore.setState({
+          verify: verifyMock,
+          status: 'checking',
+          profile: null,
+          isRevalidating: false,
+          error: probeError(),
+        });
+      });
+      const retry = await waitFor(() => result.getByLabelText('Try again'));
+      expect(retry.props.accessibilityState).toMatchObject({ busy: false, disabled: false });
+      await fireEvent.press(retry);
+      expect(verifyMock).toHaveBeenCalledTimes(1);
+    } finally {
+      useCredentialStore.setState({ verify: originalVerify, error: null, status: 'disconnected' });
+    }
+  });
+
+  it('#1 indents delete-result error lines to the text column', async () => {
+    mockedClearAllLocalData.mockResolvedValue({
+      ok: false,
+      keychainCleared: false,
+      cacheCleared: false,
+      storageKeysRemoved: [],
+      queriesDiscarded: 0,
+      mutationsDiscarded: 0,
+      queriesInCacheAtStart: 0,
+      errors: ['first wipe error', 'second wipe error'],
+    });
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await fireEvent.press(await waitFor(() => result.getByLabelText('Delete all local data')));
+    await fireEvent.press(await result.findByTestId('delete-confirm'));
+    const first = await waitFor(() => result.getByText('first wipe error'));
+    const second = result.getByText('second wipe error');
+    expect(flattenStyle(first.props.style).marginStart).toBe(Spacing.lg + Spacing.sm);
+    expect(flattenStyle(first.props.style).marginTop).toBe(Spacing.xs);
+    expect(flattenStyle(second.props.style).marginStart).toBe(Spacing.lg + Spacing.sm);
+    expect(flattenStyle(second.props.style).marginTop).toBe(Spacing.md);
+  });
+
+  it('#13 allows the History subtitle three lines', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    const subtitle = await waitFor(() =>
+      result.getByText('Lookup by gen-id; rollup needs a Management key')
+    );
+    expect(subtitle.props.numberOfLines).toBe(3);
+  });
+
+  it('#7 renders repeated capability glyphs as static SVG, not SymbolView', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
+    await waitFor(() => expect(result.getByText('Your key usage and limits')).toBeTruthy());
+    let svgCount = 0;
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const current = node as { type?: unknown; children?: unknown[] };
+      if (typeof current.type === 'string' && current.type.includes('Svg')) svgCount += 1;
+      (current.children ?? []).forEach(walk);
+    };
+    walk(result.toJSON());
+    expect(svgCount).toBeGreaterThan(0);
+  });
+
+  it('#4 states membership as read-only in the Management tier summary', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
+    await waitFor(() =>
+      expect(result.getByText(/reads the organization member list/)).toBeTruthy()
+    );
+    expect(result.queryByText(/organization members and guardrails/)).toBeNull();
+  });
+
+  it('#0 describes the previous-24-completed-hours window honestly', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await fireEvent.press(await waitFor(() => result.getByLabelText('What your key can do')));
+    expect(
+      result.getByText(/The previous 24 completed hours ends at the top of the current hour/)
+    ).toBeTruthy();
+    expect(result.getByText(/the 90-day window is a rolling window ending now/)).toBeTruthy();
+    expect(
+      result.queryByText(/Last 24 hours and 90 days are rolling windows ending now/)
+    ).toBeNull();
+  });
+
+  it('#5 disarms Re-verify and the data refresh while the store error carries a Retry-After wait', async () => {
+    const originalVerify = useCredentialStore.getState().verify;
+    const verifyMock = jest.fn().mockResolvedValue('verified');
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      await waitFor(() => expect(result.getByText('sk-or-v1-test…test')).toBeTruthy());
+      await act(async () => {
+        useCredentialStore.setState({
+          verify: verifyMock,
+          error: new ApiError({
+            kind: 'unknown',
+            message: 'The probe could not finish.',
+            remedy: 'Pull to refresh and try again.',
+            retryable: true,
+            retryAfterUntil: Date.now() + 120_000,
+          }),
+        });
+      });
+      // The account card's ErrorState countdown is not bypassable from
+      // this same screen: both other retries disarm while it runs.
+      await waitFor(() =>
+        expect(result.getByLabelText('Re-verify key').props.accessibilityState).toMatchObject({
+          disabled: true,
+        })
+      );
+      expect(result.getByLabelText('Refresh account data').props.accessibilityState).toMatchObject({
+        disabled: true,
+      });
+      await fireEvent.press(result.getByLabelText('Refresh account data'));
+      await fireEvent.press(result.getByLabelText('Re-verify key'));
+      expect(verifyMock).not.toHaveBeenCalled();
+    } finally {
+      useCredentialStore.setState({ verify: originalVerify, error: null });
+    }
+  });
+
+  it('#6 announces a successful disconnect', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const original = useCredentialStore.getState().disconnect;
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      await act(async () => {
+        useCredentialStore.setState({
+          disconnect: jest.fn().mockResolvedValue(true),
+          error: null,
+        });
+      });
+      const trigger = await waitFor(() => result.getAllByLabelText('Disconnect')[0]);
+      await fireEvent.press(trigger!);
+      // Disconnect copy is qualified to registered clipboard copies (#8b).
+      expect(
+        result.getByText(/a copy still on your clipboard from elsewhere may remain/)
+      ).toBeTruthy();
+      await fireEvent.press(await result.findByTestId('disconnect-confirm'));
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          'Disconnected. The key was removed from this device.'
+        )
+      );
+      expect(routerMock.replace).toHaveBeenCalledWith('/connect');
+    } finally {
+      announceSpy.mockRestore();
+      useCredentialStore.setState({ disconnect: original, error: null });
+    }
+  });
+
+  it('#6 combines a clipboard-clear store error into the one disconnect announcement', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const original = useCredentialStore.getState().disconnect;
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      await act(async () => {
+        useCredentialStore.setState({
+          disconnect: jest.fn(async () => {
+            useCredentialStore.setState({ error: probeError() });
+            return true;
+          }),
+          error: null,
+        });
+      });
+      const trigger = await waitFor(() => result.getAllByLabelText('Disconnect')[0]);
+      await fireEvent.press(trigger!);
+      await fireEvent.press(await result.findByTestId('disconnect-confirm'));
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          'Disconnected. The key was removed from this device. The probe could not finish.'
+        )
+      );
+      expect(routerMock.replace).toHaveBeenCalledWith('/connect');
+    } finally {
+      announceSpy.mockRestore();
+      useCredentialStore.setState({ disconnect: original, error: null });
+    }
+  });
+
+  it('#8b shows the failed-read detail on first paint with an in-place retry that re-reads', async () => {
+    useAppVisibilityStore.setState({
+      hidden: false,
+      hydrated: false,
+      readFailed: true,
+      saveFailed: false,
+    });
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      // The detail text itself is accessibility-hidden inside ToggleRow
+      // (the switch label carries it), so query the switch by its label.
+      await waitFor(() =>
+        expect(
+          result.getByLabelText(/Could not read your saved choice — tap Try again to retry\./)
+        ).toBeTruthy()
+      );
+      await fireEvent.press(result.getByLabelText('Try again: read your saved visibility choice'));
+      // The storage mock holds no value, so the re-read lands hydrated on
+      // the fail-safe default and the failed-read detail retires.
+      await waitFor(() =>
+        expect(result.getByLabelText(/Read only when a new app is created\./)).toBeTruthy()
+      );
+      expect(useAppVisibilityStore.getState().hydrated).toBe(true);
+    } finally {
+      useAppVisibilityStore.setState({
+        hidden: false,
+        hydrated: true,
+        readFailed: false,
+        saveFailed: false,
+      });
+    }
+  });
+
+  it('#8b qualifies the wipe logo clause on web', async () => {
+    mockedClearAllLocalData.mockResolvedValue({
+      ok: true,
+      keychainCleared: true,
+      cacheCleared: true,
+      storageKeysRemoved: ['or.credentialProfile.v1'],
+      queriesDiscarded: 0,
+      mutationsDiscarded: 0,
+      queriesInCacheAtStart: 0,
+      errors: [],
+    });
+    const originalOS = Platform.OS;
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      // describeWipe reads the platform at wipe time; flip before the press.
+      (Platform as { OS: string }).OS = 'web';
+      await fireEvent.press(await waitFor(() => result.getByLabelText('Delete all local data')));
+      await fireEvent.press(await result.findByTestId('delete-confirm'));
+      const note = await waitFor(() =>
+        result.getByText(/your browser may keep copies until they expire/)
+      );
+      expect(note.props.children).toMatch(/Copies of the key this app registered were cleared/);
+      expect(note.props.children).toMatch(
+        /cached logos were cleared from the app \(your browser may keep copies until they expire\)/
+      );
+    } finally {
+      (Platform as { OS: string }).OS = originalOS;
+    }
+  });
+
+  // Keep last in this file: suppression is process-lifetime and irreversible,
+  // so it must not leak into the tests above (#5 caption hedge).
+  it('#5 does not claim the theme is remembered while post-wipe writes are suppressed', async () => {
+    suppressAppStorageWrites();
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await waitFor(() =>
+      expect(result.getByText(/will be remembered once you reconnect or relaunch/)).toBeTruthy()
+    );
+    expect(result.queryByText(/is remembered on this device/)).toBeNull();
   });
 });

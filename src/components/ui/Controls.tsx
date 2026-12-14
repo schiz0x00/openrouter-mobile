@@ -36,7 +36,8 @@ import {
 import { haptics, useTheme } from '../../theme/ThemeProvider';
 import type { Theme } from '../../theme/tokens';
 import { GroupedDensityContext } from './GroupedList';
-import { Icon } from './Icon';
+import { RowChevron, RowExternal } from './Icon';
+import { SurfaceLevelContext } from './Surface';
 import { Text, type TextTone } from './Text';
 
 /** The selected-segment fill: `selectedSubtle`, contrast-pinned in tokens. */
@@ -49,6 +50,13 @@ export interface ListRowProps {
   subtitle?: string;
   /** Max lines for the title. Defaults to 2 so large Dynamic Type wraps. */
   titleLines?: number;
+  /**
+   * Tone-only override for the title ink (e.g. de-emphasising a disabled
+   * key's name to `secondary` while the row stays pressable). When set it
+   * wins over the disabled/destructive mapping; it never touches
+   * accessibility state or press behaviour.
+   */
+  titleTone?: TextTone;
   /** Max lines for the subtitle. Defaults to 2 (was 1: clipped at 2.0x). */
   subtitleLines?: number;
   /** Right-aligned value. Kept tabular so a column of rows lines up. */
@@ -69,6 +77,17 @@ export interface ListRowProps {
    */
   external?: boolean;
   disabled?: boolean;
+  /**
+   * Read-only content, not an inert control: pair with `disabled` so the row
+   * still announces `accessibilityState={{ disabled: true }}` and blocks
+   * presses, but the text ink stays on the enabled tones (title, subtitle,
+   * detail and the `valueTone` value) instead of mapping to `textDisabled`.
+   * For values the user must actually read (a lifetime cap), where greying
+   * to `textDisabled` would hide the very content the row exists to show.
+   * Trailing affordances (chevron / external glyph) still follow `disabled`:
+   * they signal tappability, which a read-only row must not claim.
+   */
+  readOnly?: boolean;
   destructive?: boolean;
   /**
    * Row rhythm. `compact` tightens vertical padding and height for grouped
@@ -103,6 +122,7 @@ export const ListRow = memo(
       title,
       subtitle,
       titleLines = 2,
+      titleTone,
       subtitleLines = 2,
       value,
       valueLines = 2,
@@ -114,6 +134,7 @@ export const ListRow = memo(
       navigates,
       external = false,
       disabled = false,
+      readOnly = false,
       destructive = false,
       density,
       inset = false,
@@ -127,6 +148,12 @@ export const ListRow = memo(
   ) {
     const theme = useTheme();
     const groupDensity = useContext(GroupedDensityContext);
+    // The enclosing surface level picks the pressed fill below: a row on a
+    // sunken well presses to the further-stepped `surfacePressedSunken`,
+    // since `surfacePressed` is ~1.04:1 against `surfaceSunken` in light.
+    const surfaceLevel = useContext(SurfaceLevelContext);
+    const pressedFill =
+      surfaceLevel === 'sunken' ? theme.colors.surfacePressedSunken : theme.colors.surfacePressed;
     // Own prop wins; otherwise the enclosing RowGroup density decides
     // (`comfortable` there is this row's `default`).
     const compact = (density ?? groupDensity) === 'compact';
@@ -135,9 +162,23 @@ export const ListRow = memo(
     // when destructive, and `valueTone` only colours an enabled value. What
     // changed is the mechanism — no blanket opacity dim (which also washed the
     // text below contrast thresholds); every text slot maps to textDisabled.
-    const titleTone: TextTone = disabled ? 'disabled' : destructive ? 'danger' : 'primary';
-    const subtitleTone: TextTone = disabled ? 'disabled' : 'tertiary';
-    const detailTone: TextTone = disabled ? 'disabled' : 'tertiary';
+    // Two deliberate exceptions, neither of which touches disabled semantics
+    // (accessibilityState / press-blocking below still key off `disabled`):
+    // `readOnly` keeps the text ink on the enabled branch — the row's content
+    // is real information the user must read, not an inert control — and an
+    // explicit `titleTone` wins the title slot outright (tone-only
+    // de-emphasis, e.g. a disabled key's name while the row stays pressable).
+    const inkDisabled = disabled && !readOnly;
+    const titleToneResolved: TextTone =
+      titleTone ?? (inkDisabled ? 'disabled' : destructive ? 'danger' : 'primary');
+    const subtitleTone: TextTone = inkDisabled ? 'disabled' : 'tertiary';
+    const detailTone: TextTone = inkDisabled ? 'disabled' : 'tertiary';
+    // The trailing affordances follow the text into the disabled tone: a
+    // disabled row must never read tappable via a full-strength chevron or
+    // external-link glyph either. This one stays keyed on `disabled` alone —
+    // under `readOnly` the text remains readable content, but the glyphs
+    // still signal (correctly) that there is nothing to tap.
+    const trailingTone: TextTone = disabled ? 'disabled' : 'tertiary';
 
     // One label for the whole row so a screen reader reads "Model, Claude Opus,
     // $12.40, 40% of spend" as a sentence rather than five fragments.
@@ -160,7 +201,7 @@ export const ListRow = memo(
         {leading ? <View style={styles.leading}>{leading}</View> : null}
 
         <View style={styles.main}>
-          <Text variant="body" tone={titleTone} numberOfLines={titleLines}>
+          <Text variant="body" tone={titleToneResolved} numberOfLines={titleLines}>
             {title}
           </Text>
           {subtitle ? (
@@ -180,7 +221,7 @@ export const ListRow = memo(
             {value !== undefined ? (
               <Text
                 variant="callout"
-                tone={disabled ? 'disabled' : valueTone}
+                tone={inkDisabled ? 'disabled' : valueTone}
                 tabular
                 numberOfLines={valueLines}
               >
@@ -197,11 +238,14 @@ export const ListRow = memo(
 
         {external ? (
           <View style={styles.trailing}>
-            <Icon name="external" size={14} tone="tertiary" />
+            {/* The static-SVG `RowExternal`, not a per-instance `SymbolView`:
+                every leaving-the-app row (the six Settings rows included)
+                used to pay an Android font-load effect for this glyph. */}
+            <RowExternal size={14} tone={trailingTone} />
           </View>
         ) : null}
         {trailing ? <View style={styles.trailingCaller}>{trailing}</View> : null}
-        {navigates || (external && !trailing) ? <Chevron /> : null}
+        {navigates || (external && !trailing) ? <Chevron tone={trailingTone} /> : null}
       </View>
     );
 
@@ -268,14 +312,16 @@ export const ListRow = memo(
           hovered?: boolean;
           focused?: boolean;
         }) => [
-          // One press language: pressed fills surfacePressed, and web hover
-          // reads the same fill so mouse users get the affordance sighted
-          // touch users already had. Web keyboard focus gets the same accent
-          // outline as `Button` (outline consumes no layout, unlike a border).
-          // Inset rows sit inside a padded card, so their pressed fill clips
-          // to the card's rounded corners instead of spilling square.
+          // One press language: pressed fills surfacePressed (or, on a
+          // sunken surface, the further-stepped surfacePressedSunken), and
+          // web hover reads the same fill so mouse users get the
+          // affordance sighted touch users already had. Web keyboard focus
+          // gets the same accent outline as `Button` (outline consumes no
+          // layout, unlike a border). Inset rows sit inside a padded card,
+          // so their pressed fill clips to the card's rounded corners
+          // instead of spilling square.
           {
-            ...(pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null),
+            ...(pressed || hovered ? { backgroundColor: pressedFill } : null),
             ...(inset ? { borderRadius: theme.radius.md } : null),
           },
           focused && !disabled
@@ -296,26 +342,14 @@ export const ListRow = memo(
 // (`ListRow`) for DevTools / test diagnostics instead of an anonymous memo.
 ListRow.displayName = 'ListRow';
 
-function Chevron() {
-  const theme = useTheme();
+function Chevron({ tone = 'tertiary' }: { tone?: TextTone }) {
   return (
     <View style={styles.trailing}>
-      {/* The glyph is set on the headline metrics, not a literal, so the
-          chevron cannot drift away from the type scale. In RTL the chevron
-          points the other way; flipping a text glyph via scaleX is local to
-          this row (the Icon chevron handles its own flip in W1-6). */}
-      <View style={{ transform: [{ scaleX: I18nManager.isRTL ? -1 : 1 }] }}>
-        <Text
-          variant="body"
-          tone="tertiary"
-          style={{
-            fontSize: theme.type.headline.fontSize,
-            lineHeight: theme.type.headline.lineHeight,
-          }}
-        >
-          ›
-        </Text>
-      </View>
+      {/* The shared static-SVG `RowChevron` (exact 16dp box, its own RTL
+          flip) — the same renderer the chart rows use, so every disclosure
+          chevron on a screen weighs and sits identically, and no per-row
+          platform-font glyph or SymbolView font-load is paid here. */}
+      <RowChevron size={16} tone={tone} />
     </View>
   );
 }
@@ -447,6 +481,9 @@ export function Segmented<T extends string>({
           borderColor: theme.colors.borderStrong,
           borderRadius: theme.radius.sm,
           padding: 2,
+          // Wrapped (large Dynamic Type) rows need a visible gutter between
+          // the pill rows/columns; single-row geometry stays pixel-identical.
+          gap: wrapLarge ? theme.spacing.xxs : 0,
           // No container opacity when disabled: the tokens raised
           // `textDisabled` to clear 3:1 on its hardest ground on the
           // condition that primitives do not dim a second time (the
@@ -493,14 +530,26 @@ export function Segmented<T extends string>({
                       e.preventDefault?.();
                       void haptics.selection();
                       onChange(option.value);
-                    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                    } else if (
+                      e.key === 'ArrowRight' ||
+                      e.key === 'ArrowDown' ||
+                      e.key === 'ArrowLeft' ||
+                      e.key === 'ArrowUp'
+                    ) {
                       e.preventDefault?.();
                       // APG radio pattern: arrows wrap around the ends and
-                      // skip per-option disabled segments.
-                      selectAt(nextEnabledIndex(i, 1));
-                    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-                      e.preventDefault?.();
-                      selectAt(nextEnabledIndex(i, -1));
+                      // skip per-option disabled segments. Only the
+                      // horizontal pair flips under RTL — the flex row
+                      // mirrors there, so index+1 renders to the LEFT of
+                      // the focused segment and ArrowRight must travel
+                      // visually rightwards (to index-1). Vertical arrows,
+                      // Home and End are direction-agnostic and unchanged.
+                      // `isRTL` is read at handler time, not render time.
+                      const forward = e.key === 'ArrowRight' || e.key === 'ArrowDown';
+                      const horizontal = e.key === 'ArrowRight' || e.key === 'ArrowLeft';
+                      const direction: 1 | -1 =
+                        horizontal && I18nManager.isRTL ? (forward ? -1 : 1) : forward ? 1 : -1;
+                      selectAt(nextEnabledIndex(i, direction));
                     } else if (e.key === 'Home') {
                       e.preventDefault?.();
                       selectAt(firstEnabledIndex);

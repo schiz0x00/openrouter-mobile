@@ -200,19 +200,54 @@ export function normalizeVendor(name: string): string {
 }
 
 /**
+ * The one grapheme segmenter, created lazily and then reused.
+ *
+ * Constructing an `Intl.Segmenter` resolves ICU locale data and costs orders
+ * of magnitude more than the string work around it — the same reason
+ * `lib/format/numbers.ts` caches its `Intl.NumberFormat` instances. This runs
+ * in the logo row-mount path (`initialsForVendor` per vendor, on every scroll
+ * and re-render), so the segmenter is built at most once per process. The
+ * failure is cached too (`null`): on a runtime without `Intl.Segmenter`
+ * (older Hermes/Android) every call previously paid a thrown-and-caught
+ * `TypeError` on top of the construction attempt.
+ */
+let graphemeSegmenter: Intl.Segmenter | null | undefined;
+
+function getGraphemeSegmenter(): Intl.Segmenter | null {
+  if (graphemeSegmenter !== undefined) return graphemeSegmenter;
+  try {
+    graphemeSegmenter =
+      typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+        ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+        : null;
+  } catch {
+    graphemeSegmenter = null;
+  }
+  return graphemeSegmenter;
+}
+
+/**
  * The first grapheme cluster of a string: `Intl.Segmenter` where the runtime
  * has it (a ZWJ emoji sequence or a combining sequence stays whole), falling
  * back to the first code point, which is never a lone UTF-16 surrogate.
+ *
+ * ASCII fast path: a leading ASCII character followed by another ASCII
+ * character (or nothing) is its own grapheme cluster — every code point that
+ * could extend a cluster (combining marks, ZWJ, variation selectors, emoji
+ * modifiers, prepend characters) is non-ASCII, so plain slugs never touch
+ * the segmenter at all.
  */
 function firstGrapheme(value: string): string {
   if (!value) return '';
-  try {
-    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  if (value.charCodeAt(0) < 0x80 && (value.length === 1 || value.charCodeAt(1) < 0x80)) {
+    return value.charAt(0);
+  }
+  const segmenter = getGraphemeSegmenter();
+  if (segmenter) {
     for (const part of segmenter.segment(value)) return part.segment;
     return '';
-  } catch {
-    return Array.from(value)[0] ?? '';
   }
+  return Array.from(value)[0] ?? '';
 }
 
 /**
@@ -226,18 +261,38 @@ function firstGrapheme(value: string): string {
  * the first grapheme of the trimmed label — still a real initial, where
  * `'?'` is reserved for a genuinely empty label.
  */
+/**
+ * Bounded memo for `initialsForVendor`, keyed by the raw label.
+ *
+ * `VendorLogo` derives initials inline in render — on every mount while a
+ * logo loads and permanently for initials-only vendors — so the same vendor
+ * strings recur constantly. The catalog's vendor set is small and finite;
+ * the cap is a belt-and-braces bound so a hostile or ever-changing label
+ * stream cannot grow this without limit (oldest entry evicted first).
+ */
+const MAX_INITIALS_CACHE_ENTRIES = 256;
+const initialsCache = new Map<string, string>();
+
 export function initialsForVendor(label: string): string {
   // Same runtime defence as `normalizeVendor`: a non-string label is an
   // empty one (`'?'` below), not a throw.
-  const clean = (typeof label === 'string' ? label : '').trim().replace(/^~/, '').normalize('NFC');
+  const raw = typeof label === 'string' ? label : '';
+  const cached = initialsCache.get(raw);
+  if (cached !== undefined) return cached;
+  const clean = raw.trim().replace(/^~/, '').normalize('NFC');
   const initials = clean
     .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean)
     .slice(0, 2)
     .map((part) => firstGrapheme(part).toUpperCase())
     .join('');
-  if (initials) return initials;
-  return firstGrapheme(clean).toUpperCase() || '?';
+  const result = initials || firstGrapheme(clean).toUpperCase() || '?';
+  if (initialsCache.size >= MAX_INITIALS_CACHE_ENTRIES) {
+    const oldest = initialsCache.keys().next().value;
+    if (oldest !== undefined) initialsCache.delete(oldest);
+  }
+  initialsCache.set(raw, result);
+  return result;
 }
 
 /** A favicon-service URL for a site, routed through openrouter.ai's proxy. */
@@ -414,7 +469,7 @@ export function buildProviderIconMap(providers: readonly ProviderIconRecord[]): 
  * deduplicated; a component walks the list on load failure before falling
  * back to initials.
  */
-const candidateCache = new WeakMap<object, Map<string, string[]>>();
+let candidateCache = new WeakMap<object, Map<string, string[]>>();
 export function vendorLogoCandidates(
   name: string,
   icons: ProviderIconMap = {},
@@ -449,3 +504,75 @@ export function vendorLogoCandidates(
   byKey.set(cacheKey, out);
   return out;
 }
+
+/* ------------------------------------------------- loaded-mark cache -- */
+
+/**
+ * URIs whose mark finished loading once, across every instance. A cached
+ * mark renders with the initials already down (see `VendorLogo`'s
+ * `showInitials`), so a recycled/remounted cell does not replay the
+ * initials → onLoad flip and crossfade. Bounded FIFO (oldest evicted past
+ * the cap; a re-load refreshes recency), and a URI that later errors is
+ * evicted so a dead candidate is never served from memory as if it were on
+ * screen.
+ *
+ * This cache — and every other logo memo in this module — lives here, in a
+ * leaf module with no imports, so the Delete-all wipe
+ * (`lib/storage/clearAll`) can clear it without the import cycle
+ * `clearAll → VendorLogo → hooks/queries → clearAll`.
+ */
+export const LOADED_URIS = new Set<string>();
+const LOADED_URI_LIMIT = 200;
+export function markLoaded(uri: string): void {
+  LOADED_URIS.delete(uri);
+  LOADED_URIS.add(uri);
+  while (LOADED_URIS.size > LOADED_URI_LIMIT) {
+    const first = LOADED_URIS.values().next().value;
+    if (!first) break;
+    LOADED_URIS.delete(first);
+  }
+}
+export function evictLoaded(uri: string): void {
+  LOADED_URIS.delete(uri);
+}
+
+/**
+ * Bumped by {@link clearVendorLogoCaches} and folded into every mounted
+ * `VendorLogo` instance's `candidateKey` (via {@link loadedEpoch}). That
+ * fold is what makes a clear reach mounted tiles on their next render:
+ * their keyed loaded/failed state was recorded under the old epoch, so it
+ * mismatches, the loaded latch drops, and the initials come back behind
+ * the re-loading image instead of a blank plate.
+ */
+let loadedEpochValue = 0;
+
+/** The current loaded-cache epoch, for folding into a candidate key. */
+export function loadedEpoch(): number {
+  return loadedEpochValue;
+}
+
+/**
+ * Forget every logo memo this module holds, in one entry point. The
+ * Delete-all wipe (`lib/storage/clearAll`, step 3c) clears expo-image's
+ * memory and disk caches but cannot reach module-level state — and a memo
+ * that outlives the caches it describes is a lie: every remounted cell
+ * would skip its initials (`showInitials` false, `markLoadedOnce` true,
+ * bypassing the focus gate) while re-downloading over a slow radio, and
+ * offline tiles would sit blank until each load errors. So the clear
+ * empties {@link LOADED_URIS} (and bumps {@link loadedEpoch} for mounted
+ * instances), drops the provider-icon map memo
+ * (`cachedProviders`/`cachedIconMap`, so the next build re-reads the live
+ * provider list instead of handing back the pre-wipe map), and swaps
+ * `candidateCache` for a fresh `WeakMap` so no memoised candidate list
+ * survives either. Public logos only — nothing credential-derived is here.
+ */
+export function clearVendorLogoCaches(): void {
+  LOADED_URIS.clear();
+  loadedEpochValue += 1;
+  cachedProviders = null;
+  cachedIconMap = null;
+  candidateCache = new WeakMap<object, Map<string, string[]>>();
+}
+
+/** Alias named for the set it empties; the wipe calls whichever reads clearer. */
+export const clearLoadedLogoUris = clearVendorLogoCaches;

@@ -43,14 +43,18 @@ import {
   AccessibilityInfo,
   Platform,
   StyleSheet,
-  useWindowDimensions,
   View,
   type GestureResponderEvent,
   type LayoutChangeEvent,
   type ViewProps,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
-import Animated, { useAnimatedProps, useSharedValue, withTiming } from 'react-native-reanimated';
+import Animated, {
+  useAnimatedProps,
+  useSharedValue,
+  withDelay,
+  withTiming,
+} from 'react-native-reanimated';
 import Svg, {
   Circle,
   ClipPath,
@@ -85,6 +89,7 @@ import {
   countTicksFor,
   domainMaxFor,
   linearPath,
+  linearPathWithGaps,
   linearScale,
   nearestIndex,
   niceTicks,
@@ -93,6 +98,7 @@ import {
   type Point,
   type Scale,
 } from './geometry';
+import { useChartFontScale } from './useChartFontScale';
 
 const AnimatedRect = Animated.createAnimatedComponent(Rect);
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
@@ -100,6 +106,27 @@ const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 const PADDING_TOP = 12;
 const PADDING_BOTTOM = 22;
 const PADDING_RIGHT = 8;
+/**
+ * Inset kept below the baseline inside the Svg so its 1pt stroke is never
+ * clipped at the Svg edge. This is the *only* bottom reserve inside the Svg:
+ * the 22pt `PADDING_BOTTOM` row below it (the x tick labels) is the axis
+ * reserve, and subtracting it here too painted a 22pt dead strip between the
+ * baseline and the labels.
+ */
+export const CHART_BOTTOM_INSET_PT = 3;
+/** How long the crosshair takes to fade after a touch scrub releases. */
+export const SCRUB_FADE_MS = 180;
+/**
+ * How long a touch/tap inspection *holds* — readout, crosshair and handle
+ * fully visible — before the fade above runs. The readout is read at finger
+ * lift, not during the drag, so fading immediately on release destroyed it
+ * just as the reader looked up (~180ms after a pan, ~300ms after a tap).
+ * The hold is a UI-thread `withDelay` on the fade animation, so the next
+ * pan/tap/AT step cancels it by replacing `scrubActive`. AT/keyboard
+ * selection is deliberately exempt: it is a slider value, not a transient
+ * inspection, and persists until the next step or a window change.
+ */
+export const SCRUB_HOLD_MS = 1800;
 const TICK_LABEL_WIDTH = 48;
 /** Minimum y-axis gutter; widened from the longest tick label when needed. */
 const MIN_AXIS_WIDTH = 40;
@@ -271,7 +298,8 @@ export const TAP_MAX_DURATION_MS = 500;
 /**
  * Whether a plot release is a stationary tap fit to inspect its bucket.
  * Rejects releases while a pan scrub owns the plot (active through its
- * fade-out — the ~300ms post-finalize window), multi-touch releases, and
+ * hold + fade-out, until a *new* press supersedes the lingering pan — see
+ * `handlePlotTouchStart`), multi-touch releases, and
  * releases that moved >8pt, lasted >500ms, or started multi-touch — the
  * vertical scrolls the pan deliberately fails (`failOffsetY`) through to
  * the enclosing ScrollView end on the plot and must not flash a
@@ -344,6 +372,100 @@ export function tickLabelBox(args: {
   };
 }
 
+let hourAxisDayFmt: Intl.DateTimeFormat | undefined;
+const hourAxisDayFormat = (): Intl.DateTimeFormat =>
+  (hourAxisDayFmt ??= new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }));
+
+function sameLocalDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+/**
+ * Whether `date` is the first selected hour tick of a new local calendar day
+ * (its predecessor in the selected set falls on an earlier local day). A 24h
+ * window always spans local midnight, so without a marker on this tick a
+ * reader cannot tell yesterday's ticks from today's, or where today begins.
+ * Exported for tests.
+ */
+export function isFirstTickOfNewLocalDay(date: Date, tickDates: readonly Date[]): boolean {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return false;
+  let prev: Date | undefined;
+  for (const other of tickDates) {
+    if (!(other instanceof Date) || Number.isNaN(other.getTime())) continue;
+    if (other.getTime() < date.getTime() && (!prev || other.getTime() > prev.getTime())) {
+      prev = other;
+    }
+  }
+  return prev !== undefined && !sameLocalDay(prev, date);
+}
+
+/**
+ * X-axis label for an hour tick: the plain (collision-offset) time label,
+ * date-stamped (`Sep 28, 12:00 AM`) on the first tick of a new local day.
+ * Threading this through `formatHourAxisLabel` keeps the fall-back offset
+ * behaviour; the stamp is spent only where the day changes, so the common
+ * no-crossing axis stays short. Exported for tests.
+ */
+export function hourAxisTickLabel(date: Date, tickDates: readonly Date[]): string {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '—';
+  const label = formatHourAxisLabel(date, tickDates);
+  if (!isFirstTickOfNewLocalDay(date, tickDates)) return label;
+  return `${hourAxisDayFormat().format(date)}, ${label}`;
+}
+
+/**
+ * Thin a candidate tick set so no two neighbouring labels' estimated ink
+ * widths collide: while an adjacent pair needs more than the pixel distance
+ * between their buckets, drop one tick — preferring an unprotected (not
+ * date-stamped), non-endpoint tick, and preserving the first/last ticks and
+ * day-boundary markers where possible. Labels are re-derived after each
+ * drop (via the callbacks, which close over the *current* set), so a stamp
+ * migrates to the next surviving tick of the new day rather than vanishing.
+ * Exported for tests.
+ */
+export function thinCollidingTickIndices(args: {
+  indices: readonly number[];
+  xs: readonly number[];
+  labelWidthFor: (index: number, indices: readonly number[]) => number;
+  isProtected: (index: number, indices: readonly number[]) => boolean;
+}): number[] {
+  const result = [...args.indices];
+  for (let iter = 0; iter < args.indices.length; iter++) {
+    let collision = -1;
+    for (let i = 0; i + 1 < result.length; i++) {
+      const a = result[i];
+      const b = result[i + 1];
+      if (a === undefined || b === undefined) continue;
+      const needed = (args.labelWidthFor(a, result) + args.labelWidthFor(b, result)) / 2 + 8;
+      if (needed > (args.xs[b] ?? 0) - (args.xs[a] ?? 0)) {
+        collision = i;
+        break;
+      }
+    }
+    if (collision < 0) break;
+    const a = result[collision];
+    const b = result[collision + 1];
+    if (a === undefined || b === undefined) break;
+    const canDropB = collision + 1 < result.length - 1 && !args.isProtected(b, result);
+    const canDropA = collision > 0 && !args.isProtected(a, result);
+    let dropPos = -1;
+    if (canDropB) dropPos = collision + 1;
+    else if (canDropA) dropPos = collision;
+    // Both protected (or endpoint-bound): drop a non-endpoint anyway — a
+    // dropped day-stamp migrates to the next tick of that day, while two
+    // overlapping labels stay unreadable forever.
+    else if (collision + 1 < result.length - 1) dropPos = collision + 1;
+    else if (collision > 0) dropPos = collision;
+    else break;
+    result.splice(dropPos, 1);
+  }
+  return result;
+}
+
 /**
  * Contiguous measured runs of a point series: a `null` (unmeasured bucket)
  * ends the current run, and the next measured point starts a new one. A
@@ -363,19 +485,6 @@ export function contiguousSegments(points: readonly (Point | null)[]): Point[][]
   }
   if (current.length > 0) segments.push(current);
   return segments;
-}
-
-/**
- * Polyline path that breaks at every gap: one `M…L…` sub-path per contiguous
- * measured run, so no segment ever bridges unreported buckets. (Lives here
- * rather than in `geometry.ts` because the gap semantics are this chart's:
- * geometry's `linearPath` stays the plain gap-free polyline its other
- * callers want.) Exported for tests.
- */
-export function linearPathWithGaps(points: readonly (Point | null)[]): string {
-  return contiguousSegments(points)
-    .map((segment) => linearPath(segment))
-    .join(' ');
 }
 
 /**
@@ -524,6 +633,12 @@ const StaticPlot = React.memo(function StaticPlot({
     };
   });
 
+  // The settled series is drawn in this Svg; before that the reveal overlay
+  // wipes it. A path with no `L` segment (every measured run is one bucket,
+  // so the path is bare movetos that draw nothing) has no wipe at all — its
+  // dots and handle must not wait for a reveal that may never settle.
+  const settledSeries = revealDone || !line.includes('L');
+
   return (
     // The whole plot — Y tick labels included — is decorative to assistive
     // tech: the summary sentence and the adjustable value carry the data.
@@ -543,11 +658,41 @@ const StaticPlot = React.memo(function StaticPlot({
           </LinearGradient>
         </Defs>
 
+        {/* Layering, settled and during the reveal alike: baseline first,
+          then the area fill, then the gridlines, then the line stroke last.
+          The fill's top stop is 28% opaque, so gridlines drawn under it
+          vanished exactly where the data is — where a reader compares the
+          peak against the labelled rule — and, in light theme, a pale rule
+          under a darkening fill dropped to near-invisible. Drawing the
+          rules over the fill keeps every labelled line readable inside the
+          filled region; the gutter labels sit left of the plot area, which
+          the fill never reaches. During the reveal the overlay Svg is the
+          bottom sibling, so the base gridlines above paint over its wipe —
+          the same relative order, with no layering swap at settle. */}
+        {/* The zero / baseline rule. Drawn whether or not there is data: with
+          data it is the floor every value is read against, and without data
+          it is the only thing in the plot. Under the area fill by design
+          (see above) — the fill's bottom stop is near-transparent. */}
+        <Line
+          x1={paddingLeft}
+          x2={paddingLeft + plotWidth}
+          y1={baseline}
+          y2={baseline}
+          stroke={baselineColor}
+          strokeWidth={1}
+        />
+
+        {/* The settled series draws in this (base) Svg once the reveal overlay
+          has unmounted (charts#12) — its `tsFill` gradient above is the one
+          the area fill references. Area first, stroke last (after the
+          gridlines below), so the line always sits on top of its own fill. */}
+        {revealDone && hasData && area ? <Path d={area} fill="url(#tsFill)" /> : null}
+
         {/* Horizontal gridlines only — vertical ones on a dense time axis are
           pure noise. Each is drawn *and* labelled: an unlabelled gridline
           advertises a scale the reader cannot read a single value off,
           which is the difference between a chart and decoration. Zero is
-          excluded — it gets the baseline rule below.
+          excluded — it gets the baseline rule above.
           Gated on `hasData`, because the domain fallback is a
           divide-by-zero guard, not a scale: an all-zero series must not
           draw gridlines beside an empty plot, inventing a range the
@@ -578,45 +723,37 @@ const StaticPlot = React.memo(function StaticPlot({
             ))
           : null}
 
-        {/* The zero / baseline rule. Drawn whether or not there is data: with
-          data it is the floor every value is read against, and without data
-          it is the only thing in the plot. */}
-        <Line
-          x1={paddingLeft}
-          x2={paddingLeft + plotWidth}
-          y1={baseline}
-          y2={baseline}
-          stroke={baselineColor}
-          strokeWidth={1}
-        />
+        {revealDone && hasData && line ? (
+          <Path
+            d={line}
+            stroke={accent}
+            strokeWidth={2}
+            fill="none"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+        ) : null}
 
         {/* Isolated measured buckets: a lone moveto path draws nothing, so
-          the point itself is the mark (charts#8, generalised to gaps). Drawn
-          here in the base Svg regardless of the reveal — the reveal overlay's
-          clip wipe has no segment to wipe for these, and the dot is the data. */}
-        {hasData
+          the point itself is the mark (charts#8, generalised to gaps). When
+          the series has a drawable line segment, these dots wait for the
+          reveal to settle like the handle below — drawn immediately they
+          hover ahead of the wipe as stray data points. When there is no
+          segment at all (every run is a single bucket) there is no wipe to
+          reveal them, so they draw at once. */}
+        {hasData && settledSeries
           ? isolated.map((point, i) => (
               <Circle key={i} cx={point.x} cy={point.y} r={3.5} fill={accent} />
             ))
           : null}
-        {/* The settled series draws in this (base) Svg once the reveal overlay
-          has unmounted (charts#12) — its `tsFill` gradient above is the one
-          the area fill references. */}
-        {revealDone && hasData && line ? (
-          <>
-            {area ? <Path d={area} fill="url(#tsFill)" /> : null}
-            <Path
-              d={line}
-              stroke={accent}
-              strokeWidth={2}
-              fill="none"
-              strokeLinejoin="round"
-              strokeLinecap="round"
-            />
-          </>
-        ) : null}
 
-        {interactive ? (
+        {/* The resting handle marks the peak of the *drawn* series, so it is
+          gated with the dots: during the 520ms wipe a handle parked on the
+          peak sat alone on an empty gridded plot (worst when the peak is
+          the last bucket — a lone dot at the right edge reading as stray
+          data) until the line arrived underneath it. Segment-less series
+          exempt, as above. */}
+        {interactive && settledSeries ? (
           <>
             {/* §6.4's crosshair: the text ink at 40 % (dark) / 24 % (light),
                 not at full strength. At full strength it reads as a data mark
@@ -764,46 +901,60 @@ const TickAxis = React.memo(function TickAxis({
 });
 
 interface ChartReadoutProps {
-  activeTimestamp?: number;
-  /** `null` is an unmeasured bucket: renders `—`, never a formatted guess. */
-  activeValue?: number | null;
-  valueFormatter: (value: number) => string;
-  readoutLabel: (ts: number) => string;
+  /** Pre-formatted inspected-bucket value (`—` for an unmeasured bucket). */
+  activeValueText?: string;
+  /** Pre-formatted inspected-bucket label. */
+  activeLabelText?: string;
   hasData: boolean;
   n: number;
   unitWord: string;
   showDragHint: boolean;
+  /**
+   * The chart root's single shared-store Dynamic Type read
+   * (`useChartFontScale`, clamped `[1, 2]`), passed down as a primitive so
+   * this leaf needs no subscription of its own: the memo's shallow compare
+   * includes it, so a real scale change re-renders the leaf through the
+   * root while a width-only dimension change notifies nobody.
+   */
+  fontScale: number;
 }
 
 /**
  * The visible readout leaf — the one node that *should* re-render on a scrub
  * boundary cross, and the only chart subtree that does. The peak stays in
  * the screen-reader summary, not duplicated here beside the caller caption
- * that also names it (charts#1).
+ * that also names it (charts#1). It receives finished strings (formatted
+ * once per inspected bucket in the chart root) rather than formatter
+ * callbacks, so a boundary cross never formats the same bucket twice — once
+ * here and again for the plot's accessibility value.
  */
 const ChartReadout = React.memo(function ChartReadout({
-  activeTimestamp,
-  activeValue,
-  valueFormatter,
-  readoutLabel,
+  activeValueText,
+  activeLabelText,
   hasData,
   n,
   unitWord,
   showDragHint,
+  fontScale,
 }: ChartReadoutProps) {
   // One line at every Dynamic Type size, in rest and scrub states alike:
   // the value never shrinks, the label ellipsizes (middle, so an hourly
   // timestamp keeps both its date and its time), and the reserve scales
   // with the caption line height — a wrapping readout grew a second line
-  // bucket-to-bucket and shoved the plot while scrubbing. Read through the
-  // `useWindowDimensions` subscription, not a one-shot `PixelRatio` read:
-  // this leaf is memoised, so a mid-session Dynamic Type change (which alters
-  // no prop) would otherwise bail out and leave the reserve stale — the
-  // hook re-renders the leaf directly, past the memo.
-  const { fontScale } = useWindowDimensions();
+  // bucket-to-bucket and shoved the plot while scrubbing. The scale arrives
+  // as a prop from the root's single `useChartFontScale` read (see
+  // ChartReadoutProps), so the memo compares it like every other prop: a
+  // mid-session Dynamic Type change re-renders the root past its own memo,
+  // which passes the new primitive here and defeats this leaf's memo —
+  // no per-leaf `useWindowDimensions` subscription needed.
+  // The visible hint must name the control that actually exists on this
+  // platform: on web the plot is primarily a keyboard slider, so a
+  // drag-only hint gave sighted keyboard-only users no visible path to it.
+  const dragHintText =
+    Platform.OS === 'web' ? 'Drag or use arrow keys to inspect' : 'Drag to inspect';
   return (
     <View style={[styles.readout, { minHeight: readoutMinHeight(fontScale) }]}>
-      {activeTimestamp !== undefined && activeValue !== undefined ? (
+      {activeValueText !== undefined && activeLabelText !== undefined ? (
         <>
           <Text
             variant="captionStrong"
@@ -812,7 +963,7 @@ const ChartReadout = React.memo(function ChartReadout({
             numberOfLines={1}
             style={styles.readoutValue}
           >
-            {activeValue === null ? '—' : valueFormatter(activeValue)}
+            {activeValueText}
           </Text>
           <Text
             variant="caption"
@@ -821,7 +972,7 @@ const ChartReadout = React.memo(function ChartReadout({
             ellipsizeMode="middle"
             style={styles.readoutLabel}
           >
-            {readoutLabel(activeTimestamp)}
+            {activeLabelText}
           </Text>
         </>
       ) : hasData ? (
@@ -834,7 +985,7 @@ const ChartReadout = React.memo(function ChartReadout({
           >{`${n} ${unitWord}`}</Text>
           {showDragHint ? (
             <Text variant="caption" tone="tertiary" numberOfLines={1} style={styles.readoutLabel}>
-              Drag to inspect
+              {dragHintText}
             </Text>
           ) : null}
         </>
@@ -874,9 +1025,16 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   const [width, setWidth] = useState(0);
   const accent = chartLineColor(color, theme.series, theme.colors.accent);
 
-  const onLayout = useCallback((e: LayoutChangeEvent) => {
-    setWidth(e.nativeEvent.layout.width);
-  }, []);
+  const onLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      const nextWidth = e.nativeEvent.layout.width;
+      // Guarded (mirrors the Usage donut): `onLayout` also fires on pure
+      // y-shifts with an unchanged width, and each unguarded call
+      // re-rendered the whole chart root to learn nothing had changed.
+      if (nextWidth > 0 && nextWidth !== width) setWidth(nextWidth);
+    },
+    [width]
+  );
   const chartHeight = height ?? Math.round(Math.min(260, Math.max(190, width * 0.55)));
 
   /* ------------------------------------------------------ effective data -- */
@@ -953,12 +1111,17 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
 
   /* ------------------------------------------------------------ axis size -- */
 
-  // Subscription, not a one-shot `PixelRatio.getFontScale()` read: the
-  // exported chart is memoised with stable props, so a mid-session Dynamic
-  // Type change (which alters no prop) would bail out of the memo and leave
-  // the axis geometry stale. The hook re-renders the chart directly, past
-  // the memo. (The readout leaf subscribes the same way.)
-  const { fontScale: windowFontScale } = useWindowDimensions();
+  // The shared font-scale store (`useChartFontScale`), not a
+  // one-shot `PixelRatio.getFontScale()` read or a per-instance
+  // `useWindowDimensions` subscription: the exported chart is memoised with
+  // stable props, so a mid-session Dynamic Type change (which alters no
+  // prop) would bail out of the memo and leave the axis geometry stale. The
+  // store hook re-renders this chart directly, past the memo — and, unlike
+  // `useWindowDimensions`, a width-only dimension change notifies nobody.
+  // The readout leaf receives this same clamped `[1, 2]` primitive as a
+  // prop (see ChartReadoutProps) instead of subscribing itself; the axis
+  // cap below still applies downstream for chart geometry.
+  const windowFontScale = useChartFontScale();
   const fontScale = Math.min(windowFontScale, MAX_FONT_SCALE);
   const axisFontSize = 11 * fontScale;
   // Base tick-box width; widened below for offset-bearing hour labels.
@@ -985,7 +1148,10 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
 
   const paddingLeft = axisWidth + 4;
   const plotWidth = Math.max(0, width - paddingLeft - PADDING_RIGHT);
-  const plotHeight = Math.max(0, chartHeight - PADDING_TOP - (showAxis ? PADDING_BOTTOM : 0));
+  // Only the small Svg-edge inset is reserved below the baseline here; the
+  // `PADDING_BOTTOM` tick row renders *below* this Svg (see TickAxis), so
+  // subtracting it again here left a dead strip inside the Svg.
+  const plotHeight = Math.max(0, chartHeight - PADDING_TOP - CHART_BOTTOM_INSET_PT);
   const baselineY = PADDING_TOP + plotHeight;
 
   // One scale instance shared by the gridlines and the data path, so the
@@ -1166,23 +1332,29 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
           }
         })
         .onFinalize(() => {
-          // The crosshair takes SCRUB_FADE_MS to disappear, so the bridged
-          // index is dropped from the *animation's* completion callback rather
-          // than synchronously: clearing it here would snap the readout back
-          // to the "N days / peak X" summary while the crosshair was still
-          // visible, and never clearing it left the readout pinned to one
-          // bucket for the rest of the screen's life, crosshair invisible.
-          scrubActive.value = withTiming(
-            0,
-            { duration: reduceMotion ? 0 : SCRUB_FADE_MS },
-            (finished) => {
+          // Hold, then fade: the readout is read when the finger lifts, so
+          // clearing it with the fade alone (~180ms) destroyed it just as
+          // the reader looked up. `withDelay(SCRUB_HOLD_MS, …)` keeps the
+          // crosshair, handle and readout fully visible for a readable
+          // beat before the SCRUB_FADE_MS fade runs; the bridged index is
+          // dropped from the fade's completion callback rather than
+          // synchronously (snapping it back to the "N days" summary while
+          // the crosshair was still visible — and never clearing it left
+          // the readout pinned for the screen's life). The delay is
+          // cancellable by construction: the next pan begins by assigning
+          // a fresh `withTiming(1, …)` to `scrubActive`, which cancels this
+          // delayed animation and fires its callback with `finished=false`,
+          // so a stale hold can never clear a newer inspection.
+          scrubActive.value = withDelay(
+            reduceMotion ? 0 : SCRUB_HOLD_MS,
+            withTiming(0, { duration: reduceMotion ? 0 : SCRUB_FADE_MS }, (finished) => {
               if (finished) {
                 panActive.value = 0;
                 scrubX.value = 0;
                 bridgedIndex.value = -1;
                 scheduleOnRN(setScrubIndex, null);
               }
-            }
+            })
           );
         }),
     // The shared values are deliberately absent from the dependency list. A
@@ -1223,16 +1395,25 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     // handlers below.
 
     if (x !== undefined) scrubX.value = x;
+    // No fade is scheduled here, deliberately: an AT/keyboard selection is
+    // a slider value, not a transient touch inspection, so it persists
+    // until the next step or a window change (and assigning `scrubActive`
+    // here cancels any pending touch hold/fade). Auto-clearing it after a
+    // touch-style hold would silently drop a screen-reader user back on
+    // the peak mid-exploration.
     scrubActive.value = withTiming(1, { duration: reduceMotion ? 0 : 120 });
 
     setScrubIndex(clamped);
     const ts = effTimestamps[clamped];
     const v = effValues[clamped];
-    // Native only: `announceForAccessibility` is an empty function in
-    // react-native-web, so on web the bucket is spoken from `aria-valuetext`
-    // on the slider (below) as its value changes — the manual announce
-    // would silently drop there.
-    if (Platform.OS !== 'web' && ts !== undefined && v !== undefined) {
+    // Android only: `announceForAccessibility` is a no-op in
+    // react-native-web (web speaks the bucket from `aria-valuetext` below),
+    // and on iOS VoiceOver speaks the adjustable's `accessibilityValue.text`
+    // as it changes — manually announcing the identical string there spoke
+    // every AT step twice. TalkBack does not reliably speak a custom
+    // adjustable's value text on increment, so Android keeps the manual
+    // announce until that is verified on a real device.
+    if (Platform.OS === 'android' && ts !== undefined && v !== undefined) {
       AccessibilityInfo.announceForAccessibility(
         `${readoutLabel(ts)}: ${v === null ? '—' : valueFormatter(v)}`
       );
@@ -1246,7 +1427,9 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
    * the same fade-out as the pan's finalize: crosshair fades, `scrubX`
    * resets to the 0 sentinel (handle returns to the peak), index clears.
    * Readout, handle and value therefore always agree, whichever path
-   * delivered the selection.
+   * delivered the selection. Like the pan, the tap inspection holds for
+   * SCRUB_HOLD_MS before fading, so the tapped bucket stays readable after
+   * the finger lifts; the next pan/tap/AT step cancels the pending fade.
    *
    * Stationarity is enforced, not assumed: a plain release handler used to
    * fire on every touch-up, including the vertical drags the pan fails
@@ -1257,6 +1440,12 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
    */
   const handlePlotTouchStart = (event: GestureResponderEvent) => {
     tapStartRef.current = tapSampleFromEvent(event);
+    // A new press supersedes a lingering pan hold: `panActive` stays set
+    // through that hold so the pan's *own* release is never read as a tap,
+    // but a fresh press is a new interaction and may itself end as a tap.
+    // (This press precedes any pan `onBegin` for the same touch, which
+    // re-sets `panActive` when the pan actually activates.)
+    panActive.value = 0;
   };
 
   const handlePlotTouchEnd = (event: GestureResponderEvent) => {
@@ -1276,16 +1465,17 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     scrubX.value = x;
     scrubActive.value = withTiming(1, { duration: reduceMotion ? 0 : 120 }, (finished) => {
       if (!finished) return;
-      scrubActive.value = withTiming(
-        0,
-        { duration: reduceMotion ? 0 : SCRUB_FADE_MS },
-        (fadeFinished) => {
+      // Same hold-then-fade lifetime as the pan's finalize (above), so a
+      // tap and a drag leave a readable inspection for the same beat.
+      scrubActive.value = withDelay(
+        reduceMotion ? 0 : SCRUB_HOLD_MS,
+        withTiming(0, { duration: reduceMotion ? 0 : SCRUB_FADE_MS }, (fadeFinished) => {
           if (fadeFinished) {
             scrubX.value = 0;
             bridgedIndex.value = -1;
             scheduleOnRN(setScrubIndex, null);
           }
-        }
+        })
       );
     });
 
@@ -1293,22 +1483,74 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   };
 
   const clampedScrubIndex = resolveScrubIndex(scrubIndex, n, prevScrubTuple !== scrubTuple);
+  const activeIndex = clampedScrubIndex;
+  const nowIndex = Math.max(0, Math.min(Math.max(0, n - 1), activeIndex ?? peakIndex));
+
+  // The inspected bucket's strings, formatted ONCE per index change and
+  // shared by every surface that speaks it: the visible readout leaf, the
+  // native `accessibilityValue.text`, and the web `aria-valuetext`. Each
+  // used to format independently on every scrub-boundary cross (the hourly
+  // readout allocates a fresh `Date` per call just to read the current
+  // year), so a fast flick paid the same Intl work two or three times per
+  // bucket on the JS thread, mid-gesture. When nothing is selected the AT
+  // surfaces speak for the peak (`nowIndex`) while the visible leaf stays
+  // at rest — hence two texts, sharing one computation when they coincide.
+  const scrubTexts = useMemo(() => {
+    const makeText = (idx: number) => {
+      const ts = effTimestamps[idx];
+      const v = effValues[idx];
+      if (ts === undefined || v === undefined) return undefined;
+      const label = readoutLabel(ts);
+      const value = v === null ? '—' : valueFormatter(v);
+      return { label, value, text: `${label}: ${value}` };
+    };
+    const activeText = activeIndex !== null ? makeText(activeIndex) : undefined;
+    const nowText = activeIndex === nowIndex ? activeText : makeText(nowIndex);
+    return { activeText, nowText };
+  }, [activeIndex, nowIndex, effTimestamps, effValues, readoutLabel, valueFormatter]);
 
   // Shared-value half of the tuple reset above: the readout state clears
   // during render, the UI-thread values (crosshair/handle position and the
   // pan's de-dup) reset here, in the same commit.
   const prevScrubTupleRef = useRef(scrubTuple);
+  // Mirror of the last committed selection, for the tuple effect below:
+  // the render-phase clear has already nulled `scrubIndex` by the time that
+  // effect runs, so "was anything selected?" must be read from the previous
+  // commit. The mirror effect is declared *after* the tuple effect, so in
+  // the clearing commit the tuple effect still sees the old value.
+  const scrubIndexMirrorRef = useRef<number | null>(null);
   useEffect(() => {
     if (prevScrubTupleRef.current === scrubTuple) return;
     prevScrubTupleRef.current = scrubTuple;
+
+    const hadSelection = scrubIndexMirrorRef.current !== null;
+    scrubIndexMirrorRef.current = null;
 
     bridgedIndex.value = -1;
     panActive.value = 0;
     scrubX.value = 0;
     scrubActive.value = 0;
 
+    // The clear itself is correct (a stale bucket must never be read
+    // against the new window), but it must not be silent for a focused
+    // assistive-tech user: without a word, their next step starts from
+    // the peak instead of the bucket they were inspecting, announced as
+    // if it were one step away. Native only (web has no
+    // `announceForAccessibility`); this is a passive window change, not a
+    // user increment, so no platform speaks it from the value change alone.
+    if (hadSelection && Platform.OS !== 'web') {
+      AccessibilityInfo.announceForAccessibility('Selection cleared, new window loaded');
+    }
+
     // eslint-disable-next-line react-hooks/exhaustive-deps -- shared values are stable for the component's life; naming them as deps makes the immutability rule treat them as frozen (see the pan gesture)
   }, [scrubTuple]);
+
+  // Declared after the tuple effect on purpose (see the mirror ref above):
+  // effects run in declaration order, so the tuple effect reads the
+  // previous commit's selection before this updates it to the cleared one.
+  useEffect(() => {
+    scrubIndexMirrorRef.current = scrubIndex;
+  }, [scrubIndex]);
 
   // Geometry-only change (e.g. rotation) with the same window: the readout
   // index is still valid, but a parked `scrubX` in old pixels would snap the
@@ -1377,8 +1619,6 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   // The bucket the web slider currently speaks for — the same index
   // `accessibilityValue` carries natively: the scrub selection, else the peak.
   const ariaNowIndex = Math.max(0, Math.min(Math.max(0, n - 1), clampedScrubIndex ?? peakIndex));
-  const ariaNowTimestamp = effTimestamps[ariaNowIndex];
-  const ariaNowValue = effValues[ariaNowIndex];
   const webPlotProps: ViewProps | undefined =
     Platform.OS === 'web' && adjustableEarly
       ? ({
@@ -1394,10 +1634,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
           // separate prop), so without it a web slider announces a bare
           // percentage/index instead of the bucket — the manual announce in
           // `selectBucket` is a no-op on web, making this the only readout.
-          'aria-valuetext':
-            ariaNowTimestamp !== undefined && ariaNowValue !== undefined
-              ? `${readoutLabel(ariaNowTimestamp)}: ${ariaNowValue === null ? '—' : valueFormatter(ariaNowValue)}`
-              : undefined,
+          'aria-valuetext': scrubTexts.nowText?.text,
         } as unknown as ViewProps)
       : undefined;
 
@@ -1448,45 +1685,74 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
 
   /* ------------------------------------------------------------- render -- */
 
-  const activeIndex = clampedScrubIndex;
-  const activeTimestamp = activeIndex !== null ? effTimestamps[activeIndex] : undefined;
-  const activeValue = activeIndex !== null ? effValues[activeIndex] : undefined;
-  const nowIndex = Math.max(0, Math.min(Math.max(0, n - 1), activeIndex ?? peakIndex));
-  const nowTimestamp = effTimestamps[nowIndex];
-  const nowValue = effValues[nowIndex];
   const adjustable = scrubbable && n > 1;
 
-  const tickIndices = useMemo(
-    () => selectTickIndices(n, Math.max(2, Math.floor(plotWidth / (tickLabelWidthBase + 16)))),
-    [n, plotWidth, tickLabelWidthBase]
+  const tickIndices = useMemo(() => {
+    const candidates = selectTickIndices(
+      n,
+      Math.max(2, Math.floor(plotWidth / (tickLabelWidthBase + 16)))
+    );
+    if (granularity !== 'hour' || formatBucket || candidates.length < 2) return candidates;
+    // Hour labels can widen past the base box — a date stamp on the first
+    // tick of a new local day, or a UTC-offset suffix on a colliding
+    // (fall-back) hour. Budget those *actual* widths against the pixel
+    // distance between neighbouring ticks and thin only where neighbours
+    // would collide, instead of widening the box over a tick set that was
+    // selected as if every label were 48pt.
+    const datesFor = (indices: readonly number[]) =>
+      indices.map((i) => new Date(effTimestamps[i] ?? 0));
+    return thinCollidingTickIndices({
+      indices: candidates,
+      xs: geometry.xs,
+      labelWidthFor: (idx, indices) =>
+        Math.ceil(
+          hourAxisTickLabel(new Date(effTimestamps[idx] ?? 0), datesFor(indices)).length *
+            AXIS_CHAR_WIDTH *
+            fontScale
+        ) + 4,
+      isProtected: (idx, indices) =>
+        isFirstTickOfNewLocalDay(new Date(effTimestamps[idx] ?? 0), datesFor(indices)),
+    });
+  }, [
+    n,
+    plotWidth,
+    tickLabelWidthBase,
+    granularity,
+    formatBucket,
+    effTimestamps,
+    geometry.xs,
+    fontScale,
+  ]);
+
+  // The selected ticks' dates, memoised once: both the label-width estimate
+  // below and every rendered tick label read from this single set instead
+  // of rebuilding `Date` objects per label per render.
+  const hourTickDates = useMemo(
+    () => tickIndices.map((i) => new Date(effTimestamps[i] ?? 0)),
+    [tickIndices, effTimestamps]
   );
 
   // Hour ticks that collide (the fall-back repeated hour) gain a UTC-offset
-  // suffix (`1:00 AM GMT-4`) — 13+ characters the fixed 48pt box would clip.
-  // Widen the box to the longest *selected* tick label when (and only when)
-  // the default hour formatter is in play; the tick selection above still
-  // budgets on the base width, so this widening costs no labels on the
-  // overwhelmingly common no-collision axis.
+  // suffix (`1:00 AM GMT-4`), and the first tick of a new local day gains a
+  // date stamp (`Sep 28, 12:00 AM`) — both far wider than the fixed 48pt
+  // box. Widen the box to the longest *selected* label when (and only when)
+  // the default hour formatter is in play; the tick selection above has
+  // already thinned neighbours that would collide at that width.
   const tickLabelWidth = useMemo(() => {
     const base = tickLabelWidthBase;
     if (granularity !== 'hour' || formatBucket) return base;
-    const tickDates = tickIndices.map((i) => new Date(effTimestamps[i] ?? 0));
-    const longest = tickDates.reduce(
-      (m, d) => Math.max(m, formatHourAxisLabel(d, tickDates).length),
+    const longest = hourTickDates.reduce(
+      (m, d) => Math.max(m, hourAxisTickLabel(d, hourTickDates).length),
       0
     );
     return longest > 0
       ? Math.max(base, Math.ceil(longest * AXIS_CHAR_WIDTH * fontScale) + 4)
       : base;
-  }, [tickLabelWidthBase, granularity, formatBucket, tickIndices, effTimestamps, fontScale]);
+  }, [tickLabelWidthBase, granularity, formatBucket, hourTickDates, fontScale]);
 
   const hourTickBucketLabel = useCallback(
-    (ts: number): string =>
-      formatHourAxisLabel(
-        new Date(ts),
-        tickIndices.map((i) => new Date(effTimestamps[i] ?? 0))
-      ),
-    [tickIndices, effTimestamps]
+    (ts: number): string => hourAxisTickLabel(new Date(ts), hourTickDates),
+    [hourTickDates]
   );
 
   /**
@@ -1549,14 +1815,13 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
           re-renders on a scrub boundary cross (charts#0). */}
       <View accessible accessibilityRole="image" accessibilityLabel={a11y}>
         <ChartReadout
-          activeTimestamp={activeTimestamp}
-          activeValue={activeValue}
-          valueFormatter={valueFormatter}
-          readoutLabel={readoutLabel}
+          activeValueText={scrubTexts.activeText?.value}
+          activeLabelText={scrubTexts.activeText?.label}
           hasData={hasData}
           n={n}
           unitWord={unitWord}
           showDragHint={scrubbable && n > 1}
+          fontScale={windowFontScale}
         />
       </View>
 
@@ -1597,10 +1862,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
                   min: 0,
                   max: Math.max(0, n - 1),
                   now: nowIndex,
-                  text:
-                    nowTimestamp !== undefined && nowValue !== undefined
-                      ? `${readoutLabel(nowTimestamp)}: ${nowValue === null ? '—' : valueFormatter(nowValue)}`
-                      : undefined,
+                  text: scrubTexts.nowText?.text,
                 }
               : undefined
           }
@@ -1683,9 +1945,6 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     </View>
   );
 });
-
-/** How long the crosshair takes to fade, and so how long the readout holds. */
-const SCRUB_FADE_MS = 180;
 
 const styles = StyleSheet.create({
   revealClip: { overflow: 'hidden' },

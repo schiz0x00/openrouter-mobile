@@ -31,6 +31,7 @@ import {
   renderScreen,
   resetApi,
   routerMock,
+  setIsFocused,
   waitFor,
 } from '@/testing/screen';
 
@@ -123,7 +124,12 @@ function projectRow(
 function givenRowsByDimension(
   rowsByDimension: Record<string, Record<string, unknown>[]>,
   trendRows: Record<string, unknown>[] = [],
-  options: { truncatedModel?: boolean } = {}
+  options: {
+    truncatedModel?: boolean;
+    truncatedSeries?: boolean;
+    truncatedProvider?: boolean;
+    truncatedKey?: boolean;
+  } = {}
 ) {
   (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
     async (body: AnalyticsBodyShape) => {
@@ -133,7 +139,11 @@ function givenRowsByDimension(
             data: trendRows.map((row) =>
               projectRow({ date__day: body.timeRange!.start, ...row }, body)
             ),
-            metadata: { query_time_ms: 1, row_count: trendRows.length, truncated: false },
+            metadata: {
+              query_time_ms: 1,
+              row_count: trendRows.length,
+              truncated: options.truncatedSeries ?? false,
+            },
           },
         };
       }
@@ -145,7 +155,14 @@ function givenRowsByDimension(
           metadata: {
             query_time_ms: 1,
             row_count: rows.length,
-            truncated: dimension === 'model' ? (options.truncatedModel ?? false) : false,
+            truncated:
+              dimension === 'model'
+                ? (options.truncatedModel ?? false)
+                : dimension === 'provider'
+                  ? (options.truncatedProvider ?? false)
+                  : dimension === 'api_key_id'
+                    ? (options.truncatedKey ?? false)
+                    : false,
           },
         },
       };
@@ -310,6 +327,59 @@ describe('the empty verdict is a claim about the data, not about the request', (
     await waitFor(() => expect(screen.queryByText('All requests free in this window')).toBeNull());
   });
 
+  it('dashes the free-spend hero tokens when the token pair is half-reported', async () => {
+    // Prompt-only rows: the prompt+completion sum is a partial figure, not
+    // the window's token total. The promoted Tokens stat must dash and say
+    // "not reported" rather than print the confident partial sum.
+    givenTrendRows([{ total_usage: 0, request_count: 5, tokens_prompt: 5_000 }]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('All usage free in this window')).toBeTruthy());
+    expect(screen.getByText('Tokens not reported')).toBeTruthy();
+    expect(screen.queryByText('5K')).toBeNull();
+  });
+
+  it('does not call a BYOK-only window free', async () => {
+    // $0 of credit spend beside positive BYOK spend is not free traffic:
+    // the series read requests `byok_usage` (advertised here in meta) so
+    // `summarizeRows`' BYOK limb can engage, and neither free claim —
+    // the demoted hero nor the chart's "All requests free" empty state —
+    // may fire over it.
+    givenApi({
+      fetchAnalyticsMeta: {
+        metrics: [
+          { name: 'total_usage' },
+          { name: 'request_count' },
+          { name: 'tokens_total' },
+          { name: 'tokens_prompt' },
+          { name: 'tokens_completion' },
+          { name: 'reasoning_tokens' },
+          { name: 'byok_usage' },
+          { name: 'avg_latency' },
+        ],
+        dimensions: [{ name: 'model' }, { name: 'provider' }, { name: 'api_key_id' }],
+        granularities: [{ name: 'day' }, { name: 'hour' }, { name: 'week' }],
+        operators: [],
+      },
+    });
+    givenTrendRows([
+      {
+        total_usage: 0,
+        byok_usage: 25,
+        request_count: 5,
+        tokens_prompt: 100,
+        tokens_completion: 50,
+      },
+    ]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getAllByText('$0.00').length).toBeGreaterThan(0));
+    expect(screen.queryByText('All usage free in this window')).toBeNull();
+    expect(screen.queryByText('All requests free in this window')).toBeNull();
+  });
+
   it('moves focus to the chart and announces when Show requests remedies the metric', async () => {
     // The remedy button unmounts itself on press, which drops screen-reader
     // focus to the top of the screen. The pending-focus flag must move focus
@@ -466,23 +536,58 @@ describe('zero-spend rankings', () => {
   it('orders by tokens/requests, names the metric, and shows no 0% share', async () => {
     // Insertion order is deliberately wrong: at an all-$0 grand total the
     // old sort left "4 req" sitting above 26,389 requests.
+    // Both token halves are reported (completion a measured 0): the
+    // tie-break only orders by tokens when the pair is completely
+    // reported, so a prompt-only fixture would honestly fall through to
+    // requests instead of exercising the tokens order.
     const modelRows = [
-      { model: 'vendor0/model-0', total_usage: 0, request_count: 9, tokens_prompt: 100 },
-      { model: 'vendor9/model-9', total_usage: 0, request_count: 1, tokens_prompt: 90_000 },
-      { model: 'vendor3/model-3', total_usage: 0, request_count: 2, tokens_prompt: 30_000 },
+      {
+        model: 'vendor0/model-0',
+        total_usage: 0,
+        request_count: 9,
+        tokens_prompt: 100,
+        tokens_completion: 0,
+      },
+      {
+        model: 'vendor9/model-9',
+        total_usage: 0,
+        request_count: 1,
+        tokens_prompt: 90_000,
+        tokens_completion: 0,
+      },
+      {
+        model: 'vendor3/model-3',
+        total_usage: 0,
+        request_count: 2,
+        tokens_prompt: 30_000,
+        tokens_completion: 0,
+      },
       ...Array.from({ length: 7 }, (_, i) => ({
         model: `filler${i}/model-f${i}`,
         total_usage: 0,
         request_count: 1,
         tokens_prompt: 10 + i,
+        tokens_completion: 0,
       })),
     ];
     givenRowsByDimension(
       {
         model: modelRows,
         provider: [
-          { provider: 'SmallProvider', total_usage: 0, request_count: 2, tokens_prompt: 10 },
-          { provider: 'ScaleDown', total_usage: 0, request_count: 300, tokens_prompt: 5_000 },
+          {
+            provider: 'SmallProvider',
+            total_usage: 0,
+            request_count: 2,
+            tokens_prompt: 10,
+            tokens_completion: 0,
+          },
+          {
+            provider: 'ScaleDown',
+            total_usage: 0,
+            request_count: 300,
+            tokens_prompt: 5_000,
+            tokens_completion: 0,
+          },
         ],
         api_key_id: [
           // Server-supplied labels: the raw ids themselves are masked now
@@ -858,6 +963,45 @@ describe('the warm-tick burst is staggered behind the primary series', () => {
       expect(screen.getByText('OpenRouter returned a server error.')).toBeTruthy()
     );
   });
+
+  it('releases the breakdowns after the bounded 3s fallback when the series never settles', async () => {
+    // A hung series read (never resolves, never rejects) must not hold the
+    // breakdowns forever: the latch's 3s fallback releases them anyway,
+    // while releasing *before* the bound would re-create the launch burst
+    // the stagger exists to prevent.
+    jest.useFakeTimers();
+    try {
+      (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+        async (body: { dimensions?: string[] }) => {
+          if (!body.dimensions) return new Promise<unknown>(() => undefined);
+          return emptyResponse();
+        }
+      );
+
+      await renderScreen(<UsageScreen />);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(sentBodies().some((b) => !b.dimensions)).toBe(true);
+      expect(dimensionIndex(sentBodies(), 'model')).toBe(-1);
+
+      await act(async () => {
+        jest.advanceTimersByTime(2_900);
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(dimensionIndex(sentBodies(), 'model')).toBe(-1);
+
+      await act(async () => {
+        jest.advanceTimersByTime(200);
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(dimensionIndex(sentBodies(), 'model')).toBeGreaterThan(-1);
+      expect(dimensionIndex(sentBodies(), 'provider')).toBeGreaterThan(-1);
+      expect(dimensionIndex(sentBodies(), 'api_key_id')).toBeGreaterThan(-1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('no key connected', () => {
@@ -875,6 +1019,37 @@ describe('no key connected', () => {
     await renderScreen(<UsageScreen />, { tier: null });
     await fireEvent.press(screen.getByText('Connect a key'));
     expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/connect',
+      params: { intent: 'management' },
+    });
+  });
+
+  it('re-arms the Connect single-entry latch after a blur→focus return', async () => {
+    await renderScreen(<UsageScreen />, { tier: null });
+    const action = await waitFor(() => screen.getByText('Connect a key'));
+    (routerMock.push as jest.Mock).mockClear();
+
+    await fireEvent.press(action);
+    await fireEvent.press(action);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+
+    // Leave and come back (the user backed out of /connect): the focus edge
+    // must clear the latch, or Connect is dead for the whole session. The
+    // `isRevalidating` flips are the paired re-renders that let the focus
+    // edge land (`setIsFocused` alone does not re-render the screen).
+    setIsFocused(false);
+    await act(async () => {
+      useCredentialStore.setState({ isRevalidating: true });
+    });
+    setIsFocused(true);
+    await act(async () => {
+      useCredentialStore.setState({ isRevalidating: false });
+    });
+
+    const freshAction = await waitFor(() => screen.getByText('Connect a key'));
+    await fireEvent.press(freshAction);
+    expect(routerMock.push).toHaveBeenCalledTimes(2);
+    expect(routerMock.push).toHaveBeenLastCalledWith({
       pathname: '/connect',
       params: { intent: 'management' },
     });
@@ -1039,6 +1214,20 @@ describe('per-request insight readings name the cause the data supports', () => 
 
     await waitFor(() => expect(screen.getByText('Per-request shape')).toBeTruthy());
     expect(screen.getByText('Reasoning tokens were not reported for this range.')).toBeTruthy();
+    expect(screen.queryByText(/No completion tokens, so there is no reasoning/)).toBeNull();
+  });
+
+  it('says completion tokens were not reported when the column is absent, not that there were none', async () => {
+    // Prompt-only rows total `completionTokens === 0` identically to a
+    // measured zero, so the reasoning reading must key on reported-ness:
+    // the column was never reported here, and claiming "no completion
+    // tokens" would assert a measurement nobody made.
+    givenRowsByDimension({}, [{ total_usage: 1, request_count: 10, tokens_prompt: 100 }]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Per-request shape')).toBeTruthy());
+    expect(screen.getByText('Completion tokens were not reported for this range.')).toBeTruthy();
     expect(screen.queryByText(/No completion tokens, so there is no reasoning/)).toBeNull();
   });
 
@@ -1317,11 +1506,105 @@ describe('the truncation notice', () => {
     await renderScreen(<UsageScreen />);
 
     await waitFor(() => expect(screen.getByText('Results were capped')).toBeTruthy());
+    // Scoped to the truncated section only: the trend query was NOT capped
+    // (its $10 total is complete), so the notice must not claim every total
+    // on screen excludes cut-off rows.
     expect(
-      screen.getByText(/Every total on this screen excludes whatever was cut off/)
+      screen.getByText(/Totals derived from the model breakdown exclude whatever was cut off/)
     ).toBeTruthy();
+    expect(screen.queryByText(/Every total on this screen excludes/)).toBeNull();
+    expect(screen.getAllByText('$10.00').length).toBeGreaterThan(0);
     expect(screen.queryByText(/Shorten the range or split it/)).toBeNull();
     expect(screen.queryByText(/Every total above and below/)).toBeNull();
+  });
+
+  it('scopes the notice to the trend when only the series was capped', async () => {
+    givenRowsByDimension(
+      {},
+      [{ total_usage: 10, request_count: 100, tokens_prompt: 1_000, tokens_completion: 500 }],
+      { truncatedSeries: true }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/partial result set for the trend\. Totals derived from the trend exclude/)
+      ).toBeTruthy()
+    );
+  });
+
+  it('scopes the notice to the provider breakdown when only providers were capped', async () => {
+    givenRowsByDimension(
+      {
+        provider: [
+          { provider: 'SmallProvider', total_usage: 4, request_count: 40, tokens_prompt: 400 },
+        ],
+      },
+      [{ total_usage: 10, request_count: 100, tokens_prompt: 1_000, tokens_completion: 500 }],
+      { truncatedProvider: true }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText(/the provider breakdown/)).toBeTruthy());
+  });
+
+  it('scopes the notice to the per-key breakdown when only keys were capped', async () => {
+    givenRowsByDimension(
+      {
+        api_key_id: [
+          {
+            api_key_id: 'key-id-1',
+            api_key_id_label: 'key-one',
+            total_usage: 4,
+            request_count: 40,
+          },
+        ],
+      },
+      [{ total_usage: 10, request_count: 100, tokens_prompt: 1_000, tokens_completion: 500 }],
+      { truncatedKey: true }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText(/the per-key breakdown/)).toBeTruthy());
+  });
+
+  it('joins every capped section in order when all four reads were capped', async () => {
+    givenRowsByDimension(
+      {
+        model: [{ model: 'openai/gpt-5', total_usage: 6, request_count: 60, tokens_prompt: 600 }],
+        provider: [
+          { provider: 'SmallProvider', total_usage: 4, request_count: 40, tokens_prompt: 400 },
+        ],
+        api_key_id: [
+          {
+            api_key_id: 'key-id-1',
+            api_key_id_label: 'key-one',
+            total_usage: 4,
+            request_count: 40,
+          },
+        ],
+      },
+      [{ total_usage: 10, request_count: 100, tokens_prompt: 1_000, tokens_completion: 500 }],
+      {
+        truncatedSeries: true,
+        truncatedModel: true,
+        truncatedProvider: true,
+        truncatedKey: true,
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          /OpenRouter returned a partial result set for the trend, the model breakdown, the provider breakdown, the per-key breakdown\./
+        )
+      ).toBeTruthy()
+    );
   });
 });
 
@@ -1381,6 +1664,66 @@ describe('trimmed-only activity (current partial bucket)', () => {
     expect(screen.getByText(/^10 in the current partial week/)).toBeTruthy();
     expect(screen.queryByText('No requests in this period.')).toBeNull();
   });
+
+  it('keeps the chart when completed weeks AND the partial week both carried spend', async () => {
+    // Regression: the trimmed-only panel must not fire when completed weeks
+    // have real activity — otherwise any account active in the current
+    // partial week (6 of every 7 days) loses its 90D chart to a panel
+    // claiming completed weeks show no spend, beside a headline with it.
+    useAnalyticsRangeStore.setState({ usageRange: '90d' });
+    const startIso = buildTimeRange('90d').start.toISOString();
+    givenRowsByDimension({}, [
+      {
+        date__week: startIso,
+        date__day: startIso,
+        total_usage: 7,
+        request_count: 10,
+        tokens_prompt: 100,
+        tokens_completion: 0,
+      },
+      {
+        date__week: trailingDayIso(),
+        date__day: trailingDayIso(),
+        total_usage: 5,
+        request_count: 10,
+        tokens_prompt: 100,
+        tokens_completion: 0,
+      },
+    ]);
+
+    await renderScreen(<UsageScreen />);
+
+    // The headline carries both weeks ($12) and the chart caption names the
+    // completed-week peak; the trimmed-only panel never appears.
+    await waitFor(() => expect(screen.getAllByText(/peak \$7\.00/).length).toBeGreaterThan(0), {
+      timeout: 5_000,
+    });
+    expect(screen.getByText('$12.00')).toBeTruthy();
+    expect(screen.queryByText('Current week to date shows spend')).toBeNull();
+    expect(screen.queryByText(/completed weeks show no spend/)).toBeNull();
+  });
+
+  it('titles a credit-only partial week as a credit, not as spend', async () => {
+    useAnalyticsRangeStore.setState({ usageRange: '90d' });
+    givenRowsByDimension({}, [
+      {
+        date__week: trailingDayIso(),
+        date__day: trailingDayIso(),
+        total_usage: -5,
+        request_count: 10,
+        tokens_prompt: 100,
+        tokens_completion: 0,
+      },
+    ]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(
+      () => expect(screen.getByText('Current week to date shows a credit')).toBeTruthy(),
+      { timeout: 5_000 }
+    );
+    expect(screen.queryByText('Current week to date shows spend')).toBeNull();
+  });
 });
 
 describe('the wider-range remedy manages focus and owns its announcement', () => {
@@ -1404,7 +1747,14 @@ describe('the wider-range remedy manages focus and owns its announcement', () =>
       await waitFor(() => expect(focusSpy).toHaveBeenCalled());
 
       const messages = announceSpy.mock.calls.map((call) => call[0] as string);
-      expect(messages.filter((m) => m === 'Showing last 90 days')).toHaveLength(1);
+      // The remedy names the span the switch actually opens — the built
+      // 90d label (90–97 days by weekday anchor), not the frozen
+      // "Last 90 days" option label.
+      const bucket = new Date();
+      bucket.setUTCHours(0, 0, 0, 0);
+      const builtLabel = buildTimeRange('90d', bucket).label;
+      const expected = `Showing ${builtLabel.charAt(0).toLowerCase()}${builtLabel.slice(1)}`;
+      expect(messages.filter((m) => m === expected)).toHaveLength(1);
       // The generic range-switch announcement must not speak over the remedy.
       expect(messages).not.toContain('Showing previous window while the new range loads');
     } finally {
@@ -1546,6 +1896,49 @@ describe('per-key masking covers every raw-id shape', () => {
     collectStrings(screen.toJSON(), visible);
     expect(visible.join('\n')).not.toContain(hash);
     expect(screen.queryByText(hash)).toBeNull();
+  });
+
+  it('masks a space-separated 64-hex label that differs from the key', async () => {
+    // The label is a separated hash while the id cell is a plain numeric id:
+    // neither the label===key test nor a bare 64-hex test recognises it, so
+    // both mask layers used to pass the full hash through untouched.
+    const hash = '0123456789abcdef'.repeat(4);
+    const separated = `${hash.slice(0, 32)} ${hash.slice(32)}`;
+    givenRowsByDimension(
+      {
+        api_key_id: [
+          { api_key_id: '482910', api_key_id_label: separated, total_usage: 3, request_count: 7 },
+        ],
+      },
+      [{ total_usage: 3, request_count: 7, tokens_prompt: 100, tokens_completion: 10 }]
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText(`Key ••••${hash.slice(-4)}`)).toBeTruthy());
+    const visible: string[] = [];
+    collectStrings(screen.toJSON(), visible);
+    expect(visible.join('\n')).not.toContain(separated);
+    expect(visible.join('\n')).not.toContain(hash);
+    expect(screen.queryByText(separated)).toBeNull();
+  });
+
+  it('masks a hyphen-grouped 64-hex label that differs from the key', async () => {
+    const hash = 'fedcba9876543210'.repeat(4);
+    const grouped = hash.match(/.{8}/g)!.join('-');
+    givenRowsByDimension(
+      {
+        api_key_id: [
+          { api_key_id: '482910', api_key_id_label: grouped, total_usage: 3, request_count: 7 },
+        ],
+      },
+      [{ total_usage: 3, request_count: 7, tokens_prompt: 100, tokens_completion: 10 }]
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText(`Key ••••${hash.slice(-4)}`)).toBeTruthy());
+    const visible: string[] = [];
+    collectStrings(screen.toJSON(), visible);
+    expect(visible.join('\n')).not.toContain(grouped);
+    expect(visible.join('\n')).not.toContain(hash);
+    expect(screen.queryByText(grouped)).toBeNull();
   });
 });
 
@@ -1848,8 +2241,13 @@ describe('a failed range switch keeps the previous window', () => {
       );
       await fireEvent.press(screen.getByText('7D'));
 
-      // The breakdowns settle on the new window (their scope tokens clear)…
-      await waitFor(() => expect(screen.getByLabelText('Cost share by model')).toBeTruthy());
+      // The breakdowns have settled on the new window, but the hero never
+      // landed there — so the breakdowns are held on the frozen previous
+      // window too (their scope tokens stay), never silently mixed onto
+      // one screen with the frozen chart.
+      await waitFor(() =>
+        expect(screen.getByLabelText('Cost share by model, Previous window')).toBeTruthy()
+      );
       // …while the chart still shows the frozen previous window, scoped as
       // such, instead of collapsing to the section error.
       await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
@@ -1863,6 +2261,196 @@ describe('a failed range switch keeps the previous window', () => {
     } finally {
       announceSpy.mockRestore();
     }
+  });
+});
+
+describe('a failed switch retains the breakdowns on the previous window too', () => {
+  it('keeps donut and provider rows under Previous window when every new read fails', async () => {
+    let failAll = false;
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (failAll) throw failure;
+        if (!body.dimensions) {
+          return {
+            data: {
+              data: [
+                projectRow(
+                  {
+                    date__day: body.timeRange!.start,
+                    total_usage: 5,
+                    request_count: 10,
+                    tokens_prompt: 100,
+                    tokens_completion: 0,
+                  },
+                  body
+                ),
+              ],
+              metadata: { query_time_ms: 1, row_count: 1, truncated: false },
+            },
+          };
+        }
+        const dimension = body.dimensions[0] ?? '';
+        const rows =
+          dimension === 'model'
+            ? [{ model: 'openai/gpt-5', total_usage: 5, request_count: 10 }]
+            : dimension === 'provider'
+              ? [{ provider: 'provider-zed', total_usage: 5, request_count: 10 }]
+              : [];
+        return {
+          data: {
+            data: rows.map((row) => projectRow(row, body)),
+            metadata: { query_time_ms: 1, row_count: rows.length, truncated: false },
+          },
+        };
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getAllByText('openai/gpt-5').length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getAllByText('provider-zed').length).toBeGreaterThan(0));
+
+    failAll = true;
+    await fireEvent.press(screen.getByText('7D'));
+
+    // Every section settles on the retained previous window: scoped as
+    // such, with its rows still in place — no per-section error wipe, and
+    // no screen-level total-failure state replacing the frozen screen.
+    await waitFor(() =>
+      expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0)
+    );
+    await waitFor(() => expect(screen.getAllByText('$5.00').length).toBeGreaterThan(0));
+    expect(screen.getAllByText('openai/gpt-5').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('provider-zed').length).toBeGreaterThan(0);
+    expect(screen.queryByText('OpenRouter returned a server error.')).toBeNull();
+    expect(screen.getByLabelText('Spend by provider, Previous window')).toBeTruthy();
+  });
+
+  it('keeps latency and the provider panel on the displayed window during a failed 90D switch', async () => {
+    let trendFails = false;
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (!body.dimensions) {
+          if (trendFails) throw failure;
+          return {
+            data: {
+              data: [
+                projectRow(
+                  {
+                    date__day: body.timeRange!.start,
+                    total_usage: 1,
+                    request_count: 10,
+                    avg_latency: 250,
+                    tokens_prompt: 100,
+                    tokens_completion: 0,
+                  },
+                  body
+                ),
+              ],
+              metadata: { query_time_ms: 1, row_count: 1, truncated: false },
+            },
+          };
+        }
+        const dimension = body.dimensions[0] ?? '';
+        const rows =
+          dimension === 'provider'
+            ? [{ provider: 'provider-zed', total_usage: 5, request_count: 10 }]
+            : [];
+        return {
+          data: {
+            data: rows.map((row) => projectRow(row, body)),
+            metadata: { query_time_ms: 1, row_count: rows.length, truncated: false },
+          },
+        };
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+    await fireEvent.press(await screen.findByText('Latency'));
+    await waitFor(() => expect(screen.getAllByText('250 ms').length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getAllByText('provider-zed').length).toBeGreaterThan(0));
+
+    // Switch to 90D with the trend read failing: the frozen 30D window is
+    // what is displayed, so latency stays available and the provider panel
+    // keeps its rows instead of flipping to 90-day unavailability.
+    trendFails = true;
+    await fireEvent.press(screen.getByText('90D'));
+    await waitFor(() =>
+      expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0)
+    );
+    expect(screen.queryByText('Not available over 90 days')).toBeNull();
+    expect(screen.getAllByText('250 ms').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('provider-zed').length).toBeGreaterThan(0);
+  });
+
+  it('re-freezes under a new credential epoch after discarding the old pair', async () => {
+    let trendValue = 5;
+    let trendFails = false;
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (!body.dimensions) {
+          if (trendFails) throw failure;
+          return {
+            data: {
+              data: [
+                projectRow(
+                  {
+                    date__day: body.timeRange!.start,
+                    total_usage: trendValue,
+                    request_count: 10,
+                    tokens_prompt: 100,
+                    tokens_completion: 0,
+                  },
+                  body
+                ),
+              ],
+              metadata: { query_time_ms: 1, row_count: 1, truncated: false },
+            },
+          };
+        }
+        return emptyResponse();
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+
+    // Frozen on the $5 window after a failed switch…
+    trendFails = true;
+    await fireEvent.press(screen.getByText('7D'));
+    await waitFor(() =>
+      expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0)
+    );
+
+    // …then a new credential epoch: the old pair must be discarded, the new
+    // window settles under the new epoch ($9)…
+    trendFails = false;
+    trendValue = 9;
+    await act(async () => {
+      useCredentialStore.setState({ epoch: useCredentialStore.getState().epoch + 1 });
+    });
+    await waitFor(() => expect(screen.getByText('$9.00')).toBeTruthy());
+
+    // …and a further failed switch retains THAT window — proof the pair
+    // re-froze under the new epoch rather than staying stuck discarded.
+    trendFails = true;
+    await fireEvent.press(screen.getByText('30D'));
+    await waitFor(() =>
+      expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0)
+    );
+    await waitFor(() => expect(screen.getByText('$9.00')).toBeTruthy());
+    expect(screen.queryByText('$5.00')).toBeNull();
   });
 });
 

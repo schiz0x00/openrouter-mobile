@@ -85,6 +85,8 @@ describe('modelPageUrl', () => {
     ['a percent escape', 'a%2Fb/c'],
     ['a fragment marker', 'a#b/c'],
     ['a query marker', 'a?b/c'],
+    ['a lone high surrogate', 'a/\uD800'],
+    ['a lone low surrogate', 'a/\uDC00'],
   ];
 
   it.each(INVALID)('returns null for %s instead of rewriting the path', (_label, value) => {

@@ -40,6 +40,7 @@ import {
   renderScreen,
   resetApi,
   routerMock,
+  setIsFocused,
   waitFor,
 } from '../../../testing/screen';
 
@@ -156,6 +157,11 @@ describe('a search that matched nothing', () => {
 
     await waitFor(() => expect(result.getByText('No models match “zzz”')).toBeTruthy());
     expect(result.queryByText('The catalog came back empty')).toBeNull();
+    // The suggested capability must be a token the index actually holds:
+    // the image modality indexes as "image", never "vision" (a name
+    // substring only), so advising "vision" sent readers to zero results.
+    expect(result.getByText(/capability like “image” or “tools”/)).toBeTruthy();
+    expect(result.queryByText(/capability like “vision”/)).toBeNull();
 
     // Clearing the search brings the catalog back rather than leaving the
     // empty state up: the fix the empty state offers has to work.
@@ -206,6 +212,21 @@ describe('catalog search', () => {
     await fireEvent.press(result.getByLabelText('Clear search'));
     await userEvent.type(await result.findByTestId('models-search'), 'image');
     await waitFor(() => expect(result.getByText(/No models match “image”/)).toBeTruthy());
+  });
+
+  it('survives a non-string name from a seed while sorting and searching', async () => {
+    // `usableCatalogModels` validates only the id, so a numeric name
+    // reaches both `modelDisplayName` (sort/render) and `searchHaystack`
+    // (first search keystroke) — neither may call `.trim` on it.
+    givenApi({
+      fetchModels: [{ ...MODEL, name: 42 as never }, VISION_PRO],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('openai/gpt-4o')).toBeTruthy());
+
+    await userEvent.type(await result.findByTestId('models-search'), 'gpt');
+    await waitFor(() => expect(result.getByText('openai/gpt-4o')).toBeTruthy());
+    expect(result.queryByText('Vision Pro')).toBeNull();
   });
 
   it('matches multi-word queries against the id, not only as one substring', async () => {
@@ -416,7 +437,62 @@ describe('rows', () => {
     expect(result.getByLabelText(/free per token/)).toBeTruthy();
   });
 
-  it('names the missing side of a half-published price instead of a dash pair', async () => {
+  it('qualifies a zero-base row with a priced override as free at base rate', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          ...TEXT_ONLY,
+          id: 'acme/overridden:free',
+          canonical_slug: 'acme/overridden:free',
+          name: 'Overridden',
+          // Mirrors the detail screen's zero-base + priced-override fixture:
+          // matching requests reprice above $0, so an unqualified "Free"
+          // would overclaim.
+          pricing: {
+            prompt: 0,
+            completion: 0,
+            overrides: [{ prompt: 0.00000012, completion: 0.00000048, min_prompt_tokens: 272000 }],
+          },
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('Overridden')).toBeTruthy());
+
+    expect(result.getByText('Free')).toBeTruthy();
+    expect(result.getByText('at base rate')).toBeTruthy();
+    expect(result.queryByText('per token')).toBeNull();
+    expect(result.getByLabelText(/free at base rate/)).toBeTruthy();
+  });
+
+  it('does not qualify Free for condition-only or negative-sentinel overrides', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          ...TEXT_ONLY,
+          id: 'acme/condition-only:free',
+          canonical_slug: 'acme/condition-only:free',
+          name: 'Condition Only',
+          // `min_prompt_tokens` alone names when, not what; `prompt: -1` is
+          // the not-priced sentinel. Neither carries a price.
+          pricing: {
+            prompt: 0,
+            completion: 0,
+            overrides: [{ prompt: -1, completion: null, min_prompt_tokens: 272000 }],
+          },
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('Condition Only')).toBeTruthy());
+
+    expect(result.getByText('Free')).toBeTruthy();
+    expect(result.queryByText('at base rate')).toBeNull();
+    expect(result.queryByText('per token')).toBeNull();
+    expect(result.getByLabelText(/free$/)).toBeTruthy();
+  });
+
+  it('shows the known figure and a muted dash for the missing side of a half-published price', async () => {
     givenApi({
       fetchModels: [
         {
@@ -429,15 +505,15 @@ describe('rows', () => {
     await waitFor(() => expect(result.getByText('Text One')).toBeTruthy());
 
     // The known side's published figure is the callout line; the missing
-    // side is the caption — no "Incomplete price" heading hiding the one
-    // number the route did publish.
+    // side is the muted one-line caption — no "Incomplete price" heading
+    // hiding the one number the route did publish, and no wrapped
+    // "output not priced" caption spiking the row taller than its
+    // neighbours. The spelled-out sentence lives in the spoken label.
     expect(result.getByText('In $2.5')).toBeTruthy();
-    expect(result.getByText('output not priced')).toBeTruthy();
+    expect(result.getByText('Out —')).toBeTruthy();
+    expect(result.queryByText('output not priced')).toBeNull();
     expect(result.queryByText('Incomplete price')).toBeNull();
-    // The detail screen's wording is the list's too (#25): never a
-    // dash-priced pair like "In —" for the missing side.
-    expect(result.queryByText('In —')).toBeNull();
-    expect(result.queryByText('Out —')).toBeNull();
+    expect(result.getByLabelText(/output not priced/)).toBeTruthy();
   });
 
   it('names a missing input side the same way, when only output is priced', async () => {
@@ -453,9 +529,10 @@ describe('rows', () => {
     await waitFor(() => expect(result.getByText('Text One')).toBeTruthy());
 
     expect(result.getByText('Out $2')).toBeTruthy();
-    expect(result.getByText('input not priced')).toBeTruthy();
+    expect(result.getByText('In —')).toBeTruthy();
+    expect(result.queryByText('input not priced')).toBeNull();
     expect(result.queryByText('Incomplete price')).toBeNull();
-    expect(result.queryByText('In —')).toBeNull();
+    expect(result.getByLabelText(/input not priced/)).toBeTruthy();
   });
 
   it('drops rows whose id cannot be navigated to, and falls back to the id for blank names', async () => {
@@ -869,6 +946,42 @@ describe('catalog row usability (#16 list half)', () => {
     expect(modelDisplayName(row({ id: 'a/one', name: null }))).toBe('a/one');
     expect(modelDisplayName(row({ id: 'a/one' }))).toBe('a/one');
   });
+
+  it('treats a non-string name as absent instead of throwing on `.trim`', () => {
+    // A numeric/object name from a seed or another writer: optional
+    // chaining does not guard a missing method on a non-string receiver.
+    expect(modelDisplayName(row({ id: 'a/one', name: 42 }))).toBe('a/one');
+    expect(modelDisplayName(row({ id: 'a/one', name: { text: 'One' } }))).toBe('a/one');
+  });
+
+  it('rejects ids with unpaired surrogates, which throw URIError when encoded', () => {
+    // A lone surrogate passes every character-class check but makes
+    // `encodeURIComponent` throw — the tap handler and the detail page
+    // URL both build one. A well-formed pair (an astral character) is a
+    // legitimate id character and stays accepted.
+    expect(isCatalogModelId('a/\uD800')).toBe(false);
+    expect(isCatalogModelId('a/\uDC00x')).toBe(false);
+    expect(isCatalogModelId('a/\uD800x')).toBe(false);
+    expect(isCatalogModelId('a/x\uDC00')).toBe(false);
+    expect(isCatalogModelId('a/😀')).toBe(true);
+    const kept = usableCatalogModels([row({ id: 'a/\uD800' }), row({ id: 'a/two' })]);
+    expect(kept.map((x: { id: string }) => x.id)).toEqual(['a/two']);
+  });
+
+  it('dedupes duplicate valid ids first-wins instead of key-colliding', () => {
+    // Live server drift or a schema-valid restored payload can repeat an
+    // id: duplicates would collide as FlatList keys, inflate the count
+    // and overwrite the first twin's search haystack. First wins, which
+    // is also the twin `useModel`'s `find()` would seed the detail with.
+    const kept = usableCatalogModels([
+      row({ id: 'a/one', name: 'First' }),
+      row({ id: 'a/one', name: 'Second' }),
+      row({ id: 'a/two', name: 'Other' }),
+      row({ id: 'a/one', name: 'Third' }),
+    ]);
+    expect(kept.map((x: { id: string }) => x.id)).toEqual(['a/one', 'a/two']);
+    expect(kept[0]?.name).toBe('First');
+  });
 });
 
 describe('catalog row navigation and the double-tap lock', () => {
@@ -936,9 +1049,12 @@ describe('offline first load', () => {
       expect(result.getByText('Offline — the catalog has not loaded')).toBeTruthy();
       expect(result.queryByText('Loading the public catalog')).toBeNull();
       expect(result.queryByLabelText('Loading the public catalog')).toBeNull();
-      // Paused, not fetching: the retry reads busy/disabled, not a live no-op.
+      // Paused, not fetching: the retry is disabled *without* a spinner —
+      // `paused`, not `busy`, so AT is not told indefinitely that work is
+      // running when the read is in fact parked until connectivity returns.
       const retry = result.getByLabelText('Try again');
-      expect(retry.props.accessibilityState).toMatchObject({ disabled: true, busy: true });
+      expect(retry.props.accessibilityState).toMatchObject({ disabled: true });
+      expect(retry.props.accessibilityState.busy).not.toBe(true);
     } finally {
       onlineManager.setOnline(true);
     }
@@ -1255,14 +1371,86 @@ describe('local state does not outlive a wipe', () => {
     await fireEvent.press(result.getByLabelText('Free only'));
     await waitFor(() => expect(result.getByText('No free models match “gpt”')).toBeTruthy());
 
-    await act(async () => {
-      await clearAllLocalData();
-    });
+    // The reset restores the full name-sorted catalog — a reorder like
+    // every other one on this screen — so it must land at the top rather
+    // than strand the reader at their old offset in the new order.
+    const prototype = FlatList.prototype as unknown as {
+      scrollToOffset: (params: { offset: number; animated?: boolean }) => void;
+    };
+    const scrollSpy = jest.spyOn(prototype, 'scrollToOffset').mockImplementation(() => undefined);
+    try {
+      await act(async () => {
+        await clearAllLocalData();
+      });
+      expect(scrollSpy).toHaveBeenCalledWith({ offset: 0, animated: false });
+    } finally {
+      scrollSpy.mockRestore();
+    }
 
     expect(result.getByTestId('models-search').props.value).toBe('');
     expect(result.getByLabelText('Free only').props.accessibilityState).toMatchObject({
       checked: false,
     });
     await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+  });
+});
+
+describe('a blurred Models tab', () => {
+  it('does not pay for the default name sort while hidden', async () => {
+    // `NativeTabs` mounts this screen at launch: sorting ~458 rows for a
+    // tab nobody is looking at spends the startup burst on invisible work.
+    // Load focused first (a blurred mount defers the read itself via
+    // `useTabWarm`), confirm the name sort, then blur: the list falls
+    // back to raw catalog (API) order instead of re-deriving a sort.
+    givenApi({ fetchModels: [VISION_PRO, MODEL, TEXT_ONLY] });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/3 models in the catalog/)).toBeTruthy());
+    const rowNames = () =>
+      result.getAllByText(/^(Vision Pro|GPT-4o|Text One)$/).map((node) => node.props.children);
+    await waitFor(() => expect(rowNames()).toEqual(['GPT-4o', 'Text One', 'Vision Pro']));
+
+    setIsFocused(false);
+    try {
+      onlineManager.setOnline(false);
+      await act(async () => {});
+      await waitFor(() => expect(rowNames()).toEqual(['Vision Pro', 'GPT-4o', 'Text One']));
+    } finally {
+      setIsFocused(true);
+      onlineManager.setOnline(true);
+    }
+  });
+});
+
+describe('returning from the detail screen', () => {
+  it('restores accessibility focus to the row that was opened', async () => {
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+
+    await fireEvent.press(result.getByLabelText(/GPT-4o, openai/));
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+
+    const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
+    try {
+      // Blur (the pushed detail covers the tab), then regain focus. The
+      // harness has no focus subscription, so each flip is paired with the
+      // online toggle re-render the screen already observes.
+      setIsFocused(false);
+      onlineManager.setOnline(false);
+      await act(async () => {});
+      spy.mockClear();
+
+      setIsFocused(true);
+      onlineManager.setOnline(true);
+      await act(async () => {});
+
+      if (Platform.OS === 'ios') {
+        expect(spy).toHaveBeenCalled();
+      }
+    } finally {
+      spy.mockRestore();
+      setIsFocused(true);
+      onlineManager.setOnline(true);
+    }
   });
 });

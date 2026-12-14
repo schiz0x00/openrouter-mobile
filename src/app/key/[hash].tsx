@@ -49,13 +49,15 @@ import { openExternalOrSay } from '../../lib/external';
 import { useQueryClient } from '@tanstack/react-query';
 import { router, Stack, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Platform, View, type TextStyle } from 'react-native';
+import { View, type TextStyle } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
 import { FreshnessNote } from '../../components/FreshnessNote';
 import { ManagementGate } from '../../components/ManagementGate';
 import {
   CAP_MODE_OPTIONS,
+  NAME_HINT,
+  NAME_PLACEHOLDER,
   capMeterCaption,
   decimalSeed,
   displayName,
@@ -150,7 +152,12 @@ function isConnectedKey(key: ApiKey, profile: CredentialProfile | null): boolean
 }
 
 function keyTypeLabel(key: ApiKey): string {
-  return key.is_management_key === true ? 'Management key' : 'Inference key';
+  // Tri-state like `onOff` below: the schema admits this flag as
+  // `softBool.nullish()`, so an absent/unreported value must not be read as
+  // "Inference key" — that is a type the server never reported.
+  if (key.is_management_key === true) return 'Management key';
+  if (key.is_management_key === false) return 'Inference key';
+  return 'Not reported';
 }
 
 /**
@@ -191,13 +198,10 @@ interface NavigationLike {
 }
 
 /**
- * Web-only permanently mounted polite live region (connect.tsx precedent):
- * RNW's `announceForAccessibility` is an empty stub, so web announcements
- * ride this sr-only node's text changes instead. Null on native, where
- * `announce()` speaks — one mechanism per platform, never both. Mounted in
- * EVERY return branch of the screen below: an announcement fired in a branch
- * whose region is not yet mounted (the deleted-key announcement lands just
- * before `router.back()` unmounts) would set a message no node carries.
+ * Visually-hidden but assistive-tech-visible style for the sr-only heading
+ * naming this key in the status strip below (the native Stack title is not
+ * a heading-rotor stop). Announcements do not use a local live region any
+ * more: they ride the shared `announce()` singleton (see `say` below).
  */
 const liveRegionSrOnly: TextStyle = {
   position: 'absolute',
@@ -208,15 +212,6 @@ const liveRegionSrOnly: TextStyle = {
   opacity: 0,
   overflow: 'hidden',
 };
-
-function KeyDetailLiveRegion({ message }: { message: string }) {
-  if (Platform.OS !== 'web') return null;
-  return (
-    <Text accessibilityLiveRegion="polite" style={liveRegionSrOnly} testID="key-detail-live-region">
-      {message}
-    </Text>
-  );
-}
 
 /* --------------------------------------------------------------- screen -- */
 
@@ -257,6 +252,101 @@ function KeyDetailSkeleton() {
   );
 }
 
+/**
+ * The settled checking+error gate (checking, no profile, probe error
+ * retained), owning the volatile credential subscriptions: the `error`
+ * object identity (minted fresh per failed probe) and the `isRevalidating`
+ * flip on every foreground verify. The screen root reads only the boolean
+ * form (`error !== null`, plus status/profile), so a settled detail commits
+ * zero times per foreground probe; when the gate fires, only this child
+ * re-renders (Keys tab `CheckingErrorScreen` precedent). The probe-retry
+ * latch lives here with the branch it serves: the store's `isRevalidating`
+ * covers probes against an *already connected* credential, so a first-check
+ * retry needs its own busy state for up to its full probe.
+ */
+function KeyDetailCheckingError() {
+  const credentialError = useCredentialStore((s) => s.error);
+  const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
+  const verifyCredential = useCredentialStore((s) => s.verify);
+  const retryInFlightRef = useRef(false);
+  const [retrying, setRetrying] = useState(false);
+  const retryCredential = useCallback(async () => {
+    if (retryInFlightRef.current) return;
+    retryInFlightRef.current = true;
+    setRetrying(true);
+    try {
+      await verifyCredential();
+    } finally {
+      retryInFlightRef.current = false;
+      setRetrying(false);
+    }
+  }, [verifyCredential]);
+  const busy = retrying || credentialVerifying;
+
+  // The parent gate read the boolean form; if the error cleared between that
+  // render and this one, fall back to the pending skeleton rather than an
+  // errorless ErrorState.
+  if (!credentialError) {
+    return (
+      <Screen testID="key-detail-screen">
+        <KeyDetailSkeleton />
+      </Screen>
+    );
+  }
+  return (
+    <Screen
+      testID="key-detail-screen"
+      onRefresh={() => void retryCredential()}
+      refreshing={busy}
+      refreshTitle={undefined}
+    >
+      <ErrorState error={credentialError} onRetry={() => void retryCredential()} busy={busy} />
+    </Screen>
+  );
+}
+
+/**
+ * The no-record-yet pending branch, owning the `useIsOnline` subscription:
+ * online flips re-render only this branch, never the settled screen root.
+ * Online is consulted here (and only here) because its sole consumer is
+ * branch selection — the paused-offline first load below versus the bare
+ * skeleton — so the two pending shapes live in one child that decides.
+ */
+function KeyDetailPendingBranch({
+  paused,
+  onRefresh,
+  refreshing,
+  retryBusy,
+}: {
+  paused: boolean;
+  onRefresh: () => void;
+  refreshing: boolean;
+  retryBusy: boolean;
+}) {
+  const online = useIsOnline();
+  if (paused || !online) {
+    return (
+      <Screen
+        testID="key-detail-screen"
+        onRefresh={onRefresh}
+        refreshing={refreshing}
+        refreshTitle={undefined}
+      >
+        <ErrorState
+          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+          onRetry={onRefresh}
+          busy={retryBusy}
+        />
+      </Screen>
+    );
+  }
+  return (
+    <Screen testID="key-detail-screen">
+      <KeyDetailSkeleton />
+    </Screen>
+  );
+}
+
 export default function KeyDetailScreen() {
   const theme = useTheme();
   const tier = useCredentialTier();
@@ -265,9 +355,11 @@ export default function KeyDetailScreen() {
   const disconnect = useCredentialStore((s) => s.disconnect);
   const credentialPending = useCredentialPending();
   const credentialStatus = useCredentialStore((s) => s.status);
-  const credentialError = useCredentialStore((s) => s.error);
-  const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
-  const verifyCredential = useCredentialStore((s) => s.verify);
+  // Boolean form only: the error *object* is minted fresh per failed probe
+  // and `isRevalidating` flips per foreground verify — subscribing either at
+  // this root re-rendered the settled screen twice per foreground. The
+  // checking+error branch (`KeyDetailCheckingError`) owns those subscriptions.
+  const credentialHasError = useCredentialStore((s) => s.error !== null);
   const isFocused = useIsFocused();
   const isFocusedRef = React.useRef(isFocused);
   const mountedRef = React.useRef(true);
@@ -285,68 +377,22 @@ export default function KeyDetailScreen() {
   );
   const navigation = useNavigation() as unknown as NavigationLike | null | undefined;
 
-  // Web speech (connect.tsx precedent): RNW's announceForAccessibility is an
-  // empty stub, so every announcement here also sets the permanently mounted
-  // sr-only live region (`KeyDetailLiveRegion`, present in every return
-  // branch below). Native renders no region, so `say` must not write state
-  // there: the write alone re-rendered the whole screen for an invisible
-  // node, while `announce` speaks immediately on its own. On web, re-sending
-  // the identical string leaves the DOM unchanged and browsers fire no
-  // second announcement, so a repeat clears the region first and re-sets the
-  // message next frame to force a mutation.
-  const [liveMessage, setLiveMessage] = useState('');
-  const liveMessageRef = useRef('');
-  const sayRepeatTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (sayRepeatTimerRef.current) clearTimeout(sayRepeatTimerRef.current);
-    },
-    []
-  );
+  // Announcements ride the shared `announce()` singleton alone (keys.tsx
+  // precedent): native speaks via `AccessibilityInfo`, web via the singleton
+  // aria-live region — identical repeats re-announce there via its
+  // alternated suffix. A screen-local live region would double-speak every
+  // message on web and waste a root re-render on native for a node that
+  // renders null there.
   const say = useCallback((msg: string) => {
-    if (Platform.OS !== 'web') {
-      announce(msg);
-      return;
-    }
     announce(msg);
-    if (sayRepeatTimerRef.current) {
-      clearTimeout(sayRepeatTimerRef.current);
-      sayRepeatTimerRef.current = null;
-    }
-    if (msg === liveMessageRef.current) {
-      liveMessageRef.current = '';
-      setLiveMessage('');
-      sayRepeatTimerRef.current = setTimeout(() => {
-        sayRepeatTimerRef.current = null;
-        liveMessageRef.current = msg;
-        setLiveMessage(msg);
-      }, 50);
-      return;
-    }
-    liveMessageRef.current = msg;
-    setLiveMessage(msg);
   }, []);
-
-  // Busy state for an explicit retry from the checking-error gate below
-  // (usage.tsx precedent). The store's `isRevalidating` only covers a probe
-  // against an *already connected* credential; a first check never sets it,
-  // so keying the retry button off it alone left the button enabled with no
-  // progress while the probe ran — and the next tap claimed a fresh
-  // supersession token over the one in flight.
-  const credentialRetryInFlightRef = useRef(false);
-  const [credentialRetrying, setCredentialRetrying] = useState(false);
-  const retryCredential = useCallback(async () => {
-    if (credentialRetryInFlightRef.current) return;
-    credentialRetryInFlightRef.current = true;
-    setCredentialRetrying(true);
-    try {
-      await verifyCredential();
-    } finally {
-      credentialRetryInFlightRef.current = false;
-      if (mountedRef.current) setCredentialRetrying(false);
-    }
-  }, [verifyCredential]);
-  const credentialBusy = credentialRetrying || credentialVerifying;
+  // When a warning last spoke, stamped at the warning sites (selecting
+  // "No limit", disabling the connected key) immediately before they call
+  // `say`. The clean→dirty announcement below yields to a warning from the
+  // same interaction: two announcements in one commit would clobber each
+  // other — on web the second overwrites the singleton region's text, on
+  // native the second replaces the first in the queue.
+  const lastSayAtRef = useRef(0);
 
   // Timestamp guard for the bare "Back to keys" pops: a double-tap (or a
   // press that lands while the pop animation is still running) must not pop
@@ -364,9 +410,11 @@ export default function KeyDetailScreen() {
 
   // Sheet `returnFocus` invokers: the Delete button that opens the delete
   // sheet, and the Save button focus should land on when the discard sheet
-  // closes back into the form ("Keep editing"). Held on wrapper Views —
-  // `Button` takes no ref — which is all `Sheet` needs: it resolves the node
-  // with `findNodeHandle` and speaks the label where focus cannot move.
+  // closes back into the form ("Keep editing"). `Button` forwardRefs its
+  // host Pressable, so the refs go on the Buttons directly (keys.tsx
+  // precedent): a ref on a wrapper View resolved to a plain non-accessible
+  // node, and `Sheet`'s restore was a no-op on iOS (setAccessibilityFocus on
+  // a non-accessible View) and on web (focus() on a non-focusable div).
   const deleteInvokerRef = useRef<View>(null);
   const discardInvokerRef = useRef<View>(null);
 
@@ -409,11 +457,11 @@ export default function KeyDetailScreen() {
    * therefore visible here immediately, from the cache the mutation already
    * invalidated, instead of after a second round trip.
    */
-  const detail = useApiKey(
-    hash,
-    tier,
-    canManage && listed === null && !query.isPending && hashIsPlausible
-  );
+  // The exact predicate handed to `useApiKey` below, named once: the render
+  // branches also read it (the idle-enabled skeleton guard), and the two
+  // copies must never drift apart.
+  const detailEnabled = canManage && listed === null && !query.isPending && hashIsPlausible;
+  const detail = useApiKey(hash, tier, detailEnabled);
   const detailNotFoundEarly = detail.error?.kind === 'not_found';
   // The list has *settled* when it holds data OR has errored. The early-404
   // ghost guard must use this same test the render branches use: keying it
@@ -431,7 +479,9 @@ export default function KeyDetailScreen() {
     setListObserverEnabled(true);
   }
   const queryClient = useQueryClient();
-  const online = useIsOnline();
+  // No root `useIsOnline`: online is only consulted by the no-record pending
+  // branch (`KeyDetailPendingBranch` owns that subscription), so an online
+  // flip never re-renders the settled detail.
 
   /* ---------------------------------------------------------- edit form -- */
 
@@ -450,6 +500,9 @@ export default function KeyDetailScreen() {
   const [resetTouched, setResetTouched] = useState(false);
   const [disabledTouched, setDisabledTouched] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [savedMessage, setSavedMessage] = useState(
+    'Saved. OpenRouter applied the change to this key.'
+  );
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
@@ -482,10 +535,17 @@ export default function KeyDetailScreen() {
       tasks.push(detail.refetch());
     } else {
       tasks.push(query.refetch());
-      tasks.push(detail.refetch());
+      // `refetch()` ignores `enabled:false`, so the per-hash task is gated
+      // here on the same plausibility/management predicate as the hook:
+      // an implausible route hash (dots, slashes, controls, multi-MB
+      // params) must never reach a Management-credential request on
+      // retry/pull-to-refresh either — a list-matched record renders
+      // without the per-hash call. (Defense in depth for the hook's own
+      // `queryFn` belongs in `hooks/queries.ts`; see spillover.)
+      if (hashIsPlausible && canManage) tasks.push(detail.refetch());
     }
     void settleOrPaused(queryClient, tasks).finally(() => setManualRefreshing(false));
-  }, [manualRefreshing, listed, query, detail, queryClient]);
+  }, [manualRefreshing, listed, query, detail, queryClient, hashIsPlausible, canManage]);
 
   // Busy for the error branches' retry buttons: the latch, any live fetch,
   // or a fetch paused offline (which `settleOrPaused` resolves instantly,
@@ -553,6 +613,26 @@ export default function KeyDetailScreen() {
       nextLimit !== baselineLimit ||
       nextReset !== baselineReset ||
       keyDisabled !== (apiKey.disabled ?? false));
+
+  // Announce the clean→dirty edge once (WCAG 4.1.3): the "Unsaved changes"
+  // header text is otherwise purely visual, and a screen-reader user gets
+  // only each control's own value echo. Edge only — never per keystroke —
+  // and not while a save is in flight (the controls are disabled then, so
+  // no new edge can form; a failed save stays dirty with the previous
+  // value already recorded). The first seed is clean by construction, so
+  // mount never announces.
+  const prevDirtyRef = useRef(false);
+  useEffect(() => {
+    if (
+      dirty &&
+      !prevDirtyRef.current &&
+      !updateKey.isPending &&
+      Date.now() - lastSayAtRef.current > 500
+    ) {
+      say('Unsaved changes');
+    }
+    prevDirtyRef.current = dirty;
+  }, [dirty, updateKey.isPending, say]);
 
   // Reset the form when the key under us changes, and follow server changes
   // in the fields the user has not touched — but never over edits in flight.
@@ -669,7 +749,11 @@ export default function KeyDetailScreen() {
       limit_reset?: 'daily' | 'weekly' | 'monthly' | null;
       disabled?: boolean;
     } = {};
-    if (nameTouched && name.trim() !== (apiKey.name ?? '').trim()) input.name = name.trim();
+    // Sliced again here (the field's `maxLength` is the first gate) so the
+    // cap holds even on a platform that ignores the prop — matching the
+    // Keys tab's `KEY_NAME_MAX_LENGTH` (256) and the read-side cap.
+    if (nameTouched && name.trim() !== (apiKey.name ?? '').trim())
+      input.name = name.trim().slice(0, 256);
     // Per-field diffs against the just-read record (not a full-body rewrite):
     // a rename must never restate the cap, because restating `limit_reset`
     // through the selector would collapse a server cadence the picker cannot
@@ -682,6 +766,16 @@ export default function KeyDetailScreen() {
       input.limit_reset = RESET_TO_API[nextReset];
     }
     if (disabledTouched && keyDisabled !== (apiKey.disabled ?? false)) input.disabled = keyDisabled;
+    // Disabling the very key this app is connected with strands the stored
+    // credential: every later verification 401s, and the disabled secret
+    // cannot re-enable itself from inside the app. That save must not
+    // announce a plain "Saved" — it says what just happened to the app's
+    // own access and where recovery lives (openrouter.ai / another
+    // management client), mirroring the warning above Save.
+    const disablingConnected = input.disabled === true && isConnectedKey(apiKey, profile);
+    const successMessage = disablingConnected
+      ? 'Saved. This key is disabled, so this app can no longer load Management screens with it. Re-enable it from openrouter.ai or another management key.'
+      : 'Saved. OpenRouter applied the change to this key.';
     updateKey.mutate(
       {
         hash: effectiveHash,
@@ -691,7 +785,8 @@ export default function KeyDetailScreen() {
         onSuccess: (updated) => {
           if (updated) syncForm(updated as ApiKey);
           void haptics.success();
-          say('Saved. OpenRouter applied the change to this key.');
+          say(successMessage);
+          setSavedMessage(successMessage);
           setSavedAt(Date.now());
           if (savedTimer.current) clearTimeout(savedTimer.current);
           savedTimer.current = setTimeout(() => setSavedAt(null), 2600);
@@ -715,6 +810,7 @@ export default function KeyDetailScreen() {
     hashIsPlausible,
     syncForm,
     say,
+    profile,
   ]);
 
   /* ------------------------------------------------------------ delete -- */
@@ -843,28 +939,15 @@ export default function KeyDetailScreen() {
   // below: the user gets a retry (and pull-to-refresh) instead of a
   // skeleton, instead of falling through to the Management gate forever —
   // no retry, no pull-to-refresh, indefinitely offline at first launch.
-  // Mirror the Keys tab's gate on the raw triple instead.
-  if (credentialStatus === 'checking' && profile === null && credentialError) {
-    return (
-      <Screen
-        testID="key-detail-screen"
-        onRefresh={() => void retryCredential()}
-        refreshing={credentialBusy}
-        refreshTitle={undefined}
-      >
-        <KeyDetailLiveRegion message={liveMessage} />
-        <ErrorState
-          error={credentialError}
-          onRetry={() => void retryCredential()}
-          busy={credentialBusy}
-        />
-      </Screen>
-    );
+  // Mirror the Keys tab's gate on the raw triple instead: the root reads
+  // only the boolean error form, and `KeyDetailCheckingError` owns the
+  // error-object and isRevalidating subscriptions (plus the retry latch).
+  if (credentialStatus === 'checking' && profile === null && credentialHasError) {
+    return <KeyDetailCheckingError />;
   }
   if (credentialPending) {
     return (
       <Screen testID="key-detail-screen">
-        <KeyDetailLiveRegion message={liveMessage} />
         <KeyDetailSkeleton />
       </Screen>
     );
@@ -872,7 +955,6 @@ export default function KeyDetailScreen() {
   if (credentialStatus === 'invalid' || credentialStatus === 'disconnected') {
     return (
       <Screen testID="key-detail-screen">
-        <KeyDetailLiveRegion message={liveMessage} />
         <EmptyState
           title={
             credentialStatus === 'invalid'
@@ -892,7 +974,6 @@ export default function KeyDetailScreen() {
   if (!canManage) {
     return (
       <Screen testID="key-detail-screen">
-        <KeyDetailLiveRegion message={liveMessage} />
         <ManagementGate capability="keys.manage" />
       </Screen>
     );
@@ -915,43 +996,34 @@ export default function KeyDetailScreen() {
   const detailNotFound = detail.error?.kind === 'not_found';
   const detailFailed = detail.isError && !detailNotFound;
   const listLoading = query.isPending && query.fetchStatus !== 'idle';
-  const detailLoading = detail.isPending && detail.fetchStatus !== 'idle';
+  // Idle-excluded for a genuinely disabled query (so the implausible-hash
+  // branch below still wins), but INCLUDED when the query is enabled this
+  // commit: React Query's optimistic result reports `fetchStatus:'idle'`
+  // in the very commit the list settles and flips `detailEnabled` on — the
+  // fetch only starts in the post-commit effect. Without this the screen
+  // fell through past the skeleton to the "no hash" EmptyState for one
+  // commit on every beyond-page cold open (the residual hole in the
+  // premature-error-flash guard).
+  const detailLoading = detail.isPending && (detail.fetchStatus !== 'idle' || detailEnabled);
 
-  if (
-    !apiKey &&
-    (listLoading || detailLoading) &&
-    (query.fetchStatus === 'paused' || detail.fetchStatus === 'paused' || !online)
-  ) {
+  // No record yet and a read still in flight: `KeyDetailPendingBranch` owns
+  // the `useIsOnline` subscription and picks between the paused-offline
+  // ErrorState and the bare skeleton, so this root never subscribes to
+  // online flips a settled detail would otherwise re-render for.
+  if (!apiKey && (listLoading || detailLoading)) {
     return (
-      <Screen
-        testID="key-detail-screen"
+      <KeyDetailPendingBranch
+        paused={query.fetchStatus === 'paused' || detail.fetchStatus === 'paused'}
         onRefresh={handleRefresh}
         refreshing={manualRefreshing || query.isFetching || detail.isFetching}
-        refreshTitle={undefined}
-      >
-        <KeyDetailLiveRegion message={liveMessage} />
-        <ErrorState
-          error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-          onRetry={handleRefresh}
-          busy={refreshBusy}
-        />
-      </Screen>
-    );
-  }
-
-  if (!apiKey && (detailLoading || listLoading)) {
-    return (
-      <Screen testID="key-detail-screen">
-        <KeyDetailLiveRegion message={liveMessage} />
-        <KeyDetailSkeleton />
-      </Screen>
+        retryBusy={refreshBusy}
+      />
     );
   }
 
   if (!apiKey && detailNotFound && listSettled) {
     return (
       <Screen testID="key-detail-screen">
-        <KeyDetailLiveRegion message={liveMessage} />
         <EmptyState
           title="Key not found"
           body="OpenRouter answered that this key is not on the account. It was deleted, possibly from another device — or it belongs to a different OpenRouter account than the one this app is connected to."
@@ -969,7 +1041,6 @@ export default function KeyDetailScreen() {
         refreshing={manualRefreshing || query.isFetching || detail.isFetching}
         refreshTitle={undefined}
       >
-        <KeyDetailLiveRegion message={liveMessage} />
         <ErrorState error={detail.error as ApiError} onRetry={handleRefresh} busy={refreshBusy} />
       </Screen>
     );
@@ -983,7 +1054,6 @@ export default function KeyDetailScreen() {
         refreshing={manualRefreshing || query.isFetching || detail.isFetching}
         refreshTitle={undefined}
       >
-        <KeyDetailLiveRegion message={liveMessage} />
         <ErrorState error={query.error as ApiError} onRetry={handleRefresh} busy={refreshBusy} />
       </Screen>
     );
@@ -997,7 +1067,6 @@ export default function KeyDetailScreen() {
   if (!apiKey && hash && !hashIsPlausible && listSettled) {
     return (
       <Screen testID="key-detail-screen">
-        <KeyDetailLiveRegion message={liveMessage} />
         <EmptyState
           title="Key not found"
           body="This link does not carry a recognisable key identifier, so nothing was looked up. Open the key from the Keys tab."
@@ -1010,7 +1079,6 @@ export default function KeyDetailScreen() {
   if (!apiKey) {
     return (
       <Screen testID="key-detail-screen">
-        <KeyDetailLiveRegion message={liveMessage} />
         <EmptyState
           title="Key not found"
           body="This screen has no hash to look up, so there is nothing to show. Open the key from the Keys tab."
@@ -1041,6 +1109,42 @@ export default function KeyDetailScreen() {
   // expiry is past or inside 30 days — a permanent-looking key must not read
   // identical to one about to die.
   const expiry = expiryState(apiKey.expires_at);
+
+  // The remaining figure beside the meter, clamped exactly like the meter
+  // itself: derived from the summary's already-clamped `windowedSpend`
+  // (`limit − windowedSpend` ∈ [0, limit]) rather than formatting the
+  // server's raw `limit_remaining`, which can read negative in overshoot
+  // ("-$5.00 remaining" beside a full meter) or past the cap ("$999.00
+  // remaining" under "$0.00 of $50.00") — two adjacent lines that cannot
+  // both be true. Only meaningful when the server reported a remaining
+  // figure; the no-figure fallback (percent / unreported) is unchanged.
+  const clampedRemaining =
+    !uncapped && apiKey.limit_remaining !== null && apiKey.limit_remaining !== undefined
+      ? apiKey.limit !== null && apiKey.limit !== undefined && keySummary.windowedSpend !== null
+        ? apiKey.limit - keySummary.windowedSpend
+        : null
+      : null;
+
+  // The one conditional serving claim for an uncapped key, shared by the
+  // top notice, the inline warning under the selector and its announcement:
+  // a disabled/expired key serves nothing, and an expiring-soon key stops
+  // at expiry, so "until the balance runs out" is only promised when it is
+  // the endpoint that will actually arrive first.
+  const uncappedServingClaim =
+    isDisabledKey || expiry === 'expired'
+      ? 'If this key is enabled and unexpired, OpenRouter will keep serving requests for it until the account balance runs out.'
+      : expiry === 'soon'
+        ? 'OpenRouter will keep serving requests for it until it expires or the account balance runs out.'
+        : 'OpenRouter will keep serving requests for it until the account balance runs out.';
+  const uncappedInlineText =
+    isDisabledKey || expiry === 'expired' || expiry === 'soon'
+      ? uncappedServingClaim
+      : 'This key can spend the entire balance';
+
+  // This edit disables the connected key (the diff `handleSave` will send):
+  // the sign-out consequence gets its own warning above Save, because the
+  // connected notice at the top warns only about deleting.
+  const disablingConnected = connected && keyDisabled && keyDisabled !== (apiKey.disabled ?? false);
 
   // BYOK windows, shown only for a key that actually spends through BYOK —
   // a wall of $0.00 BYOK rows on every other key reconciles nothing.
@@ -1078,11 +1182,18 @@ export default function KeyDetailScreen() {
           : undefined
       }
     >
-      <KeyDetailLiveRegion message={liveMessage} />
       <Stack.Screen options={{ title: displayName(apiKey) }} />
 
       {/* ------------------------------------------------------ status strip */}
       <View style={{ gap: theme.spacing.sm }}>
+        {/* The key's name as a heading: the native Stack title is not a
+            heading-rotor stop, so without this a VoiceOver/keyboard user
+            lands on chips and a redacted label with no element naming the
+            key (keys tab precedent: `ScreenTitle` in every branch). Visually
+            hidden — the Stack title already shows the name on screen. */}
+        <Text accessibilityRole="header" style={liveRegionSrOnly}>
+          {displayName(apiKey)}
+        </Text>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: theme.spacing.sm }}>
           {/* Disabled and expiry are independent facts: a disabled key that
               has also expired carries both chips, and neither state ever
@@ -1104,9 +1215,16 @@ export default function KeyDetailScreen() {
           {apiKey.is_management_key === true ? <Chip label="Management" tone="management" /> : null}
         </View>
 
-        <Text variant="caption" tone="tertiary" tabular numberOfLines={1}>
-          {apiKey.label ?? 'No label returned'}
-        </Text>
+        {/* The label caption is suppressed when it merely repeats the nav
+            title: for a label-only key `displayName` falls back to the
+            label, and stating it again directly under the chips read as a
+            duplicate. It stays when a real name was chosen (title and
+            label then differ) and when no label was returned at all. */}
+        {apiKey.label == null || displayName(apiKey) !== apiKey.label ? (
+          <Text variant="caption" tone="tertiary" tabular numberOfLines={1}>
+            {apiKey.label ?? 'No label returned'}
+          </Text>
+        ) : null}
 
         <View style={{ gap: theme.spacing.xs }}>
           <ProgressMeter
@@ -1122,8 +1240,8 @@ export default function KeyDetailScreen() {
               ? apiKey.usage === null || apiKey.usage === undefined
                 ? 'Spend unreported'
                 : `${formatMoney(apiKey.usage)} spent`
-              : apiKey.limit_remaining !== null && apiKey.limit_remaining !== undefined
-                ? `${formatMoney(apiKey.limit_remaining)} remaining`
+              : clampedRemaining !== null
+                ? `${formatMoney(clampedRemaining)} remaining`
                 : used === null
                   ? 'Spend unreported'
                   : `${formatPercent(used)} of the cap used`}
@@ -1161,17 +1279,17 @@ export default function KeyDetailScreen() {
           // The serving claim is conditional: a disabled or expired key
           // serves nothing (its chip says so), and the warning must not
           // assert the opposite of the state beside it.
-          body={
-            isDisabledKey || expiry === 'expired'
-              ? 'If this key is enabled and unexpired, OpenRouter will keep serving requests for it until the account balance runs out. An uncapped key has the largest blast radius on the account — set a cap and a reset period below if this key is not otherwise bounded.'
-              : 'OpenRouter will keep serving requests for it until the account balance runs out. An uncapped key has the largest blast radius on the account — set a cap and a reset period below if this key is not otherwise bounded.'
-          }
+          body={`${uncappedServingClaim} An uncapped key has the largest blast radius on the account — set a cap and a reset period below if this key is not otherwise bounded.`}
         />
       ) : isDisabledKey ? (
         <Notice
           tone="warning"
           title="This key is disabled"
-          body="Every request made with it is rejected before it reaches a provider. Re-enabling it restores access immediately, with no other change. OpenRouter records this state as “disabled” on the key."
+          body={
+            expiry === 'expired'
+              ? 'Every request made with it is rejected before it reaches a provider. Re-enabling it alone will not restore access, because this key has expired and expiry cannot be changed here. OpenRouter records this state as “disabled” on the key.'
+              : 'Every request made with it is rejected before it reaches a provider. Re-enabling it restores access immediately, with no other change. OpenRouter records this state as “disabled” on the key.'
+          }
         />
       ) : null}
 
@@ -1204,12 +1322,14 @@ export default function KeyDetailScreen() {
         <TextField
           label="Name"
           autoCapitalize="words"
+          maxLength={256}
           value={name}
           onChangeText={(text) => {
             setName(text);
             setNameTouched(true);
           }}
-          placeholder="Name"
+          placeholder={NAME_PLACEHOLDER}
+          hint={NAME_HINT}
           error={nameTouched || dirty ? nameError : null}
           disabled={updateKey.isPending}
         />
@@ -1224,7 +1344,10 @@ export default function KeyDetailScreen() {
             onChange={(next) => {
               setCapMode(next);
               setCapTouched(true);
-              if (next === 'uncapped') say('Warning: This key can spend the entire balance');
+              if (next === 'uncapped') {
+                lastSayAtRef.current = Date.now();
+                say(`Warning: ${uncappedInlineText}`);
+              }
             }}
             accessibilityLabel="Spend cap"
             disabled={updateKey.isPending}
@@ -1241,11 +1364,11 @@ export default function KeyDetailScreen() {
             <View
               style={{ flexDirection: 'row', alignItems: 'center', gap: theme.spacing.sm }}
               accessible
-              accessibilityLabel="Warning: This key can spend the entire balance"
+              accessibilityLabel={`Warning: ${uncappedInlineText}`}
             >
               <Icon name="warning" size={16} color={theme.colors.warning} />
               <Text variant="caption" tone="secondary" style={{ flexShrink: 1 }}>
-                This key can spend the entire balance
+                {uncappedInlineText}
               </Text>
             </View>
           ) : null}
@@ -1277,11 +1400,14 @@ export default function KeyDetailScreen() {
             // the generic never-caption ("does not refill automatically")
             // would then assert a policy the server never set. While the
             // picker still reads Never over a reported cadence, the hint
-            // carries the cadence verbatim instead (touched or not).
-            hint={`OpenRouter rejects requests once the cap is reached. ${
+            // carries the cadence verbatim instead (touched or not). The
+            // hint never also repeats `resetCaption(reset)`: that sentence
+            // is the caption under the reset picker directly below, and
+            // stating it twice within ~120dp (create-sheet parity) is noise.
+            hint={`OpenRouter rejects requests once the cap is reached.${
               reportedReset && reset === 'never'
-                ? `OpenRouter reports this cap as resetting ${reportedReset}.`
-                : resetCaption(reset)
+                ? ` OpenRouter reports this cap as resetting ${reportedReset}.`
+                : ''
             }`}
             footer={
               // Always rendered at caption height (empty when unparseable):
@@ -1322,10 +1448,12 @@ export default function KeyDetailScreen() {
               </Text>
             )}
             {reportedReset && resetTouched && reset === 'never' ? (
-              // The server reports a cadence the picker cannot express. Say so
-              // rather than letting the selector's "Never" stand in for it.
+              // The server reports a cadence the picker cannot express, and
+              // the hint above already states it verbatim — this warning
+              // carries only the consequence, so the clause is not repeated
+              // twice on one screen.
               <Text variant="caption" tone="warning">
-                {`OpenRouter reports this cap as resetting ${reportedReset}. The options above cannot express that, so saving will set it to no reset period.`}
+                The options above cannot express that, so saving will set it to no reset period.
               </Text>
             ) : null}
           </View>
@@ -1334,11 +1462,21 @@ export default function KeyDetailScreen() {
         <View style={{ borderRadius: theme.radius.md, overflow: 'hidden' }}>
           <ToggleRow
             label="Disabled"
-            detail="Rejects every request made with this key, without deleting it. Reversible."
+            detail={
+              connected
+                ? 'This is the key this app is connected with. Disabling it signs the app out, and this app cannot re-enable it — re-enabling requires openrouter.ai or another management key.'
+                : 'Rejects every request made with this key, without deleting it. Reversible.'
+            }
             value={keyDisabled}
             onToggle={(v) => {
               setKeyDisabled(v);
               setDisabledTouched(true);
+              if (v && connected) {
+                lastSayAtRef.current = Date.now();
+                say(
+                  'Warning: Disabling this key signs the app out. This app cannot re-enable it — re-enabling requires openrouter.ai or another management key.'
+                );
+              }
             }}
             tone="danger"
             inset
@@ -1348,24 +1486,36 @@ export default function KeyDetailScreen() {
 
         {saveError ? <ErrorState error={saveError} compact /> : null}
 
-        <View ref={discardInvokerRef}>
-          <Button
-            label="Save changes"
-            block
-            onPress={handleSave}
-            disabled={!canSave}
-            loading={updateKey.isPending}
-            accessibilityHint={
-              !dirty
-                ? 'No changes to save'
-                : nameError
-                  ? 'Enter a name to save'
-                  : capError
-                    ? 'Fix the cap amount to save'
-                    : 'Applies the name, spend cap, reset period and disabled state to this key'
-            }
+        {/* Disabling the connected key signs the app out and cannot be
+            undone from inside the app — the consequence sits directly above
+            the action that commits it, at the same prominence as the
+            uncapped warning. The connected notice at the top warns only
+            about deleting, so without this the adjacent toggle reads safe. */}
+        {disablingConnected ? (
+          <Notice
+            tone="danger"
+            title="Disabling this key signs the app out"
+            body="Every Management screen stops loading, and this app cannot re-enable the key with the disabled secret. After saving, re-enable it from openrouter.ai or with another management key."
           />
-        </View>
+        ) : null}
+
+        <Button
+          ref={discardInvokerRef}
+          label="Save changes"
+          block
+          onPress={handleSave}
+          disabled={!canSave}
+          loading={updateKey.isPending}
+          accessibilityHint={
+            !dirty
+              ? 'No changes to save'
+              : nameError
+                ? 'Enter a name to save'
+                : capError
+                  ? 'Fix the cap amount to save'
+                  : 'Applies your changes to this key'
+          }
+        />
 
         {/* Always rendered at caption height (empty and AT-hidden while
             unset) so the confirmation appearing after a save does not push
@@ -1379,7 +1529,7 @@ export default function KeyDetailScreen() {
           importantForAccessibility={savedAt ? undefined : 'no-hide-descendants'}
           style={{ minHeight: theme.type.caption.lineHeight }}
         >
-          {savedAt ? 'Saved. OpenRouter applied the change to this key.' : ''}
+          {savedAt ? savedMessage : ''}
         </Text>
       </Section>
 
@@ -1477,21 +1627,20 @@ export default function KeyDetailScreen() {
         {/* One surface at a time: while the sheet is open it covers this, so
             the same failure is rendered inside the sheet instead. */}
         {deleteError && !confirmingDelete ? <ErrorState error={deleteError} compact /> : null}
-        <View ref={deleteInvokerRef}>
-          <Button
-            label={`Delete ${displayName(apiKey)}`}
-            variant="destructive"
-            block
-            leading={<Icon name="delete" size={16} />}
-            onPress={() => {
-              // A failure from the last attempt is not evidence about this one.
-              deleteKey.reset();
-              setDeleteAcknowledged(false);
-              setConfirmingDelete(true);
-            }}
-            accessibilityHint="Opens a confirmation before permanently deleting this key"
-          />
-        </View>
+        <Button
+          ref={deleteInvokerRef}
+          label={`Delete ${displayName(apiKey)}`}
+          variant="destructive"
+          block
+          leading={<Icon name="delete" size={16} />}
+          onPress={() => {
+            // A failure from the last attempt is not evidence about this one.
+            deleteKey.reset();
+            setDeleteAcknowledged(false);
+            setConfirmingDelete(true);
+          }}
+          accessibilityHint="Opens a confirmation before permanently deleting this key"
+        />
         <Button
           label="Manage keys on openrouter.ai"
           variant="secondary"
@@ -1515,13 +1664,13 @@ export default function KeyDetailScreen() {
         title={`Delete ${displayName(apiKey)}?`}
         subtitle="This cannot be undone"
       >
-        <Notice
-          tone="danger"
-          title="Every client using this key will start failing"
-          body="The key is invalid the moment OpenRouter accepts the deletion. Any app, script, CI job or server still holding it gets 401 Unauthorized on its next request and must be given a new key."
-        />
         {connected ? (
           <>
+            {/* One danger slab, spent on the gating fact. The clients-fail
+                consequence is demoted to a plain secondary caption beside
+                the usage sentence below: two identical danger Notices back
+                to back flattened the hierarchy and pushed the confirm
+                toward the fold on small phones. */}
             <Notice
               tone="danger"
               title="This is the key this app is connected with"
@@ -1538,8 +1687,19 @@ export default function KeyDetailScreen() {
                 inset
               />
             </View>
+            <Text variant="caption" tone="secondary">
+              Every client using this key will start failing. The key is invalid the moment
+              OpenRouter accepts the deletion. Any app, script, CI job or server still holding it
+              gets 401 Unauthorized on its next request and must be given a new key.
+            </Text>
           </>
-        ) : null}
+        ) : (
+          <Notice
+            tone="danger"
+            title="Every client using this key will start failing"
+            body="The key is invalid the moment OpenRouter accepts the deletion. Any app, script, CI job or server still holding it gets 401 Unauthorized on its next request and must be given a new key."
+          />
+        )}
         <Text variant="caption" tone="secondary">
           {deleteUsageCopy}
         </Text>

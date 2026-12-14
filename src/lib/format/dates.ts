@@ -23,11 +23,17 @@ export interface TimeRange {
 }
 
 export const RANGE_OPTIONS: readonly { key: RangeKey; label: string; shortLabel: string }[] = [
-  { key: '24h', label: 'Last 24 hours', shortLabel: '24H' },
+  // 24h is queried through the hour-floored bucket both callers pass as
+  // `now`, so the window ends at the top of the current hour: the
+  // in-progress hour is never queried. "Last 24 hours" claimed that hour's
+  // spend while excluding it from every total — the label names the 24
+  // completed hours actually fetched, like 7d/30d below.
+  { key: '24h', label: 'Previous 24 completed hours', shortLabel: '24H' },
   // 7d/30d fetch the previous *completed* UTC days (end floored to today's
   // UTC midnight in `buildTimeRange`), so the label must not claim today is
-  // included. 90d's queried span varies 90–96 days with the weekday anchor,
-  // so `buildTimeRange` overrides its label with the actual span.
+  // included. 90d's queried span varies 90–97 days with the weekday anchor
+  // (and the time of day), so `buildTimeRange` overrides its label with the
+  // actual span.
   { key: '7d', label: 'Previous 7 completed days', shortLabel: '7D' },
   { key: '30d', label: 'Previous 30 completed days', shortLabel: '30D' },
   { key: '90d', label: 'Last 90 days', shortLabel: '90D' },
@@ -418,9 +424,10 @@ function parseCalendarDate(value: string): Date | null {
  * neighbouring real instant instead of failing — so instant paths that fall
  * back to `Date.parse` must refuse it up front, reusing the anchored
  * `parseCalendarDate` check (which also rejects trailing garbage) rather
- * than re-deriving calendar validity.
+ * than re-deriving calendar validity. Exported for the other `Date.parse`
+ * eligibility path (`summarizeKeyHeadroom` in `lib/analytics/summary`).
  */
-function hasImpossibleCalendarPrefix(value: string): boolean {
+export function hasImpossibleCalendarPrefix(value: string): boolean {
   const t = value.trim();
   return /^\d{4}-\d{1,2}-\d{1,2}/.test(t) && parseCalendarDate(t) === null;
 }
@@ -443,6 +450,25 @@ export function formatBucketReadout(date: Date, granularity: TimeRange['granular
 }
 
 /**
+ * The current local year, cached until local Jan 1 of next year.
+ *
+ * `formatTimestamp` runs per detail row, so asking `new Date()` for the year
+ * on every call allocated a fresh `Date` just to compare against — the cache
+ * removes that without changing any output: the cached year is only ever
+ * served while local time is still inside it, and the expiry is the first
+ * instant of the following year, after which the year is recomputed.
+ */
+let currentYearCache: { year: number; expiresAt: number } | undefined;
+
+function currentLocalYear(): number {
+  const now = Date.now();
+  if (currentYearCache && now < currentYearCache.expiresAt) return currentYearCache.year;
+  const year = new Date(now).getFullYear();
+  currentYearCache = { year, expiresAt: new Date(year + 1, 0, 1).getTime() };
+  return year;
+}
+
+/**
  * Full, unambiguous label for a detail row. The year is included whenever the
  * instant falls outside the current year — without it, a key expiring next
  * March is indistinguishable from one expiring this March.
@@ -452,9 +478,16 @@ export function formatTimestamp(
   options?: { timeZoneName?: boolean }
 ): string {
   if (value === null || value === undefined) return '—';
+  // Strings only: a bare `new Date(value)` leniently rolls an impossible
+  // calendar prefix (`2026-02-31T…`) over to a neighbouring real instant and
+  // parses trailing garbage (`2026-09-28junk`) to an unrelated one — engine-
+  // dependent dates presented as fact in detail rows. Refuse them like every
+  // sibling formatter (`expiryState`, `nextLimitReset`, `formatCalendarDay`)
+  // already does; `number`/`Date` inputs are instants already and unaffected.
+  if (typeof value === 'string' && hasImpossibleCalendarPrefix(value)) return '—';
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return '—';
-  const sameYear = date.getFullYear() === new Date().getFullYear();
+  const sameYear = date.getFullYear() === currentLocalYear();
   // `timeZoneName` appends the short UTC offset (`GMT-4`). Default off: most
   // detail rows name an unambiguous instant and the offset is noise there.
   // The hourly readout/peak paths turn it on, because a repeated fall-back

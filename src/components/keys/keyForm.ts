@@ -76,10 +76,18 @@ export function asResetChoice(value: LimitReset): ResetChoice {
 }
 
 /**
+ * The one Name-field copy, rendered identically on the Keys tab's create
+ * sheet and the key detail screen's edit form so the two cannot drift into
+ * two different explanations of the same field. Both screens carried these
+ * as inline literals; this is now their one home.
+ */
+export const NAME_PLACEHOLDER = 'What this key is for';
+export const NAME_HINT = 'A short description of what this key is used for';
+
+/**
  * The one caption under the reset-period picker, rendered identically on the
  * Keys tab's create sheet and the key detail screen's edit form so the two
- * can never drift into two different explanations of the same control. The
- * detail screen also uses it as the refill clause of its cap-amount hint.
+ * can never drift into two different explanations of the same control.
  * `never` states the consequence (no automatic refill); every cadence the
  * picker offers states what the choice means (how often the cap refills).
  */

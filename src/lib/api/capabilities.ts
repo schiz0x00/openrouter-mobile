@@ -33,6 +33,7 @@ export const MANAGEMENT_KEYS_DOCS_URL =
 // /credits 308-redirects; the settings path is the stable one.
 export const CREDITS_URL = 'https://openrouter.ai/settings/credits';
 export const KEYS_URL = 'https://openrouter.ai/settings/keys';
+export const INTEGRATIONS_URL = 'https://openrouter.ai/settings/integrations';
 export const LOGS_URL = 'https://openrouter.ai/logs';
 /** Verified against the live site (docs link `openrouter.ai/workspaces`). */
 export const WORKSPACES_URL = 'https://openrouter.ai/workspaces';
@@ -46,8 +47,34 @@ export const WORKSPACES_URL = 'https://openrouter.ai/workspaces';
  * the same invalid corpus (`__tests__/capabilities.test.ts` here,
  * `__tests__/openrouterModelId.test.ts` there).
  */
+/**
+ * Whether a string is well-formed UTF-16 (no unpaired surrogates), mirroring
+ * `isWellFormedString` in `app/(tabs)/models.tsx`: a lone surrogate passes
+ * every character-class check below, then throws `URIError: URI malformed`
+ * the first time anything percent-encodes it (`encodeURIComponent` here, the
+ * router/link builders elsewhere), so it must be refused up front rather
+ * than only caught at encode time. `String.prototype.isWellFormed` (ES2024)
+ * where the engine has it, surrogate-pair scan as the older-Hermes fallback.
+ */
+function isWellFormedString(value: string): boolean {
+  const candidate = value as string & { isWellFormed?: () => boolean };
+  if (typeof candidate.isWellFormed === 'function') return candidate.isWellFormed();
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isSafeModelId(modelId: string): boolean {
   if (!modelId || modelId.length > 256) return false;
+  if (!isWellFormedString(modelId)) return false;
   if (/[\s\u0000-\u001F\u007F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\\%#?]/.test(modelId))
     return false;
   return modelId
@@ -68,8 +95,15 @@ function isSafeModelId(modelId: string): boolean {
  */
 export function modelPageUrl(modelId: string): string | null {
   if (!isSafeModelId(modelId)) return null;
-  const segments = modelId.split('/').map((part) => encodeURIComponent(part));
-  return `https://openrouter.ai/${segments.join('/')}`;
+  try {
+    const segments = modelId.split('/').map((part) => encodeURIComponent(part));
+    return `https://openrouter.ai/${segments.join('/')}`;
+  } catch {
+    // Defence in depth behind the well-formedness check above: an engine
+    // whose `encodeURIComponent` still rejects some ill-formed segment must
+    // degrade to a disabled link, never throw on render.
+    return null;
+  }
 }
 /** §7.2's Settings deep links: privacy posture and notification preferences. */
 export const PRIVACY_SETTINGS_URL = 'https://openrouter.ai/settings/privacy';

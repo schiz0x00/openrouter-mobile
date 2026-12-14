@@ -120,6 +120,33 @@ describe('summarizeKeyHeadroom: aggregate remaining across capped keys', () => {
     ).toBe(35);
   });
 
+  it('does not judge a key expired on an impossible or garbage-trailed expires_at', () => {
+    // `Date.parse` leniently rolls `2026-02-31T...` over to 3 Mar (before
+    // the 1 Jun as-of) and misreads trailing garbage to an unrelated
+    // instant: either would wrongly drop the key's headroom. An impossible
+    // calendar prefix is unparseable for eligibility purposes, so the key
+    // counts — exactly like an absent expiry — while a real past expiry
+    // still excludes it.
+    expect(
+      summarizeKeyHeadroom(
+        [{ limit: 50, limit_remaining: 40, expires_at: '2026-02-31T00:00:00.000Z' }],
+        asOf
+      )
+    ).toBe(40);
+    expect(
+      summarizeKeyHeadroom(
+        [{ limit: 50, limit_remaining: 40, expires_at: '2026-09-28junk' }],
+        Date.parse('2026-06-15T00:00:00Z')
+      )
+    ).toBe(40);
+    expect(
+      summarizeKeyHeadroom(
+        [{ limit: 50, limit_remaining: 40, expires_at: '2026-05-01T00:00:00Z' }],
+        asOf
+      )
+    ).toBeNull();
+  });
+
   it('returns null unless every eligible capped key reported a remaining figure', () => {
     expect(summarizeKeyHeadroom([{ limit: 50, limit_remaining: null }], asOf)).toBeNull();
     expect(summarizeKeyHeadroom([{ limit: 50 }], asOf)).toBeNull();
@@ -468,6 +495,176 @@ describe('summarizeActivity zero-spend ranking (item 6)', () => {
   });
 });
 
+describe('summarizeActivity per-group token gating (parity with buildRanked)', () => {
+  it('exposes tokens: 0 with hasTokens: false for a half-reported group', () => {
+    // A prompt-only group's summed half must not present as its token
+    // total (the activity twin of `buildRanked`'s per-item gate), while a
+    // group reporting both halves keeps its sum. Providers gate the same.
+    const s = summarizeActivity([
+      {
+        date: '2026-01-01',
+        model: 'a/model',
+        provider_name: 'P1',
+        usage: 10,
+        requests: 3,
+        prompt_tokens: 1000,
+      },
+      {
+        date: '2026-01-01',
+        model: 'b/model',
+        provider_name: 'P2',
+        usage: 9,
+        requests: 3,
+        prompt_tokens: 100,
+        completion_tokens: 50,
+      },
+      {
+        date: '2026-01-01',
+        model: 'c/model',
+        provider_name: 'P3',
+        usage: 8,
+        requests: 3,
+        completion_tokens: 700,
+      },
+    ] as never[]);
+    const a = s.topModels.find((m) => m.key === 'a/model');
+    const b = s.topModels.find((m) => m.key === 'b/model');
+    const c = s.topModels.find((m) => m.key === 'c/model');
+    expect(a?.tokens).toBe(0);
+    expect(a?.hasTokens).toBe(false);
+    expect(b?.tokens).toBe(150);
+    expect(b?.hasTokens).toBe(true);
+    expect(c?.tokens).toBe(0);
+    expect(c?.hasTokens).toBe(false);
+    const p1 = s.topProviders.find((p) => p.key === 'P1');
+    expect(p1?.tokens).toBe(0);
+    expect(p1?.hasTokens).toBe(false);
+    expect(s.topProviders.find((p) => p.key === 'P2')?.tokens).toBe(150);
+    expect(s.topProviders.find((p) => p.key === 'P2')?.hasTokens).toBe(true);
+  });
+
+  it('counts a group reported across rows: one row prompt, a sibling completion', () => {
+    // Presence is any-row per side (mirroring `buildRanked`): the two
+    // halves arriving on different rows of one group still make a total.
+    const s = summarizeActivity([
+      {
+        date: '2026-01-01',
+        model: 'a/model',
+        provider_name: 'P1',
+        usage: 1,
+        requests: 1,
+        prompt_tokens: 100,
+      },
+      {
+        date: '2026-01-02',
+        model: 'a/model',
+        provider_name: 'P1',
+        usage: 1,
+        requests: 1,
+        completion_tokens: 50,
+      },
+    ] as never[]);
+    expect(s.topModels[0]?.tokens).toBe(150);
+    expect(s.topModels[0]?.hasTokens).toBe(true);
+  });
+
+  it('ranks a $0 tie by reportable tokens, not a hidden half-measurement', () => {
+    // The prompt-only group's raw 10000 would win a raw-token sort while
+    // exposing 0; the both-reported group (20 tokens) ranks first instead.
+    const s = summarizeActivity([
+      {
+        date: '2026-01-01',
+        model: 'x/model',
+        provider_name: 'P1',
+        usage: 0,
+        byok_usage_inference: 0,
+        requests: 99,
+        prompt_tokens: 10000,
+      },
+      {
+        date: '2026-01-01',
+        model: 'y/model',
+        provider_name: 'P1',
+        usage: 0,
+        byok_usage_inference: 0,
+        requests: 1,
+        prompt_tokens: 10,
+        completion_tokens: 10,
+      },
+    ] as never[]);
+    expect(s.topModels.map((m) => m.key)).toEqual(['y/model', 'x/model']);
+  });
+
+  it('gates the folded Other tail like collapseRanked: every folded group must be complete', () => {
+    const foldRows = (tail: readonly Record<string, unknown>[]) => [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        date: '2026-01-01',
+        model: `m/${i}`,
+        provider_name: 'P1',
+        usage: 100 - i,
+        requests: 1,
+        prompt_tokens: 10,
+        completion_tokens: 10,
+      })),
+      ...tail,
+    ];
+    // Both tail groups complete: the fold sums to a real total.
+    const complete = summarizeActivity(
+      foldRows([
+        {
+          date: '2026-01-01',
+          model: 'm/8',
+          provider_name: 'P1',
+          usage: 2,
+          requests: 1,
+          prompt_tokens: 10,
+          completion_tokens: 5,
+        },
+        {
+          date: '2026-01-01',
+          model: 'm/9',
+          provider_name: 'P1',
+          usage: 1,
+          requests: 1,
+          prompt_tokens: 20,
+          completion_tokens: 5,
+        },
+      ]) as never[]
+    );
+    const completeOther = complete.topModels.find((m) => m.key === '__other__');
+    expect(completeOther?.tokens).toBe(40);
+    expect(completeOther?.hasTokens).toBe(true);
+
+    // One prompt-only tail group poisons the fold: 0 + hasTokens false,
+    // never the complete sibling's partial sum dressed as the tail total.
+    const half = summarizeActivity(
+      foldRows([
+        {
+          date: '2026-01-01',
+          model: 'm/8',
+          provider_name: 'P1',
+          usage: 2,
+          requests: 1,
+          prompt_tokens: 10,
+          completion_tokens: 5,
+        },
+        {
+          date: '2026-01-01',
+          model: 'm/9',
+          provider_name: 'P1',
+          usage: 1,
+          requests: 1,
+          prompt_tokens: 999,
+        },
+      ]) as never[]
+    );
+    const halfOther = half.topModels.find((m) => m.key === '__other__');
+    expect(halfOther?.tokens).toBe(0);
+    expect(halfOther?.hasTokens).toBe(false);
+    expect(halfOther?.value).toBe(3);
+  });
+});
+
 describe('summarizeActivity active days and distinct counts', () => {
   it('counts only days with at least one request as active', () => {
     const summary = summarizeActivity([
@@ -598,6 +795,25 @@ describe('unreported spend/tokens are unavailable, not measured zeros', () => {
     expect(s.tokensPerRequest).toBeNull();
   });
 
+  it('exposes completionReported separately from the both-sides hasTokens', () => {
+    // Prompt-only rows: no row ever reported a completion column, so a
+    // zero completion sum is missing data (`completionReported` false),
+    // not a measured "no output tokens".
+    const promptOnly = summarizeRows([{ request_count: 5, tokens_prompt: 10 }]);
+    expect(promptOnly.completionReported).toBe(false);
+    expect(promptOnly.hasTokens).toBe(false);
+    expect(summarizeRows([]).completionReported).toBe(false);
+
+    // A reported completion zero counts as reported (the measured-zero
+    // case a screen captions "No output tokens"), under either column name.
+    expect(summarizeRows([{ tokens_completion: 0 }]).completionReported).toBe(true);
+    expect(summarizeRows([{ completion_tokens: 0 }]).completionReported).toBe(true);
+
+    const both = summarizeRows([{ request_count: 5, tokens_prompt: 10, tokens_completion: 5 }]);
+    expect(both.completionReported).toBe(true);
+    expect(both.hasTokens).toBe(true);
+  });
+
   it('reports tokens once BOTH sides were reported, still without spend', () => {
     const s = summarizeRows([{ request_count: 5, tokens_prompt: 10, tokens_completion: 5 }]);
     expect(s.hasTokens).toBe(true);
@@ -616,6 +832,74 @@ describe('unreported spend/tokens are unavailable, not measured zeros', () => {
     expect(s.spendFree).toBe(true);
     expect(s.spendIsZero).toBe(true);
     expect(s.tokensPerRequest).toBe(5);
+  });
+
+  it('does not call a +5/−5 refund offset free activity (rows)', () => {
+    // The Rows twin of the activity pin above: spend and a refund net to
+    // exactly 0, but real money moved. `spendIsZero` keeps its net-zero
+    // meaning; only the per-row `spendFree` gate refuses "all free" — a
+    // net-zero total must not suppress the spend chart over billed rows.
+    const s = summarizeRows([
+      { total_usage: 5, request_count: 3 },
+      { total_usage: -5, request_count: 2 },
+    ]);
+    expect(s.totalCost).toBe(0);
+    expect(s.spendIsZero).toBe(true);
+    expect(s.spendFree).toBe(false);
+    expect(s.hasActivity).toBe(true);
+  });
+
+  it('does not call mixed reported-zero/unreported rows free (rows)', () => {
+    // One measured-zero row beside one row that reported no spend column:
+    // `hasSpend` (any-row) and the net total both read "free" under the old
+    // gate, but not every request was *measured* free.
+    const s = summarizeRows([{ total_usage: 0, request_count: 5 }, { request_count: 5 }]);
+    expect(s.totalCost).toBe(0);
+    expect(s.hasSpend).toBe(true);
+    expect(s.spendIsZero).toBe(true);
+    expect(s.spendFree).toBe(false);
+  });
+
+  it('gates rows spendFree on BYOK only when a BYOK column was reported', () => {
+    // BYOK column present and spent: $0 credit beside BYOK spend is not
+    // free activity, mirroring the activity rollup's BYOK limb.
+    const byokSpent = summarizeRows([{ total_usage: 0, byok_usage: 25, request_count: 10 }]);
+    expect(byokSpent.totalCost).toBe(0);
+    expect(byokSpent.spendFree).toBe(false);
+    expect(byokSpent.spendIsZero).toBe(true);
+
+    // BYOK column present and measured zero: still free.
+    const byokZero = summarizeRows([{ total_usage: 0, byok_usage: 0, request_count: 10 }]);
+    expect(byokZero.spendFree).toBe(true);
+
+    // BYOK reported on one row but absent on its sibling: not *every* row
+    // measured BYOK-zero, so the claim fails rather than assuming the
+    // silent row spent nothing.
+    const byokPartial = summarizeRows([
+      { total_usage: 0, byok_usage: 0, request_count: 5 },
+      { total_usage: 0, request_count: 5 },
+    ]);
+    expect(byokPartial.spendFree).toBe(false);
+  });
+
+  it('does not call a consistent BYOK-funded window free (total_usage includes BYOK)', () => {
+    // Verified semantics: analytics `total_usage` = sum(usage) +
+    // sum(byok_usage_inference), so a BYOK-funded window reports the BYOK
+    // amount AS its total. The $25 here is BYOK inference estimate — the
+    // window is neither free nor measured-zero credit spend, and a +5/−5
+    // offset beside reported-zero BYOK columns is still not free either.
+    const byokFunded = summarizeRows([{ total_usage: 25, byok_usage: 25, request_count: 10 }]);
+    expect(byokFunded.totalCost).toBe(25);
+    expect(byokFunded.spendFree).toBe(false);
+    expect(byokFunded.spendIsZero).toBe(false);
+
+    const offset = summarizeRows([
+      { total_usage: 5, byok_usage: 0, request_count: 3 },
+      { total_usage: -5, byok_usage: 0, request_count: 2 },
+    ]);
+    expect(offset.totalCost).toBe(0);
+    expect(offset.spendIsZero).toBe(true);
+    expect(offset.spendFree).toBe(false);
   });
 
   it('mirrors the presence rule in the activity rollup', () => {
@@ -690,6 +974,91 @@ describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel',
     expect(s.topModels).toHaveLength(1);
     expect(s.topModels[0]?.key).toBe('openai/gpt-5');
     expect(s.topModels[0]?.value).toBe(3);
+  });
+
+  it('strips the extended invisible set rows.ts strips (U+034F, U+2065, fillers, U+FE00-U+FE0E)', () => {
+    // Parity with `rows.ts`'s extended prose/identifier sets: a decorated
+    // activity label carrying only one of these must group (and label)
+    // exactly as its clean spelling, for both the prose label and the
+    // identifier key — previously these survived `CONTROL_RE` and split
+    // one model into visually identical duplicate groups.
+    const extended = [
+      0x034f, 0x2065, 0xfff9, 0xfffa, 0xfffb, 0x17b4, 0x17b5, 0x115f, 0x1160, 0x3164, 0xffa0,
+      0xfe00, 0xfe0e,
+    ];
+    for (const cp of extended) {
+      const ch = String.fromCodePoint(cp);
+      const s = summarizeActivity([
+        {
+          date: '2026-09-27',
+          model: `openai/${ch}gpt-5`,
+          provider_name: `P${ch}1`,
+          usage: 2,
+          requests: 1,
+        },
+        {
+          date: '2026-09-27',
+          model: 'openai/gpt-5',
+          provider_name: 'P1',
+          usage: 1,
+          requests: 1,
+        },
+      ] as never[]);
+      expect(s.distinctModels).toBe(1);
+      expect(s.distinctProviders).toBe(1);
+      expect(s.topModels[0]?.key).toBe('openai/gpt-5');
+      expect(s.topModels[0]?.label).toBe('openai/gpt-5');
+      expect(s.topProviders[0]?.key).toBe('P1');
+      expect(s.topProviders[0]?.label).toBe('P1');
+    }
+  });
+
+  it('groups identifier invisibles (ZWJ/ZWNJ/variation selectors) to the clean slug', () => {
+    // The identifier class `cleanLabel` (prose) deliberately keeps: ZWJ,
+    // ZWNJ and U+FE0F are legitimate in prose, but a model id
+    // is a route key. Carrying one must not split one model into visually
+    // identical duplicate groups, inflate the distinct count, or route a
+    // percent-encoded invisible to a 404 — the *key* is identifier-clean
+    // while the label stays prose-cleaned.
+    const s = summarizeActivity([
+      {
+        date: '2026-09-27',
+        model: 'openai/️gpt-5',
+        provider_name: 'Prov‍ider',
+        usage: 2,
+        requests: 1,
+      },
+      {
+        date: '2026-09-27',
+        model: 'openai/‍gpt-‌5',
+        provider_name: 'Provider',
+        usage: 1,
+        requests: 1,
+      },
+      {
+        date: '2026-09-27',
+        model: 'openai/gpt-5',
+        provider_name: 'Provider',
+        usage: 3,
+        requests: 1,
+      },
+    ] as never[]);
+    expect(s.distinctModels).toBe(1);
+    expect(s.distinctProviders).toBe(1);
+    expect(s.topModels).toHaveLength(1);
+    expect(s.topModels[0]?.key).toBe('openai/gpt-5');
+    expect(s.topModels[0]?.value).toBe(6);
+    // The label is split from the key: prose cleaning keeps the first
+    // row's legit joiner/variation selector, display-only.
+    expect(s.topModels[0]?.label).toBe('openai/️gpt-5');
+    expect(s.topProviders).toHaveLength(1);
+    expect(s.topProviders[0]?.key).toBe('Provider');
+    expect(s.topProviders[0]?.label).toBe('Prov‍ider');
+    expect(s.topProviders[0]?.value).toBe(6);
+    // Neither key nor label may carry an identifier invisible into a route
+    // param via the key; the label's survivors are prose-only (ZWJ/VS).
+    expect(s.topModels[0]?.key).not.toMatch(/[‌‍︀-️]/);
+    expect(s.topProviders[0]?.key).not.toMatch(/[‌‍︀-️]/);
   });
 
   it('labels the sentinel as not-reported instead of a named entity', () => {

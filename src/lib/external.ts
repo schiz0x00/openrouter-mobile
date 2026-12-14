@@ -30,6 +30,6 @@ export async function openExternalOrSay(
   destination: string
 ): Promise<boolean> {
   const ok = await openExternal(url);
-  if (!ok) say(`Couldn't open your browser — go to ${destination} yourself.`);
+  if (!ok) say(`Couldn't open that page — go to ${destination} yourself.`);
   return ok;
 }

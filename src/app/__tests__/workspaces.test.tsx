@@ -39,6 +39,7 @@
  */
 
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
+import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
 import { AccessibilityInfo, Platform } from 'react-native';
 
@@ -50,10 +51,12 @@ import {
   givenApi,
   givenApiFailure,
   givenCredential,
+  harnessQueryClients,
   mockedOpenrouter,
   renderScreen,
   resetApi,
   routerMock,
+  setIsFocused,
   waitFor,
 } from '../../testing/screen';
 
@@ -126,6 +129,102 @@ beforeEach(() => {
 async function expandCard(result: Awaited<ReturnType<typeof renderScreen>>, workspaceId = 'w1') {
   await waitFor(() => result.getByTestId(`workspace-expand-${workspaceId}`));
   await fireEvent.press(result.getByTestId(`workspace-expand-${workspaceId}`));
+}
+
+/** Depth-first search by host type (the removed findAllByType API). */
+function findAllByType(root: unknown, type: unknown): { props: Record<string, unknown> }[] {
+  const found: { props: Record<string, unknown> }[] = [];
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    const current = node as {
+      type?: unknown;
+      props?: Record<string, unknown>;
+      children?: unknown[];
+    };
+    if (current.type === type) found.push(current as { props: Record<string, unknown> });
+    (Array.isArray(current.children) ? current.children : []).forEach(walk);
+  };
+  walk(root);
+  return found;
+}
+
+type HostNode = { type?: unknown; props?: Record<string, unknown>; children?: unknown[] };
+
+/** All descendant string leaves of a host node, in tree order. */
+function subtreeText(node: unknown): string[] {
+  if (typeof node === 'string') return [node];
+  if (!node || typeof node !== 'object') return [];
+  const children = (node as HostNode).children;
+  return (Array.isArray(children) ? children : []).flatMap(subtreeText);
+}
+
+/**
+ * The deepest host node carrying the given exact text together with an
+ * accessibilityState (a button/row host) — for pins on host-observable state
+ * (disabled/busy) rather than composite props the host tree does not keep.
+ */
+function hostWithTextAndState(
+  root: unknown,
+  text: string
+): { props: Record<string, unknown> } | undefined {
+  let best: { props: Record<string, unknown> } | undefined;
+  let bestLength = Number.POSITIVE_INFINITY;
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    const current = node as HostNode;
+    const texts = subtreeText(current);
+    const joined = texts.join(' ');
+    if (
+      texts.includes(text) &&
+      current.props?.accessibilityState !== undefined &&
+      joined.length < bestLength
+    ) {
+      best = current as { props: Record<string, unknown> };
+      bestLength = joined.length;
+    }
+    (Array.isArray(current.children) ? current.children : []).forEach(walk);
+  };
+  walk(root);
+  return best;
+}
+
+/** The host Text node rendering exactly `text`, with its line cap and ink colour. */
+function hostTextProps(
+  root: unknown,
+  text: string
+): { numberOfLines?: number; color?: string } | undefined {
+  const nodes = findAllByType(root, 'Text').filter((node) => subtreeText(node).includes(text));
+  const first = nodes[0];
+  if (!first) return undefined;
+  const style = first.props.style;
+  const styleList = (Array.isArray(style) ? style : [style]) as ({ color?: string } | null)[];
+  return {
+    numberOfLines: first.props.numberOfLines as number | undefined,
+    color: styleList.find((entry) => entry?.color)?.color,
+  };
+}
+
+/** Captures the rendered Modal's `onDismiss` (the Sheet dismiss wrapper). */
+function captureModalOnDismiss(result: Awaited<ReturnType<typeof renderScreen>>): () => void {
+  type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
+  const holder: { node: TreeNode | null } = { node: null };
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object' || holder.node) return;
+    const current = node as TreeNode;
+    if (
+      typeof current.props?.testID === 'string' &&
+      current.props.testID.startsWith('budget-editor-') &&
+      typeof current.props?.onDismiss === 'function' &&
+      'visible' in (current.props ?? {})
+    ) {
+      holder.node = current;
+      return;
+    }
+    (Array.isArray(current.children) ? current.children : []).forEach(walk);
+  };
+  walk(result.root);
+  expect(holder.node).toBeTruthy();
+  return holder.node!.props!.onDismiss as () => void;
 }
 
 /** Opens the Sheet editor for one interval row. */
@@ -249,10 +348,16 @@ describe('clearing a cap', () => {
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result);
     const row = await waitFor(() => result.getByTestId('budget-lifetime'));
-    // The reason is carried in the row's accessibility hint rather than as
-    // visible text, so the observable is the row being disabled — a row that
-    // could be opened would hand the user an editor the route cannot honour.
-    expect(row.props.accessibilityState).toMatchObject({ disabled: true });
+    // Read-only row: `disabled` announces the state and blocks presses, while
+    // `readOnly` keeps the ink on the enabled tones — a plain disabled row's
+    // textDisabled ink (~3.3:1) greyed the capped amount to the same tone as
+    // 'No spend cap'. No press opens an editor the route cannot honour, and
+    // the label still ends in ', disabled'.
+    expect(row.props.accessibilityState).toEqual({ disabled: true });
+    expect(row.props.accessibilityLabel).toBe(
+      'Lifetime, One total. It never refills. Set on the account; this app cannot edit it, $5K, Spend not shown, disabled'
+    );
+    await fireEvent.press(row);
     expect(result.queryByTestId('budget-input-lifetime')).toBeNull();
   });
 });
@@ -283,7 +388,13 @@ describe('setting a cap', () => {
     await userEvent.clear(field);
     await userEvent.type(field, '0');
 
-    await waitFor(() => expect(result.getByText(/A cap has to be above \$0\./)).toBeTruthy());
+    // The field's error text is hidden from assistive tech natively (the
+    // input announces label+hint+error itself), so look through that hiding.
+    await waitFor(() =>
+      expect(
+        result.getByText(/A cap has to be above \$0\./, { includeHiddenElements: true })
+      ).toBeTruthy()
+    );
     expect(mockedOpenrouter.upsertWorkspaceBudget).not.toHaveBeenCalled();
   });
 
@@ -544,7 +655,11 @@ describe('a cap field that cannot be read as an amount', () => {
     await userEvent.clear(field);
     await userEvent.type(field, 'abc');
 
-    await waitFor(() => expect(result.getByText(/That is not an amount/)).toBeTruthy());
+    await waitFor(() =>
+      expect(
+        result.getByText(/That is not an amount/, { includeHiddenElements: true })
+      ).toBeTruthy()
+    );
     expect(mockedOpenrouter.upsertWorkspaceBudget).not.toHaveBeenCalled();
   });
 });
@@ -771,6 +886,49 @@ describe('load more paging', () => {
     expect(result.queryByText('Production')).toBeNull();
     expect(result.queryByText('Load more workspaces')).toBeNull();
   });
+
+  it('binds the paged read to a credential guard signal and aborts it on epoch change', async () => {
+    // Mirrors the members load-more guard: the client's retry loop pins the
+    // credential and replays it across 429/5xx backoff sleeps, so without a
+    // signal a wipe/disconnect mid-backoff still fired the next attempt
+    // presenting the wiped credential. The settle-time epoch check alone
+    // cannot stop that replay — the signal must abort the sleep itself.
+    let capturedSignal: AbortSignal | undefined;
+    const epochAtStart = useCredentialStore.getState().epoch;
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }, signal?: AbortSignal) => {
+        if (params && typeof params === 'object' && 'offset' in params && params.offset === 1) {
+          capturedSignal = signal;
+          // Hang until the guard aborts, like a backoff sleep would.
+          return await new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () =>
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+            );
+          });
+        }
+        return { data: [WORKSPACE], totalCount: 2 };
+      }
+    );
+    try {
+      const result = await renderScreen(<WorkspacesScreen />);
+      await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+      await fireEvent.press(result.getByText('Load more workspaces'));
+      await waitFor(() => expect(capturedSignal).toBeDefined());
+      expect(typeof capturedSignal?.aborted).toBe('boolean');
+
+      // An epoch swap mid-flight aborts the signal: the retry loop can no
+      // longer replay the pinned credential after the swap.
+      await act(async () => {
+        useCredentialStore.setState({ epoch: epochAtStart + 1 });
+      });
+      await waitFor(() => expect(capturedSignal?.aborted).toBe(true));
+      // The abort is swallowed by the guard check, never surfaced as a
+      // load-more failure.
+      expect(result.queryByText('Aborted')).toBeNull();
+    } finally {
+      useCredentialStore.setState({ epoch: epochAtStart });
+    }
+  });
 });
 
 describe('web refresh on the scroll={false} branch (item 18)', () => {
@@ -860,9 +1018,11 @@ describe('round-5 corrections', () => {
   it('states the amount hint per period, not "per refills day"', async () => {
     const result = await openEditor('Monthly');
     expect(
-      result.getByText('What Production can spend per month before requests are refused')
+      result.getByText('What Production can spend per month before requests are refused', {
+        includeHiddenElements: true,
+      })
     ).toBeTruthy();
-    expect(result.queryByText(/per refills/)).toBeNull();
+    expect(result.queryByText(/per refills/, { includeHiddenElements: true })).toBeNull();
   });
 
   it('qualifies the editor intro when BYOK spend is not counted against caps', async () => {
@@ -1016,12 +1176,65 @@ describe('round-5 corrections', () => {
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
       .mockImplementation(() => undefined);
     try {
+      // Seeded cap: the heading variant asserted below is the has-cap one.
+      givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
       const result = await openEditor('Monthly');
       const field = result.getByTestId('budget-input-monthly');
       await userEvent.type(field, '250');
+      // The Sheet itself calls setAccessibilityFocus on presentation
+      // (focusTitle onShow), so an uncleared spy would pass on that call
+      // alone even if the panel-swap effect were deleted. Clear it once the
+      // sheet has presented and pin both halves: no call before Cancel, and
+      // after Cancel exactly the discard heading node.
+      spy.mockClear();
+      expect(spy).not.toHaveBeenCalled();
       await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
-      await waitFor(() => expect(result.getByText(/Discard changes\?/)).toBeTruthy());
-      await waitFor(() => expect(spy).toHaveBeenCalled());
+      await waitFor(() =>
+        result.getByLabelText(
+          'Discard changes? The amount you typed has not been saved. Closing now throws it away and leaves the monthly cap exactly as it was.'
+        )
+      );
+      await waitFor(() => expect(spy.mock.calls.length).toBe(1));
+      // The one post-clear call must target the discard heading itself. The
+      // effect passes `findNodeHandle(ref) ?? ref`; in this environment
+      // findNodeHandle yields null, so the spy receives the heading ref's
+      // own instance — asserting that instance's props (label + header
+      // role) pins the target without deep-comparing a cyclic instance.
+      const discardFocused = spy.mock.calls.at(-1)?.[0] as
+        { props?: Record<string, unknown> } | undefined;
+      expect(discardFocused?.props?.accessibilityLabel).toBe(
+        'Discard changes? The amount you typed has not been saved. Closing now throws it away and leaves the monthly cap exactly as it was.'
+      );
+      expect(discardFocused?.props?.accessibilityRole).toBe('header');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('moves focus when the clear confirmation replaces the form', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => undefined);
+    try {
+      givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+      const result = await openEditor('Monthly');
+      // Same presentation-call hazard as the discard test above: clear the
+      // spy after the sheet presents, so only the panel-swap call counts.
+      spy.mockClear();
+      expect(spy).not.toHaveBeenCalled();
+      await fireEvent.press(result.getByTestId('budget-request-clear-monthly'));
+      await waitFor(() =>
+        result.getByLabelText(
+          'Remove the monthly cap? Production will have no monthly limit from this cap.'
+        )
+      );
+      await waitFor(() => expect(spy.mock.calls.length).toBe(1));
+      const clearFocused = spy.mock.calls.at(-1)?.[0] as
+        { props?: Record<string, unknown> } | undefined;
+      expect(clearFocused?.props?.accessibilityLabel).toBe(
+        'Remove the monthly cap? Production will have no monthly limit from this cap.'
+      );
+      expect(clearFocused?.props?.accessibilityRole).toBe('header');
     } finally {
       spy.mockRestore();
     }
@@ -1139,11 +1352,15 @@ describe('flag and row accessibility labels', () => {
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result);
     await waitFor(() => expect(result.getByText('BYOK spend in budgets')).toBeTruthy());
-    expect(
-      result.getByLabelText(
-        'BYOK spend in budgets, Counted: Requests served with your own provider key are charged against these caps, so a capped workspace stops your own-key traffic too.'
-      )
-    ).toBeTruthy();
+    // waitFor: the inclusion clause alone renders while caps are pending;
+    // the no-cap clause lands once the budgets read answers (none set here).
+    await waitFor(() =>
+      expect(
+        result.getByLabelText(
+          'BYOK spend in budgets, Counted: Requests served with your own provider keys are counted in this workspace’s spend. There is no cap here for it to count against.'
+        )
+      ).toBeTruthy()
+    );
     expect(result.getByLabelText('Defaults, not set')).toBeTruthy();
   });
 
@@ -1205,6 +1422,31 @@ describe('the no-account Connect press (#3)', () => {
       pathname: '/connect',
       params: { intent: 'management' },
     });
+  });
+
+  it('re-arms Connect after blur→refocus, so coming back from /connect can push again', async () => {
+    const result = await renderScreen(<WorkspacesScreen />, { tier: null });
+    await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+    await fireEvent.press(result.getByText('Connect a key'));
+    await fireEvent.press(result.getByText('Connect a key'));
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    setIsFocused(false);
+    try {
+      onlineManager.setOnline(false);
+      await act(async () => {});
+      setIsFocused(true);
+      onlineManager.setOnline(true);
+      await act(async () => {});
+      await fireEvent.press(result.getByText('Connect a key'));
+      expect(routerMock.push).toHaveBeenCalledTimes(2);
+      expect(routerMock.push).toHaveBeenLastCalledWith({
+        pathname: '/connect',
+        params: { intent: 'management' },
+      });
+    } finally {
+      setIsFocused(true);
+      onlineManager.setOnline(true);
+    }
   });
 });
 
@@ -1355,12 +1597,23 @@ describe('round-6 pinned branches (credential invalid, logging/BYOK matrix)', ()
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result);
     await waitFor(() =>
-      expect(result.getByText(/may or may not cover your own provider key traffic/)).toBeTruthy()
+      expect(
+        result.getByText(/did not report whether requests served with your own provider keys/)
+      ).toBeTruthy()
+    );
+    // No caps are loaded here, so the body must not speak of 'these caps'.
+    // (waitFor: the inclusion clause alone renders while caps are pending.)
+    await waitFor(() =>
+      expect(result.getByText(/no cap here for it to count against/)).toBeTruthy()
     );
     const row = await waitFor(() => result.getByTestId('budget-monthly'));
     await fireEvent.press(row);
     await waitFor(() => expect(result.getByTestId('budget-input-monthly')).toBeTruthy());
-    expect(result.getByText(/if your own provider keys count against this cap/)).toBeTruthy();
+    expect(
+      result.getByText(/if your own provider keys count against this cap/, {
+        includeHiddenElements: true,
+      })
+    ).toBeTruthy();
     expect(result.getByText(/may not cover them/)).toBeTruthy();
   });
 
@@ -1372,7 +1625,8 @@ describe('round-6 pinned branches (credential invalid, logging/BYOK matrix)', ()
     const result = await openEditor('Monthly');
     expect(
       result.getByText(
-        'What Production can spend per month before OpenRouter starts refusing requests that do not use your own provider keys'
+        'What Production can spend per month before OpenRouter starts refusing requests that do not use your own provider keys',
+        { includeHiddenElements: true }
       )
     ).toBeTruthy();
   });
@@ -1429,6 +1683,9 @@ describe('round-6 list integrity', () => {
     const result = await renderScreen(<WorkspacesScreen />);
     await waitFor(() => expect(result.getByText('Workspaces not loaded yet')).toBeTruthy());
     expect(result.queryByText('0 workspaces')).toBeNull();
+    // The summary line already carries the state; the FreshnessNote must not
+    // restate it as a second stacked line before anything has loaded.
+    expect(result.queryByText('Not loaded yet')).toBeNull();
   });
 
   it('dedupes duplicate ids within page 1 keep-first', async () => {
@@ -1450,7 +1707,7 @@ describe('round-6 list integrity', () => {
     await waitFor(() =>
       expect(
         result.getByLabelText(
-          'Default text model, The model a request gets when it does not name one itself., openai/gpt-5'
+          'Default text model, The model a request gets when it does not name one., openai/gpt-5'
         )
       ).toBeTruthy()
     );
@@ -1518,8 +1775,9 @@ describe('a blank workspace name (spillover #2)', () => {
     });
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result);
-    // The card title is the slug, never a blank line.
-    await waitFor(() => expect(result.getByText('production')).toBeTruthy());
+    // The card title is the slug, never a blank line (the expanded Slug row
+    // shows it too, so this is not a unique-text lookup).
+    await waitFor(() => expect(result.getAllByText('production').length).toBeGreaterThan(0));
 
     const row = await waitFor(() => result.getByTestId('budget-monthly'));
     await fireEvent.press(row);
@@ -1582,6 +1840,487 @@ describe('load-more announcement (spillover #9)', () => {
       await waitFor(() => expect(spy).toHaveBeenCalledWith('2 workspaces shown'));
     } finally {
       spy.mockRestore();
+    }
+  });
+});
+
+/* ----------------------- production-pass regressions (gauntlet round 7) -- */
+
+describe('expanded identifier rows', () => {
+  it('shows the full slug and workspace id in the body, not only in the header line', async () => {
+    const uuid = '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6b';
+    givenApi({ fetchWorkspaces: [{ ...WORKSPACE, id: uuid }] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result, uuid);
+    // The header renders the combined `production · <uuid>` line, so an exact
+    // uuid match can only be the body's own Workspace ID row.
+    await waitFor(() => expect(result.getByText(uuid)).toBeTruthy());
+    expect(result.getByLabelText(`Workspace ID, ${uuid}`)).toBeTruthy();
+    expect(result.getByLabelText('Slug, production')).toBeTruthy();
+  });
+});
+
+describe('expand hint and intro copy', () => {
+  it('hints in user vocabulary, without the word flags', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => result.getByTestId('workspace-expand-w1'));
+    expect(result.getByTestId('workspace-expand-w1').props.accessibilityHint).toBe(
+      'Shows this workspace’s defaults, logging settings and spend caps'
+    );
+    await expandCard(result);
+    await waitFor(() =>
+      expect(result.getByTestId('workspace-expand-w1').props.accessibilityHint).toBe(
+        'Hides this workspace’s defaults, logging settings and spend caps'
+      )
+    );
+  });
+
+  it('explains the screen around the connected key, not a non-feature switch', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() =>
+      expect(result.getByText(/always shows the workspaces of the connected key/)).toBeTruthy()
+    );
+    expect(result.queryByText(/does not switch workspaces/)).toBeNull();
+    await fireEvent.press(result.getByText('Why this matters'));
+    await waitFor(() => expect(result.getByText(/no percent-of-cap to show/)).toBeTruthy());
+    expect(result.queryByText(/resolves to a workspace/)).toBeNull();
+    expect(result.queryByText(/is invented/)).toBeNull();
+  });
+});
+
+describe('honest cap copy', () => {
+  it('does not claim nothing limits an uncapped workspace', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(result.getByText(/Other limits — a key’s own limit, a guardrail cap/)).toBeTruthy()
+    );
+    expect(result.queryByText(/nothing here limits what it can spend/)).toBeNull();
+  });
+
+  it('speaks of the caps below only when a cap exists', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText(/charged against the caps below/)).toBeTruthy());
+    expect(result.queryByText(/no cap here for it to count against/i)).toBeNull();
+  });
+
+  it('places BYOK charging above the recording heading', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('BYOK spend in budgets')).toBeTruthy());
+    const texts: string[] = [];
+    const walk = (node: unknown): void => {
+      if (typeof node === 'string') {
+        texts.push(node);
+        return;
+      }
+      if (!node || typeof node !== 'object') return;
+      const children = (node as { children?: unknown[] }).children;
+      (Array.isArray(children) ? children : []).forEach(walk);
+    };
+    walk(result.root);
+    const joined = texts.join(' ');
+    const byok = joined.indexOf('BYOK spend in budgets');
+    const heading = joined.indexOf('What this workspace records');
+    const logging = joined.indexOf('Prompt & completion logging');
+    expect(byok).toBeGreaterThan(-1);
+    expect(heading).toBeGreaterThan(byok);
+    expect(logging).toBeGreaterThan(heading);
+  });
+});
+
+describe('cadence canonicalization and duplicates', () => {
+  it('lands a case-variant Daily cap on the editable daily row, with no unknown row', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, reset_interval: 'Daily', limit_usd: 500 }],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('$500.00')).toBeTruthy());
+    expect(result.getByText('1 capped')).toBeTruthy();
+    expect(result.queryByTestId('budget-unknown-daily')).toBeNull();
+    const row = result.getByTestId('budget-daily');
+    await fireEvent.press(row);
+    await waitFor(() => expect(result.getByTestId('budget-input-daily').props.value).toBe('500'));
+  });
+
+  it('surfaces a second row for the same cadence read-only and counts raw rows', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [
+        { ...MONTHLY_CAP, id: 'b1', reset_interval: 'daily', limit_usd: 10 },
+        { ...MONTHLY_CAP, id: 'b2', reset_interval: 'daily', limit_usd: 500 },
+      ],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('2 capped')).toBeTruthy());
+    // First row per cadence feeds the editable row; the later row is visible.
+    expect(result.getByTestId('budget-daily').props.accessibilityLabel).toContain('$10.00');
+    const duplicate = result.getByTestId('budget-duplicate-daily-0');
+    expect(duplicate.props.accessibilityLabel).toContain('$500.00');
+    expect(duplicate.props.accessibilityLabel).toContain('disabled');
+  });
+});
+
+describe('non-positive limits', () => {
+  it('does not display or count a negative limit as a cap', async () => {
+    givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, limit_usd: -500 }] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('No caps')).toBeTruthy());
+    expect(result.queryByText('-$500.00')).toBeNull();
+    // `formatCap` owns the negative boundary: the row reads the shared
+    // unavailable label, never a negative amount presented as a real cap.
+    expect(result.getAllByText('Cap unavailable').length).toBeGreaterThan(0);
+    expect(result.queryByText('1 capped')).toBeNull();
+    expect(result.getAllByText('No spend cap').length).toBeGreaterThan(0);
+    await waitFor(() =>
+      expect(result.getByText(/No spend cap is set on this workspace/)).toBeTruthy()
+    );
+  });
+});
+
+describe('read-only budget rows keep their tones', () => {
+  it('gives lifetime and unknown rows five subtitle lines and a disabled label', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [
+        { ...MONTHLY_CAP, id: 'b1', reset_interval: null, limit_usd: 5000 },
+        { ...MONTHLY_CAP, id: 'b2', reset_interval: 'yearly', limit_usd: 900 },
+      ],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByTestId('budget-lifetime')).toBeTruthy());
+    // Host-observable: the subtitle Texts carry the raised line cap, and the
+    // capped values render in the primary ink — the same colour as each
+    // other, and not the tertiary ink of an uncapped 'No spend cap' value.
+    expect(
+      hostTextProps(
+        result.root,
+        'One total. It never refills. Set on the account; this app cannot edit it'
+      )?.numberOfLines
+    ).toBe(5);
+    expect(
+      hostTextProps(
+        result.root,
+        'Set on the account. OpenRouter does not accept an edit for it through this app'
+      )?.numberOfLines
+    ).toBe(5);
+    const lifetimeValue = hostTextProps(result.root, '$5K');
+    const unknownValue = hostTextProps(result.root, '$900.00');
+    const uncappedValue = hostTextProps(result.root, 'No spend cap');
+    expect(lifetimeValue?.color).toBeTruthy();
+    expect(lifetimeValue?.color).toBe(unknownValue?.color);
+    expect(lifetimeValue?.color).not.toBe(uncappedValue?.color);
+  });
+});
+
+describe('recording-scope flags', () => {
+  it('renders broadcast and data-discount rows only when reported, and qualifies logging-off', async () => {
+    givenApi({
+      fetchWorkspaces: [
+        {
+          ...WORKSPACE,
+          is_observability_io_logging_enabled: false,
+          io_logging_api_key_ids: [7, 8],
+          is_observability_broadcast_enabled: true,
+          is_data_discount_logging_enabled: false,
+        },
+      ],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('Observability broadcast')).toBeTruthy());
+    expect(result.getByText('Data-discount logging')).toBeTruthy();
+    expect(result.getByText(/specific keys with their own logging scope/)).toBeTruthy();
+  });
+
+  it('omits the extra recording rows when unreported', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('Prompt & completion logging')).toBeTruthy());
+    expect(result.queryByText('Observability broadcast')).toBeNull();
+    expect(result.queryByText('Data-discount logging')).toBeNull();
+  });
+});
+
+describe('budget editor preview slot and chevron', () => {
+  it('reserves the preview line before anything is typed', async () => {
+    const result = await openEditor('Monthly');
+    const slot = result.getByTestId('budget-preview-slot-monthly');
+    expect(slot.props.style.minHeight).toBeGreaterThan(0);
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.type(field, '12,50');
+    await waitFor(() => expect(result.getByText('$12.50')).toBeTruthy());
+    expect(result.getByTestId('budget-preview-slot-monthly')).toBeTruthy();
+  });
+
+  it('renders the disclosure chevron as a static glyph, not a symbol font', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByTestId('workspace-chevron-w1')).toBeTruthy());
+    await expandCard(result);
+    await waitFor(() => expect(result.getByTestId('workspace-chevron-w1')).toBeTruthy());
+    // The static SVG glyph's host view is in the tree (a SymbolView's font
+    // glyph would render no SVG host at all).
+    const svgHosts = findAllByType(result.root, 'RNSVGSvgView');
+    expect(svgHosts.length).toBeGreaterThan(0);
+  });
+
+  it('mirrors loaded budget rows in the in-card skeleton', async () => {
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        })
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByLabelText('Loading budgets')).toBeTruthy());
+    // One skeleton row per loaded BudgetRow, at row height (the rows sit in
+    // the pulse's accessibility-hidden subtree, hence the tree walk).
+    const skeletonRows = findAllByType(result.root, 'View').filter((node) =>
+      /^budget-skeleton-\d+$/.test(String(node.props.testID ?? ''))
+    );
+    expect(skeletonRows).toHaveLength(3);
+    expect((skeletonRows[0]?.props.style as { minHeight?: number }).minHeight).toBe(56);
+    await act(async () => {
+      deferred.resolve?.([]);
+    });
+  });
+});
+
+describe('paused budgets read as stale', () => {
+  it('chips and notices retained caps while the re-read is paused offline', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('1 capped')).toBeTruthy());
+
+    onlineManager.setOnline(false);
+    try {
+      const list = result.getByTestId('workspaces-list');
+      await act(async () => {
+        list.props.refreshControl.props.onRefresh();
+      });
+      await waitFor(() => expect(result.getByText('Caps stale')).toBeTruthy());
+      expect(result.getByTestId('workspace-expand-w1').props.accessibilityLabel).toContain(
+        'caps stale, offline'
+      );
+      expect(result.getByText(/showing the last caps we loaded/)).toBeTruthy();
+      expect(result.getByText(/last caps OpenRouter reported; you are offline/)).toBeTruthy();
+      // Retained data stays presented, marked stale — not blanked.
+      expect(result.getByText('$500.00')).toBeTruthy();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+});
+
+describe('list refresh retry and retained tail', () => {
+  it('offers a Retry for a failed list refresh over retained data', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('1 workspace')).toBeTruthy());
+    const callsBefore = (mockedOpenrouter.fetchWorkspaces as jest.Mock).mock.calls.length;
+
+    givenApiFailure(
+      'fetchWorkspaces',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      list.props.refreshControl.props.onRefresh();
+    });
+    await waitFor(() =>
+      expect(result.getByText('Couldn’t refresh the workspace list')).toBeTruthy()
+    );
+    await fireEvent.press(result.getByText('Retry'));
+    await waitFor(() =>
+      expect((mockedOpenrouter.fetchWorkspaces as jest.Mock).mock.calls.length).toBeGreaterThan(
+        callsBefore
+      )
+    );
+  });
+
+  it('keeps loaded pages on screen during a slow refresh, discards them only if page 1 advances', async () => {
+    const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 1
+          ? { data: [second], totalCount: 2 }
+          : { data: [WORKSPACE], totalCount: 2 }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
+
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      (params: { offset?: number }) =>
+        params?.offset === 1
+          ? Promise.resolve({ data: [second], totalCount: 2 })
+          : new Promise((resolve) => {
+              deferred.resolve = resolve;
+            })
+    );
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      void list.props.refreshControl.props.onRefresh();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Mid-flight: the tail has not been blanked while the refresh merely runs.
+    expect(result.getByText('Staging')).toBeTruthy();
+
+    await act(async () => {
+      // A changed name: a byte-identical page 1 keeps structural sharing's
+      // ref and correctly keeps the extras anchored.
+      deferred.resolve?.({ data: [{ ...WORKSPACE, name: 'Production v2' }], totalCount: 2 });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Page 1 genuinely advanced (new identity): extras are discarded then.
+    await waitFor(() => expect(result.queryByText('Staging')).toBeNull());
+  });
+});
+
+describe('load-more stall and dedupe', () => {
+  it.each([
+    ['page total', 3],
+    ['page-1 total', null],
+  ])('stalls instead of falsely exhausting on an empty page (%s)', async (_label, pageTotal) => {
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 1
+          ? { data: [], totalCount: pageTotal }
+          : { data: [WORKSPACE], totalCount: 3 }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() =>
+      expect(result.getByText(/returned no rows for the next page but reports more/)).toBeTruthy()
+    );
+    expect(result.queryByText(/returned no further workspaces/)).toBeNull();
+  });
+
+  it('dedupes an id repeated inside one load-more page', async () => {
+    const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 1
+          ? { data: [second, second], totalCount: 3 }
+          : { data: [WORKSPACE], totalCount: 3 }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() => expect(result.getAllByTestId('workspace-expand-w2')).toHaveLength(1));
+  });
+
+  it('re-enables Load more when page 1 changes during the first load-more fetch', async () => {
+    const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      (params: { offset?: number }) =>
+        params?.offset === 1
+          ? new Promise((resolve) => {
+              deferred.resolve = resolve;
+            })
+          : Promise.resolve({ data: [WORKSPACE], totalCount: 3 })
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    const loadMoreState = () =>
+      hostWithTextAndState(result.root, 'Load more workspaces')?.props.accessibilityState as
+        { disabled?: boolean; busy?: boolean } | undefined;
+    await waitFor(() => expect(loadMoreState()).toMatchObject({ disabled: true, busy: true }));
+
+    // Page 1 lands a fresh array identity while the fetch is in flight (the
+    // focus-refetch path): the stranded-spinner latch must clear.
+    const client = harnessQueryClients[harnessQueryClients.length - 1];
+    if (!client) throw new Error('harness query client missing');
+    const epoch = useCredentialStore.getState().epoch;
+    await act(async () => {
+      // Changed content, so no structural-sharing ref preservation: this is
+      // the genuinely-new-page-1 case the anchor reset exists for.
+      client.setQueryData(['workspaces', 'management', epoch], {
+        data: [{ ...WORKSPACE, name: 'Production v2' }],
+        totalCount: 3,
+      });
+    });
+    await waitFor(() => expect(loadMoreState()).toMatchObject({ disabled: false, busy: false }));
+
+    // The superseded page is discarded, not appended.
+    await act(async () => {
+      deferred.resolve?.({ data: [second], totalCount: 3 });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(result.queryByText('Staging')).toBeNull();
+  });
+});
+
+describe('optimistic rollback guard', () => {
+  it('keeps fresher caps that landed mid-flight instead of restoring the snapshot', async () => {
+    givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, limit_usd: 10 }] });
+    const deferred: { reject?: (error: unknown) => void } = {};
+    (mockedOpenrouter.upsertWorkspaceBudget as jest.Mock).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          deferred.reject = reject;
+        })
+    );
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, '50');
+    await fireEvent.press(result.getByTestId('budget-save-monthly'));
+    await waitFor(() => expect(mockedOpenrouter.upsertWorkspaceBudget).toHaveBeenCalled());
+
+    // A refetch lands a fresher server truth (99) while the PUT is in flight.
+    (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockResolvedValue([
+      { ...MONTHLY_CAP, limit_usd: 99 },
+    ]);
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      list.props.refreshControl.props.onRefresh();
+    });
+    await waitFor(() => expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(2));
+
+    deferred.reject?.(new ApiError({ kind: 'server', message: 'Save failed badly.' }));
+    await waitFor(() => expect(result.getByText('Save failed badly.')).toBeTruthy());
+
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await fireEvent.press(result.getByTestId('budget-discard-monthly'));
+    await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
+    // The fresher value survives; the pre-patch snapshot ($10) is not restored.
+    expect(result.getByText('$99.00')).toBeTruthy();
+    expect(result.queryByText('$10.00')).toBeNull();
+  });
+});
+
+describe('editor dismissal return focus', () => {
+  it('announces the frozen invoker label on Android dismissal', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    const platform = Platform as { OS: string };
+    const originalOS = platform.OS;
+    platform.OS = 'android';
+    try {
+      const result = await openEditor('Monthly');
+      const fireDismiss = captureModalOnDismiss(result);
+      await act(async () => {
+        fireDismiss();
+      });
+      expect(announceSpy).toHaveBeenCalledWith(
+        'Monthly, Refills every month. No cap set, No spend cap'
+      );
+    } finally {
+      platform.OS = originalOS;
+      announceSpy.mockRestore();
     }
   });
 });

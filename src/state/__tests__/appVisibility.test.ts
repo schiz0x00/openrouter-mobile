@@ -12,7 +12,8 @@
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { renderHook } from '@testing-library/react-native';
+import { act, renderHook } from '@testing-library/react-native';
+import { AccessibilityInfo } from 'react-native';
 
 import {
   APP_VISIBILITY_KEY,
@@ -20,7 +21,14 @@ import {
   saveAppVisibility,
 } from '../../lib/storage/preferences';
 import { setAppVisibility } from '../../lib/api/client';
-import { useAppVisibility, useAppVisibilityStore } from '../appVisibility';
+import {
+  APP_VISIBILITY_READ_FAILED_DETAIL,
+  APP_VISIBILITY_READING_DETAIL,
+  APP_VISIBILITY_SAVE_FAILED_MESSAGE,
+  useAppVisibility,
+  useAppVisibilitySection,
+  useAppVisibilityStore,
+} from '../appVisibility';
 
 const storageMock = AsyncStorage as unknown as {
   __store: Map<string, string>;
@@ -219,5 +227,129 @@ describe('appVisibility save failures are surfaced, not swallowed', () => {
     useAppVisibilityStore.getState().setHidden(false);
     await flushSave();
     expect(useAppVisibilityStore.getState()).toMatchObject({ hidden: false, saveFailed: false });
+  });
+});
+
+describe('useAppVisibilitySection failure truth and announcement', () => {
+  function spyAnnounce() {
+    return jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockResolvedValue(true as never);
+  }
+
+  function saveFailedAnnouncements(spy: jest.SpyInstance): number {
+    return spy.mock.calls.filter(([message]) => message === APP_VISIBILITY_SAVE_FAILED_MESSAGE)
+      .length;
+  }
+
+  it('pins the failure copy Settings renders and speaks', () => {
+    expect(APP_VISIBILITY_SAVE_FAILED_MESSAGE).toBe(
+      'Could not save this choice; it may revert next launch.'
+    );
+    expect(APP_VISIBILITY_READ_FAILED_DETAIL).toBe(
+      'Could not read your saved choice — tap Try again to retry.'
+    );
+    expect(APP_VISIBILITY_READING_DETAIL).toBe('Unknown — still reading your saved choice.');
+  });
+
+  it('exposes a failed launch read on first paint and retries it in place', async () => {
+    storageMock.getItem.mockRejectedValueOnce(new Error('storage unavailable'));
+    const { result } = await renderHook(() => useAppVisibilitySection());
+    // Still reading: unknown, but not yet known-failed.
+    expect(result.current).toMatchObject({ hydrated: false, readFailedUnknown: false });
+
+    await act(async () => {
+      await useAppVisibilityStore.getState().hydrate();
+    });
+    // Failed-read truth immediately — no refresh has happened.
+    expect(result.current).toMatchObject({
+      hydrated: false,
+      readFailed: true,
+      readFailedUnknown: true,
+    });
+
+    storageMock.__store.set(APP_VISIBILITY_KEY, 'hidden');
+    await act(async () => {
+      await result.current.retryHydrate();
+    });
+    expect(result.current).toMatchObject({
+      hidden: true,
+      hydrated: true,
+      readFailed: false,
+      readFailedUnknown: false,
+    });
+  });
+
+  it('announces a save failure once, on the false→true edge after the toggle', async () => {
+    const spy = spyAnnounce();
+    try {
+      // Hold the write in flight so the toggle moment is observable: the
+      // switch speaks the new value synchronously, and the failure cannot
+      // be known (or announced) until the read-back settles.
+      let releaseWrite!: () => void;
+      storageMock.setItem.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseWrite = resolve;
+          })
+      );
+      const { result } = await renderHook(() => useAppVisibilitySection());
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+
+      await act(async () => {
+        result.current.setHidden(true);
+      });
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+      releaseWrite();
+      await act(async () => {
+        await flushSave();
+      });
+      expect(result.current.saveFailed).toBe(true);
+      expect(saveFailedAnnouncements(spy)).toBe(1);
+
+      // Steady state does not re-announce; only a fresh edge does.
+      await act(async () => {
+        useAppVisibilityStore.setState({ saveFailed: true });
+      });
+      expect(saveFailedAnnouncements(spy)).toBe(1);
+      await act(async () => {
+        useAppVisibilityStore.setState({ saveFailed: false });
+      });
+      await act(async () => {
+        useAppVisibilityStore.setState({ saveFailed: true });
+      });
+      expect(saveFailedAnnouncements(spy)).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('does not announce a save failure already present at mount', async () => {
+    const spy = spyAnnounce();
+    try {
+      useAppVisibilityStore.setState({ hidden: true, hydrated: true, saveFailed: true });
+      const { result } = await renderHook(() => useAppVisibilitySection());
+      expect(result.current.saveFailed).toBe(true);
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a confirmed save never announces', async () => {
+    const spy = spyAnnounce();
+    try {
+      const { result } = await renderHook(() => useAppVisibilitySection());
+      await act(async () => {
+        result.current.setHidden(true);
+      });
+      await act(async () => {
+        await flushSave();
+      });
+      expect(result.current.saveFailed).toBe(false);
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

@@ -24,19 +24,31 @@
  */
 
 import { Image } from 'expo-image';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { useProviderIcons } from '../hooks/queries';
+import { useProviderIcons, useProviderIconsUpdatedAt } from '../hooks/queries';
 import { useIsOnline, useTabFocused } from '../hooks/useTabWarm';
 import {
+  LOADED_URIS,
   LOGO_REQUEST_HEADERS,
+  evictLoaded,
   initialsForVendor,
+  loadedEpoch,
+  markLoaded,
   vendorLogoCandidates,
   type ProviderIconMap,
 } from '../lib/catalog/vendorLogos';
 import { useReduceMotion, useTheme } from '../theme/ThemeProvider';
 import { Text } from './ui/Text';
+
+/**
+ * Re-exported for existing callers (and this component's tests); the
+ * canonical home is the leaf module, so `lib/storage/clearAll` can reach
+ * the clear without the `clearAll → VendorLogo → hooks/queries → clearAll`
+ * import cycle.
+ */
+export { clearLoadedLogoUris, clearVendorLogoCaches } from '../lib/catalog/vendorLogos';
 
 /** Browsers set their own agent and refuse a script's; native needs ours. */
 const REQUEST_HEADERS = Platform.OS === 'web' ? undefined : LOGO_REQUEST_HEADERS;
@@ -49,29 +61,6 @@ const REQUEST_HEADERS = Platform.OS === 'web' ? undefined : LOGO_REQUEST_HEADERS
  */
 const PLATE_COLOR = '#FFFFFF';
 const PLATE_INK = '#09090B';
-
-/**
- * URIs whose mark finished loading once, across every instance. A cached
- * mark renders with the initials already down (see `showInitials`), so a
- * recycled/remounted cell does not replay the initials → onLoad flip and
- * crossfade. Bounded FIFO (oldest evicted past the cap; a re-load refreshes
- * recency), and a URI that later errors is evicted so a dead candidate is
- * never served from memory as if it were on screen.
- */
-const LOADED_URIS = new Set<string>();
-const LOADED_URI_LIMIT = 200;
-function markLoaded(uri: string) {
-  LOADED_URIS.delete(uri);
-  LOADED_URIS.add(uri);
-  while (LOADED_URIS.size > LOADED_URI_LIMIT) {
-    const first = LOADED_URIS.values().next().value;
-    if (!first) break;
-    LOADED_URIS.delete(first);
-  }
-}
-function evictLoaded(uri: string) {
-  LOADED_URIS.delete(uri);
-}
 
 export interface VendorLogoProps {
   /** Author slug (`aion-labs`), provider name (`AionLabs`) or either with `~`. */
@@ -100,6 +89,20 @@ export interface VendorLogoProps {
    */
   focused?: boolean;
   online?: boolean;
+  /**
+   * A stamp for "the provider-icons read succeeded again" — hoist the
+   * icons query's `dataUpdatedAt` here. Folded into the failed-URI key: a
+   * successful refetch that returns the *same* URLs (the transient-failure
+   * case — captive portal, proxy 500 — where the candidate list is
+   * unchanged) must still re-enable those URIs, or a mounted tile stays on
+   * its initials/next candidate until an offline → online flap, scrolling
+   * the row away, or relaunch, even though the reader pulled to refresh
+   * precisely where the broken logos are. A changed stamp resets the
+   * failure (and loaded) memory for the identical candidate list; an
+   * unchanged stamp keeps failures blocked within the cycle. Omit it (the
+   * legacy keying) and only a candidate-list change or a reconnect resets.
+   */
+  retryKey?: string | number;
 }
 
 export function VendorLogo(props: VendorLogoProps) {
@@ -117,7 +120,19 @@ type ResolvedVendorLogoProps = VendorLogoProps & { icons: ProviderIconMap };
 
 function VendorLogoSubscribed(props: Omit<VendorLogoProps, 'icons'>) {
   const icons = useProviderIcons();
-  return <VendorLogoWithIcons {...props} icons={icons} />;
+  // The subscribing fallback carries its own retry stamp, exactly like the
+  // hoisted list callers do: without it a non-list tile whose mark
+  // transiently failed (captive portal, proxy 500) stayed on its
+  // initials/next candidate until a reconnect or relaunch, even after a
+  // successful provider-icons refetch returned the same URLs — the
+  // candidate list and map identity cannot say "the read worked this
+  // time" under structural sharing, but `dataUpdatedAt` can. Same query
+  // key/options as `useProviderIcons`, so this observer dedupes onto the
+  // same read. The subscribing stamp wins over any caller-supplied
+  // `retryKey`: this path has no hoisted map, so its own read is the
+  // stamp's only honest source.
+  const iconsUpdatedAt = useProviderIconsUpdatedAt();
+  return <VendorLogoWithIcons {...props} icons={icons} retryKey={iconsUpdatedAt} />;
 }
 
 /**
@@ -151,16 +166,66 @@ type CoreVendorLogoProps = Omit<ResolvedVendorLogoProps, 'focused' | 'online'> &
   online: boolean;
 };
 
-function VendorLogoCore({
-  vendor,
-  kind = 'author',
-  size = 36,
-  style,
-  icons,
-  transitionMs,
-  focused,
-  online,
-}: CoreVendorLogoProps) {
+/**
+ * The loaded-cache epoch each core props object was last evaluated at,
+ * keyed by that object (the same reference the memo comparator and the
+ * component body receive). The comparator below is the only reader; the
+ * body stamps its own props on every render, and a bail stamps the next
+ * props, so a clear between any two parent renders is seen exactly once
+ * as a mismatch and forces the render that picks the new epoch up.
+ */
+const corePropsEpoch = new WeakMap<object, number>();
+
+/**
+ * Memo equality for {@link VendorLogoCore}: shallow prop equality PLUS the
+ * loaded-cache epoch. A plain shallow memo would break the epoch contract
+ * (`vendorLogos.ts`: a Delete-all clear reaches mounted tiles "on their
+ * next render") — a parent re-render with identical props would bail and
+ * the tile would keep its stale loaded latch over a cleared cache until
+ * some prop happened to change. Checking the epoch the previous props
+ * were evaluated at against `loadedEpoch()` keeps the bail for the
+ * common case (list rows re-rendering for a sibling, a poll, a metric
+ * switch — the core, its candidate lookup and its image element are all
+ * skipped) while letting a clear bust exactly the next comparison.
+ *
+ * Focus/online flips still render: the signalling wrapper resolves them
+ * to changed booleans, which fail the shallow compare — that is the
+ * no-props leaf path staying correct (only logo leaves re-render, never
+ * the rows above them, whose callers keep `leading` identity stable by
+ * omitting both signals). Theme and reduce-motion are context reads
+ * inside the core, which a memo bailout never blocks.
+ */
+function vendorLogoCorePropsEqual(prev: CoreVendorLogoProps, next: CoreVendorLogoProps): boolean {
+  const prevEpoch = corePropsEpoch.get(prev);
+  if (prevEpoch !== undefined && prevEpoch !== loadedEpoch()) return false;
+  const prevRecord = prev as Record<string, unknown>;
+  const nextRecord = next as Record<string, unknown>;
+  const prevKeys = Object.keys(prevRecord);
+  if (prevKeys.length !== Object.keys(nextRecord).length) return false;
+  for (const key of prevKeys) {
+    if (!Object.prototype.hasOwnProperty.call(nextRecord, key)) return false;
+    if (!Object.is(prevRecord[key], nextRecord[key])) return false;
+  }
+  corePropsEpoch.set(next, loadedEpoch());
+  return true;
+}
+
+const VendorLogoCore = memo(function VendorLogoCore(props: CoreVendorLogoProps) {
+  const {
+    vendor,
+    kind = 'author',
+    size = 36,
+    style,
+    icons,
+    transitionMs,
+    focused,
+    online,
+    retryKey,
+  } = props;
+  // Stamp this props object with the epoch its candidate key is computed
+  // at, so the memo comparator can tell a later clear apart from a plain
+  // same-props re-render (see `vendorLogoCorePropsEqual`).
+  corePropsEpoch.set(props, loadedEpoch());
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
   // Memoised inside `vendorLogos` by (icons-map identity, kind, normalised
@@ -174,7 +239,16 @@ function VendorLogoCore({
   // the retry would now go through a different candidate chain. While the
   // list is unchanged the key is stable, so failed URIs stay blocked
   // within the cycle; the offline → online reset below still applies.
-  const candidateKey = `${kind}:${vendor}:${candidates.join('|')}`;
+  //
+  // Two further folds, same mechanism: `loadedEpoch()` (a Delete-all clear —
+  // see `clearVendorLogoCaches`) so a wipe drops the loaded latch instead
+  // of leaving mounted tiles showing a blank plate over a cleared cache;
+  // and the caller's `retryKey` (the provider-icons `dataUpdatedAt`), so a
+  // *successful* icons refetch re-enables identical URLs after a transient
+  // failure — the candidate list alone cannot say "the read worked this
+  // time", and map identity cannot either (structural sharing returns the
+  // same map for an unchanged payload).
+  const candidateKey = `${loadedEpoch()}:${kind}:${vendor}:${candidates.join('|')}:${retryKey ?? ''}`;
   const [failedState, setFailedState] = useState<{ key: string; uris: ReadonlySet<string> }>({
     key: candidateKey,
     uris: new Set(),
@@ -288,7 +362,12 @@ function VendorLogoCore({
             borderRadius: size / 6,
           }}
           contentFit="contain"
-          cachePolicy="memory-disk"
+          // Memory-only on web: expo-image's disk tier there is the browser
+          // HTTP cache, which `clearDiskCache` cannot clear (it resolves
+          // false on web by design) — a "cached logos were cleared" claim
+          // would then be false in-process and indefinitely in the browser
+          // cache. Native keeps the disk tier, which the wipe can clear.
+          cachePolicy={Platform.OS === 'web' ? 'memory' : 'memory-disk'}
           // A short crossfade from the initials, unless Reduce Motion asks
           // for no movement at all (design-system#15).
           transition={reduceMotion ? 0 : (transitionMs ?? 120)}
@@ -315,7 +394,7 @@ function VendorLogoCore({
       ) : null}
     </View>
   );
-}
+}, vendorLogoCorePropsEqual);
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 

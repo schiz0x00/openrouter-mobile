@@ -70,8 +70,8 @@ export function extractGenerationId(input: string): string | null {
   if (candidate === raw) return raw;
   // A newline continuation is stronger wrap evidence than same-line prose:
   // the candidate wins even when prose follows on a later line (accepted
-  // tradeoff, pinned in activity.test).
-  void end;
+  // tradeoff, pinned in activity.test). `end` is consumed by the loop
+  // above; no separate keep-alive is needed here.
   return candidate;
 }
 

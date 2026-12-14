@@ -17,6 +17,7 @@
  */
 
 import type { ActivityItem, AnalyticsRow } from '../api/schemas';
+import { hasImpossibleCalendarPrefix } from '../format/dates';
 import { readNumber, readNumberOrZero } from './rows';
 import type { RankedItem } from './series';
 
@@ -25,17 +26,41 @@ import type { RankedItem } from './series';
 /**
  * The prose invisibles `readString` (`lib/analytics/rows`) strips from
  * `/analytics/query` cells: C0/C1 controls, the zero-display spoofers
- * (`U+200B` ZWSP, `U+2060` WORD JOINER with `U+2061`–`U+2064`, `U+00AD` SOFT
- * HYPHEN, `U+061C` ALM, `U+180E`), the bidi marks/overrides/isolates
- * (`U+200E/U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), combining
- * enclosing marks (`U+20D0`–`U+20FF`), `U+FEFF`, and the Unicode tags
- * (`U+E0001`, `U+E0020`–`U+E007F`). Applied here to `/activity`'s
- * model/provider strings, which arrive through a different producer and
- * were previously copied verbatim into chart labels, accessibility text
- * and the `/model/[id]` route param.
+ * (`U+200B` ZWSP, `U+2060` WORD JOINER with the invisible operators
+ * `U+2061`-`U+2065`, `U+00AD` SOFT HYPHEN, `U+034F` COMBINING GRAPHEME
+ * JOINER, `U+061C` ALM, `U+115F`/`U+1160`/`U+3164`/`U+FFA0` fillers,
+ * `U+17B4`-`U+17B5` inherent Mn marks, `U+180E`), the bidi
+ * marks/overrides/isolates (`U+200E/U+200F`, `U+202A`-`U+202E`,
+ * `U+2066`-`U+2069`), variation selectors `U+FE00`-`U+FE0E`, combining
+ * enclosing marks (`U+20D0`-`U+20FF`), `U+FEFF`, the interlinear anchors
+ * (`U+FFF9`-`U+FFFB`), and the Unicode tags (`U+E0001`,
+ * `U+E0020`-`U+E007F`). Applied here to `/activity`'s model/provider
+ * strings, which arrive through a different producer and were previously
+ * copied verbatim into chart labels, accessibility text and the
+ * `/model/[id]` route param. This set mirrors `rows.ts`'s
+ * `PROSE_STRIP_RE` code point for code point: a label carrying only an
+ * extended invisible (say `U+034F` or `U+2065`) must group with its
+ * clean spelling here exactly as it does there.
  */
 const CONTROL_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u20D0-\u20FF\uFEFF\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
+
+/**
+ * The identifier-class superset `readIdentifierString` (`lib/analytics/rows`)
+ * strips for a raw id/key cell: the prose set above plus `U+200C` ZWNJ,
+ * `U+200D` ZWJ and `U+FE0F` (completing the variation selectors to
+ * `U+FE00`-`U+FE0F`; prose already strips `U+FE00`-`U+FE0E`). Those are
+ * legitimate script/emoji characters in prose, so a *label* keeps
+ * them -- but a model id is a route key (`/model/[id]`), never prose: left
+ * in, `openai/<FE0B>gpt-5` groups apart from `openai/gpt-5` (splitting its
+ * spend and inflating the distinct-model count) while looking identical,
+ * and a tap routes the invisible-carrying spelling, which 404s. The
+ * grouping/route key therefore uses this identifier set while the display
+ * label stays prose-cleaned (see `GroupTotal.label`), exactly as
+ * `buildRanked` splits its identifier key from its dimension label.
+ */
+const IDENTIFIER_CONTROL_RE =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
 
 /** Caps a string at `max` code points without splitting a surrogate pair. */
 function capCodePoints(value: string, max: number): string {
@@ -62,14 +87,30 @@ function capCodePoints(value: string, max: number): string {
  * after trimming, only the first 4096 code units can influence a
  * 256-code-point label.
  */
-function cleanLabel(value: unknown): string | null {
+function cleanLabelWith(value: unknown, strip: RegExp): string | null {
   if (typeof value !== 'string' && typeof value !== 'number') return null;
   if (typeof value === 'number' && !Number.isFinite(value)) return null;
   const trimmed = String(value).trim();
   const bounded = trimmed.length > 4096 ? trimmed.slice(0, 4096) : trimmed;
-  const stripped = bounded.replace(CONTROL_RE, '').trim();
+  const stripped = bounded.replace(strip, '').trim();
   if (stripped === '') return null;
   return capCodePoints(stripped, 256);
+}
+
+/** Prose cleaning for a display label: ZWNJ/ZWJ and U+FE0F survive. */
+function cleanLabel(value: unknown): string | null {
+  return cleanLabelWith(value, CONTROL_RE);
+}
+
+/**
+ * Identifier cleaning for a grouping/route key: like {@link cleanLabel} plus
+ * ZWNJ/ZWJ/variation-selector stripping, mirroring `readIdentifierString`.
+ * `null` means nothing usable remains as an *identifier* (a string of only
+ * joiners/variation selectors is displayable prose but routes nowhere), so
+ * callers fall back to the `'unknown'` sentinel key.
+ */
+function cleanIdentifierKey(value: unknown): string | null {
+  return cleanLabelWith(value, IDENTIFIER_CONTROL_RE);
 }
 
 /**
@@ -178,6 +219,25 @@ interface GroupTotal {
   cost: number;
   requests: number;
   tokens: number;
+  /**
+   * Per-group token presence (mirrors `summarizeRows`' global flags and
+   * `buildRanked`'s per-item flags): whether any row in this group reported
+   * `prompt_tokens` / `completion_tokens` (a measured 0 counts). The summed
+   * `tokens` may only be exposed as a total when *both* are true — a
+   * prompt-only group sum is half a measurement, so `toRanked` exposes
+   * `tokens: 0` with `hasTokens: false` for it instead of dressing the half
+   * up as the group's token total.
+   */
+  promptReported: boolean;
+  completionReported: boolean;
+  /**
+   * Prose-cleaned display label for the group, kept apart from the map key:
+   * the key is identifier-cleaned (it routes /model/[id] and decides
+   * grouping) while the label may legitimately carry ZWNJ/ZWJ/variation
+   * selectors. First row wins, as in `buildRanked`'s first-label rule —
+   * rows merged into one group differ only by those invisibles.
+   */
+  label: string;
 }
 
 export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummary {
@@ -209,9 +269,11 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     byokCost += row.byok_usage_inference ?? 0;
     requests += row.requests ?? 0;
     promptTokens += row.prompt_tokens ?? 0;
-    if (row.prompt_tokens != null) promptReported = true;
+    const rowPromptReported = row.prompt_tokens != null;
+    if (rowPromptReported) promptReported = true;
     completionTokens += row.completion_tokens ?? 0;
-    if (row.completion_tokens != null) completionReported = true;
+    const rowCompletionReported = row.completion_tokens != null;
+    if (rowCompletionReported) completionReported = true;
     if (row.reasoning_tokens != null) hasReasoning = true;
     reasoningTokens += row.reasoning_tokens ?? 0;
 
@@ -229,19 +291,43 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     // label, an accessibility string or a route param. Absent after
     // cleaning is the `'unknown'` sentinel key — the distinct-count filter
     // below still recognises it, and `toRanked` gives it an honest label.
-    const model = cleanLabel(row.model) ?? 'unknown';
-    const mg = modelTotals.get(model) ?? { cost: 0, requests: 0, tokens: 0 };
+    // Key and label are split: the *key* is identifier-cleaned (ZWJ/ZWNJ/
+    // variation selectors stripped, mirroring `readIdentifierString`) so
+    // `openai/<FE0B>gpt-5` groups with — and routes as — `openai/gpt-5`,
+    // while the *label* stays prose-cleaned so a legitimate joiner in a
+    // provider name survives display. `Activity` routes `item.key`
+    // verbatim (trim-only), so the key is the load-bearing string.
+    const modelKey = cleanIdentifierKey(row.model) ?? 'unknown';
+    const mg = modelTotals.get(modelKey) ?? {
+      cost: 0,
+      requests: 0,
+      tokens: 0,
+      promptReported: false,
+      completionReported: false,
+      label: cleanLabel(row.model) ?? modelKey,
+    };
     mg.cost += cost;
     mg.requests += rowRequests;
     mg.tokens += rowTokens;
-    modelTotals.set(model, mg);
+    mg.promptReported = mg.promptReported || rowPromptReported;
+    mg.completionReported = mg.completionReported || rowCompletionReported;
+    modelTotals.set(modelKey, mg);
 
-    const provider = cleanLabel(row.provider_name) ?? 'unknown';
-    const pg = providerTotals.get(provider) ?? { cost: 0, requests: 0, tokens: 0 };
+    const providerKey = cleanIdentifierKey(row.provider_name) ?? 'unknown';
+    const pg = providerTotals.get(providerKey) ?? {
+      cost: 0,
+      requests: 0,
+      tokens: 0,
+      promptReported: false,
+      completionReported: false,
+      label: cleanLabel(row.provider_name) ?? providerKey,
+    };
     pg.cost += cost;
     pg.requests += rowRequests;
     pg.tokens += rowTokens;
-    providerTotals.set(provider, pg);
+    pg.promptReported = pg.promptReported || rowPromptReported;
+    pg.completionReported = pg.completionReported || rowCompletionReported;
+    providerTotals.set(providerKey, pg);
   }
 
   const hasTokens = promptReported && completionReported;
@@ -260,11 +346,20 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
   ): RankedItem[] => {
     const positiveTotal = [...totals.values()].reduce((s, v) => s + Math.max(0, v.cost), 0);
     const hasShare = positiveTotal > 0;
+    // The token figure a group may claim: its summed halves only when both
+    // were reported for that group (mirroring `buildRanked`'s
+    // `reportableTokens` and `summarizeRows`' `hasTokens`), else 0 — the
+    // same value the item exposes below, so the sort never orders a
+    // half-reported group by a hidden half-measurement its row disowns.
+    const reportableTokens = (g: GroupTotal): number =>
+      g.promptReported && g.completionReported ? g.tokens : 0;
     // Sort value desc -> tokens desc -> requests desc -> key asc (mirrors
     // buildRanked), so a zero-spend ranking orders by real activity.
     const sorted = [...totals.entries()].sort((a, b) => {
       if (b[1].cost !== a[1].cost) return b[1].cost - a[1].cost;
-      if (b[1].tokens !== a[1].tokens) return b[1].tokens - a[1].tokens;
+      if (reportableTokens(b[1]) !== reportableTokens(a[1])) {
+        return reportableTokens(b[1]) - reportableTokens(a[1]);
+      }
       if (b[1].requests !== a[1].requests) return b[1].requests - a[1].requests;
       return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
     });
@@ -286,22 +381,34 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       key: repairOtherCollision(key),
       // The sentinel keeps key `'unknown'` (distinct-count filter and
       // pressability logic key off it) but never presents as a ranked
-      // entity named "unknown"/blank: missing data says so.
-      label: key === 'unknown' ? notReportedLabel : key,
+      // entity named "unknown"/blank: missing data says so. Every other
+      // group presents its prose-cleaned label, which may differ from the
+      // identifier-cleaned key only by characters prose legitimately
+      // carries (ZWJ/ZWNJ/variation selectors) — the invisible-carrying
+      // spelling must never be the routing key, and need not be the label.
+      label: key === 'unknown' ? notReportedLabel : g.label !== '' ? g.label : key,
       value: g.cost,
       // Negative (refund) values carry no share of the positive total;
       // values themselves are never clamped (bars still show -$5.00).
       share: g.cost > 0 && positiveTotal > 0 ? g.cost / positiveTotal : 0,
       hasShare: g.cost < 0 ? false : hasShare,
       requestCount: g.requests,
-      tokens: g.tokens,
+      tokens: reportableTokens(g),
+      hasTokens: g.promptReported && g.completionReported,
     }));
     // Shares are computed against the *grand* total, so dropping the tail
     // without accounting for it renders bars whose shares sum to less than
     // 100% with nothing saying why. One collapsed row makes the picture honest.
     if (tail.length > 0) {
       const rest = tail.reduce((s, [, g]) => s + g.cost, 0);
-      const restTokens = tail.reduce((s, [, g]) => s + g.tokens, 0);
+      // The folded token figure is only a total when every folded group's
+      // token figure is one — the same rule `collapseRanked` applies to a
+      // folded tail of `RankedItem`s. One half-reported group (prompt-only
+      // or completion-only) makes the fold unavailable (`0` +
+      // `hasTokens: false`), never a partial sum presented as the tail's
+      // total.
+      const restHasTokens = tail.every(([, g]) => g.promptReported && g.completionReported);
+      const restTokens = restHasTokens ? tail.reduce((s, [, g]) => s + g.tokens, 0) : 0;
       const restRequests = tail.reduce((s, [, g]) => s + g.requests, 0);
       items.push({
         key: '__other__',
@@ -311,6 +418,7 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
         hasShare: rest > 0 ? hasShare : false,
         requestCount: restRequests,
         tokens: restTokens,
+        hasTokens: restHasTokens,
       });
     }
     return items;
@@ -392,11 +500,40 @@ export interface RowSummary {
   /** Alias of {@link RowSummary.hasTokens} (the "reported" vocabulary). */
   tokensReported: boolean;
   /**
-   * Requests happened and every one of them was free: spend was reported,
-   * `requests > 0` and `totalCost === 0`. The state behind the honest
-   * "$0.00 — all requests free in this window" line: `spendIsZero` alone
-   * cannot distinguish it from a window where nothing happened at all, and
-   * neither can distinguish it from spend simply not being reported.
+   * Any row reported a completion-token column (`tokens_completion` /
+   * `completion_tokens`, a measured 0 counts) — one half of {@link hasTokens}
+   * on its own. Kept separate because a zero `completionTokens` sum means two
+   * different things this flag tells apart: "No output tokens" when it is
+   * true (the column was asked and measured zero) versus "Output tokens not
+   * reported" when it is false (a prompt-only query folded the absent column
+   * to 0). Consumers read it directly instead of re-deriving it over the rows.
+   */
+  completionReported: boolean;
+  /**
+   * Requests happened and every one of them was free: `requests > 0`,
+   * rows exist, and **every row reported** spend of exactly 0 over the
+   * same `total_usage`/`usage`/`cost` chain the total read. The per-row
+   * gate, not the net total, is what makes this honest — the Rows twin of
+   * `ActivitySummary.spendFree`: `hasSpend && totalCost === 0` also fired
+   * for a `+$5/−$5` refund offset netting to zero and for a mixed
+   * reported-zero/unreported row set. `spendIsZero` keeps its separate
+   * net-zero meaning (a refund offset *is* measured zero-net, it is just
+   * not free activity). BYOK limb, conditional by necessity: when any row
+   * reported a BYOK column (`byok_usage` / `byok_usage_inference`) every
+   * row must have reported it as exactly 0 — a BYOK-only window ($0 credit
+   * beside BYOK spend) is not free. Verified against OpenRouter's
+   * analytics schema (repo research, `docs/research/
+   * user-account-statistics-endpoint-index.md` §2.4): analytics
+   * `total_usage` is `sum(usage) + sum(byok_usage_inference)` — it
+   * *includes* BYOK inference spend rather than excluding it — so a
+   * consistent response's zero total already implies zero BYOK, and this
+   * limb is the defense for rows where the columns arrive separately or
+   * partially. When no row carries a BYOK column at all (a query that
+   * never requested one, or meta that does not advertise it — Overview
+   * and Usage now request `byok_usage`, Usage filtered by meta
+   * advertisement) the limb stays inactive rather than permanently
+   * falsifying `spendFree` on the server's `null`-for-unused-component
+   * rows. Unreported spend is not free spend.
    */
   spendFree: boolean;
   /** Any requests, spend, or tokens at all — there is something to show. */
@@ -428,6 +565,15 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
   let hasSpend = false;
   let promptReported = false;
   let completionReported = false;
+  // `spendFree`'s per-row gates (see the `RowSummary.spendFree` doc): every
+  // row must have *reported* spend of exactly 0, and — only when a
+  // BYOK column was reported anywhere — every row must have reported BYOK
+  // spend of exactly 0. Tracked in the same single pass as the totals, read
+  // over the same chains, so the gate and the sum can never disagree about
+  // which value a row reported.
+  let everySpendReportedZero = rows.length > 0;
+  let byokReportedAny = false;
+  let everyByokReportedZero = rows.length > 0;
 
   for (const row of rows) {
     // The analytics engine's cost metric is `total_usage`. `usage` is the
@@ -444,7 +590,11 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     const reportedSpend =
       readNumber(row, 'total_usage') ?? readNumber(row, 'usage') ?? readNumber(row, 'cost');
     if (reportedSpend !== null) hasSpend = true;
+    if (reportedSpend !== 0) everySpendReportedZero = false;
     totalCost += reportedSpend ?? 0;
+    const reportedByok = readNumber(row, 'byok_usage') ?? readNumber(row, 'byok_usage_inference');
+    if (reportedByok !== null) byokReportedAny = true;
+    if (reportedByok !== 0) everyByokReportedZero = false;
     const reportedRequests = readNumber(row, 'request_count') ?? readNumber(row, 'requests');
     if (reportedRequests !== null) requestsReported = true;
     requests += reportedRequests ?? 0;
@@ -480,7 +630,14 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     tokensPerRequest:
       hasTokens && requests > 0 ? (promptTokens + completionTokens) / requests : null,
     isEmpty: !hasActivityFlag,
-    spendFree: hasSpend && requests > 0 && totalCost === 0,
+    // Per-row gate, deliberately *not* `hasSpend && totalCost === 0`: a
+    // net-zero refund offset and a mixed reported/unreported set both
+    // totalled 0 under the old form and were declared free. The BYOK limb
+    // is inactive only when no row reported a BYOK column at all — see the
+    // interface doc for why requiring it unconditionally would make this
+    // permanently false under the current queries.
+    spendFree:
+      requests > 0 && everySpendReportedZero && (!byokReportedAny || everyByokReportedZero),
     hasActivity: hasActivityFlag,
     hasReasoning,
     requestsReported,
@@ -488,6 +645,7 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     spendReported: hasSpend,
     hasTokens,
     tokensReported: hasTokens,
+    completionReported,
     spendIsZero: hasSpend && totalCost === 0,
   };
 }
@@ -757,6 +915,10 @@ export function summarizeKeyUsage(
  * and not expired as of `asOfMs` (the data's own fetch timestamp, not a
  * render-time clock read, so the figure describes the page as fetched).
  * A key whose `expires_at` is absent or unparseable is not judged expired.
+ * An impossible calendar prefix (`2026-02-31T...`) or trailing garbage
+ * (`2026-09-28junk`) counts as unparseable: `Date.parse` leniently rolls
+ * or misreads exactly those shapes to a neighbouring instant, which would
+ * wrongly judge the key expired and drop its headroom from the sum.
  *
  * Returns `null` — omitting the figure entirely — unless *every* eligible
  * capped key reported a finite `limit_remaining`: a partial sum would
@@ -778,7 +940,10 @@ export function summarizeKeyHeadroom(
   const eligible = keys.filter((key) => {
     if (!(key.limit !== null && key.limit !== undefined && key.limit > 0)) return false;
     if (key.disabled === true) return false;
-    const exp = key.expires_at ? Date.parse(key.expires_at) : NaN;
+    const exp =
+      key.expires_at && !hasImpossibleCalendarPrefix(key.expires_at)
+        ? Date.parse(key.expires_at)
+        : NaN;
     return !(Number.isFinite(exp) && exp <= asOfMs);
   });
   if (eligible.length === 0) return null;

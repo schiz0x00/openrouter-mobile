@@ -174,6 +174,10 @@ describe('the theme hydrates against the palette the server rendered', () => {
       document.head.appendChild(meta);
       metas.push(meta);
     }
+    const colorSchemeMeta = document.createElement('meta');
+    colorSchemeMeta.setAttribute('name', 'color-scheme');
+    colorSchemeMeta.setAttribute('content', 'light dark');
+    document.head.appendChild(colorSchemeMeta);
 
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -199,13 +203,17 @@ describe('the theme hydrates against the palette the server rendered', () => {
       }
       expect(document.documentElement.style.backgroundColor).toBe('rgb(3, 8, 10)');
       expect(document.body.style.backgroundColor).toBe('rgb(3, 8, 10)');
+      expect(colorSchemeMeta.getAttribute('content')).toBe('dark');
+      expect(document.documentElement.style.colorScheme).toBe('dark');
     } finally {
       await act(async () => {
         root?.unmount();
       });
       container.remove();
       for (const meta of metas) meta.remove();
+      colorSchemeMeta.remove();
       document.documentElement.style.backgroundColor = '';
+      document.documentElement.style.colorScheme = '';
       document.body.style.backgroundColor = '';
       Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
       await AsyncStorage.removeItem('or.theme.v1');

@@ -12,8 +12,10 @@
 
 import {
   adaptRows,
+  dimensionNotReportedLabel,
   findBucketColumn,
   firstReported,
+  isNotReportedLabel,
   parseBucket,
   readDimensionLabel,
   readIdentifierString,
@@ -310,6 +312,34 @@ describe('readString', () => {
     }
   });
 
+  it('strips the extended invisible set from prose and identifiers, short and long cells', () => {
+    // U+034F, U+2065 (inside U+2060–U+2069), U+FFF9–U+FFFB, U+17B4–U+17B5,
+    // U+115F/U+1160/U+3164/U+FFA0 fillers and U+FE00–U+FE0E variation
+    // selectors: decorated labels must be stripped at read time, not only
+    // masked centrally for `apiKey` — otherwise two labels differing only
+    // by one of these group (and render) as different names.
+    const extended = [
+      0x034f, 0x2065, 0xfff9, 0xfffa, 0xfffb, 0x17b4, 0x17b5, 0x115f, 0x1160, 0x3164, 0xffa0,
+      0xfe00, 0xfe0e,
+    ];
+    for (const cp of extended) {
+      const ch = String.fromCodePoint(cp);
+      expect(readString({ model: `a${ch}b` }, 'model')).toBe('ab');
+      expect(readIdentifierString({ model: `a${ch}b` }, 'model')).toBe('ab');
+      // Long cell (>256 code units): exercises the bounded-scan mirror
+      // (`isStrippedCodePoint`), which must agree with the regexes.
+      const long = `${'a'.repeat(200)}${ch}${'b'.repeat(200)}`;
+      expect(readString({ model: long }, 'model')).toBe(`${'a'.repeat(200)}${'b'.repeat(56)}`);
+      expect(readIdentifierString({ model: long }, 'model')).toBe(
+        `${'a'.repeat(200)}${'b'.repeat(56)}`
+      );
+    }
+    // U+FE0F is the emoji-presentation selector: prose keeps it, identifiers
+    // strip it (completing FE00–FE0F there only).
+    expect(readString({ model: 'a️b' }, 'model')).toBe('a️b');
+    expect(readIdentifierString({ model: 'a️b' }, 'model')).toBe('ab');
+  });
+
   it('keeps ZWJ/ZWNJ/variation selectors in prose but strips them from identifiers', () => {
     // Legitimate script characters (letter joining, emoji sequences) survive
     // in a display label; a raw id/hash never needs them, and there they
@@ -328,6 +358,33 @@ describe('readString', () => {
     // the same cell read (and scanned) again; absent key falls to 'name'.
     expect(readDimensionLabel({ model: 'raw' }, 'model', 'pre-read')).toBe('pre-read');
     expect(readDimensionLabel({ model: 'raw', name: 'Named' }, 'model', null)).toBe('Named');
+  });
+
+  it('labels a missing dimension as not reported, per dimension — never a named Unknown entity', () => {
+    // A row with no dimension value groups under key 'unknown', but its label
+    // must say the data is missing (as Activity's summary does), not present
+    // as an entity called "Unknown" in bars/donut/legend.
+    expect(readDimensionLabel({}, 'model')).toBe('Model not reported');
+    expect(readDimensionLabel({}, 'provider')).toBe('Provider not reported');
+    expect(readDimensionLabel({}, 'api_key_id')).toBe('Key not reported');
+    expect(readDimensionLabel({}, 'workspace')).toBe('Workspace not reported');
+    // `buildRanked` passes its already-read grouping key, `null` when absent.
+    expect(readDimensionLabel({}, 'model', null)).toBe('Model not reported');
+    // A name column still wins over the sentinel.
+    expect(readDimensionLabel({ name: 'Named' }, 'model', null)).toBe('Named');
+
+    expect(dimensionNotReportedLabel('model')).toBe('Model not reported');
+    expect(dimensionNotReportedLabel('something_else')).toBe('Dimension not reported');
+    expect(isNotReportedLabel('Model not reported')).toBe(true);
+    expect(isNotReportedLabel('Unknown')).toBe(false);
+
+    const ranked = buildRanked([{ total_usage: 3, request_count: 1 }], {
+      dimension: 'model',
+      valueColumn: 'total_usage',
+    });
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0]?.key).toBe('unknown');
+    expect(ranked[0]?.label).toBe('Model not reported');
   });
 
   it('leaves a ZWSP/FE0F-interleaved 64-hex hash matchable by the mask test', () => {
@@ -394,6 +451,54 @@ describe('findBucketColumn with absent bucket cells', () => {
     expect(findBucketColumn({ date__day: '', date: '2026-09-20' })).toBe('date');
     expect(findBucketColumn({ date__day: null })).toBeNull();
   });
+
+  it('skips present-but-unusable date__ buckets for a valid created_at bucket', () => {
+    // Wrong JSON types (the schema admits unknown cells), garbage and
+    // impossible date strings, and the epoch are all "present" to a
+    // null/blank test but unusable to `parseBucket` — they must not shadow
+    // the valid bucket beside them and drop the row's spend.
+    const valid = '2026-09-20T00:00:00.000Z';
+    for (const bad of [true, {}, [], 0, 'not-a-date', '2026-02-31']) {
+      expect(findBucketColumn({ date__day: bad, created_at__day: valid })).toBe('created_at__day');
+    }
+    expect(findBucketColumn({ date__day: true })).toBeNull();
+    expect(findBucketColumn({ date__day: 'not-a-date', date: '2026-09-20' })).toBe('date');
+    // Numeric 0 is the epoch instant itself: `getTime() > 0` rejects it in
+    // favour of the real bucket beside it.
+    expect(findBucketColumn({ date__day: 0, created_at__day: valid })).toBe('created_at__day');
+  });
+
+  it('counts spend on the valid created_at bucket beside an unusable date__ bucket', () => {
+    // Unadapted rows reach `buildTimeSeries` through `findBucketColumn`
+    // alone: an unusable `date__day` used to win the probe, `parseBucket`
+    // returned null, and the row (and its 9) silently dropped.
+    const range = buildTimeRange('7d', new Date('2026-09-21T12:00:00.000Z'));
+    for (const bad of [true, {}, [], 0, 'not-a-date']) {
+      const series = buildTimeSeries(
+        [{ date__day: bad, created_at__day: '2026-09-20T00:00:00.000Z', total_usage: 9 }],
+        { valueColumn: 'total_usage', range }
+      );
+      expect(series.hasValue).toBe(true);
+      expect(series.total).toBe(9);
+    }
+  });
+
+  it('adaptRows lets a valid created_at bucket replace an unusable date__ bucket', () => {
+    for (const bad of [true, {}, [], 0, 'not-a-date']) {
+      const [row] = adaptRows([
+        { date__day: bad, created_at__day: '2026-09-20T00:00:00.000Z', total_usage: 9 },
+      ]);
+      const column = findBucketColumn(row!);
+      expect(column).toBe('date__day');
+      expect(parseBucket(row![column!])?.toISOString()).toBe('2026-09-20T00:00:00.000Z');
+      const series = buildTimeSeries([row!], {
+        valueColumn: 'total_usage',
+        range: buildTimeRange('7d', new Date('2026-09-21T12:00:00.000Z')),
+      });
+      expect(series.hasValue).toBe(true);
+      expect(series.total).toBe(9);
+    }
+  });
 });
 
 describe('parseBucket calendar validation', () => {
@@ -415,6 +520,19 @@ describe('parseBucket calendar validation', () => {
     expect(parseBucket([2026, 1, 1])).toBeNull();
     expect(parseBucket({})).toBeNull();
     expect(parseBucket(1767225600000)?.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+  });
+
+  it('anchors single-digit bare dates to UTC midnight, never local midnight', () => {
+    // The verdict accepts 1-2 digit months/days, so the bare-date path must
+    // too: `new Date('2026-9-8')` parses as *local* midnight, which east of
+    // UTC floors to the previous day's bucket.
+    expect(parseBucket('2026-9-8')?.toISOString()).toBe('2026-09-08T00:00:00.000Z');
+    expect(parseBucket('2026-9-8')?.toISOString()).toBe(parseBucket('2026-09-08')?.toISOString());
+    expect(parseBucket('2024-2-9')?.toISOString()).toBe('2024-02-09T00:00:00.000Z');
+    // Impossible non-padded dates are still rejected by the verdict before
+    // the fast path can pad them into a plausible string.
+    expect(parseBucket('2026-2-29')).toBeNull(); // 2026 is not a leap year
+    expect(parseBucket('2026-13-1')).toBeNull();
   });
 
   it('never invents a bucket for impossible-date spend in a series', () => {

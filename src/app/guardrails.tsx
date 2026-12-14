@@ -3,10 +3,8 @@
  *
  * A guardrail is the account's **policy layer**: it restricts which models,
  * providers and data regions a set of keys may reach, can cap their spend, and
- * can enforce zero-data-retention. Where a spend cap on a key limits the damage
- * *after* it happens, a guardrail is the only surface in this API that refuses
- * a request outright — so it is the reason this app is a control panel rather
- * than a dashboard.
+ * can require zero data retention — scope choices a per-key cap cannot make,
+ * which is why this app is a control panel rather than a dashboard.
  *
  * Three things this screen is deliberate about, each of which is a way the
  * screen could otherwise mislead:
@@ -34,7 +32,7 @@
  * configuration, and a regular inference key gets a 403.
  */
 
-import { openExternal } from '../lib/external';
+import { openExternalOrSay } from '../lib/external';
 import { useQueryClient } from '@tanstack/react-query';
 import { Stack, useRouter } from 'expo-router';
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -112,6 +110,7 @@ import type {
 } from '../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
 import {
+  CAP_UNAVAILABLE_LABEL,
   decimalSeed,
   formatCap,
   formatMoney,
@@ -164,11 +163,13 @@ function listPreview(list: readonly string[]): string {
 /** The cap with its reset period, e.g. `$100 / day`; a lifetime cap is `$100 total`. */
 function formatCapWithPeriod(guardrail: Guardrail): string {
   if (!guardrail.limit_usd) return NO_SPEND_CAP_LABEL;
+  const base = formatCap(guardrail.limit_usd);
   // A negative stored cap is invalid server data, not a functioning cap:
   // presenting `-$5.00 / daily` would read as containment that does not exist
   // (#18). It is also excluded from the capped count and the BYOK row below.
-  if (guardrail.limit_usd < 0) return 'Cap unavailable';
-  const base = formatCap(guardrail.limit_usd);
+  // `formatCap` yields the shared unavailable label for it — returned bare,
+  // before any period suffix, so an invalid cap never gains one.
+  if (base === CAP_UNAVAILABLE_LABEL) return base;
   const reset = guardrail.reset_interval;
   if (reset === 'daily' || reset === 'weekly' || reset === 'monthly') return `${base} / ${reset}`;
   if (reset === null || reset === undefined) return `${base} total`;
@@ -320,6 +321,20 @@ function describeList(label: string, list: string[] | null | undefined): string 
   return `${label}: ${list.join(', ')}`;
 }
 
+/**
+ * The sighted form of a read-only list (#11): the capped preview, mirroring
+ * `PolicyFactRow`. Mounting the full multi-hundred-entry join as one Text
+ * node cost the $150 phone a full Yoga layout of a multi-kilobyte paragraph
+ * during the sheet slide-up; the full enumeration rides in the node's
+ * accessibility label instead, so screen-reader users lose nothing.
+ */
+function describeListPreview(label: string, list: string[] | null | undefined): string {
+  const state = listState(list);
+  if (list === null || list === undefined) return `${label}: ${state.body}`;
+  if (list.length === 0) return `${label}: ${state.body}`;
+  return `${label}: ${listPreview(list)}`;
+}
+
 function filterActionLabel(guardrail: Guardrail, slug: ContentFilterBuiltinSlug): string {
   const entry = guardrail.content_filter_builtins?.find((f) => f.slug === slug);
   if (!entry) return 'Off';
@@ -374,15 +389,11 @@ function guardrailSummary(
   guardrail: Guardrail,
   counts: { keyCount: number; memberCount: number } | null
 ): string {
+  // No cap part (#2): the card header's value column already states the cap
+  // with its reset period, so repeating it here squeezed the ZDR and
+  // assignment facts — the ones that define the card — out of the subtitle
+  // at phone widths.
   const parts: string[] = [];
-  const capWithPeriod = formatCapWithPeriod(guardrail);
-  parts.push(
-    capWithPeriod === NO_SPEND_CAP_LABEL
-      ? 'No spend cap'
-      : capWithPeriod === 'Cap unavailable'
-        ? 'Cap unavailable'
-        : `${capWithPeriod} cap`
-  );
   const zdr = zdrProviders(guardrail);
   if (zdr.length === ZDR_PROVIDERS.length) parts.push('ZDR on for every listed provider');
   else if (zdr.length > 0) parts.push(`ZDR for ${zdr.map(zdrDisplayName).join(', ')}`);
@@ -534,8 +545,11 @@ const ZdrSection = memo(function ZdrSection({
       </Text>
       {/* The five toggles sit in one grouped surface (#4, the BYOK
           Behaviour stack): bare inset rows painted one square pressed slab
-          with no boundary between them. "Set all" stays outside the group. */}
-      <RowGroup>
+          with no boundary between them. "Set all" stays outside the group.
+          `borderStrong` because this group sits on the Sheet's elevated
+          ground, where the plain border token is ~1.03:1 in dark — no
+          visible boundary at all (#0). */}
+      <RowGroup borderTone="borderStrong">
         {ZDR_PROVIDERS.map((provider) => (
           <ZdrToggleRow
             key={provider}
@@ -574,7 +588,7 @@ const ByokToggleRow = memo(function ByokToggleRow({
   return (
     // Its own single-row group (#4): the same grouped surface as any other
     // toggle stack, never a bare row floating between sections.
-    <RowGroup>
+    <RowGroup borderTone="borderStrong">
       <ToggleRow
         testID="include-byok-in-budgets"
         label="Count BYOK spend toward guardrail budgets — applies when a cap is set"
@@ -696,20 +710,36 @@ const ReadOnlyLists = memo(function ReadOnlyLists({ existing }: { existing: Guar
         Read-only here
       </Text>
       <View style={{ gap: theme.spacing.sm }}>
-        <Text variant="caption" tone="secondary">
-          {describeList('Allowed models', existing.allowed_models)}
+        <Text
+          variant="caption"
+          tone="secondary"
+          accessibilityLabel={describeList('Allowed models', existing.allowed_models)}
+        >
+          {describeListPreview('Allowed models', existing.allowed_models)}
         </Text>
         {existing.ignored_models && existing.ignored_models.length > 0 ? (
-          <Text variant="caption" tone="secondary">
-            {describeList('Ignored models', existing.ignored_models)}
+          <Text
+            variant="caption"
+            tone="secondary"
+            accessibilityLabel={describeList('Ignored models', existing.ignored_models)}
+          >
+            {describeListPreview('Ignored models', existing.ignored_models)}
           </Text>
         ) : null}
-        <Text variant="caption" tone="secondary">
-          {describeList('Allowed providers', existing.allowed_providers)}
+        <Text
+          variant="caption"
+          tone="secondary"
+          accessibilityLabel={describeList('Allowed providers', existing.allowed_providers)}
+        >
+          {describeListPreview('Allowed providers', existing.allowed_providers)}
         </Text>
         {existing.ignored_providers && existing.ignored_providers.length > 0 ? (
-          <Text variant="caption" tone="secondary">
-            {describeList('Ignored providers', existing.ignored_providers)}
+          <Text
+            variant="caption"
+            tone="secondary"
+            accessibilityLabel={describeList('Ignored providers', existing.ignored_providers)}
+          >
+            {describeListPreview('Ignored providers', existing.ignored_providers)}
           </Text>
         ) : null}
         <Text variant="caption" tone="secondary">
@@ -781,19 +811,27 @@ function GuardrailSheet({
   const update = useUpdateGuardrail(tier);
   const pending = create.isPending || update.isPending;
 
-  // Server-named Retry-After (#20): the sheet renders ErrorState without its
-  // own retry button, so the wait must gate the real Create/Save. The sheet
-  // owns a 1s tick because ErrorState's countdown interval re-renders only
-  // itself.
+  // Server-named Retry-After (#20/#10, the BYOK pattern): the sheet renders
+  // ErrorState without its own retry button, so the wait must gate the real
+  // Create/Save. One timeout at the remaining wait (chunked at 60s so a far
+  // deadline still re-arms if the error changes), re-armed on error change —
+  // the sheet re-renders once at expiry instead of ticking every second for
+  // the whole Retry-After wait.
   const [retryWaitNow, setRetryWaitNow] = useState(() => Date.now());
   const sheetError = (create.error ?? update.error) as ApiError | null;
+  // Between timer fires `retryWaitNow` is stale (mount time), so this
+  // render-derived remaining can overstate the wait — but only ever
+  // overstate, so `retryWaiting` stays correctly true until the timer
+  // below (which arms on a fresh `Date.now()` reading) fires and re-stamps.
   const retryRemainingMs = sheetError ? retryAfterRemainingMs(sheetError, retryWaitNow) : 0;
   const retryWaiting = retryRemainingMs > 0;
   useEffect(() => {
-    if (!retryWaiting) return;
-    const id = setInterval(() => setRetryWaitNow(Date.now()), 1_000);
-    return () => clearInterval(id);
-  }, [sheetError, retryWaiting]);
+    if (!sheetError) return;
+    const freshRemainingMs = retryAfterRemainingMs(sheetError, Date.now());
+    if (freshRemainingMs <= 0) return;
+    const id = setTimeout(() => setRetryWaitNow(Date.now()), Math.min(freshRemainingMs, 60_000));
+    return () => clearTimeout(id);
+  }, [sheetError, retryWaitNow]);
   // Ambiguous create failure (#19): the request may have landed, so Create
   // stays disabled until the sheet is closed/reopened (the remount clears
   // the mutation error) — a warning above a live Create button left the
@@ -809,6 +847,7 @@ function GuardrailSheet({
   // synchronously in the handler would miss.
   const confirmHeadingRef = useRef<View>(null);
   const nameInputRef = useRef<TextInput | null>(null);
+  const capInputRef = useRef<TextInput | null>(null);
   const pendingFocusRef = useRef<'confirm' | 'name' | null>(null);
 
   // Mount-time seed constants (#13). The sheet is keyed by guardrail id, so
@@ -1053,9 +1092,16 @@ function GuardrailSheet({
     // (#23, the BYOK workspace-error pattern): mark the offending fields
     // touched so their errors render, and announce the first one.
     if (rawNameError || rawCapError) {
+      // Focus the first invalid field (#19): it is already mounted, so focus
+      // lands now and survives the touched re-render. Announce here only
+      // when that field's error was already showing — an untouched field's
+      // new error announces itself on the transition (the TextField effect),
+      // so announcing here too spoke the same error twice.
+      const firstInvalidAlreadyShown = rawNameError ? nameTouched : capTouched;
       if (rawNameError) setNameTouched(true);
       if (rawCapError) setCapTouched(true);
-      announce(rawNameError ?? rawCapError ?? '');
+      focusAccessibilityNode(rawNameError ? nameInputRef.current : capInputRef.current);
+      if (firstInvalidAlreadyShown) announce(rawNameError ?? rawCapError ?? '');
       return;
     }
     // Ambiguous create (#19) and server-named Retry-After (#20) gate the
@@ -1191,6 +1237,8 @@ function GuardrailSheet({
     zdrValues,
     ambiguousCreateError,
     retryWaiting,
+    nameTouched,
+    capTouched,
   ]);
 
   const error = sheetError;
@@ -1342,6 +1390,7 @@ function GuardrailSheet({
               {capMode === 'capped' ? (
                 <View style={{ gap: theme.spacing.md }}>
                   <TextField
+                    inputRef={capInputRef}
                     accessibilityLabel="Guardrail cap in US dollars"
                     value={capText}
                     onChangeText={changeCapText}
@@ -1427,16 +1476,22 @@ function GuardrailSheet({
               tone="info"
               compact
               title="Managed on the web"
-              body="Allowed and ignored lists, training flags and content filters are edited in the web editor. This app shows them but does not change them."
+              body={
+                existing
+                  ? 'Allowed and ignored lists, training flags and content filters are edited in the web editor. This app shows them but does not change them.'
+                  : 'Allowed and ignored lists, training flags and content filters are managed in the web editor, not in this app.'
+              }
             />
             <Button
-              label="Open web editor"
+              label="Open key settings"
               variant="secondary"
               size="sm"
-              onPress={() => openExternal(KEYS_URL)}
+              onPress={() =>
+                void openExternalOrSay(KEYS_URL, announce, 'openrouter.ai/settings/keys')
+              }
               leading={<Icon name="external" size={14} />}
               style={{ alignSelf: 'flex-start' }}
-              accessibilityHint="Opens OpenRouter key settings in your browser, where these lists are managed"
+              accessibilityHint="Opens OpenRouter key settings in your browser"
             />
           </View>
 
@@ -1510,6 +1565,591 @@ function Field({
 /* --------------------------------------------------------- guardrail card -- */
 
 /**
+ * The collapsed card's sighted facts (#11, mirroring BYOK's
+ * `CredentialFacts` split): the header row, its description line and the
+ * workspace scope line. Memoized on the guardrail + counts identities, so
+ * a broadcast delete flight — which still re-renders the card shell and
+ * the actions block below — never re-joins this block's strings. The
+ * header accessibility label is memoized here on the guardrail itself,
+ * exactly as BYOK memoizes its row label on the credential.
+ */
+const GuardrailCardFacts = memo(function GuardrailCardFacts({
+  guardrail,
+  assignmentCounts,
+  workspaceName,
+  workspacesKnown,
+  showDefault,
+}: {
+  guardrail: Guardrail;
+  assignmentCounts: { keyCount: number; memberCount: number } | null;
+  workspaceName: string | null;
+  workspacesKnown: boolean;
+  showDefault: boolean;
+}) {
+  const theme = useTheme();
+  const { capLabel, summary, headerLabel } = useMemo(() => {
+    const capLabel = formatCapWithPeriod(guardrail);
+    // The cap in words for the header's accessibility label (#2): the
+    // sighted subtitle no longer repeats the cap the value column states,
+    // but the one-stop header label must still carry it — '$100 / daily
+    // cap', 'No spend cap', 'Cap unavailable' — or screen-reader users
+    // lose the cap fact entirely.
+    const capA11yLabel =
+      capLabel === NO_SPEND_CAP_LABEL || capLabel === CAP_UNAVAILABLE_LABEL
+        ? capLabel
+        : `${capLabel} cap`;
+    const summary = guardrailSummary(guardrail, assignmentCounts);
+    return {
+      capLabel,
+      summary,
+      headerLabel: `${guardrail.name}${guardrail.description ? `, ${guardrail.description}` : ''}, ${capA11yLabel}, ${summary}${showDefault ? ', default guardrail for a workspace' : ''}`,
+    };
+  }, [guardrail, assignmentCounts, showDefault]);
+  return (
+    <>
+      <ListRow
+        title={guardrail.name}
+        subtitle={summary}
+        value={capLabel}
+        valueTone={
+          capLabel === NO_SPEND_CAP_LABEL || capLabel === CAP_UNAVAILABLE_LABEL
+            ? 'tertiary'
+            : 'primary'
+        }
+        accessibilityLabel={headerLabel}
+        trailing={
+          showDefault ? (
+            <View style={{ flexDirection: 'row', gap: theme.spacing.xs }}>
+              <Chip label="Default" tone="neutral" />
+            </View>
+          ) : undefined
+        }
+      />
+
+      {/* The description is its own line (#2): the subtitle always carries the
+          summary (cap · ZDR · who it governs) sighted users need collapsed,
+          instead of the encouraged description silently demoting it. */}
+      {guardrail.description ? (
+        <View style={{ paddingHorizontal: theme.spacing.lg }}>
+          <Text variant="caption" tone="secondary">
+            {guardrail.description}
+          </Text>
+        </View>
+      ) : null}
+
+      <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.xxs }}>
+        <Text variant="caption" tone="secondary">
+          {workspaceName ??
+            (!guardrail.workspace_id
+              ? 'Account-wide'
+              : workspacesKnown
+                ? 'Unknown workspace'
+                : 'Workspace not loaded yet')}
+        </Text>
+        {guardrail.workspace_id ? (
+          <Text variant="mono" tone="tertiary">
+            {guardrail.workspace_id.slice(0, 8)}
+          </Text>
+        ) : null}
+      </View>
+    </>
+  );
+});
+
+/**
+ * The expanded card's policy facts and assignment sections (#11): the
+ * second facts block, rendered as the actions block's children between
+ * the Edit/Show-details row and the danger zone, so the visual order is
+ * unchanged while this (heavy) subtree stays memo-isolated from a delete
+ * flight's broadcast re-render. Its derived strings — list states, ZDR
+ * coverage, BYOK-counted wording and their accessibility labels — are
+ * memoized on the guardrail itself.
+ */
+const GuardrailCardDetails = memo(function GuardrailCardDetails({
+  guardrail,
+  tier,
+  online,
+  rosterKeys,
+  rosterMembers,
+  keysRosterOfflinePending,
+  membersRosterOfflinePending,
+  keysRosterFailed,
+  membersRosterFailed,
+  keysRosterBusy,
+  keysRosterPaused,
+  membersRosterBusy,
+  membersRosterPaused,
+  keysAssignmentPending,
+  membersAssignmentPending,
+  keysAssignmentError,
+  membersAssignmentError,
+  keysPickerState,
+  membersPickerState,
+  showDefault,
+  workspaceName,
+  onRetryKeysRoster,
+  onRetryMembersRoster,
+  onPickerStateChange,
+  onAssignKeys,
+  onRemoveKeys,
+  onAssignMembers,
+  onRemoveMembers,
+}: {
+  guardrail: Guardrail;
+  tier: CredentialTier | null;
+  online: boolean;
+  rosterKeys: ApiKey[] | undefined;
+  rosterMembers: OrganizationMember[] | undefined;
+  keysRosterOfflinePending: boolean;
+  membersRosterOfflinePending: boolean;
+  keysRosterFailed: boolean;
+  membersRosterFailed: boolean;
+  keysRosterBusy: boolean;
+  keysRosterPaused: boolean;
+  membersRosterBusy: boolean;
+  membersRosterPaused: boolean;
+  keysAssignmentPending: boolean;
+  membersAssignmentPending: boolean;
+  keysAssignmentError: ApiError | null;
+  membersAssignmentError: ApiError | null;
+  keysPickerState: AssignmentPickerState;
+  membersPickerState: AssignmentPickerState;
+  showDefault: boolean;
+  workspaceName: string | null;
+  onRetryKeysRoster: () => void;
+  onRetryMembersRoster: () => void;
+  onPickerStateChange: (
+    pickerKey: string,
+    updater: (previous: AssignmentPickerState) => AssignmentPickerState
+  ) => void;
+  onAssignKeys: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+  onRemoveKeys: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+  onAssignMembers: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+  onRemoveMembers: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+}) {
+  const theme = useTheme();
+  const {
+    models,
+    providers,
+    regions,
+    zdrSubtitle,
+    zdrValue,
+    zdrValueTone,
+    zdrA11yLabel,
+    byokSubtitle,
+    byokValue,
+    byokA11yLabel,
+  } = useMemo(() => {
+    const zdrOn = zdrProviders(guardrail);
+    const byokState = triState(guardrail.include_byok_in_budgets);
+    // A usable cap is a positive one (#18): zero reads as no cap, and a
+    // negative stored value is invalid data, not a functioning containment cap.
+    const hasCap = typeof guardrail.limit_usd === 'number' && guardrail.limit_usd > 0;
+    const zdrSubtitle =
+      zdrOn.length > 0 ? `ZDR on for ${zdrOn.map(zdrDisplayName).join(', ')}` : 'ZDR off';
+    const zdrValue =
+      zdrOn.length === ZDR_PROVIDERS.length
+        ? 'All listed'
+        : zdrOn.length > 0
+          ? `${zdrOn.length} of ${ZDR_PROVIDERS.length}`
+          : 'Off';
+    const byokSubtitle =
+      byokState === 'unset' ? 'Not set — the account default applies.' : undefined;
+    const byokValue = !hasCap
+      ? 'No cap set'
+      : byokState === 'on'
+        ? 'Counted'
+        : byokState === 'off'
+          ? 'Not counted'
+          : 'Not set';
+    return {
+      models: listState(guardrail.allowed_models),
+      providers: listState(guardrail.allowed_providers),
+      regions: listState(guardrail.allowed_data_regions),
+      // 'ZDR on for …' (#6): the editor hedges 'where supported' for providers
+      // that cannot honour ZDR, so the card must not assert enforcement.
+      zdrSubtitle,
+      zdrValue,
+      // Partial coverage is not a success (#3): accent only at full coverage,
+      // the warning tone for partial, secondary when off.
+      zdrValueTone:
+        zdrOn.length === ZDR_PROVIDERS.length
+          ? ('accent' as const)
+          : zdrOn.length > 0
+            ? ('warning' as const)
+            : ('secondary' as const),
+      zdrA11yLabel: `Zero data retention, ${zdrSubtitle}, ${zdrValue}`,
+      byokSubtitle,
+      byokValue,
+      byokA11yLabel: byokSubtitle
+        ? `BYOK spend in this cap, ${byokSubtitle}, ${byokValue}`
+        : `BYOK spend in this cap, ${byokValue}`,
+    };
+  }, [guardrail]);
+  return (
+    <>
+      {/* ------------------------------------------------------ policy -- */}
+      <RowGroup>
+        <PolicyFactRow
+          label="Models"
+          stateLabel={models.label}
+          stateTone={models.tone}
+          stateShort={models.short}
+          list={guardrail.allowed_models}
+          ignored={guardrail.ignored_models}
+        />
+        <PolicyFactRow
+          label="Providers"
+          stateLabel={providers.label}
+          stateTone={providers.tone}
+          stateShort={providers.short}
+          list={guardrail.allowed_providers}
+          ignored={guardrail.ignored_providers}
+        />
+        <PolicyFactRow
+          label="Data regions"
+          stateLabel={regions.label}
+          stateTone={regions.tone}
+          stateShort={regions.short}
+          list={guardrail.allowed_data_regions}
+        />
+        <ListRow
+          title="Zero data retention"
+          subtitle={zdrSubtitle}
+          value={zdrValue}
+          valueTone={zdrValueTone}
+          accessibilityLabel={zdrA11yLabel}
+        />
+        <ListRow
+          title="BYOK spend in this cap"
+          subtitle={byokSubtitle}
+          value={byokValue}
+          valueTone="secondary"
+          accessibilityLabel={byokA11yLabel}
+        />
+      </RowGroup>
+
+      {/* -------------------------------------------------- filters -- */}
+      {guardrail.content_filter_builtins?.length ? (
+        <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.xs }}>
+          <Text variant="overline" tone="tertiary" accessibilityRole="header">
+            Content filters
+          </Text>
+          <RowGroup>
+            {guardrail.content_filter_builtins.map((entry) => {
+              const known = BUILTIN_FILTERS.find((f) => f.slug === entry.slug);
+              const filterLabel = known?.label ?? entry.slug;
+              const action = filterActionLabel(guardrail, entry.slug);
+              const scope = entry.scan_scope ? entry.scan_scope.replace(/_/g, ' ') : undefined;
+              return (
+                <ListRow
+                  key={entry.slug}
+                  inset
+                  title={filterLabel}
+                  value={action}
+                  valueTone={entry.action === 'block' ? 'danger' : 'secondary'}
+                  detail={scope}
+                  accessibilityLabel={
+                    scope ? `${filterLabel}, ${action}, ${scope}` : `${filterLabel}, ${action}`
+                  }
+                />
+              );
+            })}
+          </RowGroup>
+        </View>
+      ) : null}
+
+      {/* The keys roster's offline-pending is gated on this card's own
+              picker being open (#14): the roster read is disabled until a
+              picker opens, so an unattempted read must never flip this
+              section into "Offline — not read" when connectivity drops. */}
+      <GuardrailExpandedAssignments
+        guardrailId={guardrail.id}
+        guardrailName={guardrail.name}
+        isDefault={showDefault}
+        workspaceName={workspaceName}
+        tier={tier}
+        online={online}
+        rosterKeys={rosterKeys}
+        rosterMembers={rosterMembers}
+        keysRosterOfflinePending={keysPickerState.picking && keysRosterOfflinePending}
+        membersRosterOfflinePending={membersRosterOfflinePending}
+        keysRosterFailed={keysRosterFailed}
+        membersRosterFailed={membersRosterFailed}
+        keysRosterBusy={keysRosterBusy}
+        keysRosterPaused={keysRosterPaused}
+        membersRosterBusy={membersRosterBusy}
+        membersRosterPaused={membersRosterPaused}
+        keysAssignmentPending={keysAssignmentPending}
+        membersAssignmentPending={membersAssignmentPending}
+        keysAssignmentError={keysAssignmentError}
+        membersAssignmentError={membersAssignmentError}
+        onRetryKeysRoster={onRetryKeysRoster}
+        onRetryMembersRoster={onRetryMembersRoster}
+        keysPickerState={keysPickerState}
+        membersPickerState={membersPickerState}
+        onPickerStateChange={onPickerStateChange}
+        onAssignKeys={onAssignKeys}
+        onRemoveKeys={onRemoveKeys}
+        onAssignMembers={onAssignMembers}
+        onRemoveMembers={onRemoveMembers}
+      />
+    </>
+  );
+});
+
+/**
+ * The card's action blocks (#11, mirroring BYOK's `CredentialActions`):
+ * the Edit / Show-details row, this card's expanded details (passed as
+ * children, so they render between the buttons and the danger zone
+ * exactly as before), and the Created line with the Delete trigger /
+ * confirmation. This is the only part of the card that receives the
+ * broadcast `deleteBusy` / own-card `deletePending` props, so a delete
+ * flight re-renders just this small block on every card — and the
+ * safety property is preserved here: while any delete is in flight,
+ * every card's Delete controls stay disabled. Its accessibility strings
+ * are memoized on the guardrail itself, so the flight's re-render does
+ * not re-join them either.
+ */
+const GuardrailCardActions = memo(function GuardrailCardActions({
+  guardrail,
+  expanded,
+  showDefault,
+  workspaceName,
+  confirmingDelete,
+  deleteBusy,
+  deletePending,
+  deleteError,
+  onEdit,
+  onRegisterEditInvoker,
+  onToggleExpanded,
+  onDelete,
+  onRequestDeleteConfirm,
+  onCancelDeleteConfirm,
+  children,
+}: {
+  guardrail: Guardrail;
+  expanded: boolean;
+  showDefault: boolean;
+  workspaceName: string | null;
+  confirmingDelete: boolean;
+  /**
+   * Whether *any* card's delete is in flight. While true, every card except
+   * the pending one's own confirm controls is disabled — a second
+   * `mutate()` on the shared observer would detach it from the first delete
+   * and swallow that delete's callbacks and error.
+   */
+  deleteBusy: boolean;
+  /** This card's own delete in flight (mutation variables === this id). */
+  deletePending: boolean;
+  /** This card's retained delete failure, keyed by id in screen state. */
+  deleteError: ApiError | null;
+  onEdit: (guardrail: Guardrail) => void;
+  onRegisterEditInvoker: (guardrailId: string, node: View | null) => void;
+  onToggleExpanded: (guardrailId: string) => void;
+  onDelete: (guardrailId: string, onDone: () => void) => void;
+  onRequestDeleteConfirm: (guardrailId: string) => void;
+  onCancelDeleteConfirm: (guardrailId: string) => void;
+  children?: React.ReactNode;
+}) {
+  const theme = useTheme();
+
+  const {
+    editLabel,
+    toggleText,
+    toggleLabel,
+    toggleHint,
+    deleteLabel,
+    confirmLabel,
+    createdLabel,
+  } = useMemo(
+    () => ({
+      editLabel: `Edit ${guardrail.name}`,
+      toggleText: expanded ? 'Hide details' : 'Show details',
+      toggleLabel: `${expanded ? 'Hide' : 'Show'} details for ${guardrail.name}`,
+      toggleHint: expanded
+        ? 'Hides the policy details and the keys and members this guardrail applies to'
+        : 'Shows the policy details and lists the keys and members this guardrail applies to',
+      deleteLabel: `Delete ${guardrail.name}`,
+      confirmLabel: `Delete ${guardrail.name}? Every key and member governed by this policy stops being restricted by it immediately. There is no restore, and the restriction does not come back on its own.${showDefault ? ` This is the default guardrail for ${workspaceName ?? 'a workspace'} — deleting it removes the default policy for that workspace.` : ''}`,
+      createdLabel: `Created ${formatTimestamp(guardrail.created_at)}`,
+    }),
+    [guardrail, expanded, showDefault, workspaceName]
+  );
+
+  // The delete confirmation replaces the focused Delete trigger in place;
+  // without help a screen reader double-tap lands nowhere and says nothing.
+  // Announce the question (Android's only channel) and move focus to the
+  // confirmation heading block (iOS `setAccessibilityFocus`).
+  const deleteConfirmRef = useRef<View>(null);
+  useEffect(() => {
+    if (!confirmingDelete) return;
+    announce(
+      `Delete ${guardrail.name}?${
+        showDefault ? ` This is the default guardrail for ${workspaceName ?? 'a workspace'}.` : ''
+      }`
+    );
+    // The ref host is an accessible header node (below): a plain View is
+    // not an accessibility element on iOS, so focusing it was a no-op.
+    focusAccessibilityNode(deleteConfirmRef.current);
+  }, [confirmingDelete, guardrail.name, showDefault, workspaceName]);
+
+  const handleRemove = useCallback(() => {
+    onDelete(guardrail.id, () => onCancelDeleteConfirm(guardrail.id));
+  }, [guardrail.id, onDelete, onCancelDeleteConfirm]);
+
+  const handleRequestDeleteConfirm = useCallback(() => {
+    onRequestDeleteConfirm(guardrail.id);
+  }, [guardrail.id, onRequestDeleteConfirm]);
+
+  // While this guardrail's own delete is in flight, Edit and the expand
+  // toggle are inert (#15): editing a dying guardrail races its deletion —
+  // a save landing after DELETE is silently discarded, one landing before a
+  // failed DELETE's retry confuses the sheet — and expanding mounts detail
+  // reads for a record that is going away. Scoped to this card only.
+  const handleToggleExpanded = useCallback(() => {
+    if (deletePending) return;
+    onToggleExpanded(guardrail.id);
+  }, [deletePending, guardrail.id, onToggleExpanded]);
+
+  const handleEdit = useCallback(() => {
+    if (deletePending) return;
+    onEdit(guardrail);
+  }, [deletePending, guardrail, onEdit]);
+
+  const handleRegisterEditInvoker = useCallback(
+    (node: View | null) => onRegisterEditInvoker(guardrail.id, node),
+    [guardrail.id, onRegisterEditInvoker]
+  );
+
+  return (
+    <>
+      {/* ----------------------------------------------- assignments -- */}
+      <View
+        style={{
+          paddingHorizontal: theme.spacing.lg,
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          gap: theme.spacing.sm,
+        }}
+      >
+        <Button
+          ref={handleRegisterEditInvoker}
+          label="Edit"
+          variant="secondary"
+          size="sm"
+          onPress={handleEdit}
+          disabled={deletePending}
+          accessibilityLabel={editLabel}
+          accessibilityHint="Opens the editor for this guardrail's policy"
+        />
+        <Button
+          label={toggleText}
+          accessibilityLabel={toggleLabel}
+          variant="secondary"
+          size="sm"
+          onPress={handleToggleExpanded}
+          disabled={deletePending}
+          expanded={expanded}
+          accessibilityHint={toggleHint}
+        />
+      </View>
+
+      {children}
+      {/* ---------------------------------------------------- danger -- */}
+      <View
+        style={{
+          paddingHorizontal: theme.spacing.lg,
+          paddingBottom: theme.spacing.md,
+          gap: theme.spacing.sm,
+        }}
+      >
+        <Text variant="micro" tone="tertiary">
+          {createdLabel}
+        </Text>
+        {confirmingDelete ? (
+          <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.sm }}>
+            {/* Only the heading/body block is the focusable header node
+                (#24): a plain View is not an accessibility element on iOS,
+                so focusing it was a no-op. The buttons stay siblings
+                outside it so they remain independent SR stops. */}
+            <View
+              ref={deleteConfirmRef}
+              accessible
+              accessibilityRole="header"
+              accessibilityLabel={confirmLabel}
+              style={{ gap: theme.spacing.sm }}
+            >
+              <Text variant="bodyStrong" tone="danger">
+                Delete {guardrail.name}?
+              </Text>
+              <Text variant="caption" tone="secondary">
+                Every key and member governed by this policy stops being restricted by it
+                immediately. There is no restore, and the restriction does not come back on its own.
+                {showDefault
+                  ? ` This is the default guardrail for ${workspaceName ?? 'a workspace'} — deleting it removes the default policy for that workspace.`
+                  : ''}
+              </Text>
+            </View>
+            {deleteError ? <ErrorState error={deleteError} compact /> : null}
+            <View style={{ gap: theme.spacing.sm }}>
+              <Button
+                label="Keep it"
+                variant="secondary"
+                block
+                onPress={() => {
+                  if (deletePending) return;
+                  onCancelDeleteConfirm(guardrail.id);
+                }}
+                disabled={deletePending}
+              />
+              <Button
+                label="Delete permanently"
+                variant="destructive"
+                filledDanger
+                block
+                onPress={handleRemove}
+                loading={deletePending}
+                disabled={deleteBusy && !deletePending}
+                accessibilityHint="Deletes this guardrail and stops it restricting any key or member"
+              />
+            </View>
+          </View>
+        ) : (
+          <Button
+            label="Delete guardrail"
+            variant="destructive"
+            size="sm"
+            accessibilityLabel={deleteLabel}
+            onPress={handleRequestDeleteConfirm}
+            disabled={deleteBusy}
+            loading={deletePending}
+            style={{ alignSelf: 'flex-start' }}
+            accessibilityHint="Asks for confirmation before deleting this guardrail"
+          />
+        )}
+      </View>
+    </>
+  );
+});
+
+/**
  * One guardrail card. Memoized, and deliberately hook-free beyond local UI
  * state: it used to create ~9 query/mutation observers per card (detail
  * reads, both rosters, four assignment mutations, delete), so a list of N
@@ -1517,10 +2157,11 @@ function Field({
  *
  * Now the collapsed card costs zero observers — its count comes from the
  * screen's one bulk grouping and the rosters are the screen's single reads,
- * enabled only while some card is expanded. The detail reads and assignment
- * mutations live in `GuardrailExpandedAssignments`, mounted only while this
- * card is expanded, so each expanded card owns its mutations outright and
- * one card's pending/error can never render on another. Delete is the one
+ * enabled only while some card is expanded. The detail reads live in
+ * `GuardrailExpandedAssignments`, mounted only while this card is expanded;
+ * the assignment mutations are screen-level (like delete, below), because a
+ * card collapsing mid-flight must not lose an outcome with its observers
+ * (#12). Delete is the one
  * exception that stays visible collapsed, so it is a screen-level mutation:
  * while any delete is in flight every card's Delete trigger is disabled
  * (starting a second delete on the shared observer would supersede the
@@ -1530,6 +2171,13 @@ function Field({
  * state, keyed by guardrail id, because the virtualized list unmounts rows
  * scrolled beyond its window — card-local state would reset on remount,
  * dropping an open confirmation or a half-made picker selection.
+ *
+ * The card body is split (#11, the BYOK `CredentialFacts`/`CredentialActions`
+ * pattern): `GuardrailCardFacts` and `GuardrailCardDetails` are memo-isolated
+ * and never receive the broadcast `deleteBusy` prop, so one card's delete
+ * flight re-renders only the small `GuardrailCardActions` block (which keeps
+ * every card's Delete controls disabled for the flight) instead of
+ * re-joining every visible card's facts.
  */
 const GuardrailCard = memo(function GuardrailCard({
   guardrail,
@@ -1546,6 +2194,14 @@ const GuardrailCard = memo(function GuardrailCard({
   membersRosterOfflinePending,
   keysRosterFailed,
   membersRosterFailed,
+  keysRosterBusy,
+  keysRosterPaused,
+  membersRosterBusy,
+  membersRosterPaused,
+  keysAssignmentPending,
+  membersAssignmentPending,
+  keysAssignmentError,
+  membersAssignmentError,
   confirmingDelete,
   deleteBusy,
   deletePending,
@@ -1561,6 +2217,10 @@ const GuardrailCard = memo(function GuardrailCard({
   onRequestDeleteConfirm,
   onCancelDeleteConfirm,
   onPickerStateChange,
+  onAssignKeys,
+  onRemoveKeys,
+  onAssignMembers,
+  onRemoveMembers,
 }: {
   guardrail: Guardrail;
   tier: CredentialTier | null;
@@ -1626,241 +2286,80 @@ const GuardrailCard = memo(function GuardrailCard({
     pickerKey: string,
     updater: (previous: AssignmentPickerState) => AssignmentPickerState
   ) => void;
+  /** Roster busy/paused flags for the sections' PartialNotices (#15). */
+  keysRosterBusy: boolean;
+  keysRosterPaused: boolean;
+  membersRosterBusy: boolean;
+  membersRosterPaused: boolean;
+  /**
+   * Screen-level assignment mutations (#12): pending is kind-wide (the
+   * shared observer's — a second start is refused, the deleteBusy pattern),
+   * errors are retained per guardrail id and kind in screen state.
+   */
+  keysAssignmentPending: boolean;
+  membersAssignmentPending: boolean;
+  keysAssignmentError: ApiError | null;
+  membersAssignmentError: ApiError | null;
+  onAssignKeys: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+  onRemoveKeys: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+  onAssignMembers: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+  onRemoveMembers: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
 }) {
   const theme = useTheme();
 
-  const zdrOn = zdrProviders(guardrail);
-  const models = listState(guardrail.allowed_models);
-  const providers = listState(guardrail.allowed_providers);
-  const regions = listState(guardrail.allowed_data_regions);
-  const capLabel = formatCapWithPeriod(guardrail);
-  const summary = guardrailSummary(guardrail, assignmentCounts);
-  const byokState = triState(guardrail.include_byok_in_budgets);
-  // A usable cap is a positive one (#18): zero reads as no cap, and a
-  // negative stored value is invalid data, not a functioning containment cap.
-  const hasCap = typeof guardrail.limit_usd === 'number' && guardrail.limit_usd > 0;
-  const zdrSubtitle =
-    zdrOn.length > 0 ? `Enforced for ${zdrOn.map(zdrDisplayName).join(', ')}` : 'Not enforced';
-  const zdrValue =
-    zdrOn.length === ZDR_PROVIDERS.length
-      ? 'All listed'
-      : zdrOn.length > 0
-        ? `${zdrOn.length} of ${ZDR_PROVIDERS.length}`
-        : 'Off';
-  const byokSubtitle = byokState === 'unset' ? 'Not set — the account default applies.' : undefined;
-  const byokValue = !hasCap
-    ? 'No cap set'
-    : byokState === 'on'
-      ? 'Counted'
-      : byokState === 'off'
-        ? 'Not counted'
-        : 'Not set';
   // While the roster is unknown, default-ness is not a fact yet (#22): the
   // chip and every "default guardrail" claim wait for the loaded roster.
   const showDefault = workspacesKnown && isDefault;
 
-  // The delete confirmation replaces the focused Delete trigger in place;
-  // without help a screen reader double-tap lands nowhere and says nothing.
-  // Announce the question (Android's only channel) and move focus to the
-  // confirmation heading block (iOS `setAccessibilityFocus`).
-  const deleteConfirmRef = useRef<View>(null);
-  useEffect(() => {
-    if (!confirmingDelete) return;
-    announce(
-      `Delete ${guardrail.name}?${
-        showDefault ? ` This is the default guardrail for ${workspaceName ?? 'a workspace'}.` : ''
-      }`
-    );
-    // The ref host is an accessible header node (below): a plain View is
-    // not an accessibility element on iOS, so focusing it was a no-op.
-    focusAccessibilityNode(deleteConfirmRef.current);
-  }, [confirmingDelete, guardrail.name, showDefault, workspaceName]);
-
-  const handleRemove = useCallback(() => {
-    onDelete(guardrail.id, () => onCancelDeleteConfirm(guardrail.id));
-  }, [guardrail.id, onDelete, onCancelDeleteConfirm]);
-
-  const handleRequestDeleteConfirm = useCallback(() => {
-    onRequestDeleteConfirm(guardrail.id);
-  }, [guardrail.id, onRequestDeleteConfirm]);
-
-  // While this guardrail's own delete is in flight, Edit and the expand
-  // toggle are inert (#15): editing a dying guardrail races its deletion —
-  // a save landing after DELETE is silently discarded, one landing before a
-  // failed DELETE's retry confuses the sheet — and expanding mounts detail
-  // reads for a record that is going away. Scoped to this card only.
-  const handleToggleExpanded = useCallback(() => {
-    if (deletePending) return;
-    onToggleExpanded(guardrail.id);
-  }, [deletePending, guardrail.id, onToggleExpanded]);
-
-  const handleEdit = useCallback(() => {
-    if (deletePending) return;
-    onEdit(guardrail);
-  }, [deletePending, guardrail, onEdit]);
-
-  const handleRegisterEditInvoker = useCallback(
-    (node: View | null) => onRegisterEditInvoker(guardrail.id, node),
-    [guardrail.id, onRegisterEditInvoker]
-  );
-
+  // The shell only composes the memo-isolated blocks (#11): a broadcast
+  // delete flight re-renders this shell (its `deleteBusy` prop flipped),
+  // but the facts and details blocks bail out on their unchanged props
+  // and only the small actions block re-renders — with every card's
+  // Delete controls disabled for the flight, as before.
   return (
     <Surface level="base" style={{ gap: theme.spacing.sm }}>
-      <ListRow
-        title={guardrail.name}
-        subtitle={summary}
-        value={capLabel}
-        valueTone={
-          capLabel === NO_SPEND_CAP_LABEL || capLabel === 'Cap unavailable' ? 'tertiary' : 'primary'
-        }
-        accessibilityLabel={`${guardrail.name}${guardrail.description ? `, ${guardrail.description}` : ''}, ${summary}${showDefault ? ', default guardrail for a workspace' : ''}`}
-        trailing={
-          showDefault ? (
-            <View style={{ flexDirection: 'row', gap: theme.spacing.xs }}>
-              <Chip label="Default" tone="neutral" />
-            </View>
-          ) : undefined
-        }
+      <GuardrailCardFacts
+        guardrail={guardrail}
+        assignmentCounts={assignmentCounts}
+        workspaceName={workspaceName}
+        workspacesKnown={workspacesKnown}
+        showDefault={showDefault}
       />
-
-      {/* The description is its own line (#2): the subtitle always carries the
-          summary (cap · ZDR · who it governs) sighted users need collapsed,
-          instead of the encouraged description silently demoting it. */}
-      {guardrail.description ? (
-        <View style={{ paddingHorizontal: theme.spacing.lg }}>
-          <Text variant="caption" tone="secondary">
-            {guardrail.description}
-          </Text>
-        </View>
-      ) : null}
-
-      <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.xxs }}>
-        <Text variant="caption" tone="secondary">
-          {workspaceName ??
-            (!guardrail.workspace_id
-              ? 'Account-wide'
-              : workspacesKnown
-                ? 'Unknown workspace'
-                : 'Workspace not loaded yet')}
-        </Text>
-        {guardrail.workspace_id ? (
-          <Text variant="mono" tone="tertiary">
-            {guardrail.workspace_id.slice(0, 8)}
-          </Text>
-        ) : null}
-      </View>
-
-      {/* ----------------------------------------------- assignments -- */}
-      <View
-        style={{
-          paddingHorizontal: theme.spacing.lg,
-          flexDirection: 'row',
-          flexWrap: 'wrap',
-          gap: theme.spacing.sm,
-        }}
+      <GuardrailCardActions
+        guardrail={guardrail}
+        expanded={expanded}
+        showDefault={showDefault}
+        workspaceName={workspaceName}
+        confirmingDelete={confirmingDelete}
+        deleteBusy={deleteBusy}
+        deletePending={deletePending}
+        deleteError={deleteError}
+        onEdit={onEdit}
+        onRegisterEditInvoker={onRegisterEditInvoker}
+        onToggleExpanded={onToggleExpanded}
+        onDelete={onDelete}
+        onRequestDeleteConfirm={onRequestDeleteConfirm}
+        onCancelDeleteConfirm={onCancelDeleteConfirm}
       >
-        <Button
-          ref={handleRegisterEditInvoker}
-          label="Edit"
-          variant="secondary"
-          size="sm"
-          onPress={handleEdit}
-          disabled={deletePending}
-          accessibilityLabel={`Edit ${guardrail.name}`}
-          accessibilityHint="Opens the editor for this guardrail's policy"
-        />
-        <Button
-          label={expanded ? 'Hide details' : 'Show details'}
-          accessibilityLabel={`${expanded ? 'Hide' : 'Show'} details for ${guardrail.name}`}
-          variant="secondary"
-          size="sm"
-          onPress={handleToggleExpanded}
-          disabled={deletePending}
-          expanded={expanded}
-          accessibilityHint={
-            expanded
-              ? 'Hides the policy details and the keys and members this guardrail applies to'
-              : 'Shows the policy details and lists the keys and members this guardrail applies to'
-          }
-        />
-      </View>
-
-      {expanded ? (
-        <>
-          {/* ------------------------------------------------------ policy -- */}
-          <RowGroup>
-            <PolicyFactRow
-              label="Models"
-              state={models}
-              list={guardrail.allowed_models}
-              ignored={guardrail.ignored_models}
-            />
-            <PolicyFactRow
-              label="Providers"
-              state={providers}
-              list={guardrail.allowed_providers}
-              ignored={guardrail.ignored_providers}
-            />
-            <PolicyFactRow
-              label="Data regions"
-              state={regions}
-              list={guardrail.allowed_data_regions}
-            />
-            <ListRow
-              title="Zero data retention"
-              subtitle={zdrSubtitle}
-              value={zdrValue}
-              valueTone={zdrOn.length > 0 ? 'accent' : 'secondary'}
-              accessibilityLabel={`Zero data retention, ${zdrSubtitle}, ${zdrValue}`}
-            />
-            <ListRow
-              title="BYOK spend in this cap"
-              subtitle={byokSubtitle}
-              value={byokValue}
-              valueTone="secondary"
-              accessibilityLabel={
-                byokSubtitle
-                  ? `BYOK spend in this cap, ${byokSubtitle}, ${byokValue}`
-                  : `BYOK spend in this cap, ${byokValue}`
-              }
-            />
-          </RowGroup>
-
-          {/* -------------------------------------------------- filters -- */}
-          {guardrail.content_filter_builtins?.length ? (
-            <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.xs }}>
-              <Text variant="overline" tone="tertiary" accessibilityRole="header">
-                Content filters
-              </Text>
-              <RowGroup>
-                {guardrail.content_filter_builtins.map((entry) => {
-                  const known = BUILTIN_FILTERS.find((f) => f.slug === entry.slug);
-                  const filterLabel = known?.label ?? entry.slug;
-                  const action = filterActionLabel(guardrail, entry.slug);
-                  const scope = entry.scan_scope ? entry.scan_scope.replace(/_/g, ' ') : undefined;
-                  return (
-                    <ListRow
-                      key={entry.slug}
-                      inset
-                      title={filterLabel}
-                      value={action}
-                      valueTone={entry.action === 'block' ? 'danger' : 'secondary'}
-                      detail={scope}
-                      accessibilityLabel={
-                        scope ? `${filterLabel}, ${action}, ${scope}` : `${filterLabel}, ${action}`
-                      }
-                    />
-                  );
-                })}
-              </RowGroup>
-            </View>
-          ) : null}
-
-          <GuardrailExpandedAssignments
-            guardrailId={guardrail.id}
-            guardrailName={guardrail.name}
-            isDefault={showDefault}
-            workspaceName={workspaceName}
+        {expanded ? (
+          <GuardrailCardDetails
+            guardrail={guardrail}
             tier={tier}
             online={online}
             rosterKeys={rosterKeys}
@@ -1869,101 +2368,42 @@ const GuardrailCard = memo(function GuardrailCard({
             membersRosterOfflinePending={membersRosterOfflinePending}
             keysRosterFailed={keysRosterFailed}
             membersRosterFailed={membersRosterFailed}
-            onRetryKeysRoster={onRetryKeysRoster}
-            onRetryMembersRoster={onRetryMembersRoster}
+            keysRosterBusy={keysRosterBusy}
+            keysRosterPaused={keysRosterPaused}
+            membersRosterBusy={membersRosterPaused}
+            membersRosterPaused={membersRosterPaused}
+            keysAssignmentPending={keysAssignmentPending}
+            membersAssignmentPending={membersAssignmentPending}
+            keysAssignmentError={keysAssignmentError}
+            membersAssignmentError={membersAssignmentError}
             keysPickerState={keysPickerState}
             membersPickerState={membersPickerState}
+            showDefault={showDefault}
+            workspaceName={workspaceName}
+            onRetryKeysRoster={onRetryKeysRoster}
+            onRetryMembersRoster={onRetryMembersRoster}
             onPickerStateChange={onPickerStateChange}
+            onAssignKeys={onAssignKeys}
+            onRemoveKeys={onRemoveKeys}
+            onAssignMembers={onAssignMembers}
+            onRemoveMembers={onRemoveMembers}
           />
-        </>
-      ) : null}
-
-      {/* ---------------------------------------------------- danger -- */}
-      <View
-        style={{
-          paddingHorizontal: theme.spacing.lg,
-          paddingBottom: theme.spacing.md,
-          gap: theme.spacing.sm,
-        }}
-      >
-        <Text variant="micro" tone="tertiary">
-          Created {formatTimestamp(guardrail.created_at)}
-        </Text>
-        {confirmingDelete ? (
-          <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.sm }}>
-            {/* Only the heading/body block is the focusable header node
-                (#24): a plain View is not an accessibility element on iOS,
-                so focusing it was a no-op. The buttons stay siblings
-                outside it so they remain independent SR stops. */}
-            <View
-              ref={deleteConfirmRef}
-              accessible
-              accessibilityRole="header"
-              accessibilityLabel={`Delete ${guardrail.name}? Every key and member governed by this policy stops being restricted by it immediately. There is no restore, and the restriction does not come back on its own.${showDefault ? ` This is the default guardrail for ${workspaceName ?? 'a workspace'} — deleting it removes the default policy for that workspace.` : ''}`}
-              style={{ gap: theme.spacing.sm }}
-            >
-              <Text variant="bodyStrong" tone="danger">
-                Delete {guardrail.name}?
-              </Text>
-              <Text variant="caption" tone="secondary">
-                Every key and member governed by this policy stops being restricted by it
-                immediately. There is no restore, and the restriction does not come back on its own.
-                {showDefault
-                  ? ` This is the default guardrail for ${workspaceName ?? 'a workspace'} — deleting it removes the default policy for that workspace.`
-                  : ''}
-              </Text>
-            </View>
-            {deleteError ? <ErrorState error={deleteError} compact /> : null}
-            <View style={{ gap: theme.spacing.sm }}>
-              <Button
-                label="Keep it"
-                variant="secondary"
-                block
-                onPress={() => {
-                  if (deletePending) return;
-                  onCancelDeleteConfirm(guardrail.id);
-                }}
-                disabled={deletePending}
-              />
-              <Button
-                label="Delete permanently"
-                variant="destructive"
-                filledDanger
-                block
-                onPress={handleRemove}
-                loading={deletePending}
-                disabled={deleteBusy && !deletePending}
-                accessibilityHint="Deletes this guardrail and stops it restricting any key"
-              />
-            </View>
-          </View>
-        ) : (
-          <Button
-            label="Delete guardrail"
-            variant="destructive"
-            size="sm"
-            accessibilityLabel={`Delete ${guardrail.name}`}
-            onPress={handleRequestDeleteConfirm}
-            disabled={deleteBusy}
-            loading={deletePending}
-            style={{ alignSelf: 'flex-start' }}
-            accessibilityHint="Asks for confirmation before deleting this guardrail"
-          />
-        )}
-      </View>
+        ) : null}
+      </GuardrailCardActions>
     </Surface>
   );
 });
 
 /**
- * The expanded card's assignments: per-guardrail detail reads plus the
- * assign/unassign mutations.
+ * The expanded card's assignments: per-guardrail detail reads, with the
+ * screen's rosters and assignment mutations passed down.
  *
- * Mounted only while its card is expanded — conditional mounting is what
- * isolates it: collapsed cards create none of these observers, and each
- * expanded card owns its mutation instances outright, so one guardrail's
- * pending/error state can never render on another. The rosters are the
- * screen's single reads passed down; only the detail lists are per-card.
+ * Mounted only while its card is expanded, so collapsed cards create none
+ * of the per-card detail observers. The mutations themselves are
+ * screen-level (#12): collapsing or windowing this component away mid-flight
+ * must not take the operation's outcome with it — pending is kind-wide and
+ * errors are retained per guardrail+kind by the screen (the deleteErrors
+ * pattern), sliced back per card here.
  */
 function GuardrailExpandedAssignments({
   guardrailId,
@@ -1983,6 +2423,18 @@ function GuardrailExpandedAssignments({
   keysPickerState,
   membersPickerState,
   onPickerStateChange,
+  keysRosterBusy,
+  keysRosterPaused,
+  membersRosterBusy,
+  membersRosterPaused,
+  keysAssignmentPending,
+  membersAssignmentPending,
+  keysAssignmentError,
+  membersAssignmentError,
+  onAssignKeys: onAssignKeysFor,
+  onRemoveKeys: onRemoveKeysFor,
+  onAssignMembers: onAssignMembersFor,
+  onRemoveMembers: onRemoveMembersFor,
 }: {
   guardrailId: string;
   guardrailName: string;
@@ -1997,6 +2449,14 @@ function GuardrailExpandedAssignments({
   membersRosterOfflinePending: boolean;
   keysRosterFailed: boolean;
   membersRosterFailed: boolean;
+  keysRosterBusy: boolean;
+  keysRosterPaused: boolean;
+  membersRosterBusy: boolean;
+  membersRosterPaused: boolean;
+  keysAssignmentPending: boolean;
+  membersAssignmentPending: boolean;
+  keysAssignmentError: ApiError | null;
+  membersAssignmentError: ApiError | null;
   onRetryKeysRoster: () => void;
   onRetryMembersRoster: () => void;
   keysPickerState: AssignmentPickerState;
@@ -2005,13 +2465,35 @@ function GuardrailExpandedAssignments({
     pickerKey: string,
     updater: (previous: AssignmentPickerState) => AssignmentPickerState
   ) => void;
+  onAssignKeys: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+  onRemoveKeys: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+  onAssignMembers: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
+  onRemoveMembers: (
+    guardrailId: string,
+    ids: string[],
+    callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+  ) => void;
 }) {
   const theme = useTheme();
   const assignments = useGuardrailAssignments(tier, guardrailId, true);
-  const assignKeys = useAssignKeys(tier);
-  const unassignKeys = useUnassignKeys(tier);
-  const assignMembers = useAssignMembers(tier);
-  const unassignMembers = useUnassignMembers(tier);
+  // The four assignment mutations are screen-level (#12): this component
+  // unmounts on collapse or FlatList windowing, and a mutation observer
+  // local to it took its per-call success/error callbacks with it — the
+  // picker reopened with no result and no error. At screen level the
+  // callbacks survive the unmount, errors are retained per guardrail, and
+  // success still clears the (screen-owned) picker state.
 
   const membersList = useMemo(() => rosterMembers ?? [], [rosterMembers]);
   const keysList = useMemo(() => rosterKeys ?? [], [rosterKeys]);
@@ -2148,98 +2630,31 @@ function GuardrailExpandedAssignments({
     [assignedMembers, memberNameById]
   );
 
-  // Stable mutation callbacks (destructured `mutate` identities). No
-  // per-call counts invalidation: the assignment hooks already invalidate
-  // the bulk counts on settle — repeating it here bought a second full
-  // bulk walk per toggle for the same fact.
-  //
-  // Each wrapper also resets BOTH observers of its kind before mutating
-  // (#16): the section renders the first non-null error of the pair, so a
-  // failed assign's error would otherwise outlive a later successful
-  // unassign — and hide that unassign's own later failure behind it. The
-  // displayed error is then always the most recent operation's.
-  //
-  // The server's own changed-row count is threaded to the caller's
-  // onSuccess (#16): the announcement reports what the server actually
-  // assigned, not how many rows the picker had selected (an already-governed
-  // candidate changes nothing server-side). A non-number result (a drifted
-  // response shape) passes `undefined` and the caller falls back to its
-  // pick count.
-  const assignKeysMutate = assignKeys.mutate;
-  const unassignKeysMutate = unassignKeys.mutate;
-  const assignMembersMutate = assignMembers.mutate;
-  const unassignMembersMutate = unassignMembers.mutate;
-  const assignKeysReset = assignKeys.reset;
-  const unassignKeysReset = unassignKeys.reset;
-  const assignMembersReset = assignMembers.reset;
-  const unassignMembersReset = unassignMembers.reset;
+  // Bound wrappers over the screen-level mutations (#12): stable identities
+  // (guardrailId + the screen's stable handlers) so the memoized sections
+  // keep their bail-out. The screen wrapper threads the server's own
+  // changed-row count to onSuccess and retains failures per guardrail+kind,
+  // clearing the slot when a new operation of that kind starts — the
+  // displayed error is always the most recent operation's (#16).
   const handleAssignKeys = useCallback(
-    (ids: string[], callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }) => {
-      assignKeysReset();
-      unassignKeysReset();
-      assignKeysMutate(
-        { guardrailId, ids },
-        {
-          onSuccess: (data) =>
-            callbacks?.onSuccess?.(
-              typeof data === 'number' && Number.isFinite(data) ? data : undefined
-            ),
-          onError: () => callbacks?.onError?.(),
-        }
-      );
-    },
-    [assignKeysMutate, assignKeysReset, unassignKeysReset, guardrailId]
+    (ids: string[], callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }) =>
+      onAssignKeysFor(guardrailId, ids, callbacks),
+    [guardrailId, onAssignKeysFor]
   );
   const handleRemoveKeys = useCallback(
-    (ids: string[], callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }) => {
-      assignKeysReset();
-      unassignKeysReset();
-      unassignKeysMutate(
-        { guardrailId, ids },
-        {
-          onSuccess: (data) =>
-            callbacks?.onSuccess?.(
-              typeof data === 'number' && Number.isFinite(data) ? data : undefined
-            ),
-          onError: () => callbacks?.onError?.(),
-        }
-      );
-    },
-    [assignKeysReset, guardrailId, unassignKeysMutate, unassignKeysReset]
+    (ids: string[], callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }) =>
+      onRemoveKeysFor(guardrailId, ids, callbacks),
+    [guardrailId, onRemoveKeysFor]
   );
   const handleAssignMembers = useCallback(
-    (ids: string[], callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }) => {
-      assignMembersReset();
-      unassignMembersReset();
-      assignMembersMutate(
-        { guardrailId, ids },
-        {
-          onSuccess: (data) =>
-            callbacks?.onSuccess?.(
-              typeof data === 'number' && Number.isFinite(data) ? data : undefined
-            ),
-          onError: () => callbacks?.onError?.(),
-        }
-      );
-    },
-    [assignMembersMutate, assignMembersReset, unassignMembersReset, guardrailId]
+    (ids: string[], callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }) =>
+      onAssignMembersFor(guardrailId, ids, callbacks),
+    [guardrailId, onAssignMembersFor]
   );
   const handleRemoveMembers = useCallback(
-    (ids: string[], callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }) => {
-      assignMembersReset();
-      unassignMembersReset();
-      unassignMembersMutate(
-        { guardrailId, ids },
-        {
-          onSuccess: (data) =>
-            callbacks?.onSuccess?.(
-              typeof data === 'number' && Number.isFinite(data) ? data : undefined
-            ),
-          onError: () => callbacks?.onError?.(),
-        }
-      );
-    },
-    [assignMembersReset, guardrailId, unassignMembersMutate, unassignMembersReset]
+    (ids: string[], callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }) =>
+      onRemoveMembersFor(guardrailId, ids, callbacks),
+    [guardrailId, onRemoveMembersFor]
   );
 
   // Stable retry/load-failed props for the memoized sections (#9): fresh
@@ -2315,11 +2730,13 @@ function GuardrailExpandedAssignments({
         candidatesPending={rosterKeys === undefined && keysCandidatesUnavailable === null}
         candidatesUnavailable={keysCandidatesUnavailable}
         totalCount={keysTotalCount}
-        pending={assignKeys.isPending || unassignKeys.isPending}
-        error={(assignKeys.error ?? unassignKeys.error) as ApiError | null}
+        pending={keysAssignmentPending}
+        error={keysAssignmentError}
         isLoading={assignments.keys.isPending && !keysOfflinePending}
         offlinePending={keysOfflinePending}
         onOfflineRetry={offlineRetryKeys}
+        retryBusy={assignments.keys.isFetching || keysRosterBusy}
+        retryPaused={assignments.keys.fetchStatus === 'paused' || keysRosterPaused}
         loadFailed={keysLoadFailed}
         onAdd={handleAssignKeys}
         onRemove={handleRemoveKeys}
@@ -2338,11 +2755,13 @@ function GuardrailExpandedAssignments({
         candidatesPending={rosterMembers === undefined && membersCandidatesUnavailable === null}
         candidatesUnavailable={membersCandidatesUnavailable}
         totalCount={membersTotalCount}
-        pending={assignMembers.isPending || unassignMembers.isPending}
-        error={(assignMembers.error ?? unassignMembers.error) as ApiError | null}
+        pending={membersAssignmentPending}
+        error={membersAssignmentError}
         isLoading={assignments.members.isPending && !membersOfflinePending}
         offlinePending={membersOfflinePending}
         onOfflineRetry={offlineRetryMembers}
+        retryBusy={assignments.members.isFetching || membersRosterBusy}
+        retryPaused={assignments.members.fetchStatus === 'paused' || membersRosterPaused}
         loadFailed={membersLoadFailed}
         addControl={
           rosterMembers === undefined ? undefined : membersList.length === 0 ? 'none' : undefined
@@ -2372,39 +2791,58 @@ function GuardrailExpandedAssignments({
  * subtitle: a deny-list and an allow-list are opposites, and showing only
  * the allow-list would hide the exclusions.
  */
-function PolicyFactRow({
+const PolicyFactRow = memo(function PolicyFactRow({
   label,
-  state,
+  stateLabel,
+  stateTone,
+  stateShort,
   list,
   ignored,
 }: {
   label: string;
-  state: { label: string; tone: 'neutral' | 'accent' | 'danger'; body: string; short: string };
+  stateLabel: string;
+  stateTone: 'neutral' | 'accent' | 'danger';
+  stateShort: string;
   list: readonly string[] | null | undefined;
   ignored?: readonly string[] | null;
 }) {
-  const hasList = Boolean(list && state.label !== 'Default' && state.label !== 'None');
+  const hasList = Boolean(list && stateLabel !== 'Default' && stateLabel !== 'None');
   // Full enumeration for assistive technology, capped preview for sighted
   // layout (#12): an allow-list can carry hundreds of ids, and mounting it
   // as one multi-kilobyte paragraph per card is layout the $150 phone pays
   // on every render for information the count chip already states. The row
   // is one grouped stop (#21), so screen-reader users hear the full list.
-  const fullBase = hasList && list ? list.join(', ') : state.short;
-  const visibleBase = hasList && list ? listPreview(list) : state.short;
+  // Memoized on the list identities (#9): the full joins exist only for the
+  // accessibility label, and with hundreds of entries they must run once
+  // per list — not per picker-search keystroke elsewhere on the screen.
+  const fullBase = useMemo(
+    () => (hasList && list ? list.join(', ') : stateShort),
+    [hasList, list, stateShort]
+  );
+  const visibleBase = useMemo(
+    () => (hasList && list ? listPreview(list) : stateShort),
+    [hasList, list, stateShort]
+  );
   const hasIgnored = Boolean(ignored && ignored.length > 0);
-  const fullSubtitle =
-    hasIgnored && ignored
-      ? state.label === 'Default'
-        ? `OpenRouter default, with exclusions: ${ignored.join(', ')}`
-        : `${fullBase} Excluded: ${ignored.join(', ')}`
-      : fullBase;
-  const subtitle =
-    hasIgnored && ignored
-      ? state.label === 'Default'
-        ? `OpenRouter default, with exclusions: ${listPreview(ignored)}`
-        : `${visibleBase} Excluded: ${listPreview(ignored)}`
-      : visibleBase;
-  const value = state.label === 'Default' ? undefined : state.label;
+  const fullSubtitle = useMemo(
+    () =>
+      hasIgnored && ignored
+        ? stateLabel === 'Default'
+          ? `OpenRouter default, with exclusions: ${ignored.join(', ')}`
+          : `${fullBase} Excluded: ${ignored.join(', ')}`
+        : fullBase,
+    [hasIgnored, ignored, stateLabel, fullBase]
+  );
+  const subtitle = useMemo(
+    () =>
+      hasIgnored && ignored
+        ? stateLabel === 'Default'
+          ? `OpenRouter default, with exclusions: ${listPreview(ignored)}`
+          : `${visibleBase} Excluded: ${listPreview(ignored)}`
+        : visibleBase,
+    [hasIgnored, ignored, stateLabel, visibleBase]
+  );
+  const value = stateLabel === 'Default' ? undefined : stateLabel;
   return (
     <ListRow
       title={label}
@@ -2412,17 +2850,17 @@ function PolicyFactRow({
       accessibilityLabel={[label, fullSubtitle, value].filter(Boolean).join(', ')}
       value={value}
       valueTone={
-        state.label === 'Default'
+        stateLabel === 'Default'
           ? 'secondary'
-          : state.tone === 'accent'
+          : stateTone === 'accent'
             ? 'accent'
-            : state.tone === 'danger'
+            : stateTone === 'danger'
               ? 'danger'
               : 'secondary'
       }
     />
   );
-}
+});
 
 /** How many picker rows render before the user asks for more. */
 const PICKER_PAGE_SIZE = 20;
@@ -2531,8 +2969,18 @@ const CandidateRow = memo(function CandidateRow({
         hovered?: boolean;
         focused?: boolean;
       }) => [
-        selected ? { backgroundColor: theme.colors.selectedSubtle } : null,
-        pressed || (hovered && !selected) ? { backgroundColor: theme.colors.surfacePressed } : null,
+        // Unlike the BYOK pickers, this row floats in a padded section
+        // rather than inside a clipping Surface, so its selected/pressed
+        // washes and focus outline need their own radius to stay inside
+        // the surrounding section's rounded corners.
+        { borderRadius: theme.radius.md },
+        // In-flight disabled rows take no hover/selected wash (#20): the
+        // functional disable was announced to screen readers while sighted
+        // rows stayed full-strength and hoverable-looking.
+        selected && !disabled ? { backgroundColor: theme.colors.selectedSubtle } : null,
+        !disabled && (pressed || (hovered && !selected))
+          ? { backgroundColor: theme.colors.surfacePressed }
+          : null,
         focused
           ? {
               outlineColor: theme.colors.accent,
@@ -2542,18 +2990,51 @@ const CandidateRow = memo(function CandidateRow({
           : null,
       ]}
     >
-      <ListRow
-        inset
-        title={label}
-        subtitle={detail}
-        trailing={
-          <Icon
-            name={selected ? 'check' : 'add'}
-            size={16}
-            tone={selected ? 'accent' : 'secondary'}
-          />
-        }
-      />
+      {disabled ? (
+        // Visual-disabled tones without the inner ListRow's accessible
+        // wrapper (#20): passing `disabled` to the inner ListRow would add a
+        // second accessibility stop inside this Pressable. This mirrors the
+        // inset ListRow layout with every text slot in the disabled tone.
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            minHeight: 56,
+            paddingVertical: theme.spacing.md,
+            gap: theme.spacing.md,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text variant="body" tone="disabled" numberOfLines={2}>
+              {label}
+            </Text>
+            {detail ? (
+              <Text
+                variant="caption"
+                tone="disabled"
+                numberOfLines={2}
+                style={{ marginTop: theme.spacing.xxs }}
+              >
+                {detail}
+              </Text>
+            ) : null}
+          </View>
+          <Icon name={selected ? 'check' : 'add'} size={16} tone="disabled" />
+        </View>
+      ) : (
+        <ListRow
+          inset
+          title={label}
+          subtitle={detail}
+          trailing={
+            <Icon
+              name={selected ? 'check' : 'add'}
+              size={16}
+              tone={selected ? 'accent' : 'secondary'}
+            />
+          }
+        />
+      )}
     </Pressable>
   );
 });
@@ -2570,9 +3051,13 @@ const AssignedRow = memo(function AssignedRow({
   confirming,
   disabled,
   guardrailName,
+  isDefaultGuardrail,
+  defaultWorkspaceName,
   onRequestRemove,
   onCancelRemove,
   onConfirmRemove,
+  onRegisterRemoveNode,
+  onRegisterConfirmNode,
 }: {
   id: string;
   label: string;
@@ -2580,13 +3065,30 @@ const AssignedRow = memo(function AssignedRow({
   confirming: boolean;
   disabled: boolean;
   guardrailName: string;
+  /** Workspace-default guardrails may still govern after direct removal (#21). */
+  isDefaultGuardrail?: boolean;
+  /** Name of the workspace this guardrail defaults for, when known. */
+  defaultWorkspaceName?: string | null;
   onRequestRemove: (id: string) => void;
-  onCancelRemove: () => void;
+  onCancelRemove: (id: string) => void;
   onConfirmRemove: (id: string, label: string) => void;
+  /** Registers the row's Remove host so focus can return to it after Keep (#17). */
+  onRegisterRemoveNode: (id: string, node: View | null) => void;
+  /** Registers the confirmation header host so focus can land on it (#17). */
+  onRegisterConfirmNode: (id: string, node: View | null) => void;
 }) {
   const theme = useTheme();
   const handleRequest = useCallback(() => onRequestRemove(id), [id, onRequestRemove]);
   const handleConfirm = useCallback(() => onConfirmRemove(id, label), [id, label, onConfirmRemove]);
+  const handleCancel = useCallback(() => onCancelRemove(id), [id, onCancelRemove]);
+  const handleRegisterRemove = useCallback(
+    (node: View | null) => onRegisterRemoveNode(id, node),
+    [id, onRegisterRemoveNode]
+  );
+  const handleRegisterConfirm = useCallback(
+    (node: View | null) => onRegisterConfirmNode(id, node),
+    [id, onRegisterConfirmNode]
+  );
   return (
     <View style={{ gap: theme.spacing.sm }}>
       <ListRow
@@ -2596,9 +3098,10 @@ const AssignedRow = memo(function AssignedRow({
         trailing={
           confirming ? undefined : (
             <Button
+              ref={handleRegisterRemove}
               label="Remove"
               accessibilityLabel={`Remove ${label}`}
-              variant="ghost"
+              variant="destructive"
               size="sm"
               onPress={handleRequest}
               disabled={disabled}
@@ -2610,15 +3113,33 @@ const AssignedRow = memo(function AssignedRow({
       />
       {confirming ? (
         <View style={{ gap: theme.spacing.sm }}>
-          <Text variant="bodyStrong">Stop governing {label}?</Text>
-          <Text variant="caption" tone="secondary">
-            It will no longer be restricted by {guardrailName}.
-          </Text>
+          <View
+            ref={handleRegisterConfirm}
+            accessible
+            accessibilityRole="header"
+            accessibilityLabel={
+              isDefaultGuardrail
+                ? `Stop governing ${label} directly? Removing this assignment will not necessarily end governance: as the default guardrail for ${defaultWorkspaceName ?? 'a workspace'}, this policy may still apply through the workspace.`
+                : `Stop governing ${label}? It will no longer be restricted by ${guardrailName}.`
+            }
+            style={{ gap: theme.spacing.sm }}
+          >
+            <Text variant="bodyStrong">
+              {isDefaultGuardrail
+                ? `Stop governing ${label} directly?`
+                : `Stop governing ${label}?`}
+            </Text>
+            <Text variant="caption" tone="secondary">
+              {isDefaultGuardrail
+                ? `Removing this assignment will not necessarily end governance: as the default guardrail for ${defaultWorkspaceName ?? 'a workspace'}, this policy may still apply through the workspace.`
+                : `It will no longer be restricted by ${guardrailName}.`}
+            </Text>
+          </View>
           <View style={styles.actionRow}>
             <Button
               label="Keep"
               variant="secondary"
-              onPress={onCancelRemove}
+              onPress={handleCancel}
               style={styles.action}
               testID={`keep-${id}`}
             />
@@ -2671,6 +3192,8 @@ const AssignmentSection = memo(function AssignmentSection({
   loadFailed,
   offlinePending,
   onOfflineRetry,
+  retryBusy,
+  retryPaused,
   onAdd,
   onRemove,
 }: {
@@ -2736,6 +3259,13 @@ const AssignmentSection = memo(function AssignmentSection({
   /** Paused-offline pending reads: chip/notice say so instead of "Reading…". */
   offlinePending?: boolean;
   onOfflineRetry?: () => void;
+  /**
+   * Busy/paused for both PartialNotices' retries (#15), mirroring the screen
+   * header notices: a retry whose read is in flight or paused offline must
+   * render disabled, not as a live-looking no-op.
+   */
+  retryBusy?: boolean;
+  retryPaused?: boolean;
   onAdd: (
     ids: string[],
     callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
@@ -2753,6 +3283,53 @@ const AssignmentSection = memo(function AssignmentSection({
     },
     [onPickerStateChange, pickerKey]
   );
+
+  // Focus management (#17): every inline transition below replaces the
+  // focused control — opening the picker unmounts its opener, Cancel
+  // unmounts the search, the remove confirmation unmounts Remove — so
+  // focus is moved explicitly, mirroring the delete-confirmation pattern
+  // in GuardrailCard. Announcements alone left web focus on <body> and iOS
+  // reset to the top of the screen.
+  const searchInputRef = useRef<TextInput | null>(null);
+  const openerRef = useRef<View | null>(null);
+  const registerOpener = useCallback((node: View | null) => {
+    openerRef.current = node;
+  }, []);
+  const removeNodeRefs = useRef(new Map<string, View | null>());
+  const registerRemoveNode = useCallback((id: string, node: View | null) => {
+    if (node) removeNodeRefs.current.set(id, node);
+    else removeNodeRefs.current.delete(id);
+  }, []);
+  const confirmNodeRefs = useRef(new Map<string, View | null>());
+  const registerConfirmNode = useCallback((id: string, node: View | null) => {
+    if (node) confirmNodeRefs.current.set(id, node);
+    else confirmNodeRefs.current.delete(id);
+  }, []);
+  const sectionHeaderRef = useRef<React.ElementRef<typeof Text> | null>(null);
+  // Set by Keep (cancelRemove) so the confirmingId transition returns focus
+  // to that row's Remove; a confirmed removal clears confirmingId too, but
+  // must not — its row is leaving, so success focuses the section header.
+  const pendingRemoveFocusRef = useRef<string | null>(null);
+  const prevPickingRef = useRef(picking);
+  useEffect(() => {
+    const wasPicking = prevPickingRef.current;
+    prevPickingRef.current = picking;
+    if (!wasPicking && picking) focusAccessibilityNode(searchInputRef.current);
+    else if (wasPicking && !picking) focusAccessibilityNode(openerRef.current);
+  }, [picking]);
+  const prevConfirmingRef = useRef(confirmingId);
+  useEffect(() => {
+    const wasConfirming = prevConfirmingRef.current;
+    prevConfirmingRef.current = confirmingId;
+    if (wasConfirming === confirmingId) return;
+    if (confirmingId) {
+      focusAccessibilityNode(confirmNodeRefs.current.get(confirmingId));
+    } else if (pendingRemoveFocusRef.current) {
+      const targetId = pendingRemoveFocusRef.current;
+      pendingRemoveFocusRef.current = null;
+      focusAccessibilityNode(removeNodeRefs.current.get(targetId));
+    }
+  }, [confirmingId]);
 
   const assignSelected = useCallback(() => {
     if (selected.length === 0 || pending) return;
@@ -2828,9 +3405,15 @@ const AssignmentSection = memo(function AssignmentSection({
     [pending, setPickerState]
   );
 
-  const cancelRemove = useCallback(() => {
-    setPickerState((previous) => ({ ...previous, confirmingId: null }));
-  }, [setPickerState]);
+  const cancelRemove = useCallback(
+    (id: string) => {
+      // Focus returns to this row's Remove once the confirmation unmounts
+      // (#17) — armed here, spent by the confirmingId effect above.
+      pendingRemoveFocusRef.current = id;
+      setPickerState((previous) => ({ ...previous, confirmingId: null }));
+    },
+    [setPickerState]
+  );
 
   const confirmRemove = useCallback(
     (id: string, label: string) => {
@@ -2843,6 +3426,10 @@ const AssignmentSection = memo(function AssignmentSection({
           } else {
             announce(`Removed ${label} from ${guardrailName}`);
           }
+          // The row (and its Remove) is gone: land on the section header
+          // instead of dropping focus (#17). Best-effort when the section
+          // itself unmounted mid-flight — the header ref is then null.
+          focusAccessibilityNode(sectionHeaderRef.current);
         },
       });
     },
@@ -2988,6 +3575,7 @@ const AssignmentSection = memo(function AssignmentSection({
     <View style={{ paddingHorizontal: theme.spacing.lg, gap: theme.spacing.sm }}>
       <View style={styles.flagRow}>
         <Text
+          ref={sectionHeaderRef}
           variant="overline"
           tone="tertiary"
           style={styles.flagLabel}
@@ -2999,12 +3587,20 @@ const AssignmentSection = memo(function AssignmentSection({
       </View>
 
       {loadFailed ? (
-        <PartialNotice failedCount={1} noun={loadFailed.noun} onRetry={loadFailed.onRetry} />
+        <PartialNotice
+          failedCount={1}
+          noun={loadFailed.noun}
+          onRetry={loadFailed.onRetry}
+          busy={retryBusy}
+          paused={retryPaused}
+        />
       ) : offlinePending ? (
         <PartialNotice
           failedCount={1}
           noun={title === 'Keys' ? 'key list' : 'member list'}
           onRetry={() => onOfflineRetry?.()}
+          busy={retryBusy}
+          paused={retryPaused}
         />
       ) : null}
 
@@ -3039,9 +3635,13 @@ const AssignmentSection = memo(function AssignmentSection({
           confirming={confirmingId === item.id}
           disabled={pending}
           guardrailName={guardrailName}
+          isDefaultGuardrail={isDefault}
+          defaultWorkspaceName={defaultWorkspaceName}
           onRequestRemove={requestRemove}
           onCancelRemove={cancelRemove}
           onConfirmRemove={confirmRemove}
+          onRegisterRemoveNode={registerRemoveNode}
+          onRegisterConfirmNode={registerConfirmNode}
         />
       ))}
 
@@ -3067,6 +3667,7 @@ const AssignmentSection = memo(function AssignmentSection({
           {picking ? (
             <>
               <TextField
+                inputRef={searchInputRef}
                 accessibilityLabel={`Search ${title.toLowerCase()}`}
                 variant="search"
                 value={search}
@@ -3147,6 +3748,7 @@ const AssignmentSection = memo(function AssignmentSection({
             </>
           ) : (
             <Button
+              ref={registerOpener}
               label={`Assign ${title.toLowerCase()}`}
               variant="secondary"
               size="sm"
@@ -3308,6 +3910,11 @@ function GuardrailsScreenInner() {
   // callbacks every render and defeated every card's memo compare.
   const refetchKeysRoster = rosterKeysQuery.refetch;
   const refetchMembersRoster = rosterMembersQuery.refetch;
+  // The headline list's own refetch, lifted beside the roster refetches so
+  // pull-to-refresh can record its result (isSuccess + its own clock)
+  // before `settleOrPaused` races it (#13) — and so the memoized list
+  // header below depends on the stable function, not the query proxy.
+  const refetchGuardrails = query.refetch;
   const retryKeysRoster = useCallback(() => {
     void refetchKeysRoster();
   }, [refetchKeysRoster]);
@@ -3340,24 +3947,48 @@ function GuardrailsScreenInner() {
   );
   // Retained per-guardrail delete failures. Declared here, above both the
   // confirm-request and the delete mutation that write it.
-  const [deleteErrors, setDeleteErrors] = useState<Readonly<Record<string, ApiError>>>({});
-  const requestDeleteConfirm = useCallback((guardrailId: string) => {
-    setConfirmingDeleteIds((current) => {
-      if (current.has(guardrailId)) return current;
-      const next = new Set(current);
-      next.add(guardrailId);
+  //
+  // Null-prototype backing (#13): server ids are untrusted, and on a plain
+  // `{}` an id of `'__proto__'` finds `Object.prototype` on read (a phantom
+  // non-ApiError deleteError before any attempt) and re-prototypes the map
+  // on a spread-write (the real error lost). Every write rebuilds via
+  // Object.assign onto Object.create(null) — the counts-map hardening —
+  // and reads go through hasOwnProperty, so a hostile id is an ordinary
+  // own property in both directions.
+  const rebuildById = useCallback(
+    <T,>(current: Readonly<Record<string, T>>, id: string, value: T | null): Record<string, T> => {
+      const next: Record<string, T> = Object.assign(Object.create(null), current);
+      if (value === null) delete next[id];
+      else next[id] = value;
       return next;
-    });
-    // Opening the confirmation clears the previous attempt's error (#17):
-    // otherwise a failure from the last try is already showing before this
-    // attempt has done anything — the BYOK confirm-open reset pattern.
-    setDeleteErrors((current) => {
-      if (!(guardrailId in current)) return current;
-      const next = { ...current };
-      delete next[guardrailId];
-      return next;
-    });
-  }, []);
+    },
+    []
+  );
+  const hasOwnId = useCallback(
+    <T,>(record: Readonly<Record<string, T>>, id: string): boolean =>
+      Object.prototype.hasOwnProperty.call(record, id),
+    []
+  );
+  const [deleteErrors, setDeleteErrors] = useState<Readonly<Record<string, ApiError>>>(() =>
+    Object.assign(Object.create(null), {})
+  );
+  const requestDeleteConfirm = useCallback(
+    (guardrailId: string) => {
+      setConfirmingDeleteIds((current) => {
+        if (current.has(guardrailId)) return current;
+        const next = new Set(current);
+        next.add(guardrailId);
+        return next;
+      });
+      // Opening the confirmation clears the previous attempt's error (#17):
+      // otherwise a failure from the last try is already showing before this
+      // attempt has done anything — the BYOK confirm-open reset pattern.
+      setDeleteErrors((current) =>
+        hasOwnId(current, guardrailId) ? rebuildById(current, guardrailId, null) : current
+      );
+    },
+    [rebuildById, hasOwnId]
+  );
   const cancelDeleteConfirm = useCallback((guardrailId: string) => {
     setConfirmingDeleteIds((current) => {
       if (!current.has(guardrailId)) return current;
@@ -3419,12 +4050,9 @@ function GuardrailsScreenInner() {
   const handleDelete = useCallback(
     (guardrailId: string, onDone: () => void) => {
       if (removeIsPending) return;
-      setDeleteErrors((current) => {
-        if (!(guardrailId in current)) return current;
-        const next = { ...current };
-        delete next[guardrailId];
-        return next;
-      });
+      setDeleteErrors((current) =>
+        hasOwnId(current, guardrailId) ? rebuildById(current, guardrailId, null) : current
+      );
       // The name is read at call time from the query cache (#11), not from
       // the render's `query.data`: depending on the whole list data recreated
       // this callback on every list change, defeating every visible card's
@@ -3479,20 +4107,180 @@ function GuardrailsScreenInner() {
         // A 404 settles as success in the delete hook's mutationFn, so this
         // runs only for genuine failures: retain the error per guardrail.
         onError: (error) => {
-          setDeleteErrors((current) => ({
-            ...current,
-            [guardrailId]: toApiError(error),
-          }));
+          setDeleteErrors((current) => rebuildById(current, guardrailId, toApiError(error)));
         },
       });
     },
-    [removeMutate, removeIsPending, queryClient, tier, epoch]
+    [removeMutate, removeIsPending, queryClient, tier, epoch, rebuildById, hasOwnId]
   );
+
+  // Assignment mutations are screen-level (#12), one shared observer per
+  // kind like delete above: GuardrailExpandedAssignments unmounts on
+  // collapse/windowing, and observers local to it lost their per-call
+  // callbacks mid-flight (no outcome, a picker reopened into a blind
+  // duplicate Assign). Here the per-call callbacks survive the unmount,
+  // success still clears the screen-owned picker, and failures are retained
+  // per guardrail+kind in null-prototype state — read back only by the
+  // owning guardrail's section, so one card's pending/error never renders
+  // on another. While any mutation of a kind is in flight, a second start
+  // is refused outright: a re-mutate on the shared observer would detach it
+  // from the first call and swallow its callbacks (the deleteBusy pattern),
+  // and the sections render that kind-wide pending as their disabled state.
+  const assignKeys = useAssignKeys(tier);
+  const unassignKeys = useUnassignKeys(tier);
+  const assignMembers = useAssignMembers(tier);
+  const unassignMembers = useUnassignMembers(tier);
+  const assignKeysMutate = assignKeys.mutate;
+  const unassignKeysMutate = unassignKeys.mutate;
+  const assignMembersMutate = assignMembers.mutate;
+  const unassignMembersMutate = unassignMembers.mutate;
+  const assignKeysPending = assignKeys.isPending;
+  const unassignKeysPending = unassignKeys.isPending;
+  const assignMembersPending = assignMembers.isPending;
+  const unassignMembersPending = unassignMembers.isPending;
+  const [assignmentErrors, setAssignmentErrors] = useState<Readonly<Record<string, ApiError>>>(() =>
+    Object.assign(Object.create(null), {})
+  );
+  const retainAssignmentError = useCallback(
+    (slotKey: string, error: unknown) => {
+      // Preserve the thrown message the way the old observer-slice did
+      // (ErrorState reads `.message`): toApiError maps a non-ApiError Error
+      // to generic 'unknown' copy, which would swallow a real failure's
+      // wording. ApiErrors (the client's normal throw) pass through
+      // untouched, as do its mapped offline/cancelled kinds.
+      let retained: ApiError | null = null;
+      if (error != null) {
+        const converted = toApiError(error);
+        retained =
+          converted.kind === 'unknown' && error instanceof Error && error.message
+            ? new ApiError({ kind: 'unknown', message: error.message, cause: error })
+            : converted;
+      }
+      setAssignmentErrors((current) => rebuildById(current, slotKey, retained));
+    },
+    [rebuildById]
+  );
+  // The server's own changed-row count threads to the caller's onSuccess
+  // (#16): the announcement reports what the server actually changed, not
+  // the pick count. A non-number result passes undefined (pick-count
+  // fallback in the caller).
+  const handleAssignKeys = useCallback(
+    (
+      guardrailId: string,
+      ids: string[],
+      callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+    ) => {
+      if (assignKeysPending || unassignKeysPending) return;
+      const slotKey = `${guardrailId}:keys`;
+      retainAssignmentError(slotKey, null);
+      assignKeysMutate(
+        { guardrailId, ids },
+        {
+          onSuccess: (data) =>
+            callbacks?.onSuccess?.(
+              typeof data === 'number' && Number.isFinite(data) ? data : undefined
+            ),
+          onError: (error) => {
+            retainAssignmentError(slotKey, error);
+            callbacks?.onError?.();
+          },
+        }
+      );
+    },
+    [assignKeysMutate, assignKeysPending, unassignKeysPending, retainAssignmentError]
+  );
+  const handleRemoveKeys = useCallback(
+    (
+      guardrailId: string,
+      ids: string[],
+      callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+    ) => {
+      if (assignKeysPending || unassignKeysPending) return;
+      const slotKey = `${guardrailId}:keys`;
+      retainAssignmentError(slotKey, null);
+      unassignKeysMutate(
+        { guardrailId, ids },
+        {
+          onSuccess: (data) =>
+            callbacks?.onSuccess?.(
+              typeof data === 'number' && Number.isFinite(data) ? data : undefined
+            ),
+          onError: (error) => {
+            retainAssignmentError(slotKey, error);
+            callbacks?.onError?.();
+          },
+        }
+      );
+    },
+    [unassignKeysMutate, assignKeysPending, unassignKeysPending, retainAssignmentError]
+  );
+  const handleAssignMembers = useCallback(
+    (
+      guardrailId: string,
+      ids: string[],
+      callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+    ) => {
+      if (assignMembersPending || unassignMembersPending) return;
+      const slotKey = `${guardrailId}:members`;
+      retainAssignmentError(slotKey, null);
+      assignMembersMutate(
+        { guardrailId, ids },
+        {
+          onSuccess: (data) =>
+            callbacks?.onSuccess?.(
+              typeof data === 'number' && Number.isFinite(data) ? data : undefined
+            ),
+          onError: (error) => {
+            retainAssignmentError(slotKey, error);
+            callbacks?.onError?.();
+          },
+        }
+      );
+    },
+    [assignMembersMutate, assignMembersPending, unassignMembersPending, retainAssignmentError]
+  );
+  const handleRemoveMembers = useCallback(
+    (
+      guardrailId: string,
+      ids: string[],
+      callbacks?: { onSuccess?: (count?: number) => void; onError?: () => void }
+    ) => {
+      if (assignMembersPending || unassignMembersPending) return;
+      const slotKey = `${guardrailId}:members`;
+      retainAssignmentError(slotKey, null);
+      unassignMembersMutate(
+        { guardrailId, ids },
+        {
+          onSuccess: (data) =>
+            callbacks?.onSuccess?.(
+              typeof data === 'number' && Number.isFinite(data) ? data : undefined
+            ),
+          onError: (error) => {
+            retainAssignmentError(slotKey, error);
+            callbacks?.onError?.();
+          },
+        }
+      );
+    },
+    [unassignMembersMutate, assignMembersPending, unassignMembersPending, retainAssignmentError]
+  );
+
+  // Create-sheet return focus (#18), mirroring the editor's: both Create
+  // invokers (pinned header, empty-state) register into one node holder —
+  // showHeaderCreate guarantees at most one is mounted at a time — and
+  // openCreate captures it into the ref the Sheet receives, so dismissing
+  // the create sheet returns focus to the button that opened it.
+  const createInvokerNodeRef = useRef<View | null>(null);
+  const createReturnFocusRef = useRef<View | null>(null);
+  const registerCreateInvoker = useCallback((node: View | null) => {
+    createInvokerNodeRef.current = node;
+  }, []);
 
   // Every open is a fresh sheet: the counter is part of the key, so the
   // second creation starts blank instead of pre-filled with the first —
   // fields and mutation errors alike (a remount resets both).
   const openCreate = useCallback(() => {
+    createReturnFocusRef.current = createInvokerNodeRef.current;
     setCreateOpenCount((count) => count + 1);
     setCreating(true);
   }, []);
@@ -3507,13 +4295,14 @@ function GuardrailsScreenInner() {
       ? Math.max(fetchedTotal, query.data?.totalCount ?? 0)
       : (query.data?.totalCount ?? null);
   /**
-   * Append the next page (by offset into the fetched set). An empty page
-   * marks the list exhausted; a fully-duplicate page (offset drift after
-   * concurrent edits) stalls honestly instead — the server total may still
-   * say more exist, so claiming "no further" rows would be a lie (#7, the
-   * BYOK pattern). The generation/token guards (#17) stop a page landing
-   * after a refresh/reconcile from appending onto moved-on state, and stop
-   * a double-press from double-appending.
+   * Append the next page (by offset into the fetched set) until the server
+   * total is covered. A page that adds nothing (empty or fully-duplicate)
+   * marks the list exhausted only when the known total is actually covered
+   * by what is loaded; otherwise Load more stalls honestly (the total says
+   * more exist) instead of claiming "no further" rows (#6, the BYOK
+   * pattern). The generation/token guards (#17) stop a page landing after
+   * a refresh/reconcile from appending onto moved-on state, and stop a
+   * double-press from double-appending.
    */
   const loadMoreGuardrails = useCallback(async () => {
     if (loadingMoreRef.current) return;
@@ -3539,10 +4328,19 @@ function GuardrailsScreenInner() {
         known.add(row.id);
         fresh.push(row);
       }
-      if (rows.length === 0) {
-        setLoadMoreExhausted(true);
-      } else if (fresh.length === 0) {
-        setLoadMoreStalled(true);
+      if (fresh.length === 0) {
+        // Nothing new (empty page, or fully-duplicate via offset drift):
+        // exhausted only when the known total — this page's total-count if
+        // reported, else the previously fetched total — is covered by the
+        // loaded count. The old empty-page branch claimed exhaustion
+        // without consulting the total fetched moments earlier, stranding
+        // the shortfall behind "no further guardrails" (#6).
+        const knownTotal = page.totalCount ?? fetchedTotal;
+        if (knownTotal !== null && knownTotal <= baseLength + fresh.length) {
+          setLoadMoreExhausted(true);
+        } else {
+          setLoadMoreStalled(true);
+        }
       } else {
         setExtraGuardrails((current) => [...current, ...fresh]);
         setExtrasFetchUpdatedAt(Date.now());
@@ -3559,7 +4357,7 @@ function GuardrailsScreenInner() {
         setLoadingMore(false);
       }
     }
-  }, [guardrails]);
+  }, [guardrails, fetchedTotal]);
   /**
    * Whether the list below is the whole account or one page of it.
    *
@@ -3572,12 +4370,20 @@ function GuardrailsScreenInner() {
    * version of this that cannot be wrong.
    */
   const pageShortfall = total !== null && total > guardrails.length ? total - guardrails.length : 0;
-  const zdrCount = guardrails.filter((g) => zdrProviders(g).length > 0).length;
+  // One combined pass (#10), memoized on the merged list: two filter scans
+  // per guardrail on every screen render (each picker keystroke included)
+  // allocated and walked the whole account list for two header integers.
   // Only a positive cap is a functioning cap (#18): a negative stored value
   // must not count toward "N capped" in the header summary.
-  const cappedCount = guardrails.filter(
-    (g) => typeof g.limit_usd === 'number' && g.limit_usd > 0
-  ).length;
+  const { zdrCount, cappedCount } = useMemo(() => {
+    let zdr = 0;
+    let capped = 0;
+    for (const g of guardrails) {
+      if (zdrProviders(g).length > 0) zdr += 1;
+      if (typeof g.limit_usd === 'number' && g.limit_usd > 0) capped += 1;
+    }
+    return { zdrCount: zdr, cappedCount: capped };
+  }, [guardrails]);
 
   /**
    * Bulk counts by guardrail id. *Known* only once the bulk read has
@@ -3621,10 +4427,16 @@ function GuardrailsScreenInner() {
   const refresh = useCallback(async () => {
     // Snapshot the loaded pages (#23, the BYOK pattern): a failed or
     // paused-offline refetch must not destroy Load-more pages the user
-    // already has. They are restored unless the guardrails query actually
-    // landed fresh data (dataUpdatedAt advanced past refresh start — a
-    // paused settle is not a success). Bumping the generation also
-    // invalidates any in-flight Load-more page (#17).
+    // already has. They are restored unless the guardrails refetch itself
+    // succeeded — judged from that promise's own resolution, recorded
+    // below BEFORE `settleOrPaused` races it against the paused promise
+    // (#13). The old cache-clock test (`dataUpdatedAt` advanced) was
+    // defeated by any mutation writing the list cache during the refresh
+    // window (a guardrail update also advances `dataUpdatedAt`), which
+    // read as "landed" even when the refetch paused offline. Cache clock
+    // is now only a secondary signal alongside recorded fetch success.
+    // Bumping the generation also invalidates any in-flight Load-more
+    // page (#17).
     paginationGenerationRef.current += 1;
     const snapshot = {
       extras: extraGuardrailsRef.current,
@@ -3649,8 +4461,27 @@ function GuardrailsScreenInner() {
       // only while a card is expanded. `settleOrPaused` keeps the spinner
       // from hanging forever on the paused-offline refetches.
       const epochNow = epochAtStart;
+      // Record the guardrails refetch's own outcome before racing it
+      // against pause: a paused/never-resolved refetch leaves this false
+      // (not succeeded), a resolved-with-error result records isSuccess
+      // false, and only a genuine success records true. Mutation writes
+      // to the cache during the window cannot forge it (#13).
+      let refetchSucceeded = false;
+      let refetchDataUpdatedAt: number | null = null;
+      const trackedGuardrailsRefetch = refetchGuardrails()
+        .then((result) => {
+          // Record the result's OWN clock at resolution, not the cache's
+          // later clock: a mutation cancelling this refetch resolves it
+          // with the pre-write snapshot (isSuccess can even read true off
+          // cached data), while its own later cache writes must not be
+          // able to forge a "landed" verdict.
+          refetchSucceeded = result.isSuccess;
+          refetchDataUpdatedAt = result.dataUpdatedAt;
+          return result;
+        })
+        .catch(() => undefined);
       const tasks: Promise<unknown>[] = [
-        queryClient.refetchQueries({ queryKey: queryKeys.guardrails(tier, epochNow), exact: true }),
+        trackedGuardrailsRefetch,
         queryClient.refetchQueries({
           queryKey: queryKeys.guardrailAssignmentCounts(tier, epochNow),
           exact: true,
@@ -3659,9 +4490,14 @@ function GuardrailsScreenInner() {
           queryKey: ['workspaces', tier ?? 'none', epochNow],
           exact: true,
         }),
+        // The keys roster refetches only while a picker is open (#16): its
+        // read is picker-gated (the fetch-all walk must not run on a mere
+        // expand), and a manual refetch on a disabled query executes the
+        // walk regardless — every pull-refresh with any card expanded used
+        // to pay for account-wide key data nobody was looking at.
+        ...(anyPickerOpen ? [refetchKeysRoster()] : []),
         ...(anyExpanded
           ? [
-              refetchKeysRoster(),
               refetchMembersRoster(),
               // Both assignment keys per expanded card (#18): the members key
               // terminates in its own `'members'` segment after the epoch, so
@@ -3681,7 +4517,12 @@ function GuardrailsScreenInner() {
       const landed = queryClient
         .getQueryCache()
         .find({ queryKey: queryKeys.guardrails(tier, epochAtStart), exact: true });
-      const succeeded = landed !== undefined && landed.state.dataUpdatedAt > updatedAtAtStart;
+      const cacheAdvanced = landed !== undefined && landed.state.dataUpdatedAt > updatedAtAtStart;
+      const succeeded =
+        refetchSucceeded &&
+        refetchDataUpdatedAt !== null &&
+        refetchDataUpdatedAt > updatedAtAtStart &&
+        cacheAdvanced;
       if (!succeeded) {
         setExtraGuardrails(snapshot.extras);
         setFetchedTotal(snapshot.fetchedTotal);
@@ -3696,8 +4537,10 @@ function GuardrailsScreenInner() {
     }
   }, [
     anyExpanded,
+    anyPickerOpen,
     expandedIds,
     queryClient,
+    refetchGuardrails,
     refetchKeysRoster,
     refetchMembersRoster,
     fetchedTotal,
@@ -3726,6 +4569,12 @@ function GuardrailsScreenInner() {
   const rosterKeysData = rosterKeysQuery.data;
   const rosterKeysIsError = rosterKeysQuery.isError;
   const rosterMembersIsError = rosterMembersQuery.isError;
+  const rosterKeysIsFetching = rosterKeysQuery.isFetching;
+  const rosterKeysFetchStatus = rosterKeysQuery.fetchStatus;
+  const rosterMembersIsFetching = rosterMembersQuery.isFetching;
+  const rosterMembersFetchStatus = rosterMembersQuery.fetchStatus;
+  const keysAssignmentPendingAny = assignKeysPending || unassignKeysPending;
+  const membersAssignmentPendingAny = assignMembersPending || unassignMembersPending;
   const removeVariables = remove.variables;
   // The roster has landed (cached data kept after a failed refetch counts
   // as known, with the header's PartialNotice carrying that retry) (#22).
@@ -3751,10 +4600,26 @@ function GuardrailsScreenInner() {
           membersRosterOfflinePending={expanded ? membersRosterOfflinePending : false}
           keysRosterFailed={expanded ? rosterKeysIsError : false}
           membersRosterFailed={expanded ? rosterMembersIsError : false}
+          keysRosterBusy={expanded ? rosterKeysIsFetching : false}
+          keysRosterPaused={expanded ? rosterKeysFetchStatus === 'paused' : false}
+          membersRosterBusy={expanded ? rosterMembersIsFetching : false}
+          membersRosterPaused={expanded ? rosterMembersFetchStatus === 'paused' : false}
+          keysAssignmentPending={keysAssignmentPendingAny}
+          membersAssignmentPending={membersAssignmentPendingAny}
+          keysAssignmentError={
+            expanded && hasOwnId(assignmentErrors, `${item.id}:keys`)
+              ? (assignmentErrors[`${item.id}:keys`] ?? null)
+              : null
+          }
+          membersAssignmentError={
+            expanded && hasOwnId(assignmentErrors, `${item.id}:members`)
+              ? (assignmentErrors[`${item.id}:members`] ?? null)
+              : null
+          }
           confirmingDelete={confirmingDeleteIds.has(item.id)}
           deleteBusy={removeIsPending}
           deletePending={removeIsPending && removeVariables === item.id}
-          deleteError={deleteErrors[item.id] ?? null}
+          deleteError={hasOwnId(deleteErrors, item.id) ? (deleteErrors[item.id] ?? null) : null}
           keysPickerState={pickerStates[`${item.id}:keys`] ?? DEFAULT_PICKER_STATE}
           membersPickerState={pickerStates[`${item.id}:members`] ?? DEFAULT_PICKER_STATE}
           onEdit={handleEdit}
@@ -3766,6 +4631,10 @@ function GuardrailsScreenInner() {
           onRequestDeleteConfirm={requestDeleteConfirm}
           onCancelDeleteConfirm={cancelDeleteConfirm}
           onPickerStateChange={updatePickerState}
+          onAssignKeys={handleAssignKeys}
+          onRemoveKeys={handleRemoveKeys}
+          onAssignMembers={handleAssignMembers}
+          onRemoveMembers={handleRemoveMembers}
         />
       );
     },
@@ -3783,6 +4652,14 @@ function GuardrailsScreenInner() {
       membersRosterOfflinePending,
       rosterKeysIsError,
       rosterMembersIsError,
+      rosterKeysIsFetching,
+      rosterKeysFetchStatus,
+      rosterMembersIsFetching,
+      rosterMembersFetchStatus,
+      keysAssignmentPendingAny,
+      membersAssignmentPendingAny,
+      assignmentErrors,
+      hasOwnId,
       confirmingDeleteIds,
       pickerStates,
       deleteErrors,
@@ -3797,6 +4674,10 @@ function GuardrailsScreenInner() {
       requestDeleteConfirm,
       cancelDeleteConfirm,
       updatePickerState,
+      handleAssignKeys,
+      handleRemoveKeys,
+      handleAssignMembers,
+      handleRemoveMembers,
     ]
   );
 
@@ -3823,7 +4704,7 @@ function GuardrailsScreenInner() {
             ? `${total} ${total === 1 ? 'guardrail' : 'guardrails'}`
             : `${guardrails.length} ${guardrails.length === 1 ? 'guardrail' : 'guardrails'}`,
     zdrCount > 0
-      ? `${zdrCount} enforcing ZDR for at least one provider${pageShortfall > 0 ? ' of those shown' : ''}`
+      ? `${zdrCount} with ZDR on for at least one provider${pageShortfall > 0 ? ' of those shown' : ''}`
       : null,
     cappedCount > 0 ? `${cappedCount} capped${pageShortfall > 0 ? ' of those shown' : ''}` : null,
   ]
@@ -3834,8 +4715,8 @@ function GuardrailsScreenInner() {
   // below. Depending on the whole query objects would rebuild the header
   // element on every render (their identities are fresh proxies); the
   // header/footer are FlatList slots, so a recreated element re-renders
-  // the list chrome even when every card bails out.
-  const refetchGuardrails = query.refetch;
+  // the list chrome even when every card bails out. (`refetchGuardrails`
+  // is lifted with the other refetches above, beside its siblings.)
   const refetchCounts = countsQuery.refetch;
   const refetchWorkspaces = workspacesQuery.refetch;
   const queryIsPending = query.isPending;
@@ -3910,7 +4791,8 @@ function GuardrailsScreenInner() {
         ) : null}
 
         <Text variant="callout" tone="secondary">
-          The one surface that can refuse a request instead of merely charging for it.
+          Restricts which models, providers and regions a set of keys can reach, caps their spend,
+          and can require zero data retention.
         </Text>
 
         {!canManage ? <ManagementGate capability="guardrails.manage" /> : null}
@@ -3920,7 +4802,7 @@ function GuardrailsScreenInner() {
             <ErrorState
               error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
               onRetry={() => void refetchGuardrails()}
-              busy={queryIsFetching || queryFetchStatus === 'paused'}
+              busy={queryIsFetching}
               paused={queryFetchStatus === 'paused'}
             />
           ) : (
@@ -3932,7 +4814,7 @@ function GuardrailsScreenInner() {
           <ErrorState
             error={queryError as ApiError}
             onRetry={() => void refetchGuardrails()}
-            busy={queryIsFetching || queryFetchStatus === 'paused'}
+            busy={queryIsFetching}
             paused={queryFetchStatus === 'paused'}
           />
         ) : null}
@@ -3957,6 +4839,7 @@ function GuardrailsScreenInner() {
             body="A guardrail restricts which models, providers and data regions a set of keys may use, and can cap their spend. Without one, no guardrail restricts them — workspace budgets and each key's own cap can still limit spend."
             action={
               <Button
+                ref={registerCreateInvoker}
                 label="Create guardrail"
                 onPress={openCreate}
                 leading={<Icon name="add" size={16} />}
@@ -3969,7 +4852,7 @@ function GuardrailsScreenInner() {
           <Notice
             tone="info"
             title={`Showing ${guardrailsCount} of ${total} guardrails`}
-            body={`OpenRouter pages this list and this screen reads one page per refresh, so ${pageShortfall} ${pageShortfall === 1 ? 'policy is' : 'policies are'} not listed here. They are enforced exactly as the ones shown — the list is a window on the account, not the whole of it. The counts above are of those shown. openrouter.ai pages through the rest.`}
+            body={`OpenRouter pages this list, so ${pageShortfall} ${pageShortfall === 1 ? 'policy is' : 'policies are'} not listed here yet. They are enforced exactly as the ones shown. The counts above are of those shown — load more below to see the rest.`}
           />
         ) : null}
         {canManage && !queryIsPending && guardrailsCount > 0 ? (
@@ -4000,6 +4883,7 @@ function GuardrailsScreenInner() {
       pageShortfall,
       total,
       openCreate,
+      registerCreateInvoker,
       theme,
     ]
   );
@@ -4014,7 +4898,7 @@ function GuardrailsScreenInner() {
             <>
               {loadMoreStalled ? (
                 <Text variant="caption" tone="tertiary">
-                  Load more returned rows already shown — refresh to reconcile.
+                  {"Load more didn't return new guardrails — refresh to reconcile."}
                 </Text>
               ) : null}
               <Button
@@ -4176,6 +5060,7 @@ function GuardrailsScreenInner() {
 
         {showHeaderCreate ? (
           <Button
+            ref={registerCreateInvoker}
             label="Create guardrail"
             block
             onPress={openCreate}
@@ -4210,6 +5095,8 @@ function GuardrailsScreenInner() {
       <GuardrailSheet
         key={`create-${createOpenCount}`}
         visible={creating}
+        returnFocusRef={createReturnFocusRef}
+        returnFocusLabel="Create guardrail"
         onClose={(created) => {
           setCreating(false);
           if (created) reconcilePagination();

@@ -38,6 +38,7 @@ import { Text } from '@/components/ui/Text';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 import { formatPercent } from '@/lib/format/numbers';
 import { clearCopiedSecretNow, resetClipboardSecretRegistry } from '@/lib/storage/clipboardSecret';
+import { useCredentialStore } from '@/state/credential';
 import type { Theme } from '@/theme/tokens';
 import { expectDeclaredMinTouchTargetWidth } from '@/testing/screen';
 
@@ -191,6 +192,82 @@ describe('ProgressMeter', () => {
     await rerender(next);
     expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([{ scaleX: 0.75 }]);
     expect(screen.getByText('75%', { includeHiddenElements: true })).toBeTruthy();
+  });
+
+  it('renders a plain-View static fill with no Reanimated allocation when animate={false}, updating instantly', async () => {
+    const hooks = countReanimatedHooks();
+    try {
+      const { rerender } = await renderInTheme(
+        <ProgressMeter value={0.38} caption="Credits used" animate={false} />
+      );
+      // The mock's `Animated.View` is RN's own `View`, so the observable
+      // distinction is hook allocation: the static branch mounts no
+      // animated component at all (no shared value, animated style or
+      // timing), exactly like the no-cap branch above.
+      expect(hooks.sharedSpy).not.toHaveBeenCalled();
+      expect(hooks.animatedStyleSpy).not.toHaveBeenCalled();
+      expect(hooks.timingSpy).not.toHaveBeenCalled();
+      expect(screen.getByTestId('progress-track')).toBeTruthy();
+      expect(screen.getByRole('progressbar').props.accessibilityValue).toEqual({
+        min: 0,
+        max: 100,
+        now: 38,
+        text: 'Credits used, 38%',
+      });
+      expect(flatStyleOf(screen.getByTestId('progress-fill'))).toMatchObject({
+        width: '100%',
+        transform: [{ scaleX: 0.38 }],
+        transformOrigin: 'left center',
+      });
+
+      // Instant update: the new fraction is on the very next render, with
+      // no animation frame in between and still no Reanimated hooks.
+      await rerender(
+        <ThemeProvider>
+          <ProgressMeter value={0.75} caption="Credits used" animate={false} />
+        </ThemeProvider>
+      );
+      expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([
+        { scaleX: 0.75 },
+      ]);
+      expect(screen.getByText('75%', { includeHiddenElements: true })).toBeTruthy();
+      expect(hooks.sharedSpy).not.toHaveBeenCalled();
+      expect(hooks.animatedStyleSpy).not.toHaveBeenCalled();
+      expect(hooks.timingSpy).not.toHaveBeenCalled();
+
+      // Identical overflow geometry to the animated meter past the cap.
+      await rerender(
+        <ThemeProvider>
+          <ProgressMeter value={2} caption="Credits used" animate={false} />
+        </ThemeProvider>
+      );
+      expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([
+        { scaleX: 0.65 },
+      ]);
+      expect(flatStyleOf(screen.getByTestId('progress-overflow')).width).toBe('35%');
+      expect(screen.getByRole('progressbar').props.accessibilityValue).toEqual({
+        min: 0,
+        max: 100,
+        now: 100,
+        text: 'Credits used: 200% used, over the limit',
+      });
+    } finally {
+      hooks.restore();
+    }
+  });
+
+  it('keeps the animated fill by default (animate defaults true)', async () => {
+    const hooks = countReanimatedHooks();
+    try {
+      await renderInTheme(<ProgressMeter value={0.38} caption="Credits used" />);
+      expect(hooks.sharedSpy).toHaveBeenCalled();
+      expect(hooks.animatedStyleSpy).toHaveBeenCalled();
+      expect(flatStyleOf(screen.getByTestId('progress-fill')).transform).toEqual([
+        { scaleX: 0.38 },
+      ]);
+    } finally {
+      hooks.restore();
+    }
   });
 
   it('keeps the fill/overflow geometry when animated past the cap', async () => {
@@ -473,6 +550,25 @@ describe('Stat', () => {
     );
   });
 
+  it('reserves the two-line value height only when asked (grid alignment)', async () => {
+    const { rerender } = await renderInTheme(
+      <Stat label="Today" value="$1,234.56" detail="UTC day" />
+    );
+    // Standalone default: no reserve — a one-line value ends the tile here.
+    expect(flatStyleOf(screen.getByText('$1,234.56')).minHeight).toBeUndefined();
+
+    await rerender(
+      <ThemeProvider>
+        <Stat label="Today" value="$1,234.56" detail="UTC day" reserveValueLines />
+      </ThemeProvider>
+    );
+    // Two `title2` lines at the env font scale, so a money value wrapping
+    // to a second line cannot push its detail below its siblings' details.
+    expect(flatStyleOf(screen.getByText('$1,234.56')).minHeight).toBe(
+      scaled(capturedTheme?.type.title2.lineHeight ?? 0) * 2
+    );
+  });
+
   it('reserves an invisible detail block when detail-less, and holds real details to it', async () => {
     const { rerender } = await renderInTheme(<Stat label="Requests" value="100" />);
     // Default: no detail, no placeholder — the tile simply ends.
@@ -550,7 +646,12 @@ describe('Delta', () => {
     async (ratio, higherIsBetter, tone, arrow, colorKey) => {
       await renderInTheme(<Delta ratio={ratio} higherIsBetter={higherIsBetter} tone={tone} />);
       const node = screen.getByText(new RegExp(`^${arrow} `));
-      const expectedPercent = formatPercent(Math.abs(ratio));
+      // A flat arrow beside a precise nonzero percent ("→ 0.09%") would
+      // contradict itself; the sub-0.1% nonzero band names itself
+      // "<0.1%" in both the visible text and the spoken label, while
+      // exact zero keeps the formatter's true "0%".
+      const expectedPercent =
+        arrow === '→' && ratio !== 0 ? '<0.1%' : formatPercent(Math.abs(ratio));
       expect(flatStyleOf(node).color).toBe(capturedTheme?.colors[colorKey]);
       expect(node.props.accessibilityLabel).toBe(
         `${arrow} ${expectedPercent} versus the previous period`
@@ -614,12 +715,17 @@ describe('Chip', () => {
     expect(screen.queryByLabelText('US')).toBeNull();
   });
 
-  it('caps the pill at its card width and ellipsises a long label on one line', async () => {
+  it('caps the pill at its card width and wraps a long label instead of truncating its tail', async () => {
     const longLabel = 'A very long region label that must not overflow its card';
     await renderInTheme(<Chip label={longLabel} />);
     const labelNode = screen.getByText(longLabel);
-    expect(labelNode.props.numberOfLines).toBe(1);
-    expect(labelNode.props.ellipsizeMode).toBe('tail');
+    // No one-line cap and no tail ellipsis: at large Dynamic Type the label
+    // wraps and the pill grows taller rather than losing its tail value.
+    // (The `numberOfLines` default in this harness is also undefined, so
+    // pin the rendered style/interaction contract via the wrap-friendly
+    // shrink styles below plus the absence of both truncation props.)
+    expect(labelNode.props.numberOfLines).toBeUndefined();
+    expect(labelNode.props.ellipsizeMode).toBeUndefined();
     const flat = flatStyleOf(labelNode);
     expect(flat.flexShrink).toBe(1);
     expect(flat.minWidth).toBe(0);
@@ -648,7 +754,7 @@ describe('Chip', () => {
     return found;
   }
 
-  it('exposes selection as a checkbox with a check and bold label, never tone alone', async () => {
+  it('exposes selection as a checkbox with a check, never tone alone', async () => {
     const { root } = await renderInTheme(
       <Chip label="US" tone="accent" selected onPress={jest.fn()} />
     );
@@ -656,12 +762,16 @@ describe('Chip', () => {
     expect(chip.props.accessibilityState).toEqual(
       expect.objectContaining({ selected: true, checked: true, disabled: false })
     );
-    // Non-colour cue: a check glyph beside a bold label.
+    // Non-colour cue: a check glyph. The label weight is the constant
+    // `micro` variant weight (600) in both states — bolding only the
+    // selected label widened the pill and pushed its neighbours.
     expect(hasCheckGlyph(root)).toBe(true);
-    expect(flatStyleOf(screen.getByText('US')).fontWeight).toBe('700');
+    expect(flatStyleOf(screen.getByText('US')).fontWeight).toBe('600');
+    // Selected: the real glyph occupies the slot, no placeholder remains.
+    expect(screen.queryByTestId('chip-check-placeholder')).toBeNull();
   });
 
-  it('an unselected toggle chip has no check and announces unchecked', async () => {
+  it('an unselected toggle chip reserves an 11pt transparent check slot and announces unchecked', async () => {
     const { root } = await renderInTheme(
       <Chip label="EU" tone="neutral" selected={false} onPress={jest.fn()} />
     );
@@ -670,6 +780,33 @@ describe('Chip', () => {
       expect.objectContaining({ selected: false, checked: false })
     );
     expect(hasCheckGlyph(root)).toBe(false);
+    // The reserved slot is exactly the check's 11pt box, and the label
+    // weight matches the selected state, so toggling neither grows the
+    // pill nor pushes/wraps neighbouring region chips.
+    const slot = screen.getByTestId('chip-check-placeholder', { includeHiddenElements: true });
+    expect(flatStyleOf(slot).width).toBe(11);
+    expect(flatStyleOf(slot).height).toBe(11);
+    expect(flatStyleOf(screen.getByText('EU')).fontWeight).toBe('600');
+    const pill = flatStyleOf(
+      screen.getByText('EU').parent as unknown as { props: { style?: unknown } }
+    );
+    expect(pill.borderColor).toBe('transparent');
+  });
+
+  it('gives a static badge (and a plain button chip) no check slot — they must not grow', async () => {
+    const { rerender } = await renderInTheme(<Chip label="Active" tone="success" />);
+    expect(screen.queryByTestId('chip-check-placeholder')).toBeNull();
+    const pill = flatStyleOf(
+      screen.getByText('Active').parent as unknown as { props: { style?: unknown } }
+    );
+    expect(pill.borderWidth).toBeUndefined();
+
+    await rerender(
+      <ThemeProvider>
+        <Chip label="ZDR" tone="accent" onPress={() => {}} />
+      </ThemeProvider>
+    );
+    expect(screen.queryByTestId('chip-check-placeholder')).toBeNull();
   });
 
   it('supports radio semantics for a single-choice chip', async () => {
@@ -1032,32 +1169,91 @@ describe('MoneyDisplay exact copy', () => {
     expect(screen.getByText('$1,234.50')).toBeTruthy();
   });
 
-  it('reserves the copied message height in the caption slot so copying never shifts layout', async () => {
+  it('reserves only the caption height in the slot (capped at two lines) and shows the full copied message on copy', async () => {
     resetClipboardSecretRegistry();
     const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
     try {
       await renderInTheme(<MoneyDisplay amount={1234.5} caption="Credits balance" />);
       const slot = screen.getByTestId('money-display-caption-slot');
       const lineHeight = scaled(capturedTheme?.type.caption.lineHeight ?? 0);
-      // Before measurement: one reserved line (the old behaviour).
+      // Before measurement: one reserved line.
       expect(flatStyleOf(slot).minHeight).toBe(lineHeight);
 
-      // The hidden measurer reports the copied confirmation wrapping to
-      // three lines at the slot width.
-      const expected = `Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`;
-      const measurer = screen.getByText(expected, { includeHiddenElements: true });
-      await fireEvent(measurer, 'onTextLayout', {
+      // The hidden caption measurer reports three wrapped lines; the
+      // reserve caps at two so a long caption cannot balloon the hero.
+      const captionMeasurer = screen.getAllByText('Credits balance', {
+        includeHiddenElements: true,
+      });
+      await fireEvent(captionMeasurer[captionMeasurer.length - 1] as never, 'onTextLayout', {
         nativeEvent: { lines: [{}, {}, {}] },
       });
-      await waitFor(() => expect(flatStyleOf(slot).minHeight).toBe(lineHeight * 3));
+      await waitFor(() => expect(flatStyleOf(slot).minHeight).toBe(lineHeight * 2));
 
-      // Copying swaps the words in; the reserved height does not move.
+      // No copied-message measurer exists to reserve for: the ~129-char
+      // confirmation must not be held as a permanent void under the hero.
+      const expected = `Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`;
+      expect(screen.queryByText(expected, { includeHiddenElements: true })).toBeNull();
+
+      // Copying shows the full message (caveats intact); the slot grows
+      // once for this rare action instead — the reserve stays caption-only.
       fireEvent(screen.getByLabelText('$1.23K'), 'longPress');
       await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
       expect(screen.getByText(expected)).toBeTruthy();
-      expect(flatStyleOf(slot).minHeight).toBe(lineHeight * 3);
+      expect(flatStyleOf(slot).minHeight).toBe(lineHeight * 2);
     } finally {
       setString.mockRestore();
+      resetClipboardSecretRegistry();
+    }
+  });
+
+  it('renders no caption slot at all without a caption or a transient copy state', async () => {
+    resetClipboardSecretRegistry();
+    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+    try {
+      // No caption, nothing copied yet: no empty reserved band.
+      const { unmount } = await renderInTheme(<MoneyDisplay amount={1234.5} />);
+      expect(screen.queryByTestId('money-display-caption-slot')).toBeNull();
+      // The slot appears with the copied confirmation on copy.
+      fireEvent(screen.getByLabelText('$1.23K'), 'longPress');
+      await waitFor(() => expect(screen.getByTestId('money-display-caption-slot')).toBeTruthy());
+      unmount();
+    } finally {
+      setString.mockRestore();
+      resetClipboardSecretRegistry();
+    }
+  });
+
+  it('renders no caption slot for a non-inspectable figure with no caption', async () => {
+    // `amount=null` can never copy, so no slot and no measurer are mounted
+    // for a copy that can never happen.
+    await renderInTheme(<MoneyDisplay amount={null} />);
+    expect(screen.queryByTestId('money-display-caption-slot')).toBeNull();
+  });
+
+  it('shows the refusal in the caption slot when the clipboard rejects the copy', async () => {
+    resetClipboardSecretRegistry();
+    const setString = jest
+      .spyOn(Clipboard, 'setStringAsync')
+      .mockRejectedValue(new Error('denied'));
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const warning = Haptics.notificationAsync as jest.Mock;
+    try {
+      await renderInTheme(<MoneyDisplay amount={1234.5} caption="Credits balance" />);
+      warning.mockClear();
+      fireEvent(screen.getByLabelText('$1.23K'), 'longPress');
+      // Sighted users see the failure where the caption was — an
+      // announce-only failure reads as a successful copy.
+      await waitFor(() =>
+        expect(screen.getByText('Copy failed — the clipboard refused the copy')).toBeTruthy()
+      );
+      expect(announceSpy).toHaveBeenCalledWith('Copy failed — the clipboard refused the copy');
+      expect(warning).toHaveBeenCalledWith('warning');
+      expect(screen.queryByText(/Copied exact amount/)).toBeNull();
+    } finally {
+      setString.mockRestore();
+      announceSpy.mockRestore();
       resetClipboardSecretRegistry();
     }
   });
@@ -1107,51 +1303,84 @@ describe('MoneyDisplay exact copy', () => {
     }
   });
 
-  it('on web, activation copies when formats match and toggles when they differ (Enter + Space)', async () => {
+  it('on web, activation copies when formats match and toggles when they differ (Enter + Space via onPress only)', async () => {
     const originalOS = Platform.OS;
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     resetClipboardSecretRegistry();
     const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
     try {
       // No toggle available (compact === exact): the figure's own
-      // activation is the copy — Enter via `onPress`, Space via the
-      // hand-wired key handler. The label says so; the hint RNW would
-      // drop is not set.
+      // activation is the copy. RNW's PressResponder activates a
+      // button-role element on Space keyup as well as Enter, so both keys
+      // arrive through `onPress` exactly once — the figure must carry NO
+      // hand-wired `onKeyDown`, which would double-fire (keydown copy +
+      // keyup copy; toggle + toggle-back). The label says so; the hint
+      // RNW would drop is not set.
       const { rerender } = await renderInTheme(<MoneyDisplay amount={12.4} />);
       const figure = screen.getByLabelText('$12.40, copy exact amount');
       expect(figure.props.accessibilityHint).toBeUndefined();
+      expect((figure.props as Record<string, unknown>).onKeyDown).toBeUndefined();
       await fireEvent.press(figure);
-      await waitFor(() => expect(setString).toHaveBeenCalledWith('$12.40'));
+      await waitFor(() => expect(setString).toHaveBeenCalledTimes(1));
+      expect(setString).toHaveBeenCalledWith('$12.40');
 
-      setString.mockClear();
-      const spacePreventDefault = jest.fn();
-      await fireEvent(figure as never, 'onKeyDown', {
-        key: ' ',
-        repeat: false,
-        preventDefault: spacePreventDefault,
-      });
-      await waitFor(() => expect(setString).toHaveBeenCalledWith('$12.40'));
-      expect(spacePreventDefault).toHaveBeenCalledTimes(1);
-
-      // Formats differ: activation toggles, and Space must not copy.
+      // Formats differ: activation toggles, and never copies.
       await rerender(
         <ThemeProvider>
           <MoneyDisplay amount={1234.5} />
         </ThemeProvider>
       );
       const togglingFigure = screen.getByLabelText('$1.23K');
+      expect((togglingFigure.props as Record<string, unknown>).onKeyDown).toBeUndefined();
       setString.mockClear();
-      await fireEvent(togglingFigure as never, 'onKeyDown', {
-        key: ' ',
-        repeat: false,
-        preventDefault: jest.fn(),
-      });
+      await fireEvent.press(togglingFigure);
       expect(screen.getByLabelText('$1,234.50')).toBeTruthy();
       expect(setString).not.toHaveBeenCalled();
     } finally {
       setString.mockRestore();
       resetClipboardSecretRegistry();
       Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('re-reserves caption slots on a real fontScale change, not on width-only resizes', async () => {
+    // The single shared Dimensions subscription is refcounted, so a mock
+    // installed before mount captures it; each change event carries a full
+    // window frame, exactly as RN delivers them.
+    const changeHandlers: ((event: {
+      window: { width: number; height: number; scale: number; fontScale: number };
+      screen: { width: number; height: number; scale: number; fontScale: number };
+    }) => void)[] = [];
+    const dimensionsSpy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: never
+    ) => {
+      if (type === 'change') changeHandlers.push(handler);
+      return { remove: jest.fn() };
+    }) as never);
+    try {
+      await renderInTheme(<MoneyDisplay amount={12.4} caption="Credits balance" />);
+      const slot = screen.getByTestId('money-display-caption-slot');
+      const lineHeight = capturedTheme?.type.caption.lineHeight ?? 0;
+      expect(changeHandlers.length).toBeGreaterThan(0);
+      // Seeded from the environment's window fontScale (2 in jest).
+      expect(flatStyleOf(slot).minHeight).toBe(lineHeight * 2);
+
+      const frame = { width: 360, height: 740, scale: 2, fontScale: 3 };
+      await act(async () => {
+        for (const handler of changeHandlers) handler({ window: frame, screen: frame });
+      });
+      await waitFor(() => expect(flatStyleOf(slot).minHeight).toBe(lineHeight * 3));
+
+      // A width-only change (rotation/split-screen with the same scale)
+      // must not re-render the subtree into a new reserve.
+      await act(async () => {
+        for (const handler of changeHandlers)
+          handler({ window: { ...frame, width: 720 }, screen: { ...frame, width: 720 } });
+      });
+      expect(flatStyleOf(slot).minHeight).toBe(lineHeight * 3);
+    } finally {
+      dimensionsSpy.mockRestore();
     }
   });
 
@@ -1214,5 +1443,69 @@ describe('MoneyDisplay exact copy', () => {
     const flat = (StyleSheet.flatten(styleFn!({ pressed: true, hovered: true }) as never) ??
       {}) as Record<string, unknown>;
     expect(flat.backgroundColor).toBeUndefined();
+  });
+  it('guards a copy landing after an epoch change or unmount: registers for coverage, clears on epoch change, announces nothing', async () => {
+    // Both scenarios share one test at the end of this suite, with a
+    // clipboard write that settles on a real macrotask — the order a
+    // bridge round-trip gives (the write cannot land before the commit
+    // that unmounts or re-epochs this figure). Resolving a deferred write
+    // by hand inside `act` left this library's screen binding pointing at
+    // the dead tree for the *next* test, so there is no next test.
+    resetClipboardSecretRegistry();
+    const epochBefore = useCredentialStore.getState().epoch;
+    const delayedWrite = () =>
+      new Promise<boolean>((resolve) => {
+        setTimeout(() => resolve(true), 0);
+      });
+    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockImplementation(delayedWrite);
+    const getString = jest.spyOn(Clipboard, 'getStringAsync').mockResolvedValue('$1,234.50');
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const success = Haptics.notificationAsync as jest.Mock;
+    try {
+      const { rerender } = await renderInTheme(<MoneyDisplay amount={1234.5} />);
+
+      // Epoch change mid-flight: the figure is registered, then cleared
+      // immediately — never announced, never left pasteable under the new
+      // account.
+      fireEvent(screen.getByLabelText('$1.23K'), 'longPress');
+      useCredentialStore.setState({ epoch: epochBefore + 1 });
+      announceSpy.mockClear();
+      success.mockClear();
+      await waitFor(() => expect(setString).toHaveBeenCalledWith(''));
+      expect(announceSpy).not.toHaveBeenCalledWith(expect.stringContaining('Copied exact amount'));
+      expect(success).not.toHaveBeenCalledWith('success');
+      useCredentialStore.setState({ epoch: epochBefore });
+      resetClipboardSecretRegistry();
+      setString.mockClear();
+      announceSpy.mockClear();
+      success.mockClear();
+
+      // Unmount mid-flight: still registered for auto-clear coverage, but
+      // no announcement or haptic over whatever replaced this screen.
+      fireEvent(screen.getByLabelText('$1.23K'), 'longPress');
+      await rerender(
+        <ThemeProvider>
+          <ThemeProbe />
+        </ThemeProvider>
+      );
+      await waitFor(() => expect(screen.queryByLabelText('$1.23K')).toBeNull());
+      // Let the delayed write land after the unmount commit.
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      expect(announceSpy).not.toHaveBeenCalledWith(expect.stringContaining('Copied exact amount'));
+      expect(success).not.toHaveBeenCalledWith('success');
+      // Registered: a wipe-style clear still removes the written figure.
+      await clearCopiedSecretNow();
+      expect(setString).toHaveBeenCalledWith('');
+    } finally {
+      useCredentialStore.setState({ epoch: epochBefore });
+      setString.mockRestore();
+      getString.mockRestore();
+      announceSpy.mockRestore();
+      resetClipboardSecretRegistry();
+    }
   });
 });

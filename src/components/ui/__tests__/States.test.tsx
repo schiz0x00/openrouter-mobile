@@ -10,9 +10,11 @@
  *   - `FreshnessLine` renders **one** line. §6.9 has offline *replace* the
  *     "Updated…" line rather than stack on it, and the way that regresses is a
  *     second boolean prop, not a wrong string.
- *   - the stale line turns into an alert past 15 minutes, and does not before
- *     that. A stale figure nobody can see the age of is the failure the rule
- *     exists to prevent.
+ *   - the stale line turns `warning` past 15 minutes (tone, not a persistent
+ *     alert role — a ticking live region re-announces forever; the transition
+ *     announcement is `FreshnessNote`'s focused-tab announcer job). A stale
+ *     figure nobody can see the age of is the failure the rule exists to
+ *     prevent.
  *   - the gated onboarding surface is `ManagementGate` alone (there is no
  *     second, unwired gate primitive here to drift from it).
  */
@@ -204,11 +206,14 @@ describe('FreshnessLine', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('raises an alert once the cache is past 15 minutes', async () => {
+  it('carries no persistent alert role past 15 minutes (the line ticks; transitions announce elsewhere)', async () => {
     await renderInTheme(
       <FreshnessLine state={{ kind: 'stale', updatedAt: NOW - 16 * 60_000 }} now={NOW} />
     );
-    expect(screen.getByRole('alert')).toBeTruthy();
+    // The tone escalates to `warning` past 15 min (§6.9), but the primitive
+    // must not put a live region on a line whose relative-age text mutates
+    // every minute — that re-announced assertively on every tick.
+    expect(screen.queryByRole('alert')).toBeNull();
     // …and it is still the age line, not a second, contradictory notice.
     expect(screen.queryByText('Updated just now')).toBeNull();
     expect(screen.getAllByText(/^Updated /)).toHaveLength(1);
@@ -229,7 +234,9 @@ describe('FreshnessLine', () => {
       <FreshnessLine state={{ kind: 'refreshFailed', updatedAt: NOW - 4 * 60_000 }} now={NOW} />
     );
     expect(screen.getByText(/^Couldn't refresh · showing data from /)).toBeTruthy();
-    expect(screen.getByRole('alert')).toBeTruthy();
+    // Danger tone, but no alert role — announcements are transition-based
+    // (`FreshnessNote`), not a persistent live region on a ticking line.
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('renders at the footnote token (13/400), not caption', async () => {
@@ -481,13 +488,32 @@ describe('EmptyState (compact)', () => {
     // Compact form uses headline (18pt); full-screen uses title3 (20pt) (#463).
     expect(flatStyleOf(title).fontSize).toBe(18);
     expect(flatStyleOf(title).color).toBe(capturedTheme?.colors.text);
-    // Two lines for long filtered titles; body is uncapped (item 5).
-    expect(title.props.numberOfLines).toBe(2);
+    // Three lines for long filtered titles: at 1.6–2x Dynamic Type a
+    // 2-line cap ellipsised long trimmed-window titles' object; body is
+    // uncapped (item 5).
+    expect(title.props.numberOfLines).toBe(3);
     expect(
       screen.getByText('OpenRouter answered and nothing was billed.').props.numberOfLines
     ).not.toBe(1);
     expect(screen.getByRole('header')).toBeTruthy();
     expect(screen.getByText('View wider range')).toBeTruthy();
+    // The sunken disc edge is visible: sunken vs surface is ~1.05:1, so
+    // the disc pairs `borderStrong` with its fill like every sunken well.
+    const disc = styleNodesOf(screen.getByText('Nothing billed here').parent as never);
+    expect(
+      disc.some(
+        (style) =>
+          style.backgroundColor === capturedTheme?.colors.surfaceSunken &&
+          style.borderWidth === capturedTheme?.hairline &&
+          style.borderColor === capturedTheme?.colors.borderStrong
+      )
+    ).toBe(true);
+  });
+
+  it('forwards titleRef to the header title Text so focus can target it', async () => {
+    const titleRef = React.createRef<React.ComponentRef<typeof Text>>();
+    await renderInTheme(<EmptyState compact title="Nothing billed here" titleRef={titleRef} />);
+    expect(titleRef.current).not.toBeNull();
   });
 });
 
@@ -515,10 +541,13 @@ describe('ErrorState', () => {
       retryable: true,
     });
     await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
-    // The container carries the `alert` role for web (a live region there);
-    // it is not itself an accessible stop on native — the retry inside it
-    // must stay independently focusable — so native relies on the
-    // announce-on-message-change effect pinned below instead.
+    // The static headline/remedy block carries the `alert` role for web (a
+    // live region there); it is not itself an accessible stop on native —
+    // the retry beside it must stay independently focusable — so native
+    // relies on the announce-on-message-change effect pinned below
+    // instead. The ticking wait prose and retry button sit OUTSIDE the
+    // region (pinned separately below) so the countdown is not
+    // re-announced every second.
     const roles = ancestorsOf(screen.getByText('The server refused the query.')).map(
       (node) => node.props.accessibilityRole
     );
@@ -629,6 +658,41 @@ describe('ErrorState', () => {
     await rendered.rerender(view(other, false));
     expect(spy).toHaveBeenCalledTimes(2);
     expect(spy).toHaveBeenLastCalledWith('A different refusal.');
+    spy.mockRestore();
+  });
+
+  it('does not announce a message change made while blurred, and announces it once on return', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const first = new ApiError({
+      kind: 'server',
+      message: 'The first failure.',
+      retryable: true,
+    });
+    const second = new ApiError({
+      kind: 'server',
+      message: 'The second failure.',
+      retryable: true,
+    });
+    const view = (error: ApiError) => (
+      <ThemeProvider>
+        <ErrorState error={error} onRetry={() => {}} />
+      </ThemeProvider>
+    );
+    const rendered = await render(view(first));
+    expect(spy).not.toHaveBeenCalled();
+    // The tab blurs (NativeTabs keeps it mounted): a new error landing
+    // here must not speak over the focused tab…
+    mockTabFocused = false;
+    await rendered.rerender(view(second));
+    expect(spy).not.toHaveBeenCalledWith('The second failure.');
+    // …and the refs were not advanced while inactive, so returning to
+    // the tab announces that one change exactly once.
+    mockTabFocused = true;
+    await rendered.rerender(view(second));
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith('The second failure.');
     spy.mockRestore();
   });
 
@@ -842,6 +906,21 @@ describe('ErrorState', () => {
     expect(screen.queryByRole('link')).toBeNull();
   });
 
+  it('renders no opener for an unauthenticated error even with an explicit string remedyUrl', async () => {
+    // Defense in depth: the authenticated guard sits ABOVE the carried
+    // string-URL return, so a misbuilt key-less error can never render a
+    // remedy destination.
+    const error = {
+      kind: 'insufficient_credits',
+      message: 'Your OpenRouter account is out of credits.',
+      retryable: false,
+      authenticated: false,
+      remedyUrl: CREDITS_URL,
+    } as unknown as ApiError;
+    await renderInTheme(<ErrorState error={error} />);
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
   it('lets a caller’s remedyAction replace the built-in opener', async () => {
     const error = new ApiError({
       kind: 'insufficient_credits',
@@ -883,6 +962,54 @@ describe('ErrorState', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('ages and retires the wait prose even when no retry button renders', async () => {
+    jest.useFakeTimers();
+    try {
+      // No `onRetry` (the sheet mutation-error shape): there is no button
+      // countdown to tick, but the wait PROSE renders — and gating the
+      // tick on the button froze it on its mount value forever, claiming
+      // a 60s wait indefinitely after it elapsed.
+      const error = new ApiError({
+        kind: 'rate_limited',
+        message: 'OpenRouter is rate limiting this key.',
+        retryable: true,
+        retryAfterMs: 60_000,
+      });
+      await renderInTheme(<ErrorState error={error} />);
+      expect(screen.getByText('Wait about 1m before trying again.')).toBeTruthy();
+      expect(screen.queryByText('Try again')).toBeNull();
+
+      await act(async () => {
+        jest.advanceTimersByTime(60_000);
+      });
+      expect(screen.queryByText(/Wait about/)).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('keeps the ticking wait prose and retry button outside the alert live region', async () => {
+    const error = new ApiError({
+      kind: 'rate_limited',
+      message: 'OpenRouter is rate limiting this key.',
+      remedy: 'Too many requests — give the key a breath.',
+      retryable: true,
+      retryAfterMs: 90_000,
+    });
+    await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
+    const rolesOf = (node: { parent: unknown }) =>
+      ancestorsOf(node).map((ancestor) => ancestor.props.accessibilityRole);
+    // The static headline/remedy block IS the (web) live region…
+    expect(rolesOf(screen.getByText('OpenRouter is rate limiting this key.'))).toContain('alert');
+    expect(rolesOf(screen.getByText('Too many requests — give the key a breath.'))).toContain(
+      'alert'
+    );
+    // …but the per-second countdown prose and its button are siblings
+    // outside it, so a web screen reader is not interrupted every tick.
+    expect(rolesOf(screen.getByText('Wait about 2m before trying again.'))).not.toContain('alert');
+    expect(rolesOf(screen.getByLabelText('Try again in 2m'))).not.toContain('alert');
   });
 
   it('does not tick while blurred, and snaps to the deadline on refocus', async () => {
@@ -936,12 +1063,87 @@ describe('ErrorState', () => {
       await fireEvent.press(screen.getByRole('link', { name: 'openrouter.ai/settings/credits' }));
       expect(openURL).toHaveBeenCalledWith(CREDITS_URL);
       expect(announceSpy).toHaveBeenCalledWith(
-        "Couldn't open your browser — go to openrouter.ai/settings/credits yourself."
+        "Couldn't open that page — go to openrouter.ai/settings/credits yourself."
       );
     } finally {
       openURL.mockRestore();
       announceSpy.mockRestore();
     }
+  });
+
+  it('shows the browser-failure sentence as visible text under the remedy row, not announce-only', async () => {
+    const openURL = jest.spyOn(Linking, 'openURL').mockRejectedValue(new Error('no browser'));
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const error = new ApiError({
+        kind: 'insufficient_credits',
+        message: 'Your OpenRouter account is out of credits.',
+      });
+      await renderInTheme(<ErrorState error={error} />);
+      // A sighted user tapping the dead row sees the explanation; nothing
+      // is rendered before the tap.
+      expect(
+        screen.queryByText(
+          "Couldn't open that page — go to openrouter.ai/settings/credits yourself."
+        )
+      ).toBeNull();
+      await fireEvent.press(screen.getByRole('link', { name: 'openrouter.ai/settings/credits' }));
+      await waitFor(() =>
+        expect(
+          screen.getByText(
+            "Couldn't open that page — go to openrouter.ai/settings/credits yourself."
+          )
+        ).toBeTruthy()
+      );
+      // The screen-reader half still fired exactly once with the same words.
+      expect(announceSpy).toHaveBeenCalledWith(
+        "Couldn't open that page — go to openrouter.ai/settings/credits yourself."
+      );
+      expect(openURL).toHaveBeenCalledWith(CREDITS_URL);
+    } finally {
+      openURL.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('align="start" lead-aligns the container, alert block, texts and retry (in-card form)', async () => {
+    const error = new ApiError({
+      kind: 'insufficient_credits',
+      message: 'Your OpenRouter account is out of credits.',
+      retryable: true,
+      remedy: 'Add credits, then retry.',
+    });
+    const rendered = await renderInTheme(
+      <ErrorState error={error} align="start" compact onRetry={() => {}} />
+    );
+    // Container: no horizontal padding (the card owns the inset), no
+    // vertical padding in compact form, lead-aligned.
+    const styles = styleNodesOf(rendered.toJSON() as StyleNode);
+    expect(
+      styles.some(
+        (style) =>
+          style.alignItems === 'flex-start' &&
+          style.paddingHorizontal === 0 &&
+          style.paddingVertical === 0
+      )
+    ).toBe(true);
+    // Inner alert block lead-aligns instead of stretching centred.
+    expect(styles.some((style) => style.alignSelf === 'flex-start')).toBe(true);
+    // Headline and remedy are not centre-set.
+    expect(
+      flatStyleOf(screen.getByText('Your OpenRouter account is out of credits.')).textAlign
+    ).not.toBe('center');
+    expect(flatStyleOf(screen.getByText('Add credits, then retry.')).textAlign).not.toBe('center');
+    // Retry button lead-aligns: the caller style (marginTop + alignSelf)
+    // lands on Button's animated wrapper, around the stretch-aligned
+    // inner Pressable.
+    expect(
+      styles.some(
+        (style) => style.alignSelf === 'flex-start' && style.marginTop === capturedTheme?.spacing.xl
+      )
+    ).toBe(true);
   });
 });
 
@@ -960,6 +1162,24 @@ describe('NoKeyState', () => {
     expect(screen.getByRole('header')).toBeTruthy();
     await fireEvent.press(screen.getByText('Connect a key'));
     expect(onConnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the key-glyph disc a visible border in both themes', async () => {
+    // Sunken vs surface is ~1.05:1, so the borderless disc edge was
+    // invisible; the disc pairs `borderStrong` with its sunken fill.
+    const rendered = await renderInTheme(
+      <NoKeyState
+        headline="Connect your key"
+        primaryAction={<Button label="Connect a key" onPress={() => {}} />}
+      />
+    );
+    const styles = styleNodesOf(rendered.toJSON() as StyleNode);
+    const disc = styles.find(
+      (style) => style.backgroundColor === capturedTheme?.colors.surfaceSunken
+    );
+    expect(disc).toBeTruthy();
+    expect(disc?.borderWidth).toBe(capturedTheme?.hairline);
+    expect(disc?.borderColor).toBe(capturedTheme?.colors.borderStrong);
   });
 
   it('adds at most one secondary action after the primary', async () => {
@@ -1280,6 +1500,49 @@ describe('InlineLink row variant', () => {
     expect(glyphNamesOf(buttonTree)).not.toContain('arrow.up.right.square');
   });
 
+  it('renders BOTH trailing glyphs in the disabled tone when the row is disabled', async () => {
+    // The inline variant already pairs its external glyph with the
+    // disabled tone; the row variant's external + chevron glyphs must
+    // follow suit, or a disabled row kept two tertiary glyphs signalling
+    // "tappable" beside disabled-ink text.
+    const glyphColorsOf = (tree: { toJSON: () => unknown }) => {
+      const colors: Record<string, string[]> = {};
+      walkTree(tree.toJSON(), (node) => {
+        const spec = node.props?.name as { ios?: string; android?: string } | string | undefined;
+        // `Icon` resolves its tone into the glyph's `tintColor`.
+        const color = node.props?.tintColor as string | undefined;
+        if (!spec || !color) return;
+        const key = typeof spec === 'string' ? spec : (spec.ios ?? '');
+        (colors[key] ??= []).push(color);
+      });
+      return colors;
+    };
+    const disabledTree = await renderInTheme(
+      <InlineLink
+        label="openrouter.ai/settings/keys"
+        role="link"
+        variant="row"
+        disabled
+        onPress={() => {}}
+      />
+    );
+    const disabledColors = glyphColorsOf(disabledTree);
+    expect(disabledColors['arrow.up.right.square']).toEqual([capturedTheme?.colors.textDisabled]);
+    expect(disabledColors['chevron.right']).toEqual([capturedTheme?.colors.textDisabled]);
+
+    const enabledTree = await renderInTheme(
+      <InlineLink
+        label="openrouter.ai/settings/keys"
+        role="link"
+        variant="row"
+        onPress={() => {}}
+      />
+    );
+    const enabledColors = glyphColorsOf(enabledTree);
+    expect(enabledColors['arrow.up.right.square']).toEqual([capturedTheme?.colors.textTertiary]);
+    expect(enabledColors['chevron.right']).toEqual([capturedTheme?.colors.textTertiary]);
+  });
+
   it('honours an accessibilityLabel override (label-in-name default otherwise)', async () => {
     await renderInTheme(
       <InlineLink label="Retry" accessibilityLabel="Retry workspace names" onPress={() => {}} />
@@ -1379,6 +1642,84 @@ describe('InlineLink inline variant', () => {
   });
 });
 
+describe('InlineLink web keyboard activation', () => {
+  // RNW renders a role=link Pressable as a div with no anchor, and its
+  // PressResponder fires Space only for button roles while suppressing
+  // onPress on keyup for links — so without a hand-wired keydown, web
+  // Enter did nothing and Space scrolled. The APG link pattern is Enter
+  // only, once, on keydown.
+  it('activates a link (inline) on Enter on web — once, guarded against repeat, Space and disabled', async () => {
+    await withPlatformOS('web', async () => {
+      const onPress = jest.fn();
+      await renderInTheme(
+        <InlineLink label="How Management keys work" role="link" onPress={onPress} />
+      );
+      const link = screen.getByRole('link', { name: 'How Management keys work' });
+      expect(typeof link.props.onKeyDown).toBe('function');
+      const preventDefault = jest.fn();
+      await fireEvent(link as never, 'onKeyDown', { key: 'Enter', repeat: false, preventDefault });
+      expect(onPress).toHaveBeenCalledTimes(1);
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      // A held Enter repeats: still one activation.
+      await fireEvent(link as never, 'onKeyDown', {
+        key: 'Enter',
+        repeat: true,
+        preventDefault: jest.fn(),
+      });
+      expect(onPress).toHaveBeenCalledTimes(1);
+      // Space is the scroll key for links (APG), not activation.
+      await fireEvent(link as never, 'onKeyDown', {
+        key: ' ',
+        repeat: false,
+        preventDefault: jest.fn(),
+      });
+      expect(onPress).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('activates a link row on Enter on web, and not when disabled', async () => {
+    await withPlatformOS('web', async () => {
+      const onPress = jest.fn();
+      await renderInTheme(
+        <InlineLink label="Set a limit" role="link" variant="row" onPress={onPress} />
+      );
+      const link = screen.getByRole('link', { name: 'Set a limit' });
+      await fireEvent(link as never, 'onKeyDown', {
+        key: 'Enter',
+        repeat: false,
+        preventDefault: jest.fn(),
+      });
+      expect(onPress).toHaveBeenCalledTimes(1);
+    });
+    await withPlatformOS('web', async () => {
+      const onPress = jest.fn();
+      await renderInTheme(
+        <InlineLink label="Set a limit" role="link" variant="row" onPress={onPress} disabled />
+      );
+      await fireEvent(screen.getByRole('link', { name: 'Set a limit' }) as never, 'onKeyDown', {
+        key: 'Enter',
+        repeat: false,
+        preventDefault: jest.fn(),
+      });
+      expect(onPress).not.toHaveBeenCalled();
+    });
+  });
+
+  it('gives a button-role InlineLink no keydown handler on web (RNW activates buttons itself)', async () => {
+    await withPlatformOS('web', async () => {
+      await renderInTheme(<InlineLink label="Retry" onPress={() => {}} />);
+      expect(screen.getByRole('button', { name: 'Retry' }).props.onKeyDown).toBeUndefined();
+    });
+    // …and no link handler off-web either.
+    await renderInTheme(
+      <InlineLink label="How Management keys work" role="link" onPress={() => {}} />
+    );
+    expect(
+      screen.getByRole('link', { name: 'How Management keys work' }).props.onKeyDown
+    ).toBeUndefined();
+  });
+});
+
 describe('SkeletonPulse / SkeletonBars', () => {
   it('announces Loading by default', async () => {
     await renderInTheme(
@@ -1387,6 +1728,97 @@ describe('SkeletonPulse / SkeletonBars', () => {
       </SkeletonPulse>
     );
     expect(screen.getByLabelText('Loading')).toBeTruthy();
+  });
+
+  it('is a named progressbar on web, where a generic div’s aria-label is discarded', async () => {
+    await withPlatformOS('web', async () => {
+      await renderInTheme(
+        <SkeletonPulse>
+          <React.Fragment />
+        </SkeletonPulse>
+      );
+      const pulse = screen.getByLabelText('Loading');
+      expect(pulse.props.accessibilityRole).toBe('progressbar');
+    });
+    // Native keeps its plain label behaviour — no progressbar role stamped.
+    await renderInTheme(
+      <SkeletonPulse>
+        <React.Fragment />
+      </SkeletonPulse>
+    );
+    expect(screen.getByLabelText('Loading').props.accessibilityRole).toBeUndefined();
+  });
+
+  it('puts aria-hidden on a silenced NESTED leaf pulse on web (RNW drops accessibilityElementsHidden)', async () => {
+    // Subtree-hiding is reserved for silent leaf pulses: a nested shell
+    // inside an already-labelled region. The outermost silent pulse is
+    // the context provider and must NOT hide (next test), so the web
+    // `aria-hidden` mirror lives on the leaf shell only.
+    await withPlatformOS('web', async () => {
+      const rendered = await renderInTheme(
+        <SkeletonPulse>
+          <SkeletonPulse accessibilityLabel={null}>
+            <Skeleton width={80} height={14} />
+          </SkeletonPulse>
+        </SkeletonPulse>
+      );
+      // Only the outer pulse's own stop; the leaf adds none.
+      expect(screen.getAllByLabelText('Loading')).toHaveLength(1);
+      const hidden: Record<string, unknown>[] = [];
+      walkTree(rendered.toJSON(), (node) => {
+        if (node.props?.['aria-hidden'] === true) hidden.push(node.props);
+      });
+      expect(hidden.length).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  it('a silent OUTER pulse provides the animation without hiding accessible descendants', async () => {
+    const rendered = await renderInTheme(
+      <SkeletonPulse accessibilityLabel={null}>
+        <Text accessibilityRole="header">Stored content</Text>
+      </SkeletonPulse>
+    );
+    expect(screen.getByRole('header', { name: 'Stored content' })).toBeTruthy();
+    expect(screen.queryByLabelText('Loading')).toBeNull();
+    // Nothing in the subtree is hidden: the provider pulse must not set
+    // `accessibilityElementsHidden` (or its web `aria-hidden` mirror) over
+    // a descendant stop such as a hero "Loading" label or a SectionHeader.
+    const hidden: Record<string, unknown>[] = [];
+    walkTree(rendered.toJSON(), (node) => {
+      if (
+        node.props?.accessibilityElementsHidden === true ||
+        node.props?.['aria-hidden'] === true
+      ) {
+        hidden.push(node.props);
+      }
+    });
+    expect(hidden).toHaveLength(0);
+  });
+
+  it('a nested pulse joins the ancestor animation: own label, no second animated opacity', async () => {
+    const rendered = await renderInTheme(
+      <SkeletonPulse>
+        <SkeletonPulse accessibilityLabel="Loading keys">
+          <Skeleton width={80} height={14} />
+        </SkeletonPulse>
+      </SkeletonPulse>
+    );
+    // The nested shell still announces its own region…
+    expect(screen.getByLabelText('Loading')).toBeTruthy();
+    expect(screen.getByLabelText('Loading keys')).toBeTruthy();
+    // …but exactly one node carries an animated opacity (the outer
+    // pulse's): the shell owns no shared value/`withRepeat` and does not
+    // re-apply an animated style, so the trough is never squared
+    // (0.75 × 0.75, under the contrast floor).
+    const animated: Record<string, unknown>[] = [];
+    walkTree(rendered.toJSON(), (node) => {
+      const flat = (StyleSheet.flatten(node.props?.style as never) ?? {}) as Record<
+        string,
+        unknown
+      >;
+      if ('opacity' in flat) animated.push(flat);
+    });
+    expect(animated).toHaveLength(1);
   });
 
   it('renders bar-shaped rows under one Loading announcement', async () => {
@@ -1594,6 +2026,23 @@ describe('ErrorState busy', () => {
     const button = screen.getByLabelText('Try again');
     // Disabled, and *not* busy: a perpetual spinner over a paused read
     // would misread as "working" while TanStack holds the refetch.
+    expect(button.props.accessibilityState).toMatchObject({ disabled: true, busy: false });
+    await fireEvent.press(button);
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('shows no spinner when busy and paused are both passed — paused wins', async () => {
+    const error = new ApiError({
+      kind: 'offline',
+      message: 'You are offline.',
+      retryable: true,
+    });
+    const onRetry = jest.fn();
+    // A caller passing both flags (e.g. `busy={isFetching}` alongside
+    // `paused={fetchStatus === 'paused'}` where `isFetching` was folded
+    // with the paused state) must still not spin over a paused read.
+    await renderInTheme(<ErrorState error={error} onRetry={onRetry} busy paused />);
+    const button = screen.getByLabelText('Try again');
     expect(button.props.accessibilityState).toMatchObject({ disabled: true, busy: false });
     await fireEvent.press(button);
     expect(onRetry).not.toHaveBeenCalled();

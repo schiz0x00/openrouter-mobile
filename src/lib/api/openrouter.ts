@@ -47,6 +47,7 @@
 
 import { request, requestTyped } from './client';
 import { FRONTEND_BASE_URL } from '../catalog/vendorLogos';
+import { INTEGRATIONS_URL, KEYS_URL, WORKSPACES_URL } from './capabilities';
 import { ApiError } from './errors';
 import {
   type ActivityItem,
@@ -197,6 +198,22 @@ export function analyticsRows(response: AnalyticsQueryResponse): AnalyticsRow[] 
 }
 
 /**
+ * Deadline for the large-payload reads (`fetchActivity`, `fetchModels`,
+ * `fetchGenerationContent`), triple the default per-attempt timeout. The
+ * catalog is ~1MB: at 300kbps it needs ~27s of body transfer, past the 20s
+ * default on every attempt, and a timeout is never auto-retried — so on a
+ * slow link the models tab could never load at all, however many times the
+ * user retried. `fetchActivity` has the identical shape: one unpaged
+ * request returning a row per (date × model × endpoint) over 30 completed
+ * days, with no `limit` to shrink, so an active account's rollup likewise
+ * exceeds 20s of body transfer on every attempt at 300kbps. 60s still
+ * bounds a genuine hang; it just stops the deadline, rather than the
+ * connection, deciding. Deliberately **not** applied to `queryAnalytics`,
+ * whose payload is caller-limit-driven.
+ */
+const LARGE_PAYLOAD_TIMEOUT_MS = 60_000;
+
+/**
  * `GET /api/v1/activity` — **Management key required.**
  * A rollup of the last 30 *completed* UTC days, one row per
  * (date × model × endpoint). No pagination, no total count.
@@ -220,6 +237,7 @@ export async function fetchActivity(
         workspace_id: params.workspaceId,
       },
       signal,
+      timeoutMs: LARGE_PAYLOAD_TIMEOUT_MS,
     },
     activitySchema
   );
@@ -240,16 +258,6 @@ export async function fetchActivity(
  * `offset`, `limit` and `output_modalities` and therefore can never back a
  * search UI.
  */
-/**
- * Deadline for the two large-payload reads (`fetchModels`, `fetchGenerationContent`),
- * triple the default per-attempt timeout. The catalog is ~1MB: at 300kbps it
- * needs ~27s of body transfer, past the 20s default on every attempt, and a
- * timeout is never auto-retried — so on a slow link the models tab could never
- * load at all, however many times the user retried. 60s still bounds a genuine
- * hang; it just stops the deadline, rather than the connection, deciding.
- */
-const LARGE_PAYLOAD_TIMEOUT_MS = 60_000;
-
 export async function fetchModels(signal?: AbortSignal): Promise<Model[]> {
   const res = await requestTyped(
     {
@@ -306,7 +314,8 @@ export async function fetchModelEndpoints(
  * Whether a model id (or a provider routing tag, which has the same
  * `author/slug`-plus-dots shape) is safe to fetch with, echo, copy, and build
  * URLs from: a bounded plain identifier — never whitespace/control/BiDi/
- * zero-width or other format characters, backslash/`%`/`#`/`?`, and no empty
+ * zero-width or other format characters, ill-formed (lone-surrogate) strings,
+ * backslash/`%`/`#`/`?`, and no empty
  * or dot segments. This is the one shared
  * validity check: `encodeModelId` (hence `fetchModel`/`fetchModelEndpoints`)
  * enforces it before any request is built, and the model screen's decode and
@@ -315,8 +324,35 @@ export async function fetchModelEndpoints(
  * id. A rejected id here never reaches a query key, a clipboard write, or an
  * echoed error string.
  */
+/**
+ * Whether a string is well-formed UTF-16 (no unpaired surrogates) \u2014 the same
+ * rejection the mirrors of {@link isSafeIdentifier} already apply
+ * (`isSafeModelIdentifier` in `./schemas`, `isCatalogModelId` in the Models
+ * tab). A lone surrogate passes every
+ * character-class check, then throws `URIError: URI malformed` the first
+ * time anything percent-encodes it. `String.prototype.isWellFormed`
+ * (ES2024) where the engine has it, with a surrogate-pair scan as the
+ * fallback for older Hermes.
+ */
+function isWellFormedString(value: string): boolean {
+  const candidate = value as string & { isWellFormed?: () => boolean };
+  if (typeof candidate.isWellFormed === 'function') return candidate.isWellFormed();
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function isSafeIdentifier(value: string): boolean {
   if (!value || value.length > 256) return false;
+  if (!isWellFormedString(value)) return false;
   // U+200B\u2013U+200F (zero-width space/joiners + LRM/RLM) and U+2060\u2013U+206F
   // (word joiner + deprecated format chars) are contiguous ranges: a set
   // naming only the BiDi members (200E/200F, 2066\u20132069) let invisible
@@ -341,10 +377,18 @@ export function encodeModelId(modelId: string): string {
   if (!isSafeIdentifier(modelId)) {
     throw new ApiError({ kind: 'bad_request', message: 'That model id is not valid.' });
   }
-  return modelId
-    .split('/')
-    .map((part) => encodeURIComponent(part))
-    .join('/');
+  try {
+    return modelId
+      .split('/')
+      .map((part) => encodeURIComponent(part))
+      .join('/');
+  } catch {
+    // Belt-and-braces for the `isSafeIdentifier` gate above: on an engine
+    // whose well-formedness scan ever disagreed with its encoder, a raw
+    // `URIError: URI malformed` must not escape as anything but the
+    // documented bad-request ApiError callers already handle.
+    throw new ApiError({ kind: 'bad_request', message: 'That model id is not valid.' });
+  }
 }
 
 /* ------------------------------------------------------------ generation -- */
@@ -636,6 +680,7 @@ export async function deleteApiKey(hash: string, signal?: AbortSignal): Promise<
       kind: 'bad_request',
       message: 'OpenRouter did not confirm that key was deleted.',
       remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/keys.',
+      remedyUrl: KEYS_URL,
     });
   }
 }
@@ -759,9 +804,9 @@ async function collectAllPages<T>(opts: {
 }): Promise<{ data: T[]; totalCount: number | null }> {
   const { pageSize, maxPages, identityOf } = opts;
   const noProgress = () =>
-    new ApiError({ kind: 'server', message: opts.noProgressMessage, remedy: 'Try again.' });
+    new ApiError({ kind: 'server', message: opts.noProgressMessage, remedy: null });
   const overflow = () =>
-    new ApiError({ kind: 'server', message: opts.overflowMessage, remedy: 'Try again.' });
+    new ApiError({ kind: 'server', message: opts.overflowMessage, remedy: null });
 
   type Page = { data: T[]; totalCount: number | null };
   const fetchAnchoredPage = async (offset: number): Promise<Page> => {
@@ -1066,6 +1111,7 @@ export async function deleteByokCredential(id: string, signal?: AbortSignal): Pr
       kind: 'bad_request',
       message: 'OpenRouter did not confirm that the BYOK credential was deleted.',
       remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/integrations.',
+      remedyUrl: INTEGRATIONS_URL,
     });
   }
 }
@@ -1184,6 +1230,7 @@ export async function deleteWorkspaceBudget(
       kind: 'bad_request',
       message: 'OpenRouter did not confirm that the budget was removed.',
       remedy: 'Try again. If it persists, edit the workspace at openrouter.ai/workspaces.',
+      remedyUrl: WORKSPACES_URL,
     });
   }
 }
@@ -1415,7 +1462,7 @@ export async function fetchAllKeyAssignments(
         signal,
       },
       keyAssignmentListSchema
-    ).then((res) => ({ data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) }));
+    ).then((res) => ({ data: res.data, totalCount: sanitizeTotalCount(res.total_count) }));
   if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
   return collectAssignmentPages(
     params.limit ?? ASSIGNMENT_PAGE_SIZE,
@@ -1440,7 +1487,7 @@ export async function fetchAllMemberAssignments(
         signal,
       },
       memberAssignmentListSchema
-    ).then((res) => ({ data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) }));
+    ).then((res) => ({ data: res.data, totalCount: sanitizeTotalCount(res.total_count) }));
   if (params.offset !== undefined) return fetchPage(params.offset, params.limit);
   return collectAssignmentPages(
     params.limit ?? ASSIGNMENT_PAGE_SIZE,
@@ -1462,7 +1509,7 @@ export async function fetchGuardrailKeyAssignments(
     },
     keyAssignmentListSchema
   );
-  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
+  return { data: res.data, totalCount: sanitizeTotalCount(res.total_count) };
 }
 
 export async function fetchGuardrailMemberAssignments(
@@ -1478,7 +1525,7 @@ export async function fetchGuardrailMemberAssignments(
     },
     memberAssignmentListSchema
   );
-  return { data: res.data ?? [], totalCount: sanitizeTotalCount(res.total_count) };
+  return { data: res.data, totalCount: sanitizeTotalCount(res.total_count) };
 }
 
 /**
