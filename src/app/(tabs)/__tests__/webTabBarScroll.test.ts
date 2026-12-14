@@ -29,12 +29,29 @@ function fakePill(rect: FakeRect): { getBoundingClientRect: () => FakeRect } {
   return { getBoundingClientRect: () => rect };
 }
 
+/**
+ * A bar whose `scrollLeft` behaves like a real element's: assignments are
+ * clamped to `[0, maxScroll]` (content width minus the bar's client width).
+ * A plain `{scrollLeft: 0}` field stored impossible values a browser never
+ * would (a negative `-230`), pinning the *delta* the production code
+ * computed instead of the position a browser would actually land on — and
+ * staying green if the production code switched from `+=` to a bare
+ * assignment, because both stored the same impossible number from `0`.
+ */
 function fakeBar(
   pillRect: FakeRect | null,
-  barRect: FakeRect = { left: 18, right: 342, width: 324 }
+  barRect: FakeRect = { left: 18, right: 342, width: 324 },
+  options: { initialScrollLeft?: number; maxScroll?: number } = {}
 ) {
+  const maxScroll = options.maxScroll ?? 500;
+  let storedScrollLeft = Math.min(maxScroll, Math.max(0, options.initialScrollLeft ?? 0));
   const bar: TabBarLike & { queriedSelectors: string[] } = {
-    scrollLeft: 0,
+    get scrollLeft() {
+      return storedScrollLeft;
+    },
+    set scrollLeft(value: number) {
+      storedScrollLeft = Math.min(maxScroll, Math.max(0, value));
+    },
     queriedSelectors: [],
     getBoundingClientRect: () => barRect,
     querySelector: (selector: string) => {
@@ -79,14 +96,40 @@ describe('scrollActivePillIntoView', () => {
     expect(bar.scrollLeft).toBe(250);
   });
 
-  it('centres a pill that is scrolled out of view to the left', () => {
-    const bar = fakeBar({ left: -80, right: -20, width: 60 });
+  it('centres a pill that is scrolled out of view to the left, from a reachable scroll position', () => {
+    // Reachable state: the bar is already scrolled 250px (e.g. the user
+    // swiped through the tabs and returns to an earlier one), so this pill —
+    // content offset 152px — sits wholly past the bar's left edge at client
+    // left -80. The production delta is -80 - 18 - (324 - 60) / 2 = -230,
+    // applied *on top of* the current 250: the bar lands at 20, where the
+    // pill's client box is -80 + (250 - 20) = 150…210, centred in the bar's
+    // 18…342. Pinning the end position (through the clamping setter) is
+    // what catches an assign-instead-of-increment regression: a bare
+    // `scrollLeft = delta` would store -230, which the clamp folds to 0.
+    const bar = fakeBar({ left: -80, right: -20, width: 60 }, undefined, {
+      initialScrollLeft: 250,
+    });
     const doc = fakeDocument(bar);
 
     expect(scrollActivePillIntoView(doc)).toBe(true);
-    // scrollLeft += -80 - 18 - (324 - 60) / 2 = -230 (the browser clamps the
-    // stored value; the delta is what is pinned here).
-    expect(bar.scrollLeft).toBe(-230);
+    expect(bar.scrollLeft).toBe(20);
+  });
+
+  it('clamps to the start when centring a partially-off left-edge pill would scroll before the content', () => {
+    // The first pill (content offset 8px) after a small 30px swipe: client
+    // left = 8 - 30 + 18 = -4, so it hangs partially off the bar's left
+    // edge (the bar starts at client 18). Centring wants a -154 delta
+    // (-4 - 18 - (324 - 60) / 2), i.e. a raw scrollLeft of -124 — a value
+    // no browser stores. The clamped end position is 0, where the pill's
+    // client box is -4 + 30 = 26…86: fully visible, hard against the start
+    // edge instead of centred. That clamped 0 is the position pinned here.
+    const bar = fakeBar({ left: -4, right: 56, width: 60 }, undefined, {
+      initialScrollLeft: 30,
+    });
+    const doc = fakeDocument(bar);
+
+    expect(scrollActivePillIntoView(doc)).toBe(true);
+    expect(bar.scrollLeft).toBe(0);
   });
 
   it('does not scroll when the active pill is already fully visible', () => {

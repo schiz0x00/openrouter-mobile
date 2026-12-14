@@ -15,6 +15,7 @@ import { Platform } from 'react-native';
 import {
   CROSS_TAB_WIPE_CHANNEL,
   CROSS_TAB_WIPE_STORAGE_KEY,
+  clearCrossTabWipeSentinel,
   crossTabWipeIsNewerThanSession,
   markCrossTabSessionConnected,
   markCrossTabWipeHandled,
@@ -228,10 +229,25 @@ describe('crossTabWipe', () => {
     expect(crossTabWipeIsNewerThanSession(2500)).toBe(true);
   });
 
-  it('clears the sentinel when a session connects, so it cannot disconnect that session', () => {
+  it('leaves the sentinel in place when a session connects (baseline advance only), so a frozen sibling still sees it', () => {
+    // Tab A wipes at t=3000. A sibling that connected at t=2000 and froze
+    // (missing the broadcast) must still find the sentinel at thaw...
     publishCrossTabWipe(3000);
-    expect(readCrossTabWipeSentinel()).toBe(3000);
+    markCrossTabSessionConnected(2000);
+    expect(crossTabWipeIsNewerThanSession(3000)).toBe(true);
+
+    // ...even after another tab reconnects at t=4000: the reconnect
+    // advances only its own baseline (making the sentinel stale *for it*),
+    // never deletes the durable fallback other tabs rely on. Deleting it
+    // stranded the frozen tab: its sweep read "no wipe", re-verified, and
+    // resurrected the account after a successful Delete-all.
     markCrossTabSessionConnected(4000);
+    expect(readCrossTabWipeSentinel()).toBe(3000);
+    expect(storage.map.get(CROSS_TAB_WIPE_STORAGE_KEY)).toBe('3000');
+    expect(crossTabWipeIsNewerThanSession(3000)).toBe(false);
+
+    // The explicit remover still works for callers that deliberately clear.
+    clearCrossTabWipeSentinel();
     expect(readCrossTabWipeSentinel()).toBeNull();
     expect(storage.map.has(CROSS_TAB_WIPE_STORAGE_KEY)).toBe(false);
   });

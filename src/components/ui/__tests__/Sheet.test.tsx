@@ -22,6 +22,10 @@
  *     remount land, the remount presentation does not re-fire the header
  *     focus move, and the epoch reset on dismiss restores slide animation
  *     for the next presentation.
+ *   - Secure settle is reported via `onSecureChange` with the reconciled
+ *     capture gap (web noop / iOS app-switcher failure / rejected engage
+ *     all settle `hasGap: true`); the guard predicates are re-exported
+ *     from the primitive.
  */
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
@@ -40,7 +44,9 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
 
-import { Sheet } from '../Sheet';
+import { hasCaptureProtectionGap } from '../../../lib/screenCapture';
+
+import { hasCaptureProtectionGap as sheetHasCaptureProtectionGap, Sheet } from '../Sheet';
 
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
@@ -195,6 +201,38 @@ describe('Sheet scrim and modal traits', () => {
     expect(scrim.props.focusable).toBe(false);
     expect(scrim.props.accessibilityLabel).toBeUndefined();
     expect(screen.getAllByLabelText('Close')).toHaveLength(1);
+  });
+
+  it('renders the Close glyph as the static RowClose stroke, not a SymbolView font glyph', async () => {
+    // A Modal suppresses native mounting while invisible, so a SymbolView
+    // close pays its font load on first open and pops in late during the
+    // slide-up. The static SVG stroke paints immediately on every sheet.
+    const { root } = await renderSheet(
+      <Sheet visible testID="sheet" title="New key" onRequestClose={jest.fn()}>
+        <RNText>Sheet body</RNText>
+      </Sheet>
+    );
+    const paths: unknown[] = [];
+    let hasSymbolClose = false;
+    walk(root, (node) => {
+      if (typeof node.props?.d === 'string') paths.push(node.props.d);
+      if (node.props?.name === 'xmark') hasSymbolClose = true;
+    });
+    expect(paths).toContain('M6 6l12 12M18 6L6 18');
+    expect(hasSymbolClose).toBe(false);
+  });
+
+  it('centres the title against the 44pt Close button in title-only sheets', async () => {
+    const { root } = await renderSheet(
+      <Sheet visible testID="sheet" title="New key" onRequestClose={jest.fn()}>
+        <RNText>Sheet body</RNText>
+      </Sheet>
+    );
+    const header = findStyleWith(
+      root,
+      (flat) => flat.flexDirection === 'row' && flat.justifyContent === 'space-between'
+    );
+    expect(header?.alignItems).toBe('center');
   });
 
   it('marks the panel modal', async () => {
@@ -480,7 +518,9 @@ describe('Sheet back vs close', () => {
 
     const close = screen.getByLabelText('Close');
     expect(close.props.accessibilityState).toMatchObject({ disabled: false });
-    expect(close.props.accessibilityHint).toContain('Still in progress');
+    // The hint is the same single sentence as the blocked-back announcement
+    // (pinned in the blocked-back test above) — one wording for one state.
+    expect(close.props.accessibilityHint).toBe('Still finishing — wait for it to complete');
 
     await fireEvent.press(close);
     expect(onBlockedBack).toHaveBeenCalledTimes(1);
@@ -830,6 +870,170 @@ describe('Sheet secure (screen-capture protection)', () => {
     // bumped (a plain sheet slides) — deleting the remount bump fails here.
     expect(findModalNode(root).props?.animationType).toBe('none');
     expect(screenCapture.enableAppSwitcherProtectionAsync).not.toHaveBeenCalled();
+  });
+
+  it('re-exports the shared guard verdict for primitive consumers', () => {
+    // One source of truth: `ui/Sheet` re-exports `lib/screenCapture`'s
+    // predicates (same function identity), so a secure-sheet caller
+    // reconciling its own copy imports everything from the primitive.
+    expect(sheetHasCaptureProtectionGap).toBe(hasCaptureProtectionGap);
+  });
+
+  it('reports onSecureChange with no gap when capture + app-switcher both engage (iOS)', async () => {
+    setPlatformOS('ios');
+    const onSecureChange = jest.fn();
+    await renderSheet(
+      <Sheet
+        visible
+        secure
+        testID="sheet"
+        title="Your new key"
+        onRequestClose={jest.fn()}
+        onSecureChange={onSecureChange}
+      >
+        <RNText>secret</RNText>
+      </Sheet>
+    );
+    await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+    await waitFor(() => expect(onSecureChange).toHaveBeenCalledTimes(1));
+    expect(onSecureChange).toHaveBeenCalledWith({
+      engaged: true,
+      hasGap: false,
+      gaps: { screenshotBlocked: true, appSwitcherBlocked: true },
+    });
+  });
+
+  it('reports a gap on web, where the engage resolves a noop', async () => {
+    // Web has no native flag: the acquire resolves immediately, yet
+    // nothing is blocked — the settle must say `hasGap`, or a caller
+    // relying on the primitive alone would claim protection it lacks.
+    setPlatformOS('web');
+    const onSecureChange = jest.fn();
+    await renderSheet(
+      <Sheet
+        visible
+        secure
+        testID="sheet"
+        title="Your new key"
+        onRequestClose={jest.fn()}
+        onSecureChange={onSecureChange}
+      >
+        <RNText>secret</RNText>
+      </Sheet>
+    );
+    await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+    await waitFor(() => expect(onSecureChange).toHaveBeenCalledTimes(1));
+    expect(onSecureChange).toHaveBeenCalledWith({
+      engaged: true,
+      hasGap: true,
+      gaps: { screenshotBlocked: false, appSwitcherBlocked: false },
+    });
+  });
+
+  it('reports a gap when only the iOS app-switcher engage fails', async () => {
+    // `prevent…` lands (screenshots blocked) but the recents blur does
+    // not: the acquire still resolves, so the gap rides the settle call.
+    setPlatformOS('ios');
+    screenCapture.enableAppSwitcherProtectionAsync.mockRejectedValueOnce(new Error('unavailable'));
+    const onSecureChange = jest.fn();
+    await renderSheet(
+      <Sheet
+        visible
+        secure
+        testID="sheet"
+        title="Your new key"
+        onRequestClose={jest.fn()}
+        onSecureChange={onSecureChange}
+      >
+        <RNText>secret</RNText>
+      </Sheet>
+    );
+    await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+    await waitFor(() => expect(onSecureChange).toHaveBeenCalledTimes(1));
+    expect(onSecureChange).toHaveBeenCalledWith({
+      engaged: true,
+      hasGap: true,
+      gaps: { screenshotBlocked: true, appSwitcherBlocked: false },
+    });
+  });
+
+  it('reports a gap when the capture engage rejects', async () => {
+    setPlatformOS('ios');
+    screenCapture.preventScreenCaptureAsync.mockRejectedValueOnce(new Error('unsupported'));
+    const onSecureChange = jest.fn();
+    await renderSheet(
+      <Sheet
+        visible
+        secure
+        testID="sheet"
+        title="Your new key"
+        onRequestClose={jest.fn()}
+        onSecureChange={onSecureChange}
+      >
+        <RNText>secret</RNText>
+      </Sheet>
+    );
+    await waitFor(() => expect(screen.getByText('secret')).toBeTruthy());
+    await waitFor(() => expect(onSecureChange).toHaveBeenCalledTimes(1));
+    const state = onSecureChange.mock.calls[0]?.[0] as {
+      engaged: boolean;
+      hasGap: boolean;
+      gaps: { screenshotBlocked: boolean };
+    };
+    expect(state.engaged).toBe(true);
+    expect(state.hasGap).toBe(true);
+    expect(state.gaps.screenshotBlocked).toBe(false);
+  });
+
+  it('never reports onSecureChange for a plain (non-secure) sheet', async () => {
+    const onSecureChange = jest.fn();
+    await renderSheet(
+      <Sheet
+        visible
+        testID="sheet"
+        title="New key"
+        onRequestClose={jest.fn()}
+        onSecureChange={onSecureChange}
+      >
+        <RNText>body</RNText>
+      </Sheet>
+    );
+    await waitFor(() => expect(screen.getByText('body')).toBeTruthy());
+    expect(onSecureChange).not.toHaveBeenCalled();
+  });
+
+  it('suppresses onSecureChange when the sheet goes away before the engage settles', async () => {
+    setPlatformOS('ios');
+    let resolvePrevent: (() => void) | undefined;
+    screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePrevent = resolve;
+        })
+    );
+    const onSecureChange = jest.fn();
+    const { unmount } = await renderSheet(
+      <Sheet
+        visible
+        secure
+        testID="sheet"
+        title="Your new key"
+        onRequestClose={jest.fn()}
+        onSecureChange={onSecureChange}
+      >
+        <RNText>secret</RNText>
+      </Sheet>
+    );
+    await act(async () => {
+      unmount();
+    });
+    await act(async () => {
+      resolvePrevent?.();
+    });
+    // Drain the guard flight (its release tears the flags down) so the
+    // settle path has fully run — and still never notified the caller.
+    await waitFor(() => expect(screenCapture.allowScreenCaptureAsync).toHaveBeenCalled());
+    expect(onSecureChange).not.toHaveBeenCalled();
   });
 
   it('renders no revealed children until prevent + remount land, then remounts key 0→1 with no slide', async () => {

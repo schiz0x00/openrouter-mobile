@@ -161,6 +161,28 @@ describe('adaptRows', () => {
     }
   });
 
+  it('skips null/non-object rows instead of crashing, keeping the valid ones', () => {
+    // Defence in depth for direct callers bypassing the schema (which now
+    // isolates null rows): `[null, validRow]` used to throw a TypeError on
+    // the spread/`Object.keys` and take every neighbour down with it.
+    const nullRow = null as unknown as Parameters<typeof adaptRows>[0][number];
+    const stringRow = 'row' as unknown as Parameters<typeof adaptRows>[0][number];
+    const adapted = adaptRows([nullRow, { total_usage: 5 }, stringRow]);
+    expect(adapted).toHaveLength(1);
+    expect(readNumber(adapted[0]!, 'cost')).toBe(5);
+  });
+
+  it('saturates a synthesised tokens_total instead of writing Infinity', () => {
+    // A hostile pair of finite halves (1e308 + 1e308) overflows to Infinity,
+    // which `readNumber` refuses and every downstream sum poisons.
+    const [row] = adaptRows([{ tokens_prompt: 1e308, tokens_completion: 1e308 }]);
+    expect(row!.tokens_total).toBe(Number.MAX_VALUE);
+    expect(readNumber(row!, 'tokens_total')).toBe(Number.MAX_VALUE);
+    const [neg] = adaptRows([{ tokens_prompt: -1e308, tokens_completion: -1e308 }]);
+    expect(neg!.tokens_total).toBe(-Number.MAX_VALUE);
+    expect(Number.isFinite(neg!.tokens_total)).toBe(true);
+  });
+
   it('does not mutate the row it was given', () => {
     const source = { total_usage: 3 };
     adaptRows([source]);
@@ -321,6 +343,12 @@ describe('readString', () => {
     const extended = [
       0x034f, 0x2065, 0xfff9, 0xfffa, 0xfffb, 0x17b4, 0x17b5, 0x115f, 0x1160, 0x3164, 0xffa0,
       0xfe00, 0xfe0e,
+      // Lockstep with `series.ts`'s `API_KEY_LABEL_STRIP_RE`: U+070F, U+08E2,
+      // the U+180B–U+180F Mongolian range (superset of U+180E), U+206A–U+206F
+      // (extending U+2060–U+2069), U+2800, U+FFF0–U+FFF8 (extending
+      // U+FFF9–U+FFFB), and the supplementary-plane specials/selectors.
+      0x070f, 0x08e2, 0x180b, 0x180f, 0x206a, 0x206f, 0x2800, 0xfff0, 0xfff8, 0xe0101, 0x1bca0,
+      0x1bca3, 0x1d173, 0x1d182,
     ];
     for (const cp of extended) {
       const ch = String.fromCodePoint(cp);
@@ -415,6 +443,26 @@ describe('readString', () => {
     }
   });
 
+  it('groups prose and identifiers interleaved with supplementary invisibles together', () => {
+    // U+E0101 (supplementary variation selector), U+180B (Mongolian free
+    // variation selector) and U+2800 (Braille blank) interleaved in a label
+    // or a hash must not split the group: `series.ts` masks such a hash at
+    // display time, but without the same strip here the invisible-carrying
+    // spelling still grouped apart and routed separately.
+    const invisibles = [0xe0101, 0x180b, 0x2800].map((cp) => String.fromCodePoint(cp));
+    for (const ch of invisibles) {
+      const decoratedLabel = `openai${ch}/gpt${ch}-5`;
+      expect(readString({ model: decoratedLabel }, 'model')).toBe('openai/gpt-5');
+      expect(readString({ model: decoratedLabel }, 'model')).toBe(
+        readString({ model: 'openai/gpt-5' }, 'model')
+      );
+      const hash = '0123456789abcdef'.repeat(4);
+      const interleaved = hash.split('').join(ch);
+      expect(readIdentifierString({ api_key_id: interleaved }, 'api_key_id')).toBe(hash);
+      expect(readDimensionLabel({ api_key_id: interleaved }, 'api_key_id')).toBe(hash);
+    }
+  });
+
   it('rejects non-string/non-number cells instead of stringifying them', () => {
     expect(readString({ model: true }, 'model')).toBeNull();
     expect(readString({ model: {} }, 'model')).toBeNull();
@@ -440,9 +488,25 @@ describe('readNumber cell types', () => {
     }
     expect(readNumber({ v: Number.POSITIVE_INFINITY }, 'v')).toBeNull();
   });
+
+  it('reads a null/non-object row as absent rather than throwing', () => {
+    const nullRow = null as unknown as Parameters<typeof readNumber>[0];
+    const stringRow = 'row' as unknown as Parameters<typeof readNumber>[0];
+    expect(readNumber(nullRow, 'v')).toBeNull();
+    expect(readNumber(stringRow, 'v')).toBeNull();
+    // `firstReported` rides on `readNumber`, so it inherits the defence.
+    expect(firstReported(nullRow, 'v')).toBe(0);
+  });
 });
 
 describe('findBucketColumn with absent bucket cells', () => {
+  it('returns null for a null/non-object row rather than throwing on Object.keys', () => {
+    const nullRow = null as unknown as Parameters<typeof findBucketColumn>[0];
+    const stringRow = 'row' as unknown as Parameters<typeof findBucketColumn>[0];
+    expect(findBucketColumn(nullRow)).toBeNull();
+    expect(findBucketColumn(stringRow)).toBeNull();
+  });
+
   it('skips null/blank date__ columns for the next usable bucket', () => {
     expect(findBucketColumn({ date__day: null, created_at__day: '2026-09-20T00:00:00.000Z' })).toBe(
       'created_at__day'
@@ -458,7 +522,17 @@ describe('findBucketColumn with absent bucket cells', () => {
     // null/blank test but unusable to `parseBucket` — they must not shadow
     // the valid bucket beside them and drop the row's spend.
     const valid = '2026-09-20T00:00:00.000Z';
-    for (const bad of [true, {}, [], 0, 'not-a-date', '2026-02-31']) {
+    for (const bad of [
+      true,
+      {},
+      [],
+      0,
+      'not-a-date',
+      '2026-02-31',
+      '2026-09-28junk',
+      '2026-09-28T12:00:00.000Zjunk',
+      '2026-09-28 12:00:00 garbage',
+    ]) {
       expect(findBucketColumn({ date__day: bad, created_at__day: valid })).toBe('created_at__day');
     }
     expect(findBucketColumn({ date__day: true })).toBeNull();
@@ -533,6 +607,56 @@ describe('parseBucket calendar validation', () => {
     // the fast path can pad them into a plausible string.
     expect(parseBucket('2026-2-29')).toBeNull(); // 2026 is not a leap year
     expect(parseBucket('2026-13-1')).toBeNull();
+  });
+
+  it('rejects trailing garbage instead of parsing an unrelated instant', () => {
+    // `Date.parse('2026-09-28junk')` leniently yields a real-but-unrelated
+    // instant on V8/web instead of NaN, and the old fallthrough handed the
+    // raw string straight to it: a junk `date__day` then shadowed the valid
+    // `created_at__day` beside it and dropped the row's spend. Strict
+    // full-string validation refuses every trailing-garbage shape.
+    for (const bad of [
+      '2026-09-28junk',
+      '2026-09-28garbage',
+      '2026-09-28T12:00:00.000Zjunk',
+      '2026-09-28T12:00:00junk',
+      '2026-09-28 12:00:00 garbage',
+      '2026-09-28T12:00:00+01:00junk',
+      '2026-09-28T',
+      '2026-09-28 12:00:00.',
+    ]) {
+      expect(parseBucket(bad)).toBeNull();
+    }
+    expect(findBucketColumn({ date__day: '2026-09-28junk', date: '2026-09-20' })).toBe('date');
+  });
+
+  it('anchors zone-less datetimes to UTC, never device-local', () => {
+    // `new Date('2026-09-28 12:00:00')` parses as local time, shifting the
+    // bucket by the device offset (this suite runs at UTC-11). A zone-less
+    // bucket is a UTC concept like every other bucket here: append `Z`.
+    expect(parseBucket('2026-09-28 12:00:00')?.toISOString()).toBe('2026-09-28T12:00:00.000Z');
+    expect(parseBucket('2026-09-28T12:00:00')?.toISOString()).toBe('2026-09-28T12:00:00.000Z');
+    expect(parseBucket('2026-09-28 12:00')?.toISOString()).toBe('2026-09-28T12:00:00.000Z');
+    expect(parseBucket('2026-9-8 12:00:00')?.toISOString()).toBe('2026-09-08T12:00:00.000Z');
+    expect(parseBucket('2026-09-28 12:00:00.5')?.toISOString()).toBe('2026-09-28T12:00:00.500Z');
+  });
+
+  it('honours explicit offsets and fractional seconds', () => {
+    expect(parseBucket('2026-09-28T12:00:00+02:00')?.toISOString()).toBe(
+      '2026-09-28T10:00:00.000Z'
+    );
+    expect(parseBucket('2026-09-28T12:00:00+0200')?.toISOString()).toBe('2026-09-28T10:00:00.000Z');
+    expect(parseBucket('2026-09-28T12:00:00-05:30')?.toISOString()).toBe(
+      '2026-09-28T17:30:00.000Z'
+    );
+    expect(parseBucket('2026-09-28T12:00:00.500Z')?.toISOString()).toBe('2026-09-28T12:00:00.500Z');
+  });
+
+  it('rejects impossible times instead of rolling them over', () => {
+    expect(parseBucket('2026-09-28T25:00:00Z')).toBeNull();
+    expect(parseBucket('2026-09-28T12:60:00Z')).toBeNull();
+    expect(parseBucket('2026-09-28T12:00:60Z')).toBeNull();
+    expect(parseBucket('2026-09-28T12:00:00+25:00')).toBeNull();
   });
 
   it('never invents a bucket for impossible-date spend in a series', () => {

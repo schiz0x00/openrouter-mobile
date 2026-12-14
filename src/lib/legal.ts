@@ -139,9 +139,24 @@ export function buildDataSummary(ephemeralStorage: boolean): string {
     ephemeralStorage
       ? 'Your API key is held in memory for this browsing session only — the web build has no secure store. It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.'
       : 'Your API key is stored in this device’s secure keystore (iOS Keychain / Android Keystore). It is sent only to openrouter.ai to authenticate your account requests — never on logo requests — and never written to a log.',
-    ephemeralStorage
-      ? 'The key’s label, type and account id are kept in memory for this session only on the web; your theme and marketplace-visibility choices are stored on this device. The public model catalog and provider logos are kept in memory only on the web — no account data. The only credential-derived item ever written on web is a one-way SHA-256 hash of a copied key (amounts copied from figures on this screen are never hashed to storage — they are covered only in memory for 60 seconds) — never the key itself — kept in sessionStorage solely so the clipboard copy can be cleared after a reload past its 60-second deadline; it is deleted when the copy is cleared or when all local data is deleted.'
-      : 'The key’s label, type and account id are stored in this app’s storage on this device; your theme and marketplace-visibility choices are stored alongside them. The public model catalog and provider logos are cached on this device — no account data.',
+    // The web storage disclosure is several sentences that were one 687-char
+    // paragraph — an unbroken ~15-line caption block in the Settings panel
+    // (`split('\n')`). It is now separate paragraphs, one sentence each (the
+    // final `; it is deleted…` clause becomes its own sentence), same words,
+    // so a reviewer can skim profile vs. preferences vs. caches vs. the
+    // sessionStorage hash. Native stays one paragraph: its two sentences are
+    // short enough to read as a block.
+    ...(ephemeralStorage
+      ? [
+          'The key’s label, type and account id are kept in memory for this session only on the web; your theme and marketplace-visibility choices are stored on this device.',
+          'The public model catalog and provider logos are kept in memory only on the web — no account data.',
+          'The only credential-derived item ever written on web is a one-way SHA-256 hash of a copied key (amounts copied from figures on this screen are never hashed to storage — they are covered only in memory for 60 seconds) — never the key itself — kept in sessionStorage solely so the clipboard copy can be cleared after a reload past its 60-second deadline.',
+          'It is deleted when the copy is cleared or when all local data is deleted.',
+          'Two cross-tab coordination keys (or.credentialCleared.v1, or.credentialWipe.v1 — a random nonce and timestamp, never the key) may be present on web so other tabs learn of a wipe/disconnect.',
+        ]
+      : [
+          'The key’s label, type and account id are stored in this app’s storage on this device; your theme and marketplace-visibility choices are stored alongside them. The public model catalog and provider logos are cached on this device — no account data.',
+        ]),
     'With a regular key the app reads that key’s usage and limits, the public catalog and endpoints, and a single generation record you look up by id — including its stored prompt and completion content where OpenRouter stored it (Input & Output Logging on when the request ran). With a Management key it additionally reads your account balance, usage, activity and analytics, the list of keys on the account, BYOK credential metadata, workspaces and their budgets, organization members, and guardrails and their assignments.',
     'Lab logos are fetched from openrouter.ai: hosted icons directly, favicons through its image-proxy (which retrieves them from Google’s t0.gstatic.com faviconV2 service using only a lab’s public homepage URL), and public https lab/provider icon URLs from OpenRouter’s provider list through the same proxy. Only public https icon URLs are proxied — literal-IP, localhost and metadata-host targets are rejected by the app before fetching (syntactic checks only, no DNS resolution); whether the proxy refuses targets resolving to private addresses is OpenRouter server behaviour not verified by the app. No account data or API key is sent to a logo host.',
     'The app embeds no analytics, no crash reporting, no advertising, and no third-party tracking.',

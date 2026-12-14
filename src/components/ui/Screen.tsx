@@ -64,6 +64,31 @@ export type ScreenChrome =
 
 const ScreenChromeContext = createContext<ScreenChrome>({ kind: 'stack' });
 
+/**
+ * Whether this screen's refresh controls are currently inside their
+ * Retry-After wait — the deadline-retired value `ScreenBody` computes from
+ * `refreshDisabled || refreshDisabledUntil > now`, published so a
+ * `scroll={false}` screen that owns its own list can gate its *own*
+ * `RefreshControl` with the same semantics. Without it the list's pull
+ * stayed live (or, gated on a locally computed boolean, stayed disabled
+ * past the deadline until an unrelated re-render) while `Screen` rendered
+ * no native control of its own and only the web pill honoured the wait.
+ * Defaults to `false` outside a `Screen`, so a stray read disables nothing.
+ */
+const ScreenRefreshDisabledContext = createContext(false);
+
+/**
+ * The enclosing `Screen`'s refresh-disabled state, retired at
+ * `refreshDisabledUntil` by `Screen`'s own wake — never a stale
+ * parent-computed boolean. Must be called by a descendant rendered
+ * *inside* `Screen` (the component returning `Screen` cannot read it);
+ * note RN strips `enabled` on iOS, so there the caller's in-handler
+ * Retry-After gate remains the correctness layer.
+ */
+export function useScreenRefreshDisabled(): boolean {
+  return useContext(ScreenRefreshDisabledContext);
+}
+
 /** Declares the chrome a layout provides to every route rendered inside it. */
 export function ScreenChromeProvider({
   chrome,
@@ -166,7 +191,10 @@ interface ScreenBaseProps {
    * stays the correctness layer; this only stops the controls inviting the
    * pull in the first place: the web Refresh pill renders disabled (with
    * matching `accessibilityState`) and the native `RefreshControl` is not
-   * enabled, instead of both offering a refresh that will be refused.
+   * enabled, instead of both offering a refresh that will be refused. On a
+   * `scroll={false}` screen `Screen` renders no native control, so the
+   * combined (deadline-retired) state is published to descendants via
+   * `useScreenRefreshDisabled` for the screen's own list control to gate on.
    */
   refreshDisabled?: boolean;
   /**
@@ -386,7 +414,10 @@ function ScreenBody({
             // `pressed || hovered` rule), and strengthens the border —
             // gated on *both* disabled reasons, so a pill that is busy or
             // inside its Retry-After wait never washes as if it invited a
-            // pull it would refuse.
+            // pull it would refuse. No pressed *opacity* on top of the
+            // wash: siblings dropped it because compositing 0.72 over the
+            // accent caption breaks the house contrast rule; the fill
+            // change alone is the press feedback here.
             backgroundColor:
               (pressed || hovered) && !refreshing && !refreshControlsDisabled
                 ? theme.colors.surfacePressed
@@ -397,9 +428,6 @@ function ScreenBody({
                 ? theme.colors.borderStrong
                 : theme.colors.border,
           },
-          pressed && !refreshing && !refreshControlsDisabled
-            ? { opacity: theme.press.opacity }
-            : null,
           focused && !refreshing && !refreshControlsDisabled
             ? {
                 outlineColor: theme.colors.accent,
@@ -440,21 +468,24 @@ function ScreenBody({
 
   if (!scroll) {
     return (
-      <View
-        testID={testID}
-        style={[styles.flex, ground, { paddingTop: insets.top, paddingBottom: insets.bottom }]}
-      >
-        {webRefreshRow}
-        {refreshing ? <RefreshLine style={{ top: refreshLineTop, zIndex: 1 }} /> : null}
-        {children}
-      </View>
+      <ScreenRefreshDisabledContext.Provider value={refreshControlsDisabled}>
+        <View
+          testID={testID}
+          style={[styles.flex, ground, { paddingTop: insets.top, paddingBottom: insets.bottom }]}
+        >
+          {webRefreshRow}
+          {refreshing ? <RefreshLine style={{ top: refreshLineTop, zIndex: 1 }} /> : null}
+          {children}
+        </View>
+      </ScreenRefreshDisabledContext.Provider>
     );
   }
 
   return (
-    <View style={[styles.flex, ground, { paddingTop: insets.opaqueTop }]}>
-      {webRefreshRow}
-      {/*
+    <ScreenRefreshDisabledContext.Provider value={refreshControlsDisabled}>
+      <View style={[styles.flex, ground, { paddingTop: insets.opaqueTop }]}>
+        {webRefreshRow}
+        {/*
         §6.9's "refresh with data on screen": a 2 px accent rule at the top
         inset edge and no blocking UI. It goes *outside* and *before* the
         ScrollView so it is pinned to the screen rather than scrolling away
@@ -477,63 +508,64 @@ function ScreenBody({
         "Refreshing" for each would interrupt a read the rule exists not to
         block; first-in-traversal is the non-interrupting signal.
       */}
-      {refreshing ? <RefreshLine style={{ top: refreshLineTop, zIndex: 1 }} /> : null}
-      <ScrollView
-        testID={testID}
-        style={[styles.flex, ground]}
-        contentContainerStyle={[
-          {
-            // Capped once, centrally, where the insets already live: on a
-            // tablet or the web build the content used to stretch a ~1000px
-            // chart ribbon edge to edge. 640 is pixel-identical at phone
-            // widths (360dp unchanged) and a readable measure above them.
-            // A caller may still widen its own section via `contentStyle`.
-            maxWidth: 640,
-            width: '100%',
-            alignSelf: 'center',
-            // With the web Refresh row in flow above, its own margin already
-            // spent the top clearance (incl. the web-tabs bar band), so the
-            // content adds just the standard breathing step; without it,
-            // the full clearance lands here as before.
-            paddingTop: webRefreshRow
-              ? theme.spacing.sm
-              : insets.top - insets.opaqueTop + theme.spacing.sm,
-            paddingHorizontal: theme.spacing.lg,
-            // The consistent bottom-inset token: `insets.bottom` (whatever
-            // chrome sits below, incl. NativeTabs) plus one `huge` step of
-            // breathing room, so every scroll screen ends the same way.
-            paddingBottom: insets.bottom + theme.spacing.huge,
-            gap: theme.spacing.xl,
-          },
-          contentStyle,
-        ]}
-        keyboardShouldPersistTaps="handled"
-        // iOS: grow the bottom content inset by the keyboard's height, so a
-        // field near the bottom of a form (and the button under it) scrolls
-        // into view instead of disappearing behind the keyboard. Android
-        // resizes the window instead (`softwareKeyboardLayoutMode: resize`).
-        automaticallyAdjustKeyboardInsets
-        showsVerticalScrollIndicator={false}
-        refreshControl={
-          onRefresh ? (
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={onRefresh}
-              enabled={!refreshControlsDisabled}
-              // `textTertiary`, never the accent — §6.9 says so explicitly: a
-              // brand-bright spinner on a refresh the user already triggered
-              // reads as an error state.
-              tintColor={theme.colors.textTertiary}
-              colors={[theme.colors.accent]}
-              progressBackgroundColor={theme.colors.surfaceElevated}
-              title={refreshTitle}
-            />
-          ) : undefined
-        }
-      >
-        {children}
-      </ScrollView>
-    </View>
+        {refreshing ? <RefreshLine style={{ top: refreshLineTop, zIndex: 1 }} /> : null}
+        <ScrollView
+          testID={testID}
+          style={[styles.flex, ground]}
+          contentContainerStyle={[
+            {
+              // Capped once, centrally, where the insets already live: on a
+              // tablet or the web build the content used to stretch a ~1000px
+              // chart ribbon edge to edge. 640 is pixel-identical at phone
+              // widths (360dp unchanged) and a readable measure above them.
+              // A caller may still widen its own section via `contentStyle`.
+              maxWidth: 640,
+              width: '100%',
+              alignSelf: 'center',
+              // With the web Refresh row in flow above, its own margin already
+              // spent the top clearance (incl. the web-tabs bar band), so the
+              // content adds just the standard breathing step; without it,
+              // the full clearance lands here as before.
+              paddingTop: webRefreshRow
+                ? theme.spacing.sm
+                : insets.top - insets.opaqueTop + theme.spacing.sm,
+              paddingHorizontal: theme.spacing.lg,
+              // The consistent bottom-inset token: `insets.bottom` (whatever
+              // chrome sits below, incl. NativeTabs) plus one `huge` step of
+              // breathing room, so every scroll screen ends the same way.
+              paddingBottom: insets.bottom + theme.spacing.huge,
+              gap: theme.spacing.xl,
+            },
+            contentStyle,
+          ]}
+          keyboardShouldPersistTaps="handled"
+          // iOS: grow the bottom content inset by the keyboard's height, so a
+          // field near the bottom of a form (and the button under it) scrolls
+          // into view instead of disappearing behind the keyboard. Android
+          // resizes the window instead (`softwareKeyboardLayoutMode: resize`).
+          automaticallyAdjustKeyboardInsets
+          showsVerticalScrollIndicator={false}
+          refreshControl={
+            onRefresh ? (
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={onRefresh}
+                enabled={!refreshControlsDisabled}
+                // `textTertiary`, never the accent — §6.9 says so explicitly: a
+                // brand-bright spinner on a refresh the user already triggered
+                // reads as an error state.
+                tintColor={theme.colors.textTertiary}
+                colors={[theme.colors.textTertiary]}
+                progressBackgroundColor={theme.colors.surfaceElevated}
+                title={refreshTitle}
+              />
+            ) : undefined
+          }
+        >
+          {children}
+        </ScrollView>
+      </View>
+    </ScreenRefreshDisabledContext.Provider>
   );
 }
 

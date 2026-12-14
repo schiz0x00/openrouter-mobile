@@ -21,35 +21,62 @@ import { hasImpossibleCalendarPrefix } from '../format/dates';
 import { readNumber, readNumberOrZero } from './rows';
 import type { RankedItem } from './series';
 
+/**
+ * Saturating accumulation. Individual huge-but-finite reported values render
+ * fine (the formatters switch to exponential notation), but an unchecked sum
+ * of two `1e308` rows overflows to `Infinity`, which every formatter dashes —
+ * and a dash under "credit spend only" reads as *not reported* for a value
+ * that very much was. Clamping each accumulation at `±Number.MAX_VALUE`
+ * keeps the magnitude renderable (exponentially) instead of erasing it;
+ * saturation preserves every single-field rendering exactly.
+ */
+function saturate(value: number): number {
+  return Number.isNaN(value)
+    ? value
+    : Math.min(Number.MAX_VALUE, Math.max(-Number.MAX_VALUE, value));
+}
+
+function saturatedAdd(a: number, b: number): number {
+  return saturate(a + b);
+}
+
 /* ------------------------------------------------- label/day cleaning -- */
 
 /**
  * The prose invisibles `readString` (`lib/analytics/rows`) strips from
  * `/analytics/query` cells: C0/C1 controls, the zero-display spoofers
  * (`U+200B` ZWSP, `U+2060` WORD JOINER with the invisible operators
- * `U+2061`-`U+2065`, `U+00AD` SOFT HYPHEN, `U+034F` COMBINING GRAPHEME
- * JOINER, `U+061C` ALM, `U+115F`/`U+1160`/`U+3164`/`U+FFA0` fillers,
- * `U+17B4`-`U+17B5` inherent Mn marks, `U+180E`), the bidi
+ * `U+2061`-`U+206F`, `U+00AD` SOFT HYPHEN, `U+034F` COMBINING GRAPHEME
+ * JOINER, `U+061C` ALM, `U+070F` SAM, `U+08E2` ARABIC MARK, `U+115F`/
+ * `U+1160`/`U+3164`/`U+FFA0` fillers, `U+17B4`-`U+17B5` inherent Mn
+ * marks, `U+180B`-`U+180F` Mongolian free variation selectors and
+ * vowel separator, `U+2800` BRAILLE PATTERN BLANK), the bidi
  * marks/overrides/isolates (`U+200E/U+200F`, `U+202A`-`U+202E`,
- * `U+2066`-`U+2069`), variation selectors `U+FE00`-`U+FE0E`, combining
- * enclosing marks (`U+20D0`-`U+20FF`), `U+FEFF`, the interlinear anchors
- * (`U+FFF9`-`U+FFFB`), and the Unicode tags (`U+E0001`,
- * `U+E0020`-`U+E007F`). Applied here to `/activity`'s model/provider
- * strings, which arrive through a different producer and were previously
- * copied verbatim into chart labels, accessibility text and the
- * `/model/[id]` route param. This set mirrors `rows.ts`'s
- * `PROSE_STRIP_RE` code point for code point: a label carrying only an
- * extended invisible (say `U+034F` or `U+2065`) must group with its
- * clean spelling here exactly as it does there.
+ * `U+2066`-`U+2069`), variation selectors `U+FE00`-`U+FE0E` and the
+ * supplementary-plane `U+E0100`-`U+E01EF`, combining enclosing marks
+ * (`U+20D0`-`U+20FF`), `U+FEFF`, the interlinear anchors and format
+ * specials (`U+FFF0`-`U+FFFB`, incl. `U+FFF9`-`U+FFFB`), the format
+ * specials `U+1BCA0`-`U+1BCA3` and `U+1D173`-`U+1D182`, and the
+ * Unicode tags (`U+E0001`, `U+E0020`-`U+E007F`). Applied here to
+ * `/activity`'s model/provider strings, which arrive through a
+ * different producer and were previously copied verbatim into chart
+ * labels, accessibility text and the `/model/[id]` route param. This
+ * set mirrors `rows.ts`'s `PROSE_STRIP_RE` code point for code point:
+ * a label carrying only an extended invisible (say `U+034F`, `U+2065`,
+ * `U+2800` or `U+E0101`) must group with its clean spelling here
+ * exactly as it does there.
  */
 const CONTROL_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 /**
  * The identifier-class superset `readIdentifierString` (`lib/analytics/rows`)
- * strips for a raw id/key cell: the prose set above plus `U+200C` ZWNJ,
- * `U+200D` ZWJ and `U+FE0F` (completing the variation selectors to
- * `U+FE00`-`U+FE0F`; prose already strips `U+FE00`-`U+FE0E`). Those are
+ * strips for a raw id/key cell: the extended prose set above (incl.
+ * `U+070F`/`U+08E2`, `U+180B`-`U+180F`, `U+206A`-`U+206F`, `U+2800`,
+ * `U+FFF0`-`U+FFFB`, `U+E0100`-`U+E01EF`, `U+1BCA0`-`U+1BCA3` and
+ * `U+1D173`-`U+1D182`) plus `U+200C` ZWNJ, `U+200D` ZWJ and `U+FE0F`
+ * (completing the variation selectors to `U+FE00`-`U+FE0F`; prose
+ * already strips `U+FE00`-`U+FE0E`). Those are
  * legitimate script/emoji characters in prose, so a *label* keeps
  * them -- but a model id is a route key (`/model/[id]`), never prose: left
  * in, `openai/<FE0B>gpt-5` groups apart from `openai/gpt-5` (splitting its
@@ -60,7 +87,7 @@ const CONTROL_RE =
  * `buildRanked` splits its identifier key from its dimension label.
  */
 const IDENTIFIER_CONTROL_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 /** Caps a string at `max` code points without splitting a surrogate pair. */
 function capCodePoints(value: string, max: number): string {
@@ -190,6 +217,17 @@ export interface ActivitySummary {
   /** Alias of {@link ActivitySummary.hasTokens} (the "reported" vocabulary). */
   tokensReported: boolean;
   /**
+   * The reportable token total: prompt + completion (saturated) when
+   * {@link hasTokens}, else `null`. Activity rows carry no `tokens_total`
+   * column, so this is the halves total or nothing — kept as its own field
+   * (rather than re-deriving `promptTokens + completionTokens` at call
+   * sites, which can overflow to `Infinity` there) so consumers gate on
+   * `totalTokens !== null` instead of the both-halves `hasTokens`.
+   */
+  totalTokens: number | null;
+  /** `totalTokens !== null` — a token total exists to show. */
+  totalTokensReported: boolean;
+  /**
    * Requests happened and every one of them was free: `requests > 0` and
    * **every row reported** `usage === 0` *and* `byok_usage_inference === 0`.
    * The per-row gate, not the net total, is what makes this honest:
@@ -263,19 +301,23 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
   let completionReported = false;
 
   for (const row of rows) {
+    // Defence in depth for direct callers bypassing the schema (which now
+    // isolates null rows): a null/non-object row is skipped, never a
+    // `TypeError` here, and its neighbours still total.
+    if (row === null || typeof row !== 'object') continue;
     const cost = row.usage ?? 0;
-    totalCost += cost;
+    totalCost = saturatedAdd(totalCost, cost);
     if (row.usage != null) hasSpend = true;
-    byokCost += row.byok_usage_inference ?? 0;
-    requests += row.requests ?? 0;
-    promptTokens += row.prompt_tokens ?? 0;
+    byokCost = saturatedAdd(byokCost, row.byok_usage_inference ?? 0);
+    requests = saturatedAdd(requests, row.requests ?? 0);
+    promptTokens = saturatedAdd(promptTokens, row.prompt_tokens ?? 0);
     const rowPromptReported = row.prompt_tokens != null;
     if (rowPromptReported) promptReported = true;
-    completionTokens += row.completion_tokens ?? 0;
+    completionTokens = saturatedAdd(completionTokens, row.completion_tokens ?? 0);
     const rowCompletionReported = row.completion_tokens != null;
     if (rowCompletionReported) completionReported = true;
     if (row.reasoning_tokens != null) hasReasoning = true;
-    reasoningTokens += row.reasoning_tokens ?? 0;
+    reasoningTokens = saturatedAdd(reasoningTokens, row.reasoning_tokens ?? 0);
 
     // Only a real calendar day counts as an active day: a raw trimmed
     // string let '2026-09-28garbage' mint a second "same-label" day and
@@ -283,7 +325,7 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     const day = validCalendarDay(row.date);
     if (day !== null && (row.requests ?? 0) > 0) days.add(day);
 
-    const rowTokens = (row.prompt_tokens ?? 0) + (row.completion_tokens ?? 0);
+    const rowTokens = saturatedAdd(row.prompt_tokens ?? 0, row.completion_tokens ?? 0);
     const rowRequests = row.requests ?? 0;
     // Sanitised at the producer: blank/padded/control-carrying variants of
     // one model must not split into duplicate groups (or sail through the
@@ -306,9 +348,9 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       completionReported: false,
       label: cleanLabel(row.model) ?? modelKey,
     };
-    mg.cost += cost;
-    mg.requests += rowRequests;
-    mg.tokens += rowTokens;
+    mg.cost = saturatedAdd(mg.cost, cost);
+    mg.requests = saturatedAdd(mg.requests, rowRequests);
+    mg.tokens = saturatedAdd(mg.tokens, rowTokens);
     mg.promptReported = mg.promptReported || rowPromptReported;
     mg.completionReported = mg.completionReported || rowCompletionReported;
     modelTotals.set(modelKey, mg);
@@ -322,9 +364,9 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       completionReported: false,
       label: cleanLabel(row.provider_name) ?? providerKey,
     };
-    pg.cost += cost;
-    pg.requests += rowRequests;
-    pg.tokens += rowTokens;
+    pg.cost = saturatedAdd(pg.cost, cost);
+    pg.requests = saturatedAdd(pg.requests, rowRequests);
+    pg.tokens = saturatedAdd(pg.tokens, rowTokens);
     pg.promptReported = pg.promptReported || rowPromptReported;
     pg.completionReported = pg.completionReported || rowCompletionReported;
     providerTotals.set(providerKey, pg);
@@ -335,16 +377,24 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
   // `spendFree`'s per-row gate: every row *reported* credit spend of exactly
   // 0 and BYOK spend of exactly 0. A row that reported nothing (`null`/
   // absent) fails the `=== 0` check, as does any negative (refund) row and
-  // any BYOK-only row — none of those is a measured free request.
-  const everyUsageReportedZero = rows.length > 0 && rows.every((r) => r.usage === 0);
-  const everyByokReportedZero = rows.length > 0 && rows.every((r) => r.byok_usage_inference === 0);
+  // any BYOK-only row — none of those is a measured free request. Non-object
+  // rows skipped in the loop above are excluded here too, so a direct
+  // caller's `[null, validRow]` neither throws on `r.usage` nor falsifies
+  // the gate for the valid rows that remain.
+  const objectRows = rows.filter((r) => r !== null && typeof r === 'object');
+  const everyUsageReportedZero = objectRows.length > 0 && objectRows.every((r) => r.usage === 0);
+  const everyByokReportedZero =
+    objectRows.length > 0 && objectRows.every((r) => r.byok_usage_inference === 0);
 
   const toRanked = (
     totals: Map<string, GroupTotal>,
     limit: number,
     notReportedLabel: string
   ): RankedItem[] => {
-    const positiveTotal = [...totals.values()].reduce((s, v) => s + Math.max(0, v.cost), 0);
+    const positiveTotal = [...totals.values()].reduce(
+      (s, v) => saturatedAdd(s, Math.max(0, v.cost)),
+      0
+    );
     const hasShare = positiveTotal > 0;
     // The token figure a group may claim: its summed halves only when both
     // were reported for that group (mirroring `buildRanked`'s
@@ -390,7 +440,7 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       value: g.cost,
       // Negative (refund) values carry no share of the positive total;
       // values themselves are never clamped (bars still show -$5.00).
-      share: g.cost > 0 && positiveTotal > 0 ? g.cost / positiveTotal : 0,
+      share: g.cost > 0 && positiveTotal > 0 ? saturate(g.cost / positiveTotal) : 0,
       hasShare: g.cost < 0 ? false : hasShare,
       requestCount: g.requests,
       tokens: reportableTokens(g),
@@ -400,7 +450,7 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     // without accounting for it renders bars whose shares sum to less than
     // 100% with nothing saying why. One collapsed row makes the picture honest.
     if (tail.length > 0) {
-      const rest = tail.reduce((s, [, g]) => s + g.cost, 0);
+      const rest = tail.reduce((s, [, g]) => saturatedAdd(s, g.cost), 0);
       // The folded token figure is only a total when every folded group's
       // token figure is one — the same rule `collapseRanked` applies to a
       // folded tail of `RankedItem`s. One half-reported group (prompt-only
@@ -408,13 +458,15 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       // `hasTokens: false`), never a partial sum presented as the tail's
       // total.
       const restHasTokens = tail.every(([, g]) => g.promptReported && g.completionReported);
-      const restTokens = restHasTokens ? tail.reduce((s, [, g]) => s + g.tokens, 0) : 0;
-      const restRequests = tail.reduce((s, [, g]) => s + g.requests, 0);
+      const restTokens = restHasTokens
+        ? tail.reduce((s, [, g]) => saturatedAdd(s, g.tokens), 0)
+        : 0;
+      const restRequests = tail.reduce((s, [, g]) => saturatedAdd(s, g.requests), 0);
       items.push({
         key: '__other__',
         label: `Other · ${tail.length} more`,
         value: rest,
-        share: rest > 0 && positiveTotal > 0 ? rest / positiveTotal : 0,
+        share: rest > 0 && positiveTotal > 0 ? saturate(rest / positiveTotal) : 0,
         hasShare: rest > 0 ? hasShare : false,
         requestCount: restRequests,
         tokens: restTokens,
@@ -425,7 +477,9 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
   };
 
   const hasActivityFlag =
-    requests > 0 || totalCost !== 0 || promptTokens + completionTokens + reasoningTokens > 0;
+    requests > 0 ||
+    totalCost !== 0 ||
+    saturatedAdd(saturatedAdd(promptTokens, completionTokens), reasoningTokens) > 0;
 
   return {
     totalCost,
@@ -435,15 +489,17 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     completionTokens,
     reasoningTokens,
     reasoningShare:
-      hasReasoning && completionTokens > 0 ? reasoningTokens / completionTokens : null,
+      hasReasoning && completionTokens > 0 ? saturate(reasoningTokens / completionTokens) : null,
     activeDays: days.size,
     distinctModels: [...modelTotals.keys()].filter((k) => k !== 'unknown' && k.trim() !== '')
       .length,
     distinctProviders: [...providerTotals.keys()].filter((k) => k !== 'unknown' && k.trim() !== '')
       .length,
-    costPerRequest: hasSpend && requests > 0 ? totalCost / requests : null,
+    costPerRequest: hasSpend && requests > 0 ? saturate(totalCost / requests) : null,
     tokensPerRequest:
-      hasTokens && requests > 0 ? (promptTokens + completionTokens) / requests : null,
+      hasTokens && requests > 0
+        ? saturate(saturatedAdd(promptTokens, completionTokens) / requests)
+        : null,
     topModels: toRanked(modelTotals, 8, 'Model not reported'),
     topProviders: toRanked(providerTotals, 8, 'Provider not reported'),
     isEmpty: !hasActivityFlag,
@@ -454,6 +510,8 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     spendReported: hasSpend,
     hasTokens,
     tokensReported: hasTokens,
+    totalTokens: hasTokens ? saturatedAdd(promptTokens, completionTokens) : null,
+    totalTokensReported: hasTokens,
     spendIsZero: hasSpend && totalCost === 0,
   };
 }
@@ -471,8 +529,10 @@ export interface RowSummary {
    */
   costPerRequest: number | null;
   /**
-   * Mean (prompt + completion) tokens per request. `null` with no requests
-   * or when the token pair was not completely reported (`hasTokens` false).
+   * Mean tokens per request over the reportable total ({@link totalTokens}):
+   * the complete halves when reported, else a server-reported total. `null`
+   * with no requests or when neither form was reported — a prompt-only
+   * halves sum alone still does not divide into an average.
    */
   tokensPerRequest: number | null;
   isEmpty: boolean;
@@ -499,6 +559,20 @@ export interface RowSummary {
   hasTokens: boolean;
   /** Alias of {@link RowSummary.hasTokens} (the "reported" vocabulary). */
   tokensReported: boolean;
+  /**
+   * The reportable token total, kept separate from {@link hasTokens} (whose
+   * both-halves semantics prompt/completion-split consumers depend on): the
+   * saturated prompt + completion sum when the pair is completely reported,
+   * otherwise the saturated sum of a server-reported `tokens_total` /
+   * `total_tokens` column when any row carried one, else `null`. A response
+   * that reports only the total (the combination the Usage picker's
+   * fallback anticipates) therefore still yields a token total and a
+   * `tokensPerRequest`, instead of reading "tokens not reported" beside a
+   * Tokens chart that plots the same total.
+   */
+  totalTokens: number | null;
+  /** Any row reported a `tokens_total` / `total_tokens` column (measured 0 counts). */
+  totalTokensReported: boolean;
   /**
    * Any row reported a completion-token column (`tokens_completion` /
    * `completion_tokens`, a measured 0 counts) — one half of {@link hasTokens}
@@ -565,6 +639,8 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
   let hasSpend = false;
   let promptReported = false;
   let completionReported = false;
+  let reportedTotalTokens = 0;
+  let totalReported = false;
   // `spendFree`'s per-row gates (see the `RowSummary.spendFree` doc): every
   // row must have *reported* spend of exactly 0, and — only when a
   // BYOK column was reported anywhere — every row must have reported BYOK
@@ -576,6 +652,12 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
   let everyByokReportedZero = rows.length > 0;
 
   for (const row of rows) {
+    // Defence in depth for direct callers bypassing the schema (which now
+    // isolates null rows): a null/non-object row is skipped rather than
+    // totalled as absent (which would also falsify the `spendFree` gates
+    // below), and its neighbours still total exactly as `adaptRows`'
+    // filtered output would.
+    if (row === null || typeof row !== 'object') continue;
     // The analytics engine's cost metric is `total_usage`. `usage` is the
     // /activity field name and `cost` appears on chat-completion responses;
     // accepting all three keeps one summary working across both sources.
@@ -591,32 +673,51 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
       readNumber(row, 'total_usage') ?? readNumber(row, 'usage') ?? readNumber(row, 'cost');
     if (reportedSpend !== null) hasSpend = true;
     if (reportedSpend !== 0) everySpendReportedZero = false;
-    totalCost += reportedSpend ?? 0;
+    totalCost = saturatedAdd(totalCost, reportedSpend ?? 0);
     const reportedByok = readNumber(row, 'byok_usage') ?? readNumber(row, 'byok_usage_inference');
     if (reportedByok !== null) byokReportedAny = true;
     if (reportedByok !== 0) everyByokReportedZero = false;
     const reportedRequests = readNumber(row, 'request_count') ?? readNumber(row, 'requests');
     if (reportedRequests !== null) requestsReported = true;
-    requests += reportedRequests ?? 0;
+    requests = saturatedAdd(requests, reportedRequests ?? 0);
     // `tokens_prompt` / `tokens_completion` are the names the API uses;
     // `prompt_tokens` / `completion_tokens` are what `adaptRows` normalises
     // them to. Both are read so a screen that forgets to adapt still totals
     // correctly instead of reporting zero.
     const reportedPrompt = readNumber(row, 'tokens_prompt') ?? readNumber(row, 'prompt_tokens');
     if (reportedPrompt !== null) promptReported = true;
-    promptTokens += reportedPrompt ?? 0;
+    promptTokens = saturatedAdd(promptTokens, reportedPrompt ?? 0);
     const reportedCompletion =
       readNumber(row, 'tokens_completion') ?? readNumber(row, 'completion_tokens');
     if (reportedCompletion !== null) completionReported = true;
-    completionTokens += reportedCompletion ?? 0;
+    completionTokens = saturatedAdd(completionTokens, reportedCompletion ?? 0);
     if (readNumber(row, 'reasoning_tokens') !== null) hasReasoning = true;
-    reasoningTokens += readNumberOrZero(row, 'reasoning_tokens');
+    reasoningTokens = saturatedAdd(reasoningTokens, readNumberOrZero(row, 'reasoning_tokens'));
+    // A server-reported total is the fallback total for a row set whose
+    // halves are incomplete (see `totalTokens`): `adaptRows` synthesises
+    // `tokens_total` only when both halves are present, so a total read
+    // here on an incomplete set is the server's own figure, never a
+    // partial halves sum dressed as one.
+    const reportedTotal = readNumber(row, 'tokens_total') ?? readNumber(row, 'total_tokens');
+    if (reportedTotal !== null) totalReported = true;
+    reportedTotalTokens = saturatedAdd(reportedTotalTokens, reportedTotal ?? 0);
   }
 
   const hasTokens = promptReported && completionReported;
+  // The reportable total (see the interface): the complete halves sum when
+  // both halves were reported, else the server-reported total sum when any
+  // row carried one, else no total exists to report.
+  const reportableTotalTokens = hasTokens
+    ? saturatedAdd(promptTokens, completionTokens)
+    : totalReported
+      ? reportedTotalTokens
+      : null;
 
   const hasActivityFlag =
-    requests > 0 || totalCost !== 0 || promptTokens + completionTokens + reasoningTokens > 0;
+    requests > 0 ||
+    totalCost !== 0 ||
+    saturatedAdd(saturatedAdd(promptTokens, completionTokens), reasoningTokens) > 0 ||
+    (reportableTotalTokens !== null && reportableTotalTokens !== 0);
 
   return {
     totalCost,
@@ -625,10 +726,12 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     completionTokens,
     reasoningTokens,
     reasoningShare:
-      hasReasoning && completionTokens > 0 ? reasoningTokens / completionTokens : null,
-    costPerRequest: hasSpend && requests > 0 ? totalCost / requests : null,
+      hasReasoning && completionTokens > 0 ? saturate(reasoningTokens / completionTokens) : null,
+    costPerRequest: hasSpend && requests > 0 ? saturate(totalCost / requests) : null,
     tokensPerRequest:
-      hasTokens && requests > 0 ? (promptTokens + completionTokens) / requests : null,
+      reportableTotalTokens !== null && requests > 0
+        ? saturate(reportableTotalTokens / requests)
+        : null,
     isEmpty: !hasActivityFlag,
     // Per-row gate, deliberately *not* `hasSpend && totalCost === 0`: a
     // net-zero refund offset and a mixed reported/unreported set both
@@ -645,6 +748,8 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     spendReported: hasSpend,
     hasTokens,
     tokensReported: hasTokens,
+    totalTokens: reportableTotalTokens,
+    totalTokensReported: totalReported,
     completionReported,
     spendIsZero: hasSpend && totalCost === 0,
   };
@@ -747,7 +852,7 @@ export function summarizeBalance(
   return {
     purchased,
     used,
-    remaining: known ? Math.max(0, purchased - used) : null,
+    remaining: known ? Math.max(0, saturate(purchased - used)) : null,
     // Clamped at 0 as well as 1: a credit push makes the raw ratio negative, and
     // a meter reading "-12% used" is not a state that exists. The floor on
     // `remaining` is what carries the credit to the screen instead.
@@ -755,8 +860,8 @@ export function summarizeBalance(
     // The raw ratio beside the clamped one: 20.48 of 20.00 is 1.024, and
     // clamping it to a full red meter is what made over-credit and
     // exactly-exhausted indistinguishable on the hero.
-    utilisationUnclamped: known && purchased > 0 ? used / purchased : null,
-    overageUsd: known ? Math.max(0, used - purchased) : null,
+    utilisationUnclamped: known && purchased > 0 ? saturate(used / purchased) : null,
+    overageUsd: known ? Math.max(0, saturate(used - purchased)) : null,
     isExhausted,
     isOver,
     isEmpty: (purchased === null || purchased === 0) && (used === null || used === 0),
@@ -960,6 +1065,6 @@ export function summarizeKeyHeadroom(
   return eligible.reduce((sum, key) => {
     const limit = key.limit ?? 0;
     const remaining = key.limit_remaining ?? 0;
-    return sum + Math.max(0, Math.min(limit, remaining));
+    return saturatedAdd(sum, Math.max(0, Math.min(limit, remaining)));
   }, 0);
 }

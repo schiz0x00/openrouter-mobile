@@ -6,11 +6,15 @@
  * every candidate fails, so a row never shows an empty tile (or a flash of
  * the tile ground) before the mark arrives.
  *
- * The tile chrome is a dark muted ground (`surfaceElevated` with a
- * `borderStrong` outline) at every size — the old pure-white *tile* read as
- * a rendering bug against the near-black surfaces in dark theme
- * (design-system#15) — but the glyph itself sits on a fixed white inner
- * plate. Most hosted marks are black on transparent (OpenAI, Anthropic,
+ * The tile chrome is a muted ground with a `borderStrong` outline at every
+ * size — the old pure-white *tile* read as a rendering bug against the
+ * near-black surfaces in dark theme (design-system#15). The ground is
+ * `surfaceElevated`, except in light theme: there `surfaceElevated` is
+ * `#FFFFFF`, identical to the white `surface` of the cards the tile sits
+ * on, so tile, plate and card stack as three whites separated only by the
+ * hairline and the container vanishes — light tiles use `surfaceSunken`
+ * instead, which reads against a white card while the white plate behind
+ * the glyph is unchanged. Most hosted marks are black on transparent (OpenAI, Anthropic,
  * Inception) and many favicons are dark glyphs drawn for a light browser
  * tab; black on the dark tile is ~1.19:1, so on the tile ground alone those
  * logos effectively vanish in dark theme. The plate keeps the dark chrome
@@ -41,14 +45,6 @@ import {
 } from '../lib/catalog/vendorLogos';
 import { useReduceMotion, useTheme } from '../theme/ThemeProvider';
 import { Text } from './ui/Text';
-
-/**
- * Re-exported for existing callers (and this component's tests); the
- * canonical home is the leaf module, so `lib/storage/clearAll` can reach
- * the clear without the `clearAll → VendorLogo → hooks/queries → clearAll`
- * import cycle.
- */
-export { clearLoadedLogoUris, clearVendorLogoCaches } from '../lib/catalog/vendorLogos';
 
 /** Browsers set their own agent and refuse a script's; native needs ours. */
 const REQUEST_HEADERS = Platform.OS === 'web' ? undefined : LOGO_REQUEST_HEADERS;
@@ -299,7 +295,11 @@ const VendorLogoCore = memo(function VendorLogoCore(props: CoreVendorLogoProps) 
           width: size,
           height: size,
           borderRadius: size / 3,
-          backgroundColor: theme.colors.surfaceElevated,
+          // Light theme: `surfaceElevated` is white-on-white over a white
+          // card, so the tile ground is `surfaceSunken` there; the white
+          // inner plate below is unchanged in both themes.
+          backgroundColor:
+            theme.name === 'light' ? theme.colors.surfaceSunken : theme.colors.surfaceElevated,
           borderWidth: theme.hairline,
           borderColor: theme.colors.borderStrong,
         },

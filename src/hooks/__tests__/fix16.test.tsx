@@ -239,10 +239,6 @@ describe('polling gates on app-active (#0)', () => {
 /* ------------------------------------- create-post guard exemption -- */
 
 describe('create POSTs exempt from the credential-write guard (#1, #7)', () => {
-  it('useCreateApiKey exposes no hook-level delivery option (per-call delivery is the contract)', () => {
-    expect(useCreateApiKey.length).toBe(1);
-  });
-
   it('BYOK and guardrail creates thread no guard signal', async () => {
     mockedOpenrouter.createByokCredential.mockResolvedValue({ id: 'byok_1' } as never);
     mockedOpenrouter.createGuardrail.mockResolvedValue({ id: 'gr_1' } as never);

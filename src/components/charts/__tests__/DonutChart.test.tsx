@@ -18,6 +18,7 @@ import { Dimensions, Pressable, StyleSheet, Text as RNText } from 'react-native'
 
 import * as Haptics from 'expo-haptics';
 
+import { isSafeIdentifier } from '../../../lib/api/openrouter';
 import { buildRanked, type RankedItem } from '../../../lib/analytics/series';
 import { formatMoney } from '../../../lib/format/numbers';
 import { Radius, TypeScale, darkTheme, lightTheme } from '../../../theme/tokens';
@@ -29,6 +30,7 @@ import {
   donutCentreSizeScale,
   effectiveDonutMaxSlices,
   effectiveDonutThickness,
+  prepareSlices,
 } from '../DonutChart';
 import { TimeSeriesChart } from '../TimeSeriesChart';
 
@@ -335,6 +337,151 @@ describe('DonutChart colours and totals', () => {
     expect(result.getAllByText('50.0%')).toHaveLength(2);
     const label = result.getByLabelText(/Spend by 2 categories/).props.accessibilityLabel as string;
     expect(label).toContain('A model 50.0% $10.00');
+  });
+});
+
+describe('DonutChart overflow scaling', () => {
+  const palette = [
+    '#111111',
+    '#222222',
+    '#333333',
+    '#444444',
+    '#555555',
+    '#666666',
+    '#777777',
+    '#888888',
+  ];
+
+  it('keeps two 1e308 slices at share 0.5 / sweep PI each instead of zeroing the ring', () => {
+    // Raw, the total is Infinity (1e308 + 1e308) and `value / total` zeroed
+    // every share and sweep — a blank ring for real spend. Scaling by the
+    // maximum before summing preserves the proportions.
+    const slices = prepareSlices(
+      [item('a/model', 'A model', 1e308), item('b/model', 'B model', 1e308)],
+      6,
+      '#999999',
+      palette
+    );
+    expect(slices).toHaveLength(2);
+    expect(slices[0]?.share).toBe(0.5);
+    expect(slices[1]?.share).toBe(0.5);
+    expect(slices[0]?.hasShare).toBe(true);
+    expect((slices[0]?.endAngle ?? 0) - (slices[0]?.startAngle ?? 0)).toBeCloseTo(Math.PI, 12);
+    expect((slices[1]?.endAngle ?? 0) - (slices[1]?.startAngle ?? 0)).toBeCloseTo(Math.PI, 12);
+    // Display values restore to the originals, finite.
+    expect(slices[0]?.value).toBe(1e308);
+    expect(slices[1]?.value).toBe(1e308);
+  });
+
+  it('clamps restored MAX_VALUE slices instead of overflowing them to Infinity', () => {
+    const slices = prepareSlices(
+      [item('a/model', 'A model', Number.MAX_VALUE), item('b/model', 'B model', Number.MAX_VALUE)],
+      6,
+      '#999999',
+      palette
+    );
+    expect(slices[0]?.share).toBe(0.5);
+    expect(slices[1]?.share).toBe(0.5);
+    expect((slices[0]?.endAngle ?? 0) - (slices[0]?.startAngle ?? 0)).toBeCloseTo(Math.PI, 12);
+    expect((slices[1]?.endAngle ?? 0) - (slices[1]?.startAngle ?? 0)).toBeCloseTo(Math.PI, 12);
+    for (const slice of slices) {
+      expect(Number.isFinite(slice?.value)).toBe(true);
+      expect(slice?.value).toBe(Number.MAX_VALUE);
+    }
+  });
+
+  it('preserves unequal huge proportions and folds a huge tail in scaled units', () => {
+    const unequal = prepareSlices(
+      [item('a/model', 'A model', 1e308), item('b/model', 'B model', 5e307)],
+      6,
+      '#999999',
+      palette
+    );
+    expect(unequal[0]?.share).toBeCloseTo(2 / 3, 12);
+    expect(unequal[1]?.share).toBeCloseTo(1 / 3, 12);
+
+    // Eight huge slices capped at six: the folded tail accumulates in
+    // scaled units (2 of 8), then its restored/clamped value stays finite.
+    const many = prepareSlices(
+      Array.from({ length: 8 }, (_, i) => item(`m${i}/model`, `Model ${i}`, 1e308)),
+      6,
+      '#999999',
+      palette
+    );
+    expect(many).toHaveLength(7);
+    const folded = many[many.length - 1];
+    expect(folded?.key).toBe('__rest__');
+    expect(folded?.share).toBe(0.25);
+    expect(Number.isFinite(folded?.value)).toBe(true);
+    expect((folded?.endAngle ?? 0) - (folded?.startAngle ?? 0)).toBeCloseTo(Math.PI / 2, 12);
+  });
+
+  it('draws both half rings and never hands the centre formatter Infinity', async () => {
+    const formatValue = jest.fn((value: number) => formatMoney(value));
+    const result = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 1e308), item('b/model', 'B model', 1e308)]}
+        formatValue={formatValue}
+        legend
+      />
+    );
+    // Two distinct half-ring arcs — with zeroed sweeps both paths would
+    // degenerate to the same start point.
+    const paths = svgHosts(result, 'RNSVGPath').filter((p) => String(p.props.d).startsWith('M '));
+    expect(paths).toHaveLength(2);
+    expect(paths[0]?.props.d).not.toBe(paths[1]?.props.d);
+    for (const p of paths) expect(String(p.props.d)).not.toContain('NaN');
+    // Shares survive in legend and speech.
+    expect(result.getAllByText('50.0%')).toHaveLength(2);
+    const label = result.getByLabelText(/Spend by 2 categories/).props.accessibilityLabel as string;
+    expect(label).toContain('A model 50.0%');
+    expect(label).toContain('B model 50.0%');
+    // The centre total is scaled-then-clamped: finite, never Infinity.
+    expect(formatValue.mock.calls.length).toBeGreaterThan(0);
+    for (const [value] of formatValue.mock.calls) {
+      expect(Number.isFinite(value)).toBe(true);
+    }
+  });
+});
+
+describe('DonutChart empty states', () => {
+  it('names the negative total for an all-negative breakdown instead of a bare "No spend"', async () => {
+    // `prepareSlices` filters to positives, so a refund-only window has no
+    // slices — but the credits are real. The empty branch must say so,
+    // formatted with the caller's `formatValue` (a sentinel here, so the
+    // money-hardcoded `formatExact` cannot pass by coincidence), beside the
+    // ranked −$X rows, with a spoken label on the container.
+    const formatValue = jest.fn((value: number) => `fmt:${value}`);
+    const result = await renderScreen(
+      <DonutChart
+        items={[item('refund/a', 'Refund A', -4), item('refund/b', 'Refund B', -6)]}
+        formatValue={formatValue}
+      />
+    );
+
+    expect(result.getByText('No positive spend to split')).toBeTruthy();
+    expect(result.getByText('fmt:-10')).toBeTruthy();
+    expect(result.queryByText('No spend')).toBeNull();
+    expect(formatValue).toHaveBeenCalledWith(-10);
+    const container = result.getByLabelText(/No positive spend to split/);
+    expect(container.props.accessibilityLabel).toContain('Negative total fmt:-10');
+  });
+
+  it('keeps plain "No spend" (visibly and spoken) for an all-zero breakdown', async () => {
+    const formatValue = jest.fn((value: number) => `fmt:${value}`);
+    const result = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 0), item('b/model', 'B model', 0)]}
+        formatValue={formatValue}
+      />
+    );
+
+    expect(result.getByText('No spend')).toBeTruthy();
+    expect(result.queryByText('No positive spend to split')).toBeNull();
+    expect(result.getAllByLabelText('No spend').length).toBeGreaterThanOrEqual(1);
+    // Nothing negative to format and no ring to total: the caller's
+    // formatter is never invoked on this branch.
+    expect(formatValue).not.toHaveBeenCalled();
   });
 });
 
@@ -801,6 +948,199 @@ describe('DonutChart legend', () => {
       />
     );
     expect(result.queryByText('A model')).toBeNull();
+  });
+
+  it('renders no fake buttons without a handler — every legend row is one grouped stop', async () => {
+    // No `onPressItem`: a model-id key alone must not mint a button. The
+    // rows used to render role=button "Opens details" Pressables whose
+    // press fired a haptic into `onPressItem?.()` — a dead control — while
+    // the inert branch without a handler left the row's texts as separate
+    // screen-reader stops.
+    const result = await renderScreen(
+      <DonutChart
+        items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+        formatValue={money}
+        legend
+      />
+    );
+
+    expect(result.queryByRole('button', { name: /A model/ })).toBeNull();
+    expect(result.queryByRole('button', { name: /B model/ })).toBeNull();
+    // One grouped, accessible stop per row carrying the composed label a
+    // pressable row would — and explicitly not a button.
+    const grouped = result.getByLabelText('A model, 66.7%, $10.00');
+    expect(grouped.props.accessible).toBe(true);
+    expect(grouped.props.accessibilityRole).not.toBe('button');
+    expect(result.getByLabelText('B model, 33.3%, $5.00')).toBeTruthy();
+    expect(result.getByText('A model')).toBeTruthy();
+  });
+
+  it("anchors dot and chevron to the first caption line, like RankedBars' header", async () => {
+    const onPressItem = jest.fn();
+    const slotsAt = (result: RenderResult) => {
+      const hosts = allHosts(result);
+      const row = hosts.find((h) => {
+        const f = flatStyle(h.props.style);
+        return f.gap === 8 && f.minHeight === 44;
+      });
+      const dotSlots = hosts.filter((h) => {
+        const f = flatStyle(h.props.style);
+        return f.width === 20 && f.alignItems === 'center';
+      });
+      const chevronSlots = hosts.filter((h) => flatStyle(h.props.style).marginStart === -8);
+      return { row, dotSlots, chevronSlots };
+    };
+    const renderLegend = () => (
+      <DonutChart
+        items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+        formatValue={money}
+        legend
+        onPressItem={onPressItem}
+      />
+    );
+
+    const spy1 = mockWindowFontScale(1);
+    try {
+      const result = await renderScreen(renderLegend());
+      const { row, dotSlots, chevronSlots } = slotsAt(result);
+      // flex-start, not centre: a two-line label must not drag the dot,
+      // share or chevron to mid-row (they jumped ~11pt against the ranked
+      // bars′ first-line anchoring below).
+      expect(flatStyle(row?.props.style).alignItems).toBe('flex-start');
+      expect(dotSlots.length).toBeGreaterThanOrEqual(2);
+      expect(chevronSlots.length).toBeGreaterThanOrEqual(2);
+      for (const slot of [...dotSlots, ...chevronSlots]) {
+        const f = flatStyle(slot.props.style);
+        // One first caption line at 1x, glyph centred within it.
+        expect(f.height).toBe(TypeScale.caption.lineHeight);
+        expect(f.justifyContent).toBe('center');
+      }
+    } finally {
+      spy1.mockRestore();
+    }
+  });
+
+  it("scales the first-line slot with Dynamic Type to the 1.3x cap, not RankedBars' hard-coded 18pt", async () => {
+    // Separate test (its own mount) so the shared font-scale store re-reads
+    // Dimensions — a second mount inside the test above would keep the
+    // first mount's subscribed snapshot.
+    const spy = mockWindowFontScale(2);
+    try {
+      const result = await renderScreen(
+        <DonutChart
+          items={[item('a/model', 'A model', 10), item('b/model', 'B model', 5)]}
+          formatValue={money}
+          legend
+          onPressItem={jest.fn()}
+        />
+      );
+      const hosts = allHosts(result);
+      const expected = Math.round(TypeScale.caption.lineHeight * 1.3);
+      const dotSlots = hosts.filter((h) => {
+        const f = flatStyle(h.props.style);
+        return f.width === 20 && f.alignItems === 'center';
+      });
+      const chevronSlots = hosts.filter((h) => flatStyle(h.props.style).marginStart === -8);
+      expect(dotSlots.length).toBeGreaterThanOrEqual(2);
+      expect(chevronSlots.length).toBeGreaterThanOrEqual(2);
+      for (const slot of [...dotSlots, ...chevronSlots]) {
+        expect(flatStyle(slot.props.style).height).toBe(expected);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('DonutChart isItemPressable predicate', () => {
+  it('honours a stricter caller predicate over the slash heuristic — unsafe ids render inert, safe ones route', async () => {
+    // Usage passes `(item) => isSafeIdentifier(item.key)`: a slash-bearing
+    // id the router would choke on (`%`) must not render as a chevroned
+    // button its own handler refuses, while a safe model id still routes.
+    const onPressItem = jest.fn();
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 10),
+          item('bad%key/model', 'Bad model', 5),
+          item('b/model', 'B model', 5),
+        ]}
+        formatValue={money}
+        legend
+        onPressItem={onPressItem}
+        isItemPressable={(itemToCheck) => isSafeIdentifier(itemToCheck.key)}
+      />
+    );
+
+    // Only the two safe model rows are buttons; the unsafe id stays a
+    // visible, announced, inert row with no chevron.
+    expect(result.getAllByRole('button')).toHaveLength(2);
+    expect(result.queryByRole('button', { name: /Bad model/ })).toBeNull();
+    expect(result.getByText('Bad model')).toBeTruthy();
+    const chevrons = svgHosts(result, 'RNSVGPath').filter(
+      (p) => String(p.props.d) === 'M9 4.5L16.5 12L9 19.5'
+    );
+    expect(chevrons).toHaveLength(2);
+
+    await act(async () => {
+      await fireEvent(result.getByRole('button', { name: /A model/ }), 'press');
+    });
+    expect(onPressItem).toHaveBeenCalledWith('a/model');
+    expect(onPressItem).not.toHaveBeenCalledWith('bad%key/model');
+  });
+
+  it('lets a caller predicate admit a slash-less key the default heuristic would refuse', async () => {
+    // The predicate replaces the slash check when provided (the fallback
+    // applies only in its absence): a provider-dimension row keyed
+    // `openai` — safe, non-neutral, slash-less — becomes a real button.
+    const onPressItem = jest.fn();
+    const result = await renderScreen(
+      <DonutChart
+        items={[item('openai', 'OpenAI', 10), item('anthropic', 'Anthropic', 5)]}
+        formatValue={money}
+        legend
+        onPressItem={onPressItem}
+        isItemPressable={(itemToCheck) => isSafeIdentifier(itemToCheck.key)}
+      />
+    );
+    expect(result.getAllByRole('button')).toHaveLength(2);
+    await act(async () => {
+      await fireEvent(result.getByRole('button', { name: /OpenAI/ }), 'press');
+    });
+    expect(onPressItem).toHaveBeenCalledWith('openai');
+  });
+
+  it('keeps folded and unknown rows inert even when the predicate would admit their keys', async () => {
+    // `isSafeIdentifier('__rest__')` and `('unknown')` are both true; the
+    // neutral rows must stay inert regardless of the caller predicate.
+    const onPressItem = jest.fn();
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 10),
+          item('unknown', 'Unknown', 5),
+          item('b/model', 'B model', 5),
+          item('c/model', 'C model', 1),
+          item('d/model', 'D model', 1),
+          item('e/model', 'E model', 1),
+          item('f/model', 'F model', 1),
+        ]}
+        formatValue={money}
+        legend
+        onPressItem={onPressItem}
+        isItemPressable={(itemToCheck) => isSafeIdentifier(itemToCheck.key)}
+      />
+    );
+    // Six named models (cap) are buttons; `unknown` and the folded Other
+    // (a/model..f/model is 7 rows -> 6 + Other... plus unknown = 8 slices
+    // capped to 6 + fold) never are.
+    expect(result.queryByRole('button', { name: /Unknown/ })).toBeNull();
+    expect(result.queryByRole('button', { name: /Other/ })).toBeNull();
+    for (const button of result.getAllByRole('button')) {
+      const label = String(button.props.accessibilityLabel ?? '');
+      expect(label).not.toContain('Unknown');
+      expect(label).not.toContain('Other');
+    }
   });
 });
 

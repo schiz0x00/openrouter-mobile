@@ -21,6 +21,7 @@ import {
   type ViewStyle,
 } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
 import * as Clipboard from 'expo-clipboard';
 
 import { type Theme } from '../../theme/tokens';
@@ -33,7 +34,7 @@ import {
   NO_SPEND_CAP_LABEL,
 } from '../../lib/format/numbers';
 import { IconButton } from './Button';
-import { Icon } from './Icon';
+import { Icon, RowCheck } from './Icon';
 import { Text, type TextTone } from './Text';
 import { announce } from './States';
 import { useDisplayFontScale } from './useDisplayFontScale';
@@ -297,7 +298,7 @@ export function Delta({
   const theme = useTheme();
   if (!Number.isFinite(ratio)) {
     return (
-      <Text variant={size} tone="tertiary">
+      <Text variant={size} tone="tertiary" accessibilityLabel="Comparison unavailable">
         —
       </Text>
     );
@@ -710,6 +711,20 @@ function AnimatedProgressMeter({
   // every frame of every meter in a list on every poll. Reduce Motion
   // settles instantly, as everywhere else.
   const fillProgress = useSharedValue(fillFraction);
+  // Settled = the timing to this exact target finished (set only from the
+  // `withTiming` completion callback below), or no animation is running at
+  // all: the first mount seeds the shared value at its fraction with no
+  // sweep, so the initial state is already that fraction, and Reduce Motion
+  // snaps straight to it. A settled meter renders the plain static fill
+  // (see `StaticMeasuredProgressMeter`) and keeps no `Animated.View` — its
+  // native node and full-width GPU layer — mounted for the tab's whole
+  // life: Overview's meters sit in an always-mounted tab and their
+  // fractions only move on poll landings, a new target ≠ `settledFraction`
+  // reopening the animated fill (the `RankedBars` settled precedent). The
+  // shared value and hooks stay in this component across the swap, so hook
+  // order is preserved; both fills are `View`s, only the style differs.
+  const [settledFraction, setSettledFraction] = React.useState(fillFraction);
+  const fillSettled = reduceMotion || settledFraction === fillFraction;
   const prevFillRef = React.useRef<number | null>(null);
   useEffect(() => {
     if (prevFillRef.current === fillFraction) return;
@@ -717,12 +732,24 @@ function AnimatedProgressMeter({
     prevFillRef.current = fillFraction;
     if (first || reduceMotion) {
       fillProgress.value = fillFraction;
+      scheduleOnRN(setSettledFraction, fillFraction);
       return;
     }
-    fillProgress.value = withTiming(fillFraction, {
-      duration: theme.motion.duration.base,
-      easing: easeOut(theme),
-    });
+    // Completion settles the meter into its plain fill. A cancelled or
+    // superseded timing reports `finished: false` and must not settle the
+    // new target behind its back, so the flag flips only on a genuine
+    // finish, scheduled back onto the JS thread.
+    const onAnimationFinished = (finished?: boolean) => {
+      if (finished) scheduleOnRN(setSettledFraction, fillFraction);
+    };
+    fillProgress.value = withTiming(
+      fillFraction,
+      {
+        duration: theme.motion.duration.base,
+        easing: easeOut(theme),
+      },
+      onAnimationFinished
+    );
   }, [fillFraction, reduceMotion, fillProgress, theme]);
   const fillStyle = useAnimatedStyle(() => ({
     transform: [{ scaleX: fillProgress.value }],
@@ -772,10 +799,13 @@ function AnimatedProgressMeter({
             } as Record<string, unknown>)
           : null)}
       >
-        <Animated.View
-          testID="progress-fill"
-          style={[
-            {
+        {fillSettled ? (
+          // Settled: a plain `View` at the final fraction — no animated
+          // node or GPU layer retained for the meter's life. Identical
+          // geometry to the animated fill below (the static meter's).
+          <View
+            testID="progress-fill"
+            style={{
               width: '100%',
               height: '100%',
               borderRadius: height / 2,
@@ -783,10 +813,26 @@ function AnimatedProgressMeter({
               // Grow from the start edge: left in LTR, right in RTL, so the
               // scaled fill always anchors where the meter starts filling.
               transformOrigin: isRTL ? 'right center' : 'left center',
-            },
-            fillStyle,
-          ]}
-        />
+              transform: [{ scaleX: fillFraction }],
+            }}
+          />
+        ) : (
+          <Animated.View
+            testID="progress-fill"
+            style={[
+              {
+                width: '100%',
+                height: '100%',
+                borderRadius: height / 2,
+                backgroundColor: fill,
+                // Grow from the start edge: left in LTR, right in RTL, so the
+                // scaled fill always anchors where the meter starts filling.
+                transformOrigin: isRTL ? 'right center' : 'left center',
+              },
+              fillStyle,
+            ]}
+          />
+        )}
         {over ? (
           <View
             testID="progress-overflow"
@@ -832,7 +878,6 @@ export function Chip({
   tone = 'neutral',
   onPress,
   selected,
-  selectionRole = 'checkbox',
   disabled = false,
   accessibilityLabel,
   style,
@@ -850,7 +895,7 @@ export function Chip({
   /**
    * Toggle-chip selected state (pressable only). When set — even to
    * `false` — the chip is a toggle: `checkbox` role (multi-select, the
-   * guardrails region selector) or `radio` (single-select), announced in
+   * guardrails region selector), announced in
    * `accessibilityState.selected`/`checked`, and shown with a check glyph
    * so selection is never tone-colour alone. The check slot (11pt) and the
    * label weight are constant across selected/unselected — an unselected
@@ -860,8 +905,6 @@ export function Chip({
    * it: they never grow a check slot.
    */
   selected?: boolean;
-  /** Toggle semantics when `selected` is set. Defaults to `checkbox`. */
-  selectionRole?: 'checkbox' | 'radio';
   /** Pressable only: disabled chips announce it and ink from the disabled tokens. */
   disabled?: boolean;
   style?: StyleProp<ViewStyle>;
@@ -915,18 +958,16 @@ export function Chip({
   // region row. Static badges (and plain button chips, which never show
   // a check) render no slot and do not grow.
   const reserveCheckSlot = isToggle && Boolean(onPress);
-  // Press/hover state for the pill's own fill wash. Tracked here (the
-  // `InlineLink` hover-state precedent in `States`) because the wash
-  // lands on the inner pill `View`, which the outer `Pressable` style
-  // callback cannot reach. Hover reads the same fill as press (`Button`
-  // parity) — verified ≥4.5:1 above, so holding it on web hover is safe
-  // in a way the old opacity wash never was.
-  const [pressActive, setPressActive] = React.useState(false);
-  const [hoverActive, setHoverActive] = React.useState(false);
-  const showPressedFill = Boolean(onPress) && !disabled && (pressActive || hoverActive);
-  const effectiveBg = showPressedFill ? (pressedBgMap[tone] ?? pressedBgMap.neutral!) : c.bg;
+  // The pressed/hover wash lands on this pill `View`, which the outer
+  // `Pressable` style callback cannot reach — so on the pressable path the
+  // pill is rendered by the `Pressable`'s children-as-function below, where
+  // the callback's `{pressed, hovered}` state reaches only the children
+  // subtree instead of re-executing this whole primitive (theme/palette
+  // maps, check glyph, label) on every press-in/out and hover. Hover reads
+  // the same fill as press (`Button` parity) — verified ≥4.5:1 above, so
+  // holding it on web hover is safe in a way the old opacity wash never was.
   // The primitive owns its haptic (the `ToggleRow` contract): a chip is a
-  // checkbox/radio toggle or a button, and callers must not add their own.
+  // checkbox toggle or a button, and callers must not add their own.
   // Both the tap path and the web Space path below route through here.
   const handlePress = React.useCallback(() => {
     if (disabled) return;
@@ -934,13 +975,13 @@ export function Chip({
     onPress?.();
   }, [disabled, onPress]);
 
-  const body = (
+  const renderPill = (backgroundColor: string) => (
     <View
       style={[
         styles.chip,
         {
           borderRadius: theme.radius.pill,
-          backgroundColor: effectiveBg,
+          backgroundColor,
           // Toggle chips reserve the hairline border in both states (transparent
           // when unselected), so the selected outline never grows the pill either.
           ...(reserveCheckSlot
@@ -958,7 +999,7 @@ export function Chip({
     >
       {reserveCheckSlot ? (
         showCheck ? (
-          <Icon name="check" size={11} color={c.fg} />
+          <RowCheck size={11} color={c.fg} />
         ) : (
           // Transparent check-sized placeholder (see `reserveCheckSlot`):
           // layout, not content, so hidden from AT.
@@ -991,7 +1032,7 @@ export function Chip({
     </View>
   );
 
-  if (!onPress) return body;
+  if (!onPress) return renderPill(c.bg);
   // The visual pill stays ~22pt; the touch target reaches the 44pt house
   // minimum differently per platform. Native: vertical hitSlop alone
   // (horizontal stays 0 — sideways slop would overlap the neighbouring
@@ -1006,26 +1047,22 @@ export function Chip({
   return (
     <Pressable
       onPress={handlePress}
-      onPressIn={() => {
-        if (!disabled) setPressActive(true);
-      }}
-      onPressOut={() => setPressActive(false)}
-      onHoverIn={() => {
-        if (!disabled) setHoverActive(true);
-      }}
-      onHoverOut={() => setHoverActive(false)}
       disabled={disabled}
-      accessibilityRole={isToggle ? selectionRole : 'button'}
+      accessibilityRole={isToggle ? 'checkbox' : 'button'}
       accessibilityLabel={accessibilityLabel ?? label}
       accessibilityState={{
         selected: selected ?? false,
         disabled,
-        ...(isToggle && selectionRole === 'checkbox' ? { checked: selected } : null),
+        // `checked` for every toggle chip: Android TalkBack reads
+        // `isChecked`/`isCheckable` for the checkbox class, while
+        // `selected` alone maps only to `isSelected`. Harmless on
+        // iOS/web (web already carries `aria-checked` below).
+        ...(isToggle ? { checked: selected } : null),
       }}
       {...(Platform.OS === 'web' && isToggle
         ? ({
             'aria-checked': !!selected,
-            // RNW renders the toggle chip as a div with a checkbox/radio
+            // RNW renders the toggle chip as a div with a checkbox
             // role: Enter activates it natively, but Space scrolls the page
             // instead of toggling (finding #52), so Space is wired by hand
             // exactly as `ToggleRow` does for its switch. Key repeat is
@@ -1041,8 +1078,8 @@ export function Chip({
       hitSlop={isWeb ? 0 : { top: verticalSlop, bottom: verticalSlop, left: 0, right: 0 }}
       style={({ focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => [
         // No opacity wash here, pressed or hovered (`Button` house rule):
-        // the fill change lands on the pill itself via `effectiveBg`
-        // above. Web adds the real box (see the `isWeb` note above).
+        // the fill change lands on the pill itself via the children
+        // function below. Web adds the real box (see the `isWeb` note above).
         {
           minWidth: 44,
           alignItems: 'center',
@@ -1059,7 +1096,11 @@ export function Chip({
         style,
       ]}
     >
-      {body}
+      {({ pressed, hovered }: { pressed: boolean; hovered?: boolean; focused?: boolean }) =>
+        renderPill(
+          !disabled && (pressed || hovered) ? (pressedBgMap[tone] ?? pressedBgMap.neutral!) : c.bg
+        )
+      }
     </Pressable>
   );
 }
@@ -1157,12 +1198,10 @@ export const CLIPBOARD_AUTO_CLEAR_CLAIM =
 export function MoneyDisplay({
   amount,
   caption,
-  align = 'left',
 }: {
   /** `null` renders as a dash. A figure nobody reported is not "$0.00". */
   amount: number | null;
   caption?: string;
-  align?: 'left' | 'center';
 }) {
   const theme = useTheme();
   const fontScale = useDisplayFontScale();
@@ -1264,11 +1303,16 @@ export function MoneyDisplay({
   // long-press / the custom accessibility action.
   const activateFigure = React.useCallback(() => {
     if (toggleDiffers) {
+      // Announce the figure that is about to be on screen (computed from
+      // the pre-toggle state): a silent swap left a web AT user — whose
+      // label carries the action but whose hint RNW drops — hearing
+      // nothing change on activation.
+      announce(showExact ? compactText : exactText);
       setShowExact((v) => !v);
     } else if (isWeb) {
       copyExact();
     }
-  }, [toggleDiffers, isWeb, copyExact]);
+  }, [toggleDiffers, isWeb, copyExact, showExact, compactText, exactText]);
   // The caption slot reserves only the real caption's height (capped at
   // two lines), measured at the slot's real width by the hidden measurer
   // below and scaled by fontScale. The copied confirmation — much longer
@@ -1297,7 +1341,7 @@ export function MoneyDisplay({
   };
   const measurerStyle = { position: 'absolute', left: 0, right: 0, top: 0, opacity: 0 } as const;
   return (
-    <View style={align === 'center' ? styles.centered : undefined}>
+    <View>
       <View style={styles.moneyFigureRow}>
         <Pressable
           disabled={!canInspect}
@@ -1333,20 +1377,25 @@ export function MoneyDisplay({
           // naming the exact figure while compact is displayed made the
           // visible "$12.4K" unmatchable by Voice Control, and naming it
           // while the two formats are identical promised a switch that
-          // switches nothing. The one web exception appends the copy
-          // action when activation *is* the copy (nothing to toggle):
-          // RNW drops `accessibilityHint`, so without it a web SR/keyboard
-          // user hears a bare "$12.40, button" with no discoverable way to
-          // copy except the visible button beside the figure.
+          // switches nothing. The web exceptions append the activation's
+          // purpose, because RNW drops `accessibilityHint`: the copy action
+          // when activation *is* the copy (nothing to toggle), and the
+          // toggle direction when the formats differ — without it a web
+          // SR/keyboard user hears a bare "$12.4K, button" with no
+          // discoverable way to know activation shows the exact amount.
+          // The figure stays the label's prefix on both, so label-in-name
+          // still holds.
           accessibilityLabel={
             canInspect
-              ? isWeb && !toggleDiffers
-                ? `${displayedText}, copy exact amount`
-                : displayedText
+              ? isWeb && toggleDiffers
+                ? `${displayedText}, show ${showExact ? 'compact' : 'exact'} amount`
+                : isWeb && !toggleDiffers
+                  ? `${displayedText}, copy exact amount`
+                  : displayedText
               : undefined
           }
           // Native hint only: RNW drops `accessibilityHint`, so on web the
-          // label above (no-toggle case) and the visible copy button carry
+          // label above (both cases) and the visible copy button carry
           // the instruction instead of a hint that never reaches anyone.
           accessibilityHint={
             !isWeb && canInspect
@@ -1394,11 +1443,7 @@ export function MoneyDisplay({
           style={[styles.moneyCaptionSlot, { marginTop: 2, minHeight: slotMinHeight }]}
         >
           {slotText ? (
-            <Text
-              variant="caption"
-              tone="tertiary"
-              style={align === 'center' ? { textAlign: 'center' } : undefined}
-            >
+            <Text variant="caption" tone="tertiary">
               {slotText}
             </Text>
           ) : null}
@@ -1446,6 +1491,7 @@ export function MoneyDisplay({
 export function SectionHeader({
   title,
   scope,
+  spokenScope,
   action,
   style,
   titleRef,
@@ -1453,6 +1499,14 @@ export function SectionHeader({
   title: string;
   /** Right-aligned scope token, e.g. `30D`. */
   scope?: string;
+  /**
+   * The scope in words for the heading's accessible name only, when the
+   * visible token is a code a screen reader would spell out letter by
+   * letter (`30D` → "Last 30 days") or a bare count with no noun (`2` →
+   * "2 members"). The visible token stays `scope`; heading navigation
+   * hears the words. Falls back to `scope` verbatim.
+   */
+  spokenScope?: string;
   action?: React.ReactNode;
   style?: StyleProp<ViewStyle>;
   /**
@@ -1473,7 +1527,7 @@ export function SectionHeader({
         variant="overline"
         tone="tertiary"
         accessibilityRole="header"
-        accessibilityLabel={scope ? `${title}, ${scope}` : title}
+        accessibilityLabel={(spokenScope ?? scope) ? `${title}, ${spokenScope ?? scope}` : title}
         style={styles.sectionTitle}
       >
         {title}
@@ -1532,12 +1586,9 @@ const styles = StyleSheet.create({
   sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   sectionHeaderRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   sectionTitle: { flexShrink: 1 },
-  centered: { alignItems: 'center' },
   moneyFigureRow: { flexDirection: 'row', alignItems: 'center' },
-  // Stretched full-width even inside a centered hero (the centered root
-  // centres shrink-wrapped children): the hidden measurers must wrap at
-  // the real available width, and the visible caption recentres itself
-  // with `textAlign` when the hero is centered.
+  // Stretched full-width so the hidden measurers wrap at the real
+  // available width.
   moneyCaptionSlot: { alignSelf: 'stretch' },
 });
 

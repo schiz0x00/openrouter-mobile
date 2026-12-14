@@ -28,9 +28,11 @@ import {
   Linking,
   Platform,
   StyleSheet,
+  View,
+  findNodeHandle,
 } from 'react-native';
 
-import { NO_KEY_HEADLINES } from '../States';
+import { NO_KEY_HEADLINES, clearAnnounceRegion, formatWaitDuration } from '../States';
 
 import {
   Button,
@@ -142,6 +144,63 @@ function resolvedStyleOf(node: { props: { style?: unknown } }): Record<string, u
         })
       : style;
   return (StyleSheet.flatten(resolved as never) ?? {}) as Record<string, unknown>;
+}
+
+type InteractionState = { pressed: boolean; hovered?: boolean; focused?: boolean };
+
+/**
+ * The `style`/`children` interaction functions of the Pressable owning a
+ * rendered node, read off its fiber (the Display Chip precedents): a live
+ * press drives them through Pressability, but hover — and the release leg
+ * after a pressed re-render — never reach Pressability in this env, so the
+ * contract is pinned by driving the functions with the exact state RN
+ * supplies on web hover / press release (`{hovered: true}` etc.).
+ */
+function pressableInteractionOf(node: unknown): {
+  styleFn: ((state: InteractionState) => unknown) | null;
+  childrenFn: ((state: InteractionState) => React.ReactElement) | null;
+} {
+  type Fiber = {
+    type?: unknown;
+    memoizedProps?: Record<string, unknown>;
+    return?: Fiber | null;
+  };
+  let fiber = (node as { unstable_fiber?: Fiber }).unstable_fiber;
+  let styleFn: ((state: InteractionState) => unknown) | null = null;
+  let childrenFn: ((state: InteractionState) => React.ReactElement) | null = null;
+  while (fiber) {
+    if (
+      typeof fiber.type === 'function' &&
+      (fiber.type as { name?: string }).name === 'Pressable'
+    ) {
+      if (typeof fiber.memoizedProps?.style === 'function') {
+        styleFn = fiber.memoizedProps.style as NonNullable<typeof styleFn>;
+      }
+      if (typeof fiber.memoizedProps?.children === 'function') {
+        childrenFn = fiber.memoizedProps.children as NonNullable<typeof childrenFn>;
+      }
+      if (styleFn && childrenFn) break;
+    }
+    fiber = fiber.return ?? undefined;
+  }
+  return { styleFn, childrenFn };
+}
+
+/** The flattened `color`-bearing (text) style inside a children-function result element. */
+function textStyleOfElement(element: React.ReactElement): Record<string, unknown> {
+  let found: Record<string, unknown> | null = null;
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== 'object' || found) return;
+    const el = node as React.ReactElement<{ style?: unknown; children?: React.ReactNode }>;
+    const flat = (StyleSheet.flatten(el.props?.style as never) ?? {}) as Record<string, unknown>;
+    if ('color' in flat) {
+      found = flat;
+      return;
+    }
+    React.Children.forEach(el.props?.children as React.ReactNode, visit);
+  };
+  visit(element);
+  return found ?? {};
 }
 
 type TreeNode = { props?: Record<string, unknown>; children?: unknown[]; type?: unknown };
@@ -279,6 +338,91 @@ describe('PartialNotice', () => {
     expect(screen.toJSON()).toBeNull();
   });
 
+  it('announces the absent→present and changed label on native, where the alert role is inert', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const view = (failedCount: number) => (
+      <ThemeProvider>
+        <PartialNotice failedCount={failedCount} noun="model" />
+      </ThemeProvider>
+    );
+    try {
+      const rendered = await render(view(0));
+      expect(spy).not.toHaveBeenCalled();
+      await rendered.rerender(view(1));
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith('1 model failed to load');
+      // An unchanged rerender stays silent; a changed label speaks once more.
+      await rendered.rerender(view(1));
+      expect(spy).toHaveBeenCalledTimes(1);
+      await rendered.rerender(view(3));
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(spy).toHaveBeenLastCalledWith('3 models failed to load');
+      // Dropping back to loaded speaks nothing, and reappearing speaks again.
+      await rendered.rerender(view(0));
+      expect(spy).toHaveBeenCalledTimes(2);
+      await rendered.rerender(view(1));
+      expect(spy).toHaveBeenCalledTimes(3);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('mount-seeded present notice does not announce on native (mount is not a transition)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      await renderInTheme(<PartialNotice failedCount={2} noun="model" />);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('alert={false} drops the assertive role and the native announcement (the FreshnessNote flip owns it)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const view = (failedCount: number) => (
+      <ThemeProvider>
+        <PartialNotice failedCount={failedCount} noun="model" alert={false} />
+      </ThemeProvider>
+    );
+    try {
+      const rendered = await render(view(0));
+      await rendered.rerender(view(1));
+      expect(spy).not.toHaveBeenCalled();
+      expect(screen.queryByRole('alert')).toBeNull();
+      // The sentence remains an accessible stop, just not a live region.
+      expect(screen.getByLabelText('1 model failed to load')).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps the assertive role on web and does not also announce (no double-speak)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const view = (failedCount: number) => (
+      <ThemeProvider>
+        <PartialNotice failedCount={failedCount} noun="model" />
+      </ThemeProvider>
+    );
+    try {
+      await withPlatformOS('web', async () => {
+        const rendered = await render(view(0));
+        await rendered.rerender(view(1));
+        expect(screen.getByRole('alert')).toBeTruthy();
+      });
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('counts one failed item in the singular', async () => {
     await renderInTheme(<PartialNotice failedCount={1} noun="model" />);
     expect(screen.getByText('1 model failed to load')).toBeTruthy();
@@ -332,6 +476,94 @@ describe('PartialNotice', () => {
       expect(onRetry).not.toHaveBeenCalled();
     }
   );
+
+  it('holds the retry until disabledUntil, then re-enables it itself at expiry', async () => {
+    jest.useFakeTimers();
+    try {
+      const onRetry = jest.fn();
+      await renderInTheme(
+        <PartialNotice
+          failedCount={1}
+          noun="refresh"
+          onRetry={onRetry}
+          disabledUntil={Date.now() + 30_000}
+        />
+      );
+      const retry = screen.getByLabelText("Couldn't refresh — Retry");
+      expect(retry.props.accessibilityState).toMatchObject({ disabled: true });
+      await fireEvent.press(retry);
+      expect(onRetry).not.toHaveBeenCalled();
+
+      // Expiry needs no parent re-render: the notice's own gated ticker
+      // runs the wait out and the same mounted retry enables.
+      await act(async () => {
+        jest.advanceTimersByTime(31_000);
+      });
+      const enabled = screen.getByLabelText("Couldn't refresh — Retry");
+      expect(enabled.props.accessibilityState?.disabled).not.toBe(true);
+      await fireEvent.press(enabled);
+      expect(onRetry).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('leaves the retry enabled when the deadline has already passed', async () => {
+    const onRetry = jest.fn();
+    await renderInTheme(
+      <PartialNotice
+        failedCount={1}
+        noun="refresh"
+        onRetry={onRetry}
+        disabledUntil={Date.now() - 1_000}
+      />
+    );
+    const retry = screen.getByLabelText("Couldn't refresh — Retry");
+    expect(retry.props.accessibilityState?.disabled).not.toBe(true);
+    await fireEvent.press(retry);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not tick the disabledUntil wait while blurred, and snaps to the deadline on refocus', async () => {
+    jest.useFakeTimers();
+    try {
+      mockTabFocused = false;
+      const onRetry = jest.fn();
+      const until = Date.now() + 30_000;
+      const makeTree = () => (
+        <ThemeProvider>
+          <PartialNotice failedCount={1} noun="refresh" onRetry={onRetry} disabledUntil={until} />
+        </ThemeProvider>
+      );
+      const rendered = await render(makeTree());
+      const retryState = () =>
+        screen.getByLabelText("Couldn't refresh — Retry").props.accessibilityState as
+          { disabled?: boolean } | undefined;
+      expect(retryState()?.disabled).toBe(true);
+
+      // 25s pass while blurred: no timer runs (the mount-seeded 30s stands).
+      await act(async () => {
+        jest.advanceTimersByTime(25_000);
+      });
+      expect(retryState()?.disabled).toBe(true);
+
+      // Refocus snaps onto the deadline (5s actually remain)…
+      mockTabFocused = true;
+      await rendered.rerender(makeTree());
+      expect(retryState()?.disabled).toBe(true);
+      // …so 6s of focused ticking is enough to expire it — an unsnapped
+      // 30s would still be holding the retry disabled here.
+      await act(async () => {
+        jest.advanceTimersByTime(6_000);
+      });
+      expect(retryState()?.disabled).not.toBe(true);
+      await fireEvent.press(screen.getByLabelText("Couldn't refresh — Retry"));
+      expect(onRetry).toHaveBeenCalledTimes(1);
+    } finally {
+      mockTabFocused = true;
+      jest.useRealTimers();
+    }
+  });
 
   // Collective nouns are processes and lists, not countable items: the count
   // template rendered "1 refresh failed to load" on every such surface.
@@ -457,6 +689,40 @@ describe('Notice', () => {
     const notice = screen.getByRole('alert');
     expect(notice).toBeTruthy();
     expect(flatStyleOf(notice).borderColor).toBe(capturedTheme?.colors.warning);
+  });
+
+  it('announces a changed alert text on native (seeded silent at mount), never on web', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const view = (body: string) => (
+      <ThemeProvider>
+        <Notice tone="warning" title="Partial total" body={body} alert />
+      </ThemeProvider>
+    );
+    try {
+      const rendered = await render(view('One source failed.'));
+      // Mount is not a transition: the opening text is not announced.
+      expect(spy).not.toHaveBeenCalled();
+      await rendered.rerender(view('Two sources failed.'));
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith('Partial total Two sources failed.');
+    } finally {
+      spy.mockRestore();
+    }
+    // Web keeps the assertive region — no polite double-speak there.
+    const webSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      await withPlatformOS('web', async () => {
+        const rendered = await render(view('One source failed.'));
+        await rendered.rerender(view('Two sources failed.'));
+      });
+      expect(webSpy).not.toHaveBeenCalled();
+    } finally {
+      webSpy.mockRestore();
+    }
   });
 
   it('is a quiet non-alert by default, in a tighter compact form on request', async () => {
@@ -661,6 +927,65 @@ describe('ErrorState', () => {
     spy.mockRestore();
   });
 
+  it('on web, re-announces a busy retry settling onto the identical message/remedy, but not a remedy-only change', async () => {
+    // The same busy-ended case as above, on web: the alert block cannot
+    // speak an unchanged headline+remedy (no DOM mutation), so the polite
+    // region must — while a remedy *change* is already spoken by the
+    // alert block's mutation and must not double-speak.
+    const node = {
+      textContent: '',
+      style: { cssText: '' },
+      setAttribute: jest.fn(),
+      attributes: {} as Record<string, string>,
+    };
+    const originalDocument = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        createElement: () => node,
+        body: { appendChild: jest.fn(), contains: (candidate: unknown) => candidate === node },
+        documentElement: { appendChild: jest.fn() },
+      },
+      configurable: true,
+    });
+    const base = new ApiError({
+      kind: 'server',
+      message: 'The server refused the query.',
+      remedy: 'Check the key and retry.',
+      retryable: true,
+    });
+    const remedyChanged = new ApiError({
+      kind: 'server',
+      message: 'The server refused the query.',
+      remedy: 'Wait, then retry.',
+      retryable: true,
+    });
+    const view = (err: ApiError, busy: boolean) => (
+      <ThemeProvider>
+        <ErrorState error={err} onRetry={() => {}} busy={busy} />
+      </ThemeProvider>
+    );
+    try {
+      await withPlatformOS('web', async () => {
+        const rendered = await render(view(base, false));
+        expect(node.textContent).toBe('');
+        await rendered.rerender(view(base, true));
+        await rendered.rerender(view(base, false));
+        expect(node.textContent).toContain('The server refused the query.');
+        // A remedy-only change ending a busy read: the alert block speaks
+        // it, so the polite region stays untouched.
+        const before = node.textContent;
+        await rendered.rerender(view(remedyChanged, true));
+        await rendered.rerender(view(remedyChanged, false));
+        expect(node.textContent).toBe(before);
+      });
+    } finally {
+      Object.defineProperty(globalThis, 'document', {
+        value: originalDocument,
+        configurable: true,
+      });
+    }
+  });
+
   it('does not announce a message change made while blurred, and announces it once on return', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -696,6 +1021,60 @@ describe('ErrorState', () => {
     spy.mockRestore();
   });
 
+  it('announces the mount message exactly once when announceOnMount is set', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const error = new ApiError({
+      kind: 'server',
+      message: 'The server refused the query.',
+      retryable: true,
+    });
+    try {
+      await renderInTheme(<ErrorState error={error} onRetry={() => {}} announceOnMount />);
+      // The mount message IS the transition for a state replacing content
+      // mid-session, so the empty-seeded ref speaks it on the first
+      // focused/active run — once, not per render.
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith('The server refused the query.');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announceOnMount waits for focus: a blurred mount speaks once on return', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const error = new ApiError({
+      kind: 'server',
+      message: 'The server refused the query.',
+      retryable: true,
+    });
+    const view = () => (
+      <ThemeProvider>
+        <ErrorState error={error} onRetry={() => {}} announceOnMount />
+      </ThemeProvider>
+    );
+    try {
+      mockTabFocused = false;
+      const rendered = await render(view());
+      // Mounted blurred: the gate holds the announcement (the refs are not
+      // advanced while inactive), so nothing speaks over the focused tab.
+      expect(spy).not.toHaveBeenCalled();
+      mockTabFocused = true;
+      await rendered.rerender(view());
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith('The server refused the query.');
+      // A quiet rerender does not repeat it.
+      await rendered.rerender(view());
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      mockTabFocused = true;
+      spy.mockRestore();
+    }
+  });
+
   it('names the Retry-After wait (rounded up, never understated) and disables retry', async () => {
     jest.useFakeTimers();
     try {
@@ -711,7 +1090,7 @@ describe('ErrorState', () => {
       // floored "1m" — and the generic "wait a moment" remedy is gone.
       expect(screen.getByText('Wait about 2m before trying again.')).toBeTruthy();
       expect(screen.queryByText('Wait a moment before retrying.')).toBeNull();
-      const button = screen.getByLabelText('Try again in 2m');
+      const button = screen.getByLabelText('Try again in 2 minutes');
       expect(button.props.accessibilityState).toMatchObject({ disabled: true });
       await fireEvent.press(button);
       expect(onRetry).not.toHaveBeenCalled();
@@ -738,7 +1117,9 @@ describe('ErrorState', () => {
     });
     await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
     expect(screen.getByText('Wait about 3h before trying again.')).toBeTruthy();
-    expect(screen.getByLabelText('Try again in 3h')).toBeTruthy();
+    // The visible label stays compact; the accessible name spells it out.
+    expect(screen.getByText('Try again in 3h')).toBeTruthy();
+    expect(screen.getByLabelText('Try again in 3 hours')).toBeTruthy();
   });
 
   it('counts down only the wait remaining when mounted part-way through it', async () => {
@@ -755,8 +1136,8 @@ describe('ErrorState', () => {
       // deadline, not restart the full 90s.
       jest.setSystemTime(Date.now() + 30_000);
       await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
-      expect(screen.getByLabelText('Try again in 1m')).toBeTruthy();
-      expect(screen.queryByLabelText('Try again in 2m')).toBeNull();
+      expect(screen.getByLabelText('Try again in 1 minute')).toBeTruthy();
+      expect(screen.queryByLabelText('Try again in 2 minutes')).toBeNull();
       // The prose agrees with the button: it states the wait *remaining*
       // (60s → "1m"), not the error's original full 90s ("2m").
       expect(screen.getByText('Wait about 1m before trying again.')).toBeTruthy();
@@ -782,7 +1163,7 @@ describe('ErrorState', () => {
         retryAfterMs: 90_000,
       });
       await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
-      expect(screen.getByLabelText('Try again in 2m')).toBeTruthy();
+      expect(screen.getByLabelText('Try again in 2 minutes')).toBeTruthy();
 
       // The clock jumps 30s (device slept, NTP step) without any tick
       // firing: the next wake (the adaptive minute-boundary timer, shifted
@@ -793,9 +1174,9 @@ describe('ErrorState', () => {
       await act(async () => {
         jest.advanceTimersByTime(31_000);
       });
-      expect(screen.queryByLabelText('Try again in 2m')).toBeNull();
-      expect(screen.queryByLabelText(/Try again in (59|60)s/)).toBeNull();
-      expect(screen.getByLabelText(/Try again in (29|30)s/)).toBeTruthy();
+      expect(screen.queryByLabelText('Try again in 2 minutes')).toBeNull();
+      expect(screen.queryByLabelText(/Try again in (59|60) seconds/)).toBeNull();
+      expect(screen.getByLabelText(/Try again in (29|30) seconds/)).toBeTruthy();
     } finally {
       jest.useRealTimers();
     }
@@ -1009,7 +1390,7 @@ describe('ErrorState', () => {
     // …but the per-second countdown prose and its button are siblings
     // outside it, so a web screen reader is not interrupted every tick.
     expect(rolesOf(screen.getByText('Wait about 2m before trying again.'))).not.toContain('alert');
-    expect(rolesOf(screen.getByLabelText('Try again in 2m'))).not.toContain('alert');
+    expect(rolesOf(screen.getByLabelText('Try again in 2 minutes'))).not.toContain('alert');
   });
 
   it('does not tick while blurred, and snaps to the deadline on refocus', async () => {
@@ -1028,21 +1409,21 @@ describe('ErrorState', () => {
         </ThemeProvider>
       );
       const rendered = await render(makeTree());
-      expect(screen.getByLabelText('Try again in 30s')).toBeTruthy();
+      expect(screen.getByLabelText('Try again in 30 seconds')).toBeTruthy();
 
       // 10s pass while blurred: no timer runs, the (invisible) label is
       // not aged by ticks nobody fired.
       await act(async () => {
         jest.advanceTimersByTime(10_000);
       });
-      expect(screen.getByLabelText('Try again in 30s')).toBeTruthy();
+      expect(screen.getByLabelText('Try again in 30 seconds')).toBeTruthy();
 
       // Refocus snaps recomputed from the deadline: 20s actually remain.
       // (A fresh element — rerendering the identical element object bails
       // out before the focus hook re-reads.)
       mockTabFocused = true;
       await rendered.rerender(makeTree());
-      expect(screen.getByLabelText('Try again in 20s')).toBeTruthy();
+      expect(screen.getByLabelText('Try again in 20 seconds')).toBeTruthy();
     } finally {
       mockTabFocused = true;
       jest.useRealTimers();
@@ -1105,6 +1486,86 @@ describe('ErrorState', () => {
     } finally {
       openURL.mockRestore();
       announceSpy.mockRestore();
+    }
+  });
+
+  it('drops a late remedy-opener failure whole when the error changed while openURL settled', async () => {
+    let settleOpen: (opened: boolean) => void = () => {};
+    const openURL = jest.spyOn(Linking, 'openURL').mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settleOpen = resolve;
+        })
+    );
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const creditsError = new ApiError({
+      kind: 'insufficient_credits',
+      message: 'Your OpenRouter account is out of credits.',
+    });
+    const forbiddenError = new ApiError({
+      kind: 'forbidden_management_key',
+      message: 'This key cannot manage other keys.',
+    });
+    const view = (error: ApiError) => (
+      <ThemeProvider>
+        <ErrorState error={error} />
+      </ThemeProvider>
+    );
+    try {
+      const rendered = await render(view(creditsError));
+      await fireEvent.press(screen.getByRole('link', { name: 'openrouter.ai/settings/credits' }));
+      expect(openURL).toHaveBeenCalledTimes(1);
+      // The error is replaced in the same instance before the browser
+      // hand-off settles (a slow cheap Android).
+      await rendered.rerender(view(forbiddenError));
+      announceSpy.mockClear();
+      await act(async () => {
+        settleOpen(false);
+      });
+      // Neither the visible failure text nor its announcement may land on
+      // the new error — and certainly not naming the new destination for
+      // the old tap.
+      expect(announceSpy).not.toHaveBeenCalledWith(
+        "Couldn't open that page — go to openrouter.ai/settings/credits yourself."
+      );
+      expect(announceSpy).not.toHaveBeenCalledWith(
+        "Couldn't open that page — go to openrouter.ai/settings/management-keys yourself."
+      );
+      expect(screen.queryByText(/Couldn't open that page/)).toBeNull();
+    } finally {
+      openURL.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('fires one browser hand-off for a double-tap on the remedy row while the first is in flight', async () => {
+    let settleOpen: (opened: boolean) => void = () => {};
+    const openURL = jest.spyOn(Linking, 'openURL').mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settleOpen = resolve;
+        })
+    );
+    try {
+      const error = new ApiError({
+        kind: 'insufficient_credits',
+        message: 'Your OpenRouter account is out of credits.',
+      });
+      await renderInTheme(<ErrorState error={error} />);
+      const link = screen.getByRole('link', { name: 'openrouter.ai/settings/credits' });
+      await fireEvent.press(link);
+      await fireEvent.press(link);
+      expect(openURL).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        settleOpen(true);
+      });
+      // Once settled, the row is live again.
+      await fireEvent.press(screen.getByRole('link', { name: 'openrouter.ai/settings/credits' }));
+      expect(openURL).toHaveBeenCalledTimes(2);
+    } finally {
+      openURL.mockRestore();
     }
   });
 
@@ -1270,6 +1731,21 @@ describe('Disclosure', () => {
     // the rest state above is the release's destination.
   });
 
+  it('stretches the toggle row full-width with the chevron at the trailing edge', async () => {
+    await renderInTheme(
+      <Disclosure>
+        <Text>Because the cap protects the whole balance.</Text>
+      </Disclosure>
+    );
+    const toggle = screen.getByRole('button', { name: 'Why this matters' });
+    // Like `ListRow`: the 44pt row fills the width so its hover/press wash
+    // spans the row, not just the title's text box…
+    expect(resolvedStyleOf(toggle).alignSelf).toBe('stretch');
+    expect(resolvedStyleOf(toggle).minHeight).toBe(44);
+    // …and the title flexes the chevron to that trailing edge.
+    expect(flatStyleOf(screen.getByText('Why this matters')).flex).toBe(1);
+  });
+
   it('mirrors `expanded` as aria-expanded on web, where RNW drops accessibilityState', async () => {
     await withPlatformOS('web', async () => {
       await renderInTheme(
@@ -1311,6 +1787,80 @@ describe('Disclosure', () => {
     }
   });
 
+  it('focuses the first text descendant on expand, not the plain content wrapper', async () => {
+    const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
+    spy.mockClear();
+    // The caller's own ref on the paragraph must survive the primitive's
+    // ref-chaining (and doubles as the expected focus target): the spy
+    // must land on this Text's native handle — a plain View wrapper is not
+    // an accessibility element on iOS, so focusing it (the old behaviour)
+    // silently did nothing.
+    const textRef = React.createRef<React.ComponentRef<typeof Text>>();
+    try {
+      await renderInTheme(
+        <Disclosure>
+          <View>
+            <Text ref={textRef}>Because the cap protects the whole balance.</Text>
+          </View>
+        </Disclosure>
+      );
+      await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(textRef.current).not.toBeNull();
+      const expected = findNodeHandle(textRef.current as never) ?? (textRef.current as unknown);
+      expect(spy.mock.calls[0]?.[0]).toBe(expected);
+      expect(screen.getByTestId('disclosure-content')).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('calls no native focus move when the subtree has no direct text to land on', async () => {
+    const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
+    spy.mockClear();
+    try {
+      await renderInTheme(
+        <Disclosure>
+          <View>
+            <View />
+          </View>
+        </Disclosure>
+      );
+      await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
+      // Fallback: the toggle's expanded state + insertion order carry it —
+      // focusing the non-accessible wrapper would be a silent no-op.
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces the title on Android instead of the stubbed focus move', async () => {
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    focusSpy.mockClear();
+    announceSpy.mockClear();
+    try {
+      await withPlatformOS('android', async () => {
+        await renderInTheme(
+          <Disclosure>
+            <Text>Because the cap protects the whole balance.</Text>
+          </Disclosure>
+        );
+        await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
+      });
+      expect(focusSpy).not.toHaveBeenCalled();
+      expect(announceSpy).toHaveBeenCalledWith('Why this matters');
+    } finally {
+      focusSpy.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+
   it('does not schedule a no-op chevron animation on mount or an unchanged rerender, only on a flip', async () => {
     // The `ToggleRow.test.tsx` counting pattern: swap the mock's `withTiming`
     // for a counting wrapper and restore it in `finally`.
@@ -1320,23 +1870,26 @@ describe('Disclosure', () => {
     const original = mock.withTiming;
     const timingSpy = jest.fn((...args: unknown[]) => original(...args));
     mock.withTiming = timingSpy;
-    const tree = (open: boolean) => (
-      <ThemeProvider>
-        <Disclosure defaultOpen={open}>
-          <Text>Because the cap protects the whole balance.</Text>
-        </Disclosure>
-      </ThemeProvider>
-    );
+    // Mounts closed (there is no open-at-mount variant): the inline closed
+    // rerender below is the rerender leg, and only a real press may animate
+    // the chevron.
     try {
       const rendered = await renderInTheme(
         <Disclosure>
           <Text>Because the cap protects the whole balance.</Text>
         </Disclosure>
       );
-      // Mount seeds the rotation at its final angle: animating to it again
-      // is a full-duration no-op per disclosure (eight warming in Settings).
+      // Mount seeds the rotation at its closed angle (0): animating to it
+      // again is a full-duration no-op per disclosure (eight warming in
+      // Settings).
       expect(timingSpy).not.toHaveBeenCalled();
-      await rendered.rerender(tree(false));
+      await rendered.rerender(
+        <ThemeProvider>
+          <Disclosure>
+            <Text>Because the cap protects the whole balance.</Text>
+          </Disclosure>
+        </ThemeProvider>
+      );
       expect(timingSpy).not.toHaveBeenCalled();
 
       await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
@@ -1345,6 +1898,20 @@ describe('Disclosure', () => {
     } finally {
       mock.withTiming = original;
     }
+  });
+});
+
+describe('formatWaitDuration', () => {
+  it('rounds minute-plus waits up and spells sub-minute waits, bounded at every scale', async () => {
+    // The one hoisted dialect (`ErrorState`'s label, Connect's hint): exact
+    // seconds under a minute, whole minutes rounded UP above it so a wait
+    // never invites a retry the server will still refuse.
+    expect(formatWaitDuration(1_000)).toBe('1 second');
+    expect(formatWaitDuration(45_000)).toBe('45 seconds');
+    expect(formatWaitDuration(60_000)).toBe('1m');
+    expect(formatWaitDuration(90_000)).toBe('2m');
+    expect(formatWaitDuration(3_600_000)).toBe('1h');
+    expect(formatWaitDuration(5_400_000)).toBe('1h 30m');
   });
 });
 
@@ -1358,6 +1925,43 @@ describe('announce', () => {
     announce('');
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
+  });
+
+  it('clearAnnounceRegion empties the web singleton and re-arms the alternation', async () => {
+    const node = {
+      textContent: '',
+      style: { cssText: '' },
+      setAttribute: jest.fn(),
+      attributes: {} as Record<string, string>,
+    };
+    const originalDocument = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        createElement: () => node,
+        body: { appendChild: jest.fn(), contains: (candidate: unknown) => candidate === node },
+        documentElement: { appendChild: jest.fn() },
+      },
+      configurable: true,
+    });
+    try {
+      await withPlatformOS('web', async () => {
+        announce('Spent 42.10 on models');
+        expect(node.textContent).toContain('Spent 42.10 on models');
+        clearAnnounceRegion();
+        // The wiped account's figure no longer sits in the page DOM.
+        expect(node.textContent).toBe('');
+        // The region stays mounted and usable for the next announcement.
+        announce('Spent 42.10 on models');
+        expect(node.textContent).toContain('Spent 42.10 on models');
+        clearAnnounceRegion();
+        expect(node.textContent).toBe('');
+      });
+    } finally {
+      Object.defineProperty(globalThis, 'document', {
+        value: originalDocument,
+        configurable: true,
+      });
+    }
   });
 
   it('writes to a visually-hidden aria-live region on web, where announceForAccessibility is an RNW stub', async () => {
@@ -1374,7 +1978,7 @@ describe('announce', () => {
     Object.defineProperty(globalThis, 'document', {
       value: {
         createElement: () => node,
-        body: { appendChild: jest.fn(), contains: () => true },
+        body: { appendChild: jest.fn(), contains: (candidate: unknown) => candidate === node },
         documentElement: { appendChild: jest.fn() },
       },
       configurable: true,
@@ -1472,16 +2076,19 @@ describe('InlineLink row variant', () => {
   });
 
   it('shows the external glyph before the chevron for a link row, and not for a button row', async () => {
-    // `Icon` reaches the host tree as a `SymbolView` whose `name` prop is the
-    // platform spec object ({ios, android}); collect every glyph name in it.
-    const glyphNamesOf = (tree: { toJSON: () => unknown }) => {
-      const names: string[] = [];
+    // Both glyphs are the static-SVG `RowExternal`/`RowChevron` family now
+    // (no per-row font glyph): collect every SVG path `d` in the host tree
+    // and match the two strokes by their path data.
+    const EXTERNAL_D =
+      'M14 4h6v6M20 4L11 13M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5';
+    const CHEVRON_D = 'M9 4.5L16.5 12L9 19.5';
+    const glyphDsOf = (tree: { toJSON: () => unknown }) => {
+      const ds: string[] = [];
       walkTree(tree.toJSON(), (node) => {
-        const spec = node.props?.name as { ios?: string; android?: string } | string | undefined;
-        if (typeof spec === 'string') names.push(spec);
-        else if (spec) names.push(spec.ios ?? '', spec.android ?? '');
+        const d = node.props?.d;
+        if (typeof d === 'string') ds.push(d);
       });
-      return names;
+      return ds;
     };
     const linkTree = await renderInTheme(
       <InlineLink
@@ -1491,13 +2098,14 @@ describe('InlineLink row variant', () => {
         onPress={() => {}}
       />
     );
-    expect(glyphNamesOf(linkTree)).toContain('arrow.up.right.square');
-    expect(glyphNamesOf(linkTree)).toContain('chevron.right');
+    expect(glyphDsOf(linkTree)).toContain(EXTERNAL_D);
+    expect(glyphDsOf(linkTree)).toContain(CHEVRON_D);
 
     const buttonTree = await renderInTheme(
       <InlineLink label="Retry" role="button" variant="row" onPress={() => {}} />
     );
-    expect(glyphNamesOf(buttonTree)).not.toContain('arrow.up.right.square');
+    expect(glyphDsOf(buttonTree)).not.toContain(EXTERNAL_D);
+    expect(glyphDsOf(buttonTree)).toContain(CHEVRON_D);
   });
 
   it('renders BOTH trailing glyphs in the disabled tone when the row is disabled', async () => {
@@ -1505,17 +2113,23 @@ describe('InlineLink row variant', () => {
     // disabled tone; the row variant's external + chevron glyphs must
     // follow suit, or a disabled row kept two tertiary glyphs signalling
     // "tappable" beside disabled-ink text.
-    const glyphColorsOf = (tree: { toJSON: () => unknown }) => {
-      const colors: Record<string, string[]> = {};
+    // The static-SVG glyphs resolve their tone into the SVG path's `stroke`,
+    // which react-native-svg folds to an ARGB brush payload (0xFFRRGGBB) —
+    // the Controls.test.tsx `strokeMatches` pattern, keyed here by path data.
+    const EXTERNAL_D =
+      'M14 4h6v6M20 4L11 13M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5';
+    const CHEVRON_D = 'M9 4.5L16.5 12L9 19.5';
+    const strokeMatchesOf = (tree: { toJSON: () => unknown }, d: string, hex: string) => {
+      const rgb = Number.parseInt(hex.slice(1), 16);
+      const argb = (0xff000000 | rgb) >>> 0;
+      const candidates = [argb, argb | 0].map(String);
+      let matched = false;
       walkTree(tree.toJSON(), (node) => {
-        const spec = node.props?.name as { ios?: string; android?: string } | string | undefined;
-        // `Icon` resolves its tone into the glyph's `tintColor`.
-        const color = node.props?.tintColor as string | undefined;
-        if (!spec || !color) return;
-        const key = typeof spec === 'string' ? spec : (spec.ios ?? '');
-        (colors[key] ??= []).push(color);
+        if (node.props?.d !== d) return;
+        const stroke = JSON.stringify(node.props?.stroke);
+        if (candidates.some((candidate) => stroke.includes(candidate))) matched = true;
       });
-      return colors;
+      return matched;
     };
     const disabledTree = await renderInTheme(
       <InlineLink
@@ -1526,9 +2140,12 @@ describe('InlineLink row variant', () => {
         onPress={() => {}}
       />
     );
-    const disabledColors = glyphColorsOf(disabledTree);
-    expect(disabledColors['arrow.up.right.square']).toEqual([capturedTheme?.colors.textDisabled]);
-    expect(disabledColors['chevron.right']).toEqual([capturedTheme?.colors.textDisabled]);
+    expect(
+      strokeMatchesOf(disabledTree, EXTERNAL_D, capturedTheme?.colors.textDisabled ?? '')
+    ).toBe(true);
+    expect(strokeMatchesOf(disabledTree, CHEVRON_D, capturedTheme?.colors.textDisabled ?? '')).toBe(
+      true
+    );
 
     const enabledTree = await renderInTheme(
       <InlineLink
@@ -1538,9 +2155,12 @@ describe('InlineLink row variant', () => {
         onPress={() => {}}
       />
     );
-    const enabledColors = glyphColorsOf(enabledTree);
-    expect(enabledColors['arrow.up.right.square']).toEqual([capturedTheme?.colors.textTertiary]);
-    expect(enabledColors['chevron.right']).toEqual([capturedTheme?.colors.textTertiary]);
+    expect(strokeMatchesOf(enabledTree, EXTERNAL_D, capturedTheme?.colors.textTertiary ?? '')).toBe(
+      true
+    );
+    expect(strokeMatchesOf(enabledTree, CHEVRON_D, capturedTheme?.colors.textTertiary ?? '')).toBe(
+      true
+    );
   });
 
   it('honours an accessibilityLabel override (label-in-name default otherwise)', async () => {
@@ -1579,16 +2199,50 @@ describe('InlineLink inline variant', () => {
     expect(textStyle().color).toBe(capturedTheme?.colors.accent);
     expect(textStyle().textDecorationLine).toBe('none');
 
-    fireEvent(link(), 'pressIn');
+    // Drive the press through the responder system (`Button`/`Chip`
+    // precedent): the ink now arrives via the Pressable
+    // children-as-function, whose `{pressed}` only Pressability flips —
+    // a bare `pressIn` event reaches no InlineLink-owned handler, because
+    // there are none any more.
+    const touch = {
+      identifier: 1,
+      timestamp: 1,
+      locationX: 10,
+      locationY: 10,
+      pageX: 10,
+      pageY: 10,
+      target: 1,
+    };
+    const touchEvent = {
+      persist: () => {},
+      stopPropagation: () => {},
+      preventDefault: () => {},
+      nativeEvent: {
+        timestamp: 1,
+        locationX: 10,
+        locationY: 10,
+        pageX: 10,
+        pageY: 10,
+        target: 1,
+        touches: [touch],
+        changedTouches: [touch],
+      },
+    };
+    await fireEvent(link(), 'responderGrant', touchEvent);
     // The light accent label under an opacity dim fell to 2.99:1 pressed;
     // pressed now reads exactly like hover instead.
     await waitFor(() => expect(textStyle().color).toBe(capturedTheme?.colors.accentPressed));
     expect(textStyle().textDecorationLine).toBe('underline');
     expect(resolvedStyleOf(link()).opacity).toBeUndefined();
 
-    fireEvent(link(), 'pressOut');
-    await waitFor(() => expect(textStyle().color).toBe(capturedTheme?.colors.accent));
-    expect(textStyle().textDecorationLine).toBe('none');
+    // No live release leg: a responder release after the pressed re-render
+    // no longer reaches Pressability in this env (the Chip precedent) —
+    // pin the resting branch on the children function directly.
+    const { childrenFn } = pressableInteractionOf(link());
+    expect(childrenFn).not.toBeNull();
+    const resting = textStyleOfElement(childrenFn!({ pressed: false, hovered: false }));
+    expect(resting.color).toBe(capturedTheme?.colors.accent);
+    expect(resting.textDecorationLine).toBe('none');
   });
 
   it('takes the surfacePressed hover wash on web hover, like Button/ListRow', async () => {
@@ -1596,38 +2250,74 @@ describe('InlineLink inline variant', () => {
     const link = () => screen.getByRole('button', { name: 'Retry' });
     expect(resolvedStyleOf(link()).backgroundColor).toBeUndefined();
 
-    fireEvent(link(), 'hoverIn');
-    await waitFor(() =>
-      expect(resolvedStyleOf(link()).backgroundColor).toBe(capturedTheme?.colors.surfacePressed)
+    // Web hover is unreachable through Pressability in this env (the host
+    // tree only carries the resolved style), so drive the contract
+    // directly (the Chip precedent): the Pressable style function's
+    // `{hovered: true}` branch — what RNW supplies on web hover — takes
+    // the wash, and the children function's hovered branch takes the
+    // accent-pressed ink with it.
+    const { styleFn, childrenFn } = pressableInteractionOf(link());
+    expect(styleFn).not.toBeNull();
+    expect(childrenFn).not.toBeNull();
+    const flatOf = (value: unknown) =>
+      (StyleSheet.flatten(value as never) ?? {}) as Record<string, unknown>;
+    const hoveredStyle = flatOf(styleFn!({ pressed: false, hovered: true, focused: false }));
+    expect(hoveredStyle.backgroundColor).toBe(capturedTheme?.colors.surfacePressed);
+    expect(hoveredStyle.borderRadius).toBe(capturedTheme?.radius.sm);
+    expect(textStyleOfElement(childrenFn!({ pressed: false, hovered: true })).color).toBe(
+      capturedTheme?.colors.accentPressed
     );
-    expect(resolvedStyleOf(link()).borderRadius).toBe(capturedTheme?.radius.sm);
-    expect(flatStyleOf(screen.getByText('Retry')).color).toBe(capturedTheme?.colors.accentPressed);
 
-    fireEvent(link(), 'hoverOut');
-    await waitFor(() => expect(resolvedStyleOf(link()).backgroundColor).toBeUndefined());
+    // Resting again, and pressed (the text treatment carries pressed, so
+    // the wash suppresses): no wash either way.
+    expect(
+      flatOf(styleFn!({ pressed: false, hovered: false, focused: false })).backgroundColor
+    ).toBeUndefined();
+    expect(
+      flatOf(styleFn!({ pressed: true, hovered: true, focused: false })).backgroundColor
+    ).toBeUndefined();
   });
 
   it('shows the external glyph for a link, and not for a button, keeping the label text intact', async () => {
-    const glyphNamesOf = (tree: { toJSON: () => unknown }) => {
-      const names: string[] = [];
+    // The static-SVG `RowExternal` path (see the row-variant glyph tests).
+    const EXTERNAL_D =
+      'M14 4h6v6M20 4L11 13M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5';
+    const glyphDsOf = (tree: { toJSON: () => unknown }) => {
+      const ds: string[] = [];
       walkTree(tree.toJSON(), (node) => {
-        const spec = node.props?.name as { ios?: string; android?: string } | string | undefined;
-        if (typeof spec === 'string') names.push(spec);
-        else if (spec) names.push(spec.ios ?? '', spec.android ?? '');
+        const d = node.props?.d;
+        if (typeof d === 'string') ds.push(d);
       });
-      return names;
+      return ds;
     };
     const linkTree = await renderInTheme(
       <InlineLink label="How Management keys work" role="link" onPress={() => {}} />
     );
-    expect(glyphNamesOf(linkTree)).toContain('arrow.up.right.square');
+    expect(glyphDsOf(linkTree)).toContain(EXTERNAL_D);
     // The label stays its own text node, so text queries match exactly as
     // they did with no glyph beside it.
     expect(screen.getByText('How Management keys work')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'How Management keys work' })).toBeTruthy();
 
     const buttonTree = await renderInTheme(<InlineLink label="Retry" onPress={() => {}} />);
-    expect(glyphNamesOf(buttonTree)).not.toContain('arrow.up.right.square');
+    expect(glyphDsOf(buttonTree)).not.toContain(EXTERNAL_D);
+  });
+
+  it('applies the caller style last on native, so a documented 44pt box is not dropped', async () => {
+    await renderInTheme(
+      <InlineLink
+        label="Open the logs"
+        onPress={() => {}}
+        style={{ minHeight: 44, justifyContent: 'center' }}
+      />
+    );
+    // Native takes no minHeight of its own in this branch (hitSlop makes
+    // the target up): the caller's entry, appended last like the row
+    // variant's, is the only place the documented box can land — dropping
+    // it left the activity log link at line-box height.
+    const style = resolvedStyleOf(screen.getByRole('button', { name: 'Open the logs' }));
+    expect(style.minHeight).toBe(44);
+    expect(style.justifyContent).toBe('center');
   });
 
   it('renders disabled (announced, inert, disabled ink) when the action cannot run', async () => {
@@ -1821,9 +2511,70 @@ describe('SkeletonPulse / SkeletonBars', () => {
     expect(animated).toHaveLength(1);
   });
 
+  it('runs ONE shared animation for every outermost pulse, cancelled when the last unmounts', async () => {
+    // The counting pattern (`Disclosure`'s withTiming spy): swap the mock's
+    // animators for counting wrappers and restore them in `finally`.
+    const mock = jest.requireMock('react-native-reanimated') as {
+      withRepeat: (...args: unknown[]) => unknown;
+      cancelAnimation: (...args: unknown[]) => unknown;
+    };
+    const originalRepeat = mock.withRepeat;
+    const originalCancel = mock.cancelAnimation;
+    const repeatSpy = jest.fn((...args: unknown[]) => originalRepeat(...args));
+    const cancelSpy = jest.fn((...args: unknown[]) => originalCancel(...args));
+    mock.withRepeat = repeatSpy;
+    mock.cancelAnimation = cancelSpy;
+    try {
+      const rendered = await renderInTheme(
+        <>
+          <SkeletonPulse>
+            <Skeleton width={80} height={14} />
+          </SkeletonPulse>
+          <SkeletonPulse accessibilityLabel="Loading keys">
+            <Skeleton width={80} height={14} />
+          </SkeletonPulse>
+        </>
+      );
+      // Each region keeps its own announcement stop…
+      expect(screen.getByLabelText('Loading')).toBeTruthy();
+      expect(screen.getByLabelText('Loading keys')).toBeTruthy();
+      // …but sibling outermost pulses (the Overview/Usage skeletons' six)
+      // share the one module-level pulse: a single infinite loop for the
+      // group, not one per pulse.
+      expect(repeatSpy).toHaveBeenCalledTimes(1);
+
+      // The last pulse unmounting (1→0) cancels the shared animation.
+      const cancelsBefore = cancelSpy.mock.calls.length;
+      await act(async () => {
+        rendered.unmount();
+      });
+      expect(cancelSpy.mock.calls.length).toBeGreaterThan(cancelsBefore);
+    } finally {
+      mock.withRepeat = originalRepeat;
+      mock.cancelAnimation = originalCancel;
+    }
+  });
+
   it('renders bar-shaped rows under one Loading announcement', async () => {
     await renderInTheme(<SkeletonBars rows={2} />);
     expect(screen.getByLabelText('Loading')).toBeTruthy();
+  });
+
+  it('reserves the real ranked-row height: two capped caption lines, 6pt header gap, 6pt row padding, 8pt list gap', async () => {
+    const rendered = await renderInTheme(<SkeletonBars rows={2} />);
+    const styles = styleNodesOf(rendered.toJSON() as StyleNode);
+    const captionLineHeight = capturedTheme?.type.caption.lineHeight ?? 0;
+    const labelHeight = Math.round(2 * captionLineHeight * Math.min(1.3, windowFontScale()));
+    const heights = styles
+      .map((style) => style.height)
+      .filter((height): height is number => typeof height === 'number');
+    // One label block (two capped caption lines) and one 8pt track per row.
+    expect(heights.filter((height) => height === labelHeight)).toHaveLength(2);
+    expect(heights.filter((height) => height === 8)).toHaveLength(2);
+    // Row padding (6 above/below) makes the row 62pt at 1x, and the group
+    // gap is the ranked list's 8pt — pitch 70pt, matching `RankedBars`.
+    expect(styles.filter((style) => style.paddingVertical === 6)).toHaveLength(2);
+    expect(styles.some((style) => style.gap === 8)).toBe(true);
   });
 
   it('a bare Skeleton is static: no self-pulse and no Loading announcement of its own', async () => {

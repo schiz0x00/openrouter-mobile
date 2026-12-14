@@ -61,12 +61,16 @@ import React, {
   useState,
 } from 'react';
 import {
+  AccessibilityInfo,
+  findNodeHandle,
   FlatList,
+  Platform,
   RefreshControl,
   StyleSheet,
   useWindowDimensions,
   View,
   type ListRenderItem,
+  type TextInput,
 } from 'react-native';
 
 import { Icon } from '../components/ui/Icon';
@@ -80,15 +84,18 @@ import {
   announce,
   isOfflinePending,
   ListRow,
+  NoKeyState,
   Notice,
   PartialNotice,
   Screen,
   SectionHeader,
-  SkeletonList,
+  Skeleton,
+  SkeletonPulse,
   Stat,
   Surface,
   Text,
   TextField,
+  useScaledLineHeight,
   useScreenInsets,
 } from '../components/ui';
 import { NO_KEY_HEADLINES } from '../components/ui/States';
@@ -96,13 +103,9 @@ import { ApiError, toApiError } from '../lib/api/errors';
 import type { OrganizationMember } from '../lib/api/schemas';
 import { formatInteger } from '../lib/format/numbers';
 import { formatLastUpdated } from '../lib/format/dates';
-import { settleOrPaused, useOrganizationMembers } from '../hooks/queries';
+import { credentialWriteGuard, settleOrPaused, useOrganizationMembers } from '../hooks/queries';
 import { fetchOrganizationMembers } from '../lib/api/openrouter';
-import {
-  currentWipeGeneration,
-  isWipeGenerationCurrent,
-  subscribeWipeGeneration,
-} from '../lib/storage/clearAll';
+import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
 import { useIsOnline } from '../hooks/useTabWarm';
 import {
   useCan,
@@ -128,43 +131,48 @@ const NO_ROLE = 'Role not reported';
 const ANNOUNCE_DEBOUNCE_MS = 500;
 
 /**
- * Credential guard for the direct load-more read, mirroring
- * `credentialWriteGuard` in `hooks/queries` (which is not exported): the
- * request's retry loop pins the credential before its first attempt and
- * replays it across backoff sleeps, so the settle-time epoch/wipe checks
- * alone cannot stop a retry from presenting a wiped or swapped credential
- * after the wipe reported complete. Binding the fetch to this signal —
- * aborted the moment the epoch changes, the wipe generation bumps, or the
- * store leaves `connected` — makes the sleep and the next attempt stop
- * instead. Disposed when the page settles, like `withCredentialGuard`.
+ * Conservative average glyph advance for the caption match line, as a
+ * fraction of the font size: lowercase prose averages near 0.5em, but the
+ * line is mostly tabular digits, commas and spaces at the boundaries, so
+ * 0.62em overestimates the width on purpose — erring toward reserving the
+ * second line costs one blank pinned line, erring the other way re-shoves
+ * the roster when the settled line wraps.
  */
-function membersReadGuard(): { signal: AbortSignal; dispose: () => void } {
-  const capturedEpoch = useCredentialStore.getState().epoch;
-  const capturedWipe = currentWipeGeneration();
-  const controller = new AbortController();
-  const check = () => {
-    if (controller.signal.aborted) return;
-    if (
-      useCredentialStore.getState().epoch !== capturedEpoch ||
-      !isWipeGenerationCurrent(capturedWipe) ||
-      useCredentialStore.getState().status !== 'connected'
-    ) {
-      controller.abort();
-    }
-  };
-  check();
-  const unsubscribeEpoch = useCredentialStore.subscribe(check);
-  const unsubscribeWipe = subscribeWipeGeneration(check);
-  let disposed = false;
-  return {
-    signal: controller.signal,
-    dispose: () => {
-      if (disposed) return;
-      disposed = true;
-      unsubscribeEpoch();
-      unsubscribeWipe();
-    },
-  };
+const MATCH_LINE_CHAR_WIDTH_FACTOR = 0.62;
+/** The pinned search block's 640dp content cap (`styles.pinned`). */
+const PINNED_MAX_WIDTH = 640;
+
+/**
+ * How many lines the reserved match-count slot must hold so the settled
+ * match line never grows it mid-typing: one when the longest line this
+ * roster can produce fits the pinned block's content width at this
+ * fontScale, two when it would wrap. A bare `fontScale < 1.3 && width >=
+ * 360` rule still wraps long counts at 1.2x/360dp (the qualifier suffixes
+ * and five/seven-digit counts are the difference), so the estimate runs
+ * off the actual longest-line string and the actual window width.
+ * Unknown/non-positive dimensions reserve two — the safe direction.
+ */
+export function reservedMatchCountLines(
+  longestMatchLine: string,
+  fontScale: number,
+  windowWidth: number,
+  captionFontSize: number
+): 1 | 2 {
+  if (
+    !Number.isFinite(fontScale) ||
+    fontScale <= 0 ||
+    !Number.isFinite(windowWidth) ||
+    windowWidth <= 0 ||
+    !Number.isFinite(captionFontSize) ||
+    captionFontSize <= 0
+  ) {
+    return 2;
+  }
+  const availableWidth = Math.min(windowWidth, PINNED_MAX_WIDTH) - Spacing.lg * 2;
+  if (availableWidth <= 0) return 2;
+  const estimatedWidth =
+    longestMatchLine.length * captionFontSize * fontScale * MATCH_LINE_CHAR_WIDTH_FACTOR;
+  return estimatedWidth <= availableWidth ? 1 : 2;
 }
 
 /** Stable navigation options: one object identity for every render. */
@@ -495,8 +503,11 @@ const renderRosterItem: ListRenderItem<RosterItem> = ({ item }) => {
       <SectionHeader
         title={item.label}
         // The count rides as the header's scope token, so it is announced as
-        // part of the heading ("Admin, 2") instead of a bare "2" stop.
+        // part of the heading instead of a bare "2" stop — and spoken with
+        // its noun ("Admin, 2 members"), since the visible token alone is a
+        // bare count a screen reader would announce noun-less.
         scope={formatInteger(item.count)}
+        spokenScope={`${formatInteger(item.count)} ${item.count === 1 ? 'member' : 'members'}`}
         // Proximity fix: separator (8) + this top margin (12) = 20 above the
         // header, against its 8 bottom margin + separator (8) = 16 below —
         // the header now attaches to the group that follows it, not the one
@@ -511,6 +522,56 @@ const renderRosterItem: ListRenderItem<RosterItem> = ({ item }) => {
     </Surface>
   );
 };
+
+/* -------------------------------------------------------------- skeleton -- */
+
+/**
+ * The loading roster in the loaded roster's shape: bordered rounded cards
+ * (`Surface` rows separated by the list's 8pt separator), each an avatar
+ * block over the name/email two-line column — and no trailing block. The
+ * generic `SkeletonList` promised a 56dp trailing column on borderless
+ * rows, so on the slowest networks (where the skeleton dwells longest)
+ * every row visibly gained card chrome and lost its right block when data
+ * landed. Grouping is unknown at load, so no trailing role detail is
+ * promised at all: the grouped case suppresses it entirely, and the
+ * ungrouped caption detail is a demoted shrink-wrapped slot, not a
+ * fixed-width column.
+ */
+function MembersSkeleton({ rows = 6 }: { rows?: number }) {
+  const theme = useTheme();
+  const bodyLineHeight = useScaledLineHeight(theme.type.body.lineHeight);
+  const captionLineHeight = useScaledLineHeight(theme.type.caption.lineHeight);
+  return (
+    <View testID="members-skeleton">
+      <SkeletonPulse style={{ gap: theme.spacing.sm }}>
+        {Array.from({ length: rows }).map((_, index) => (
+          <Surface key={index} level="base" bordered style={styles.rowCard}>
+            <View
+              style={[
+                styles.skeletonRow,
+                {
+                  paddingVertical: theme.spacing.md,
+                  paddingHorizontal: theme.spacing.lg,
+                  gap: theme.spacing.md,
+                },
+              ]}
+            >
+              <Skeleton width={36} height={36} radius={theme.radius.sm} />
+              <View style={styles.skeletonText}>
+                <Skeleton width="55%" height={bodyLineHeight} />
+                <Skeleton
+                  width="35%"
+                  height={captionLineHeight}
+                  style={{ marginTop: theme.spacing.xxs }}
+                />
+              </View>
+            </View>
+          </Surface>
+        ))}
+      </SkeletonPulse>
+    </View>
+  );
+}
 
 /* --------------------------------------------------------------- screen -- */
 
@@ -530,16 +591,12 @@ function MembersScreenInner() {
   const theme = useTheme();
   // Reserved-slot height for the match-count line (the `PreviousWindowNote`
   // precedent): RN scales a `Text`'s line box with `fontScale` but not a dp
-  // style value, so the slot scales the caption token the same way.
-  const { fontScale } = useWindowDimensions();
+  // style value, so the slot scales the caption token the same way. How
+  // many lines it reserves is computed once the roster and its longest
+  // possible match line are known (see `reservedMatchCountLines` below) —
+  // from this same dimensions call, no second subscription.
+  const { fontScale, width: windowWidth } = useWindowDimensions();
   const fontScaleSafe = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
-  // Two scaled lines, not one: the longest match line wraps to a second
-  // line at fontScale ≳1.3 on a narrow phone, and a one-line slot (a
-  // `minHeight`) grows a full line the moment the settled search lands —
-  // shoving the roster while the user is still typing in the pinned field.
-  // The cost is one blank pinned line while no search is applied, the
-  // `PreviousWindowNote` precedent.
-  const matchCountSlotHeight = theme.type.caption.lineHeight * fontScaleSafe * 2;
   const router = useRouter();
   // Single-entry Connect: the first press arms the ref, further presses are
   // dropped until the screen regains focus (the user came back from /connect,
@@ -612,15 +669,18 @@ function MembersScreenInner() {
   }, [anchoredPage]);
   if (anchoredPage !== query.data) {
     setAnchoredPage(query.data);
-    if (extraMembers.length > 0 || fetchedOffset !== null) {
-      setLoadingMore(false);
-      setExtraMembers([]);
-      setFetchedOffset(null);
-      setFetchedTotal(null);
-      setLoadMoreExhausted(false);
-      setLoadMoreError(null);
-      setLoadMoreStalled(false);
-    }
+    // Unconditional: the stall/exhaust latches and load-more error are
+    // exactly the state a new page 1 must clear, whether or not any
+    // extras/cursor were ever held (the old `extras || cursor` gate let a
+    // latched first load-more survive an anchor change). Resetting empty
+    // state to empty is a no-op, so there is no reason to gate on it.
+    setLoadingMore(false);
+    setExtraMembers([]);
+    setFetchedOffset(null);
+    setFetchedTotal(null);
+    setLoadMoreExhausted(false);
+    setLoadMoreError(null);
+    setLoadMoreStalled(false);
   }
   const members = useMemo<OrganizationMember[]>(
     () => mergeMemberPages(query.data ?? [], extraMembers),
@@ -723,6 +783,38 @@ function MembersScreenInner() {
     : null;
   const zeroMatch = filtering && visibleMembers.length === 0;
 
+  // Reserved match-count slot height (see the dimensions call above):
+  // one scaled caption line when the longest match line this roster can
+  // settle on fits the pinned block on one line at this fontScale/width,
+  // two when it would wrap. The longest is estimated over both verb
+  // shapes ("k matches" at shown=1 is longer than "k match" for the same
+  // digit count, and shown=members.length carries the widest counts) so
+  // the reserve cannot flip mid-typing as the visible count crosses a
+  // digit boundary — that flip is itself the shove the slot exists to
+  // prevent. At 1.0x on a 360dp phone the typical line fits one line, so
+  // the permanent two-line reserve taxed every visit with a blank band.
+  const matchLineQualifier = hasShortfall
+    ? ' among those shown'
+    : totalUnproven
+      ? ' among those loaded'
+      : '';
+  const matchLineForShown = (shown: number) =>
+    `${formatInteger(shown)} of ${formatInteger(members.length)} member${
+      members.length === 1 ? '' : 's'
+    } ${shown === 1 ? 'matches' : 'match'}${matchLineQualifier}`;
+  const longestMatchLine = [members.length, 1]
+    .map(matchLineForShown)
+    .reduce((longest, candidate) => (candidate.length > longest.length ? candidate : longest));
+  const matchCountSlotHeight =
+    theme.type.caption.lineHeight *
+    fontScaleSafe *
+    reservedMatchCountLines(
+      longestMatchLine,
+      fontScaleSafe,
+      windowWidth,
+      theme.type.caption.fontSize
+    );
+
   const membersStatLabel = filtering ? 'Matches' : countsQualified ? 'Members shown' : 'Members';
   const membersStatValue = formatInteger(statsSource.length);
   const membersStatDetail = filtering
@@ -779,6 +871,13 @@ function MembersScreenInner() {
     loadMoreGenRef.current += 1;
     loadingMoreRef.current = false;
     setLoadingMore(false);
+    // Clear the stall latch up front, not only once the refetch settles:
+    // the Refresh-list remedy buttons live in the stall branches, so the
+    // latch must not still be set while that remedy's own refetch is in
+    // flight — and a refetch that pauses offline must not leave the
+    // remedy having apparently done nothing. The settled clear below
+    // covers the deep-identical page-1 case as well.
+    setLoadMoreStalled(false);
     // Loaded pages 2+ stay on screen for the whole refresh: clearing them at
     // the start blanked the tail (counts dropped, scroll collapsed, an empty
     // page 1 flashed the full empty state and unmounted the pinned search)
@@ -794,6 +893,15 @@ function MembersScreenInner() {
       // paused-offline refetch, whose promise never settles until
       // reconnect.
       await settleOrPaused(queryClient, [refetchQuery()]);
+      // The stall/exhaust latches prescribe exactly this remedy ("Pull to
+      // refresh to reconcile"), so a settled refresh must clear them —
+      // otherwise the footer kept rendering the terminal text instead of
+      // Load more, and a deep-identical page 1 (whose query.data identity
+      // structural sharing preserves, so the anchoredPage reset never
+      // fires) stranded the screen with no way forward short of unmount.
+      // The next empty page simply re-latches.
+      setLoadMoreStalled(false);
+      setLoadMoreExhausted(false);
     } finally {
       setRefreshing(false);
     }
@@ -810,12 +918,13 @@ function MembersScreenInner() {
     // writing rows back into the just-cleared screen state.
     const wipeGenerationAtCall = currentWipeGeneration();
     const generation = loadMoreGenRef.current;
-    // Bind the fetch to a credential guard signal: the client's retry loop
-    // pins the credential and replays it across backoff sleeps, so without a
-    // signal a wipe/disconnect mid-backoff still fired the next attempt
-    // presenting the wiped credential (the mutations' `withCredentialGuard`
-    // precedent in `hooks/queries`).
-    const guard = membersReadGuard();
+    // Bind the fetch to the shared credential guard signal: the client's
+    // retry loop pins the credential and replays it across backoff sleeps,
+    // so without a signal a wipe/disconnect mid-backoff still fired the
+    // next attempt presenting the wiped credential. The single exported
+    // implementation in `hooks/queries` — never a local mirror, which is
+    // how a past hardening of the original silently missed this screen.
+    const guard = credentialWriteGuard();
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
@@ -885,6 +994,12 @@ function MembersScreenInner() {
       }
       const loadError = toApiError(error);
       setLoadMoreError(loadError);
+      // The footer/inline ErrorState mounts at this failure and its
+      // announce-on-change seed stays silent on native (web gets its live
+      // region), while load-more successes already announce above — so
+      // say the failure outright on native, or a screen-reader user hears
+      // the press, then silence, and must re-traverse to find the error.
+      if (Platform.OS !== 'web') announce(loadError.message);
       // A 401 here bypasses the query/mutation cache auth handlers in the
       // root layout (this fetch never enters the cache), so force a
       // credential probe: a revoked key must not leave the old roster on
@@ -904,13 +1019,40 @@ function MembersScreenInner() {
   // of the shrunken result list. Keyed on the settled deferred term, and
   // mount does not scroll.
   const listRef = useRef<FlatList<RosterItem>>(null);
+  const searchInputRef = useRef<TextInput>(null);
   const scrollToTop = useCallback(() => {
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
   }, []);
   const clearSearch = useCallback(() => {
     setSearch('');
     scrollToTop();
-  }, [scrollToTop]);
+    // The zero-match empty state's own Clear button unmounts with this
+    // press (filtering clears, the roster replaces it), so without a
+    // landing spot focus drops to the top of the screen (VoiceOver) or
+    // `<body>` (web) — the defect Models/Keys fixed by refocusing the
+    // search input. Land on the still-mounted pinned input (native focus
+    // plus iOS accessibility focus, the `TextField` clear-refocus pattern;
+    // that component refocuses again after its own in-field clear calls
+    // this, which is idempotent) and announce the restored roster, since
+    // the match-count effect below only resets silently on clear.
+    announce(
+      `Search cleared, showing ${formatInteger(members.length)} ${
+        members.length === 1 ? 'member' : 'members'
+      }`
+    );
+    const input = searchInputRef.current;
+    if (input != null) {
+      try {
+        input.focus?.();
+        if (Platform.OS === 'ios') {
+          const target = findNodeHandle(input as never) ?? input;
+          if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+        }
+      } catch {
+        // Focus is best-effort only.
+      }
+    }
+  }, [members.length, scrollToTop]);
 
   const previousNeedleRef = useRef(needle);
   useEffect(() => {
@@ -957,7 +1099,14 @@ function MembersScreenInner() {
   // screen-reader user cannot perform — so the header carries the same
   // PartialNotice the retained empty roster gets in `listEmpty` (the
   // workspaces precedent).
-  const retainedRefreshFailed = Boolean(queryHasData && apiError && !isNotVisible);
+  // The not-visible exclusion is only the genuine personal verdict when
+  // nothing is retained: over a loaded roster a later not-visible refetch
+  // (org dissolved, key re-scoped server-side — no epoch change) must
+  // still surface the PartialNotice + Retry instead of presenting the
+  // retained roster as current behind a lone FreshnessNote line.
+  const retainedRefreshFailed = Boolean(
+    queryHasData && apiError && !(isNotVisible && members.length === 0)
+  );
   const showRetainedRefreshNotice = retainedRefreshFailed || isPausedOfflineRefresh;
 
   const listHeader = useMemo(
@@ -1012,7 +1161,7 @@ function MembersScreenInner() {
                 onRetry={refreshMembers}
                 retryAccessibilityLabel="Retry member list"
                 busy={queryIsFetching}
-                paused={queryFetchStatus === 'paused'}
+                paused={queryFetchStatus === 'paused' || !online}
               />
             ) : null}
 
@@ -1027,7 +1176,9 @@ function MembersScreenInner() {
             {totalUnproven && !filtering ? (
               <Notice
                 tone="info"
-                title={`Showing ${formatInteger(members.length)} loaded members`}
+                title={`Showing ${formatInteger(members.length)} loaded ${
+                  members.length === 1 ? 'member' : 'members'
+                }`}
                 body="OpenRouter did not report a total for this roster, so more members may exist beyond those loaded. The counts above are of those loaded. Tap Load more members below to keep listing them."
               />
             ) : null}
@@ -1058,6 +1209,7 @@ function MembersScreenInner() {
       refreshMembers,
       queryIsFetching,
       queryFetchStatus,
+      online,
     ]
   );
 
@@ -1068,12 +1220,12 @@ function MembersScreenInner() {
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
           onRetry={refreshMembers}
           busy={queryIsFetching}
-          paused={queryFetchStatus === 'paused'}
+          paused={queryFetchStatus === 'paused' || !online}
         />
       );
     }
     if (queryIsPending) {
-      return <SkeletonList rows={6} />;
+      return <MembersSkeleton rows={6} />;
     }
     if (apiError && !isNotVisible && !queryHasData) {
       return (
@@ -1081,7 +1233,7 @@ function MembersScreenInner() {
           error={apiError}
           onRetry={refreshMembers}
           busy={queryIsFetching}
-          paused={queryFetchStatus === 'paused'}
+          paused={queryFetchStatus === 'paused' || !online}
         />
       );
     }
@@ -1095,7 +1247,7 @@ function MembersScreenInner() {
               onRetry={refreshMembers}
               retryAccessibilityLabel="Retry member list"
               busy={queryIsFetching}
-              paused={queryFetchStatus === 'paused'}
+              paused={queryFetchStatus === 'paused' || !online}
             />
           ) : queryHasData && apiError && !isNotVisible ? (
             <PartialNotice
@@ -1104,7 +1256,7 @@ function MembersScreenInner() {
               onRetry={refreshMembers}
               retryAccessibilityLabel="Retry member list"
               busy={queryIsFetching}
-              paused={queryFetchStatus === 'paused'}
+              paused={queryFetchStatus === 'paused' || !online}
             />
           ) : null}
           <EmptyState
@@ -1115,9 +1267,9 @@ function MembersScreenInner() {
                 label="Check again"
                 variant="secondary"
                 loading={queryIsFetching}
-                disabled={queryFetchStatus === 'paused'}
+                disabled={queryFetchStatus === 'paused' || !online}
                 accessibilityHint={
-                  queryFetchStatus === 'paused' ? 'Unavailable while offline' : undefined
+                  queryFetchStatus === 'paused' || !online ? 'Unavailable while offline' : undefined
                 }
                 onPress={refreshMembers}
               />
@@ -1139,13 +1291,28 @@ function MembersScreenInner() {
           ) : null}
           <EmptyState
             title="No members listed yet"
-            body={`OpenRouter reports ${formatInteger(totalCount)} ${totalCount === 1 ? 'member' : 'members'} for this organization, but the page loaded here came back empty. Load more members to list them.`}
+            body={`OpenRouter reports ${formatInteger(totalCount)} ${totalCount === 1 ? 'member' : 'members'} for this organization, but the page loaded here came back empty.${
+              loadMoreStalled
+                ? ' Pull to refresh to reconcile the list.'
+                : loadMoreExhausted
+                  ? ''
+                  : ' Load more members to list them.'
+            }`}
             action={
               loadMoreStalled ? (
-                <Text variant="caption" tone="tertiary">
-                  OpenRouter returned no rows for the next page but reports more members. Pull to
-                  refresh to reconcile the list.
-                </Text>
+                <View style={{ gap: theme.spacing.sm }}>
+                  <Text variant="caption" tone="tertiary">
+                    OpenRouter returned no rows for the next page but reports more members. Pull to
+                    refresh to reconcile the list.
+                  </Text>
+                  <Button
+                    label="Refresh list"
+                    variant="secondary"
+                    loading={queryIsFetching}
+                    onPress={refreshMembers}
+                    accessibilityHint="Pull to refresh to reconcile the list."
+                  />
+                </View>
               ) : loadMoreExhausted ? (
                 <Text variant="caption" tone="tertiary">
                   OpenRouter returned no further members.
@@ -1179,14 +1346,32 @@ function MembersScreenInner() {
             title={`No members match “${deferredSearch.trim()}”`}
             body={
               hasShortfall
-                ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} members shown here. ${formatInteger(shortfall)} more ${shortfall === 1 ? 'is' : 'are'} not loaded yet — load more members to search the rest of the roster.`
+                ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} ${
+                    members.length === 1 ? 'member' : 'members'
+                  } shown here. ${formatInteger(shortfall)} more ${shortfall === 1 ? 'is' : 'are'} not loaded yet — load more members to search the rest of the roster.`
                 : totalUnproven
-                  ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} members loaded here. Load more members to search any beyond those loaded.`
+                  ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} ${
+                      members.length === 1 ? 'member' : 'members'
+                    } loaded here. Load more members to search any beyond those loaded.`
                   : 'Search checks the name each member is listed under and their email address.'
             }
             action={
               <View style={styles.emptyActions}>
-                {countsQualified && !loadMoreExhausted ? (
+                {loadMoreStalled ? (
+                  <>
+                    <Text variant="caption" tone="tertiary">
+                      OpenRouter returned no rows for the next page but reports more members. Pull
+                      to refresh to reconcile the list.
+                    </Text>
+                    <Button
+                      label="Refresh list"
+                      variant="secondary"
+                      loading={queryIsFetching}
+                      onPress={refreshMembers}
+                      accessibilityHint="Pull to refresh to reconcile the list."
+                    />
+                  </>
+                ) : countsQualified && !loadMoreExhausted ? (
                   <Button
                     label="Load more members"
                     variant="secondary"
@@ -1247,11 +1432,25 @@ function MembersScreenInner() {
               {loadMoreError && !zeroMatch ? (
                 <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreMembers()} />
               ) : null}
-              {loadMoreStalled ? (
-                <Text variant="caption" tone="tertiary">
-                  OpenRouter returned no rows for the next page but reports more members. Pull to
-                  refresh to reconcile the list.
-                </Text>
+              {/* The stall branch is suppressed under a zero-match search
+                  for the same reason Load more is below: the empty state
+                  offers the Refresh-list remedy there, and two identical
+                  buttons (one below the fold) would duplicate it. */}
+              {loadMoreStalled && !zeroMatch ? (
+                <View style={{ gap: theme.spacing.sm }}>
+                  <Text variant="caption" tone="tertiary">
+                    OpenRouter returned no rows for the next page but reports more members. Pull to
+                    refresh to reconcile the list.
+                  </Text>
+                  <Button
+                    label="Refresh list"
+                    variant="secondary"
+                    block
+                    loading={queryIsFetching}
+                    onPress={refreshMembers}
+                    accessibilityHint="Pull to refresh to reconcile the list."
+                  />
+                </View>
               ) : !loadMoreExhausted ? (
                 // While a zero-match search is on screen the empty state
                 // itself offers Load more (it is the explanatory surface);
@@ -1288,6 +1487,8 @@ function MembersScreenInner() {
       zeroMatch,
       loadingMore,
       loadMoreMembers,
+      refreshMembers,
+      queryIsFetching,
     ]
   );
 
@@ -1331,7 +1532,7 @@ function MembersScreenInner() {
     return (
       <Screen testID="members-screen">
         <Stack.Screen options={MEMBERS_SCREEN_OPTIONS} />
-        <SkeletonList rows={6} />
+        <MembersSkeleton rows={6} />
       </Screen>
     );
   }
@@ -1339,18 +1540,18 @@ function MembersScreenInner() {
     return (
       <Screen testID="members-screen">
         <Stack.Screen options={MEMBERS_SCREEN_OPTIONS} />
-        <EmptyState
-          title={
+        <NoKeyState
+          headline={
             credentialStatus === 'invalid'
               ? NO_KEY_HEADLINES.invalid
               : NO_KEY_HEADLINES.disconnected
           }
-          body={
+          copy={
             credentialStatus === 'invalid'
               ? 'OpenRouter did not accept the stored key. Connect a different Management key to see members.'
               : 'Connect an OpenRouter Management key to see members of your organization, if this account has one.'
           }
-          action={<Button label="Connect a key" block onPress={handleConnectKey} />}
+          primaryAction={<Button label="Connect a key" block onPress={handleConnectKey} />}
         />
       </Screen>
     );
@@ -1393,6 +1594,7 @@ function MembersScreenInner() {
         >
           <TextField
             variant="search"
+            inputRef={searchInputRef}
             accessibilityLabel="Search members by name or email"
             value={search}
             onChangeText={setSearch}
@@ -1404,11 +1606,12 @@ function MembersScreenInner() {
             testID="members-search"
           />
           {/* Reserved slot (the `PreviousWindowNote` precedent): always
-              mounted at the reserved two-line height (`matchCountSlotHeight`),
-              empty and hidden from assistive technology while no search is
-              applied, so the settled match line appearing a commit after the
-              first keystroke no longer shoves the roster down mid-typing —
-              even when it wraps to two lines at large Dynamic Type. */}
+              mounted at the reserved height (`matchCountSlotHeight` — one
+              line when the longest possible match line fits on one, two
+              when it wraps), empty and hidden from assistive technology
+              while no search is applied, so the settled match line
+              appearing a commit after the first keystroke no longer
+              shoves the roster down mid-typing. */}
           <View
             testID="members-match-slot"
             style={{ minHeight: matchCountSlotHeight }}
@@ -1434,9 +1637,9 @@ function MembersScreenInner() {
         keyExtractor={rosterKeyExtractor}
         renderItem={renderRosterItem}
         ItemSeparatorComponent={ItemSeparator}
-        initialNumToRender={10}
-        maxToRenderPerBatch={10}
-        windowSize={5}
+        initialNumToRender={6}
+        maxToRenderPerBatch={5}
+        windowSize={3}
         removeClippedSubviews
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
@@ -1524,6 +1727,9 @@ const styles = StyleSheet.create({
   // `renderRosterItem`).
   roleHeader: { marginTop: Spacing.md },
   rowCard: { overflow: 'hidden' },
+  // MembersSkeleton rows mirror the loaded Surface + ListRow geometry.
+  skeletonRow: { flexDirection: 'row', alignItems: 'center', minHeight: 56 },
+  skeletonText: { flex: 1 },
   statRow: { flexDirection: 'row', gap: Spacing.md },
   // Two stats on a 320pt phone would otherwise collide; each takes half the
   // width and the `Stat` on the right shrinks its own value to fit.

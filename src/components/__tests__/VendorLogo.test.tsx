@@ -7,9 +7,11 @@
  *   - without the prop the subscribing fallback still serves the logo;
  *   - the image carries `recyclingKey={uri}` for cell reuse;
  *   - initials sit behind the image while it loads, and scale with `size`;
- *   - the tile chrome is the dark muted ground, but the glyph sits on a
- *     fixed white inner plate in both themes, so black-on-transparent
- *     marks (OpenAI, Anthropic) cannot vanish on the dark tile.
+ *   - the tile chrome is the muted theme ground (`surfaceElevated`, or
+ *     `surfaceSunken` in light theme where the elevated ground is white on
+ *     a white card), but the glyph sits on a fixed white inner plate in
+ *     both themes, so black-on-transparent marks (OpenAI, Anthropic)
+ *     cannot vanish on the dark tile.
  */
 
 import { onlineManager } from '@tanstack/react-query';
@@ -19,10 +21,11 @@ import React, { useState } from 'react';
 import { Platform, Pressable, Text as RNText } from 'react-native';
 
 import { useProviderIcons, useProviderIconsUpdatedAt } from '../../hooks/queries';
-import { vendorLogoCandidates } from '../../lib/catalog/vendorLogos';
+import { clearVendorLogoCaches, vendorLogoCandidates } from '../../lib/catalog/vendorLogos';
+import { useTheme, useThemePreference } from '../../theme/ThemeProvider';
 import { themes } from '../../theme/tokens';
 import { renderScreen } from '../../testing/screen';
-import { clearVendorLogoCaches, VendorLogo } from '../VendorLogo';
+import { VendorLogo } from '../VendorLogo';
 
 // The subscribing hooks are rigged to explode / stamp zero by default: a
 // logo handed an `icons` map must never call them. The fallback tests
@@ -197,17 +200,20 @@ describe('VendorLogo with a hoisted icons map', () => {
     expect(sources?.[0]?.uri).toBe('https://openrouter.ai/images/icons/NewLab.svg');
   });
 
-  it('shows initials behind the image while it loads, on a dark muted tile', async () => {
+  it('shows initials behind the image while it loads, on the theme tile ground', async () => {
     const result = await renderScreen(<VendorLogo vendor="openai" size={48} icons={{}} />);
 
     // Loading state: initials are in the tree behind the (not yet loaded) image.
     expect(result.getByText('O', { includeHiddenElements: true })).toBeTruthy();
     expect(allHosts(result).some((node) => typeof node.props.recyclingKey === 'string')).toBe(true);
 
-    // The tile ground/border are the theme's elevated pair (surfaceElevated +
-    // borderStrong) — token-driven muted tile in either theme, not the old
-    // hardcoded pure-white TILE constant. (In light theme surfaceElevated
-    // happens to be white; the pair match is what pins the token choice.)
+    // The tile ground/border are the theme's tile pair — token-driven muted
+    // tile in either theme, not the old hardcoded pure-white TILE constant.
+    // The ground is theme-conditional: `surfaceElevated`, except in light
+    // theme where that is `#FFFFFF` on a white card (white-on-white, the
+    // container vanishes), so light tiles use `surfaceSunken`. The border
+    // is `borderStrong` in both. Matched against either theme so the
+    // assertion does not depend on the harness's default scheme.
     const tile = allHosts(result)
       .map((node) => flattenStyle(node.props.style))
       .find(
@@ -216,10 +222,14 @@ describe('VendorLogo with a hoisted icons map', () => {
     expect(tile).toBeTruthy();
     const pair = Object.values(themes).some(
       (theme) =>
-        tile?.backgroundColor === theme.colors.surfaceElevated &&
+        tile?.backgroundColor ===
+          (theme.name === 'light' ? theme.colors.surfaceSunken : theme.colors.surfaceElevated) &&
         tile?.borderColor === theme.colors.borderStrong
     );
     expect(pair).toBe(true);
+    // Regression pin for the white-on-white tile: in light theme the ground
+    // is the sunken token, never the plain white card surface it sits on.
+    expect(tile?.backgroundColor).not.toBe(themes.light.colors.surface);
   });
 
   it('puts a fixed white plate behind the glyph in both themes, with dark-ink initials on it', async () => {
@@ -884,5 +894,76 @@ describe('VendorLogoCore memo (epoch-aware bail-out)', () => {
     expect(mockedVendorLogoCandidates.mock.calls.length).toBeGreaterThan(callsBeforeClear);
     expect(result.getByText('MV', { includeHiddenElements: true })).toBeTruthy();
     expect(imageWithKey(result, uri)).toBeTruthy();
+  });
+});
+
+describe('VendorLogo tile ground per theme (light white-on-white)', () => {
+  function ThemeHarness() {
+    const [, setPreference] = useThemePreference();
+    const theme = useTheme();
+    return (
+      <>
+        <VendorLogo vendor="openai" size={48} icons={{}} focused online />
+        <RNText>{theme.name}</RNText>
+        <Pressable accessibilityLabel="to-light" onPress={() => setPreference('light')}>
+          <RNText>to-light</RNText>
+        </Pressable>
+        <Pressable accessibilityLabel="to-dark" onPress={() => setPreference('dark')}>
+          <RNText>to-dark</RNText>
+        </Pressable>
+        <Pressable accessibilityLabel="to-system" onPress={() => setPreference('system')}>
+          <RNText>to-system</RNText>
+        </Pressable>
+      </>
+    );
+  }
+
+  const styleOf = (result: RenderResult, pick: (style: Record<string, unknown>) => boolean) =>
+    allHosts(result)
+      .map((node) => flattenStyle(node.props.style))
+      .find(pick);
+  const tileOf = (result: RenderResult) =>
+    styleOf(
+      result,
+      (style) => style.width === 48 && style.height === 48 && style.borderRadius !== undefined
+    );
+  const plateOf = (result: RenderResult) =>
+    styleOf(
+      result,
+      (style) =>
+        style.backgroundColor === '#FFFFFF' && style.position === 'absolute' && style.width === 32
+    );
+
+  it('uses surfaceSunken in light theme and surfaceElevated in dark, white plate in both', async () => {
+    const result = await renderScreen(<ThemeHarness />);
+    try {
+      // Light: `surfaceElevated` is `#FFFFFF` — identical to the white card
+      // surface the tile sits on — so the ground must be `surfaceSunken`,
+      // or tile, plate and card are three stacked whites behind a hairline.
+      await act(async () => {
+        await fireEvent(result.getByLabelText('to-light'), 'press');
+      });
+      expect(result.getByText('light')).toBeTruthy();
+      expect(tileOf(result)?.backgroundColor).toBe(themes.light.colors.surfaceSunken);
+      expect(tileOf(result)?.backgroundColor).not.toBe(themes.light.colors.surface);
+      expect(tileOf(result)?.borderColor).toBe(themes.light.colors.borderStrong);
+      // The glyph plate is unchanged: fixed white in both themes.
+      expect(plateOf(result)?.backgroundColor).toBe('#FFFFFF');
+
+      // Dark: the lifted elevated ground, as before.
+      await act(async () => {
+        await fireEvent(result.getByLabelText('to-dark'), 'press');
+      });
+      expect(result.getByText('dark')).toBeTruthy();
+      expect(tileOf(result)?.backgroundColor).toBe(themes.dark.colors.surfaceElevated);
+      expect(tileOf(result)?.borderColor).toBe(themes.dark.colors.borderStrong);
+      expect(plateOf(result)?.backgroundColor).toBe('#FFFFFF');
+    } finally {
+      // Restore the default preference so the flip cannot leak into a later
+      // test in this file.
+      await act(async () => {
+        await fireEvent(result.getByLabelText('to-system'), 'press');
+      });
+    }
   });
 });

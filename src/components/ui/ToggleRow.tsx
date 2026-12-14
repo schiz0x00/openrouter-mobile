@@ -22,12 +22,14 @@
  *     toggle actually flips — callers never add their own.
  */
 
-import React, { useEffect, useRef } from 'react';
+import React, { useContext, useEffect, useRef } from 'react';
 import { I18nManager, Platform, Pressable, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 
 import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { GroupedDensityContext } from './GroupedList';
+import { SurfaceLevelContext } from './Surface';
 import { Text } from './Text';
 
 export type ToggleTone = 'accent' | 'danger';
@@ -78,6 +80,19 @@ export function ToggleRow({
 }: ToggleRowProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
+  // Pressed/hovered fill (ListRow precedent in `Controls.tsx`): on an
+  // inset row, inside a RowGroup, or on a sunken surface the ground is
+  // `surface`/`surfaceSunken`, where `surfacePressed` is ~1.1:1 in light
+  // (#EFEFF2 on white) — the press would be invisible. Those grounds take
+  // the further-stepped `surfacePressedSunken`, the documented token for
+  // exactly this hole. `groupDensity !== null` is how a RowGroup row with
+  // no `inset` prop (key detail) gets the stronger fill.
+  const surfaceLevel = useContext(SurfaceLevelContext);
+  const groupDensity = useContext(GroupedDensityContext);
+  const pressedFill =
+    inset || surfaceLevel === 'sunken' || groupDensity !== null
+      ? theme.colors.surfacePressedSunken
+      : theme.colors.surfacePressed;
   const progress = useSharedValue(value ? 1 : 0);
   // Seeded at the current value above, so scheduling `withTiming` to that
   // same target on mount/recycle/theme-flip is a full-duration no-op per
@@ -177,7 +192,7 @@ export function ToggleRow({
           gap: theme.spacing.md,
           paddingVertical: theme.spacing.sm,
           paddingHorizontal: inset ? 0 : theme.spacing.lg,
-          backgroundColor: pressed || hovered ? theme.colors.surfacePressed : 'transparent',
+          backgroundColor: pressed || hovered ? pressedFill : 'transparent',
           // Inset rows sit inside a padded card, so the pressed fill clips
           // to the card's rounded corners instead of spilling square
           // (mirrors `ListRow` inset).
@@ -247,6 +262,6 @@ export function ToggleRow({
 const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center' },
   text: { flex: 1, gap: 2 },
-  track: { justifyContent: 'flex-start' },
+  track: { justifyContent: 'center' },
   thumb: {},
 });

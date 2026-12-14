@@ -100,6 +100,22 @@ describe('niceTicks', () => {
     expect(niceTicks(0.1, 0.4)).toEqual([0.1, 0.2, 0.3, 0.4]);
   });
 
+  it('breaks on a non-finite tick near MAX_VALUE instead of emitting Infinity', () => {
+    // `max + step * 1e-9` itself overflows to Infinity at MAX_VALUE, so
+    // the walk reached an Infinity tick and emitted it as a label.
+    for (const max of [1e308, 1.7e308, Number.MAX_VALUE]) {
+      const ticks = niceTicks(0, max);
+      expect(ticks.every((t) => Number.isFinite(t))).toBe(true);
+      expect(ticks[ticks.length - 1]).toBeLessThanOrEqual(max);
+      expect(ticks[0]).toBe(0);
+    }
+    expect(niceTicks(0, Number.MAX_VALUE)).toEqual([0, 5e307, 1e308, 1.5e308]);
+    // A domain handed to the scale is likewise finite now.
+    expect(niceTicks(0, domainMaxFor(Number.MAX_VALUE)).every((t) => Number.isFinite(t))).toBe(
+      true
+    );
+  });
+
   it('keeps fractional steps for money-sized domains', () => {
     // The count clamp must not leak into the generic axis: a $1 domain
     // legitimately steps by $0.50.
@@ -126,6 +142,18 @@ describe('domainMaxFor (charts#3)', () => {
     expect(domainMaxFor(-3)).toBe(1);
     expect(domainMaxFor(Number.NaN)).toBe(1);
     expect(domainMaxFor(Number.POSITIVE_INFINITY)).toBe(1);
+  });
+
+  it('never overflows to Infinity near MAX_VALUE; returns the raw finite max', () => {
+    // `ceil(1.7e308 / 5e307) * 5e307` = 2e308 → Infinity used to collapse
+    // the whole series onto the baseline. The raw max is the ceiling.
+    for (const max of [1e308, 1.6e308, 1.7e308, Number.MAX_VALUE]) {
+      const domain = domainMaxFor(max);
+      expect(Number.isFinite(domain)).toBe(true);
+      expect(domain).toBeGreaterThanOrEqual(max);
+    }
+    expect(domainMaxFor(1.7e308)).toBe(1.7e308);
+    expect(domainMaxFor(Number.MAX_VALUE)).toBe(Number.MAX_VALUE);
   });
 });
 
@@ -160,6 +188,26 @@ describe('countDomainMaxFor / countTicksFor', () => {
     expect(countDomainMaxFor(Number.NaN)).toBe(1);
     expect(countTicksFor(0)).toEqual([0, 1]);
     expect(countTicksFor(Number.NaN)).toEqual([0, 1]);
+  });
+
+  it('never overflows near MAX_VALUE: finite domain, endpoint-only ticks, no RangeError', () => {
+    // The nice extension overflows to Infinity at these magnitudes, which
+    // made `intervals` Infinity and the tick loop throw (V8) or hang
+    // (Hermes) during render.
+    for (const max of [1e308, 1.7e308, Number.MAX_VALUE]) {
+      const domain = countDomainMaxFor(max);
+      expect(Number.isFinite(domain)).toBe(true);
+      expect(domain).toBeGreaterThanOrEqual(max);
+      let ticks: number[] = [];
+      expect(() => {
+        ticks = countTicksFor(max);
+      }).not.toThrow();
+      expect(ticks.every((t) => Number.isFinite(t))).toBe(true);
+      expect(ticks[0]).toBe(0);
+    }
+    expect(countDomainMaxFor(1.7e308)).toBe(Math.ceil(1.7e308));
+    expect(countTicksFor(1.7e308)).toEqual([0, Math.ceil(1.7e308)]);
+    expect(countTicksFor(Number.MAX_VALUE)).toEqual([0, Number.MAX_VALUE]);
   });
 });
 

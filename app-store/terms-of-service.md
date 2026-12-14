@@ -51,14 +51,19 @@ A Management key is, in effect, administrative access to your whole account. Onl
 one on a device you control, and give it a spend limit and an expiry. The App surfaces
 this distinction in its UI; it does not remove it.
 
-2.4 The App stores your key in your device's secure store (iOS Keychain / Android
-Keystore) and never writes it to app storage, a log, or a URL. That raises the bar against
-casual extraction. It does not create a security boundary against an attacker who already
-has your unlocked device, malware, or a jailbreak. You accept that residual risk.
+2.4 On iOS and Android, the App stores your key in your device's secure store (iOS
+Keychain / Android Keystore) and never writes it to app storage, a log, or a URL. That
+raises the bar against casual extraction. It does not create a security boundary against
+an attacker who already has your unlocked device, malware, or a jailbreak. You accept
+that residual risk. The web build is different: there is no system secure store, so the
+App refuses to persist your key at all and holds it in memory for that browsing session
+only. It does not fall back to browser storage, because any script on the page could
+read it there.
 
 2.5 The App does not use Face ID, Touch ID, or any other biometric prompt, and requests no
-protected-resource permission. The key is protected by the platform keychain and the
-device lock, and nothing more.
+protected-resource permission. On iOS and Android, the key is protected by the platform
+keychain and the device lock, and nothing more. On the web build neither protects it:
+the key is held in memory for the browsing session only (see 2.4).
 
 2.6 On iOS the Keychain entry can survive deleting and reinstalling the App under the same
 bundle identifier. "Delete the App" is not necessarily a revoke. Use **Settings → Privacy
@@ -149,19 +154,27 @@ store under your own account, without the Developer's written permission.
 ## 7. Your data
 
 The Developer collects no personal data: the App has no backend, no analytics, and no
-crash reporting. The App stores your key in your device's secure store and a redacted key
-label, key type and OpenRouter account id in on-device app storage, and holds account
-figures in memory only. See the [Privacy Policy](privacy-policy.md). Your OpenRouter
-account data itself is held by OpenRouter, under their privacy policy.
+crash reporting. On iOS and Android, the App stores your key in your device's secure
+store and a redacted key label, key type and OpenRouter account id in on-device app
+storage; on the web build it holds the key (and, likewise, that profile) in memory for
+the browsing session only, with no secure store (see 2.4). It holds account figures in
+memory only. See the [Privacy Policy](privacy-policy.md). Your OpenRouter account data
+itself is held by OpenRouter, under their privacy policy.
 
 **Settings → Privacy → Delete all local data** removes the stored key, the stored key
-profile, every cached account figure, any copies of the key on the clipboard, your
+profile, every cached account figure, copies of the key on the clipboard that this app
+registered — including, where it captured one, a copy of the connected key — your
 marketplace-visibility preference, the cached public catalog and cached logos, and
 your theme preference (which resets to System), and reports exactly what it could and
-could not remove. Use it before deleting the App, particularly on iOS.
-**Settings → Disconnect** does the same for the key and the cached data and resets your
-marketplace-visibility preference to off, leaving your theme preference and the
-credential-free public catalog/logo caches; use the full wipe to remove those too.
+could not remove. A copy still on your clipboard from elsewhere, which this app cannot
+identify, may remain — clear it from your clipboard app. Use it before deleting the
+App, particularly on iOS.
+**Settings → Disconnect** does the same for the key and the cached data — clearing
+copies of the key on the clipboard that this app registered, including, where it
+captured one, a copy of the connected key (a copy from elsewhere may remain — clear it
+from your clipboard app) — and resets your marketplace-visibility preference to off,
+leaving your theme preference and the credential-free public catalog/logo caches; use
+the full wipe to remove those too.
 
 ## 8. Third-party services and links
 

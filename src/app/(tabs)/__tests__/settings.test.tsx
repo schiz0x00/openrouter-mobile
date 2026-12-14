@@ -17,7 +17,7 @@
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { act, fireEvent, type RenderResult } from '@testing-library/react-native';
 import React from 'react';
-import { AccessibilityInfo, Linking, Platform, StyleSheet, Text } from 'react-native';
+import { AccessibilityInfo, Linking, Platform, StyleSheet, Text, View } from 'react-native';
 
 import SettingsScreen from '../settings';
 import { queryKeys } from '../../../hooks/queryKeys';
@@ -28,6 +28,7 @@ import { suppressAppStorageWrites } from '../../../lib/storage/storageWriteSuppr
 import * as vault from '../../../lib/storage/vault';
 import { useAppVisibilityStore } from '../../../state/appVisibility';
 import {
+  CLIPBOARD_CLEARED_MESSAGE,
   CLIPBOARD_CLEAR_ERROR_MESSAGE,
   setQueryClient,
   useCredentialStore,
@@ -348,7 +349,7 @@ describe('a connected regular key', () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
 
     await waitFor(() => expect(result.getByText('Look up a request')).toBeTruthy());
-    expect(result.getByText('Lookup by gen-id; rollup needs a Management key')).toBeTruthy();
+    expect(result.getByText('Lookup by generation id; rollup needs a Management key')).toBeTruthy();
     expect(result.queryByText(/gen- id/)).toBeNull();
   });
 });
@@ -358,7 +359,11 @@ describe('appearance', () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
 
     await waitFor(() => expect(result.getByLabelText('Theme preference')).toBeTruthy());
-    expect(result.getByText(/Applies immediately/)).toBeTruthy();
+    const caption = result.getByText(/Applies immediately/);
+    expect(caption).toBeTruthy();
+    // #0: the caption reserves the tallest branch's three lines (caption
+    // lineHeight 18) so switching preference never resizes the card.
+    expect(flattenStyle(caption.props.style).minHeight).toBe(54);
   });
 });
 
@@ -875,13 +880,15 @@ describe('round-5 settings fixes', () => {
   it('stacks attribution labels above full-width mono values', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await waitFor(() => expect(result.getByText('Sent with API requests')).toBeTruthy());
-    // #2 reconciliation: the caption now claims headers go on account,
-    // public-catalog AND connect-check requests; only logo loads send
-    // neither. credential.test.ts pins probeKey sending the same headers.
-    const caption = result.getByText(/Sent on API requests/);
+    // #2 reconciliation: the caption now claims headers go on every client
+    // API request incl. provider lists; only logo image loads send neither.
+    // credential.test.ts pins probeKey sending the same headers.
+    const caption = result.getByText(/Sent on every client API request/);
     expect(caption).toBeTruthy();
     expect(
-      result.getByText(/public catalog and the connect check; logo loads send neither header/)
+      result.getByText(
+        /provider lists and the connect check\. Logo image loads themselves send neither header/
+      )
     ).toBeTruthy();
     for (const [header, value] of Object.entries(ATTRIBUTION_HEADERS)) {
       expect(result.getByText(header)).toBeTruthy();
@@ -1015,12 +1022,12 @@ describe('spillover: retained-profile errors, calm invalid state, visibility sav
       tier: 'regular' as const,
       present:
         /Every cached response in memory for this key: its usage and limits, any generation record you looked up by id, and any stored prompt\/completion content from those lookups\./,
-      absent: /the organization member list/,
+      absent: /the organization member list \(other people's email addresses\)/,
     },
     {
       tier: null,
       present: /Any cached responses in memory for the stored key\./,
-      absent: /the organization member list/,
+      absent: /the organization member list \(other people's email addresses\)/,
     },
   ])('branches the delete-all memory bullet on tier ($tier)', async ({ tier, present, absent }) => {
     const result = await renderScreen(<SettingsScreen />, { tier });
@@ -1084,10 +1091,13 @@ describe('pull-to-refresh wiring and Organization rows (#10)', () => {
       ['Guardrails, Limits on models, providers, regions', '/guardrails'],
     ] as const;
 
-    const managed = await renderScreen(<SettingsScreen />, { tier: 'management' });
-    await waitFor(() => expect(managed.getByText('ORGANIZATION')).toBeTruthy());
-    (routerMock.push as jest.Mock).mockClear();
+    // Fresh mount per row: the single-entry latch (#5r7) allows one push per
+    // focus, and the router mock never blurs/refocuses — pressing all four
+    // rows on one mount would (correctly) latch after the first.
     for (const [label, route] of rows) {
+      const managed = await renderScreen(<SettingsScreen />, { tier: 'management' });
+      await waitFor(() => expect(managed.getByText('ORGANIZATION')).toBeTruthy());
+      (routerMock.push as jest.Mock).mockClear();
       const row = managed.getByLabelText(label);
       expect(row.props.accessibilityState).toMatchObject({ disabled: false });
       await fireEvent.press(row);
@@ -1133,11 +1143,23 @@ describe('ephemeral-storage (web) wording', () => {
       await fireEvent.press(result.getByLabelText('The full security picture'));
       expect(result.getByText(/web build has no secure store to raise that bar/)).toBeTruthy();
       expect(result.queryByText(/malware or a jailbreak/)).toBeNull();
+      // (UNINSTALL_NOTE_SHORT is a module-level const frozen at import on
+      // the host platform, so the ephemeral branch cannot be spied into
+      // existence here the way the render-time reads below can.)
 
       await fireEvent.press(result.getByLabelText('Delete all local data'));
       expect(
         await result.findByText(/one-way SHA-256 comparator held in sessionStorage/)
       ).toBeTruthy();
+      // First FactList is ephemeral-gated too: session memory, not device storage.
+      expect(
+        result.getByText(
+          'The API key held in memory for this browsing session — the only copy this app holds.'
+        )
+      ).toBeTruthy();
+      expect(
+        result.queryByText('The API key stored on this device — the only copy this app holds.')
+      ).toBeNull();
     } finally {
       spy.mockRestore();
     }
@@ -1222,6 +1244,9 @@ describe('round-6 settings fixes', () => {
   });
 
   it('wires the clipboard retry in the disconnected error state to retryClipboardClear', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
     const original = useCredentialStore.getState().retryClipboardClear;
     const retryMock = jest.fn().mockResolvedValue(true);
     try {
@@ -1243,7 +1268,9 @@ describe('round-6 settings fixes', () => {
       const retry = await waitFor(() => result.getByLabelText('Try again'));
       await fireEvent.press(retry);
       await waitFor(() => expect(retryMock).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(announceSpy).toHaveBeenCalledWith(CLIPBOARD_CLEARED_MESSAGE));
     } finally {
+      announceSpy.mockRestore();
       useCredentialStore.setState({ retryClipboardClear: original, error: null });
     }
   });
@@ -1454,7 +1481,7 @@ describe('round-6 settings fixes', () => {
   it('#13 allows the History subtitle three lines', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     const subtitle = await waitFor(() =>
-      result.getByText('Lookup by gen-id; rollup needs a Management key')
+      result.getByText('Lookup by generation id; rollup needs a Management key')
     );
     expect(subtitle.props.numberOfLines).toBe(3);
   });
@@ -1655,14 +1682,217 @@ describe('round-6 settings fixes', () => {
     }
   });
 
+  it('#5r7 double-tapping Connect pushes /connect once (single-entry latch)', async () => {
+    (routerMock.push as jest.Mock).mockClear();
+    const result = await renderScreen(<SettingsScreen />, { tier: null });
+    const connect = await waitFor(() => result.getByLabelText('Connect a key'));
+    await fireEvent.press(connect);
+    await fireEvent.press(connect);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith('/connect');
+  });
+
+  it('#5r7 double-tapping an Organization row pushes its route once', async () => {
+    (routerMock.push as jest.Mock).mockClear();
+    const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
+    const row = await waitFor(() =>
+      result.getByLabelText('Workspaces and budgets, Scopes and spending budgets')
+    );
+    await fireEvent.press(row);
+    await fireEvent.press(row);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith('/workspaces');
+  });
+
+  it('#6r7 reports partial refresh when a matched query is paused, not refreshed', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 0 } },
+    });
+    registerHarnessQueryClient(client);
+    client.setQueryData(['account', 'paused-probe'], { probe: true });
+    const originalVerify = useCredentialStore.getState().verify;
+    function PausedProbe() {
+      useQuery({
+        queryKey: ['account', 'paused-probe'],
+        queryFn: async () => ({ probe: true }),
+        enabled: false,
+      });
+      return null;
+    }
+    const result = await renderScreen(
+      <QueryClientProvider client={client}>
+        <SettingsScreen />
+        <PausedProbe />
+      </QueryClientProvider>,
+      { tier: 'regular' }
+    );
+    const seeded = client
+      .getQueryCache()
+      .find({ queryKey: ['account', 'paused-probe'], exact: true });
+    seeded?.setState({ status: 'success', fetchStatus: 'paused' } as never);
+    // Stubbed after the render, as in #22 above.
+    useCredentialStore.setState({ verify: jest.fn().mockResolvedValue('verified') });
+    await fireEvent.press(await waitFor(() => result.getByLabelText('Refresh account data')));
+    await waitFor(() => expect(result.getByText(/some data could not be refreshed/)).toBeTruthy());
+    expect(result.queryByText(/Credential re-verified and account data refreshed/)).toBeNull();
+    useCredentialStore.setState({ verify: originalVerify });
+  });
+
+  it('#7r7 clears a stale refresh success note when verify rejects the key (invalid episode)', async () => {
+    const originalVerify = useCredentialStore.getState().verify;
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      useCredentialStore.setState({ verify: jest.fn().mockResolvedValue('verified') });
+      await fireEvent.press(await waitFor(() => result.getByLabelText('Refresh account data')));
+      await waitFor(() => expect(result.getByText(/account data refreshed/)).toBeTruthy());
+      const before = useCredentialStore.getState();
+      await act(async () => {
+        useCredentialStore.setState({
+          epoch: before.epoch + 1,
+          profile: null,
+          status: 'invalid',
+        });
+      });
+      await waitFor(() => expect(result.queryByText(/account data refreshed/)).toBeNull());
+    } finally {
+      useCredentialStore.setState({ verify: originalVerify });
+    }
+  });
+
+  it('#8r7 shows a visible failure line when an external link cannot open', async () => {
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(false as never);
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      await fireEvent.press(
+        await waitFor(() => result.getByLabelText(/Prompt logging and privacy/))
+      );
+      await waitFor(() =>
+        expect(
+          result.getByText(
+            /Couldn't open that page — go to openrouter\.ai\/settings\/privacy yourself/
+          )
+        ).toBeTruthy()
+      );
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('#9r7+#10r7 FactList rows carry Available/Not available labels; static rows are one stop', async () => {
+    const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    await fireEvent.press(await waitFor(() => result.getByLabelText('What your key can do')));
+    expect(result.getByLabelText(/Not available: There is no endpoint/)).toBeTruthy();
+    expect(result.getByLabelText(/Available: With a Management key/)).toBeTruthy();
+    expect(result.getByLabelText(/^Version /)).toBeTruthy();
+    expect(result.getByLabelText(/^Last verified, /)).toBeTruthy();
+  });
+
+  it('regular tier copy puts the member list under cannot-read; BYOK hint lists enable/disable', async () => {
+    const regular = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+    expect(
+      regular.getByText(
+        'Cannot read balance, the 30-day activity rollup, analytics, the list of keys, or the organization member list, and cannot manage BYOK provider credentials, workspace budgets or guardrails.'
+      )
+    ).toBeTruthy();
+    const management = await renderScreen(<SettingsScreen />, { tier: 'management' });
+    const byokRow = management.getByLabelText(/Bring-your-own-key/);
+    expect(byokRow.props.accessibilityHint).toBe(
+      'Opens the bring-your-own-key screen, where you can add, enable, disable and remove provider credentials'
+    );
+  });
+
+  it('disconnect resets visibility without arming hasToggled (reset origin)', async () => {
+    const original = useCredentialStore.getState().disconnect;
+    useAppVisibilityStore.setState({
+      hidden: true,
+      hydrated: true,
+      saveFailed: false,
+      hasToggled: false,
+    });
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      await act(async () => {
+        useCredentialStore.setState({
+          disconnect: jest.fn().mockResolvedValue(true),
+          error: null,
+        });
+      });
+      const trigger = await waitFor(() => result.getAllByLabelText('Disconnect')[0]);
+      await fireEvent.press(trigger!);
+      await fireEvent.press(await result.findByTestId('disconnect-confirm'));
+      await waitFor(() => expect(routerMock.replace).toHaveBeenCalledWith('/connect'));
+      expect(useAppVisibilityStore.getState().hidden).toBe(false);
+      // A reset is not a visibility choice made in context: it must not arm
+      // the attribution slot reservation the way a user toggle does.
+      expect(useAppVisibilityStore.getState().hasToggled).toBe(false);
+    } finally {
+      useCredentialStore.setState({ disconnect: original, error: null });
+    }
+  });
+
+  it('holds the attribution caption slot open from the toggle, before any save failure', async () => {
+    useAppVisibilityStore.setState({
+      hidden: true,
+      hydrated: true,
+      saveFailed: false,
+      saveFailedOrigin: null,
+      hasToggled: true,
+      readFailed: false,
+    });
+    try {
+      const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
+      await waitFor(() => expect(result.getByText('sk-or-v1-test…test')).toBeTruthy());
+      expect(
+        result.queryByText('Could not save this choice; it may revert next launch.')
+      ).toBeNull();
+      // The reserved slot (2 caption lines floor / 36dp button floor) is
+      // already rendered, so the late saveFailed flip fills it in place.
+      const hostViews: { props: Record<string, unknown> }[] = [];
+      const walk = (node: unknown): void => {
+        if (!node || typeof node !== 'object') return;
+        const current = node as {
+          type?: unknown;
+          props?: Record<string, unknown>;
+          children?: unknown[];
+        };
+        if (current.type === 'View' || current.type === View)
+          hostViews.push(current as { props: Record<string, unknown> });
+        (Array.isArray(current.children) ? current.children : []).forEach(walk);
+      };
+      walk(result.root);
+      const slot = hostViews.some(
+        (node) => (flattenStyle(node.props.style).minHeight as number) >= 36
+      );
+      expect(slot).toBe(true);
+      await act(async () => {
+        useAppVisibilityStore.setState({ saveFailed: true, saveFailedOrigin: 'user' });
+      });
+      await waitFor(() =>
+        expect(
+          result.getByText('Could not save this choice; it may revert next launch.')
+        ).toBeTruthy()
+      );
+    } finally {
+      useAppVisibilityStore.setState({
+        hidden: false,
+        hydrated: true,
+        saveFailed: false,
+        saveFailedOrigin: null,
+        hasToggled: false,
+        readFailed: false,
+      });
+    }
+  });
+
   // Keep last in this file: suppression is process-lifetime and irreversible,
   // so it must not leak into the tests above (#5 caption hedge).
   it('#5 does not claim the theme is remembered while post-wipe writes are suppressed', async () => {
     suppressAppStorageWrites();
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await waitFor(() =>
-      expect(result.getByText(/will be remembered once you reconnect or relaunch/)).toBeTruthy()
+      expect(result.getByText(/resets to System when you reconnect or relaunch/)).toBeTruthy()
     );
+    expect(result.queryByText(/will be remembered once you reconnect or relaunch/)).toBeNull();
     expect(result.queryByText(/is remembered on this device/)).toBeNull();
   });
 });

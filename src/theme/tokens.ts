@@ -118,6 +118,12 @@ export interface ThemeColors {
   danger: string;
   /** Pale/deep wash behind `danger` text — its chip and notice fill. */
   dangerSubtle: string;
+  /**
+   * Pressed/hover fill for solid danger (`filledDanger`) buttons, one step
+   * deeper than `danger` so a press differs from the resting fill; `surface`
+   * ink on it stays pinned >= 4.5:1 in both themes (`tokens.test.ts`).
+   */
+  dangerPressed: string;
   info: string;
   /** Pale/deep wash behind `info` text — its chip and notice fill. */
   infoSubtle: string;
@@ -193,7 +199,7 @@ export interface Theme {
   colors: ThemeColors;
   /** Motion durations, easings and press feedback. One system, not per-screen. */
   motion: typeof Motion;
-  /** Press scale/opacity, shared with `motion.press`. */
+  /** Press scale, shared with `motion.press`. */
   press: typeof Press;
   /** Per-theme shadow/elevation levels. Spread onto the surface they lift. */
   elevation: ThemeElevation;
@@ -247,12 +253,10 @@ export const Radius = {
 /**
  * Press feedback, shared by every pressable control. One scale, not a
  * per-component opinion: 0.97 is noticeable without the layout feeling
- * rubbery on a low-end screen, and 0.72 is the settled pressed opacity the
- * button already used. Callers gate the scale on `useReduceMotion`.
+ * rubbery on a low-end screen. Callers gate the scale on `useReduceMotion`.
  */
 export const Press = {
   scale: 0.97,
-  opacity: 0.72,
 } as const;
 
 /**
@@ -473,6 +477,7 @@ const darkColors: ThemeColors = {
   warningSubtle: '#2B2108',
   danger: '#FF6B6B',
   dangerSubtle: '#33131A',
+  dangerPressed: '#E05252',
   info: '#56B4E9',
   infoSubtle: '#0C2436',
 
@@ -542,6 +547,7 @@ const lightColors: ThemeColors = {
   warningSubtle: '#FBF0D9',
   danger: '#C42B2B',
   dangerSubtle: '#FDECEC',
+  dangerPressed: '#A61E1E',
   info: '#0B6E99',
   infoSubtle: '#E8F2F8',
 

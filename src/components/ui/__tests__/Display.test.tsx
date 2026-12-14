@@ -119,6 +119,48 @@ function countReanimatedHooks() {
   };
 }
 
+/**
+ * The extra transform entry `installMeterFillMocks` appends to every
+ * `useAnimatedStyle` result so the animated/plain fill distinction survives
+ * RN `View`'s own style flattening (which drops unknown keys — and even a
+ * stamped `opacity` — before the host node; a bespoke marker key worked in
+ * the RankedBars suite only because its passthrough composite node keeps
+ * the raw style array). The mock's `Animated.View` is RN's own `View`, so
+ * this stamp is the only observable distinction between the two fills.
+ */
+const ANIMATED_FILL_MARKER = { perspective: 9999 };
+
+/**
+ * Wraps the Reanimated mock so the animated/plain fill distinction is
+ * observable and `withTiming` completion is controllable (`RankedBars`
+ * settled-fill precedent): `finish` fires the completion callback with
+ * `true`, `cancel` with `false`, `never` leaves the animation in flight.
+ * Restored by assignment, never `mockRestore` (see `countReanimatedHooks`).
+ */
+function installMeterFillMocks(mode: 'finish' | 'cancel' | 'never') {
+  const reanimated = jest.requireMock('react-native-reanimated') as {
+    withTiming: (...args: unknown[]) => unknown;
+    useAnimatedStyle: (factory: () => Record<string, unknown>) => Record<string, unknown>;
+  };
+  const originalWithTiming = reanimated.withTiming;
+  const originalUseAnimatedStyle = reanimated.useAnimatedStyle;
+  reanimated.useAnimatedStyle = (factory) => {
+    const base = originalUseAnimatedStyle(factory) as { transform?: unknown[] };
+    return { ...base, transform: [...(base.transform ?? []), ANIMATED_FILL_MARKER] };
+  };
+  reanimated.withTiming = (...args: unknown[]) => {
+    if (mode !== 'never') {
+      const callback = args[2] as ((finished?: boolean) => void) | undefined;
+      callback?.(mode === 'finish');
+    }
+    return args[0];
+  };
+  return () => {
+    reanimated.withTiming = originalWithTiming;
+    reanimated.useAnimatedStyle = originalUseAnimatedStyle;
+  };
+}
+
 describe('ProgressMeter', () => {
   it('renders no track and a dash when null is unmeasured (never "No limit")', async () => {
     await renderInTheme(<ProgressMeter value={null} caption="Spend cap" />);
@@ -255,6 +297,78 @@ describe('ProgressMeter', () => {
       hooks.restore();
     }
   });
+
+  it('settles into a plain static fill on mount and once the timing finishes', async () => {
+    const restore = installMeterFillMocks('finish');
+    try {
+      // Rerenders keep the `renderInTheme` structure (probe included):
+      // swapping the probe for the meter at child index 0 would remount
+      // the meter and re-seed it, never exercising the timing path.
+      const meter = (fraction: number) => (
+        <ThemeProvider>
+          <ThemeProbe />
+          <ProgressMeter value={fraction} caption="Credits used" />
+        </ThemeProvider>
+      );
+      const { rerender } = await renderInTheme(
+        <ProgressMeter value={0.38} caption="Credits used" />
+      );
+      // Let ThemeProvider's async Reduce Motion read settle to false, or
+      // the refresh below takes the snap branch instead of the timing (the
+      // Reduce Motion test's loop).
+      for (let i = 0; i < 5; i++) await act(async () => {});
+      // First mount seeds at its fraction with no sweep and no animation
+      // in flight, so it is settled from the first frame: plain fill (no
+      // animated-style stamp).
+      const mountedFill = screen.getByTestId('progress-fill');
+      expect(flatStyleOf(mountedFill).transform).toEqual([{ scaleX: 0.38 }]);
+
+      // A refresh reopens the animated fill, the finished timing settles
+      // it back to a plain View at the new fraction — no `Animated.View`
+      // (native node + GPU layer) retained for the tab's life.
+      await rerender(meter(0.75));
+      await rerender(meter(0.75));
+      const settledFill = screen.getByTestId('progress-fill');
+      expect(flatStyleOf(settledFill).transform).toEqual([{ scaleX: 0.75 }]);
+      expect(screen.getByText('75%', { includeHiddenElements: true })).toBeTruthy();
+    } finally {
+      restore();
+    }
+  });
+
+  it.each(['never', 'cancel'] as const)(
+    'keeps the Animated.View fill while the timing is in flight (%s finish)',
+    async (mode) => {
+      const restore = installMeterFillMocks(mode);
+      try {
+        const meter = (fraction: number) => (
+          <ThemeProvider>
+            <ThemeProbe />
+            <ProgressMeter value={fraction} caption="Credits used" />
+          </ThemeProvider>
+        );
+        const { rerender, unmount } = await renderInTheme(
+          <ProgressMeter value={0.38} caption="Credits used" />
+        );
+        // Let Reduce Motion settle false first (see the settles test), or
+        // the refresh snaps settled instead of timing in flight.
+        for (let i = 0; i < 5; i++) await act(async () => {});
+        await rerender(meter(0.75));
+        // Second render observes the animated style snapshot at the new
+        // shared value (the real runtime updates on the UI thread).
+        await rerender(meter(0.75));
+        const fill = screen.getByTestId('progress-fill');
+        // In flight (`never`) or cancelled (`cancel` — a superseded
+        // timing must not settle the new target behind its back): the
+        // animated fill stays mounted driving toward 0.75 (its transform
+        // carries the animated stamp).
+        expect(flatStyleOf(fill).transform).toEqual([{ scaleX: 0.75 }, ANIMATED_FILL_MARKER]);
+        unmount();
+      } finally {
+        restore();
+      }
+    }
+  );
 
   it('keeps the animated fill by default (animate defaults true)', async () => {
     const hooks = countReanimatedHooks();
@@ -661,12 +775,14 @@ describe('Delta', () => {
   );
 
   it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
-    'renders a non-finite ratio %s as a tertiary dash with no spoken label',
+    'renders a non-finite ratio %s as a tertiary dash named as an unavailable comparison',
     async (ratio) => {
       await renderInTheme(<Delta ratio={ratio} />);
       const dash = screen.getByText('—');
       expect(flatStyleOf(dash).color).toBe(capturedTheme?.colors.textTertiary);
-      expect(dash.props.accessibilityLabel).toBeUndefined();
+      // The branch with no comparison to state is the one that must say so
+      // in words: a bare dash announces nothing (or "dash") to AT.
+      expect(dash.props.accessibilityLabel).toBe('Comparison unavailable');
     }
   );
 });
@@ -745,8 +861,35 @@ describe('Chip', () => {
       };
       const spec = current.props?.name as string | { android?: string } | undefined;
       const specAndroid = typeof spec === 'object' ? spec?.android : undefined;
-      if (current.type === SymbolView || spec === 'checkmark' || specAndroid === 'check') {
+      // The selected check is the shared static-SVG `RowCheck` stroke now
+      // (an `RNSVGPath` carrying the check `d`), not a per-instance
+      // `SymbolView` font load — accept either host shape for the path.
+      const pathD =
+        (current.props?.d as string | undefined) ??
+        ((current as { d?: string }).d as string | undefined);
+      if (
+        current.type === SymbolView ||
+        spec === 'checkmark' ||
+        specAndroid === 'check' ||
+        pathD === 'M4.5 12.5l5 5L19.5 6.5'
+      ) {
         found = true;
+      }
+      (Array.isArray(current.children) ? current.children : []).forEach(walk);
+    };
+    walk(root);
+    return found;
+  }
+
+  /** Whether the rendered instance tree carries any `SymbolView` at all. */
+  function treeHasSymbolView(root: unknown): boolean {
+    let found = false;
+    const walk = (node: unknown): void => {
+      if (found || !node || typeof node !== 'object') return;
+      const current = node as { type?: unknown; children?: unknown[] };
+      if (current.type === SymbolView) {
+        found = true;
+        return;
       }
       (Array.isArray(current.children) ? current.children : []).forEach(walk);
     };
@@ -766,6 +909,9 @@ describe('Chip', () => {
     // `micro` variant weight (600) in both states — bolding only the
     // selected label widened the pill and pushed its neighbours.
     expect(hasCheckGlyph(root)).toBe(true);
+    // The static `RowCheck` stroke, never a `SymbolView`: a selected chip
+    // in a dense row must not pay a per-instance Android font load.
+    expect(treeHasSymbolView(root)).toBe(false);
     expect(flatStyleOf(screen.getByText('US')).fontWeight).toBe('600');
     // Selected: the real glyph occupies the slot, no placeholder remains.
     expect(screen.queryByTestId('chip-check-placeholder')).toBeNull();
@@ -809,12 +955,24 @@ describe('Chip', () => {
     expect(screen.queryByTestId('chip-check-placeholder')).toBeNull();
   });
 
-  it('supports radio semantics for a single-choice chip', async () => {
-    await renderInTheme(<Chip label="All" selected selectionRole="radio" onPress={jest.fn()} />);
-    const chip = screen.getByRole('radio', { name: 'All' });
-    expect(chip.props.accessibilityState).toEqual(expect.objectContaining({ selected: true }));
-    // RN normalizes a `checked` key in; a radio must not claim one.
-    expect(chip.props.accessibilityState.checked).toBeFalsy();
+  it('announces a toggle chip as a checked checkbox', async () => {
+    const { rerender } = await renderInTheme(<Chip label="All" selected onPress={jest.fn()} />);
+    const chip = screen.getByRole('checkbox', { name: 'All' });
+    // `checked` mirrors `selected`: TalkBack reads isChecked for the
+    // checkbox class, so `selected` alone announces no chip as checked
+    // on Android.
+    expect(chip.props.accessibilityState).toEqual(
+      expect.objectContaining({ selected: true, checked: true })
+    );
+
+    await rerender(
+      <ThemeProvider>
+        <Chip label="All" selected={false} onPress={jest.fn()} />
+      </ThemeProvider>
+    );
+    expect(screen.getByRole('checkbox', { name: 'All' }).props.accessibilityState).toEqual(
+      expect.objectContaining({ selected: false, checked: false })
+    );
   });
 
   it('disabled pressable chips announce disabled, ink disabled and do not fire', async () => {
@@ -930,30 +1088,115 @@ describe('Chip', () => {
       expect(flatStyleOf(chip).opacity).toBeUndefined();
       expect(pillStyle('X').opacity).toBeUndefined();
 
-      fireEvent(chip, 'pressIn');
+      // Drive the press through the responder system (`Button`/`Controls`
+      // precedent): the pill wash now arrives via the `Pressable`
+      // children-as-function, whose `{pressed}` argument only the internal
+      // Pressability state can flip in this env — a bare `pressIn` event
+      // no longer reaches any Chip-owned handler, because there are none.
+      const touch = {
+        identifier: 1,
+        timestamp: 1,
+        locationX: 10,
+        locationY: 10,
+        pageX: 10,
+        pageY: 10,
+        target: 1,
+      };
+      const touchEvent = {
+        persist: () => {},
+        stopPropagation: () => {},
+        preventDefault: () => {},
+        nativeEvent: {
+          timestamp: 1,
+          locationX: 10,
+          locationY: 10,
+          pageX: 10,
+          pageY: 10,
+          target: 1,
+          touches: [touch],
+          changedTouches: [touch],
+        },
+      };
+      await fireEvent(chip, 'responderGrant', touchEvent);
       await waitFor(() => expect(pressedPillBg('X')).toBe(capturedTheme?.colors[pressedKey]));
       expect(pressedPillBg('X')).not.toBe(baseBg);
       expect(flatStyleOf(screen.getByRole('button', { name: 'X' })).opacity).toBeUndefined();
       expect(pillStyle('X').opacity).toBeUndefined();
 
-      fireEvent(chip, 'pressOut');
-      await waitFor(() => expect(pressedPillBg('X')).toBe(baseBg));
+      // Release back to the resting fill is the same children-function
+      // branch with `pressed: false` pinned directly: a live responder
+      // release after the pressed re-render no longer reaches Pressability
+      // in this env (the `Button` suite's documented limitation), and the
+      // grant above already pinned the pressed branch end-to-end. Drive
+      // the `Pressable` children function from its fiber (the hover test
+      // below uses the same extraction).
+      type Fiber = {
+        type?: unknown;
+        memoizedProps?: Record<string, unknown>;
+        return?: Fiber | null;
+      };
+      let fiber = (
+        screen.getByRole('button', { name: 'X' }) as unknown as { unstable_fiber?: Fiber }
+      ).unstable_fiber;
+      let childrenFn:
+        ((state: { pressed: boolean; hovered?: boolean }) => React.ReactElement) | null = null;
+      while (fiber) {
+        if (
+          typeof fiber.type === 'function' &&
+          (fiber.type as { name?: string }).name === 'Pressable' &&
+          typeof fiber.memoizedProps?.children === 'function'
+        ) {
+          childrenFn = fiber.memoizedProps.children as unknown as NonNullable<typeof childrenFn>;
+          break;
+        }
+        fiber = fiber.return ?? undefined;
+      }
+      expect(childrenFn).not.toBeNull();
+      const bgFor = (state: { pressed: boolean; hovered?: boolean }) =>
+        flatStyleOf(childrenFn!(state) as unknown as { props: { style?: unknown } })
+          .backgroundColor;
+      expect(bgFor({ pressed: true })).toBe(capturedTheme?.colors[pressedKey]);
+      expect(bgFor({ pressed: false })).toBe(baseBg);
     }
   );
 
   it('hovering a chip on web takes the same verified pressed fill', async () => {
-    const originalOS = Platform.OS;
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    try {
-      await renderInTheme(<Chip label="US" tone="accent" selected={false} onPress={() => {}} />);
-      const chip = screen.getByRole('checkbox', { name: 'US' });
-      fireEvent(chip, 'hoverIn');
-      await waitFor(() => expect(pressedPillBg('US')).toBe(capturedTheme?.colors.selectedSubtle));
-      fireEvent(chip, 'hoverOut');
-      await waitFor(() => expect(pressedPillBg('US')).toBe(capturedTheme?.colors.accentSubtle));
-    } finally {
-      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    await renderInTheme(<Chip label="US" tone="accent" selected={false} onPress={() => {}} />);
+    // Web hover is unreachable through Pressability in this env (the host
+    // tree only ever carries the resolved style), so drive the contract
+    // directly: the `Pressable` children function maps `{hovered: true}` —
+    // what RNW supplies on web hover — to the same pressed fill the press
+    // path takes, and `{hovered: false}` back to the resting tone fill.
+    type Fiber = {
+      type?: unknown;
+      memoizedProps?: Record<string, unknown>;
+      return?: Fiber | null;
+    };
+    let fiber = (
+      screen.getByRole('checkbox', { name: 'US' }) as unknown as { unstable_fiber?: Fiber }
+    ).unstable_fiber;
+    let childrenFn:
+      ((state: { pressed: boolean; hovered?: boolean }) => React.ReactElement) | null = null;
+    while (fiber) {
+      if (
+        typeof fiber.type === 'function' &&
+        (fiber.type as { name?: string }).name === 'Pressable' &&
+        typeof fiber.memoizedProps?.children === 'function'
+      ) {
+        childrenFn = fiber.memoizedProps.children as unknown as NonNullable<typeof childrenFn>;
+        break;
+      }
+      fiber = fiber.return ?? undefined;
     }
+    expect(childrenFn).not.toBeNull();
+    const pillBgFor = (state: { pressed: boolean; hovered?: boolean }) => {
+      const pill = childrenFn!(state) as unknown as { props: { style?: unknown } };
+      return flatStyleOf(pill).backgroundColor;
+    };
+    expect(pillBgFor({ pressed: false, hovered: true })).toBe(capturedTheme?.colors.selectedSubtle);
+    expect(pillBgFor({ pressed: true, hovered: false })).toBe(capturedTheme?.colors.selectedSubtle);
+    expect(pillBgFor({ pressed: false, hovered: false })).toBe(capturedTheme?.colors.accentSubtle);
+    expect(pressedPillBg('US')).toBe(capturedTheme?.colors.accentSubtle);
   });
 
   it('gives a pressable chip a real 44pt box on web (RNW ignores hitSlop)', async () => {
@@ -1045,6 +1288,19 @@ describe('SectionHeader', () => {
       (titleRef.current as unknown as { props: { accessibilityLabel?: string } }).props
         .accessibilityLabel
     ).toBe('Spend by model, 30D');
+  });
+
+  it('announces spokenScope words while the visible token stays short', async () => {
+    await renderInTheme(
+      <SectionHeader title="Spend by model" scope="30D" spokenScope="Last 30 days" />
+    );
+    // Heading navigation hears words, not the "thirty dee" code; the
+    // sighted token is unchanged (and still hidden as its own stop).
+    expect(screen.getByRole('header').props.accessibilityLabel).toBe(
+      'Spend by model, Last 30 days'
+    );
+    expect(screen.getByText('30D', { includeHiddenElements: true })).toBeTruthy();
+    expect(screen.queryByLabelText('Spend by model, 30D')).toBeNull();
   });
 
   it('renders without a titleRef (the ref is purely additive)', async () => {
@@ -1324,18 +1580,54 @@ describe('MoneyDisplay exact copy', () => {
       await waitFor(() => expect(setString).toHaveBeenCalledTimes(1));
       expect(setString).toHaveBeenCalledWith('$12.40');
 
-      // Formats differ: activation toggles, and never copies.
-      await rerender(
-        <ThemeProvider>
-          <MoneyDisplay amount={1234.5} />
-        </ThemeProvider>
-      );
-      const togglingFigure = screen.getByLabelText('$1.23K');
-      expect((togglingFigure.props as Record<string, unknown>).onKeyDown).toBeUndefined();
-      setString.mockClear();
-      await fireEvent.press(togglingFigure);
-      expect(screen.getByLabelText('$1,234.50')).toBeTruthy();
-      expect(setString).not.toHaveBeenCalled();
+      // Formats differ: activation toggles, and never copies. RNW drops
+      // the hint, so the label itself carries the toggle's purpose (the
+      // figure stays its prefix), and the toggle announces the figure it
+      // lands on instead of swapping silently. On web `announce()` writes
+      // to its singleton DOM live region (the RNW stub never speaks), so
+      // observe that node with the fake-document pattern `States` pins.
+      const announceNode = {
+        textContent: '',
+        style: { cssText: '' },
+        setAttribute: jest.fn(),
+      };
+      const originalDocument = globalThis.document;
+      Object.defineProperty(globalThis, 'document', {
+        value: {
+          createElement: () => announceNode,
+          body: {
+            appendChild: jest.fn(),
+            contains: (candidate: unknown) => candidate === announceNode,
+          },
+          documentElement: { appendChild: jest.fn() },
+        },
+        configurable: true,
+      });
+      try {
+        await rerender(
+          <ThemeProvider>
+            <MoneyDisplay amount={1234.5} />
+          </ThemeProvider>
+        );
+        const togglingFigure = screen.getByLabelText('$1.23K, show exact amount');
+        expect((togglingFigure.props as Record<string, unknown>).onKeyDown).toBeUndefined();
+        expect(togglingFigure.props.accessibilityHint).toBeUndefined();
+        setString.mockClear();
+        await fireEvent.press(togglingFigure);
+        expect(announceNode.textContent).toContain('$1,234.50');
+        expect(screen.getByLabelText('$1,234.50, show compact amount')).toBeTruthy();
+        expect(setString).not.toHaveBeenCalled();
+
+        // Toggling back announces the compact figure, symmetrically.
+        await fireEvent.press(screen.getByLabelText('$1,234.50, show compact amount'));
+        expect(announceNode.textContent).toContain('$1.23K');
+        expect(screen.getByLabelText('$1.23K, show exact amount')).toBeTruthy();
+      } finally {
+        Object.defineProperty(globalThis, 'document', {
+          value: originalDocument,
+          configurable: true,
+        });
+      }
     } finally {
       setString.mockRestore();
       resetClipboardSecretRegistry();

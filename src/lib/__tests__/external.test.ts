@@ -10,9 +10,15 @@
  * when a handler actually opened the URL.
  */
 
+import { act, renderHook } from '@testing-library/react-native';
 import { Linking } from 'react-native';
 
-import { openExternal, openExternalOrSay } from '../external';
+import {
+  openExternal,
+  openExternalOrSay,
+  useOpenExternal,
+  useSingleFlightExternalOpen,
+} from '../external';
 
 const URL = 'https://openrouter.ai/keys';
 
@@ -106,5 +112,172 @@ describe('openExternalOrSay', () => {
     expect(say).toHaveBeenCalledWith(
       "Couldn't open that page — go to openrouter.ai/keys yourself."
     );
+  });
+});
+
+/** A manually settled `Linking.openURL` promise, for mid-flight assertions. */
+function deferredOpen(): {
+  promise: Promise<boolean>;
+  resolve: (opened: boolean) => void;
+} {
+  let resolve: (opened: boolean) => void = () => undefined;
+  const promise = new Promise<boolean>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+describe('useOpenExternal', () => {
+  it('carries the tapped noteKey in failedDest on failure and clears it on success', async () => {
+    jest
+      .spyOn(Linking, 'openURL')
+      .mockRejectedValueOnce(new Error('no handler'))
+      .mockResolvedValueOnce(true);
+    const say = jest.fn();
+    const { result } = await renderHook(() => useOpenExternal({ say }));
+
+    await act(async () => {
+      await result.current.open(URL, 'openrouter.ai/settings/keys', 'regular-row');
+    });
+    // The destination is spoken; the noteKey (here a row identity, not the
+    // destination) is what a visible note keys itself to.
+    expect(say).toHaveBeenCalledWith(
+      "Couldn't open that page — go to openrouter.ai/settings/keys yourself."
+    );
+    expect(result.current.failedDest).toBe('regular-row');
+
+    await act(async () => {
+      await result.current.open(URL, 'openrouter.ai/settings/keys', 'regular-row');
+    });
+    expect(result.current.failedDest).toBeNull();
+  });
+
+  it('routes the failure through onFailure instead of say when one is given', async () => {
+    jest.spyOn(Linking, 'openURL').mockRejectedValue(new Error('no handler'));
+    const say = jest.fn();
+    const onFailure = jest.fn();
+    const { result } = await renderHook(() => useOpenExternal({ say, onFailure }));
+
+    await act(async () => {
+      await result.current.open(URL, 'openrouter.ai/settings/management-keys');
+    });
+
+    expect(onFailure).toHaveBeenCalledWith('openrouter.ai/settings/management-keys');
+    expect(say).not.toHaveBeenCalled();
+    expect(result.current.failedDest).toBe('openrouter.ai/settings/management-keys');
+  });
+
+  it('drops a slow stale failure whole: no note resurrects and nothing announces', async () => {
+    const slow = deferredOpen();
+    jest
+      .spyOn(Linking, 'openURL')
+      .mockImplementationOnce(() => slow.promise)
+      .mockResolvedValueOnce(true);
+    const say = jest.fn();
+    const { result } = await renderHook(() => useOpenExternal({ say }));
+
+    // First press in flight (slow), second press lands and succeeds.
+    let firstPress: Promise<boolean> = Promise.resolve(false);
+    await act(async () => {
+      firstPress = result.current.open(URL, 'openrouter.ai/settings/keys');
+    });
+    await act(async () => {
+      await result.current.open(URL, 'openrouter.ai/settings/keys');
+    });
+    expect(result.current.failedDest).toBeNull();
+
+    // The slow failure settles last: the token has moved on, so it must not
+    // resurrect its note or speak its destination over the success.
+    await act(async () => {
+      slow.resolve(false);
+      await firstPress;
+    });
+    expect(result.current.failedDest).toBeNull();
+    expect(say).not.toHaveBeenCalled();
+  });
+
+  it('clears failedDest at press entry when clearOnStart is set', async () => {
+    const slow = deferredOpen();
+    jest
+      .spyOn(Linking, 'openURL')
+      .mockRejectedValueOnce(new Error('no handler'))
+      .mockImplementationOnce(() => slow.promise);
+    const { result } = await renderHook(() => useOpenExternal({ clearOnStart: true }));
+
+    await act(async () => {
+      await result.current.open(URL, 'openrouter.ai/settings/keys');
+    });
+    expect(result.current.failedDest).toBe('openrouter.ai/settings/keys');
+
+    let retry: Promise<boolean> = Promise.resolve(false);
+    await act(async () => {
+      retry = result.current.open(URL, 'openrouter.ai/settings/keys');
+    });
+    // The stale note is gone before the retry even settles.
+    expect(result.current.failedDest).toBeNull();
+
+    await act(async () => {
+      slow.resolve(true);
+      await retry;
+    });
+    expect(result.current.failedDest).toBeNull();
+  });
+
+  it('drops a settlement landing after unmount', async () => {
+    const slow = deferredOpen();
+    jest.spyOn(Linking, 'openURL').mockImplementation(() => slow.promise);
+    const say = jest.fn();
+    const { result, unmount } = await renderHook(() => useOpenExternal({ say }));
+
+    let press: Promise<boolean> = Promise.resolve(false);
+    await act(async () => {
+      press = result.current.open(URL, 'openrouter.ai/settings/keys');
+    });
+    unmount();
+    // Settled outside `act`: the token drop means no state update (and no
+    // announcement) is scheduled, so there is nothing to wrap — and an
+    // `act` around a dead tree only poisons the next test's renderHook.
+    slow.resolve(false);
+    await press;
+    expect(say).not.toHaveBeenCalled();
+  });
+});
+
+describe('useSingleFlightExternalOpen', () => {
+  it('fires one open for presses while a flight is pending, shows pending, then re-arms', async () => {
+    const slow = deferredOpen();
+    const openURL = jest
+      .spyOn(Linking, 'openURL')
+      .mockImplementationOnce(() => slow.promise)
+      .mockResolvedValueOnce(true);
+    // Re-spying the same method carries earlier tests' call history.
+    openURL.mockClear();
+    const { result } = await renderHook(() => useSingleFlightExternalOpen({ trackPending: true }));
+
+    let firstPress: Promise<boolean> = Promise.resolve(false);
+    await act(async () => {
+      firstPress = result.current.open(URL, 'openrouter.ai/settings/keys');
+    });
+    expect(result.current.pending).toBe(true);
+
+    // Dropped while pending: no second `openURL`, resolves false.
+    let dropped: boolean | undefined;
+    await act(async () => {
+      dropped = await result.current.open(URL, 'openrouter.ai/settings/keys');
+    });
+    expect(dropped).toBe(false);
+    expect(openURL).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      slow.resolve(true);
+      await firstPress;
+    });
+    expect(result.current.pending).toBe(false);
+
+    // Re-armed: a fresh press opens again.
+    await act(async () => {
+      await result.current.open(URL, 'openrouter.ai/settings/keys');
+    });
+    expect(openURL).toHaveBeenCalledTimes(2);
   });
 });

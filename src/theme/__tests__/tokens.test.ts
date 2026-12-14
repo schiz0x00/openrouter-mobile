@@ -115,7 +115,7 @@ describe('motion, press and elevation tokens', () => {
     expect(Motion.duration).toEqual({ fast: 120, base: 200 });
     expect(Motion.easing).not.toHaveProperty('standard');
     expect(Object.keys(Motion.easing).sort()).toEqual(['easeInOut', 'easeOut']);
-    expect(Press).toEqual({ scale: 0.97, opacity: 0.72 });
+    expect(Press).toEqual({ scale: 0.97 });
     expect(Motion.press).toBe(Press);
     for (const theme of [darkTheme, lightTheme]) {
       expect(theme.motion).toBe(Motion);
@@ -211,6 +211,18 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
     expect(
       contrast(theme.colors.textSecondary, theme.colors.surfacePressedSunken)
     ).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('keeps the danger pressed fill a step beyond danger, with surface ink at 4.5:1', () => {
+    // `filledDanger` rests on `danger` with `surface` ink and steps to
+    // `dangerPressed` on press/hover — pinned literally so a palette tweak
+    // argues with the measured ratios below rather than drifting silently.
+    // The surface ink must clear 4.5:1 on the pressed fill, and the pressed
+    // step must stay visibly beyond the resting fill so it can never merge
+    // back into it.
+    expect(theme.colors.dangerPressed).toBe(theme.name === 'light' ? '#A61E1E' : '#E05252');
+    expect(contrast(theme.colors.surface, theme.colors.dangerPressed)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(theme.colors.dangerPressed, theme.colors.danger)).toBeGreaterThan(1.2);
   });
 
   it('names the tab colours for the tab bar', () => {

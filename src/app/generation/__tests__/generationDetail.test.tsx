@@ -271,7 +271,7 @@ describe('the header verdict', () => {
 });
 
 describe('section order', () => {
-  it('renders the error section before stored content, both under the header', async () => {
+  it('renders the error section before the waterfall, with no empty stored-content heading', async () => {
     const result = await renderGeneration(FAILED);
     await waitFor(() => expect(result.getByText('Provider exploded')).toBeTruthy());
 
@@ -294,8 +294,10 @@ describe('section order', () => {
     const contentAt = texts.indexOf('Stored content');
     const waterfallAt = texts.indexOf('Provider waterfall');
     expect(errorAt).toBeGreaterThan(-1);
-    expect(errorAt).toBeLessThan(contentAt);
-    expect(contentAt).toBeLessThan(waterfallAt);
+    // Error-only payload: no bare "Stored content" heading over nothing —
+    // the error section above owns the failure (#11).
+    expect(contentAt).toBe(-1);
+    expect(errorAt).toBeLessThan(waterfallAt);
   });
 });
 
@@ -554,7 +556,7 @@ describe('header model line and clipboard registration (items 9/43)', () => {
     resetClipboardSecretRegistry();
 
     // The debug-summary copy registers through its own handler (a separate
-    // `rememberCopiedSecret` call site): deleting that registration must
+    // `rememberCopiedText` call site): deleting that registration must
     // fail here, because the screen promises "debug summary copied —
     // clipboard clears automatically…" for this copy too. The clipboard
     // double must answer with the exact summary that was copied, which is
@@ -776,9 +778,18 @@ describe('content errors and retained refreshes', () => {
       scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
     ).refreshControl;
     refreshControl?.props.onRefresh?.();
-    await waitFor(() => expect(result.getByLabelText(/Couldn't refresh/)).toBeTruthy(), {
+    // The PartialNotice owns the failure (exact label — the retry's derived
+    // name appends "— Retry"), and the header footnote no longer repeats it.
+    await waitFor(() => expect(result.getByLabelText("Couldn't refresh")).toBeTruthy(), {
       timeout: 3000,
     });
+    expect(result.getByLabelText("Couldn't refresh — Retry")).toBeTruthy();
+    expect(result.queryByText(/Couldn't refresh · showing data from/)).toBeNull();
+    // The notice's retry re-runs the read.
+    const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
+    const callsBefore = fetchGeneration.mock.calls.length;
+    await fireEvent.press(result.getByLabelText("Couldn't refresh — Retry"));
+    await waitFor(() => expect(fetchGeneration.mock.calls.length).toBeGreaterThan(callsBefore));
   });
 });
 
@@ -820,7 +831,7 @@ describe('entry gates', () => {
 });
 
 describe('stored-content bounds', () => {
-  it('caps messages at 40 with an honest count', async () => {
+  it('mounts an 8-message first page with an honest count', async () => {
     const messages = Array.from({ length: 41 }, (_, i) => ({
       role: 'user',
       content: `message-body-${i}`,
@@ -831,10 +842,10 @@ describe('stored-content bounds', () => {
       error: null,
     });
     await waitFor(() =>
-      expect(result.getByText(/Showing the first 40 of 41 messages/)).toBeTruthy()
+      expect(result.getByText(/Showing the first 8 of 41 messages/)).toBeTruthy()
     );
-    expect(result.getByText('message-body-39')).toBeTruthy();
-    expect(result.queryByText('message-body-40')).toBeNull();
+    expect(result.getByText('message-body-7')).toBeTruthy();
+    expect(result.queryByText('message-body-8')).toBeNull();
   });
 
   it('names exact totals at the 1600 prompt and 1200 reasoning caps', async () => {
@@ -1082,7 +1093,7 @@ describe('copy confirmations and screen capture', () => {
     // The shared guard actually engaged — the absence assertion alone passed
     // identically when protection never ran (#21).
     await waitFor(() => expect(mockedScreenCapture.preventScreenCaptureAsync).toHaveBeenCalled());
-    expect(result.queryByText(/Screen-capture protection could not be blocked/)).toBeNull();
+    expect(result.queryByText(/Screen capture could not be blocked/)).toBeNull();
   });
 
   it('warns and announces when capture protection cannot engage (#18/#21)', async () => {
@@ -1093,10 +1104,10 @@ describe('copy confirmations and screen capture', () => {
     try {
       const result = await renderGeneration(STORED);
       await waitFor(() =>
-        expect(result.getByText(/Screen-capture protection could not be blocked/)).toBeTruthy()
+        expect(result.getByText(/Screen capture could not be blocked/)).toBeTruthy()
       );
       expect(spy).toHaveBeenCalledWith(
-        'Screen-capture protection could not be blocked on this device — stored content below can be captured.'
+        'Screen capture could not be blocked on this device — stored content below can be captured.'
       );
     } finally {
       spy.mockRestore();
@@ -1119,12 +1130,12 @@ describe('copy confirmations and screen capture', () => {
     try {
       const result = await renderGeneration(STORED);
       await waitFor(() =>
-        expect(result.getByText(/Screen-capture protection could not be blocked/)).toBeTruthy()
+        expect(result.getByText(/Screen capture could not be blocked/)).toBeTruthy()
       );
       expect(spy).toHaveBeenCalledWith(
-        'Screen-capture protection could not be blocked on this device — stored content below can be captured.'
+        'Screen capture could not be blocked on this device — stored content below can be captured.'
       );
-      expect(result.getByText('Say hello')).toBeTruthy();
+      await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
     } finally {
       spy.mockRestore();
       mockedScreenCapture.enableAppSwitcherProtectionAsync.mockImplementation(
@@ -1184,8 +1195,8 @@ describe('heavy payload deferral', () => {
       output: { completion: 'ok', reasoning: null },
       error: null,
     });
-    await waitFor(() => expect(result.getByText('message-body-39')).toBeTruthy());
-    expect(result.queryByText('message-body-40')).toBeNull();
+    await waitFor(() => expect(result.getByText('message-body-7')).toBeTruthy());
+    expect(result.queryByText('message-body-8')).toBeNull();
 
     await fireEvent.press(result.getByTestId('show-more-messages'));
 
@@ -1517,10 +1528,16 @@ describe('count grammar (#10)', () => {
     const result = await renderWith(gen, STORED);
     await waitFor(() => expect(result.getByLabelText('Prompt: 1 token')).toBeTruthy());
     expect(result.queryByLabelText('Prompt: 1 tokens')).toBeNull();
+    // The visible unit pluralises too, not only the spoken label: the
+    // prompt tile's detail is the singular 'token' (completion keeps
+    // 'tokens', so an exact singular match can only be the prompt tile).
+    expect(result.getAllByText('token')).toHaveLength(1);
+    expect(result.getAllByText('tokens').length).toBeGreaterThan(0);
   });
 
   it('singularises the show-more hint and leaves an all-shown status (#10/#16)', async () => {
-    const messages = Array.from({ length: 41 }, (_, i) => ({
+    // 8 first page + one 40-page leaves exactly 1 for the final press.
+    const messages = Array.from({ length: 49 }, (_, i) => ({
       role: 'user',
       content: `message-body-${i}`,
     }));
@@ -1529,12 +1546,14 @@ describe('count grammar (#10)', () => {
       output: { completion: 'ok', reasoning: null },
       error: null,
     });
-    await waitFor(() => expect(result.getByText('message-body-39')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('message-body-7')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('show-more-messages'));
+    await waitFor(() => expect(result.getByText('message-body-47')).toBeTruthy());
     const hint = result.getByTestId('show-more-messages').props.accessibilityHint as string;
     expect(hint).toBe('Shows the next 1 message');
 
     await fireEvent.press(result.getByTestId('show-more-messages'));
-    await waitFor(() => expect(result.getByText('All 41 messages shown.')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('All 49 messages shown.')).toBeTruthy());
   });
 });
 
@@ -1903,7 +1922,7 @@ describe('capture deadline (#21)', () => {
       await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy(), { timeout: 6000 });
       expect(
         announceSpy.mock.calls.some((c) =>
-          String(c[0]).includes('Screen-capture protection could not be blocked')
+          String(c[0]).includes('Screen capture could not be blocked')
         )
       ).toBe(true);
     } finally {
@@ -2005,5 +2024,419 @@ describe('skeleton heights scale with fontScale', () => {
     // The stored-text blocks stand in for ~3 body lines.
     expect(heights).toContain(themes.dark.type.body.lineHeight * 3 * scale);
     expect(heights).not.toContain(64);
+  });
+});
+
+/* ------------------------------------------- round-8 pins (fix-4 lane) -- */
+
+describe('round-8 generation detail fixes', () => {
+  it('renders the clipboard warning as a titled Note (#0)', async () => {
+    const result = await renderGeneration(STORED);
+    await waitFor(() => expect(result.getByText('Copying text from this screen')).toBeTruthy());
+    expect(result.getByText(/are not registered: they will not/)).toBeTruthy();
+  });
+
+  it('stacks identifier routing fields in mono with copyable values (#2)', async () => {
+    const workspaceId = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
+    const result = await renderWith({ ...GENERATION, workspace_id: workspaceId }, STORED);
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    const value = result.getByText(workspaceId);
+    const valueStyle = StyleSheet.flatten(value.props.style as never) as Record<string, unknown>;
+    expect(valueStyle.fontFamily).toBeTruthy();
+    expect([themes.dark.colors.text, themes.light.colors.text]).toContain(valueStyle.color);
+  });
+
+  it('caps long stacked routing values at 900 with an honest note, not 256 (#9)', async () => {
+    const agent = `UA-${'a'.repeat(998)}`;
+    const result = await renderWith({ ...GENERATION, user_agent: agent }, STORED);
+    await waitFor(() =>
+      expect(result.getByText('Showing the first 900 of 1,001 characters.')).toBeTruthy()
+    );
+  });
+
+  it('renders a 1500-char error message to the 900 cap with its total (#9)', async () => {
+    const result = await renderWith(GENERATION, {
+      ...FAILED,
+      error: { ...FAILED.error, message: 'E'.repeat(1500) },
+    });
+    await waitFor(() =>
+      expect(result.getByText(/\(clipped, 1,500 characters total\)/)).toBeTruthy()
+    );
+  });
+
+  it('folds the clipped suffix into the retry-row spoken label (#17)', async () => {
+    const result = await renderWith(GENERATION, {
+      ...FAILED,
+      error: {
+        ...FAILED.error,
+        previous_errors: [
+          { code: 429, message: 'R'.repeat(1000), provider_name: 'Anthropic', raw: null },
+        ],
+      },
+    });
+    await waitFor(() =>
+      expect(result.getByLabelText(/clipped, 1,000 characters total/)).toBeTruthy()
+    );
+  });
+
+  it('shows Not reported, never a dash-age pair, for an impossible created_at (#10)', async () => {
+    const result = await renderWith(
+      { ...GENERATION, created_at: '2026-02-31T12:00:00.000Z' },
+      STORED
+    );
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    expect(result.queryByText(/— ·/)).toBeNull();
+    expect(result.queryByText(/months ago/)).toBeNull();
+    expect(result.getAllByText('Not reported').length).toBeGreaterThan(0);
+  });
+
+  it('renders a content-less tool-call message as JSON, never "undefined" (#8)', async () => {
+    const result = await renderWith(GENERATION, {
+      input: {
+        messages: [
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'call_1',
+                type: 'function',
+                function: { name: 'get_weather', arguments: '{"city":"Oslo"}' },
+              },
+            ],
+          },
+        ],
+      },
+      output: { completion: null, reasoning: null },
+      error: null,
+    });
+    await waitFor(() => expect(result.getByText(/tool_calls/)).toBeTruthy());
+    expect(result.getByText(/get_weather/)).toBeTruthy();
+    expect(result.queryByText(/"undefined"/)).toBeNull();
+    // The message head carries a line cap so role + count cannot collide (#1).
+    expect(result.getByText('Message 1 · assistant').props.numberOfLines).toBe(2);
+  });
+
+  it('treats an all-null output object as nothing stored everywhere (#18)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const result = await renderWith(GENERATION, {
+        input: null,
+        output: { completion: null, reasoning: null },
+        error: null,
+      });
+      await waitFor(() =>
+        expect(result.getByText('No content stored for this request')).toBeTruthy()
+      );
+      expect(result.getByText('Not recorded')).toBeTruthy();
+      expect(spy).toHaveBeenCalledWith(expect.stringContaining('No content stored'));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('shows no bare Stored content heading for an error-only generation (#11)', async () => {
+    const result = await renderGeneration(FAILED);
+    await waitFor(() => expect(result.getByText('Provider exploded')).toBeTruthy());
+    expect(result.queryByText('Stored content')).toBeNull();
+    expect(result.getByText('Generation error')).toBeTruthy();
+  });
+
+  it('offers Retry beside logs on the 404 card and re-runs the read (#12)', async () => {
+    givenApiFailure('fetchGeneration', new ApiError({ kind: 'not_found', message: 'Not found.' }));
+    givenApi({ fetchGenerationContent: STORED });
+    setSearchParams({ id: GEN_ID });
+    const result = await renderScreen(<GenerationDetailScreen />);
+    await waitFor(() => expect(result.getByText('That request was not found')).toBeTruthy());
+    const fetchGeneration = mockedOpenrouter.fetchGeneration as unknown as jest.Mock;
+    fetchGeneration.mockClear();
+    await fireEvent.press(result.getByLabelText('Retry'));
+    await waitFor(() => expect(fetchGeneration.mock.calls.length).toBeGreaterThan(0));
+    expect(result.getByLabelText('Open your logs on openrouter.ai')).toBeTruthy();
+  });
+
+  it('announces a generic generation failure on mount, replacing the skeleton (#14)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApiFailure(
+        'fetchGeneration',
+        new ApiError({ kind: 'server', message: 'Boom gen mount.', status: 500 })
+      );
+      givenApi({ fetchGenerationContent: STORED });
+      setSearchParams({ id: GEN_ID });
+      const result = await renderScreen(<GenerationDetailScreen />);
+      await waitFor(() => expect(result.getByText('Boom gen mount.')).toBeTruthy());
+      expect(spy).toHaveBeenCalledWith('Boom gen mount.');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces a generic content failure when the content read settles (#14)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchGeneration: GENERATION });
+      givenApiFailure(
+        'fetchGenerationContent',
+        new ApiError({ kind: 'server', message: 'Boom content settle.', status: 500 })
+      );
+      setSearchParams({ id: GEN_ID });
+      const result = await renderScreen(<GenerationDetailScreen />);
+      await waitFor(() => expect(result.getByText('Boom content settle.')).toBeTruthy());
+      expect(spy).toHaveBeenCalledWith('Boom content settle.');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('moves focus to the first new message on every show-more press (#15)', async () => {
+    // `findNodeHandle` returns null for these composite Text refs under the
+    // test renderer, so map the ref node to its text content and assert the
+    // focus tag names the first newly revealed message's body.
+    const collectText = (node: unknown): string => {
+      if (typeof node === 'string') return node;
+      if (Array.isArray(node)) return node.map(collectText).join('');
+      if (node !== null && typeof node === 'object' && 'props' in node) {
+        return collectText((node as { props?: { children?: unknown } }).props?.children);
+      }
+      return '';
+    };
+    // Spy target is the RN module object the screen imports from.
+    const handleSpy = jest
+      .spyOn(
+        require('react-native') as { findNodeHandle: (node: unknown) => number },
+        'findNodeHandle'
+      )
+      .mockImplementation(((node: unknown) =>
+        collectText(
+          (node as { props?: { children?: unknown } })?.props?.children ?? node
+        )) as never);
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const messages = Array.from({ length: 81 }, (_, i) => ({
+        role: 'user',
+        content: `focus-body-${i}`,
+      }));
+      const result = await renderWith(GENERATION, {
+        input: { messages },
+        output: { completion: 'ok', reasoning: null },
+        error: null,
+      });
+      await waitFor(() => expect(result.getByText('focus-body-7')).toBeTruthy());
+      expect(result.queryByText('focus-body-8')).toBeNull();
+
+      focusSpy.mockClear();
+      announceSpy.mockClear();
+      await fireEvent.press(result.getByTestId('show-more-messages'));
+      await waitFor(() => expect(result.getByText('focus-body-47')).toBeTruthy());
+      expect(result.queryByText('focus-body-48')).toBeNull();
+      // Intermediate press: button stays mounted, focus still moves on —
+      // onto the first newly revealed message (index 8), not the button.
+      expect(focusSpy).toHaveBeenCalledWith(expect.stringContaining('focus-body-8'));
+      expect(announceSpy).toHaveBeenCalledWith('Showing 48 of 81 messages');
+
+      focusSpy.mockClear();
+      await fireEvent.press(result.getByTestId('show-more-messages'));
+      await waitFor(() => expect(result.getByText('All 81 messages shown.')).toBeTruthy());
+      expect(focusSpy).toHaveBeenCalledWith(expect.stringContaining('focus-body-48'));
+    } finally {
+      handleSpy.mockRestore();
+      focusSpy.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('shows a visible Copy failed state and warns when the clipboard refuses (#16)', async () => {
+    const result = await renderGeneration(STORED);
+    mockedClipboard.setStringAsync.mockRejectedValueOnce(new Error('refused'));
+    await fireEvent.press(result.getByLabelText('Copy debug summary'));
+    await waitFor(() => expect(result.getByText('Copy failed')).toBeTruthy());
+    expect(result.getByLabelText('Copy debug summary. Copy failed')).toBeTruthy();
+
+    mockedClipboard.setStringAsync.mockRejectedValueOnce(new Error('refused'));
+    await fireEvent.press(result.getByLabelText('Copy generation ID'));
+    await waitFor(() =>
+      expect(result.getByLabelText('Copy generation ID. Copy failed')).toBeTruthy()
+    );
+  });
+
+  it('stops the bounded-JSON walk past the output cap as a lower bound (#5)', async () => {
+    const result = await renderWith(GENERATION, {
+      input: { blob: 'A'.repeat(5000), other: 'B'.repeat(5000) },
+      output: { completion: 'ok', reasoning: null },
+      error: null,
+    });
+    await waitFor(() => expect(result.getByText(/bounded rendering of at least/)).toBeTruthy());
+  });
+});
+
+/* ------------------------- spillover round 8: saturation, regions, gate -- */
+
+describe('extreme magnitudes saturate instead of rendering as absent', () => {
+  it('clamps token totals, the cost spread and output speed at Number.MAX_VALUE', async () => {
+    const result = await renderWith(
+      {
+        ...GENERATION,
+        total_cost: 1e308,
+        usage: 1e308,
+        upstream_inference_cost: -1e308,
+        tokens_prompt: 1e308,
+        tokens_completion: 1e308,
+        native_tokens_prompt: 1e308,
+        native_tokens_completion: 1e308,
+        generation_time: Number.MIN_VALUE,
+      },
+      STORED
+    );
+    // 1e308 − −1e308, 1e308 + 1e308 and 1e308 / (subnormal time) all overflow
+    // to Infinity, which the exponential formatters render as '—'. Saturated,
+    // each names its true magnitude instead (both token totals included).
+    await waitFor(() =>
+      expect(result.getAllByText('1.79769e+308').length).toBeGreaterThanOrEqual(2)
+    );
+    expect(result.getByText('$1.79769e+308')).toBeTruthy();
+    expect(result.getByText('1.79769e+308 tokens/s')).toBeTruthy();
+  });
+});
+
+describe('paused-waiting live regions are pre-mounted', () => {
+  it('mounts empty polite regions for both queries and fills neither while a verdict owns the wait', async () => {
+    const result = await renderGeneration(STORED);
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    const regionText = (testID: string) => String(result.getByTestId(testID).props.children ?? '');
+    for (const testID of [
+      'generation-record-waiting-live-region',
+      'generation-content-waiting-live-region',
+    ]) {
+      const region = result.getByTestId(testID);
+      expect(region.props.accessibilityLiveRegion).toBe('polite');
+      expect(regionText(testID)).toBe('');
+    }
+
+    // Offline refresh over retained content: the PartialNotice line owns the
+    // wait, so both regions stay empty and no waiting caption stands.
+    onlineManager.setOnline(false);
+    try {
+      const scrollView = result.getByTestId('generation-detail');
+      const refreshControl = (
+        scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
+      ).refreshControl;
+      refreshControl?.props.onRefresh?.();
+      await waitFor(() =>
+        expect(
+          result.getByText('Showing last loaded content — refresh paused offline.')
+        ).toBeTruthy()
+      );
+      expect(regionText('generation-record-waiting-live-region')).toBe('');
+      expect(regionText('generation-content-waiting-live-region')).toBe('');
+      expect(
+        result.queryByText(
+          'Waiting for connection — will retry automatically when you are back online.'
+        )
+      ).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+});
+
+describe('generation copies persist no clipboard comparator', () => {
+  it('registers id and summary in memory only — nothing reaches sessionStorage', async () => {
+    const backing = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => backing.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        backing.set(key, value);
+      },
+      removeItem: (key: string) => {
+        backing.delete(key);
+      },
+    };
+    const globals = globalThis as { crypto?: unknown; sessionStorage?: unknown };
+    const savedStorage = globals.sessionStorage;
+    const savedCrypto = globals.crypto;
+    if (!(savedCrypto as { subtle?: unknown } | undefined)?.subtle) {
+      try {
+        const nodeCrypto = require('crypto') as { webcrypto?: { subtle?: unknown } };
+        if (nodeCrypto.webcrypto?.subtle) globals.crypto = { subtle: nodeCrypto.webcrypto.subtle };
+      } catch {
+        // No subtle digest available: a persisting registration could not
+        // write either, and the in-memory assertion below still stands.
+      }
+    }
+    globals.sessionStorage = fakeStorage;
+    try {
+      const result = await renderGeneration(STORED);
+      await fireEvent.press(result.getByLabelText('Copy generation ID'));
+      await waitFor(() => expect(result.getByLabelText('Copy generation ID. Copied')).toBeTruthy());
+      await fireEvent.press(result.getByLabelText('Copy debug summary'));
+      await waitFor(() =>
+        expect(result.getByLabelText('Copy debug summary. Debug summary copied')).toBeTruthy()
+      );
+      // Let any fire-and-forget digest persist land before asserting absence.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(backing.size).toBe(0);
+
+      // In-memory compare-then-clear coverage is unchanged: the wipe still
+      // clears the latest copy (the summary) while the clipboard holds it.
+      const clip = Clipboard as unknown as {
+        setStringAsync: jest.Mock;
+        getStringAsync: jest.Mock;
+      };
+      const summary = clip.setStringAsync.mock.calls.at(-1)?.[0] as string;
+      clip.getStringAsync.mockResolvedValue(summary);
+      await expect(clearCopiedSecretNow()).resolves.toBe(true);
+      resetClipboardSecretRegistry();
+    } finally {
+      globals.sessionStorage = savedStorage;
+      globals.crypto = savedCrypto;
+    }
+  });
+});
+
+describe('deferred content skeleton never co-mounts with the error skeleton', () => {
+  it('shows only the capture-settle error skeleton for an error payload carrying input', async () => {
+    let releaseCapture: (() => void) | null = null;
+    mockedScreenCapture.preventScreenCaptureAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseCapture = resolve;
+        })
+    );
+    try {
+      const result = await renderWith(GENERATION, {
+        input: { prompt: 'kept prompt' },
+        output: { completion: 'kept completion', reasoning: null },
+        error: { ...FAILED.error },
+      });
+      await waitFor(() => expect(result.getByText(GEN_ID)).toBeTruthy());
+      // Capture unsettled: the error section's settle skeleton (one
+      // 'Loading' pulse wrapping both blocks) owns the wait. The deferred
+      // payload skeleton gated on heavyReady would add a second sibling
+      // SkeletonPulse for the same wait — it must stay out while the
+      // payload carries an error. Asserted well inside the 2.5s
+      // capture-settle deadline.
+      await waitFor(() => expect(result.queryAllByLabelText('Loading')).toHaveLength(1), {
+        timeout: 1500,
+      });
+      expect(result.queryByText('kept prompt')).toBeNull();
+    } finally {
+      const release = releaseCapture as (() => void) | null;
+      release?.();
+      mockedScreenCapture.preventScreenCaptureAsync.mockImplementation(async () => undefined);
+    }
   });
 });

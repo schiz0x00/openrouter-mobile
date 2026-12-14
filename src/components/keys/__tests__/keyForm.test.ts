@@ -12,9 +12,11 @@
 
 import { NO_SPEND_CAP_LABEL } from '../../../lib/format/numbers';
 import {
+  KEY_NAME_MAX_LENGTH,
   NAME_HINT,
   NAME_PLACEHOLDER,
   UNCAPPED_TERM,
+  capKeyNameForSubmit,
   capMeterCaption,
   displayName,
   resetCaption,
@@ -88,5 +90,34 @@ describe('displayName', () => {
     const result = displayName({ name: null, label: '😀'.repeat(300) });
     expect([...result]).toHaveLength(256);
     expect(result).toBe('😀'.repeat(256));
+  });
+});
+
+describe('capKeyNameForSubmit', () => {
+  const ASTRAL = '\u{1F600}';
+
+  it('is the one 256-code-point submit cap both key screens share', () => {
+    expect(KEY_NAME_MAX_LENGTH).toBe(256);
+    // 255 ASCII + one astral char = 256 code points in 257 UTF-16 units:
+    // a unit-based slice(0, 256) would split the pair into a lone surrogate.
+    expect(capKeyNameForSubmit('a'.repeat(255) + ASTRAL)).toBe('a'.repeat(255) + ASTRAL);
+    expect(capKeyNameForSubmit('a'.repeat(256) + ASTRAL)).toBe('a'.repeat(256));
+    expect(capKeyNameForSubmit(ASTRAL.repeat(300))).toBe(ASTRAL.repeat(256));
+  });
+
+  it('drops unpaired surrogates instead of preserving them like the display cap', () => {
+    // `for…of` yields a lone surrogate as its own "code point" in
+    // D800–DFFF; a valid pair never does. Lone surrogates already in
+    // state (platform maxLength truncation) must not reach the server,
+    // where JSON escaping would store them as U+FFFD.
+    expect(capKeyNameForSubmit('ab\uD83Dcd')).toBe('abcd');
+    expect(capKeyNameForSubmit('\uDE00x')).toBe('x');
+    // A dropped surrogate does not count toward the cap.
+    expect(capKeyNameForSubmit('\uDE00' + 'a'.repeat(256))).toBe('a'.repeat(256));
+  });
+
+  it('honours an explicit max without splitting a pair', () => {
+    expect(capKeyNameForSubmit('abcdef', 3)).toBe('abc');
+    expect(capKeyNameForSubmit(ASTRAL + ASTRAL, 1)).toBe(ASTRAL);
   });
 });

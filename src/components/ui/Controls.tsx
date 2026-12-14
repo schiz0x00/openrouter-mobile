@@ -12,19 +12,9 @@
  * `RowGroup` groups use. Explicit props always win over the group density.
  */
 
-import React, {
-  forwardRef,
-  memo,
-  useCallback,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-} from 'react';
+import React, { forwardRef, memo, useCallback, useContext, useRef } from 'react';
 import {
-  Dimensions,
   I18nManager,
-  PixelRatio,
   Platform,
   Pressable,
   StyleSheet,
@@ -39,6 +29,7 @@ import { GroupedDensityContext } from './GroupedList';
 import { RowChevron, RowExternal } from './Icon';
 import { SurfaceLevelContext } from './Surface';
 import { Text, type TextTone } from './Text';
+import { useDisplayFontScale } from './useDisplayFontScale';
 
 /** The selected-segment fill: `selectedSubtle`, contrast-pinned in tokens. */
 function selectedFill(theme: Theme): string {
@@ -66,6 +57,19 @@ export interface ListRowProps {
   valueTone?: TextTone;
   /** Secondary line under `value`, e.g. a percentage share. Max 2 lines. */
   detail?: string;
+  /**
+   * Static node rendered under `detail` (or under `value` when there is no
+   * detail) inside the same right-aligned trailing-value column, e.g. a
+   * status `Chip` under a key's spend. This is the slot the keys list used
+   * to hand-build with a caller `trailing` column (value + detail + chip):
+   * driving it from `value`/`detail`/`trailingBelow` keeps the money
+   * column's right edge — and its 45% cap — on the one shared column
+   * instead of a per-screen re-stack. Content only, never interactive (the
+   * row owns the press). Its text is not folded into the composed
+   * accessibility label, so a caller whose chip carries a fact a reader
+   * must hear supplies `accessibilityLabel` whole (KeyRow already does).
+   */
+  trailingBelow?: React.ReactNode;
   leading?: React.ReactNode;
   trailing?: React.ReactNode;
   onPress?: () => void;
@@ -128,6 +132,7 @@ export const ListRow = memo(
       valueLines = 2,
       valueTone = 'secondary',
       detail,
+      trailingBelow,
       leading,
       trailing,
       onPress,
@@ -216,7 +221,7 @@ export const ListRow = memo(
           ) : null}
         </View>
 
-        {value !== undefined || detail ? (
+        {value !== undefined || detail || trailingBelow ? (
           <View style={styles.trailingValue}>
             {value !== undefined ? (
               <Text
@@ -232,6 +237,16 @@ export const ListRow = memo(
               <Text variant="caption" tone={detailTone} tabular numberOfLines={2}>
                 {detail}
               </Text>
+            ) : null}
+            {trailingBelow ? (
+              <View
+                style={{
+                  alignItems: 'flex-end',
+                  ...(value !== undefined || detail ? { marginTop: theme.spacing.xxs } : null),
+                }}
+              >
+                {trailingBelow}
+              </View>
             ) : null}
           </View>
         ) : null}
@@ -319,7 +334,12 @@ export const ListRow = memo(
           // gets the same accent outline as `Button` (outline consumes no
           // layout, unlike a border). Inset rows sit inside a padded card,
           // so their pressed fill clips to the card's rounded corners
-          // instead of spilling square.
+          // instead of spilling square. The outline itself is inset
+          // (`outlineOffset: -2`, the byok.tsx row precedent): it is drawn
+          // inside the row box, so a row spanning an overflow-hidden
+          // surface (picker wells, padded cards) keeps a whole focus ring
+          // instead of the outside half being clipped to stray bars — and
+          // the ring never spills past the card edge it sits inside.
           {
             ...(pressed || hovered ? { backgroundColor: pressedFill } : null),
             ...(inset ? { borderRadius: theme.radius.md } : null),
@@ -328,6 +348,7 @@ export const ListRow = memo(
             ? {
                 outlineColor: theme.colors.accent,
                 outlineWidth: 2,
+                outlineOffset: -2,
                 outlineStyle: 'solid' as const,
               }
             : null,
@@ -386,8 +407,11 @@ export interface SegmentedProps<T extends string> {
 /**
  * A single-choice control, used for the time range.
  *
- * Semantics are radiogroup/radio with `accessibilityState.selected` — the
- * pattern the Models sort control already proved out — never tablist/tab:
+ * Semantics are radiogroup/radio with `accessibilityState.selected` *and*
+ * `checked` (Android TalkBack reads `isChecked` for the radio class, where
+ * `selected` alone maps only to `isSelected` and no segment announces as
+ * checked; the pair is harmless on iOS/web) — the pattern the Models sort
+ * control already proved out — never tablist/tab:
  * these segments switch a value, they do not switch panels, and announcing
  * "tab" promises a panel that does not exist.
  *
@@ -411,21 +435,16 @@ export function Segmented<T extends string>({
   const segmentRefs = useRef<({ focus?: () => void } | null)[]>([]);
   // Subscribed, not read once at render: the wrap decision must follow a
   // mid-session Dynamic Type / font-size change (changed in Settings while
-  // backgrounded, then returning to this same mount — the native tab
-  // layout's pattern in `app/(tabs)/_layout.tsx`), not only the next cold
-  // render. Seeded with the render-time `PixelRatio` read so the first
-  // commit is already correct, then kept live by the `Dimensions` change
-  // event, whose payload carries the new `fontScale`. A non-finite or
-  // non-positive scale degrades to 1, as `useWindowDimensions` consumers
-  // (`States.tsx`) already guard.
-  const [fontScale, setFontScale] = useState(() => PixelRatio.getFontScale());
-  useEffect(() => {
-    const subscription = Dimensions.addEventListener('change', ({ window }) => {
-      const next = window.fontScale;
-      setFontScale(Number.isFinite(next) && next > 0 ? next : 1);
-    });
-    return () => subscription.remove();
-  }, []);
+  // backgrounded, then returning to this same mount), not only the next
+  // cold render. The shared `useDisplayFontScale` store is the one
+  // refcounted `Dimensions` subscription every primitive reads: it is
+  // seeded from `Dimensions.get('window').fontScale` so the first commit
+  // is already correct, sanitizes a non-finite/non-positive scale to 1,
+  // and bails out via `Object.is` on the unchanged-scale events (keyboard
+  // resizes, rotations, split-screen drags) that used to fan out a
+  // `setFontScale` per `Segmented` instance — three of them across the
+  // always-mounted Overview/Usage tabs alone.
+  const fontScale = useDisplayFontScale();
   const wrapLarge = fontScale >= 1.3 && options.length >= 4;
   // Per-option disabled folds into the whole-control flag for every
   // segment-level decision (ink, fill, tab stop, keyboard routing), so the
@@ -560,10 +579,15 @@ export function Segmented<T extends string>({
                   },
                 } as Record<string, unknown>)
               : null)}
-            // `selected` *and* `disabled`. The disabled flag was missing, so a
-            // greyed-out range picker announced four live options and a
-            // screen-reader user could not tell it was inert.
-            accessibilityState={{ selected, disabled: optionDisabled }}
+            // `selected`, `checked` *and* `disabled`. The disabled flag was
+            // missing, so a greyed-out range picker announced four live
+            // options and a screen-reader user could not tell it was inert.
+            // `checked` mirrors `selected` for Android: TalkBack reads
+            // `isChecked`/`isCheckable` for the radio class, while
+            // `selected` alone maps only to `isSelected`, so no segment
+            // announced as checked. Harmless on iOS/web (web already carries
+            // `aria-checked` above).
+            accessibilityState={{ selected, checked: selected, disabled: optionDisabled }}
             accessibilityLabel={option.label}
             accessibilityHint={option.disabled ? option.disabledReason : undefined}
             style={({
@@ -609,10 +633,19 @@ export function Segmented<T extends string>({
                 borderWidth: 1.5,
                 borderColor: selected ? theme.colors.accent : 'transparent',
               },
+              // The track always rests on `surfaceSunken`, so the pressed/
+              // hover wash is `surfacePressedSunken` — the further-stepped
+              // tone `ListRow` picks on a sunken surface. `surfacePressed`
+              // is ~1.04:1 (light) / ~1.19:1 (dark) against `surfaceSunken`
+              // (tokens.ts), so pressing an unselected segment showed no
+              // fill change at all in light theme, and pressing the
+              // selected segment flashed a neutral fill that read as
+              // unselected; the sunken step makes the press visible in
+              // both cases.
               pressed && !optionDisabled
-                ? { backgroundColor: theme.colors.surfacePressed }
+                ? { backgroundColor: theme.colors.surfacePressedSunken }
                 : hovered && !optionDisabled && !selected
-                  ? { backgroundColor: theme.colors.surfacePressed }
+                  ? { backgroundColor: theme.colors.surfacePressedSunken }
                   : null,
               // Web keyboard focus: the same accent outline `Button` shows,
               // so focus is visible on the radio the keyboard lands on.

@@ -410,6 +410,19 @@ describe('stored profile validation', () => {
       '⃐',
       '⃿',
       '﻿',
+      // The ranges a hand-mirrored copy of the schema set used to miss
+      // (U+2065 sat in the gap of a split 2060-2064/2066-2069 range):
+      '\u034F',
+      '\u115F',
+      '\u1160',
+      '\u17B4',
+      '\u17B5',
+      '\u2065',
+      '\u3164',
+      '\uFFA0',
+      '\uFFF9',
+      '\uFFFA',
+      '\uFFFB',
       '\u{E0001}',
       '\u{E0020}',
       '\u{E0041}',
@@ -425,6 +438,52 @@ describe('stored profile validation', () => {
       storage.__store.set(PROFILE_STORAGE_KEY, JSON.stringify({ label, tier: 'regular' }));
       expect(await vault.loadProfile()).toMatchObject({ label: 'ab' });
     }
+  });
+
+  it('strips the added ranges on the bounded-scan path too, in parity with the schema', async () => {
+    // Values over the cap take the per-code-point scan (predicate path), not
+    // the regex path — parity must hold there too, for label and userId.
+    const run = [
+      '034F',
+      '115F',
+      '1160',
+      '17B4',
+      '17B5',
+      '2065',
+      '3164',
+      'FFA0',
+      'FFF9',
+      'FFFA',
+      'FFFB',
+    ]
+      .map((hex) => String.fromCodePoint(parseInt(hex, 16)))
+      .join('');
+    const label = `a${run.repeat(60)}b`;
+    const schemaParsed = keyInfoSchema.safeParse({ data: { label } });
+    expect(schemaParsed.success).toBe(true);
+    if (schemaParsed.success) expect(schemaParsed.data.data.label).toBe('ab');
+
+    const { vault, storage } = freshVault();
+    storage.__store.set(PROFILE_STORAGE_KEY, JSON.stringify({ label, tier: 'regular' }));
+    expect(await vault.loadProfile()).toMatchObject({ label: 'ab' });
+
+    const byUser = freshVault();
+    byUser.storage.__store.set(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({
+        label: 'l',
+        tier: 'regular',
+        userId: `u${run.repeat(500)}ser`,
+      })
+    );
+    expect(await byUser.vault.loadProfile()).toMatchObject({ userId: 'user' });
+
+    // A label of nothing but the added invisibles is blank after stripping:
+    // the profile is dropped whole, like every other blank-after-strip label.
+    const blank = freshVault();
+    blank.storage.__store.set(PROFILE_STORAGE_KEY, JSON.stringify({ label: run, tier: 'regular' }));
+    expect(await blank.vault.loadProfile()).toBeNull();
+    expect(blank.storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
   });
 
   it('bounded-scans an oversized invisibles-laden label instead of materialising it', async () => {
@@ -773,6 +832,23 @@ describe('a transient keychain read failure is not "no credential"', () => {
   });
 });
 
+describe('a transient keychain write failure is typed at the vault boundary', () => {
+  it('a native write rejection rejects VaultWriteUnavailable with a generic message and commits no mirror', async () => {
+    const { vault, secure } = freshVault();
+    secure.setItemAsync.mockRejectedValue(new Error('keystore busy native detail'));
+    await expect(vault.saveCredential(KEY_A, PROFILE_A)).rejects.toBeInstanceOf(
+      vault.VaultWriteUnavailable
+    );
+    await expect(vault.saveCredential(KEY_A, PROFILE_A)).rejects.toThrow(
+      'Secure store unavailable'
+    );
+    await expect(vault.saveCredential(KEY_A, PROFILE_A)).rejects.not.toThrow(/native detail/);
+    // No mirror was committed for the failed writes: a read finds no
+    // credential in the (still empty) store.
+    await expect(vault.loadCredential()).resolves.toBeNull();
+  });
+});
+
 describe('concurrent launch reads share one native call', () => {
   it('primeVault + a hydrate read issue a single keychain and storage read', async () => {
     const { vault, secure, storage } = freshVault();
@@ -987,6 +1063,237 @@ describe('a hung native vault operation is deadline-bounded', () => {
   });
 });
 
+describe('a mutation queued behind a wedged native op is bounded for its caller', () => {
+  it('a clear queued behind a never-settling save resolves false at the enqueue deadline, and its slot still deletes when the write lands', async () => {
+    jest.useFakeTimers();
+    try {
+      const { vault, secure } = freshVault();
+      const write = defer<void>();
+      secure.setItemAsync.mockImplementationOnce(() =>
+        write.promise.then(() => {
+          secure.__store.set(SECRET_STORAGE_KEY, KEY_A);
+        })
+      );
+      const saving = vault.saveCredential(KEY_A, PROFILE_A);
+      const savingAssertion = expect(saving).rejects.toThrow(/timed out/i);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await savingAssertion;
+
+      // The wedged save's slot is still holding the queue (its underlying
+      // native write never settled). The clear's own slot — and the in-slot
+      // timeout races inside it — never start, so without an enqueue-time
+      // deadline this caller would hang forever.
+      const clearing = vault.clearCredential();
+      await jest.advanceTimersByTimeAsync(5_000);
+      await expect(clearing).resolves.toBe(false);
+      expect(secure.deleteItemAsync).not.toHaveBeenCalled();
+
+      jest.useRealTimers();
+      write.resolve();
+      for (let i = 0; i < 5; i++) await settle();
+      // The timed-out caller's slot still applied, strictly in order: the
+      // delete ran after the abandoned write landed, so nothing resurrects.
+      expect(secure.deleteItemAsync).toHaveBeenCalledTimes(1);
+      expect(secure.__store.has(SECRET_STORAGE_KEY)).toBe(false);
+      expect(await vault.loadCredential()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a save queued behind a never-settling save rejects at the enqueue deadline without starting its slot', async () => {
+    jest.useFakeTimers();
+    try {
+      const { vault, secure } = freshVault();
+      const write = defer<void>();
+      secure.setItemAsync.mockImplementationOnce(() =>
+        write.promise.then(() => {
+          secure.__store.set(SECRET_STORAGE_KEY, KEY_A);
+        })
+      );
+      const saving = vault.saveCredential(KEY_A, PROFILE_A);
+      const savingAssertion = expect(saving).rejects.toThrow(/timed out/i);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await savingAssertion;
+
+      const savingB = vault.saveCredential(KEY_B, PROFILE_B);
+      const savingBAssertion = expect(savingB).rejects.toThrow(/timed out/i);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await savingBAssertion;
+      // B's slot never started while A's write was wedged: exactly one
+      // native write has been issued.
+      expect(secure.setItemAsync).toHaveBeenCalledTimes(1);
+
+      jest.useRealTimers();
+      write.resolve();
+      for (let i = 0; i < 5; i++) await settle();
+      // Ordering survived the caller-visible timeouts: B's slot applied
+      // after A's abandoned write landed, and B is the final state.
+      expect(secure.setItemAsync).toHaveBeenCalledTimes(2);
+      expect(secure.__store.get(SECRET_STORAGE_KEY)).toBe(KEY_B);
+      expect(await vault.loadCredential()).toBe(KEY_B);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a persistProfile queued behind a never-settling save swallows the enqueue deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      const { vault, secure, storage } = freshVault();
+      const write = defer<void>();
+      secure.setItemAsync.mockImplementationOnce(() =>
+        write.promise.then(() => {
+          secure.__store.set(SECRET_STORAGE_KEY, KEY_A);
+        })
+      );
+      const saving = vault.saveCredential(KEY_A, PROFILE_A);
+      const savingAssertion = expect(saving).rejects.toThrow(/timed out/i);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await savingAssertion;
+
+      const persisting = vault.persistProfile(PROFILE_B);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await expect(persisting).resolves.toBeUndefined();
+
+      jest.useRealTimers();
+      write.resolve();
+      for (let i = 0; i < 5; i++) await settle();
+      expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').userId).toBe('user-b');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('profile writes are inside the queue ordering, not outside it', () => {
+  it('a save whose profile write outlives its caller deadline cannot resurrect the profile after a later clear', async () => {
+    jest.useFakeTimers();
+    try {
+      const { vault, secure, storage } = freshVault();
+      const profileWrite = defer<void>();
+      storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+        await profileWrite.promise;
+        storage.__store.set(key, value);
+      });
+      const saving = vault.saveCredential(KEY_A, PROFILE_A);
+      await jest.advanceTimersByTimeAsync(0);
+      // Secret landed; the slow profile write is in flight.
+      expect(storage.setItem).toHaveBeenCalledTimes(1);
+
+      const clearing = vault.clearCredential();
+      const savingAssertion = expect(saving).rejects.toThrow(/timed out/i);
+      await jest.advanceTimersByTimeAsync(5_000);
+      await savingAssertion;
+      await expect(clearing).resolves.toBe(false);
+      // The clear's slot has not started: the composite underlying still
+      // waits on the abandoned profile write, so its remove cannot be
+      // overtaken by that write landing afterwards.
+      expect(secure.deleteItemAsync).not.toHaveBeenCalled();
+      expect(storage.removeItem).not.toHaveBeenCalled();
+
+      jest.useRealTimers();
+      profileWrite.resolve();
+      expect(await vault.loadProfile()).toBeNull();
+      expect(secure.__store.has(SECRET_STORAGE_KEY)).toBe(false);
+      expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+      expect(await vault.loadCredential()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a clear whose profile remove outlives its deadline cannot delete a later save’s profile', async () => {
+    const { vault, secure, storage } = freshVault();
+    await vault.saveCredential(KEY_A, PROFILE_A);
+
+    jest.useFakeTimers();
+    try {
+      const removal = defer<void>();
+      storage.removeItem.mockImplementationOnce(async (key: string) => {
+        await removal.promise;
+        storage.__store.delete(key);
+      });
+      const clearing = vault.clearCredential();
+      await jest.advanceTimersByTimeAsync(4_000);
+      expect(storage.removeItem).toHaveBeenCalledTimes(1);
+
+      const saving = vault.saveCredential(KEY_B, PROFILE_B);
+      await jest.advanceTimersByTimeAsync(1_000);
+      await expect(clearing).resolves.toBe(false);
+      // B's slot has not started (only A's original save has issued a
+      // keychain write): the tail still waits on the abandoned remove.
+      expect(secure.setItemAsync).toHaveBeenCalledTimes(1);
+
+      jest.useRealTimers();
+      removal.resolve();
+      await saving;
+      expect(secure.__store.get(SECRET_STORAGE_KEY)).toBe(KEY_B);
+      expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').userId).toBe('user-b');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('removeStoredProfileBestEffort queues behind an in-flight profile write instead of racing it', async () => {
+    const { vault, storage } = freshVault();
+    const profileWrite = defer<void>();
+    storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      await profileWrite.promise;
+      storage.__store.set(key, value);
+    });
+    const saving = vault.saveCredential(KEY_A, PROFILE_A);
+    await settle();
+    expect(storage.setItem).toHaveBeenCalledTimes(1);
+
+    const removing = vault.removeStoredProfileBestEffort();
+    await settle();
+    // The bare-remove path used to issue this immediately; queued behind
+    // the save's composite underlying, it has not run yet.
+    expect(storage.removeItem).not.toHaveBeenCalled();
+
+    profileWrite.resolve();
+    await Promise.all([saving, removing]);
+    expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(false);
+    expect(await vault.loadProfile()).toBeNull();
+    // A profile sweep never touches the secret.
+    expect(await vault.loadCredential()).toBe(KEY_A);
+  });
+});
+
+describe('a pending profile-only write does not block credential reads', () => {
+  it('loadCredential serves the mirror while a persistProfile write is still in flight', async () => {
+    const { vault, storage } = freshVault();
+    await vault.saveCredential(KEY_A, PROFILE_A);
+
+    const write = defer<void>();
+    storage.setItem.mockImplementationOnce(async (key: string, value: string) => {
+      await write.promise;
+      storage.__store.set(key, value);
+    });
+    const persisting = vault.persistProfile({ ...PROFILE_A, label: 'renamed' });
+    await settle();
+    expect(storage.setItem).toHaveBeenCalledTimes(2);
+
+    // The profile write claims only the main generation, so the secret
+    // mirror is served at once instead of waiting behind AsyncStorage.
+    let settledValue: string | null | undefined;
+    let settled = false;
+    const loading = vault.loadCredential().then((v) => {
+      settled = true;
+      settledValue = v;
+    });
+    await settle();
+    expect(settled).toBe(true);
+    expect(settledValue).toBe(KEY_A);
+    await loading;
+
+    write.resolve();
+    await persisting;
+    expect(await vault.loadProfile()).toMatchObject({ label: 'renamed' });
+  });
+});
+
 describe('web cross-tab clear coordination', () => {
   interface FakeTabGlobals {
     BroadcastChannel: new (name: string) => FakeChannel;
@@ -1104,6 +1411,33 @@ describe('web cross-tab clear coordination', () => {
       await vault.saveCredential(KEY_B, PROFILE_B);
       expect(tabs.storageMap.has('or.credentialCleared.v1')).toBe(false);
       expect(await vault.loadCredential()).toBe(KEY_B);
+    } finally {
+      tabs.restore();
+    }
+  });
+
+  it('clearCredentialClearedTombstone removes the tombstone without broadcasting a connect', async () => {
+    const tabs = installFakeTabGlobals();
+    try {
+      const { vault } = freshVault('web');
+      const received: unknown[] = [];
+      const tabB = new tabs.BroadcastChannel('or.credential.v1');
+      tabB.onmessage = (event) => received.push(event.data);
+
+      await vault.saveCredential(KEY_A, PROFILE_A);
+      await vault.clearCredential();
+      expect(tabs.storageMap.has('or.credentialCleared.v1')).toBe(true);
+
+      received.length = 0;
+      vault.clearCredentialClearedTombstone();
+      expect(tabs.storageMap.has('or.credentialCleared.v1')).toBe(false);
+      // Storage-only cleanup for the Delete-all reconciliation: unlike a
+      // connect, it must not announce `connected` to sibling tabs.
+      expect(received).not.toContainEqual(expect.objectContaining({ type: 'connected' }));
+
+      // Idempotent when nothing is stored.
+      vault.clearCredentialClearedTombstone();
+      expect(tabs.storageMap.has('or.credentialCleared.v1')).toBe(false);
     } finally {
       tabs.restore();
     }

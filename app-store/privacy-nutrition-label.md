@@ -66,7 +66,14 @@ answering "No" is:
    Developer is not a party to it and has no visibility into it.
 2. **The Developer cannot access the transmitted data.** There is no backend of the
    Developer's own, no relay, and no log of request bodies or headers.
-   `src/lib/api/client.ts` is the only *authenticated account* network path in the app.
+   The authenticated account requests go through `attempt()` in
+   `src/lib/api/client.ts`, with one deliberate exception: the connect/verify
+   probe (`probeKey` in `src/state/credential.ts`) sends its own bare
+   authenticated `GET https://openrouter.ai/api/v1/key` fetch, bypassing
+   `attempt()` because a candidate key must be probed before it reaches the
+   vault — carrying the same `Authorization: Bearer` credential and the same
+   attribution/visibility headers. Those are the only two authenticated
+   account network paths in the app, and both contact only `openrouter.ai`.
    Lab-logo images load through `expo-image` from `openrouter.ai` only — hosted icons
    directly, favicons through OpenRouter's `image-proxy` (which retrieves them from
    Google's `t0.gstatic.com` faviconV2 using only the lab's public homepage URL), and
@@ -118,7 +125,7 @@ collects nothing for anyone but the user.
 
 | Claim | Evidence in the repository |
 | --- | --- |
-| No backend of any kind | The device contacts one host: `openrouter.ai` — account requests to `https://openrouter.ai/api/v1` (`src/lib/api/client.ts`), the provider-icon list and logo image-proxy under `https://openrouter.ai/api/frontend/v1`, and hosted logos under `https://openrouter.ai/images/icons/` (`src/lib/catalog/vendorLogos.ts`). The image-proxy is OpenRouter's own route; it retrieves favicons upstream from Google's `t0.gstatic.com/faviconV2` using only the lab's public homepage URL, and it likewise proxies public https lab/provider icon URLs from OpenRouter's provider list through the same proxy — only public https URLs are proxied, and literal-IP, localhost and metadata-host targets are rejected by the app before fetching (syntactic checks only, no DNS resolution); whether the proxy refuses targets resolving to private addresses is OpenRouter server behaviour not verified by the app. Logo requests carry no API key or account data. |
+| No backend of any kind | The device contacts one host: `openrouter.ai` — account requests to `https://openrouter.ai/api/v1` (`attempt()` in `src/lib/api/client.ts`, plus the connect/verify `probeKey` fetch in `src/state/credential.ts` — see point 2 above), the provider-icon list and logo image-proxy under `https://openrouter.ai/api/frontend/v1`, and hosted logos under `https://openrouter.ai/images/icons/` (`src/lib/catalog/vendorLogos.ts`). The image-proxy is OpenRouter's own route; it retrieves favicons upstream from Google's `t0.gstatic.com/faviconV2` using only the lab's public homepage URL, and it likewise proxies public https lab/provider icon URLs from OpenRouter's provider list through the same proxy — only public https URLs are proxied, and literal-IP, localhost and metadata-host targets are rejected by the app before fetching (syntactic checks only, no DNS resolution); whether the proxy refuses targets resolving to private addresses is OpenRouter server behaviour not verified by the app. Logo requests carry no API key or account data. |
 | No analytics SDK | `package.json` dependencies contain no analytics or crash package. No `@react-native-firebase`, no `sentry`, no `segment`, no `posthog`, no `mixpanel`, no `amplitude`, no `expo-analytics`. |
 | No crash reporter | No crash SDK in dependencies; no unhandled-error reporting call in `src/`. Errors are surfaced in the UI as typed `ApiError` values (`src/lib/api/errors.ts`). |
 | No advertising | No ad SDK in dependencies; no ad surfaces in the UI. |
@@ -131,17 +138,18 @@ collects nothing for anyone but the user.
 
 | Value | Storage | Source |
 | --- | --- | --- |
-| OpenRouter API key | iOS Keychain / Android Keystore, `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` | `src/lib/storage/vault.ts:684-691` |
-| Redacted key label + tier + user id | `AsyncStorage`, key `or.credentialProfile.v1` | `src/lib/storage/vault.ts:50` |
-| Theme preference | `AsyncStorage`, key `or.theme.v1` | `src/theme/ThemeProvider.tsx:22` |
+| OpenRouter API key | iOS Keychain / Android Keystore, `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` | `src/lib/storage/vault.ts:741-748` |
+| Redacted key label + tier + user id | `AsyncStorage`, key `or.credentialProfile.v1` | `src/lib/storage/vault.ts:52` |
+| Theme preference | `AsyncStorage`, key `or.theme.v1` | `src/theme/ThemeProvider.tsx:26` |
 | Marketplace-visibility preference | `AsyncStorage`, key `or.appVisibility.v1` (literal `'hidden'` when on) | `src/lib/storage/preferences.ts` |
 
 The credential profile is the row that makes the "Identifiers → User ID" answer the
 honest one: `creator_user_id` comes back on `GET /api/v1/key` and is written to
 `or.credentialProfile.v1`, where it stays — it is never sent anywhere. What is sent
 on every authenticated request is the API key itself (`Authorization: Bearer …`,
-`attempt()` in `src/lib/api/client.ts` line 611), from which OpenRouter derives the
-account server-side.
+via `attempt()` in `src/lib/api/client.ts` line 637, and via the connect/verify
+`probeKey` fetch in `src/state/credential.ts` for that one pre-vault check), from
+which OpenRouter derives the account server-side.
 
 The theme and marketplace-visibility preferences are not account data and are not
 declared — the visibility preference's only transmission is the literal `hidden` header
@@ -172,9 +180,9 @@ These are OpenRouter's public app-ranking attribution fields. They are set to co
 build time; there is no per-user value, and they are not read from device state. One
 further header is conditional, not constant: `X-OpenRouter-App-Visibility: hidden` is
 sent only when the user turns on the marketplace-visibility toggle in Settings
-(`appHiddenFromMarketplace` in `attempt()` in `src/lib/api/client.ts` line 513). Sent on API
-requests — account, public catalog and the connect check; logo loads send neither
-header.
+(`appHiddenFromMarketplace` in `attempt()` in `src/lib/api/client.ts` line 530). Sent on every
+client API request — account, public catalog, provider lists and the connect check.
+Logo image loads themselves send neither header.
 
 Logo requests are separate and carry none of the above: no `Authorization` header and no
 attribution headers, only `User-Agent: OpenRouterMobile/1.0`. A favicon lookup sends the

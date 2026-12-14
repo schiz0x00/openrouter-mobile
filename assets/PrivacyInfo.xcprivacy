@@ -29,8 +29,6 @@
       react-native (RCT-Folly, glog, boost, cxxreact, React)  (ships C617.1)
 
     NSPrivacyAccessedAPICategorySystemBootTime
-      expo-device                                  ios/DeviceModule.swift
-        -systemUptime                               (ships 35F9.1)
       react-native                                 ReactCommon/react/timing,
                                                   React/Fabric/RCTConversions.h,
                                                   React/DevSupport/RCTFrameTimingsObserver.mm

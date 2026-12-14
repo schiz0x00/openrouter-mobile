@@ -39,6 +39,7 @@ import {
   findNodeHandle,
   Platform,
   Pressable,
+  type PressableStateCallbackType,
   ScrollView,
   Text,
   View,
@@ -48,7 +49,11 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { isApiError, shouldRetryQuery } from '../lib/api/errors';
-import { acquireScreenCaptureProtection, useScreenCaptureProtection } from '../lib/screenCapture';
+import {
+  acquireScreenCaptureProtection,
+  captureProtectionGaps,
+  useScreenCaptureProtection,
+} from '../lib/screenCapture';
 import { subscribeWipeGeneration } from '../lib/storage/clearAll';
 import { clearIfExpired } from '../lib/storage/clipboardSecret';
 import {
@@ -60,7 +65,12 @@ import {
 import { suppressAppStorageWrites } from '../lib/storage/storageWriteSuppression';
 import { primeVault } from '../lib/storage/vault';
 import { useAppVisibilityStore } from '../state/appVisibility';
-import { setQueryClient, useCredentialStore, type ConnectionStatus } from '../state/credential';
+import {
+  claimCrossTabSettleAnnouncement,
+  setQueryClient,
+  useCredentialStore,
+  type ConnectionStatus,
+} from '../state/credential';
 import {
   BOOT_DEADLINE_MS,
   ThemeProvider,
@@ -68,7 +78,7 @@ import {
   themePreferenceReady,
   useTheme,
 } from '../theme/ThemeProvider';
-import { announce } from '../components/ui/States';
+import { announce, clearAnnounceRegion } from '../components/ui/States';
 import { themes } from '../theme/tokens';
 import {
   crossTabWipeIsNewerThanSession,
@@ -182,10 +192,16 @@ function probeAfterAuthFailure(): void {
  * start, before Settings' follow-up `disconnect()`) and the credential
  * store's own transitions into `disconnected` (the plain Disconnect button).
  * For a Delete-all the two fire seconds apart (the wipe awaits its sweeps
- * before Settings disconnects), so both publish — deliberately un-deduped:
- * receivers handle each timestamp once and no-op once disconnected, while a
- * dedupe window could swallow a genuine second wipe that followed a quick
- * reconnect.
+ * before Settings disconnects). The wipe-generation claim publishes the
+ * `'wipe'` receipt and sets `suppressCrossTabPublish` for this wipe's own
+ * follow-up disconnect, so that transition does not republish a second
+ * sentinel/broadcast seconds later — a republish would land after the wipe
+ * sweep (and Settings' post-disconnect sentinel clear) reported the sentinel
+ * removed, resurrecting it until that clear ran (#11). The claim is consumed
+ * by the disconnected transition it suppresses, reset on the next
+ * `connected` transition, and expired by a bounded timer if the wipe never
+ * disconnects (a failed keychain delete), so a later genuine disconnect in
+ * this tab always publishes.
  *
  * Receiving is deliberately *not* a second `clearAllLocalData`: the wiping
  * tab already swept the shared storage, and re-running the full wipe here
@@ -201,14 +217,22 @@ function probeAfterAuthFailure(): void {
  * the lib-layer wipe cannot import this app-layer helper, so its
  * generation broadcast is how the wipe path publishes — and announces
  * `'wipe'`; the store's own transition into `disconnected` announces
- * `'disconnect'`. A Delete-all therefore publishes a wipe followed seconds
- * later by a disconnect, and receipt acts on the kind: only a `'wipe'`
+ * `'disconnect'` (suppressed for a Delete-all's own follow-up disconnect —
+ * see the claim above). Receipt acts on the kind: only a `'wipe'`
  * receipt also clears this process's public query cache (suppressing its
  * persist and deleting the bucket files the wipe just removed), because a
  * plain disconnect leaves the public catalog intact in the publishing tab
  * and must do the same here.
  */
 let suppressCrossTabPublish = false;
+
+/**
+ * Stable navigation options for the Guardrails stack title, hoisted to module
+ * scope (the members screen's `MEMBERS_SCREEN_OPTIONS` pattern, #7): an inline
+ * object literal recreated the options identity on every root-layout render,
+ * so Expo Router re-dispatched `navigation.setOptions` each time.
+ */
+const GUARDRAILS_SCREEN_OPTIONS = { title: 'Guardrails' } as const;
 
 function publishCrossTabWipeOnce(kind: CrossTabWipeKind): void {
   publishCrossTabWipe(Date.now(), kind);
@@ -250,6 +274,17 @@ function handleCrossTabWipe(at: number, kind: CrossTabWipeKind = 'disconnect'): 
     // A synchronously-throwing disconnect must not strand the suppress flag
     // (every later genuine disconnect in this tab would go unpublished).
     suppressCrossTabPublish = false;
+  }
+  // Speak the settle here only when this layout receipt is the path that
+  // actually drops the session: the credential vault listener announces the
+  // kind-neutral settle through the same claim token, so whichever transport
+  // lands first speaks and the other stays silent (no double-speak).
+  if (claimCrossTabSettleAnnouncement()) {
+    announce(
+      kind === 'wipe'
+        ? 'All local data was deleted in another tab. This tab is now disconnected.'
+        : 'Disconnected in another tab. This tab is now disconnected.'
+    );
   }
   return true;
 }
@@ -386,6 +421,42 @@ export function isScreenCaptureProtectedPath(pathname: string | null): boolean {
 }
 
 /**
+ * Web document title per route. The constant 'OpenRouter Mobile' made every
+ * browser tab, history entry and screen-reader window-list entry
+ * indistinguishable across tabs and stack screens; tab labels mirror
+ * `_layout.web.tsx`, the stack titles mirror the `Stack.Screen` titles below
+ * (`byok` / `connect` name their in-body / modal headings instead), and
+ * everything else falls back to the app name. Native `Head` shims ignore
+ * children, so this costs nothing there.
+ */
+export function documentTitleForPathname(pathname: string | null): string {
+  if (pathname === null) return 'OpenRouter Mobile';
+  const tabTitle =
+    pathname === '/'
+      ? 'Overview'
+      : pathname === '/usage'
+        ? 'Usage'
+        : pathname === '/models'
+          ? 'Models'
+          : pathname === '/keys'
+            ? 'Keys'
+            : pathname === '/settings'
+              ? 'Settings'
+              : null;
+  if (tabTitle !== null) return `${tabTitle} · OpenRouter Mobile`;
+  if (pathname === '/activity') return 'Activity · OpenRouter Mobile';
+  if (pathname === '/members') return 'Members · OpenRouter Mobile';
+  if (pathname === '/workspaces') return 'Workspaces · OpenRouter Mobile';
+  if (pathname === '/guardrails') return 'Guardrails · OpenRouter Mobile';
+  if (pathname === '/byok') return 'BYOK credentials · OpenRouter Mobile';
+  if (pathname === '/connect') return 'Connect · OpenRouter Mobile';
+  if (pathname.startsWith('/model/')) return 'Model · OpenRouter Mobile';
+  if (pathname.startsWith('/key/')) return 'API key · OpenRouter Mobile';
+  if (pathname.startsWith('/generation/')) return 'Request · OpenRouter Mobile';
+  return 'OpenRouter Mobile';
+}
+
+/**
  * The guard itself lives in `lib/screenCapture.ts` — outside this layout so
  * `Sheet` and the secret screens can hold through the same counter without
  * importing the root layout and its provider tree. Re-exported here under
@@ -415,6 +486,17 @@ export { acquireScreenCaptureProtection, useScreenCaptureProtection };
  * escape. The thrown error itself is never rendered: its message can
  * carry identifiers from the datum that threw.
  */
+/**
+ * RN's `Pressable` state type declares only `pressed` upstream; the web
+ * build also supplies `hovered`/`focused` at runtime. Widened here, optional,
+ * mirroring `components/ui/Button.tsx`, so the recovery buttons get the same
+ * hover wash and web focus outline as every other button in the app.
+ */
+type ErrorBoundaryPressState = PressableStateCallbackType & {
+  hovered?: boolean;
+  focused?: boolean;
+};
+
 export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<void> | void }) {
   const colorScheme = useColorScheme();
   const theme = themes[colorScheme === 'dark' ? 'dark' : 'light'];
@@ -425,7 +507,31 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
     });
   }, []);
 
-  const runRetry = () => {
+  // One-shot latch mirroring `+not-found`'s sole-CTA guard: a fast
+  // double-tap on this crash screen fired `replace` + `retry` twice before
+  // the re-render landed, racing navigation against itself. The 1500ms
+  // failsafe re-arms rather than latching forever, so a retry that rethrows
+  // without remounting this fallback still leaves a live button.
+  const firedRef = useRef(false);
+  const firedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (firedTimerRef.current) clearTimeout(firedTimerRef.current);
+    },
+    []
+  );
+  const armLatch = (): boolean => {
+    if (firedRef.current) return false;
+    firedRef.current = true;
+    if (firedTimerRef.current) clearTimeout(firedTimerRef.current);
+    firedTimerRef.current = setTimeout(() => {
+      firedRef.current = false;
+      firedTimerRef.current = null;
+    }, 1500);
+    return true;
+  };
+
+  const retryNow = () => {
     try {
       const result = retry() as Promise<void> | undefined;
       result?.catch(() => {});
@@ -434,14 +540,19 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
       // exactly where the user already is.
     }
   };
+  const runRetry = () => {
+    if (!armLatch()) return;
+    retryNow();
+  };
   const goHome = () => {
+    if (!armLatch()) return;
     try {
       router.replace('/');
     } catch {
       // No navigation container to replace into (the tree itself is down);
       // the retry below still re-renders whatever route is current.
     }
-    runRetry();
+    retryNow();
   };
 
   // Scrollable, centred by `flexGrow` rather than laid out centred in a
@@ -499,13 +610,23 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
           accessibilityRole="button"
           accessibilityLabel="Try again"
           onPress={runRetry}
-          style={{
-            backgroundColor: theme.colors.accent,
-            borderRadius: theme.radius.pill,
-            paddingVertical: theme.spacing.md,
-            paddingHorizontal: theme.spacing.xl,
-            alignSelf: 'flex-start',
-          }}
+          style={({ pressed, hovered, focused }: ErrorBoundaryPressState) => [
+            {
+              backgroundColor: theme.colors.accent,
+              borderRadius: theme.radius.md,
+              paddingVertical: theme.spacing.md,
+              paddingHorizontal: theme.spacing.xl,
+              alignSelf: 'flex-start',
+            },
+            pressed || hovered ? { backgroundColor: theme.colors.accentPressed } : null,
+            focused
+              ? {
+                  outlineColor: theme.colors.accent,
+                  outlineWidth: 2,
+                  outlineStyle: 'solid',
+                }
+              : null,
+          ]}
         >
           <Text
             style={{
@@ -523,14 +644,24 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
           accessibilityRole="button"
           accessibilityLabel="Back to Overview"
           onPress={goHome}
-          style={{
-            borderColor: theme.colors.borderStrong,
-            borderWidth: theme.hairline,
-            borderRadius: theme.radius.pill,
-            paddingVertical: theme.spacing.md,
-            paddingHorizontal: theme.spacing.xl,
-            alignSelf: 'flex-start',
-          }}
+          style={({ pressed, hovered, focused }: ErrorBoundaryPressState) => [
+            {
+              borderColor: theme.colors.borderStrong,
+              borderWidth: theme.hairline,
+              borderRadius: theme.radius.md,
+              paddingVertical: theme.spacing.md,
+              paddingHorizontal: theme.spacing.xl,
+              alignSelf: 'flex-start',
+            },
+            pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
+            focused
+              ? {
+                  outlineColor: theme.colors.accent,
+                  outlineWidth: 2,
+                  outlineStyle: 'solid',
+                }
+              : null,
+          ]}
         >
           <Text
             style={{
@@ -555,14 +686,20 @@ function RootNavigator() {
   // `getAppActiveSnapshot`: the app simply starting up may fire no AppState
   // transition at all, so treating the initial unknown as backgrounded
   // could strand the first frame behind this opaque cover forever.
-  const [backgroundCovered, setBackgroundCovered] = useState(
-    () =>
-      Platform.OS !== 'web' &&
-      (AppState.currentState === 'background' || AppState.currentState === 'inactive')
+  const [backgroundCovered, setBackgroundCovered] = useState(() =>
+    Platform.OS === 'web'
+      ? // A tab that loads already hidden (ctrl-click, session restore)
+        // must start covered; waiting for a future `visibilitychange`
+        // that never fires while hidden left it uncovered indefinitely.
+        typeof document !== 'undefined' && document.hidden
+      : AppState.currentState === 'background' || AppState.currentState === 'inactive'
   );
   useEffect(() => {
     if (Platform.OS === 'web') {
       const onVisibility = () => setBackgroundCovered(document.hidden);
+      // Sync once on mount: visibility may have changed between the first
+      // render's seed and this effect.
+      onVisibility();
       document.addEventListener('visibilitychange', onVisibility);
       return () => document.removeEventListener('visibilitychange', onVisibility);
     }
@@ -592,39 +729,130 @@ function RootNavigator() {
   // secure canvas off mid-transition, plus two bridge calls per switch.
   // Holding through protected→protected keeps the one engage in place.
   const captureProtected = isScreenCaptureProtectedPath(pathname);
+  // Banner offset: tab routes suppress the stack header, so the warning
+  // sits below the safe-area inset; stack routes carry a native header
+  // (back button + title) whose bottom edge is the top inset plus the
+  // native-stack default content height (56dp Android toolbar, 44pt iOS
+  // bar). `useHeaderHeight` throws outside a screen in a navigator, which
+  // is all this root sibling is, so the platform defaults are computed
+  // here — a few points of slack under the header still clear it, while
+  // the old inset-only offset overlaid the header title/back button.
+  const onTabRoute =
+    pathname === '/' ||
+    pathname === '/usage' ||
+    pathname === '/models' ||
+    pathname === '/keys' ||
+    pathname === '/settings';
+  const stackHeaderContentHeight = Platform.OS === 'android' ? 56 : 44;
   // A failed engage is not announce-only: a sighted user got no signal at all
   // that the screen in front of them was capturable. The banner below renders
   // the same neutral sentence the announcement speaks, and a later successful
   // acquire clears it.
   const [captureUnavailable, setCaptureUnavailable] = useState(false);
+  // Leaving the protected set clears any stale warning during render
+  // (React's adjust-state-during-render pattern), so re-entry cannot flash
+  // the retained banner for a frame while the new engage is still settling
+  // — the reset at engage start in the effect below covers the backoff
+  // retry, which never leaves the protected set.
+  const [prevCaptureProtected, setPrevCaptureProtected] = useState(captureProtected);
+  if (prevCaptureProtected !== captureProtected) {
+    setPrevCaptureProtected(captureProtected);
+    if (!captureProtected) setCaptureUnavailable(false);
+  }
+  // A successful hold is owned here, across protected→protected switches:
+  // the pathname-keyed effect below re-runs on every such switch, and its
+  // cleanup must never release the hold (that released-and-reacquired
+  // window is exactly what keying on protected-ness exists to prevent).
+  // Release happens only in the `!captureProtected` branch and on unmount.
+  const captureHoldRef = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!captureProtected) return;
+    if (!captureProtected) {
+      // Leaving the protected set releases the hold (the stale warning is
+      // cleared during render above).
+      captureHoldRef.current?.();
+      captureHoldRef.current = null;
+      return;
+    }
+    // A hold already stands (including the iOS partial-gap hold below,
+    // whose screenshots stay blocked): keep it across the switch with no
+    // re-acquire. A *failed* engage holds nothing, so a pathname change
+    // falls through and retries once per protected entry.
+    if (captureHoldRef.current !== null) return;
     let cancelled = false;
-    let release: (() => void) | null = null;
-    void acquireScreenCaptureProtection()
-      .then((rel) => {
-        if (cancelled) {
-          rel();
-          return;
-        }
-        release = rel;
-        setCaptureUnavailable(false);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          // Neutral wording on purpose: these routes show figures (spend,
-          // limits, totals, cap amounts) — and Members shows other people's
-          // email addresses, no figure at all — so neither "balances" nor
-          // "figures" names what is at risk on every protected route.
-          setCaptureUnavailable(true);
-          announce('Screen-capture protection is unavailable, so this screen can be captured.');
-        }
-      });
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let announced = false;
+    const markUnavailable = () => {
+      // Neutral wording on purpose: these routes show figures (spend,
+      // limits, totals, cap amounts) — and Members shows other people's
+      // email addresses, no figure at all — so neither "balances" nor
+      // "figures" names what is at risk on every protected route.
+      setCaptureUnavailable(true);
+      if (!announced) {
+        announced = true;
+        announce('Screen-capture protection is unavailable, so this screen can be captured.');
+      }
+    };
+    const attempt = (isBackoffRetry: boolean): void => {
+      // Reset at engage start: the previous entry's warning must not claim
+      // this screen is unprotected while its engage is still in flight.
+      setCaptureUnavailable(false);
+      void acquireScreenCaptureProtection()
+        .then((rel) => {
+          if (cancelled) {
+            rel();
+            return;
+          }
+          captureHoldRef.current = rel;
+          if (Platform.OS === 'web') {
+            // Web resolves a documented noop with neither surface blocked;
+            // there is no native flag to fail, so it stays exempt.
+            setCaptureUnavailable(false);
+            return;
+          }
+          // A resolve is not proof of full protection: on iOS a failed
+          // app-switcher engage leaves screenshots blocked but the recents
+          // thumbnail uncovered (the Members roster is exactly that
+          // thumbnail's content). Consult the gaps instead of clearing the
+          // warning unconditionally.
+          const gaps = captureProtectionGaps();
+          if (!gaps.screenshotBlocked || !gaps.appSwitcherBlocked) {
+            markUnavailable();
+          } else {
+            setCaptureUnavailable(false);
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          markUnavailable();
+          // One bounded backoff retry while still protected: a transient
+          // cold-start rejection no longer strands the warning (and the
+          // uncovered screen) for the whole session. A second failure
+          // stays announced-once (see `announced`) with the banner back up.
+          if (!isBackoffRetry) {
+            retryTimer = setTimeout(() => {
+              if (!cancelled) attempt(true);
+            }, 1500);
+          }
+        });
+    };
+    attempt(false);
     return () => {
       cancelled = true;
-      release?.();
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+      // Deliberately no release here: this cleanup also runs on
+      // protected→protected switches, where a successful hold must stand.
+      // A hold resolving after cancellation releases itself in the `.then`
+      // above; a landed hold is released by the `!captureProtected` branch
+      // or the unmount effect below.
     };
-  }, [captureProtected]);
+  }, [captureProtected, pathname]);
+  useEffect(
+    () => () => {
+      captureHoldRef.current?.();
+      captureHoldRef.current = null;
+    },
+    []
+  );
 
   useEffect(() => {
     void SplashScreen.hideAsync().catch(() => {
@@ -687,28 +915,78 @@ function RootNavigator() {
   // Cross-tab wipe propagation (web only — the helper no-ops elsewhere): this
   // tab publishes when its own wipe generation bumps or its credential drops
   // to `disconnected`, and disconnects when another tab's wipe arrives. A
-  // successful connection clears the sentinel and re-baselines this tab, so
-  // a stale sentinel cannot disconnect a fresh session; the mount-time
-  // sentinel check covers a wipe that landed while this tab was loading.
+  // successful connection re-baselines this tab (the sentinel itself is
+  // deliberately left in place for frozen siblings — see crossTabWipe.ts
+  // header), so a stale sentinel cannot disconnect a fresh session; the
+  // mount-time sentinel check covers a wipe that landed while this tab was
+  // loading.
   useEffect(() => {
     if (Platform.OS !== 'web') return;
     let prevStatus = useCredentialStore.getState().status;
+    let prevEpoch = useCredentialStore.getState().epoch;
+    // Expiry for the wipe-claimed publish suppression below: if a wipe never
+    // reaches its follow-up `disconnect()` (a failed keychain delete leaves
+    // the store connected), the claim must not strand and swallow a later
+    // genuine disconnect's publish. The timer is cleared when the claim is
+    // consumed (the disconnected transition), superseded (a reconnect), or
+    // the effect unmounts.
+    let suppressWipeClaimTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearSuppressWipeClaimTimer = () => {
+      if (suppressWipeClaimTimer !== undefined) {
+        clearTimeout(suppressWipeClaimTimer);
+        suppressWipeClaimTimer = undefined;
+      }
+    };
     const unsubscribeStore = useCredentialStore.subscribe((state) => {
+      const epochChanged = state.epoch !== prevEpoch;
+      prevEpoch = state.epoch;
+      // Account-derived text in this tab's permanent aria-live node must not
+      // survive the credential epoch that produced it (a disconnect, a
+      // cross-tab settle, and a reconnect all bump the epoch): clear before
+      // the status early-return so an epoch-only change cannot leak either.
+      if (epochChanged) clearAnnounceRegion();
       const status = state.status;
       if (status === prevStatus) return;
       const was = prevStatus;
       prevStatus = status;
       if (status === 'connected') {
+        // A fresh session supersedes any unconsumed wipe claim: the wipe's
+        // follow-up disconnect is no longer pending, so this session's own
+        // eventual disconnect must publish normally.
+        suppressCrossTabPublish = false;
+        clearSuppressWipeClaimTimer();
         markCrossTabSessionConnected();
       } else if (status === 'disconnected' && was !== 'disconnected') {
-        if (!suppressCrossTabPublish) publishCrossTabWipeOnce('disconnect');
+        clearAnnounceRegion();
+        if (!suppressCrossTabPublish) {
+          publishCrossTabWipeOnce('disconnect');
+        } else {
+          // Consume the claim (a wipe-caused disconnect, or a cross-tab
+          // receipt's disconnect): exactly one publish is suppressed, and
+          // the flag never outlives the transition that used it. The
+          // receipt path's own finally clearing the flag is then a no-op.
+          suppressCrossTabPublish = false;
+          clearSuppressWipeClaimTimer();
+        }
       }
     });
     const unsubscribeWipe = subscribeWipeGeneration(() => {
+      clearAnnounceRegion();
       // `clearAllLocalData`'s generation claim — this subscription is the
       // wipe path's publish (the lib-layer wipe cannot import the app-layer
       // helper), so it announces kind `'wipe'`, not a plain disconnect.
       if (!suppressCrossTabPublish) publishCrossTabWipeOnce('wipe');
+      // Claim suppression for this wipe's own follow-up disconnect (#11):
+      // Settings disconnects only after the wipe sweeps finish, and that
+      // transition must not republish a fresh sentinel after the sweep
+      // reported the old one removed. Consumed/reset/expired as above, so
+      // the claim cannot strand suppressing a later genuine disconnect.
+      suppressCrossTabPublish = true;
+      clearSuppressWipeClaimTimer();
+      suppressWipeClaimTimer = setTimeout(() => {
+        suppressCrossTabPublish = false;
+        suppressWipeClaimTimer = undefined;
+      }, 60_000);
     });
     const unsubscribeChannel = subscribeCrossTabWipe((at, kind) => {
       handleCrossTabWipe(at, kind);
@@ -718,19 +996,20 @@ function RootNavigator() {
       unsubscribeStore();
       unsubscribeWipe();
       unsubscribeChannel();
+      clearSuppressWipeClaimTimer();
     };
   }, []);
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
       <StatusBar style={theme.name === 'dark' ? 'light' : 'dark'} />
-      {/* Web document title on every route: the raw helmet `<title>` is the
-          SDK 57 form (`Head.Title` no longer exists in expo-router/head);
-          native Head shims ignore children. Without this the exported head
-          carries helmet's empty title slot first, so every page's tab and
-          history entry read blank. */}
+      {/* Web document title per route (see `documentTitleForPathname`): the
+          raw helmet `<title>` is the SDK 57 form (`Head.Title` no longer
+          exists in expo-router/head); native Head shims ignore children.
+          Without this the exported head carries helmet's empty title slot
+          first, so every page's tab and history entry read blank. */}
       <Head>
-        <title>OpenRouter Mobile</title>
+        <title>{documentTitleForPathname(pathname)}</title>
       </Head>
       <Stack
         screenOptions={{
@@ -792,15 +1071,17 @@ function RootNavigator() {
         <Stack.Screen name="byok" options={{ title: '' }} />
         <Stack.Screen name="workspaces" options={{ title: 'Workspaces' }} />
         <Stack.Screen name="members" options={{ title: 'Members' }} />
-        <Stack.Screen name="guardrails" options={{ title: 'Guardrails' }} />
+        <Stack.Screen name="guardrails" options={GUARDRAILS_SCREEN_OPTIONS} />
         <Stack.Screen name="+not-found" options={{ title: '' }} />
       </Stack>
       {/*
        * Visible half of a capture-protection failure: the announcement alone
        * left a sighted user with no signal the screen could be captured.
        * Pointer-transparent (a failure notice must never block the screen it
-       * warns about), below the safe-area inset, and gone again as soon as a
-       * later acquire succeeds or the route stops being protected.
+       * warns about), below the stack header on stack routes (below the
+       * safe-area inset alone on tab routes, which have no header), and
+       * gone again as soon as a later acquire succeeds or the route stops
+       * being protected.
        */}
       {captureProtected && captureUnavailable ? (
         <View
@@ -808,7 +1089,7 @@ function RootNavigator() {
           pointerEvents="none"
           style={{
             position: 'absolute',
-            top: insets.top + theme.spacing.sm,
+            top: insets.top + (onTabRoute ? 0 : stackHeaderContentHeight) + theme.spacing.sm,
             left: theme.spacing.lg,
             right: theme.spacing.lg,
             backgroundColor: theme.colors.warningSubtle,
@@ -838,14 +1119,16 @@ function RootNavigator() {
        * platforms announce instead; see the effect above). Mounted only
        * while `invalid`, visually hidden, never interactive: it exists so
        * the focus move has a root-owned node to land on in the same commit
-       * that swaps the screens to their rejected-key states.
+       * that swaps the screens to their rejected-key states. It carries no
+       * `header` role: every tab's `NoKeyState` headline already is the
+       * screen's one heading, and a second invisible header-role stop made
+       * the VoiceOver rotor land twice on the same claim.
        */}
       {Platform.OS === 'ios' && credentialStatus === 'invalid' ? (
         <View
           ref={invalidHeadingRef}
           testID="credential-invalid-heading"
           accessible
-          accessibilityRole="header"
           accessibilityLabel="That key was rejected. OpenRouter no longer accepts the stored key."
           pointerEvents="none"
           style={{ position: 'absolute', top: 0, left: 0, width: 1, height: 1, opacity: 0 }}
@@ -914,7 +1197,18 @@ function useForegroundVerification(): null {
     const unsubOnline = onlineManager.subscribe((online) => {
       if (online) {
         const s = useCredentialStore.getState();
-        if (s.status === 'checking' && s.error?.retryable) void s.verify();
+        // Any settled status carrying a retryable error can be a transport
+        // failure (`connected` with profile retained, `invalid` via
+        // `wasInvalid`, `checking` without one): an in-app reconnect (e.g.
+        // airplane mode cleared from the shade, with no foreground edge)
+        // must re-probe `/key` for all of them, or fresh account data sits
+        // under a stale credential error indefinitely. `verify`'s own gates
+        // (Retry-After rest, recency guard via `source: 'foreground'`,
+        // disconnected skip) bound the probe, and a genuine 401 settles
+        // `retryable: false`, so widening cannot spam a rejected key.
+        if (s.error?.retryable && s.status !== 'disconnected') {
+          void s.verify({ source: 'foreground' });
+        }
       }
     });
     const sweep = () => {

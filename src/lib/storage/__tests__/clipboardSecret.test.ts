@@ -25,6 +25,7 @@ import { AppState } from 'react-native';
 
 import {
   clearCopiedSecretNow,
+  clearCopiedSecretNowDetailed,
   clearIfExpired,
   deleteStoredClipboardComparator,
   rememberCopiedSecret,
@@ -177,6 +178,132 @@ describe('clearCopiedSecretNow', () => {
     await expect(clearCopiedSecretNow()).resolves.toBe(true);
     expect(await Clipboard.getStringAsync()).toBe(SECRET);
   });
+
+  it('a deferred read resolving with the old value does not blank a newer copy made while it was in flight', async () => {
+    // Twin of the failed-read regression above, on the *success* path:
+    // the generation guard existed only in `restore()` (failure /
+    // inconclusive paths), so a read that resolved with the pre-copy
+    // value still blanked the clipboard after a newer secret had been
+    // copied and registered during the await — destroying the newer
+    // copy, possibly a just-revealed once-only key.
+    rememberCopiedSecret(SECRET);
+    mockState.current = SECRET;
+    let resolveGet!: (value: string) => void;
+    mockState.getImpl = () =>
+      new Promise<string>((resolve) => {
+        resolveGet = resolve;
+      });
+
+    const clearing = clearCopiedSecretNow();
+
+    // A newer copy lands (and registers) while the first clear is still
+    // awaiting its read; the read then resolves with the stale value.
+    mockState.current = SECRET_B;
+    rememberCopiedSecret(SECRET_B);
+    mockState.getImpl = null;
+
+    resolveGet(SECRET);
+    // This sweep did not leave the clipboard clean (it holds B now), so
+    // it reports false — and, critically, it must not have blanked B.
+    await expect(clearing).resolves.toBe(false);
+    expect(mockState.current).toBe(SECRET_B);
+
+    // B's registration is still live and owns the clipboard: the retry
+    // clears it for real.
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe('');
+  });
+});
+
+describe('clearCopiedSecretNowDetailed', () => {
+  it('reports matched-cleared when the clipboard held the registered secret', async () => {
+    rememberCopiedSecret(SECRET);
+    mockState.current = SECRET;
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('matched-cleared');
+    expect(mockState.current).toBe('');
+  });
+
+  it('reports mismatch when the user replaced the clipboard content', async () => {
+    rememberCopiedSecret(SECRET);
+    mockState.current = 'user copied this since';
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('mismatch');
+    expect(mockState.current).toBe('user copied this since');
+  });
+
+  it('reports mismatch for a verifiably empty clipboard while active', async () => {
+    // Foreground + '' is confirmed gone (the secret is no longer there),
+    // unlike the backgrounded '' below, which proves nothing.
+    rememberCopiedSecret(SECRET);
+    mockState.current = '';
+    setAppState('active');
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('mismatch');
+  });
+
+  it('reports none when nothing is registered, leaving the clipboard untouched', async () => {
+    mockState.current = SECRET;
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('none');
+    expect(mockState.current).toBe(SECRET);
+  });
+
+  it('reports failed for a backgrounded read and keeps the registration for the retry', async () => {
+    rememberCopiedSecret(SECRET);
+    mockState.current = '';
+    setAppState('background');
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('failed');
+
+    setAppState('active');
+    mockState.current = SECRET;
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('matched-cleared');
+    expect(mockState.current).toBe('');
+  });
+
+  it('reports failed on a read failure (boolean wrapper false) and recovers on retry', async () => {
+    rememberCopiedSecret(SECRET);
+    mockState.current = SECRET;
+    mockState.getImpl = () => Promise.reject(new Error('clipboard busy'));
+    await expect(clearCopiedSecretNow()).resolves.toBe(false);
+
+    mockState.getImpl = null;
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('matched-cleared');
+    expect(mockState.current).toBe('');
+  });
+
+  it('reports failed when the blanking write fails and keeps the registration', async () => {
+    rememberCopiedSecret(SECRET);
+    mockState.current = SECRET;
+    (Clipboard.setStringAsync as jest.Mock).mockRejectedValueOnce(new Error('clipboard busy'));
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('failed');
+    expect(mockState.current).toBe(SECRET);
+
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('matched-cleared');
+    expect(mockState.current).toBe('');
+  });
+
+  it('reports failed when a newer registration lands while the read is in flight', async () => {
+    // The stale read resolves with the old value after B was copied and
+    // registered: this sweep neither blanked B nor can claim a clean
+    // clipboard, so the detailed verdict is `failed` (boolean false) —
+    // never `matched-cleared` — and B's own retry clears it for real.
+    rememberCopiedSecret(SECRET);
+    mockState.current = SECRET;
+    let resolveGet!: (value: string) => void;
+    mockState.getImpl = () =>
+      new Promise<string>((resolve) => {
+        resolveGet = resolve;
+      });
+
+    const clearing = clearCopiedSecretNowDetailed();
+    mockState.current = SECRET_B;
+    rememberCopiedSecret(SECRET_B);
+    mockState.getImpl = null;
+
+    resolveGet(SECRET);
+    await expect(clearing).resolves.toBe('failed');
+    expect(mockState.current).toBe(SECRET_B);
+
+    await expect(clearCopiedSecretNowDetailed()).resolves.toBe('matched-cleared');
+    expect(mockState.current).toBe('');
+  });
 });
 
 describe('secondary (pasted-secret) slot', () => {
@@ -255,6 +382,70 @@ describe('secondary (pasted-secret) slot', () => {
     mockState.current = SECRET;
     await expect(clearCopiedSecretNow()).resolves.toBe(true);
     expect(await Clipboard.getStringAsync()).toBe('');
+  });
+
+  it('the disconnect capture registration retains a live pasted secret as a compare candidate', async () => {
+    // Regression: `disconnect()` / the wipe register the captured
+    // connected secret into this same secondary slot before sweeping.
+    // That used to evict the live pasted BYOK registration outright, so
+    // the sweep compared only against the captured secret, mismatched
+    // the pasted key as "not ours", finalized everything, and reported
+    // the clipboard clean while the BYOK key stayed pasteable with no
+    // registration/timer/comparator left to ever clear it.
+    rememberCopiedSecretSecondary(PASTED);
+    rememberCopiedSecretSecondary(SECRET);
+    mockState.current = PASTED;
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe('');
+
+    // Finalized by that sweep: if the pasted value reappears, nothing is
+    // registered for it any more.
+    mockState.current = PASTED;
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe(PASTED);
+  });
+
+  it('the capture registration still clears a prior-process copy of the connected secret', async () => {
+    // The other clipboard content the capture exists for: retaining the
+    // evicted pasted secret must not stop the captured secret itself
+    // from matching and clearing.
+    rememberCopiedSecretSecondary(PASTED);
+    rememberCopiedSecretSecondary(SECRET);
+    mockState.current = SECRET;
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe('');
+  });
+
+  it('a failed sweep restores the retained candidate for the retry', async () => {
+    // The retained candidate is restored alongside the live slot entry
+    // (not into the occupied slot): a transient read failure must not
+    // silently drop the evicted pasted secret from coverage.
+    rememberCopiedSecretSecondary(PASTED);
+    rememberCopiedSecretSecondary(SECRET);
+    mockState.current = PASTED;
+    mockState.getImpl = () => Promise.reject(new Error('clipboard busy'));
+    await expect(clearCopiedSecretNow()).resolves.toBe(false);
+
+    mockState.getImpl = null;
+    await expect(clearCopiedSecretNow()).resolves.toBe(true);
+    expect(await Clipboard.getStringAsync()).toBe('');
+  });
+
+  it('a retained candidate still auto-clears at its own deadline after eviction', async () => {
+    jest.useFakeTimers();
+    try {
+      rememberCopiedSecretSecondary(PASTED);
+      rememberCopiedSecretSecondary(SECRET);
+      mockState.current = PASTED;
+
+      // Both deadlines fall inside this advance (registered back to
+      // back); the retained pasted secret's own timer must fire a sweep
+      // that clears it even though it no longer owns the slot.
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(mockState.current).toBe('');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('reports no registration before anything is remembered', async () => {
@@ -722,6 +913,92 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
       } finally {
         globals.crypto = saved;
       }
+    });
+
+    it('detailed: none with no stored comparator, leaving the clipboard untouched', async () => {
+      mockState.current = SECRET;
+      await expect(clearCopiedSecretNowDetailed()).resolves.toBe('none');
+      expect(mockState.current).toBe(SECRET);
+    });
+
+    it('detailed: matched-cleared on a hash match after a reload (any time, not only past deadline)', async () => {
+      rememberCopiedSecret(SECRET);
+      await flushComparator();
+      const { key, hash } = onlyStoredEntry();
+      resetClipboardSecretRegistry();
+      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+
+      mockState.current = SECRET;
+      await expect(clearCopiedSecretNowDetailed()).resolves.toBe('matched-cleared');
+      expect(mockState.current).toBe('');
+      expect(backing.size).toBe(0);
+    });
+
+    it('detailed: mismatch on a hash mismatch after a reload, dropping the comparator', async () => {
+      rememberCopiedSecret(SECRET);
+      await flushComparator();
+      const { key, hash } = onlyStoredEntry();
+      resetClipboardSecretRegistry();
+      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+
+      mockState.current = 'user copied this since';
+      await expect(clearCopiedSecretNowDetailed()).resolves.toBe('mismatch');
+      expect(mockState.current).toBe('user copied this since');
+      expect(backing.size).toBe(0);
+    });
+
+    it('detailed: failed on a backgrounded read, keeping the comparator for the next sweep', async () => {
+      rememberCopiedSecret(SECRET);
+      await flushComparator();
+      const { key, hash } = onlyStoredEntry();
+      resetClipboardSecretRegistry();
+      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+
+      mockState.current = '';
+      setAppState('background');
+      await expect(clearCopiedSecretNowDetailed()).resolves.toBe('failed');
+      expect(backing.size).toBe(1);
+
+      setAppState('active');
+      mockState.current = SECRET;
+      await expect(clearCopiedSecretNowDetailed()).resolves.toBe('matched-cleared');
+      expect(mockState.current).toBe('');
+    });
+
+    it('detailed: failed on a read exception, keeping the comparator', async () => {
+      rememberCopiedSecret(SECRET);
+      await flushComparator();
+      const { key, hash } = onlyStoredEntry();
+      resetClipboardSecretRegistry();
+      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+
+      mockState.current = SECRET;
+      mockState.getImpl = () => Promise.reject(new Error('clipboard busy'));
+      await expect(clearCopiedSecretNowDetailed()).resolves.toBe('failed');
+      expect(backing.size).toBe(1);
+    });
+
+    it('detailed: none (boolean wrapper true) when crypto.subtle is unavailable', async () => {
+      rememberCopiedSecret(SECRET);
+      await flushComparator();
+      const { key, hash } = onlyStoredEntry();
+      resetClipboardSecretRegistry();
+      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+
+      const saved = globals.crypto;
+      globals.crypto = undefined;
+      try {
+        mockState.current = SECRET;
+        await expect(clearCopiedSecretNowDetailed()).resolves.toBe('none');
+        await expect(clearCopiedSecretNow()).resolves.toBe(true);
+        expect(mockState.current).toBe(SECRET);
+      } finally {
+        globals.crypto = saved;
+      }
+
+      // With subtle back, the same comparator still matches and clears.
+      await expect(clearCopiedSecretNowDetailed()).resolves.toBe('matched-cleared');
+      expect(mockState.current).toBe('');
     });
   });
 });

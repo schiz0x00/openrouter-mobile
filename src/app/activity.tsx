@@ -34,7 +34,7 @@
 import * as Clipboard from 'expo-clipboard';
 import { useIsFocused, useRouter } from 'expo-router';
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { TextInput, useWindowDimensions, View } from 'react-native';
+import { TextInput, View } from 'react-native';
 
 import { RankedBars } from '../components/charts';
 import { VendorLogo } from '../components/VendorLogo';
@@ -64,6 +64,7 @@ import {
   Surface,
   Text,
   TextField,
+  useScaledLineHeight,
 } from '../components/ui';
 import { NO_KEY_HEADLINES } from '../components/ui/States';
 import { Icon } from '../components/ui/Icon';
@@ -120,13 +121,43 @@ export default function ActivityScreen() {
   // screen that changes under the reader — could only be re-read by leaving
   // and remounting.
   const activityQuery = useActivity(tier, canReadActivity);
-  const canRefresh = connected && canReadActivity;
+  // The lookup query lives in `LookupSection`; lifting it here would
+  // re-render the whole screen on every lookup fetch change. Instead the
+  // section registers its refetch upward via a ref callback and reports
+  // (submitted-id presence, fetching) so pull-to-refresh can fan out to both
+  // queries — mirroring the generation screen's `refetchBoth`. A regular key
+  // (no rollup) still gets a pull gesture once a lookup is submitted.
+  const lookupRefetchRef = useRef<(() => void) | null>(null);
+  const [lookupRefreshState, setLookupRefreshState] = useState<{
+    present: boolean;
+    fetching: boolean;
+  }>({ present: false, fetching: false });
+  const registerLookupRefetch = useCallback((fn: (() => void) | null) => {
+    lookupRefetchRef.current = fn;
+  }, []);
+  const reportLookupRefreshState = useCallback((present: boolean, fetching: boolean) => {
+    setLookupRefreshState((prev) =>
+      prev.present === present && prev.fetching === fetching ? prev : { present, fetching }
+    );
+  }, []);
+  const canRefresh = connected && (canReadActivity || lookupRefreshState.present);
 
   return (
     <Screen
       testID="activity-screen"
-      onRefresh={canRefresh ? () => void activityQuery.refetch() : undefined}
-      refreshing={canRefresh && activityQuery.isFetching && !activityQuery.isPending}
+      onRefresh={
+        canRefresh
+          ? () => {
+              if (canReadActivity) void activityQuery.refetch();
+              if (lookupRefreshState.present) lookupRefetchRef.current?.();
+            }
+          : undefined
+      }
+      refreshing={
+        canRefresh &&
+        ((canReadActivity && activityQuery.isFetching && !activityQuery.isPending) ||
+          (lookupRefreshState.present && lookupRefreshState.fetching))
+      }
       // `0` is "never loaded", and `formatLastUpdated` would title that
       // "Not loaded yet" over a pull the skeleton is already answering.
       refreshTitle={
@@ -150,6 +181,7 @@ export default function ActivityScreen() {
           definitive disconnected headline. */}
       {!connected && credentialStatus === 'checking' && credentialError ? (
         <ErrorState
+          announceOnMount
           error={credentialError}
           onRetry={() => void verifyCredential()}
           busy={credentialVerifying}
@@ -163,11 +195,17 @@ export default function ActivityScreen() {
         canReadActivity ? (
           <>
             <RollupSection query={activityQuery} enabled={canReadActivity} />
-            <LookupSection />
+            <LookupSection
+              onRegisterRefetch={registerLookupRefetch}
+              onRefreshStateChange={reportLookupRefreshState}
+            />
           </>
         ) : (
           <>
-            <LookupSection />
+            <LookupSection
+              onRegisterRefetch={registerLookupRefetch}
+              onRefreshStateChange={reportLookupRefreshState}
+            />
             <RollupSection query={activityQuery} enabled={canReadActivity} />
           </>
         )
@@ -218,7 +256,13 @@ const PASTE_SLOT_MIN_WIDTH = 64;
  * on the detail screen instead of here. Pressing the button fetches first and
  * navigates only on success, which is why this uses the router directly.
  */
-const LookupSection = memo(function LookupSection() {
+const LookupSection = memo(function LookupSection({
+  onRegisterRefetch,
+  onRefreshStateChange,
+}: {
+  onRegisterRefetch?: (fn: (() => void) | null) => void;
+  onRefreshStateChange?: (present: boolean, fetching: boolean) => void;
+} = {}) {
   const theme = useTheme();
   const router = useRouter();
   const online = useIsOnline();
@@ -233,6 +277,11 @@ const LookupSection = memo(function LookupSection() {
   const prevEpochRef = useRef(epoch);
   const [input, setInput] = useState('');
   const [lookup, setLookup] = useState<string | null>(null);
+  // Epoch the lookup was submitted under (#15): the render-time gate below
+  // disables the query synchronously on the very first new-epoch render,
+  // before the epoch-cleanup effect below can clear `lookup` — otherwise
+  // TanStack's observer fires the stale id under the new credential.
+  const [lookupEpoch, setLookupEpoch] = useState(epoch);
   const [formatError, setFormatError] = useState<string | null>(null);
   const navigated = useRef<string | null>(null);
   const mountedRef = useRef(true);
@@ -262,9 +311,19 @@ const LookupSection = memo(function LookupSection() {
     setLookup(null);
   }, [epoch]);
 
-  const query = useGeneration(lookup);
+  const query = useGeneration(lookupEpoch === epoch ? lookup : null);
   const { refetch } = query;
   const isFetching = query.isFetching;
+
+  useEffect(() => {
+    if (!onRegisterRefetch) return;
+    const fn = () => void refetch();
+    onRegisterRefetch(fn);
+    return () => onRegisterRefetch(null);
+  }, [onRegisterRefetch, refetch]);
+  useEffect(() => {
+    onRefreshStateChange?.(lookup !== null, query.isFetching);
+  }, [onRefreshStateChange, lookup, query.isFetching]);
 
   const open = useCallback(
     (id: string, data: { id?: string | null } | undefined) => {
@@ -334,11 +393,12 @@ const LookupSection = memo(function LookupSection() {
         } else if (credentialLike) {
           // Clear without echoing the secret anywhere (field, error, log).
           setInput('');
+          // The API-key wording rides the formatError itself: TextField
+          // owns the announcement, so a separate `announce()` here spoke twice.
           setFormatError(
-            'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
+            'That looks like an API key, not a generation id — nothing was pasted. Paste the gen-… id exactly as in the response header or Logs dashboard.'
           );
           setLookup(null);
-          announce('That looks like an API key, not a generation id — nothing was pasted.');
           return;
         } else if (isBulkInsert) {
           // A bulk paste with no gen-id in it has no business in this
@@ -373,11 +433,10 @@ const LookupSection = memo(function LookupSection() {
     void (async () => {
       try {
         const text = await Clipboard.getStringAsync();
-        if (submitTokenRef.current !== tokenAtStart) return;
+        if (!mountedRef.current || submitTokenRef.current !== tokenAtStart) return;
         const slice = (text ?? '').slice(0, 4096);
         if (!slice) {
           setFormatError('Clipboard is empty or unavailable — type the gen-… id manually.');
-          announce('Clipboard empty or unavailable — type the id manually.');
           return;
         }
         const extracted = extractGenerationId(slice);
@@ -385,14 +444,12 @@ const LookupSection = memo(function LookupSection() {
           setFormatError(
             'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
           );
-          announce('Clipboard does not contain a generation id.');
           return;
         }
         if (extracted.length > GENERATION_ID_MAX_LENGTH) {
           setFormatError(
             `That gen-… id is longer than a generation id can be (max ${GENERATION_ID_MAX_LENGTH} characters). Paste the complete id exactly as in the response header or Logs dashboard.`
           );
-          announce('Clipboard contains an id that is too long to be a generation id.');
           return;
         }
         handleChange(extracted);
@@ -402,9 +459,8 @@ const LookupSection = memo(function LookupSection() {
         announce('Generation ID pasted — press Open request');
         inputRef.current?.focus();
       } catch {
-        if (submitTokenRef.current !== tokenAtStart) return;
+        if (!mountedRef.current || submitTokenRef.current !== tokenAtStart) return;
         setFormatError('Clipboard is empty or unavailable — type the gen-… id manually.');
-        announce('Clipboard empty or unavailable — type the id manually.');
       }
     })();
   }, [handleChange]);
@@ -469,8 +525,9 @@ const LookupSection = memo(function LookupSection() {
     }
     navigated.current = null;
     submitTokenRef.current += 1;
+    setLookupEpoch(epoch);
     setLookup(extracted);
-  }, [input, isFetching, lookup, open, refetch, query.fetchStatus]);
+  }, [input, isFetching, lookup, open, refetch, query.fetchStatus, epoch]);
 
   useEffect(() => {
     if (!lookup || !query.isSuccess) return;
@@ -553,7 +610,8 @@ const LookupSection = memo(function LookupSection() {
             block
             disabled={
               input.trim().length === 0 ||
-              (lookup !== null && query.isError && toApiError(query.error).retryable)
+              (lookup !== null && query.isError && toApiError(query.error).retryable) ||
+              (lookup !== null && query.fetchStatus === 'paused')
             }
             loading={query.isFetching}
             onPress={submit}
@@ -564,13 +622,15 @@ const LookupSection = memo(function LookupSection() {
         {lookup && query.isError ? (
           <View style={{ marginTop: theme.spacing.lg }}>
             <ErrorState
+              announceOnMount
               compact
+              align="start"
               error={toApiError(query.error)}
               onRetry={() => void query.refetch()}
               busy={query.isFetching}
               paused={query.fetchStatus === 'paused'}
             />
-            <Text variant="micro" tone="tertiary" center style={{ marginTop: theme.spacing.sm }}>
+            <Text variant="micro" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
               {[
                 'not_found',
                 'forbidden',
@@ -587,30 +647,58 @@ const LookupSection = memo(function LookupSection() {
         {/* Submitted while offline: the query is paused, not failed, and
           will run on reconnect (TanStack resumes paused queries). Say so
           instead of leaving a pressed button that appears to do nothing. */}
-        {lookup &&
-        (isOfflinePending(query.isPending, query.fetchStatus, online) ||
-          query.fetchStatus === 'paused') ? (
-          <Text
-            variant="caption"
-            tone="secondary"
-            center
-            accessibilityLiveRegion="polite"
-            style={{ marginTop: theme.spacing.lg }}
-          >
-            Waiting for connection — the lookup runs when you are back online.
-          </Text>
-        ) : null}
+        {(() => {
+          const waiting =
+            lookup !== null &&
+            lookupEpoch === epoch &&
+            (isOfflinePending(query.isPending, query.fetchStatus, online) ||
+              query.fetchStatus === 'paused');
+          return (
+            <>
+              {/* Pre-mounted empty live region (the TextField pattern): a
+                  region that mounts already containing text stays silent, so
+                  the waiting verdict is filled in here on the transition
+                  instead of relying on a mount-with-content region. */}
+              <Text
+                accessibilityLiveRegion="polite"
+                testID="activity-lookup-waiting-live-region"
+                style={{
+                  position: 'absolute',
+                  width: 1,
+                  height: 1,
+                  left: -9999,
+                  top: 0,
+                  opacity: 0,
+                  overflow: 'hidden',
+                }}
+              >
+                {waiting
+                  ? 'Waiting for connection — the lookup runs when you are back online.'
+                  : ''}
+              </Text>
+              {waiting ? (
+                <Text
+                  variant="caption"
+                  tone="secondary"
+                  center
+                  style={{ marginTop: theme.spacing.lg }}
+                >
+                  Waiting for connection — the lookup runs when you are back online.
+                </Text>
+              ) : null}
+            </>
+          );
+        })()}
 
         <View
           style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: theme.spacing.md,
+            flexDirection: 'column',
+            alignItems: 'flex-start',
+            gap: theme.spacing.xs,
             marginTop: theme.spacing.lg,
           }}
         >
-          <Text variant="micro" tone="tertiary" style={{ flex: 1 }}>
+          <Text variant="micro" tone="tertiary">
             Looking for an id you do not have? It is in every row of the Logs dashboard.
           </Text>
           {/* Same `InlineLink` treatment as every other logs link (Generation):
@@ -667,9 +755,108 @@ interface DayBucket {
   cost: number;
   requests: number;
   tokens: number;
+  rowCount: number;
   /** Every row this day reported `usage` (a folded null is not a measured $0). */
   costReported: boolean;
+  /** Every row this day reported both token counts (a folded null is not 0). */
+  tokensReported: boolean;
 }
+
+/** Pending rollup skeleton, as a leaf owning the font-scale subscription
+ * (`useScaledLineHeight` per distinct line-height) so a width/height-only
+ * change (rotation, split-screen drag, web resize) re-renders only this
+ * subtree instead of re-executing the whole rollup. SectionHeaders stay
+ * OUTSIDE every pulse (an accessible pulse groups descendants into one
+ * stop and swallows heading roles); only the hero keeps a pulse — the
+ * By-day bars render static (a bare `Skeleton` without an enclosing pulse
+ * does not animate), so the two regions never run concurrent infinite
+ * animations on a low-end GPU. */
+const RollupPendingSkeleton = memo(function RollupPendingSkeleton() {
+  const theme = useTheme();
+  const overlineLineHeight = useScaledLineHeight(theme.type.overline.lineHeight);
+  const displayLineHeight = useScaledLineHeight(theme.type.display.lineHeight);
+  const captionLineHeight = useScaledLineHeight(theme.type.caption.lineHeight);
+  const title2LineHeight = useScaledLineHeight(theme.type.title2.lineHeight);
+  const microLineHeight = useScaledLineHeight(theme.type.micro.lineHeight);
+  const bodyLineHeight = useScaledLineHeight(theme.type.body.lineHeight);
+  return (
+    <Section gap={theme.spacing.xl}>
+      <View>
+        <SectionHeader title="Last 30 completed days" />
+        <SkeletonPulse>
+          <Surface level="base" padding={theme.spacing.lg}>
+            <Skeleton width={56} height={overlineLineHeight} />
+            <Skeleton width="38%" height={displayLineHeight} />
+            <Skeleton
+              width="52%"
+              height={captionLineHeight}
+              style={{ marginTop: theme.spacing.xxs }}
+            />
+            <View
+              style={{
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                marginTop: theme.spacing.lg,
+              }}
+            >
+              {[0, 1, 2, 3].map((i) => (
+                <View
+                  key={i}
+                  style={{
+                    width: '50%',
+                    paddingRight: i % 2 === 0 ? theme.spacing.sm : 0,
+                    paddingBottom: i < 2 ? theme.spacing.lg : 0,
+                  }}
+                >
+                  <Skeleton width={56} height={overlineLineHeight} />
+                  <Skeleton width={84} height={title2LineHeight} style={{ marginTop: 6 }} />
+                  <Skeleton
+                    width="72%"
+                    height={captionLineHeight}
+                    style={{ marginTop: theme.spacing.xxs }}
+                  />
+                </View>
+              ))}
+            </View>
+            <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.xxs }}>
+              <Skeleton width="100%" height={microLineHeight} />
+              <Skeleton width="86%" height={microLineHeight} />
+              <Skeleton width="58%" height={microLineHeight} />
+            </View>
+          </Surface>
+        </SkeletonPulse>
+      </View>
+      <View>
+        <SectionHeader title="By day" />
+        <RowGroup density="comfortable">
+          {[0, 1, 2, 3].map((i) => (
+            <View
+              key={i}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: theme.spacing.md,
+                paddingHorizontal: theme.spacing.lg,
+                paddingVertical: theme.spacing.sm,
+                minHeight: 44,
+              }}
+            >
+              <View style={{ flex: 1 }}>
+                <Skeleton width="36%" height={bodyLineHeight} />
+                <Skeleton
+                  width="48%"
+                  height={captionLineHeight}
+                  style={{ marginTop: theme.spacing.xxs }}
+                />
+              </View>
+              <Skeleton width={56} height={bodyLineHeight} />
+            </View>
+          ))}
+        </RowGroup>
+      </View>
+    </Section>
+  );
+});
 
 function RollupSection({
   enabled,
@@ -681,7 +868,6 @@ function RollupSection({
   const theme = useTheme();
   const router = useRouter();
   const online = useIsOnline();
-  const { fontScale } = useWindowDimensions();
   const providerIcons = useProviderIcons(enabled);
   const providerIconsUpdatedAt = useProviderIconsUpdatedAt(enabled);
 
@@ -724,10 +910,17 @@ function RollupSection({
   // is only measured when every row *reported* usage of exactly 0 (which
   // also excludes any negative/refund row) and every row reported BYOK
   // spend of exactly 0.
-  const everyUsageReportedZero = rows.length > 0 && rows.every((row) => row.usage === 0);
-  const everyByokReportedZero =
-    rows.length > 0 && rows.every((row) => row.byok_usage_inference === 0);
-  const anyUsageUnreported = rows.some((row) => row.usage == null);
+  const { everyUsageReportedZero, everyByokReportedZero, anyUsageUnreported, anyByokUnreported } =
+    useMemo(
+      () => ({
+        everyUsageReportedZero: rows.length > 0 && rows.every((row) => row.usage === 0),
+        everyByokReportedZero:
+          rows.length > 0 && rows.every((row) => row.byok_usage_inference === 0),
+        anyUsageUnreported: rows.some((row) => row.usage == null),
+        anyByokUnreported: rows.some((row) => row.byok_usage_inference == null),
+      }),
+      [rows]
+    );
   const activitySpendFree = summary.requests > 0 && everyUsageReportedZero && everyByokReportedZero;
 
   /**
@@ -748,9 +941,13 @@ function RollupSection({
         cost: 0,
         requests: 0,
         tokens: 0,
+        rowCount: 0,
         costReported: true,
+        tokensReported: true,
       };
+      bucket.rowCount += 1;
       if (row.usage == null) bucket.costReported = false;
+      if (row.prompt_tokens == null || row.completion_tokens == null) bucket.tokensReported = false;
       bucket.cost += row.usage ?? 0;
       bucket.requests += row.requests ?? 0;
       bucket.tokens += (row.prompt_tokens ?? 0) + (row.completion_tokens ?? 0);
@@ -771,7 +968,7 @@ function RollupSection({
   // The list renders `days`, which can include a row the rollup sent without a
   // date. A strip that says "3 days" above four rows is a count the reader can
   // see is wrong, and there is no reading of it that explains the extra row.
-  const undatedRows = days.length - datedDays.length;
+  const undatedRowCount = days.find((day) => day.date === 'unknown')?.rowCount ?? 0;
 
   // Free-only windows re-value "By day" onto traffic, mirroring the hero and
   // `revalueActivityBars` above: tokens take the promoted value slot (fallback:
@@ -782,7 +979,7 @@ function RollupSection({
   // requests are promoted the subtitle is dropped rather than demoted to a
   // wall of "0 tok" — the token figure is zero (or unreported) for every day.
   const freeDayMetric: 'tokens' | 'requests' | null = activitySpendFree
-    ? summary.promptTokens + summary.completionTokens > 0
+    ? summary.hasTokens && summary.promptTokens + summary.completionTokens > 0
       ? 'tokens'
       : 'requests'
     : null;
@@ -883,6 +1080,7 @@ function RollupSection({
   if (isOfflinePending(query.isPending, query.fetchStatus, online)) {
     return (
       <ErrorState
+        announceOnMount
         error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
         onRetry={() => void query.refetch()}
         busy={query.isFetching}
@@ -891,119 +1089,14 @@ function RollupSection({
     );
   }
 
-  // Skeleton heights are fontScale-scaled token line heights: RN scales a
-  // real Text's line box with Dynamic Type but never a dp style value, so a
-  // raw token height matches the settled text only at 1x (the same rule as
-  // `useScaledLineHeight` in ui/States and `scaledLineHeight` in ui/Display).
-  const scaledLineHeight = (lineHeight: number) =>
-    lineHeight * (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1);
-
   if (query.isPending) {
-    // Mirrors the settled geometry box for box, at real line-box heights, so
-    // nothing jumps when the rollup lands: the section header, then the
-    // hero Surface (Spend hero over the 2x2 stat grid, footnote beneath),
-    // then the By-day header over plain day rows. The day rows carry no
-    // avatar square — settled `ListRow`s here have no leading slot — and
-    // the grid is 2x2, never the 3-across `SkeletonStats` default. Heights
-    // are the tokens the settled text uses: hero `display` 44 + caption 18,
-    // stat `overline` 14 / `title2` 30 (+6) / caption detail 18 (+2), and a
-    // day row's body 22 + caption 18 (+2) inside `paddingVertical: sm`.
-    // SectionHeaders stay OUTSIDE every pulse (mirroring OverviewSkeleton):
-    // an accessible pulse groups its descendants into one stop and swallows
-    // descendant heading roles, so heading navigation found nothing while
-    // loading. The hero pulse keeps the default "Loading" announcement;
-    // the By-day pulse is silent (`null`) behind its real heading.
-    return (
-      <Section gap={theme.spacing.xl}>
-        <View>
-          <SectionHeader title="Last 30 completed days" />
-          <SkeletonPulse>
-            <Surface level="base" padding={theme.spacing.lg}>
-              <Skeleton width={56} height={scaledLineHeight(theme.type.overline.lineHeight)} />
-              <Skeleton width="38%" height={scaledLineHeight(theme.type.display.lineHeight)} />
-              <Skeleton
-                width="52%"
-                height={scaledLineHeight(theme.type.caption.lineHeight)}
-                style={{ marginTop: theme.spacing.xxs }}
-              />
-              <View
-                style={{
-                  flexDirection: 'row',
-                  flexWrap: 'wrap',
-                  marginTop: theme.spacing.lg,
-                }}
-              >
-                {[0, 1, 2, 3].map((i) => (
-                  <View
-                    key={i}
-                    style={{
-                      width: '50%',
-                      paddingRight: i % 2 === 0 ? theme.spacing.sm : 0,
-                      paddingBottom: i < 2 ? theme.spacing.lg : 0,
-                    }}
-                  >
-                    <Skeleton
-                      width={56}
-                      height={scaledLineHeight(theme.type.overline.lineHeight)}
-                    />
-                    <Skeleton
-                      width={84}
-                      height={scaledLineHeight(theme.type.title2.lineHeight)}
-                      style={{ marginTop: 6 }}
-                    />
-                    <Skeleton
-                      width="72%"
-                      height={scaledLineHeight(theme.type.caption.lineHeight)}
-                      style={{ marginTop: theme.spacing.xxs }}
-                    />
-                  </View>
-                ))}
-              </View>
-              <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.xxs }}>
-                <Skeleton width="100%" height={scaledLineHeight(theme.type.micro.lineHeight)} />
-                <Skeleton width="86%" height={scaledLineHeight(theme.type.micro.lineHeight)} />
-                <Skeleton width="58%" height={scaledLineHeight(theme.type.micro.lineHeight)} />
-              </View>
-            </Surface>
-          </SkeletonPulse>
-        </View>
-        <View>
-          <SectionHeader title="By day" />
-          <SkeletonPulse accessibilityLabel={null}>
-            <RowGroup density="comfortable">
-              {[0, 1, 2, 3].map((i) => (
-                <View
-                  key={i}
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: theme.spacing.md,
-                    paddingHorizontal: theme.spacing.lg,
-                    paddingVertical: theme.spacing.sm,
-                    minHeight: 44,
-                  }}
-                >
-                  <View style={{ flex: 1 }}>
-                    <Skeleton width="36%" height={scaledLineHeight(theme.type.body.lineHeight)} />
-                    <Skeleton
-                      width="48%"
-                      height={scaledLineHeight(theme.type.caption.lineHeight)}
-                      style={{ marginTop: theme.spacing.xxs }}
-                    />
-                  </View>
-                  <Skeleton width={56} height={scaledLineHeight(theme.type.body.lineHeight)} />
-                </View>
-              ))}
-            </RowGroup>
-          </SkeletonPulse>
-        </View>
-      </Section>
-    );
+    return <RollupPendingSkeleton />;
   }
 
   if (query.isError && query.data === undefined) {
     return (
       <ErrorState
+        announceOnMount
         error={toApiError(query.error)}
         onRetry={() => void query.refetch()}
         busy={query.isFetching}
@@ -1038,14 +1131,19 @@ function RollupSection({
               ? "This is the last loaded result, and it may be out of date. Covers the last 30 completed UTC days — today's requests show up tomorrow."
               : "Covers the last 30 completed UTC days — today's requests show up tomorrow."
           }
+          // One retry per state: on a failed refresh the PartialNotice
+          // above already carries the (alert-semantics) retry, so the
+          // EmptyState drops its duplicate "Check again" button.
           action={
-            <Button
-              label="Check again"
-              variant="secondary"
-              loading={query.isFetching}
-              disabled={query.fetchStatus === 'paused'}
-              onPress={() => void query.refetch()}
-            />
+            query.isError ? undefined : (
+              <Button
+                label="Check again"
+                variant="secondary"
+                loading={query.isFetching}
+                disabled={query.fetchStatus === 'paused'}
+                onPress={() => void query.refetch()}
+              />
+            )
           }
         />
       </View>
@@ -1070,205 +1168,225 @@ function RollupSection({
           paused={query.fetchStatus === 'paused'}
           busy={query.isFetching}
         />
+      ) : query.fetchStatus === 'paused' ? (
+        <Text variant="caption" tone="secondary">
+          Offline — showing the last loaded result.
+        </Text>
       ) : null}
       {/* The header FreshnessNote deliberately gets no `error` prop: the
           PartialNotice above owns the failed refresh + retry, and stating
           it again in the header announced one failure twice. */}
-      <SectionHeader
-        title="Last 30 completed days"
-        action={<FreshnessNote timestamp={query.dataUpdatedAt || null} suffix="" />}
-      />
+      <View>
+        <SectionHeader
+          title="Last 30 completed days"
+          action={<FreshnessNote timestamp={query.dataUpdatedAt || null} suffix="" />}
+        />
+        <Surface level="base" padding={theme.spacing.lg}>
+          {/*
+           * Spend is the featured figure and takes the full width alone; the
+           * four supporting stats then tile a clean 2x2. The previous layout
+           * put all five in one wrapping 50% grid, stranding "Cost per
+           * request" alone in a half-width third row — and when BYOK spend
+           * existed it appended a second half-width cell outside the grid,
+           * breaking the rhythm the eye had just learned.
+           */}
+          {activitySpendFree ? (
+            // Free-only window: a $0.00 Spend hero would bury the traffic that
+            // actually happened, so tokens (fallback requests) take the hero
+            // slot and the zero spend is stated in words, mirroring
+            // Overview/Usage.
+            <View testID="activity-spend-stat" style={{ width: '100%' }}>
+              {summary.totalTokens !== null && summary.totalTokens > 0 ? (
+                <>
+                  <Text variant="overline" tone="tertiary">
+                    Tokens
+                  </Text>
+                  <Text
+                    variant="display"
+                    accessibilityLabel={`${formatInteger(summary.totalTokens)} ${summary.totalTokens === 1 ? 'token' : 'tokens'}`}
+                  >
+                    {formatTokens(summary.totalTokens)}
+                  </Text>
+                </>
+              ) : (
+                <>
+                  <Text variant="overline" tone="tertiary">
+                    Requests
+                  </Text>
+                  <Text
+                    variant="display"
+                    accessibilityLabel={`${formatInteger(summary.requests)} ${summary.requests === 1 ? 'request' : 'requests'}`}
+                  >
+                    {formatInteger(summary.requests)}
+                  </Text>
+                </>
+              )}
+              <Text variant="captionStrong" tone="secondary">
+                All requests free in this window
+              </Text>
+              <Text variant="caption" tone="tertiary">
+                {`${formatInteger(summary.requests)} ${summary.requests === 1 ? 'request' : 'requests'} · ${formatMoney(0)} spend`}
+              </Text>
+            </View>
+          ) : summary.totalCost === 0 && anyUsageUnreported ? (
+            // Credit spend was folded from unreported (`null`) usage: a
+            // measured "$0.00" would be fabricated, so the hero says the
+            // figure was not reported (MoneyDisplay renders null as a dash).
+            // Not gated on requests: a window can fold requests to 0 while
+            // tokens keep it non-empty, and must not fall through to $0.00.
+            <View testID="activity-spend-stat" style={{ width: '100%' }}>
+              <Text variant="overline" tone="tertiary">
+                Spend
+              </Text>
+              <MoneyDisplay amount={null} caption="OpenRouter credit spend not reported" />
+            </View>
+          ) : anyUsageUnreported ? (
+            // Mixed reported/null rows: the total is a reported-rows subtotal,
+            // never the window total — caption it as such (the Cost-per-request
+            // tile dashes the same figure, "Spend not reported").
+            <View testID="activity-spend-stat" style={{ width: '100%' }}>
+              <Text variant="overline" tone="tertiary">
+                Spend
+              </Text>
+              <MoneyDisplay
+                amount={summary.totalCost}
+                caption="OpenRouter credit spend on reported rows only — not reported for every row"
+              />
+            </View>
+          ) : summary.requests > 0 && summary.totalCost === 0 && everyUsageReportedZero ? (
+            // Credit spend measured at exactly $0 but the window is not
+            // proven free (BYOK spend > 0, or BYOK unreported, beside the
+            // BYOK row below): say "no credit spend", never "all free".
+            <View testID="activity-spend-stat" style={{ width: '100%' }}>
+              <Text variant="overline" tone="tertiary">
+                Spend
+              </Text>
+              <MoneyDisplay amount={0} caption="No OpenRouter credit spend" />
+            </View>
+          ) : (
+            <View testID="activity-spend-stat" style={{ width: '100%' }}>
+              <Text variant="overline" tone="tertiary">
+                Spend
+              </Text>
+              <MoneyDisplay amount={summary.totalCost} caption="OpenRouter credit spend only" />
+            </View>
+          )}
 
-      <Surface level="base" padding={theme.spacing.lg}>
-        {/*
-         * Spend is the featured figure and takes the full width alone; the
-         * four supporting stats then tile a clean 2x2. The previous layout
-         * put all five in one wrapping 50% grid, stranding "Cost per
-         * request" alone in a half-width third row — and when BYOK spend
-         * existed it appended a second half-width cell outside the grid,
-         * breaking the rhythm the eye had just learned.
-         */}
-        {activitySpendFree ? (
-          // Free-only window: a $0.00 Spend hero would bury the traffic that
-          // actually happened, so tokens (fallback requests) take the hero
-          // slot and the zero spend is stated in words, mirroring
-          // Overview/Usage.
-          <View testID="activity-spend-stat" style={{ width: '100%' }}>
-            {summary.hasTokens && summary.promptTokens + summary.completionTokens > 0 ? (
-              <>
-                <Text variant="overline" tone="tertiary">
-                  Tokens
-                </Text>
-                <Text
-                  variant="display"
-                  accessibilityLabel={`${formatInteger(summary.promptTokens + summary.completionTokens)} ${summary.promptTokens + summary.completionTokens === 1 ? 'token' : 'tokens'}`}
-                >
-                  {formatTokens(summary.promptTokens + summary.completionTokens)}
-                </Text>
-              </>
-            ) : (
-              <>
-                <Text variant="overline" tone="tertiary">
-                  Requests
-                </Text>
-                <Text
-                  variant="display"
-                  accessibilityLabel={`${formatInteger(summary.requests)} ${summary.requests === 1 ? 'request' : 'requests'}`}
-                >
-                  {formatInteger(summary.requests)}
-                </Text>
-              </>
-            )}
-            <Text variant="captionStrong" tone="secondary">
-              All requests free in this window
-            </Text>
-            <Text variant="caption" tone="tertiary">
-              {`${formatInteger(summary.requests)} ${summary.requests === 1 ? 'request' : 'requests'} · ${formatMoney(0)} spend`}
-            </Text>
-          </View>
-        ) : summary.totalCost === 0 && anyUsageUnreported ? (
-          // Credit spend was folded from unreported (`null`) usage: a
-          // measured "$0.00" would be fabricated, so the hero says the
-          // figure was not reported (MoneyDisplay renders null as a dash).
-          // Not gated on requests: a window can fold requests to 0 while
-          // tokens keep it non-empty, and must not fall through to $0.00.
-          <View testID="activity-spend-stat" style={{ width: '100%' }}>
-            <Text variant="overline" tone="tertiary">
-              Spend
-            </Text>
-            <MoneyDisplay amount={null} caption="OpenRouter credit spend not reported" />
-          </View>
-        ) : summary.requests > 0 && summary.totalCost === 0 && everyUsageReportedZero ? (
-          // Credit spend measured at exactly $0 but the window is not
-          // proven free (BYOK spend > 0, or BYOK unreported, beside the
-          // BYOK row below): say "no credit spend", never "all free".
-          <View testID="activity-spend-stat" style={{ width: '100%' }}>
-            <Text variant="overline" tone="tertiary">
-              Spend
-            </Text>
-            <MoneyDisplay amount={0} caption="No OpenRouter credit spend" />
-          </View>
-        ) : (
-          <View testID="activity-spend-stat" style={{ width: '100%' }}>
-            <Text variant="overline" tone="tertiary">
-              Spend
-            </Text>
-            <MoneyDisplay amount={summary.totalCost} caption="OpenRouter credit spend only" />
-          </View>
-        )}
-
-        <View
-          testID="activity-stat-grid"
-          style={{
-            flexDirection: 'row',
-            flexWrap: 'wrap',
-            marginTop: theme.spacing.lg,
-          }}
-        >
-          <StatGridItem
-            style={cellStyleTopLeft}
-            label="Requests"
-            value={formatInteger(summary.requests)}
-            detail="All endpoints"
-          />
-          <StatGridItem
-            style={cellStyleTopRight}
-            label="Tokens"
-            value={
-              summary.hasTokens
-                ? formatTokens(summary.promptTokens + summary.completionTokens)
-                : '—'
-            }
-            detail={
-              summary.hasTokens
-                ? summary.hasReasoning
-                  ? `${formatTokens(summary.reasoningTokens)} reasoning token${summary.reasoningTokens === 1 ? '' : 's'}`
-                  : 'Reasoning not reported'
-                : 'Token counts not reported'
-            }
-          />
-          <StatGridItem
-            style={cellStyleBottomLeft}
-            label="Active days"
-            value={`${summary.activeDays}/30`}
-            detail="Days with at least one request"
-            reserveLabelLines
-          />
-          <StatGridItem
-            style={{ width: '50%' as const }}
-            label="Cost per request"
-            reserveLabelLines
-            value={formatMoney(anyUsageUnreported ? null : summary.costPerRequest)}
-            detail={
-              anyUsageUnreported
-                ? 'Spend not reported'
-                : summary.tokensPerRequest === null
-                  ? summary.requests === 0
-                    ? 'No requests to average over'
-                    : 'Token counts not reported'
-                  : `with ${formatTokens(summary.tokensPerRequest)} token${summary.tokensPerRequest === 1 ? '' : 's'}`
-            }
-          />
-        </View>
-
-        {/*
-         * BYOK spend is a *separate* ledger, and hiding it makes a BYOK-heavy
-         * account look almost idle. `usage` on an activity row is credit
-         * spend; `byok_usage_inference` is the upstream provider's own cost,
-         * estimated at market rates and billed to the provider rather than to
-         * OpenRouter. Summing them is what OpenRouter's own `total_usage`
-         * metric does, so this row is the only place the app can show the
-         * combined figure without pretending it came from one of them. It is
-         * a divided row inside the same card — full width, below the grid —
-         * never another grid cell. Its `detailLines={4}` is raised only on
-         * this Stat (the default is 2): the long caveat wraps past two lines
-         * on a narrow phone / at larger type, and the tail a 2-line cap drops
-         * is exactly the "estimated at market rates" qualifier that keeps the
-         * figure honest.
-         */}
-        {summary.byokCost > 0 ? (
           <View
+            testID="activity-stat-grid"
             style={{
-              borderTopWidth: theme.hairline,
-              borderColor: theme.colors.separator,
-              paddingTop: theme.spacing.md,
+              flexDirection: 'row',
+              flexWrap: 'wrap',
               marginTop: theme.spacing.lg,
             }}
           >
-            <Stat
-              label="BYOK spend"
-              value={formatMoney(summary.byokCost)}
-              detail="Billed to your provider, not OpenRouter · estimated at market rates"
-              detailLines={4}
+            <StatGridItem
+              style={cellStyleTopLeft}
+              label="Requests"
+              value={formatInteger(summary.requests)}
+              detail="All endpoints"
+            />
+            <StatGridItem
+              style={cellStyleTopRight}
+              label="Tokens"
+              value={summary.totalTokens !== null ? formatTokens(summary.totalTokens) : '—'}
+              detail={
+                summary.totalTokens !== null
+                  ? summary.hasReasoning
+                    ? `${formatTokens(summary.reasoningTokens)} reasoning token${summary.reasoningTokens === 1 ? '' : 's'}`
+                    : 'Reasoning not reported'
+                  : 'Token counts not reported'
+              }
+            />
+            <StatGridItem
+              style={cellStyleBottomLeft}
+              label="Active days"
+              value={`${summary.activeDays}/30`}
+              detail="Days with at least one request"
+              reserveLabelLines
+            />
+            <StatGridItem
+              style={{ width: '50%' as const }}
+              label="Cost per request"
+              reserveLabelLines
+              value={formatMoney(anyUsageUnreported ? null : summary.costPerRequest)}
+              detail={
+                anyUsageUnreported
+                  ? 'Spend not reported'
+                  : summary.tokensPerRequest === null
+                    ? summary.requests === 0
+                      ? 'No requests to average over'
+                      : 'Token counts not reported'
+                    : `with ${formatTokens(summary.tokensPerRequest)} token${summary.tokensPerRequest === 1 ? '' : 's'}`
+              }
             />
           </View>
-        ) : null}
 
-        <Text
-          variant="micro"
-          tone="tertiary"
-          style={{ marginTop: theme.spacing.lg, lineHeight: theme.type.micro.lineHeight }}
-        >
-          {[
-            'Reasoning tokens are already counted inside completion tokens.',
-            summary.byokCost > 0
-              ? `Spend above is OpenRouter credit only. Combined across both ledgers (BYOK estimated at market rates) it is ${formatMoney(summary.totalCost + summary.byokCost)}.`
-              : null,
-            // A zero here means "unreported" (the 'unknown' sentinel is
-            // excluded from the distinct counts), not "zero ran" — omit
-            // that half of the clause rather than stating a phantom count.
-            summary.distinctModels > 0 && summary.distinctProviders > 0
-              ? `${summary.distinctModels} ${summary.distinctModels === 1 ? 'model' : 'models'} across ${summary.distinctProviders} ${summary.distinctProviders === 1 ? 'provider' : 'providers'} ran in the window.`
-              : summary.distinctModels > 0
-                ? `${summary.distinctModels} ${summary.distinctModels === 1 ? 'model' : 'models'} ran in the window.`
-                : summary.distinctProviders > 0
-                  ? `${summary.distinctProviders} ${summary.distinctProviders === 1 ? 'provider' : 'providers'} served the window.`
-                  : null,
-          ]
-            .filter(Boolean)
-            .join(' ')}
-        </Text>
-      </Surface>
+          {/*
+           * BYOK spend is a *separate* ledger, and hiding it makes a BYOK-heavy
+           * account look almost idle. `usage` on an activity row is credit
+           * spend; `byok_usage_inference` is the upstream provider's own cost,
+           * estimated at market rates and billed to the provider rather than to
+           * OpenRouter. Summing them is what OpenRouter's own `total_usage`
+           * metric does, so this row is the only place the app can show the
+           * combined figure without pretending it came from one of them. It is
+           * a divided row inside the same card — full width, below the grid —
+           * never another grid cell. Its `detailLines={4}` is raised only on
+           * this Stat (the default is 2): the long caveat wraps past two lines
+           * on a narrow phone / at larger type, and the tail a 2-line cap drops
+           * is exactly the "estimated at market rates" qualifier that keeps the
+           * figure honest.
+           */}
+          {summary.byokCost > 0 ? (
+            <View
+              style={{
+                borderTopWidth: theme.hairline,
+                borderColor: theme.colors.separator,
+                paddingTop: theme.spacing.md,
+                marginTop: theme.spacing.lg,
+              }}
+            >
+              <Stat
+                label="BYOK spend"
+                value={formatMoney(summary.byokCost)}
+                detail={
+                  anyByokUnreported
+                    ? 'Billed to your provider, not OpenRouter · not reported for every row — reported rows only · estimated at market rates'
+                    : 'Billed to your provider, not OpenRouter · estimated at market rates'
+                }
+                detailLines={4}
+              />
+            </View>
+          ) : null}
+
+          <Text
+            variant="micro"
+            tone="tertiary"
+            style={{ marginTop: theme.spacing.lg, lineHeight: theme.type.micro.lineHeight }}
+          >
+            {[
+              'Reasoning tokens are already counted inside completion tokens.',
+              summary.byokCost > 0
+                ? anyUsageUnreported || anyByokUnreported
+                  ? `Spend above is OpenRouter credit only and may be incomplete: some rows did not report spend. Combined across both ledgers for reported rows (BYOK estimated at market rates) it is ${formatMoney(Math.min(Number.MAX_VALUE, summary.totalCost + summary.byokCost))}.`
+                  : `Spend above is OpenRouter credit only. Combined across both ledgers (BYOK estimated at market rates) it is ${formatMoney(Math.min(Number.MAX_VALUE, summary.totalCost + summary.byokCost))}.`
+                : null,
+              // A zero here means "unreported" (the 'unknown' sentinel is
+              // excluded from the distinct counts), not "zero ran" — omit
+              // that half of the clause rather than stating a phantom count.
+              summary.distinctModels > 0 && summary.distinctProviders > 0
+                ? `${summary.distinctModels} ${summary.distinctModels === 1 ? 'model' : 'models'} across ${summary.distinctProviders} ${summary.distinctProviders === 1 ? 'provider' : 'providers'} ran in the window.`
+                : summary.distinctModels > 0
+                  ? `${summary.distinctModels} ${summary.distinctModels === 1 ? 'model' : 'models'} ran in the window.`
+                  : summary.distinctProviders > 0
+                    ? `${summary.distinctProviders} ${summary.distinctProviders === 1 ? 'provider' : 'providers'} served the window.`
+                    : null,
+            ]
+              .filter(Boolean)
+              .join(' ')}
+          </Text>
+        </Surface>
+      </View>
 
       <View>
         <SectionHeader
@@ -1276,7 +1394,9 @@ function RollupSection({
           action={
             <Text variant="micro" tone="tertiary" tabular>
               {`${datedDays.length} ${datedDays.length === 1 ? 'day' : 'days'}${
-                undatedRows > 0 ? ` · ${undatedRows} undated` : ''
+                undatedRowCount > 0
+                  ? ` · ${undatedRowCount} undated ${undatedRowCount === 1 ? 'row' : 'rows'}`
+                  : ''
               }`}
             </Text>
           }
@@ -1290,6 +1410,8 @@ function RollupSection({
               costReported={day.costReported}
               requests={day.requests}
               tokens={day.tokens}
+              tokensReported={day.tokensReported}
+              rowCount={day.rowCount}
               freeDayMetric={freeDayMetric}
             />
           ))}
@@ -1297,7 +1419,7 @@ function RollupSection({
       </View>
 
       <View>
-        <SectionHeader title="Spend by model" scope="30D" />
+        <SectionHeader title="Spend by model" scope="30D" spokenScope="Last 30 days" />
         {modelDisplay.metric ? (
           <Text variant="caption" tone="tertiary" style={{ marginBottom: theme.spacing.xs }}>
             {activitySpendFree
@@ -1319,7 +1441,7 @@ function RollupSection({
       </View>
 
       <View>
-        <SectionHeader title="Spend by provider" scope="30D" />
+        <SectionHeader title="Spend by provider" scope="30D" spokenScope="Last 30 days" />
         {providerDisplay.metric ? (
           <Text variant="caption" tone="tertiary" style={{ marginBottom: theme.spacing.xs }}>
             {activitySpendFree
@@ -1329,6 +1451,7 @@ function RollupSection({
         ) : null}
         <RankedBars
           items={providerDisplay.items}
+          rankedBy={providerDisplay.metric ?? 'spend'}
           maxRows={ROLLUP_BAR_LIMIT + 1}
           accessibilityLabel={`Spend by provider, ${ROLLUP_WINDOW}${providerDisplay.metric ? `, ${activitySpendFree ? 'all $0, ' : ''}ranked by ${providerDisplay.metric}` : ''}`}
           formatValue={providerFormatValue}
@@ -1354,6 +1477,8 @@ const DayRow = memo(function DayRow({
   costReported,
   requests,
   tokens,
+  tokensReported,
+  rowCount,
   freeDayMetric,
 }: {
   date: string;
@@ -1361,6 +1486,8 @@ const DayRow = memo(function DayRow({
   costReported: boolean;
   requests: number;
   tokens: number;
+  tokensReported: boolean;
+  rowCount: number;
   freeDayMetric: 'tokens' | 'requests' | null;
 }) {
   const theme = useTheme();
@@ -1371,43 +1498,60 @@ const DayRow = memo(function DayRow({
   const dayLabel = date === 'unknown' ? 'Date not reported' : formatDayLabel(date);
   const requestsLabel = `${formatInteger(requests)} ${requests === 1 ? 'request' : 'requests'}`;
   const tokensLabel = `${formatInteger(tokens)} ${tokens === 1 ? 'token' : 'tokens'}`;
+  const tokensNotReportedLabel = 'token counts not reported';
+  // Branch-appropriate visible figures (dated rows): the promoted slot is
+  // cost / tokens / requests by branch; unreported tokens are never spelled
+  // as a folded figure — the tokens slot dashes or is omitted by branch.
+  const branchSubtitle =
+    freeDayMetric === 'tokens'
+      ? `${formatInteger(requests)} req`
+      : freeDayMetric === 'requests'
+        ? undefined
+        : tokensReported
+          ? `${formatInteger(requests)} req · ${formatTokens(tokens)} tok`
+          : 'Token counts not reported';
+  const subtitle =
+    date === 'unknown'
+      ? // Pluralised by the raw row count the bucket folded, with the same
+        // branch figures dated rows show appended (none beyond the label
+        // in the free-requests branch, matching the dated rows there).
+        `${rowCount === 1 ? 'Row' : `${rowCount} rows`} without a date${
+          branchSubtitle ? ` · ${branchSubtitle}` : ''
+        }`
+      : branchSubtitle;
+  const value =
+    freeDayMetric === 'tokens'
+      ? tokensReported
+        ? formatTokens(tokens)
+        : '—'
+      : freeDayMetric === 'requests'
+        ? formatInteger(requests)
+        : costReported
+          ? formatMoney(cost)
+          : '—';
   // One accessibility stop for date + figures, spelled out in full (the
   // visible row abbreviates to "3 req · 150 tok" / "$1.50"), and matched to
   // the metric branch on screen: a free window's rows carry no cost column,
   // so the label does not announce a wall of "$0.00" the visual row
   // deliberately dropped — and the requests branch, where tokens are
   // unreported for every day, does not announce "0 tokens" either. A day
-  // whose spend was never reported announces exactly that, not a folded $0.
+  // whose spend was never reported announces exactly that, not a folded $0;
+  // likewise unreported/partial tokens announce "token counts not reported",
+  // never a folded prompt-only (or zero) figure.
   const dayAccessibilityLabel =
     freeDayMetric === 'requests'
       ? `${dayLabel}, ${requestsLabel}`
       : freeDayMetric === 'tokens'
-        ? `${dayLabel}, ${requestsLabel}, ${tokensLabel}`
-        : `${dayLabel}, ${requestsLabel}, ${tokensLabel}, ${
-            costReported ? formatMoney(cost) : 'spend not reported'
-          }`;
+        ? `${dayLabel}, ${requestsLabel}, ${tokensReported ? tokensLabel : tokensNotReportedLabel}`
+        : `${dayLabel}, ${requestsLabel}, ${
+            tokensReported ? tokensLabel : tokensNotReportedLabel
+          }, ${costReported ? formatMoney(cost) : 'spend not reported'}`;
   return (
     <ListRow
       title={dayLabel}
       accessibilityLabel={dayAccessibilityLabel}
-      subtitle={
-        date === 'unknown'
-          ? 'Row without a date'
-          : freeDayMetric === 'tokens'
-            ? `${formatInteger(requests)} req`
-            : freeDayMetric === 'requests'
-              ? undefined
-              : `${formatInteger(requests)} req · ${formatTokens(tokens)} tok`
-      }
-      value={
-        freeDayMetric === 'tokens'
-          ? formatTokens(tokens)
-          : freeDayMetric === 'requests'
-            ? formatInteger(requests)
-            : costReported
-              ? formatMoney(cost)
-              : '—'
-      }
+      subtitle={subtitle}
+      value={value}
       style={rowStyle}
     />
   );

@@ -17,6 +17,7 @@ import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import { ScrollViewStyleReset } from 'expo-router/html';
 
 import Root from '../+html';
+import { themes } from '../../theme/tokens';
 
 /**
  * The document-title contract is asserted against the root layout's source,
@@ -73,17 +74,22 @@ describe('+html static document', () => {
     expect(types).toContain(ScrollViewStyleReset);
   });
 
+  // Relational, never literal: the pre-hydration paint only matches the
+  // app if these metas/CSS equal the themes' backgrounds, so a token
+  // change without updating `+html.tsx` must turn this suite red — pinning
+  // the hexes on both sides independently stayed green through exactly
+  // that drift.
   it('declares media-scoped theme-color and color-scheme for dark mobile chrome', () => {
     const themeColors = metaProps('theme-color');
     expect(themeColors).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           media: '(prefers-color-scheme: light)',
-          content: '#FCFCFE',
+          content: themes.light.colors.background,
         }),
         expect.objectContaining({
           media: '(prefers-color-scheme: dark)',
-          content: '#03080A',
+          content: themes.dark.colors.background,
         }),
       ])
     );
@@ -95,8 +101,13 @@ describe('+html static document', () => {
     expect(layout).toContain("from 'expo-router/head'");
     // SDK 57's `expo-router/head` has no `Head.Title` subcomponent (neither
     // typed nor at runtime — the native builds are null shims): the helmet
-    // child is the raw `<title>` element.
-    expect(layout).toMatch(/<title>\s*OpenRouter Mobile\s*<\/title>/);
+    // child is the raw `<title>` element. The title is per-route via
+    // `documentTitleForPathname`, whose null/unknown-pathname fallbacks are
+    // the app name — that fallback is the non-empty guarantee for any page
+    // the helper does not name.
+    expect(layout).toMatch(/<title>\{documentTitleForPathname\(pathname\)\}<\/title>/);
+    expect(layout).toContain("if (pathname === null) return 'OpenRouter Mobile';");
+    expect(layout).toContain("return 'OpenRouter Mobile';");
   });
 
   it('paints a scheme-matched document background before hydration', () => {
@@ -105,8 +116,8 @@ describe('+html static document', () => {
       .map((el) => String(propsOf(el).children ?? ''));
     const css = styles.join('\n');
     expect(css).toContain('@media (prefers-color-scheme: dark)');
-    expect(css).toContain('background:#03080A');
+    expect(css).toContain(`background:${themes.dark.colors.background}`);
     expect(css).toContain('@media (prefers-color-scheme: light)');
-    expect(css).toContain('background:#FCFCFE');
+    expect(css).toContain(`background:${themes.light.colors.background}`);
   });
 });

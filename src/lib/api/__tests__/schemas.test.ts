@@ -16,6 +16,7 @@ import {
   byokCredentialListSchema,
   byokCredentialSchema,
   createdApiKeySchema,
+  creditsSchema,
   deleteByokResponseSchema,
   frontendProviderListSchema,
   freeModelQuotaSchema,
@@ -474,13 +475,26 @@ describe('modelEndpointsEnvelopeSchema / zdrEndpointListSchema isolation', () =>
     expect(parsed.data.data.endpoints?.[0]?.provider_name).toBe('OpenAI');
   });
 
-  it('still accepts a null or missing endpoints field, but fails a non-array', () => {
+  it('still accepts a null or missing endpoints field, and a drifted container degrades to null', () => {
     expect(
       modelEndpointsEnvelopeSchema.safeParse({ data: { id: 'x/y', endpoints: null } }).success
     ).toBe(true);
-    expect(
-      modelEndpointsEnvelopeSchema.safeParse({ data: { id: 'x/y', endpoints: 'nope' } }).success
-    ).toBe(false);
+    // Container drift (endpoints as a string, architecture as a string)
+    // degrades to the designed no-providers surface instead of failing
+    // the whole envelope into a retry-forever ErrorState.
+    const drifted = modelEndpointsEnvelopeSchema.safeParse({
+      data: { id: 'x/y', endpoints: 'nope', architecture: 'drifted' },
+    });
+    expect(drifted.success).toBe(true);
+    if (drifted.success) {
+      expect(drifted.data.data.endpoints).toBeNull();
+      expect(drifted.data.data.architecture).toBeNull();
+    }
+    const objectDrift = modelEndpointsEnvelopeSchema.safeParse({
+      data: { id: 'x/y', endpoints: { provider_name: 'OpenAI' } },
+    });
+    expect(objectDrift.success).toBe(true);
+    if (objectDrift.success) expect(objectDrift.data.data.endpoints).toBeNull();
   });
 
   it('drops one malformed ZDR row and keeps the rest', () => {
@@ -1355,8 +1369,12 @@ describe('fetchAllKeyAssignments paging', () => {
     await expect(fetchAllKeyAssignments({ limit: 100 })).rejects.toMatchObject({
       kind: 'server',
     });
-    // One real page plus one repeated page that adds nothing new.
-    expect(callCount).toBe(5);
+    // The first page plus the two speculated pages: the last is over-long
+    // against the reported total, so the seeded sequential fallback
+    // re-runs its dedupe over the leading pages — where the repeated
+    // second page adds nothing new — and rejects without re-reading
+    // page one (the old bare fallback re-walked it: 5 calls).
+    expect(callCount).toBe(3);
   });
 
   it('rejects rather than inflating counts when the route ignores offset (null total)', async () => {
@@ -1405,7 +1423,8 @@ describe('fetchAllKeyAssignments paging', () => {
     await expect(fetchAllKeyAssignments({ limit: 100 })).rejects.toMatchObject({
       kind: 'server',
     });
-    expect(callCount).toBe(5);
+    // Seeded fallback: first page + speculative batch only (see above).
+    expect(callCount).toBe(3);
   });
 });
 
@@ -1485,7 +1504,9 @@ describe('fetchAllMemberAssignments paging', () => {
     await expect(fetchAllMemberAssignments({ limit: 100 })).rejects.toMatchObject({
       kind: 'server',
     });
-    expect(callCount).toBe(5);
+    // Seeded fallback: first page + speculative batch only (see the
+    // fetchAllKeyAssignments twin above).
+    expect(callCount).toBe(3);
   });
 
   it('returns an empty list for an empty first page', async () => {
@@ -2417,6 +2438,59 @@ describe('generation and activity text fields', () => {
   });
 });
 
+/* ------------- generation routing identifiers: 4096 machine cap ------------- */
+
+describe('generationSchema routing identifier fields', () => {
+  const FIELDS = [
+    'upstream_id',
+    'user_agent',
+    'http_referer',
+    'request_id',
+    'workspace_id',
+    'session_id',
+    'response_cache_source_id',
+    'external_user',
+  ] as const;
+
+  it('keeps verbatim routing identifiers past the 256 display cap, bounded at 4096', () => {
+    for (const field of FIELDS) {
+      const long = 'x'.repeat(1000);
+      const parsed = generationSchema.safeParse({ data: { id: 'gen-1', [field]: long } });
+      expect(parsed.success).toBe(true);
+      if (!parsed.success) continue;
+      expect(parsed.data.data[field]).toBe(long);
+
+      const huge = generationSchema.safeParse({
+        data: { id: 'gen-1', [field]: 'y'.repeat(5000) },
+      });
+      expect(huge.success).toBe(true);
+      if (!huge.success) continue;
+      expect([...(huge.data.data[field] ?? '')]).toHaveLength(4096);
+    }
+  });
+
+  it('strips spoofers and trims routing identifiers; blank/drifted degrade to null', () => {
+    const spoofed = ` ${String.fromCodePoint(0x202e)}req${String.fromCodePoint(0x200b)}-1 `;
+    for (const field of FIELDS) {
+      const parsed = generationSchema.safeParse({ data: { id: 'gen-1', [field]: spoofed } });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.data[field]).toBe('req-1');
+
+      const blank = generationSchema.safeParse({ data: { id: 'gen-1', [field]: '   ' } });
+      expect(blank.success).toBe(true);
+      if (blank.success) expect(blank.data.data[field]).toBeNull();
+
+      const drifted = generationSchema.safeParse({ data: { id: 'gen-1', [field]: 42 } });
+      expect(drifted.success).toBe(true);
+      if (drifted.success) expect(drifted.data.data[field]).toBeNull();
+
+      const missing = generationSchema.safeParse({ data: { id: 'gen-1' } });
+      expect(missing.success).toBe(true);
+      if (missing.success) expect(missing.data.data[field]).toBeUndefined();
+    }
+  });
+});
+
 /* --------------------------------- machine strings: '' is null, not a value -- */
 
 describe('strOrNull machine-string coercion', () => {
@@ -2528,6 +2602,43 @@ describe('modelSchema benchmarks bounds', () => {
       artificial_analysis: { intelligence_index: 72 },
       clean_group: 5,
     });
+  });
+
+  it('sanitises metric keys and drops keys blank after sanitising', () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const zwsp = String.fromCodePoint(0x200b);
+    const parsed = modelDetailSchema.safeParse({
+      data: {
+        id: 'a/b',
+        benchmarks: {
+          group: {
+            [` ${rlo}intelligence_index${zwsp} `]: 72,
+            [`${zwsp}${rlo}`]: 1,
+            '   ': 2,
+            elo: 1500,
+          },
+        },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.benchmarks).toEqual({
+      group: { intelligence_index: 72, elo: 1500 },
+    });
+  });
+
+  it('does not let blank-after-sanitising metric keys consume the 32-metric cap', () => {
+    const metrics: Record<string, number> = { [String.fromCodePoint(0x200b)]: 0 };
+    for (let i = 0; i < 32; i += 1) metrics[`m${i}`] = i;
+    const parsed = modelDetailSchema.safeParse({
+      data: { id: 'a/b', benchmarks: { group: metrics } },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const group = parsed.data.data.benchmarks?.group as Record<string, number>;
+    expect(Object.keys(group)).toHaveLength(32);
+    expect(group.m31).toBe(31);
+    expect(group).not.toHaveProperty('m32');
   });
 
   it('caps retained groups at 32 and object metrics per group at 32', () => {
@@ -3062,5 +3173,251 @@ describe('secret strip covers guardrail/assignment/keyInfo/generation records', 
     expect(json).not.toContain('SHALLOW-SECRET');
     const row = parsed.data.data[0] as unknown as Record<string, unknown>;
     expect(row.metadata).toMatchObject({ keep_me: 'yes' });
+  });
+});
+
+/* ------------------------- gauntlet round 8 (fix-19) regressions -------- */
+
+describe('createdApiKeySchema key bound (#0)', () => {
+  const base = { hash: 'h1', name: 'ci' };
+
+  it('accepts a real-length key and a 4096-char key, rejects empty and over-long', () => {
+    expect(createdApiKeySchema.safeParse({ key: 'sk-or-v1-abc', data: base }).success).toBe(true);
+    expect(createdApiKeySchema.safeParse({ key: 'k'.repeat(4096), data: base }).success).toBe(true);
+    expect(createdApiKeySchema.safeParse({ key: '', data: base }).success).toBe(false);
+    expect(createdApiKeySchema.safeParse({ key: 'k'.repeat(4097), data: base }).success).toBe(
+      false
+    );
+    expect(createdApiKeySchema.safeParse({ key: 'k'.repeat(100_000), data: base }).success).toBe(
+      false
+    );
+  });
+});
+
+describe('endpointStatus string sanitisation (#2)', () => {
+  it('maps numeric strings through the number rule instead of rendering bare digits', () => {
+    expect(modelEndpointSchema.safeParse({ status: '0' }).data?.status).toBe('live');
+    expect(modelEndpointSchema.safeParse({ status: ' 0 ' }).data?.status).toBe('live');
+    expect(modelEndpointSchema.safeParse({ status: '-2' }).data?.status).toBe('degraded');
+    expect(modelEndpointSchema.safeParse({ status: '3' }).data?.status).toBeNull();
+    expect(modelEndpointSchema.safeParse({ status: '200.5' }).data?.status).toBeNull();
+  });
+
+  it('strips BiDi/control characters and caps length on string statuses', () => {
+    const parsed = modelEndpointSchema.safeParse({ status: '‮ev\u0007il‏' });
+    expect(parsed.data?.status).toBe('evil');
+    expect(modelEndpointSchema.safeParse({ status: '   ' }).data?.status).toBeNull();
+    expect(modelEndpointSchema.safeParse({ status: '‮\u0007' }).data?.status).toBeNull();
+    const huge = modelEndpointSchema.safeParse({ status: 'a'.repeat(5000) });
+    expect(huge.data?.status).toHaveLength(256);
+  });
+
+  it('passes ordinary word statuses through trimmed', () => {
+    expect(modelEndpointSchema.safeParse({ status: ' live ' }).data?.status).toBe('live');
+  });
+});
+
+describe('impossible numeric values degrade to null (#3)', () => {
+  it('nulls negative durations/discount/upstream cost on generation, keeps fractions and refunds', () => {
+    const parsed = generationSchema.safeParse({
+      data: {
+        id: 'gen-abc123',
+        latency: -1.2,
+        first_byte_time: '-5',
+        generation_time: 2.5,
+        moderation_latency: -1,
+        cache_discount: -5,
+        upstream_inference_cost: -0.01,
+        total_cost: -1.25,
+        usage: -2,
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const gen = parsed.data.data;
+    expect(gen.latency).toBeNull();
+    expect(gen.first_byte_time).toBeNull();
+    expect(gen.generation_time).toBe(2.5);
+    expect(gen.moderation_latency).toBeNull();
+    expect(gen.cache_discount).toBeNull();
+    expect(gen.upstream_inference_cost).toBeNull();
+    // Refunds legitimately stay negative.
+    expect(gen.total_cost).toBe(-1.25);
+    expect(gen.usage).toBe(-2);
+  });
+
+  it('nulls negative/fractional provider status and negative latency', () => {
+    const parsed = generationSchema.safeParse({
+      data: {
+        id: 'gen-abc123',
+        provider_responses: [
+          { status: -1, latency: -3, provider_name: 'OpenAI' },
+          { status: '200.5', latency: 1.5, provider_name: 'Anthropic' },
+          { status: 200, latency: 10, provider_name: 'XAI' },
+        ],
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const rows = parsed.data.data.provider_responses ?? [];
+    expect(rows[0]?.status).toBeNull();
+    expect(rows[0]?.latency).toBeNull();
+    expect(rows[1]?.status).toBeNull();
+    expect(rows[1]?.latency).toBe(1.5);
+    expect(rows[2]?.status).toBe(200);
+  });
+
+  it('nulls negative/fractional content-error status and attempt code', () => {
+    const parsed = generationContentSchema.safeParse({
+      data: {
+        error: {
+          status: 200.5,
+          previous_errors: [
+            { code: -1, message: 'boom' },
+            { code: 502, message: 'later' },
+          ],
+        },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.error?.status).toBeNull();
+    expect(parsed.data.data.error?.previous_errors?.[0]?.code).toBeNull();
+    expect(parsed.data.data.error?.previous_errors?.[1]?.code).toBe(502);
+  });
+});
+
+describe('secret strip: hash exemption removed, extended stems, value pattern (#4)', () => {
+  it('drops a nested key_hash carrying plaintext while keeping the declared root hash fields', () => {
+    const parsed = apiKeyListSchema.safeParse({
+      data: [
+        {
+          hash: 'declared-hash',
+          allowed_api_key_hashes: ['hh1', 'hh2'],
+          metadata: { key_hash: 'PLAINTEXT-AT-NESTED', keyhash: 'PLAINTEXT-2' },
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const json = JSON.stringify(parsed.data);
+    expect(json).not.toContain('PLAINTEXT-AT-NESTED');
+    expect(json).not.toContain('PLAINTEXT-2');
+    const row = parsed.data.data[0] as unknown as Record<string, unknown>;
+    expect(row.hash).toBe('declared-hash');
+    expect(row.allowed_api_key_hashes).toEqual(['hh1', 'hh2']);
+  });
+
+  it('keeps the declared key_assignment key_hash at the root', () => {
+    const parsed = keyAssignmentListSchema.safeParse({
+      data: [{ id: 'a1', key_hash: 'h-root', keyhash: 'drop-me' }],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data[0]?.key_hash).toBe('h-root');
+    expect(JSON.stringify(parsed.data)).not.toContain('drop-me');
+  });
+
+  it('drops key_data/secret_payload/token_data/key_raw/values-family field names', () => {
+    const parsed = apiKeyListSchema.safeParse({
+      data: [
+        {
+          hash: 'h1',
+          key_data: 'KD-1',
+          keyData: 'KD-2',
+          secret_payload: 'SP-1',
+          token_data: 'TD-1',
+          key_raw: 'KR-1',
+          values: 'VAL-1',
+          token_values: 'VAL-2',
+          nested: { key_data: 'KD-3', keep_me: 'yes' },
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const json = JSON.stringify(parsed.data);
+    for (const secret of ['KD-1', 'KD-2', 'SP-1', 'TD-1', 'KR-1', 'VAL-1', 'VAL-2', 'KD-3']) {
+      expect(json).not.toContain(secret);
+    }
+    expect(json).toContain('yes');
+  });
+
+  it('drops innocently-named fields whose VALUE is a key or a Bearer credential', () => {
+    const parsed = keyInfoSchema.safeParse({
+      data: {
+        label: 'mine',
+        note: 'sk-or-v1-abcdefgh12345678',
+        hint: 'Bearer abcdefghij',
+        nested: { memo: 'prefix sk-or-v1-ZZZZ12345678 suffix', keep_me: 'yes' },
+        tags: ['ok', 'sk-or-v1-abcdefgh12345678'],
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const json = JSON.stringify(parsed.data);
+    expect(json).not.toContain('abcdefgh12345678');
+    expect(json).not.toContain('Bearer abcdefghij');
+    expect(json).not.toContain('ZZZZ12345678');
+    expect(json).toContain('yes');
+    const tags = (parsed.data.data as unknown as Record<string, unknown>).tags;
+    expect(tags).toEqual(['ok', '']);
+  });
+
+  it('allowlist-picks credits and activity rows so parked secrets never ride along', () => {
+    const credits = creditsSchema.safeParse({
+      data: { total_credits: 100, total_usage: 40, api_key: 'CRED-SECRET', token_value: 'CRED-2' },
+    });
+    expect(credits.success).toBe(true);
+    if (credits.success) {
+      expect(credits.data.data.total_credits).toBe(100);
+      expect(JSON.stringify(credits.data)).not.toContain('CRED-SECRET');
+      expect(JSON.stringify(credits.data)).not.toContain('CRED-2');
+    }
+
+    const activity = activitySchema.safeParse({
+      data: [
+        {
+          date: '2026-09-27',
+          model: 'openai/gpt-x',
+          usage: '1.25',
+          api_key: 'ACT-SECRET',
+          token_value: 'ACT-2',
+          session: 'ACT-3',
+        },
+      ],
+    });
+    expect(activity.success).toBe(true);
+    if (activity.success) {
+      expect(activity.data.data).toHaveLength(1);
+      expect(activity.data.data[0]?.usage).toBe(1.25);
+      const json = JSON.stringify(activity.data);
+      expect(json).not.toContain('ACT-SECRET');
+      expect(json).not.toContain('ACT-2');
+      expect(json).not.toContain('ACT-3');
+    }
+  });
+});
+
+describe('analyticsQuerySchema per-row isolation (#5)', () => {
+  it('drops a null/non-object row and keeps the valid rows beside it', () => {
+    const parsed = analyticsQuerySchema.safeParse({
+      data: {
+        data: [
+          null,
+          { date__day: '2026-09-27', total_usage: '1.25' },
+          'nope',
+          42,
+          { total_usage: 2 },
+        ],
+        metadata: { query_time_ms: 3, row_count: 5 },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.data).toEqual([
+      { date__day: '2026-09-27', total_usage: '1.25' },
+      { total_usage: 2 },
+    ]);
   });
 });

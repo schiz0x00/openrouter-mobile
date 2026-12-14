@@ -433,6 +433,25 @@ export function hasImpossibleCalendarPrefix(value: string): boolean {
 }
 
 /**
+ * UTC calendar-day label for a *single-bucket* readout (the scrub readout and
+ * the peak captions, which route through `formatBucketReadout`): the year is
+ * included whenever the bucket falls outside the current UTC year, mirroring
+ * `formatTimestamp`'s outside-this-year rule for instants. Without it, a
+ * January 30D/90D window's prior-December buckets read as the *coming*
+ * December — the axis tick (`formatBucketLabel`) deliberately stays yearless
+ * for width, but a readout names one bucket, so there the year is spent.
+ * Compared in UTC because day/week buckets are UTC calendar days: a
+ * UTC-midnight bucket in a negative-offset zone is the previous *local*
+ * year at New Year, and the local comparison would force (or drop) the year
+ * for the wrong day.
+ */
+function utcDayReadoutLabel(date: Date): string {
+  return date.getUTCFullYear() === currentUtcYear()
+    ? utcDayFormat().format(date)
+    : utcDayYearFormat().format(date);
+}
+
+/**
  * Date+time label for the inspected bucket (axis stays time-only).
  *
  * Hour readouts carry the UTC offset: the readout is the one place a user
@@ -441,12 +460,15 @@ export function hasImpossibleCalendarPrefix(value: string): boolean {
  * the offset is what tells the EDT hour from the EST hour. Week readouts
  * say `week of …`: the value is a 7-day total beginning on that date, and a
  * bare `Sep 28` over a seven-day figure presents the week as one day.
+ * Day/week readouts carry the year outside the current UTC year (see
+ * `utcDayReadoutLabel`), so a cross-year window's December buckets cannot
+ * be mistaken for next December's.
  */
 export function formatBucketReadout(date: Date, granularity: TimeRange['granularity']): string {
   if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '—';
   if (granularity === 'hour') return formatTimestamp(date, { timeZoneName: true });
-  if (granularity === 'week') return `week of ${formatBucketLabel(date, 'day')}`;
-  return formatBucketLabel(date, granularity);
+  if (granularity === 'week') return `week of ${utcDayReadoutLabel(date)}`;
+  return utcDayReadoutLabel(date);
 }
 
 /**
@@ -465,6 +487,23 @@ function currentLocalYear(): number {
   if (currentYearCache && now < currentYearCache.expiresAt) return currentYearCache.year;
   const year = new Date(now).getFullYear();
   currentYearCache = { year, expiresAt: new Date(year + 1, 0, 1).getTime() };
+  return year;
+}
+
+/**
+ * The current UTC year, cached until Jan 1 (UTC) of next year — the same
+ * `formatTimestamp` cache, cut on the UTC boundary `utcDayReadoutLabel`
+ * compares against. Kept separate from `currentLocalYear`: the two years
+ * differ around New Year in every non-UTC zone, which is exactly where
+ * the readout's year decision is being made.
+ */
+let currentUtcYearCache: { year: number; expiresAt: number } | undefined;
+
+function currentUtcYear(): number {
+  const now = Date.now();
+  if (currentUtcYearCache && now < currentUtcYearCache.expiresAt) return currentUtcYearCache.year;
+  const year = new Date(now).getUTCFullYear();
+  currentUtcYearCache = { year, expiresAt: Date.UTC(year + 1, 0, 1) };
   return year;
 }
 
@@ -735,6 +774,25 @@ export function formatCountdown(ms: number): string {
   const restHours = hours % 24;
   if (restHours === 0) return `in ${days}d`;
   return `in ${days}d ${restHours}h`;
+}
+
+/**
+ * A bounded, never-understated wait for a `Retry-After` the server imposed:
+ * "45 seconds", "2m", "1h 30m", "3d" (no leading "in").
+ *
+ * `formatCountdown` floors every unit (right for a cap-reset countdown, wrong
+ * here: 90s floored to "1m" invites a retry 30s early), so waits of a minute
+ * or more are first rounded *up* to the next whole minute. The result is
+ * bounded at every scale, where `formatDuration` grows unbounded minutes
+ * ("180 m 00 s"). This is the one copy: `ErrorState`'s wait prose/button and
+ * Connect's retry-after hint all read here.
+ */
+export function formatWaitDuration(ms: number): string {
+  if (ms < 60_000) {
+    const seconds = Math.ceil(ms / 1000);
+    return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  }
+  return formatCountdown(Math.ceil(ms / 60_000) * 60_000).replace(/^in /, '');
 }
 
 /**

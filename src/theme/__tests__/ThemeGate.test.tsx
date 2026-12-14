@@ -16,8 +16,10 @@ import { act, render, waitFor } from '@testing-library/react-native';
 import React, { useState } from 'react';
 import { AccessibilityInfo, Appearance, Text } from 'react-native';
 
+import { clearAppStorageWritesSuppressed } from '../../lib/storage/storageWriteSuppression';
 import {
   BOOT_DEADLINE_MS,
+  pendingThemePreference,
   resetStoredThemePreferenceForTests,
   ThemeGate,
   ThemeProvider,
@@ -32,10 +34,25 @@ import {
 // in the file: the gating test drives a mock behind a mutable flag instead
 // (the `States.test.tsx` pattern), reset in `beforeEach` below.
 let mockWritesSuppressed = false;
+// The flush-on-lift registry behind the same mutable flag: the provider
+// registers its pending-preference replay here, and the mock's clear
+// fires it exactly as the real module's `clearAppStorageWritesSuppressed`
+// (the vault's reconnect lift) does.
+const mockRestoreCallbacks = new Set<() => void>();
 jest.mock('../../lib/storage/storageWriteSuppression', () => ({
   isAppStorageWriteSuppressed: () => mockWritesSuppressed,
   suppressAppStorageWrites: () => {
     mockWritesSuppressed = true;
+  },
+  clearAppStorageWritesSuppressed: () => {
+    mockWritesSuppressed = false;
+    for (const callback of [...mockRestoreCallbacks]) callback();
+  },
+  onAppStorageWritesRestored: (callback: () => void) => {
+    mockRestoreCallbacks.add(callback);
+    return () => {
+      mockRestoreCallbacks.delete(callback);
+    };
   },
 }));
 
@@ -155,6 +172,11 @@ async function mount(initiallyFocused: boolean) {
 
 beforeEach(async () => {
   mockWritesSuppressed = false;
+  // Drop any restore registration a prior mount left behind: the reset
+  // below also clears the provider's pending preference, so a stale
+  // callback firing later in this test could only flush into a store
+  // this test did not set up.
+  mockRestoreCallbacks.clear();
   resetStoredThemePreferenceForTests();
   // The seam clears the module cache; clearing storage too keeps a prior
   // test's `setPreference` press from becoming this test's seeded preference
@@ -319,6 +341,51 @@ test('post-wipe suppression skips theme persistence but not the in-memory choice
   }
 });
 
+test('a choice made while suppressed is flushed when suppression lifts (the reconnect)', async () => {
+  // Flush-on-lift: the suppressed write above is skipped, not dropped —
+  // the choice is recorded pending, and the reconnect lift (the vault's
+  // `clearAppStorageWritesSuppressed`, mocked here) replays it through
+  // the same write path, so a theme chosen between wipe and reconnect
+  // does not revert at the next relaunch.
+  const { press, text } = await mount(true);
+  storageMock.setItem.mockClear();
+  storageMock.removeItem.mockClear();
+  mockWritesSuppressed = true;
+  try {
+    await press('dark');
+    await act(async () => {});
+    expect(storageMock.setItem).not.toHaveBeenCalledWith('or.theme.v1', 'dark');
+    expect(storageStore.has('or.theme.v1')).toBe(false);
+
+    await act(async () => {
+      clearAppStorageWritesSuppressed();
+    });
+    await waitFor(() => expect(storageStore.get('or.theme.v1')).toBe('dark'));
+    expect(text()).toBe('a:dark');
+
+    // The `system` replay is the removeItem twin — and the pending slot
+    // is empty after a landed flush, so a second lift writes nothing.
+    mockWritesSuppressed = true;
+    await press('system');
+    await act(async () => {});
+    expect(storageStore.get('or.theme.v1')).toBe('dark');
+    storageMock.removeItem.mockClear();
+    await act(async () => {
+      clearAppStorageWritesSuppressed();
+    });
+    await waitFor(() => expect(storageStore.has('or.theme.v1')).toBe(false));
+    expect(storageMock.removeItem).toHaveBeenCalledWith('or.theme.v1');
+    storageMock.removeItem.mockClear();
+    await act(async () => {
+      clearAppStorageWritesSuppressed();
+    });
+    await act(async () => {});
+    expect(storageMock.removeItem).not.toHaveBeenCalled();
+  } finally {
+    mockWritesSuppressed = false;
+  }
+});
+
 test('a failed theme write is recorded as persistFailed until a write succeeds', async () => {
   // The write failure used to be swallowed in the setPreference catch, so
   // Settings claimed the choice was remembered when it never reached
@@ -350,6 +417,98 @@ test('a failed theme write is recorded as persistFailed until a write succeeds',
     });
     await waitFor(() => expect(r.getByTestId('persist-failed').props.children).toBe('false'));
     expect(storageStore.get('or.theme.v1')).toBe('light');
+  } finally {
+    if (originalSetItem) storageMock.setItem.mockImplementation(originalSetItem);
+  }
+});
+
+test('a suppressed theme write is reported, recorded pending, and flushed when writes are restored', async () => {
+  // The suppression skip used to return silently, so Settings kept
+  // claiming the choice was remembered. It now records the choice as
+  // pending and raises `persistFailed` (Settings' warning caption and
+  // announce cover it, including after the lift), and the provider's
+  // flush-on-lift registration replays the pending choice through the
+  // normal write chain when a reconnect restores writes — clearing both
+  // the flag and the pending record — instead of the choice silently
+  // reverting at the next relaunch.
+  const r = await render(
+    <ThemeProvider>
+      <PersistFailedProbe />
+    </ThemeProvider>
+  );
+  storageMock.setItem.mockClear();
+  mockWritesSuppressed = true;
+  try {
+    await act(async () => {
+      r.getByTestId('pf-dark').props.onPress();
+    });
+    await waitFor(() => expect(r.getByTestId('persist-failed').props.children).toBe('true'));
+    expect(pendingThemePreference).toBe('dark');
+    expect(storageMock.setItem).not.toHaveBeenCalledWith('or.theme.v1', 'dark');
+    expect(storageStore.has('or.theme.v1')).toBe(false);
+
+    await act(async () => {
+      clearAppStorageWritesSuppressed();
+    });
+    await waitFor(() => expect(r.getByTestId('persist-failed').props.children).toBe('false'));
+    expect(storageStore.get('or.theme.v1')).toBe('dark');
+    expect(pendingThemePreference).toBeNull();
+  } finally {
+    mockWritesSuppressed = false;
+  }
+});
+
+test('a wedged theme write times out at 5s instead of pinning the write chain', async () => {
+  // The chain callback awaits the native write: without the same 5s
+  // deadline `preferences.ts` puts on the visibility write, one
+  // never-settling `setItem` would wedge `themeWriteChain` and every
+  // later toggle behind it for the whole session. The timeout must
+  // settle the first write as a failure and let the queued toggle run.
+  const originalSetItem = storageMock.setItem.getMockImplementation();
+  let wedged = true;
+  storageMock.setItem.mockImplementation(async (key: string, value: string) => {
+    if (wedged) return new Promise<void>(() => {});
+    storageStore.set(key, value);
+  });
+  try {
+    const r = await render(
+      <ThemeProvider>
+        <PersistFailedProbe />
+      </ThemeProvider>
+    );
+    storageMock.setItem.mockClear();
+    jest.useFakeTimers();
+    try {
+      await act(async () => {
+        r.getByTestId('pf-dark').props.onPress();
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(storageMock.setItem).toHaveBeenCalledWith('or.theme.v1', 'dark');
+
+      // A second toggle queues behind the wedged write, unissued.
+      await act(async () => {
+        r.getByTestId('pf-light').props.onPress();
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(storageMock.setItem).not.toHaveBeenCalledWith('or.theme.v1', 'light');
+
+      wedged = false;
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(5_000);
+      });
+      await act(async () => {});
+      // The wedged write timed out as a failure; the queued write then
+      // landed, clearing the flag and the pending record.
+      expect(storageStore.get('or.theme.v1')).toBe('light');
+      expect(r.getByTestId('persist-failed').props.children).toBe('false');
+      expect(pendingThemePreference).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
   } finally {
     if (originalSetItem) storageMock.setItem.mockImplementation(originalSetItem);
   }

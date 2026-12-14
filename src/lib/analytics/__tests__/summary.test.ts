@@ -985,6 +985,11 @@ describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel',
     const extended = [
       0x034f, 0x2065, 0xfff9, 0xfffa, 0xfffb, 0x17b4, 0x17b5, 0x115f, 0x1160, 0x3164, 0xffa0,
       0xfe00, 0xfe0e,
+      // Lockstep additions from `rows.ts`: U+070F, U+08E2, the
+      // U+180B–U+180F Mongolian range (superset of U+180E), U+206A–U+206F
+      // (extending U+2060–U+2069), U+2800, and U+FFF0–U+FFF8 (extending
+      // U+FFF9–U+FFFB).
+      0x070f, 0x08e2, 0x180b, 0x180f, 0x206a, 0x206f, 0x2800, 0xfff0, 0xfff8,
     ];
     for (const cp of extended) {
       const ch = String.fromCodePoint(cp);
@@ -1008,6 +1013,44 @@ describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel',
       expect(s.distinctProviders).toBe(1);
       expect(s.topModels[0]?.key).toBe('openai/gpt-5');
       expect(s.topModels[0]?.label).toBe('openai/gpt-5');
+      expect(s.topProviders[0]?.key).toBe('P1');
+      expect(s.topProviders[0]?.label).toBe('P1');
+    }
+  });
+
+  it('strips supplementary-plane invisibles interleaved in activity labels (lockstep with rows.ts)', () => {
+    // `rows.ts`'s supplementary-plane additions: U+E0100–U+E01EF
+    // variation selectors, U+1BCA0–U+1BCA3 shorthand format controls and
+    // U+1D173–U+1D182 musical format specials. Interleaved between every
+    // character (via `String.fromCodePoint`, since none is a single
+    // UTF-16 code unit), they must group — and label — exactly as the
+    // clean spelling in both the prose label and the identifier key.
+    const supplementary = [0xe0100, 0xe0101, 0xe01ef, 0x1bca0, 0x1bca3, 0x1d173, 0x1d182];
+    for (const cp of supplementary) {
+      const ch = String.fromCodePoint(cp);
+      const decoratedModel = 'openai/gpt-5'.split('').join(ch);
+      const s = summarizeActivity([
+        {
+          date: '2026-09-27',
+          model: decoratedModel,
+          provider_name: `P${ch}1`,
+          usage: 2,
+          requests: 1,
+        },
+        {
+          date: '2026-09-27',
+          model: 'openai/gpt-5',
+          provider_name: 'P1',
+          usage: 1,
+          requests: 1,
+        },
+      ] as never[]);
+      expect(s.distinctModels).toBe(1);
+      expect(s.distinctProviders).toBe(1);
+      expect(s.topModels).toHaveLength(1);
+      expect(s.topModels[0]?.key).toBe('openai/gpt-5');
+      expect(s.topModels[0]?.label).toBe('openai/gpt-5');
+      expect(s.topModels[0]?.value).toBe(3);
       expect(s.topProviders[0]?.key).toBe('P1');
       expect(s.topProviders[0]?.label).toBe('P1');
     }
@@ -1136,5 +1179,165 @@ describe('validCalendarDay: strict calendar round-trip', () => {
     expect(validCalendarDay('')).toBeNull();
     expect(validCalendarDay(null)).toBeNull();
     expect(validCalendarDay(undefined)).toBeNull();
+  });
+});
+
+describe('saturating accumulation: huge finite sums stay renderable, never Infinity', () => {
+  it('summarizeActivity clamps two 1e308 spend rows at MAX_VALUE instead of Infinity', () => {
+    // Each row alone renders fine (exponential notation); the unchecked sum
+    // overflowed to Infinity, which the formatters dash — reading as
+    // "not reported" under a "credit spend only" caption for a reported value.
+    const s = summarizeActivity([
+      { date: '2026-01-01', model: 'a/model', usage: 1e308, requests: 1 },
+      { date: '2026-01-02', model: 'a/model', usage: 1e308, requests: 1 },
+    ] as never[]);
+    expect(s.totalCost).toBe(Number.MAX_VALUE);
+    expect(Number.isFinite(s.totalCost)).toBe(true);
+    expect(s.hasSpend).toBe(true);
+    expect(s.costPerRequest).toBe(Number.MAX_VALUE / 2);
+    expect(s.topModels[0]?.value).toBe(Number.MAX_VALUE);
+  });
+
+  it('summarizeActivity saturates token sums and the reportable total', () => {
+    const s = summarizeActivity([
+      {
+        date: '2026-01-01',
+        model: 'a/model',
+        usage: 0,
+        requests: 1,
+        prompt_tokens: 1e308,
+        completion_tokens: 1e308,
+      },
+      {
+        date: '2026-01-01',
+        model: 'a/model',
+        usage: 0,
+        requests: 1,
+        prompt_tokens: 1e308,
+        completion_tokens: 1e308,
+      },
+    ] as never[]);
+    expect(s.promptTokens).toBe(Number.MAX_VALUE);
+    expect(s.completionTokens).toBe(Number.MAX_VALUE);
+    expect(s.totalTokens).toBe(Number.MAX_VALUE);
+    expect(s.totalTokensReported).toBe(true);
+    expect(Number.isFinite(s.tokensPerRequest ?? NaN)).toBe(true);
+  });
+
+  it('summarizeRows saturates spend and request sums', () => {
+    const s = summarizeRows([
+      { total_usage: 1e308, request_count: 1 },
+      { total_usage: 1e308, request_count: 1 },
+    ]);
+    expect(s.totalCost).toBe(Number.MAX_VALUE);
+    expect(s.costPerRequest).toBe(Number.MAX_VALUE / 2);
+  });
+
+  it('summarizeBalance saturates the difference of opposite extremes', () => {
+    const b = summarizeBalance({ total_credits: 1e308, total_usage: -1e308 });
+    expect(b.remaining).toBe(Number.MAX_VALUE);
+    expect(Number.isFinite(b.remaining ?? NaN)).toBe(true);
+  });
+});
+
+describe('tokens_total-only rows: a reported total is a reportable total', () => {
+  it('summarizeRows derives totalTokens/tokensPerRequest from tokens_total when halves are absent', () => {
+    // The anticipated-by-the-picker shape: neither half, only the total.
+    // `hasTokens` keeps its both-halves meaning, but the total must not
+    // read "tokens not reported" beside a chart plotting the same total.
+    const s = summarizeRows([{ request_count: 10, tokens_total: 5000 }]);
+    expect(s.hasTokens).toBe(false);
+    expect(s.tokensReported).toBe(false);
+    expect(s.totalTokensReported).toBe(true);
+    expect(s.totalTokens).toBe(5000);
+    expect(s.tokensPerRequest).toBe(500);
+    expect(s.hasActivity).toBe(true);
+  });
+
+  it('prefers a server-reported total over a prompt-only halves sum', () => {
+    const s = summarizeRows([{ request_count: 2, tokens_prompt: 100, tokens_total: 500 }]);
+    expect(s.hasTokens).toBe(false);
+    expect(s.totalTokens).toBe(500);
+    expect(s.tokensPerRequest).toBe(250);
+  });
+
+  it('prefers the complete halves sum when both halves were reported', () => {
+    const s = summarizeRows([
+      { request_count: 1, tokens_prompt: 10, tokens_completion: 5, tokens_total: 999 },
+    ]);
+    expect(s.hasTokens).toBe(true);
+    expect(s.totalTokens).toBe(15);
+    expect(s.tokensPerRequest).toBe(15);
+  });
+
+  it('a prompt-only halves sum with no reported total still has no total', () => {
+    const s = summarizeRows([{ request_count: 2, tokens_prompt: 100 }]);
+    expect(s.totalTokensReported).toBe(false);
+    expect(s.totalTokens).toBeNull();
+    expect(s.tokensPerRequest).toBeNull();
+  });
+
+  it('a measured-zero total is reported (totalTokens 0), without inventing activity', () => {
+    const s = summarizeRows([{ tokens_total: 0 }]);
+    expect(s.totalTokensReported).toBe(true);
+    expect(s.totalTokens).toBe(0);
+    expect(s.hasActivity).toBe(false);
+  });
+
+  it('summarizeActivity exposes totalTokens only for the complete pair', () => {
+    const both = summarizeActivity([
+      { date: '2026-01-01', model: 'a/model', prompt_tokens: 10, completion_tokens: 5 },
+    ] as never[]);
+    expect(both.totalTokens).toBe(15);
+    expect(both.totalTokensReported).toBe(true);
+    const promptOnly = summarizeActivity([
+      { date: '2026-01-01', model: 'a/model', prompt_tokens: 10 },
+    ] as never[]);
+    expect(promptOnly.totalTokens).toBeNull();
+    expect(promptOnly.totalTokensReported).toBe(false);
+  });
+});
+
+describe('spillover: summarizeActivity/summarizeRows skip non-object rows', () => {
+  it('summarizeActivity does not throw on [null, junk, validRow] and keeps the valid row', () => {
+    // Defence in depth for direct callers bypassing the schema (which now
+    // isolates null rows): a null/non-object element used to throw on
+    // `row.usage` and take every neighbour's totals down with it.
+    const rows = [
+      null,
+      'junk',
+      42,
+      {
+        date: '2026-09-27',
+        model: 'openai/gpt-5',
+        provider_name: 'OpenAI',
+        usage: 2,
+        requests: 3,
+        prompt_tokens: 10,
+        completion_tokens: 5,
+      },
+    ] as unknown as Parameters<typeof summarizeActivity>[0];
+    const s = summarizeActivity(rows);
+    expect(s.totalCost).toBe(2);
+    expect(s.requests).toBe(3);
+    expect(s.distinctModels).toBe(1);
+    expect(s.topModels[0]?.key).toBe('openai/gpt-5');
+    const empty = summarizeActivity([null] as unknown as Parameters<typeof summarizeActivity>[0]);
+    expect(empty.isEmpty).toBe(true);
+    expect(empty.spendFree).toBe(false);
+  });
+
+  it('summarizeRows does not throw on [null, junk, validRow] and keeps the valid row', () => {
+    const rows = [
+      null,
+      'junk',
+      42,
+      { total_usage: 5, request_count: 2, tokens_prompt: 10, tokens_completion: 5 },
+    ] as unknown as Parameters<typeof summarizeRows>[0];
+    const s = summarizeRows(rows);
+    expect(s.totalCost).toBe(5);
+    expect(s.requests).toBe(2);
+    expect(s.hasSpend).toBe(true);
+    expect(s.totalTokens).toBe(15);
   });
 });

@@ -20,6 +20,7 @@ jest.mock('expo-router', () => ({
 import { useIsFocused } from 'expo-router';
 
 import * as openrouter from '../../lib/api/openrouter';
+import { ApiError } from '../../lib/api/errors';
 import { buildTimeRange, type TimeRange } from '../../lib/format/dates';
 import {
   nowBucketStart,
@@ -29,8 +30,10 @@ import {
   useNowBucket,
   useOverviewAnalytics,
   queryKeys,
+  useGuardrailAssignmentCounts,
   useProviderIcons,
   useProviderIconsUpdatedAt,
+  useProviderIconsWithMeta,
   useTabFocused,
   useUpdateByokCredential,
 } from '../queries';
@@ -386,6 +389,140 @@ describe('useProviderIconsUpdatedAt', () => {
     expect(mockedOpenrouter.fetchProviderIcons).toHaveBeenCalledTimes(2);
     expect(icons.result.current).toEqual({});
     expect(stamp.result.current).toBeGreaterThan(firstStamp);
+    client.clear();
+  });
+});
+
+describe('useProviderIconsWithMeta', () => {
+  it('returns map, stamp and null error from the single icons read', async () => {
+    mockedOpenrouter.fetchProviderIcons.mockResolvedValue([
+      {
+        slug: 'openai',
+        name: 'OpenAI',
+        displayName: null,
+        icon: { url: 'https://example.com/o.png' },
+      },
+    ] as never);
+    const client = makeClient();
+    const { result } = await renderHook(() => useProviderIconsWithMeta(), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchProviderIcons).toHaveBeenCalledTimes(1);
+    expect(result.current.icons).toEqual({ openai: 'https://example.com/o.png' });
+    expect(result.current.dataUpdatedAt).toBeGreaterThan(0);
+    expect(result.current.error).toBeNull();
+    client.clear();
+  });
+
+  it('surfaces the read error (for Retry-After gating) with an empty map', async () => {
+    const failure = new ApiError({
+      kind: 'rate_limited',
+      message: 'slow down',
+      retryAfterMs: 60_000,
+    });
+    mockedOpenrouter.fetchProviderIcons.mockRejectedValue(failure);
+    const client = makeClient();
+    const { result } = await renderHook(() => useProviderIconsWithMeta(), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.icons).toEqual({});
+    expect(result.current.dataUpdatedAt).toBe(0);
+    expect(result.current.error).toBe(failure);
+    expect(result.current.error?.retryAfterUntil).toBeGreaterThan(Date.now());
+    client.clear();
+  });
+});
+
+describe('useGuardrailAssignmentCounts walk retry', () => {
+  const keyRows = { data: [{ guardrail_id: 'gr_1' }], totalCount: 1 } as never;
+  const memberRows = {
+    data: [{ guardrail_id: 'gr_1' }, { guardrail_id: 'gr_1' }],
+    totalCount: 2,
+  } as never;
+
+  it('re-runs only the failed members walk once and keeps the completed keys walk', async () => {
+    mockedOpenrouter.fetchAllKeyAssignments.mockResolvedValue(keyRows);
+    mockedOpenrouter.fetchAllMemberAssignments
+      .mockRejectedValueOnce(new ApiError({ kind: 'server', message: 'boom' }))
+      .mockResolvedValue(memberRows);
+    const client = makeClient();
+    const { result } = await renderHook(() => useGuardrailAssignmentCounts('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchAllKeyAssignments).toHaveBeenCalledTimes(1);
+    expect(mockedOpenrouter.fetchAllMemberAssignments).toHaveBeenCalledTimes(2);
+    expect(result.current.data).toEqual({
+      byGuardrailId: { gr_1: { keyCount: 1, memberCount: 2 } },
+      keyCount: 1,
+      memberCount: 2,
+    });
+    client.clear();
+  });
+
+  it('throws when the single retry also fails — never partial counts', async () => {
+    const retryFailure = new ApiError({ kind: 'server', message: 'still boom' });
+    mockedOpenrouter.fetchAllKeyAssignments.mockResolvedValue(keyRows);
+    mockedOpenrouter.fetchAllMemberAssignments
+      .mockRejectedValueOnce(new ApiError({ kind: 'server', message: 'boom' }))
+      .mockRejectedValueOnce(retryFailure);
+    const client = makeClient();
+    const { result } = await renderHook(() => useGuardrailAssignmentCounts('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchAllKeyAssignments).toHaveBeenCalledTimes(1);
+    expect(mockedOpenrouter.fetchAllMemberAssignments).toHaveBeenCalledTimes(2);
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.error).toBe(retryFailure);
+    client.clear();
+  });
+
+  it('rethrows a cancelled rejection immediately without retrying either walk', async () => {
+    const cancelled = new ApiError({ kind: 'cancelled', message: 'cancelled' });
+    mockedOpenrouter.fetchAllKeyAssignments.mockResolvedValue(keyRows);
+    mockedOpenrouter.fetchAllMemberAssignments.mockRejectedValue(cancelled);
+    const client = makeClient();
+    const { result } = await renderHook(() => useGuardrailAssignmentCounts('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchAllKeyAssignments).toHaveBeenCalledTimes(1);
+    expect(mockedOpenrouter.fetchAllMemberAssignments).toHaveBeenCalledTimes(1);
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.error).toBe(cancelled);
+    client.clear();
+  });
+
+  it('when both walks fail there is no retry and no partial counts', async () => {
+    const keysFailure = new ApiError({ kind: 'server', message: 'keys boom' });
+    mockedOpenrouter.fetchAllKeyAssignments.mockRejectedValue(keysFailure);
+    mockedOpenrouter.fetchAllMemberAssignments.mockRejectedValue(
+      new ApiError({ kind: 'server', message: 'members boom' })
+    );
+    const client = makeClient();
+    const { result } = await renderHook(() => useGuardrailAssignmentCounts('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchAllKeyAssignments).toHaveBeenCalledTimes(1);
+    expect(mockedOpenrouter.fetchAllMemberAssignments).toHaveBeenCalledTimes(1);
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.error).toBe(keysFailure);
     client.clear();
   });
 });

@@ -14,6 +14,7 @@
  */
 
 import { z } from 'zod';
+import { DISPLAY_CONTROL_RE, isDisplayStrippedCodePoint } from '../format/display';
 
 /* ------------------------------------------------------------------ utils -- */
 
@@ -73,6 +74,17 @@ const numericRequired = z.union([z.number(), z.string()]).transform((v, ctx) => 
 const count = numeric.transform((v) => (v !== null && Number.isInteger(v) && v >= 0 ? v : null));
 
 /**
+ * A non-negative quantity where fractions are legitimate — durations
+ * (`latency`, `first_byte_time`, `generation_time`, `moderation_latency`),
+ * `cache_discount` and `upstream_inference_cost`: like `count`, a negative
+ * value is impossible on the wire and degrades to `null` (unavailable, so
+ * the screen's "Not reported" applies) instead of rendering as a fact
+ * (`-1.2 s`, `-$5.00` discounted). Money that can genuinely be negative
+ * (refunds in `total_cost`/`usage`) keeps plain `numeric`.
+ */
+const nonNegativeNumeric = numeric.transform((v) => (v !== null && v >= 0 ? v : null));
+
+/**
  * A required non-negative integer count (`assigned_count`): like
  * `totalCount`'s rule, but as a parse *failure* — these schemas answer a
  * mutation, so a malformed count must error and roll back rather than fold
@@ -102,46 +114,21 @@ const nullableString = z.string().nullable().optional();
  * Unicode tags U+E0001, U+E0020-U+E007F) that let a workspace/org-admin-
  * crafted name visually reorder or spoof the text beside it on a member's
  * screen, trim, and cap at 256 code points so a megabyte name cannot jank
- * the screens and accessibility labels it flows into.
+ * the screens and accessibility labels it flows into. The strip class
+ * itself is the shared table in `lib/format/display` (imported above, and
+ * also used by the vault sanitiser, so the boundaries cannot drift).
  */
-const DISPLAY_CONTROL_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
 /**
- * The prose variant of the class above: identical except U+0009 (tab) and
- * U+000A (newline) survive, so a multi-line description keeps its line
- * breaks and indentation while every spoofing/format code point is still
- * stripped (see `proseStrOrNull`).
+ * The prose variant of the shared display class: identical except U+0009
+ * (tab) and U+000A (newline) survive, so a multi-line description keeps its
+ * line breaks and indentation while every spoofing/format code point is
+ * still stripped (see `proseStrOrNull`). Exported for the model screen's
+ * render-side strip (`src/app/model/[id].tsx`), so the screen and this
+ * boundary share one prose class instead of hand-mirrored copies.
  */
-const PROSE_DISPLAY_CONTROL_RE =
+export const PROSE_DISPLAY_CONTROL_RE =
   /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
 const WHITESPACE_CP_RE = /^\s$/u;
-
-/** Mirrors `DISPLAY_CONTROL_RE` for one code point (the bounded scan). */
-function isDisplayStrippedCodePoint(cp: number): boolean {
-  return (
-    cp <= 0x1f ||
-    (cp >= 0x7f && cp <= 0x9f) ||
-    cp === 0x00ad ||
-    cp === 0x034f ||
-    cp === 0x061c ||
-    cp === 0x115f ||
-    cp === 0x1160 ||
-    (cp >= 0x17b4 && cp <= 0x17b5) ||
-    cp === 0x180e ||
-    cp === 0x200b ||
-    cp === 0x200e ||
-    cp === 0x200f ||
-    (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2060 && cp <= 0x2069) ||
-    (cp >= 0x20d0 && cp <= 0x20ff) ||
-    cp === 0x3164 ||
-    cp === 0xfeff ||
-    cp === 0xffa0 ||
-    (cp >= 0xfff9 && cp <= 0xfffb) ||
-    cp === 0xe0001 ||
-    (cp >= 0xe0020 && cp <= 0xe007f)
-  );
-}
 
 /** Mirrors `PROSE_DISPLAY_CONTROL_RE`: the display class minus tab/newline. */
 function isProseStrippedCodePoint(cp: number): boolean {
@@ -453,6 +440,22 @@ const softStrOrNull = z.string().nullish().catch(null);
 const softDisplayStrOrNull = trimmedStrOrNull.catch(null);
 
 /**
+ * The fail-soft version of `strOrNull` (the 4096-code-point machine cap):
+ * a drifted type degrades to `null`, a blank/whitespace-only value to
+ * `null`, and a real value is stripped of controls/BiDi/format characters,
+ * trimmed and capped at {@link MACHINE_STRING_MAX_CODEPOINTS} instead of
+ * the 256-point display cap. Used for the generation record's verbatim
+ * routing identifiers (`upstream_id`, `user_agent`, `http_referer`,
+ * `request_id`, and the stacked workspace/session/external-user/cache
+ * fields beside them): the generation screen renders those stacked and
+ * selectable with an honest clipped note, so a 256-point schema cap would
+ * silently destroy the tail before render and present the slice as the
+ * complete copyable value. The 4096 cap still bounds what one record
+ * retains.
+ */
+const softMachineStrOrNull = strOrNull.catch(null);
+
+/**
  * A list `total_count`, sanitised at the schema layer.
  *
  * The walkers in `openrouter.ts` already run the parsed total through
@@ -515,40 +518,85 @@ const boundedSoftStringArray = z
  *
  * A field whose name (lowercased, separators stripped) ends in a
  * credential suffix — `key`, `keys`, `keyvalue`, `secret(s)`, `token(s)`,
- * `password`, `passwd`, `credential(s)`, `plaintext` — or is exactly
- * `bearer`/`auth`/`value`, must never ride a parsed record into the query
- * cache, optimistic copies or screen state. An exact-match denylist was
- * bypassed by `api_keys`, `key_value`, `upstream_key`, `provider_api_key`
- * and friends; the suffix rule catches the whole family. Names containing
- * `hash` are exempt — `allowed_api_key_hashes` is a list of public hashes,
- * not key material. Collateral like `monkey` (ends in `key`) is accepted on
- * credential/account records: dropping an unknown field is the safe
- * direction there.
+ * `password`, `passwd`, `credential(s)`, `plaintext`, `payload`, `raw`,
+ * `data`, `values` — or is exactly `bearer`/`auth`/`value`/`values`,
+ * must never ride a parsed record into the query cache, optimistic
+ * copies or screen state. An exact-match denylist was bypassed by
+ * `api_keys`, `key_value`, `upstream_key`, `provider_api_key`, and the
+ * `*_data`/`*_payload`/`*_raw`/plural-`values` family (`key_data`,
+ * `secret_payload`, `token_data`, `key_raw`) matched neither rule;
+ * the suffix rule catches the whole family. There is deliberately NO
+ * `hash` substring exemption: `{key_hash: '<plaintext>'}` retained
+ * verbatim under that exemption, while the declared hash fields
+ * (`hash`, `key_hash`, `allowed_api_key_hashes`) are already protected
+ * at the record root by each schema's `knownKeys`, so the exemption
+ * only ever shielded UNKNOWN nested fields. Collateral like `monkey`
+ * (ends in `key`) is accepted on credential/account records: dropping
+ * an unknown field is the safe direction there.
  */
 function isSecretShapedField(name: string): boolean {
   const n = name.toLowerCase().replace(/[-_\s]/g, '');
-  if (n.includes('hash')) return false;
-  if (n === 'bearer' || n === 'auth' || n === 'value') return true;
+  if (n === 'bearer' || n === 'auth' || n === 'value' || n === 'values') return true;
+  // The `hash` family with a secret stem: `keyhash`/`key_hash` carrying
+  // plaintext was retained under the old substring exemption. Declared
+  // hash fields survive via the record-root `knownKeys` exemption in the
+  // strip; anywhere else a secret stem + `hash` is key material's hiding
+  // place. A bare `hash` (the canonical public-hash name) and benign
+  // containers (`metadata`) are not secret-shaped by name.
   if (
-    /(?:keys|key|keyvalue|secrets|secret|tokens|token|password|passwd|credentials|credential|plaintext)$/.test(
+    n.includes('hash') &&
+    /(key|secret|token|password|passwd|passphrase|credential|auth|bearer|plaintext|api)/.test(n)
+  ) {
+    return true;
+  }
+  // Note: no bare `data` suffix — `metadata` is a benign container these
+  // records legitimately carry; `*_data` is caught by the stem rule below.
+  if (
+    /(?:keys|key|secrets|secret|tokens|token|passwords|password|passwd|passphrase|credentials|credential|plaintext|payloads|payload|raw|values)$/.test(
       n
     )
   ) {
     return true;
   }
-  // The `*_value` / `*_material` family: `token_value`, `secretValue`,
-  // `key_material` normalise to `tokenvalue`/`keymaterial`, matching
-  // neither rule above. A secret-shaped stem + value/material suffix is
-  // key material by another name; a benign stem (`somevalue`) is not.
-  for (const suffix of ['value', 'material'] as const) {
+  // The `*_value` / `*_material` / `*_data` / `*_payload` / `*_raw`
+  // families: `token_value`, `secretValue`, `key_material`,
+  // `key_data`, `secret_payload` normalise to `tokenvalue`/`keymaterial`/
+  // `keydata`/`secretpayload`, matching neither rule above (the `data`/
+  // `payload`/`raw`/`values` suffixes above already catch the last three,
+  // and this stem check covers `value(s)`/`material`). A secret-shaped
+  // stem + such a suffix is key material by another name; a benign stem
+  // (`somevalue`) is not.
+  for (const suffix of ['value', 'values', 'material', 'data', 'payload', 'raw'] as const) {
     if (n.length > suffix.length && n.endsWith(suffix)) {
       const stem = n.slice(0, -suffix.length);
-      if (/(key|secret|token|password|passwd|credential|auth|bearer|plaintext)/.test(stem)) {
+      if (
+        /(key|secret|token|password|passwd|passphrase|credential|auth|bearer|plaintext|api)/.test(
+          stem
+        )
+      ) {
         return true;
       }
     }
   }
   return false;
+}
+
+/**
+ * Secret-shaped VALUES, whatever the field is named: a field called
+ * `note` carrying `sk-or-v1-<secret>` (or a `Bearer …` credential) is
+ * key material by value, not by name. Applied by the strip to every
+ * non-exempt field (and to array elements, which are redacted to `''`
+ * to keep indices) — declared root fields exempted via `knownKeys`
+ * are exempt here too (the `/keys` record's own `hash` field can
+ * legitimately carry an `sk-or-v1-…`-shaped value in fixtures and
+ * masked labels, and a declared field's semantics are the schema's).
+ */
+const SECRET_VALUE_RE = /sk-or-v1-[A-Za-z0-9]{8,}/;
+
+function isSecretShapedValue(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  if (SECRET_VALUE_RE.test(value)) return true;
+  return value.trimStart().toLowerCase().startsWith('bearer ');
 }
 
 /**
@@ -600,6 +648,12 @@ function stripSecretShapedFields(value: unknown, knownKeys?: ReadonlySet<string>
     child: unknown,
     depth: number
   ) => {
+    // Array elements have no name to judge: a secret-shaped string
+    // element is redacted to `''` (indices preserved) rather than kept.
+    if (Array.isArray(out) && isSecretShapedValue(child)) {
+      (out as unknown as Record<string, unknown>)[key] = '';
+      return;
+    }
     if (Array.isArray(child) || isPlainRecord(child)) {
       if (depth + 1 > SECRET_STRIP_MAX_DEPTH) {
         (out as Record<string, unknown>)[key] = {};
@@ -622,10 +676,8 @@ function stripSecretShapedFields(value: unknown, knownKeys?: ReadonlySet<string>
       for (let i = 0; i < src.length; i += 1) place(out, i, src[i], depth);
     } else {
       for (const [k, v] of Object.entries(src)) {
-        if (
-          !(depth === 0 && knownKeys !== undefined && knownKeys.has(k)) &&
-          isSecretShapedField(k)
-        ) {
+        const exempt = depth === 0 && knownKeys !== undefined && knownKeys.has(k);
+        if (!exempt && (isSecretShapedField(k) || isSecretShapedValue(v))) {
           continue;
         }
         place(out, k, v, depth);
@@ -852,11 +904,22 @@ export const keyInfoSchema = envelope(
  * total credits *used*; the app treats it as a magnitude and never as a
  * negative, so that a sign change server-side cannot flip the UI.
  */
+/** Declared credits fields — the allowlist the parsed record is picked to. */
+const CREDITS_KNOWN_KEYS = new Set(['total_credits', 'total_usage']);
+
+/**
+ * Flat two-field record: allowlist-picked like the member/BYOK/workspace
+ * records, so no unknown extra (an `api_key`/`token_value` a drifted or
+ * hostile server parks on the credits payload) rides the parsed record
+ * into cache or screen state — the denylist strip never covered it.
+ */
 export const creditsSchema = envelope(
-  z.looseObject({
-    total_credits: numeric,
-    total_usage: numeric,
-  })
+  z
+    .looseObject({
+      total_credits: numeric,
+      total_usage: numeric,
+    })
+    .transform((v) => pickKnownFields(v, CREDITS_KNOWN_KEYS) as typeof v)
 );
 
 /* ------------------------------------------------------------ /keys CRUD -- */
@@ -935,6 +998,11 @@ const API_KEY_KNOWN_KEYS = new Set([
   'expires_at',
   'created_at',
   'updated_at',
+  // Public key hashes (not key material): exempt at the record root so
+  // deleting the `hash` substring exemption from the denylist does not
+  // drop this declared passthrough list — an UNKNOWN nested `*hash*`
+  // field is still stripped.
+  'allowed_api_key_hashes',
 ]);
 
 const apiKeyRecordSchema = apiKeySchema.transform(
@@ -973,7 +1041,14 @@ export const apiKeyEnvelopeSchema = envelope(apiKeyRecordSchema);
  */
 export const createdApiKeySchema = z
   .looseObject({
-    key: z.string(),
+    // Bounded like every other retained string (`strOrNull`'s 4096-code-
+    // point cap): real keys are ~73 chars, and the 16 MB create-body cap
+    // bounds but does not prevent a drifted/compromised multi-MB `key`
+    // landing whole in mutation/component state, chunking, Text layout
+    // and the clipboard. Never truncate silently — over-long is a parse
+    // failure, which the create flow classifies ambiguous (the server may
+    // already have minted the orphaned key; see `isAmbiguousCreateFailure`).
+    key: z.string().min(1).max(4096),
     data: apiKeyRecordSchema,
   })
   .transform((res) => ({ ...res.data, key: res.key }));
@@ -991,21 +1066,46 @@ export const createdApiKeySchema = z
  * failing the whole rollup beside good spend rows. The numerics absorb
  * wrong-type drift inside `numeric` itself; the strings catch to null here.
  */
-export const activityItemSchema = z.looseObject({
-  date: softDisplayStrOrNull,
-  model: softDisplayStrOrNull,
-  model_permaslug: softStrOrNull,
-  endpoint_id: softStrOrNull,
-  provider_name: trimmedStrOrNull.catch(null),
-  usage: numeric,
-  byok_usage_inference: numeric,
-  // Counts, not money: negative/fractional values degrade to null (`count`).
-  requests: count,
-  prompt_tokens: count,
-  completion_tokens: count,
-  reasoning_tokens: count,
-  workspace_id: softStrOrNull,
-});
+/** Declared activity fields — the allowlist the parsed row is picked to. */
+const ACTIVITY_KNOWN_KEYS = new Set([
+  'date',
+  'model',
+  'model_permaslug',
+  'endpoint_id',
+  'provider_name',
+  'usage',
+  'byok_usage_inference',
+  'requests',
+  'prompt_tokens',
+  'completion_tokens',
+  'reasoning_tokens',
+  'workspace_id',
+]);
+
+/**
+ * Flat rollup row: allowlist-picked (like credits above) instead of the
+ * bare `looseObject` it was — a drifted/hostile `api_key`/`token_value`
+ * extra on an activity row must not be retained whole in cache/screen
+ * state. The row is flat (no nested records), so the top-level pick
+ * loses nothing the recursive strip would have kept.
+ */
+export const activityItemSchema = z
+  .looseObject({
+    date: softDisplayStrOrNull,
+    model: softDisplayStrOrNull,
+    model_permaslug: softStrOrNull,
+    endpoint_id: softStrOrNull,
+    provider_name: trimmedStrOrNull.catch(null),
+    usage: numeric,
+    byok_usage_inference: numeric,
+    // Counts, not money: negative/fractional values degrade to null (`count`).
+    requests: count,
+    prompt_tokens: count,
+    completion_tokens: count,
+    reasoning_tokens: count,
+    workspace_id: softStrOrNull,
+  })
+  .transform((v) => pickKnownFields(v, ACTIVITY_KNOWN_KEYS) as typeof v);
 
 /**
  * Per-row isolation on top of the per-field catches: a row that is not an
@@ -1049,7 +1149,11 @@ export const analyticsQuerySchema = z.looseObject({
     // type would fail *every* analytics screen at once. `readNumber` /
     // `readString` in `lib/analytics/rows.ts` already coerce safely at read
     // time, which is the layer this file's own header says coercion belongs in.
-    data: z.array(z.record(z.string(), z.unknown())),
+    // Per-row isolated, mirroring `activitySchema`: one null/non-object
+    // row in a partial response drops alone instead of failing the whole
+    // parse and taking every Overview/Usage section into a deterministic
+    // retry-forever ErrorState beside the good rows.
+    data: isolateRows(z.record(z.string(), z.unknown())),
     metadata: z.looseObject({
       // Unused metadata, modelled nullable: no consumer reads either figure,
       // so a null (or a missing value) here must not kill analytics screens
@@ -1178,13 +1282,14 @@ const BENCHMARKS_MAX_GROUPS = 32;
 const BENCHMARKS_MAX_METRICS_PER_GROUP = 32;
 
 /**
- * Sanitises each group key with the display strip (drop keys blank
- * after sanitising) and caps group/metric retention. Values stay
- * `unknown`: an object value keeps its first
- * {@link BENCHMARKS_MAX_METRICS_PER_GROUP} metric entries and an array
- * value its first entries; scalars pass through untouched. The model
- * screen re-sanitises keys and bounds rows at render, so this only
- * bounds what the persisted bucket retains.
+ * Sanitises each group key and each metric key with the display strip
+ * (drop keys blank after sanitising) and caps group/metric retention.
+ * Values stay `unknown`: an object value keeps its first
+ * {@link BENCHMARKS_MAX_METRICS_PER_GROUP} surviving metric entries (with
+ * sanitised keys, blank-after-sanitising keys dropped without consuming a
+ * slot) and an array value its first entries; scalars pass through
+ * untouched. The model screen re-sanitises keys and bounds rows at
+ * render, so this only bounds what the persisted bucket retains.
  */
 function boundBenchmarks(record: Record<string, unknown>): Record<string, unknown> {
   const entries: [string, unknown][] = [];
@@ -1194,10 +1299,14 @@ function boundBenchmarks(record: Record<string, unknown>): Record<string, unknow
     if (key === '') continue;
     let boundedValue = value;
     if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-      const metrics = Object.entries(value as Record<string, unknown>);
-      if (metrics.length > BENCHMARKS_MAX_METRICS_PER_GROUP) {
-        boundedValue = Object.fromEntries(metrics.slice(0, BENCHMARKS_MAX_METRICS_PER_GROUP));
+      const metricEntries: [string, unknown][] = [];
+      for (const [rawMetricKey, metricValue] of Object.entries(value as Record<string, unknown>)) {
+        if (metricEntries.length >= BENCHMARKS_MAX_METRICS_PER_GROUP) break;
+        const metricKey = sanitizeDisplayString(rawMetricKey);
+        if (metricKey === '') continue;
+        metricEntries.push([metricKey, metricValue]);
       }
+      boundedValue = Object.fromEntries(metricEntries);
     } else if (Array.isArray(value) && value.length > BENCHMARKS_MAX_METRICS_PER_GROUP) {
       boundedValue = value.slice(0, BENCHMARKS_MAX_METRICS_PER_GROUP);
     }
@@ -1310,7 +1419,23 @@ const endpointStatus = z
   .nullish()
   .transform((v) => {
     if (v === null || v === undefined) return null;
-    if (typeof v === 'string') return v.length > 0 ? v : null;
+    if (typeof v === 'string') {
+      // Sanitised like every other display string (controls/BiDi/format
+      // stripped, trimmed, capped at 256 code points) so a drifted status
+      // cannot reorder the chip label, the spoken summary, or the price
+      // text beside them; blank-after-sanitising is unavailable.
+      // Numeric strings go through the number rule below, so codes never
+      // render as bare digits (`'0'` → `live`, `'3'` → unavailable).
+      const trimmed = v.trim();
+      if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+        const n = Number(trimmed);
+        if (n === 0) return 'live';
+        if (n < 0) return 'degraded';
+        return null;
+      }
+      const sanitized = sanitizeDisplayString(v);
+      return sanitized === '' ? null : sanitized;
+    }
     if (v === 0) return 'live';
     if (v < 0) return 'degraded';
     return null;
@@ -1387,8 +1512,13 @@ export const modelEndpointsEnvelopeSchema = envelope(
     id: strOrNull,
     name: trimmedStrOrNull,
     description: proseStrOrNull,
-    architecture: z.record(z.string(), z.unknown()).nullish(),
-    endpoints: isolateRows(modelEndpointSchema).nullish(),
+    // Fail-soft containers (see `modelSchema`): `architecture` is never
+    // read downstream and `endpoints` is per-row isolated — a drifted
+    // container (architecture as a string, endpoints as an object)
+    // degrades to null (the designed no-providers surface) instead of
+    // failing the whole envelope into a retry-forever ErrorState.
+    architecture: z.record(z.string(), z.unknown()).nullish().catch(null),
+    endpoints: isolateRows(modelEndpointSchema).nullish().catch(null),
   })
 );
 
@@ -1953,11 +2083,14 @@ const PROVIDER_RESPONSE_KNOWN_KEYS = new Set([
 
 export const providerResponseSchema = z
   .looseObject({
-    status: numeric,
+    // A status code: negative/fractional degrades to null (`count`) so a
+    // drifted `-1`/`200.5` never renders as a reported failure/success.
+    status: count,
     endpoint_id: softDisplayStrOrNull,
     id: softDisplayStrOrNull,
     is_byok: softBool.nullish(),
-    latency: numeric,
+    // A duration: negative is impossible and degrades to null.
+    latency: nonNegativeNumeric,
     model_permaslug: softDisplayStrOrNull,
     /**
      * A ~160-value closed enum that OpenRouter marks `unknown-values: allow`, so
@@ -2049,21 +2182,26 @@ export const generationSchema = envelope(
       // (`.nullable()` first so the catch value typechecks and the output
       // type really is `string | null`; runtime outcomes are identical.)
       id: generationIdSchema.nullable().catch(null),
-      upstream_id: softDisplayStrOrNull,
+      upstream_id: softMachineStrOrNull,
       total_cost: numeric,
       usage: numeric,
-      cache_discount: numeric,
-      upstream_inference_cost: numeric,
+      // A discount and an upstream cost are never negative: a drifted
+      // negative degrades to null ("Not reported") instead of rendering
+      // a `-$5.00` amount discounted or inverting the cost difference.
+      cache_discount: nonNegativeNumeric,
+      upstream_inference_cost: nonNegativeNumeric,
       created_at: softDisplayStrOrNull,
       model: softDisplayStrOrNull,
       app_id: numeric,
       streamed: softBool.nullish(),
       cancelled: softBool.nullish(),
       provider_name: trimmedStrOrNull.catch(null),
-      latency: numeric,
-      moderation_latency: numeric,
-      generation_time: numeric,
-      first_byte_time: numeric,
+      // Durations: negative is impossible and degrades to null, so the
+      // screen's "Not reported" applies instead of a `-1.2 s` fact.
+      latency: nonNegativeNumeric,
+      moderation_latency: nonNegativeNumeric,
+      generation_time: nonNegativeNumeric,
+      first_byte_time: nonNegativeNumeric,
       finish_reason: softDisplayStrOrNull,
       native_finish_reason: softDisplayStrOrNull,
       service_tier: softDisplayStrOrNull,
@@ -2083,18 +2221,18 @@ export const generationSchema = envelope(
       web_search_engine: softDisplayStrOrNull,
       origin: softDisplayStrOrNull,
       is_byok: softBool.nullish(),
-      external_user: softDisplayStrOrNull,
+      external_user: softMachineStrOrNull,
       api_type: softDisplayStrOrNull,
       preset_id: softDisplayStrOrNull,
       router: softDisplayStrOrNull,
       provider_responses: isolateRows(providerResponseSchema).nullish().catch(null),
-      user_agent: softDisplayStrOrNull,
-      http_referer: softDisplayStrOrNull,
+      user_agent: softMachineStrOrNull,
+      http_referer: softMachineStrOrNull,
       data_region: softDisplayStrOrNull,
-      workspace_id: softDisplayStrOrNull,
-      request_id: softDisplayStrOrNull,
-      session_id: softDisplayStrOrNull,
-      response_cache_source_id: softDisplayStrOrNull,
+      workspace_id: softMachineStrOrNull,
+      request_id: softMachineStrOrNull,
+      session_id: softMachineStrOrNull,
+      response_cache_source_id: softMachineStrOrNull,
     })
     // Generation records sit beside stored prompt/content UI state: no
     // secret-shaped extra rides one into cache or screen state either.
@@ -2104,14 +2242,16 @@ export const generationSchema = envelope(
 export const generationContentErrorAttemptSchema = z.looseObject({
   // Nullable like every sibling field: a non-HTTP provider failure may carry
   // no numeric code, and that must not fail the whole content envelope.
-  code: numeric,
+  // A code (like the provider `status`): negative/fractional → null (`count`).
+  code: count,
   message: softStrOrNull,
   provider_name: trimmedStrOrNull.catch(null),
   raw: softStrOrNull,
 });
 
 export const generationContentErrorSchema = z.looseObject({
-  status: numeric,
+  // A status code: negative/fractional degrades to null (`count`).
+  status: count,
   message: softStrOrNull,
   provider_name: trimmedStrOrNull.catch(null),
   raw: softStrOrNull,
@@ -2174,7 +2314,14 @@ export const deleteByokResponseSchema = z.looseObject({ deleted: z.literal(true)
  * wraps in `{ data }`, so both shapes are accepted and normalised by
  * `normalizeOAuthExchange`.
  */
-export const oauthExchangeBareSchema = z.looseObject({ key: z.string(), user_id: strOrNull });
+// Bounded like `createdApiKeySchema.key`: real keys are ~73 chars, and an
+// unbounded drifted/compromised string must not be retained whole in the
+// connect flow's state. Over-long/empty fails here and
+// `normalizeOAuthExchange` degrades to `{ key: '' }` (rejected upstream).
+export const oauthExchangeBareSchema = z.looseObject({
+  key: z.string().min(1).max(4096),
+  user_id: strOrNull,
+});
 
 export const oauthExchangeWrappedSchema = envelope(oauthExchangeBareSchema);
 

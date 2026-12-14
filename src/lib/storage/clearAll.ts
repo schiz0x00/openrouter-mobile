@@ -63,9 +63,10 @@
  * result reports exactly what was removed and what could not be, so the UI can
  * say "some of it could not be removed" instead of implying a clean sweep.
  *
- * Every `AsyncStorage` call below is deadline-bounded (5s, mirroring the
- * vault's bound): a wedged store must not hang the one action that has to
- * complete. A timed-out inventory falls back to attempting the known
+ * Every `AsyncStorage` call below — and both `expo-image` cache clears in
+ * step 3c — is deadline-bounded (5s, mirroring the vault's bound): a wedged
+ * store (or a wedged native cache clear) must not hang the one action that
+ * has to complete. A timed-out inventory falls back to attempting the known
  * `PERSISTED_STORAGE_KEYS`, but only keys a successful enumeration actually
  * saw are ever reported as removed — unverified removals are never counted.
  */
@@ -77,7 +78,7 @@ import { Platform } from 'react-native';
 
 import { clearVendorLogoCaches } from '../catalog/vendorLogos';
 import {
-  clearCopiedSecretNow,
+  clearCopiedSecretNowDetailed,
   deleteStoredClipboardComparator,
   rememberCopiedSecretSecondary,
 } from './clipboardSecret';
@@ -106,7 +107,41 @@ export const PERSISTED_STORAGE_KEYS: readonly string[] = [
   'or.theme.v1',
   /** Marketplace-visibility preference. Not account data, same reasoning. */
   'or.appVisibility.v1',
+  /**
+   * Web cross-tab vault tombstone (nonce + timestamp only, never a secret):
+   * written by `clearCredential()` during this very wipe (step 2) — and,
+   * in AsyncStorage terms on web, swept in step 3 like any other `or.` key.
+   */
+  'or.credentialCleared.v1',
+  /**
+   * Web cross-tab wipe sentinel (epoch-ms only): written when the wipe
+   * generation is claimed (step 0a subscriber) and swept in step 3.
+   */
+  'or.credentialWipe.v1',
 ];
+
+/**
+ * Coordination keys that are swept but deliberately *never counted* in
+ * `storageKeysRemoved`.
+ *
+ * Both keys above are rewritten after the step-3 sweep by the caller's
+ * follow-up `disconnect()` reconciliation in Settings: its
+ * `clearCredential()` re-broadcasts (rewriting the tombstone) and the
+ * store's disconnected transition republishes the wipe sentinel. A wipe
+ * here cannot remove what a later step rewrites, so counting either key
+ * as removed would claim a clean sweep over a key that is about to be
+ * written again — the count the user reads back must not exceed what the
+ * whole flow actually leaves deleted. The rewritten copies are removed
+ * by the caller after that reconciliation (Settings already clears the
+ * sentinel there; the vault tombstone remover is sequenced likewise), so
+ * the end state is clean and only this in-wipe count stays conservative.
+ * They remain sweep targets (above): a stale copy from an earlier
+ * session is still deleted here, just not reported.
+ */
+const KEYS_REWRITTEN_AFTER_SWEEP: ReadonlySet<string> = new Set([
+  'or.credentialCleared.v1',
+  'or.credentialWipe.v1',
+]);
 
 /**
  * The slice of TanStack's `QueryClient` this module needs. Declared
@@ -120,7 +155,17 @@ export interface QueryCacheLike {
   /** Writes one entry. The credential store uses it to seed the `/key` probe. */
   setQueryData?(queryKey: readonly unknown[], data: unknown): unknown;
   getQueryCache?(): { getAll(): unknown[] };
-  getMutationCache?(): { getAll(): unknown[] };
+  getMutationCache?(): {
+    getAll(): unknown[];
+    /**
+     * Optional, mirroring TanStack's `MutationCache.subscribe`: the listener
+     * fires whenever a mutation is added, removed or its state updated, and
+     * the return value unsubscribes. Optional so a minimal test double (or
+     * another client) without it still works — `awaitPendingMutations`
+     * falls back to polling for those.
+     */
+    subscribe?(listener: () => void): () => void;
+  };
 }
 
 /**
@@ -197,10 +242,31 @@ export function isWipeGenerationCurrent(generation: number): boolean {
 /** How long the wipe waits for in-flight mutations to settle. Bounded so a
  * wedged mutation cannot hold the compliance action open forever. */
 const MUTATION_SETTLE_TIMEOUT_MS = 2_000;
+/**
+ * Fallback poll interval for a mutation cache with no `subscribe` (a minimal
+ * test double, or another client behind the structural interface). The real
+ * TanStack cache broadcasts every mutation add/remove/state change, so the
+ * settle wait subscribes to it instead of busy-waking every 10ms for up to
+ * 2s on the low-end JS thread that is also running the wipe's other steps.
+ */
 const MUTATION_SETTLE_POLL_MS = 10;
 
 interface MutationLike {
   state?: { status?: string };
+}
+
+/**
+ * Pending-mutation count, or `null` when the cache cannot be read at all —
+ * the caller treats an unreadable cache as settled, matching the poll this
+ * replaced (a cache that throws on `getAll()` must not hang the wipe).
+ */
+function pendingMutationCount(queryClient: QueryCacheLike): number | null {
+  try {
+    const mutations = (queryClient.getMutationCache?.().getAll() ?? []) as MutationLike[];
+    return mutations.filter((m) => m.state?.status === 'pending').length;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -213,21 +279,76 @@ interface MutationLike {
  * remains is to let the handlers that are going to fire fire *before* the
  * cache clear, not after it. Returns false when the bound expired with
  * mutations still pending.
+ *
+ * The wait subscribes to the mutation cache first and only then re-checks,
+ * so a mutation settling between the first read and the subscription cannot
+ * be missed (the subscribe-then-check shape `settleOrPaused` uses); each
+ * cache event re-checks. Without a usable `subscribe` it polls as before.
+ * Either way the 2s bound is a timer that re-checks once more before
+ * reporting unsettled, and the subscription/timer are always torn down.
  */
 async function awaitPendingMutations(queryClient: QueryCacheLike): Promise<boolean> {
   const deadline = Date.now() + MUTATION_SETTLE_TIMEOUT_MS;
-  for (;;) {
-    let pending = 0;
+  return new Promise<boolean>((resolve) => {
+    let done = false;
+    let unsubscribe: (() => void) | null = null;
+    const timers: {
+      bound?: ReturnType<typeof setTimeout>;
+      poll?: ReturnType<typeof setTimeout>;
+    } = {};
+    const finish = (settled: boolean): void => {
+      if (done) return;
+      done = true;
+      if (timers.bound) clearTimeout(timers.bound);
+      if (timers.poll) clearTimeout(timers.poll);
+      try {
+        unsubscribe?.();
+      } catch {
+        // Teardown of a failed unsubscribe must not break the wipe.
+      }
+      resolve(settled);
+    };
+    const check = (): void => {
+      const pending = pendingMutationCount(queryClient);
+      // `null` (unreadable cache) counts as settled, as the old poll did.
+      if (pending === null || pending === 0) finish(true);
+    };
+    timers.bound = setTimeout(() => {
+      const pending = pendingMutationCount(queryClient);
+      finish(pending === null || pending === 0);
+    }, MUTATION_SETTLE_TIMEOUT_MS);
+
+    let subscribed = false;
     try {
-      const mutations = (queryClient.getMutationCache?.().getAll() ?? []) as MutationLike[];
-      pending = mutations.filter((m) => m.state?.status === 'pending').length;
+      const cache = queryClient.getMutationCache?.();
+      if (typeof cache?.subscribe === 'function') {
+        const maybeUnsubscribe = cache.subscribe(() => check());
+        unsubscribe = typeof maybeUnsubscribe === 'function' ? maybeUnsubscribe : () => {};
+        subscribed = true;
+      }
     } catch {
-      return true;
+      subscribed = false;
+      unsubscribe = null;
     }
-    if (pending === 0) return true;
-    if (Date.now() >= deadline) return false;
-    await new Promise<void>((resolve) => setTimeout(resolve, MUTATION_SETTLE_POLL_MS));
-  }
+    if (subscribed) {
+      check();
+      return;
+    }
+    // Fallback: no usable subscription (absent, or `subscribe` threw).
+    const poll = (): void => {
+      const pending = pendingMutationCount(queryClient);
+      if (pending === null || pending === 0) {
+        finish(true);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        finish(false);
+        return;
+      }
+      timers.poll = setTimeout(poll, MUTATION_SETTLE_POLL_MS);
+    };
+    poll();
+  });
 }
 
 export interface ClearAllResult {
@@ -331,9 +452,25 @@ export async function clearAllLocalData(
   // secret in the secondary slot at step 3c (mirroring `disconnect()` in
   // `state/credential.ts`) gives `clearCopiedSecretNow()` a live entry to
   // compare-then-clear, so a prior-process copy is cleared or honestly
-  // reported, never silently waved through. Best-effort: a failed read
-  // leaves the registry/stored-comparator path as the only coverage.
-  const connectedSecret = await loadCredential().catch(() => null);
+  // reported, never silently waved through. One retry before giving up
+  // (mirroring `disconnect()` in `state/credential.ts`): only a
+  // *successful* `null` is evidence of absence — a read that fails twice
+  // is inconclusive, not absence, and is tracked as `captureFailed` so
+  // step 3c reports the clipboard honestly instead of letting an empty
+  // sweep settle the wipe as clean. Never re-capture after
+  // `clearCredential()` below: the mirror is dropped by then, so a
+  // post-delete `null` says nothing about the pre-delete clipboard.
+  let connectedSecret: string | null = null;
+  let captureFailed = false;
+  try {
+    connectedSecret = await loadCredential();
+  } catch {
+    try {
+      connectedSecret = await loadCredential();
+    } catch {
+      captureFailed = true;
+    }
+  }
   let keychainCleared = true;
   try {
     keychainCleared = await clearCredential();
@@ -376,16 +513,32 @@ export async function clearAllLocalData(
   // reported as a failure if the registered secret could not be cleared,
   // so a wipe never reports ok while a copied key remains pasteable.
   try {
-    // Secondary slot, never the primary: a live primary registration is an
-    // earlier in-app copy with coverage of its own, and the sweep compares
-    // both slots. Registration is not gated on the keychain outcome —
-    // unlike `disconnect()`, which retains the session on a failed delete,
-    // the wipe runs every step regardless and reports each failure, so the
-    // clipboard verdict must come from an actual compare against the
-    // captured secret, not from an empty registry's say-so.
+    // Sweep *before* capture registration, then again after it (mirroring
+    // `disconnect()` in `state/credential.ts`). The first sweep covers the
+    // live registrations as they stand — a primary app-copied secret and a
+    // secondary pasted (BYOK) secret — before registering the captured
+    // connected secret into the secondary slot can evict/replace the live
+    // secondary entry; the second sweep then compares against the captured
+    // secret itself, so a prior-process copy is still caught. Registration
+    // is into the secondary slot, never the primary, and is not gated on
+    // the keychain outcome — unlike `disconnect()`, which retains the
+    // session on a failed delete, the wipe runs every step regardless and
+    // reports each failure, so the clipboard verdict must come from an
+    // actual compare against the captured secret, not from an empty
+    // registry's say-so. The wipe reports failure if *either* sweep fails.
+    // A failed capture is likewise a failure unless a sweep actually
+    // matched-and-blanked the copied secret: with no captured secret, the
+    // empty path reports 'none' without ever looking at the connected key.
+    const outcomeBeforeCapture = await clearCopiedSecretNowDetailed().catch(
+      () => 'failed' as const
+    );
     if (connectedSecret) rememberCopiedSecretSecondary(connectedSecret);
-    const cleared = await clearCopiedSecretNow();
-    if (!cleared) {
+    const outcomeAfterCapture = await clearCopiedSecretNowDetailed().catch(() => 'failed' as const);
+    if (
+      outcomeBeforeCapture === 'failed' ||
+      outcomeAfterCapture === 'failed' ||
+      (captureFailed && outcomeAfterCapture !== 'matched-cleared')
+    ) {
       errors.push('A copied key could not be cleared from the clipboard.');
     }
   } catch (err) {
@@ -404,8 +557,11 @@ export async function clearAllLocalData(
     // would otherwise skip its initials while re-downloading). The leaf
     // import keeps this cycle-free: `vendorLogos` imports nothing.
     clearVendorLogoCaches();
-    await Image.clearMemoryCache();
-    const diskCleared = await Image.clearDiskCache();
+    // Deadline-bounded like every AsyncStorage call above: a wedged native
+    // cache clear must report the partial failure below (via this catch)
+    // instead of hanging Delete-all forever on an await that never settles.
+    await withStorageTimeout(invokeStorageOp(() => Image.clearMemoryCache()));
+    const diskCleared = await withStorageTimeout(invokeStorageOp(() => Image.clearDiskCache()));
     // expo-image resolves false on web always (and Android if the activity
     // is gone); only native false counts as a failure we can act on... in
     // practice ignore the boolean on web, report on native.
@@ -554,7 +710,13 @@ async function removeAppStorage(errors: string[], baseline: StorageInventory): P
       // the API this project is pinned away from: SDK 57 expects 2.2.0.
       await withStorageTimeout(invokeStorageOp(() => AsyncStorage.multiRemove(targets)));
       for (const key of targets) {
-        if (verifiedPresent.has(key)) removed.add(key);
+        // The cross-tab coordination keys are swept here but never counted:
+        // the caller's follow-up disconnect rewrites them after this sweep
+        // (see `KEYS_REWRITTEN_AFTER_SWEEP`), so reporting them removed
+        // would over-claim what this wipe leaves deleted.
+        if (verifiedPresent.has(key) && !KEYS_REWRITTEN_AFTER_SWEEP.has(key)) {
+          removed.add(key);
+        }
       }
     } catch (err) {
       errors.push(

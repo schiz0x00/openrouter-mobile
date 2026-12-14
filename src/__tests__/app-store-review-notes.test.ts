@@ -4,7 +4,8 @@
  * drift alarm for the claims most recently corrected:
  *
  *   - the attribution headers really are `ATTRIBUTION_HEADERS` in
- *     `src/lib/api/client.ts` lines 62-65, and the connect/verify probe
+ *     `src/lib/api/client.ts` (at whatever lines they occupy today —
+ *     derived below, never hard-coded), and the connect/verify probe
  *     (`probeKey` in `src/state/credential.ts`) really does send them (with
  *     the conditional visibility header) — so the review notes, the Play
  *     listing accuracy table and the nutrition label must not claim the
@@ -46,8 +47,36 @@ const nutritionLabel = collapsed('../../app-store/privacy-nutrition-label.md');
 
 describe('app-store review notes — attribution headers and the probe', () => {
   it('cites ATTRIBUTION_HEADERS symbol-first at its real definition', () => {
+    // Derive the line numbers from client.ts itself (the sibling
+    // nutrition-label/Data Safety tests' `lineOf` pattern): a hard-coded
+    // "lines 62-65" stayed green when a comment above the constant moved
+    // it, leaving both documents citing dead lines. The closing line is
+    // the `});` after the last header entry.
+    const clientLines = read('../lib/api/client.ts').split('\n');
+    const lineOf = (needle: string): number => {
+      const found = clientLines.findIndex((line) => line.includes(needle));
+      expect(found).toBeGreaterThanOrEqual(0);
+      return found + 1;
+    };
+    const attributionStart = lineOf('export const ATTRIBUTION_HEADERS');
+    const attributionEnd = lineOf("'X-OpenRouter-Title': 'OpenRouter Mobile',") + 1;
+    const baseUrlLine = lineOf('export const API_BASE_URL');
     expect(notes).toContain(
-      '`X-OpenRouter-Title` — `ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` lines 62-65'
+      '`X-OpenRouter-Title` — `ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` lines ' +
+        attributionStart +
+        '-' +
+        attributionEnd
+    );
+    // The Play listing's accuracy table cites the same two definitions.
+    expect(playListing).toContain(
+      '`ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` (lines ' +
+        attributionStart +
+        '-' +
+        attributionEnd +
+        ')'
+    );
+    expect(playListing).toContain(
+      '`API_BASE_URL` in `src/lib/api/client.ts` (line ' + baseUrlLine + ')'
     );
     expect(notes).not.toContain('src/lib/api/client.ts:61-64');
     const client = read('../lib/api/client.ts');
@@ -59,7 +88,7 @@ describe('app-store review notes — attribution headers and the probe', () => {
   it('says the headers are sent on the connect check too, in all three documents', () => {
     for (const doc of [notes, playListing, nutritionLabel]) {
       expect(doc).toContain(
-        'Sent on API requests — account, public catalog and the connect check; logo loads send neither header'
+        'Sent on every client API request — account, public catalog, provider lists and the connect check. Logo image loads themselves send neither header'
       );
       expect(doc).not.toContain('sends no attribution headers');
       expect(doc).not.toContain('send no attribution headers');
@@ -144,9 +173,9 @@ describe('play-store listing — verbatim full description', () => {
   const listingBlock = rawPlay.split('## Full description')[1]!.split('```')[1]!.slice(1, -1);
 
   it('is unwrapped to one line per paragraph/bullet and its stated count is honest', () => {
-    expect(listingBlock.length).toBe(3689);
-    expect(rawPlay).toContain('3,689 characters');
-    expect(rawPlay).toContain('311 spare');
+    expect(listingBlock.length).toBe(3728);
+    expect(rawPlay).toContain('3,728 characters');
+    expect(rawPlay).toContain('272 spare');
     expect(listingBlock).toContain(
       "lab logos load via openrouter.ai's image proxy (Google favicons and provider icons)"
     );
@@ -166,5 +195,47 @@ describe('play-store listing — verbatim full description', () => {
   it('review notes §8 contains no "gen- id"', () => {
     expect(notes).not.toContain('gen- id');
     expect(notes).toContain('by its generation id');
+  });
+});
+
+describe('play-store listing — app name and short description counts', () => {
+  const rawPlay = read('../../app-store/play-store-listing.md');
+
+  /** Fenced blocks between two `##` headings, unwrapped as transcribed. */
+  const fencesIn = (section: string): string[] =>
+    section
+      .split('```')
+      .filter((_, i) => i % 2 === 1)
+      .map((block) => block.slice(1, -1));
+
+  const appNameSection = rawPlay.split('## App name')[1]!.split('## Short description')[0]!;
+  const appNames = fencesIn(appNameSection);
+  const shortSection = rawPlay.split('## Short description')[1]!.split('## Full description')[0]!;
+  const shortDescriptions = fencesIn(shortSection);
+
+  it('pins both App name fences at their stated counts (Play limit 30)', () => {
+    // Extracted from the fences themselves, not the prose claims: an edit
+    // past 30 was previously only rejected at Play Console transcription.
+    expect(appNames).toHaveLength(2);
+    const [recommended, fallback] = appNames;
+    expect(recommended).toBe('OpenRouter: AI Spend & Keys');
+    expect(recommended!.length).toBe(27);
+    expect(recommended!.length).toBeLessThanOrEqual(30);
+    expect(fallback).toBe('OpenRouter Companion');
+    expect(fallback!.length).toBe(20);
+    expect(fallback!.length).toBeLessThanOrEqual(30);
+    expect(rawPlay).toContain('27 / 30');
+    expect(rawPlay).toContain('20 / 30');
+  });
+
+  it('pins the Short description fence at its stated count (Play limit 80)', () => {
+    expect(shortDescriptions.length).toBeGreaterThanOrEqual(1);
+    const [short] = shortDescriptions;
+    expect(short).toBe(
+      'Unofficial client for your OpenRouter balance, spend, models and API keys.'
+    );
+    expect(short!.length).toBe(74);
+    expect(short!.length).toBeLessThanOrEqual(80);
+    expect(rawPlay).toContain('74 / 80');
   });
 });

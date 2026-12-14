@@ -38,6 +38,7 @@ import { TabList, TabSlot, TabTrigger, Tabs } from 'expo-router/ui';
 import {
   forwardRef,
   useEffect,
+  useRef,
   useSyncExternalStore,
   type ForwardRefExoticComponent,
   type RefAttributes,
@@ -56,7 +57,7 @@ import {
 
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { ScreenChromeProvider, Text, type ScreenChrome } from '../../components/ui';
+import { ScreenChromeProvider, Text, announce, type ScreenChrome } from '../../components/ui';
 import { useTheme } from '../../theme/ThemeProvider';
 import { Radius, Spacing } from '../../theme/tokens';
 import { scrollActivePillIntoView, type TabBarDocumentLike } from './webTabBarScroll';
@@ -260,6 +261,26 @@ export default function WebTabsLayout() {
     scrollActivePillIntoView(
       typeof document === 'undefined' ? undefined : (document as unknown as TabBarDocumentLike)
     );
+  }, [pathname]);
+
+  /**
+   * Announce the tab change. The pills are real links swapped client-side:
+   * a screen-reader user who presses Enter on "Usage" keeps focus on the
+   * pill and hears nothing — `aria-current` moved, but nothing said so, and
+   * discovering the replacement page meant traversing every pill again.
+   * Naming the new tab through the house `announce()` singleton (the same
+   * context-free landing announcement sheets get on web) closes that gap;
+   * DOM focus deliberately stays on the pill. The ref is seeded with the
+   * initial pathname so a direct load / deep link does not announce the
+   * landing tab unprompted — only an actual change does.
+   */
+  const previousPathnameRef = useRef(pathname);
+  useEffect(() => {
+    const previousPathname = previousPathnameRef.current;
+    previousPathnameRef.current = pathname;
+    if (previousPathname === pathname) return;
+    const tab = TABS.find((t) => t.href === pathname);
+    if (tab) announce(`${tab.label} tab`);
   }, [pathname]);
 
   return (

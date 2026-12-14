@@ -84,6 +84,7 @@ import {
 } from '../components/ui';
 import { NO_KEY_HEADLINES } from '../components/ui/States';
 import {
+  credentialWriteGuard,
   useDeleteWorkspaceBudget,
   useUpsertWorkspaceBudget,
   useWorkspaceBudgetsWithEpoch,
@@ -93,7 +94,7 @@ import {
 import { ApiError, toApiError } from '../lib/api/errors';
 import { fetchWorkspaces } from '../lib/api/openrouter';
 import { WORKSPACES_URL } from '../lib/api/capabilities';
-import { openExternalOrSay } from '../lib/external';
+import { useSingleFlightExternalOpen } from '../lib/external';
 import { useIsOnline } from '../hooks/useTabWarm';
 import type { Workspace, WorkspaceBudget } from '../lib/api/schemas';
 import { formatLastUpdated, formatTimestamp } from '../lib/format/dates';
@@ -105,11 +106,7 @@ import {
   formatPercentValue,
   parseAmountInput,
 } from '../lib/format/numbers';
-import {
-  currentWipeGeneration,
-  isWipeGenerationCurrent,
-  subscribeWipeGeneration,
-} from '../lib/storage/clearAll';
+import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
 import {
   useCredentialEpoch,
   useCredentialPending,
@@ -242,47 +239,6 @@ function isCapped(budget: WorkspaceBudget | undefined): boolean {
  */
 function capLabel(limit: number | null | undefined): string {
   return formatCap(limit);
-}
-
-/**
- * Credential guard for the direct load-more read, mirroring
- * `membersReadGuard` in `./members` (and `credentialWriteGuard` in
- * `hooks/queries`, which is not exported): the request's retry loop pins the
- * credential before its first attempt and replays it across backoff sleeps,
- * so the settle-time epoch/wipe checks alone cannot stop a retry from
- * presenting a wiped or swapped credential after the wipe reported complete.
- * Binding the fetch to this signal — aborted the moment the epoch changes,
- * the wipe generation bumps, or the store leaves `connected` — makes the
- * sleep and the next attempt stop instead. Disposed when the page settles,
- * like `withCredentialGuard`.
- */
-function workspacesReadGuard(): { signal: AbortSignal; dispose: () => void } {
-  const capturedEpoch = useCredentialStore.getState().epoch;
-  const capturedWipe = currentWipeGeneration();
-  const controller = new AbortController();
-  const check = () => {
-    if (controller.signal.aborted) return;
-    if (
-      useCredentialStore.getState().epoch !== capturedEpoch ||
-      !isWipeGenerationCurrent(capturedWipe) ||
-      useCredentialStore.getState().status !== 'connected'
-    ) {
-      controller.abort();
-    }
-  };
-  check();
-  const unsubscribeEpoch = useCredentialStore.subscribe(check);
-  const unsubscribeWipe = subscribeWipeGeneration(check);
-  let disposed = false;
-  return {
-    signal: controller.signal,
-    dispose: () => {
-      if (disposed) return;
-      disposed = true;
-      unsubscribeEpoch();
-      unsubscribeWipe();
-    },
-  };
 }
 
 /** The subtitle under a budget row's title, shared by the row and its a11y label. */
@@ -550,7 +506,10 @@ function BudgetEditorSheet({
         : parsed <= 0
           ? 'A cap has to be above $0.'
           : null;
-  const canSave = parsed !== null && parsed > 0 && !pending;
+  // Untouched (seeded) amounts do not save: PUTting the identical limit
+  // could resurrect a cap another client removed while this sheet was open,
+  // and `isDirty` already treats an equivalently retyped amount as no change.
+  const canSave = parsed !== null && parsed > 0 && !pending && isDirty;
 
   const save = useCallback(() => {
     if (!canSave || parsed === null) return;
@@ -788,9 +747,9 @@ function BudgetEditorSheet({
             testID={`budget-input-${state}`}
           />
           <View testID={`budget-preview-slot-${state}`} style={{ minHeight: previewSlotHeight }}>
-            {parsed !== null ? (
+            {parsed !== null && parsed > 0 && parsed !== currentLimit ? (
               <Text variant="caption" tone="secondary">
-                {formatMoney(parsed)}
+                {`New cap ${formatMoney(parsed)}`}
               </Text>
             ) : null}
           </View>
@@ -890,6 +849,14 @@ type WorkspaceCardProps = {
    * so it can return accessibility focus to it when the editor dismisses.
    */
   budgetRowNodesRef: { current: Map<string, View | null> };
+  /**
+   * In-card budgets-skeleton line heights, scaled once at screen level (the
+   * screen already subscribes to window dimensions for its header bucket):
+   * per-card `useWindowDimensions` made every ever-opened card re-render on
+   * any dimension change, keyboard included, just to size two skeleton lines.
+   */
+  skeletonBodyLineHeight: number;
+  skeletonCaptionLineHeight: number;
 };
 
 const WorkspaceCardHeader = memo(function WorkspaceCardHeader({
@@ -927,12 +894,16 @@ const WorkspaceCardHeader = memo(function WorkspaceCardHeader({
   }, [onToggleExpanded, workspace.id]);
   // The stale/unread chip lives inside this Pressable; a grouped explicit
   // label never reaches it, so the wording joins the accessible name (#21).
+  // Dedupe against capValue ('Caps unread' / 'Caps unread (offline)') so the
+  // accessible name never says 'Caps unread, caps unread'; expand the visible
+  // 'incl.' shorthand for assistive tech in the same pass.
+  const capValueForLabel = capValue.replace('incl.', 'including');
   const chipSuffix =
     chipLabel === 'Caps stale'
       ? capsPaused
         ? 'caps stale, offline'
         : 'caps stale, last read failed'
-      : chipLabel === 'Unread'
+      : chipLabel === 'Unread' && !capValueForLabel.toLowerCase().includes('caps unread')
         ? 'caps unread'
         : null;
   return (
@@ -940,7 +911,9 @@ const WorkspaceCardHeader = memo(function WorkspaceCardHeader({
       testID={`workspace-expand-${workspace.id}`}
       onPress={toggleExpanded}
       accessibilityRole="button"
-      accessibilityLabel={[displayName, slugLine, capValue, chipSuffix].filter(Boolean).join(', ')}
+      accessibilityLabel={[displayName, slugLine, capValueForLabel, chipSuffix]
+        .filter(Boolean)
+        .join(', ')}
       accessibilityHint={
         expanded
           ? 'Hides this workspace’s defaults, logging settings and spend caps'
@@ -1073,16 +1046,23 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
   onToggleExpanded,
   onEditBudget,
   budgetRowNodesRef,
+  skeletonBodyLineHeight,
+  skeletonCaptionLineHeight,
 }: Omit<WorkspaceCardProps, 'hasOpened'>) {
   const theme = useTheme();
   const budgets = useWorkspaceBudgetsWithEpoch(tier, workspace.id, epoch);
-  // A pending read paused by the query layer is the offline case; NetInfo's
-  // `online` no longer reaches every card, so a flap cannot churn them all.
-  const offlinePending = budgets.isPending && budgets.fetchStatus === 'paused';
+  // Offline folds into the paused predicate exactly as the list screens treat
+  // it: an airplane-mode toggle with no fetch in flight leaves fetchStatus
+  // 'idle', so `paused` alone kept retained caps reading as live with a dead
+  // Retry. This inner mounts only for ever-opened cards, so the flap cost is
+  // bounded to them (the shared onlineManager singleton, not per-card NetInfo).
+  const cardOnline = useIsOnline();
+  const readPaused = budgets.fetchStatus === 'paused' || !cardOnline;
+  const offlinePending = budgets.isPending && readPaused;
   // Retained caps whose re-read is paused offline are stale, exactly like a
   // failed refetch over retained data — except this one is *paused*, not
   // errored, so `isError` never fires and the card must say so itself.
-  const capsPaused = budgets.data !== undefined && budgets.fetchStatus === 'paused';
+  const capsPaused = budgets.data !== undefined && readPaused;
 
   /**
    * One request per workspace, on first expand. The budgets route is a
@@ -1239,12 +1219,9 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
     [chevronStyle, workspace.id]
   );
 
-  // Skeleton line boxes scale with Dynamic Type like `SkeletonList`'s, so the
-  // in-card budgets skeleton lands at the loaded rows' height at any type size.
-  const { fontScale } = useWindowDimensions();
-  const typeScale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
-  const skeletonBodyLineHeight = theme.type.body.lineHeight * typeScale;
-  const skeletonCaptionLineHeight = theme.type.caption.lineHeight * typeScale;
+  // Skeleton line boxes scale with Dynamic Type like `SkeletonList`'s; the
+  // heights arrive as primitive props computed once at screen level, so this
+  // card holds no window-dimensions subscription of its own.
 
   const byokState = triState(workspace.include_byok_in_budgets);
   const loggingState = triState(workspace.is_observability_io_logging_enabled);
@@ -1312,12 +1289,12 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
   // Logging copy is qualified by the sampling rate: below 100% (0% stores
   // nothing) "stores prompt and completion text" is false, and with logging
   // unreported the rate may not even apply.
+  const loggingKeyIds = workspace.io_logging_api_key_ids ?? [];
   let loggingBody: string;
   if (loggingState === 'off') {
     // Qualified when OpenRouter also reports a per-key logging list: the
     // unqualified 'not stored' would overclaim for keys on that list, whose
     // exact semantics the API does not document here.
-    const loggingKeyIds = workspace.io_logging_api_key_ids ?? [];
     loggingBody =
       loggingKeyIds.length > 0
         ? 'Prompt and completion text is not stored for this workspace’s general logging. OpenRouter also lists specific keys with their own logging scope, so text sent with one of those keys may still be stored.'
@@ -1343,8 +1320,12 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
 
   let samplingBody: string;
   if (loggingState === 'off') {
+    // Mirrors the logging body's per-key qualification: with a per-key list
+    // reported, an unqualified 'not being stored' contradicted it outright.
     samplingBody =
-      'Text is not being stored for this workspace, so this rate does not currently apply.';
+      loggingKeyIds.length > 0
+        ? 'Text is not being stored for this workspace’s general logging, so this rate does not currently apply to general logging. OpenRouter also lists specific keys with their own logging scope, so text sent with one of those keys may still be stored.'
+        : 'Text is not being stored for this workspace, so this rate does not currently apply.';
   } else if (loggingState === 'unknown') {
     samplingBody =
       'The share of this workspace’s requests whose prompt and completion text OpenRouter stores when logging is on. OpenRouter did not report whether logging is on here, so this rate may not currently apply.';
@@ -1401,7 +1382,7 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
                 style={{ paddingVertical: 0 }}
                 onRetry={() => void budgets.refetch()}
                 busy={budgets.isFetching}
-                paused={budgets.fetchStatus === 'paused'}
+                paused={readPaused}
               />
             </View>,
           ]
@@ -1419,7 +1400,7 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
               }
               onRetry={() => void budgets.refetch()}
               busy={budgets.isFetching}
-              paused={budgets.fetchStatus === 'paused'}
+              paused={readPaused}
               style={{ paddingHorizontal: theme.spacing.lg, paddingVertical: theme.spacing.md }}
             />,
           ]
@@ -1436,7 +1417,7 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
                 style={{ paddingVertical: 0 }}
                 onRetry={() => void budgets.refetch()}
                 busy={budgets.isFetching}
-                paused={budgets.fetchStatus === 'paused'}
+                paused={readPaused}
               />
             </View>,
           ]
@@ -1525,12 +1506,19 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
         const capped = isCapped(budget);
         const cadence = canonicalCadence(budget.reset_interval);
         const title = humaniseCadence(cadence);
+        // Cadence-aware: the first lifetime/unknown rows above are read-only,
+        // so promising an edit there pointed at a control that doesn't exist.
+        const firstEditable = (EDITABLE_INTERVALS as readonly string[]).includes(cadence);
         return (
           <ListRow
             key={`duplicate-${cadence}-${index}`}
             testID={`budget-duplicate-${cadence}-${index}`}
             title={title}
-            subtitle="Another budget at this interval was reported. Only the first one listed above can be edited here."
+            subtitle={
+              firstEditable
+                ? 'Another budget at this interval was reported. Only the first one listed above can be edited here.'
+                : 'Another budget at this interval was reported. The first budget at this interval listed above is also read-only here.'
+            }
             subtitleLines={5}
             value={capLabel(budget.limit_usd)}
             valueTone={capped ? 'primary' : 'tertiary'}
@@ -1546,44 +1534,16 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
       }),
     ];
     expandedRows.push([
-      // The full slug/id, spelled out in the body: the collapsed header's
-      // `slug · uuid` line ellipsizes the UUID tail at standard phone widths
-      // beside the fixed cap column, and the body never repeated it — the
-      // full identifier was visible nowhere except the a11y label. Rows here
-      // guarantee it without making every collapsed card taller.
-      ...(workspace.slug?.trim() && workspace.slug.trim() !== workspace.id
-        ? [
-            <ListRow
-              key="workspace-slug"
-              title="Slug"
-              value={workspace.slug.trim()}
-              valueLines={3}
-              accessibilityLabel={`Slug, ${workspace.slug.trim()}`}
-            />,
-          ]
-        : []),
-      <ListRow
-        key="workspace-id"
-        title="Workspace ID"
-        value={workspace.id}
-        valueLines={3}
-        accessibilityLabel={`Workspace ID, ${workspace.id}`}
-      />,
-      ...(workspace.description
-        ? [
-            <View
-              key="description"
-              style={{
-                paddingHorizontal: theme.spacing.lg,
-                paddingVertical: theme.spacing.sm,
-              }}
-            >
-              <Text variant="caption" tone="secondary">
-                {workspace.description}
-              </Text>
-            </View>,
-          ]
-        : []),
+      // Spend caps first, fused with their first row: they are this screen's
+      // only editable content, so bookkeeping (identifiers, defaults, flag
+      // prose) must not bury the first budget row below the fold on expand.
+      // Slug/Workspace ID cluster with Created/Updated as trailing metadata
+      // at the end of the body instead.
+      <React.Fragment key="spend-block">
+        <CardHeading title="Spend caps" body={spendHeadingBody} />
+        {capsChildren[0]}
+      </React.Fragment>,
+      ...capsChildren.slice(1),
       ...(hasTextModel
         ? [
             <ListRow
@@ -1592,7 +1552,7 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
               subtitle="The model a request gets when it does not name one."
               value={workspace.default_text_model ?? undefined}
               valueLines={2}
-              accessibilityLabel={`Default text model, The model a request gets when it does not name one., ${workspace.default_text_model ?? ''}`}
+              accessibilityLabel={`Default text model, The model a request gets when it does not name one, ${workspace.default_text_model ?? ''}`}
             />,
           ]
         : []),
@@ -1604,7 +1564,7 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
               subtitle="The image model when an image request names none."
               value={workspace.default_image_model ?? undefined}
               valueLines={2}
-              accessibilityLabel={`Default image model, The image model when an image request names none., ${workspace.default_image_model ?? ''}`}
+              accessibilityLabel={`Default image model, The image model when an image request names none, ${workspace.default_image_model ?? ''}`}
             />,
           ]
         : []),
@@ -1616,7 +1576,7 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
               subtitle="How providers are ranked for the same model."
               value={workspace.default_provider_sort ?? undefined}
               valueLines={2}
-              accessibilityLabel={`Provider order, How providers are ranked for the same model., ${workspace.default_provider_sort ?? ''}`}
+              accessibilityLabel={`Provider order, How providers are ranked for the same model, ${workspace.default_provider_sort ?? ''}`}
             />,
           ]
         : []),
@@ -1628,7 +1588,7 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
               subtitle="Guardrail used when a request does not name one."
               value={workspace.default_guardrail_id ?? undefined}
               valueLines={2}
-              accessibilityLabel={`Default guardrail, Guardrail used when a request does not name one., ${workspace.default_guardrail_id ?? ''}`}
+              accessibilityLabel={`Default guardrail, Guardrail used when a request does not name one, ${workspace.default_guardrail_id ?? ''}`}
             />,
           ]
         : []),
@@ -1712,11 +1672,49 @@ const WorkspaceCardInner = memo(function WorkspaceCardInner({
             />,
           ]
         : []),
-      <React.Fragment key="spend-block">
-        <CardHeading title="Spend caps" body={spendHeadingBody} />
-        {capsChildren[0]}
-      </React.Fragment>,
-      ...capsChildren.slice(1),
+      // Trailing metadata, clustered: the full slug/id (the collapsed
+      // header's `slug · uuid` line ellipsizes the UUID tail at standard
+      // phone widths, and the body never repeated it), the labelled
+      // description, then Created/Updated.
+      ...(workspace.slug?.trim() && workspace.slug.trim() !== workspace.id
+        ? [
+            <ListRow
+              key="workspace-slug"
+              title="Slug"
+              value={workspace.slug.trim()}
+              valueLines={3}
+              accessibilityLabel={`Slug, ${workspace.slug.trim()}`}
+            />,
+          ]
+        : []),
+      <ListRow
+        key="workspace-id"
+        title="Workspace ID"
+        value={workspace.id}
+        valueLines={3}
+        accessibilityLabel={`Workspace ID, ${workspace.id}`}
+      />,
+      ...(workspace.description
+        ? [
+            <View
+              key="description"
+              accessible
+              accessibilityLabel={`Description, ${workspace.description.trim()}`}
+              style={{
+                paddingHorizontal: theme.spacing.lg,
+                paddingVertical: theme.spacing.sm,
+                gap: theme.spacing.xxs,
+              }}
+            >
+              <Text variant="overline" tone="tertiary">
+                Description
+              </Text>
+              <Text variant="caption" tone="secondary" numberOfLines={5}>
+                {workspace.description}
+              </Text>
+            </View>,
+          ]
+        : []),
       <View
         key="created-updated"
         style={{
@@ -1761,9 +1759,16 @@ const workspaceKeyExtractor = (workspace: Workspace): string => workspace.id;
 
 /* --------------------------------------------------------------- skeleton -- */
 
-/** Matches the collapsed card shape: name/slug lines, then the cap summary and chevron on the right. */
-function WorkspaceSkeleton() {
+/**
+ * Matches the collapsed card shape: name/slug lines, then the cap summary and
+ * chevron on the right. Block heights and the right column scale by the
+ * screen's clamped type scale (passed in, no subscription here), so at large
+ * type the skeleton lands at the loaded header's height instead of collapsing
+ * to its 1x shape — the `SkeletonList` precedent.
+ */
+function WorkspaceSkeleton({ typeScale = 1 }: { typeScale?: number }) {
   const theme = useTheme();
+  const scale = Number.isFinite(typeScale) && typeScale > 0 ? typeScale : 1;
   return (
     <RowGroup>
       <View
@@ -1781,12 +1786,12 @@ function WorkspaceSkeleton() {
           style={{ flex: 1, flexDirection: 'row', gap: theme.spacing.md }}
         >
           <View style={{ flex: 1, gap: theme.spacing.sm }}>
-            <Skeleton width="45%" height={16} />
-            <Skeleton width="70%" height={13} />
+            <Skeleton width="45%" height={16 * scale} />
+            <Skeleton width="70%" height={13 * scale} />
           </View>
-          <View style={{ width: 72, gap: theme.spacing.sm, alignItems: 'flex-end' }}>
-            <Skeleton width={64} height={14} />
-            <Skeleton width={40} height={14} />
+          <View style={{ width: 72 * scale, gap: theme.spacing.sm, alignItems: 'flex-end' }}>
+            <Skeleton width={64 * scale} height={14 * scale} />
+            <Skeleton width={40 * scale} height={14 * scale} />
           </View>
         </SkeletonPulse>
       </View>
@@ -1837,6 +1842,20 @@ function WorkspacesScreenInner() {
     connectPushedRef.current = true;
     router.push({ pathname: '/connect', params: { intent: 'management' } });
   }, [router]);
+  // Single-flight external opens (the ManagementGate pattern, from the
+  // shared hook in `lib/external`): arming the pending ref synchronously at
+  // entry stops a double-tap firing two browser intents, and the settlement
+  // token stops a slow first failure announcing over a later success.
+  // Unmount bumps the token. No pending state is tracked — the empty-state
+  // opener shows no flight UI, and mirroring the flight into state would
+  // re-render this whole screen twice per open for a spinner that never
+  // renders. (`failedDest` likewise goes unrendered here: the announcement
+  // is this opener's whole failure feedback, as it was when it called
+  // `openExternalOrSay` directly.)
+  const { open: openWorkspacesExternal } = useSingleFlightExternalOpen({ say: announce });
+  const handleOpenWorkspacesExternal = useCallback(async () => {
+    await openWorkspacesExternal(WORKSPACES_URL, 'openrouter.ai/workspaces');
+  }, [openWorkspacesExternal]);
   // `/workspaces` and `/workspaces/{ref}/budgets` are Management-key-only, so the
   // gate is the tier itself. The queries are still passed `enabled` so nothing
   // fires before the gate has been decided.
@@ -1845,6 +1864,12 @@ function WorkspacesScreenInner() {
   const online = useIsOnline();
   const { width: windowWidth, fontScale } = useWindowDimensions();
   const stackHeader = fontScale >= 1.3 || windowWidth < 360;
+  // One dimensions subscription for the whole screen: skeleton line heights
+  // (in-card budgets and this screen's card skeletons) are computed here and
+  // passed down as primitives, so no ever-opened card subscribes itself.
+  const typeScale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  const skeletonBodyLineHeight = theme.type.body.lineHeight * typeScale;
+  const skeletonCaptionLineHeight = theme.type.caption.lineHeight * typeScale;
   const offlinePending = isOfflinePending(query.isPending, query.fetchStatus, online);
   const epoch = useCredentialEpoch();
   const {
@@ -1930,22 +1955,24 @@ function WorkspacesScreenInner() {
     loadMoreGenRef.current += 1;
     loadingMoreRef.current = false;
     // The in-flight fetch's `finally` skips its clear on this generation
-    // mismatch, and the render-phase reset below only fires once extras or
-    // a cursor exist — during a *first* load-more neither does, so without
-    // this the spinner stayed latched forever behind a disabled button.
+    // mismatch, so without this the spinner stayed latched forever behind
+    // a disabled button.
     setLoadingMore(false);
   }, [anchoredPage]);
   if (anchoredPage !== query.data) {
     setAnchoredPage(query.data);
-    if (extraWorkspaces.length > 0 || fetchedOffset !== null) {
-      setLoadingMore(false);
-      setExtraWorkspaces([]);
-      setFetchedOffset(null);
-      setFetchedTotal(null);
-      setLoadMoreExhausted(false);
-      setLoadMoreError(null);
-      setLoadMoreStalled(false);
-    }
+    // Unconditional: the stall/exhaust latches and load-more error are
+    // exactly the state a new page 1 must clear, whether or not any
+    // extras/cursor were ever held (the old gate let a latched first
+    // load-more survive an anchor change). Resetting empty state to empty
+    // is a no-op, so there is no reason to gate on it.
+    setLoadingMore(false);
+    setExtraWorkspaces([]);
+    setFetchedOffset(null);
+    setFetchedTotal(null);
+    setLoadMoreExhausted(false);
+    setLoadMoreError(null);
+    setLoadMoreStalled(false);
   }
   const workspaces = useMemo(() => {
     // Page 1 itself is deduped keep-first: duplicate server ids would
@@ -1992,13 +2019,29 @@ function WorkspacesScreenInner() {
     seedLimit: number | null;
     /** BYOK inclusion as frozen at open, so the editor copy can qualify itself. */
     byokState: TriState;
-    /**
-     * The invoking row's composed accessibility label, frozen at open from
-     * the seeded cap: the Sheet's `returnFocus` announces exactly this on
-     * Android/web and moves focus to that row on iOS, on every dismissal.
-     */
-    returnFocusLabel: string;
   } | null>(null);
+  /**
+   * Editor instance nonce: incremented on every open (remounting the sheet
+   * so its form reseeds), never reset on close. Keying by the open target
+   * instead remounted the Modal in the same commit that hid it, and RN never
+   * calls `onDismiss` on unmount — so focus restoration silently never ran.
+   * A stable key across close lets the visible flip fire `onDismiss` (and
+   * the slide-out) on the live instance.
+   */
+  const [editorInstanceKey, setEditorInstanceKey] = useState(0);
+  /**
+   * The invoking row's composed accessibility label, frozen at open from
+   * the seeded cap (refreshed on save/clear success before close): the
+   * Sheet's `returnFocus` announces exactly this on Android/web and moves
+   * focus to that row on iOS, on every dismissal. Held OUTSIDE
+   * `editingTarget` because every close nulls the target first — target
+   * state would read back `undefined` at dismiss time. Cleared only by the
+   * Sheet's chained `onDismiss` (`clearEditorReturnFocus`), after restore
+   * has run, and overwritten at the next open.
+   */
+  const [editorReturnFocusLabel, setEditorReturnFocusLabel] = useState<string | undefined>(
+    undefined
+  );
 
   // Budget-row host nodes (`${workspaceId}:${interval}` → node), filled by
   // each card's ref callbacks. The invoking row's node is captured at open
@@ -2013,6 +2056,7 @@ function WorkspacesScreenInner() {
 
   const clearEditorReturnFocus = useCallback(() => {
     editorReturnFocusRef.current = null;
+    setEditorReturnFocusLabel(undefined);
   }, []);
 
   const closeEditor = useCallback(() => setEditingTarget(null), []);
@@ -2051,10 +2095,11 @@ function WorkspacesScreenInner() {
         )?.limit_usd ?? null;
       editorReturnFocusRef.current =
         budgetRowNodesRef.current.get(`${workspaceId}:${interval}`) ?? null;
+      setEditorReturnFocusLabel(budgetRowLabel(interval, seedLimit));
+      setEditorInstanceKey((current) => current + 1);
       setEditingTarget({
         workspaceId,
         interval,
-        returnFocusLabel: budgetRowLabel(interval, seedLimit),
         // Defence in depth for the editor copy: a blank frozen name would
         // read "The most  can spend…", so fall back to the id the card
         // header already shows (the card passes slug-or-id via its own
@@ -2107,8 +2152,15 @@ function WorkspacesScreenInner() {
         };
       }
       const previous = client.getQueryData<WorkspaceBudget[]>(budgetsKey);
-      const optimistic = previous ? update(previous) : undefined;
-      if (previous && optimistic) client.setQueryData<WorkspaceBudget[]>(budgetsKey, optimistic);
+      const optimisticRows = previous ? update(previous) : undefined;
+      if (previous && optimisticRows)
+        client.setQueryData<WorkspaceBudget[]>(budgetsKey, optimisticRows);
+      // Capture what the cache actually stored: `setQueryData` runs
+      // `replaceEqualDeep`, which mints a new array/row whenever any row
+      // differs, so the array handed in is never the stored reference and a
+      // rollback guard comparing against it could never fire. The stored
+      // reference is the token the rollback must compare against.
+      const optimistic = client.getQueryData<WorkspaceBudget[]>(budgetsKey);
       return { previous, optimistic, wipeGeneration, epochAtCall, superseded: false as const };
     },
     [client]
@@ -2181,13 +2233,22 @@ function WorkspacesScreenInner() {
         upsertMutate(
           { workspaceId, interval: state, limitUsd },
           {
-            onError: rollbackBudgets(
-              workspaceId,
-              previous,
-              optimistic,
-              wipeGeneration,
-              epochAtCall
-            ),
+            // Roll back, then announce natively: the sheet's ErrorState mounts
+            // at this failure, so its announce-on-change seed treats the
+            // message as already-on-screen and stays silent; successes
+            // announce explicitly, so failures must too. Web excluded — its
+            // alert live region would double-speak. Guarded like the
+            // rollback itself (wipe generation + credential epoch).
+            onError: (error) => {
+              rollbackBudgets(workspaceId, previous, optimistic, wipeGeneration, epochAtCall)();
+              if (
+                Platform.OS !== 'web' &&
+                isWipeGenerationCurrent(wipeGeneration) &&
+                useCredentialStore.getState().epoch === epochAtCall
+              ) {
+                announce(toApiError(error).message);
+              }
+            },
             // The hook solely owns the epoch-qualified budgets invalidation on
             // success; repeating it here also fired an unqualified key.
             onSettled: () => {
@@ -2196,6 +2257,10 @@ function WorkspacesScreenInner() {
             onSuccess: () => {
               if (useCredentialStore.getState().epoch !== epochAtCall) return;
               announce(`${INTERVAL_LABEL[state]} cap saved.`);
+              // Refresh the frozen return-focus label to the row's new cap
+              // before closing, so dismissal announces the invoker as it
+              // now reads.
+              setEditorReturnFocusLabel(budgetRowLabel(state, limitUsd));
               closeEditor();
             },
           }
@@ -2237,13 +2302,19 @@ function WorkspacesScreenInner() {
             // and its response was lost) is settled as success inside the
             // delete hook's mutationFn, so it arrives via onSuccess below —
             // no converged special-case here. Genuine errors roll back.
-            onError: rollbackBudgets(
-              workspaceId,
-              previous,
-              optimistic,
-              wipeGeneration,
-              epochAtCall
-            ),
+            // Roll back, then announce natively (see the save path): the
+            // clear panel's ErrorState mounts at this failure and would
+            // otherwise stay silent on native.
+            onError: (error) => {
+              rollbackBudgets(workspaceId, previous, optimistic, wipeGeneration, epochAtCall)();
+              if (
+                Platform.OS !== 'web' &&
+                isWipeGenerationCurrent(wipeGeneration) &&
+                useCredentialStore.getState().epoch === epochAtCall
+              ) {
+                announce(toApiError(error).message);
+              }
+            },
             // The hook solely owns the epoch-qualified budgets invalidation on
             // success; repeating it here also fired an unqualified key.
             onSettled: () => {
@@ -2252,6 +2323,7 @@ function WorkspacesScreenInner() {
             onSuccess: () => {
               if (useCredentialStore.getState().epoch !== epochAtCall) return;
               announce(`${INTERVAL_LABEL[state]} cap removed.`);
+              setEditorReturnFocusLabel(budgetRowLabel(state, null));
               closeEditor();
             },
           }
@@ -2299,7 +2371,9 @@ function WorkspacesScreenInner() {
               ? `${formatInteger(shownCount)} ${shownCount === 1 ? 'workspace' : 'workspaces'} loaded`
               : `${formatInteger(shownCount)} ${shownCount === 1 ? 'workspace' : 'workspaces'}`,
     byokExcluded > 0
-      ? `${formatInteger(byokExcluded)} ${byokExcluded === 1 ? 'workspace' : 'workspaces'} not counting your own provider keys toward ${byokExcluded === 1 ? 'its' : 'their'} budgets`
+      ? hasShortfall || totalUnknown
+        ? `${formatInteger(byokExcluded)} of those ${hasShortfall ? 'shown' : 'loaded'} not counting your own provider keys toward ${byokExcluded === 1 ? 'its' : 'their'} budgets`
+        : `${formatInteger(byokExcluded)} ${byokExcluded === 1 ? 'workspace' : 'workspaces'} not counting your own provider keys toward ${byokExcluded === 1 ? 'its' : 'their'} budgets`
       : null,
   ]
     .filter(Boolean)
@@ -2308,9 +2382,11 @@ function WorkspacesScreenInner() {
   const [refreshing, setRefreshing] = useState(false);
 
   /**
-   * Pull-to-refresh re-reads the whole `['workspaces']` prefix — the list and
-   * every expanded card's budgets — so the "Updated" stamp beside the summary
-   * never claims freshness for caps the refresh did not touch.
+   * Pull-to-refresh re-reads the workspace list only, exactly keyed: the
+   * `['workspaces']` prefix also matched every opened card's budgets query,
+   * refetching a dozen caps in one unstaggered burst on the low-end radio.
+   * Budgets keep their 5-minute staleTime and the tab-return/expand paths
+   * (which stagger per workspace); the "Updated" stamp tracks the list read.
    */
   const loadMoreWorkspaces = useCallback(async () => {
     if (loadingMoreRef.current) return;
@@ -2328,7 +2404,7 @@ function WorkspacesScreenInner() {
     // signal a wipe/disconnect mid-backoff still fired the next attempt
     // presenting the wiped credential (the mutations' `withCredentialGuard`
     // precedent in `hooks/queries`, mirrored by the members load-more).
-    const guard = workspacesReadGuard();
+    const guard = credentialWriteGuard();
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
@@ -2384,8 +2460,10 @@ function WorkspacesScreenInner() {
           const knownTotal = page.totalCount ?? totalCount;
           announce(
             knownTotal !== null
-              ? `Showing ${formatInteger(shown)} of ${formatInteger(knownTotal)} workspaces`
-              : `${formatInteger(shown)} workspaces shown`
+              ? `Showing ${formatInteger(shown)} of ${formatInteger(knownTotal)} ${
+                  knownTotal === 1 ? 'workspace' : 'workspaces'
+                }`
+              : `${formatInteger(shown)} ${shown === 1 ? 'workspace' : 'workspaces'} shown`
           );
         }
         if (page.totalCount != null && nextOffset >= page.totalCount) setLoadMoreExhausted(true);
@@ -2401,6 +2479,9 @@ function WorkspacesScreenInner() {
       }
       const loadError = toApiError(error);
       setLoadMoreError(loadError);
+      // Announce natively: the footer's ErrorState mounts at this failure,
+      // so its announce-on-change seed stays silent (the save/clear path).
+      if (Platform.OS !== 'web') announce(loadError.message);
       // A 401 here bypasses the query/mutation cache auth handlers (this
       // fetch never enters the cache), so force a credential probe: a
       // revoked key must not leave the old roster on screen presented as
@@ -2426,13 +2507,32 @@ function WorkspacesScreenInner() {
     // pauses offline, page 1 in the query never advanced, so the extras are
     // still anchored to it; if it genuinely lands a new page 1, the
     // anchoredPage identity reset above discards them exactly then.
+    // A stall is a reconcile-me latch: refreshing is the reconcile, so clear
+    // it up front — a landed page 1 re-derives it on the next load-more if
+    // the server still stalls, and the Refresh-list remedy never re-latches
+    // the state it was pressed to escape.
+    setLoadMoreStalled(false);
     setRefreshing(true);
     try {
-      await settleOrPaused(client, [client.invalidateQueries({ queryKey: ['workspaces'] })]);
+      await settleOrPaused(client, [
+        client.invalidateQueries({
+          queryKey: ['workspaces', tier ?? 'none', epoch],
+          exact: true,
+        }),
+      ]);
+      // The stall/exhaust latches prescribe exactly this remedy ("Pull to
+      // refresh to reconcile"), so a settled refresh must clear them —
+      // otherwise the footer kept rendering the terminal text instead of
+      // Load more, and a deep-identical page 1 (whose query.data identity
+      // structural sharing preserves, so the anchoredPage reset never
+      // fires) stranded the screen with no way forward short of unmount.
+      // The next empty page simply re-latches.
+      setLoadMoreStalled(false);
+      setLoadMoreExhausted(false);
     } finally {
       setRefreshing(false);
     }
-  }, [client]);
+  }, [client, tier, epoch]);
 
   const renderItem = useCallback(
     ({ item }: { item: Workspace }) => (
@@ -2446,9 +2546,21 @@ function WorkspacesScreenInner() {
         onToggleExpanded={toggleWorkspaceExpanded}
         onEditBudget={openEditor}
         budgetRowNodesRef={budgetRowNodesRef}
+        skeletonBodyLineHeight={skeletonBodyLineHeight}
+        skeletonCaptionLineHeight={skeletonCaptionLineHeight}
       />
     ),
-    [tier, epoch, expandedIds, openedIds, stackHeader, toggleWorkspaceExpanded, openEditor]
+    [
+      tier,
+      epoch,
+      expandedIds,
+      openedIds,
+      stackHeader,
+      toggleWorkspaceExpanded,
+      openEditor,
+      skeletonBodyLineHeight,
+      skeletonCaptionLineHeight,
+    ]
   );
 
   const ItemSeparator = useCallback(
@@ -2513,7 +2625,7 @@ function WorkspacesScreenInner() {
                 onRetry={() => void refreshWorkspaces()}
                 retryAccessibilityLabel="Retry workspace list"
                 busy={queryIsFetching}
-                paused={queryFetchStatus === 'paused'}
+                paused={queryFetchStatus === 'paused' || !online}
               />
             ) : null}
           </View>
@@ -2536,10 +2648,10 @@ function WorkspacesScreenInner() {
           </View>
         ) : null}
 
-        {canManage && hasShortfall && totalCount !== null ? (
+        {canManage && shownCount > 0 && hasShortfall && totalCount !== null ? (
           <Notice
             tone="info"
-            title={`Showing ${formatInteger(shownCount)} of ${formatInteger(totalCount)} workspaces`}
+            title={`Showing ${formatInteger(shownCount)} of ${formatInteger(totalCount)} ${totalCount === 1 ? 'workspace' : 'workspaces'}`}
             body={`OpenRouter pages this list and this screen reads one page per refresh, so ${formatInteger(shortfall)} ${shortfall === 1 ? 'workspace is' : 'workspaces are'} not listed here. The counts above are of those shown. Tap Load more workspaces below to keep listing them.`}
           />
         ) : null}
@@ -2570,6 +2682,7 @@ function WorkspacesScreenInner() {
       totalCount,
       shownCount,
       shortfall,
+      online,
       theme,
     ]
   );
@@ -2580,20 +2693,68 @@ function WorkspacesScreenInner() {
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
           onRetry={() => void refetchWorkspaces()}
           busy={queryIsFetching}
-          paused={queryFetchStatus === 'paused'}
+          paused={queryFetchStatus === 'paused' || !online}
         />
       ) : queryIsPending ? (
         <View style={{ gap: theme.spacing.md }}>
-          <WorkspaceSkeleton />
-          <WorkspaceSkeleton />
+          <WorkspaceSkeleton typeScale={typeScale} />
+          <WorkspaceSkeleton typeScale={typeScale} />
         </View>
       ) : queryIsError && !queryHasData ? (
         <ErrorState
           error={queryError as ApiError}
           onRetry={() => void refetchWorkspaces()}
           busy={queryIsFetching}
-          paused={queryFetchStatus === 'paused'}
+          paused={queryFetchStatus === 'paused' || !online}
         />
+      ) : shownCount === 0 && totalCount !== null && totalCount > 0 ? (
+        // Empty first page, positive server total: the account has
+        // workspaces, this page came back empty (the members twin). Never
+        // assert 'No workspaces' over the screen's own total; Load more is
+        // the escape, here in the empty state rather than below the fold.
+        <View style={{ gap: theme.spacing.md }}>
+          {loadMoreError ? (
+            <ErrorState
+              error={loadMoreError}
+              compact
+              onRetry={() => void loadMoreWorkspaces()}
+              paused={!online}
+            />
+          ) : null}
+          <EmptyState
+            title="No workspaces listed yet"
+            body={`OpenRouter reports ${formatInteger(totalCount)} ${totalCount === 1 ? 'workspace' : 'workspaces'} for this account, but the page loaded here came back empty.`}
+            action={
+              loadMoreStalled ? (
+                <View style={{ gap: theme.spacing.sm }}>
+                  <Text variant="caption" tone="tertiary">
+                    OpenRouter returned no rows for the next page but reports more workspaces. Pull
+                    to refresh to reconcile the list.
+                  </Text>
+                  <Button
+                    label="Refresh list"
+                    variant="secondary"
+                    onPress={() => void refreshWorkspaces()}
+                    accessibilityHint="Re-reads the first page of workspaces from OpenRouter to reconcile the list"
+                  />
+                </View>
+              ) : loadMoreExhausted ? (
+                <Text variant="caption" tone="tertiary">
+                  OpenRouter returned no further workspaces.
+                </Text>
+              ) : (
+                <Button
+                  label="Load more workspaces"
+                  variant="secondary"
+                  loading={loadingMore}
+                  disabled={loadingMore}
+                  onPress={() => void loadMoreWorkspaces()}
+                  accessibilityHint="Fetches the next page of workspaces from OpenRouter"
+                />
+              )
+            }
+          />
+        </View>
       ) : shownCount === 0 ? (
         <EmptyState
           title="No workspaces"
@@ -2603,9 +2764,7 @@ function WorkspacesScreenInner() {
               label="Workspaces at openrouter.ai/workspaces"
               variant="secondary"
               size="sm"
-              onPress={() =>
-                void openExternalOrSay(WORKSPACES_URL, announce, 'openrouter.ai/workspaces')
-              }
+              onPress={() => void handleOpenWorkspacesExternal()}
               leading={<Icon name="external" size={14} />}
             />
           }
@@ -2622,6 +2781,16 @@ function WorkspacesScreenInner() {
       queryError,
       refetchWorkspaces,
       shownCount,
+      totalCount,
+      loadMoreError,
+      loadMoreStalled,
+      loadMoreExhausted,
+      loadingMore,
+      loadMoreWorkspaces,
+      refreshWorkspaces,
+      handleOpenWorkspacesExternal,
+      online,
+      typeScale,
       theme,
     ]
   );
@@ -2633,20 +2802,33 @@ function WorkspacesScreenInner() {
               over a non-empty held page: either way Load more is the
               discovery path (an empty page then latches exhausted and the
               terminal line below replaces it). */}
-          {hasShortfall || (totalCount === null && shownCount > 0) ? (
+          {/* Suppressed at shownCount===0: the empty shortfall state above
+              carries the same remedy in the empty card itself, not below
+              the fold as a duplicate Load more. */}
+          {shownCount > 0 && (hasShortfall || totalCount === null) ? (
             <View style={{ gap: theme.spacing.sm, marginTop: theme.spacing.xl }}>
               {loadMoreError ? (
                 <ErrorState
                   error={loadMoreError}
                   compact
                   onRetry={() => void loadMoreWorkspaces()}
+                  paused={!online}
                 />
               ) : null}
               {loadMoreStalled ? (
-                <Text variant="caption" tone="tertiary">
-                  OpenRouter returned no rows for the next page but reports more workspaces. Pull to
-                  refresh to reconcile the list.
-                </Text>
+                <View style={{ gap: theme.spacing.sm }}>
+                  <Text variant="caption" tone="tertiary">
+                    OpenRouter returned no rows for the next page but reports more workspaces. Pull
+                    to refresh to reconcile the list.
+                  </Text>
+                  <Button
+                    label="Refresh list"
+                    variant="secondary"
+                    block
+                    onPress={() => void refreshWorkspaces()}
+                    accessibilityHint="Re-reads the first page of workspaces from OpenRouter to reconcile the list"
+                  />
+                </View>
               ) : !loadMoreExhausted ? (
                 <Button
                   label="Load more workspaces"
@@ -2686,6 +2868,8 @@ function WorkspacesScreenInner() {
       loadMoreStalled,
       loadingMore,
       loadMoreWorkspaces,
+      refreshWorkspaces,
+      online,
       theme,
     ]
   );
@@ -2792,9 +2976,9 @@ function WorkspacesScreenInner() {
         keyExtractor={workspaceKeyExtractor}
         renderItem={renderItem}
         ItemSeparatorComponent={ItemSeparator}
-        initialNumToRender={10}
-        maxToRenderPerBatch={10}
-        windowSize={5}
+        initialNumToRender={6}
+        maxToRenderPerBatch={5}
+        windowSize={3}
         removeClippedSubviews
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
@@ -2808,13 +2992,15 @@ function WorkspacesScreenInner() {
       />
 
       {/*
-        The screen's one budget editor, keyed by the workspace + interval
-        being edited so each open starts from that cap's seeded amount and
-        clean confirmations. The mutation error is rendered inside the sheet
-        the user is looking at.
+        The screen's one budget editor, keyed by a per-open nonce so each
+        open starts from that cap's seeded amount and clean confirmations —
+        but stable across close, so the visible flip on this live instance
+        fires the Sheet's onDismiss (focus return) instead of unmounting
+        the Modal before it can. The mutation error is rendered inside the
+        sheet the user is looking at.
       */}
       <BudgetEditorSheet
-        key={editingTarget ? `${editingTarget.workspaceId}:${editingTarget.interval}` : 'none'}
+        key={editorInstanceKey}
         visible={editingTarget !== null}
         workspaceName={editingTarget?.workspaceName ?? ''}
         state={editingTarget?.interval ?? 'daily'}
@@ -2830,7 +3016,7 @@ function WorkspacesScreenInner() {
         onDismiss={clearEditorReturnFocus}
         returnFocus={{
           ref: editorReturnFocusRef,
-          label: editingTarget?.returnFocusLabel,
+          label: editorReturnFocusLabel,
         }}
         pending={editorPending}
         saveError={saveError}

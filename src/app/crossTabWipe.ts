@@ -24,13 +24,22 @@
  *     re-check in `_layout.tsx` before it re-verifies. The `'storage'` event
  *     fires in other tabs when the sentinel is written.
  *
- * Staleness is handled by the session baseline: a tab records when *its own*
- * session last became connected (`markCrossTabSessionConnected`), which also
- * clears the sentinel, so a sentinel left behind by an earlier wipe cannot
- * disconnect a session that connected after it. A wipe only counts for a tab
- * when its timestamp is newer than that tab's connected-at time (and newer
- * than the last wipe that tab already handled — the same wipe arrives over
- * both channels, and a wipe + its follow-up disconnect publish twice).
+ * Staleness is handled by the session baseline alone: a tab records when
+ * *its own* session last became connected (`markCrossTabSessionConnected`),
+ * so a sentinel left behind by an earlier wipe cannot disconnect a session
+ * that connected after it. The sentinel is deliberately NOT deleted when a
+ * session connects: it is the durable fallback for a sibling tab that was
+ * frozen (missed broadcast/storage event) while another tab wiped *and*
+ * reconnected — deleting it on that reconnect would strand the frozen tab,
+ * whose thaw sweep would read "no wipe", re-verify against the server (it
+ * still accepts the locally-wiped key), and resurrect the full account
+ * after a successful Delete-all. The timestamp-only sentinel therefore
+ * persists until the next wipe overwrites it; the baseline + handled
+ * checks above are what keep it stale-proof for every newer session. A
+ * wipe only counts for a tab when its timestamp is newer than that tab's
+ * connected-at time (and newer than the last wipe that tab already handled
+ * — the same wipe arrives over both channels, and a wipe + its follow-up
+ * disconnect publish twice).
  *
  * Native platforms have no second tab and no `localStorage` to write: every
  * entry point no-ops off web, keyed on `Platform.OS` at call time.
@@ -197,7 +206,11 @@ export function publishCrossTabWipe(
   return at;
 }
 
-/** Removes the sentinel. Called when this tab's session becomes connected. */
+/**
+ * Removes the sentinel. Explicit callers only — never on session connect
+ * (see the module header: a frozen sibling may still need it at thaw). The
+ * sentinel normally persists until the next wipe overwrites it.
+ */
 export function clearCrossTabWipeSentinel(): void {
   try {
     storageLike()?.removeItem(CROSS_TAB_WIPE_STORAGE_KEY);
@@ -217,12 +230,13 @@ export function readCrossTabWipeSentinel(): number | null {
 }
 
 /**
- * Records that this tab's session just became connected and clears the
- * sentinel, so a wipe from *before* this connection can never disconnect it.
+ * Records that this tab's session just became connected, advancing the
+ * staleness baseline so a wipe from *before* this connection can never
+ * disconnect it. The sentinel itself is deliberately left in place (see
+ * the module header): other, older tabs may still need to read it.
  */
 export function markCrossTabSessionConnected(at: number = Date.now()): void {
   sessionConnectedAt = at;
-  clearCrossTabWipeSentinel();
 }
 
 /** True when `at` is newer than this tab's own connection — i.e. not a stale sentinel. */

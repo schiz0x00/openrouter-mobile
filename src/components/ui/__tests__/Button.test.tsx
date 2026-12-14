@@ -4,13 +4,19 @@
  *     Type; sm keeps hitSlop to an effective 44pt target.
  *   - Disabled renders like secondary (surfacePressed/textDisabled), never
  *     the accent fill at 45% opacity.
- *   - `selected` is announced in accessibilityState; `filledDanger` is a
- *     solid danger fill for destructive sheet confirms.
+ *   - `filledDanger` is a solid danger fill for destructive sheet
+ *     confirms, stepped to `dangerPressed` on press/hover so the fill
+ *     changes even under Reduce Motion / web hover. Ordinary buttons
+ *     expose no selected state (the prop had no production caller; only
+ *     `expanded` is forwarded, and only when set).
  *   - Pressed reads scale press.scale (0.97); hover reads the pressed wash.
  *   - One stable host tree in every state: disabled/loading/Reduce-Motion
  *     flips never remount the Pressable, so keyboard/AT focus survives.
  *   - Secondary rests on `surfacePressed`, so its press/hover wash steps
  *     to `track` instead of painting the resting fill over itself.
+ *   - An IconButton on a sunken surface (the TextField eye/clear toggles)
+ *     presses to `surfacePressedSunken`, not the invisible-on-sunken
+ *     `surfacePressed` — the enclosing `Surface` level, not a prop.
  */
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
@@ -22,6 +28,7 @@ import { ThemeProvider } from '@/theme/ThemeProvider';
 
 import { Button, IconButton } from '../Button';
 import { Icon } from '../Icon';
+import { Surface } from '../Surface';
 import { Text } from '../Text';
 
 function renderInTheme(element: React.ReactElement) {
@@ -108,7 +115,11 @@ const eitherSurface = [themes.light.colors.surface, themes.dark.colors.surface];
 const eitherText = [themes.light.colors.text, themes.dark.colors.text];
 const eitherTertiary = [themes.light.colors.textTertiary, themes.dark.colors.textTertiary];
 const eitherTrack = [themes.light.colors.track, themes.dark.colors.track];
-const eitherAccentSubtle = [themes.light.colors.accentSubtle, themes.dark.colors.accentSubtle];
+const eitherDangerPressed = [themes.light.colors.dangerPressed, themes.dark.colors.dangerPressed];
+const eitherSurfacePressedSunken = [
+  themes.light.colors.surfacePressedSunken,
+  themes.dark.colors.surfacePressedSunken,
+];
 
 /** Every `tintColor` in the rendered tree (the leading glyph's `SymbolView`). */
 function collectTints(root: unknown): unknown[] {
@@ -239,18 +250,15 @@ describe('Button states', () => {
     );
   });
 
-  it('announces selected in accessibilityState', async () => {
-    await renderInTheme(<Button label="No limit" selected testID="btn" onPress={jest.fn()} />);
-    expect(screen.getByRole('button').props.accessibilityState).toEqual(
-      expect.objectContaining({ selected: true, disabled: false })
-    );
-  });
-
-  it('unselected buttons announce selected: false', async () => {
+  it('exposes no selected state on ordinary buttons (omit-when-unset, like expanded)', async () => {
     await renderInTheme(<Button label="Cap it" testID="btn" onPress={jest.fn()} />);
-    expect(screen.getByRole('button').props.accessibilityState).toEqual(
-      expect.objectContaining({ selected: false })
-    );
+    const state = screen.getByRole('button').props.accessibilityState as Record<string, unknown>;
+    expect(state).toEqual(expect.objectContaining({ disabled: false }));
+    // Omitted, not false: the renderer materializes unset keys as
+    // `undefined`, so this distinguishes omit-when-unset from the old
+    // unconditional `selected: false` default.
+    expect(state.selected).toBeUndefined();
+    expect(state.expanded).toBeUndefined();
   });
 
   it('filledDanger is a solid danger fill', async () => {
@@ -519,13 +527,19 @@ describe('Button press feedback', () => {
   });
 });
 
-describe('Button secondary pressed fill', () => {
+describe('Button pressed fills step beyond their resting fill', () => {
   it('steps one token beyond its resting fill in both themes (track premise)', () => {
     // The fix rests on `track` differing from `surfacePressed` in each
     // theme; pin the tokens themselves so a future palette edit that
     // merges them fails here instead of silently reviving the no-wash bug.
     for (const theme of [themes.light, themes.dark]) {
       expect(theme.colors.track).not.toBe(theme.colors.surfacePressed);
+    }
+  });
+
+  it('steps dangerPressed one token beyond danger in both themes (filledDanger premise)', () => {
+    for (const theme of [themes.light, themes.dark]) {
+      expect(theme.colors.dangerPressed).not.toBe(theme.colors.danger);
     }
   });
 
@@ -575,17 +589,29 @@ describe('Button secondary pressed fill', () => {
     }
   });
 
-  it('selected secondary keeps the surfacePressed wash (accent ink would fail on track)', async () => {
+  it('filledDanger presses and hovers to dangerPressed, not its resting danger', async () => {
+    // The resting fill is `danger` itself, so washing the press with
+    // `danger` (the old branch) painted the fill over itself: under
+    // Reduce Motion (no scale) and on web hover (no press at all) a
+    // destructive confirm gave zero fill feedback. The press/hover step
+    // is `dangerPressed`, one token deeper in both themes.
     await renderInTheme(
-      <Button label="No limit" variant="secondary" selected testID="btn" onPress={jest.fn()} />
+      <Button
+        label="Delete key"
+        variant="destructive"
+        filledDanger
+        testID="btn"
+        onPress={jest.fn()}
+      />
     );
     const host = screen.getByTestId('btn');
     const resting = flatPressableStyle(host, { pressed: false }).backgroundColor;
     const pressed = flatPressableStyle(host, { pressed: true }).backgroundColor;
-    expect(eitherAccentSubtle).toContain(resting);
-    expect(eitherPressed).toContain(pressed);
-    expect(eitherTrack).not.toContain(pressed);
+    const hovered = flatPressableStyle(host, { pressed: false, hovered: true }).backgroundColor;
+    expect(eitherDanger).toContain(resting);
+    expect(eitherDangerPressed).toContain(pressed);
     expect(pressed).not.toBe(resting);
+    expect(hovered).toBe(pressed);
   });
 
   it('ghost keeps the surfacePressed wash on its transparent rest', async () => {
@@ -702,14 +728,7 @@ describe('Button leading icon tone', () => {
         )
       )[0]
     );
-    // Selected ink is accent; ghost ink is accent; secondary ink is text.
-    expect(eitherAccent).toContain(
-      (
-        await renderLeading(
-          <Button label="Capped" selected testID="btn" leading={<Icon name="check" size={16} />} />
-        )
-      )[0]
-    );
+    // Ghost ink is accent; secondary ink is text.
     expect(eitherAccent).toContain(
       (
         await renderLeading(
@@ -829,5 +848,43 @@ describe('IconButton disabled', () => {
     const eitherSecondary = [themes.light.colors.textSecondary, themes.dark.colors.textSecondary];
     expect(eitherSecondary).toContain(tints[0]);
     expect(screen.getByTestId('icon-btn')).toBeTruthy();
+  });
+});
+
+describe('IconButton pressed wash follows the enclosing surface level', () => {
+  const eyeButton = (
+    <IconButton label="Show text" size={36} testID="icon-btn" onPress={jest.fn()}>
+      <Icon name="eye" size={18} />
+    </IconButton>
+  );
+
+  it('inside a sunken surface presses and hovers to surfacePressedSunken', async () => {
+    // The TextField eye/clear case: the button rests on `surfaceSunken`,
+    // where `surfacePressed` is ~1.04:1 in light — a press painted in it
+    // read as no press at all. The enclosing Surface level steps the
+    // wash one token further (`ListRow` precedent).
+    await renderInTheme(<Surface level="sunken">{eyeButton}</Surface>);
+    const host = screen.getByTestId('icon-btn');
+    const pressed = flatPressableStyle(host, { pressed: true }).backgroundColor;
+    const hovered = flatPressableStyle(host, { pressed: false, hovered: true }).backgroundColor;
+    expect(eitherSurfacePressedSunken).toContain(pressed);
+    expect(eitherPressed).not.toContain(pressed);
+    expect(hovered).toBe(pressed);
+  });
+
+  it('outside any sunken surface keeps the surfacePressed wash', async () => {
+    await renderInTheme(eyeButton);
+    const host = screen.getByTestId('icon-btn');
+    expect(eitherPressed).toContain(flatPressableStyle(host, { pressed: true }).backgroundColor);
+  });
+
+  it('a nested base Surface resets the wash to surfacePressed', async () => {
+    await renderInTheme(
+      <Surface level="sunken">
+        <Surface level="base">{eyeButton}</Surface>
+      </Surface>
+    );
+    const host = screen.getByTestId('icon-btn');
+    expect(eitherPressed).toContain(flatPressableStyle(host, { pressed: true }).backgroundColor);
   });
 });

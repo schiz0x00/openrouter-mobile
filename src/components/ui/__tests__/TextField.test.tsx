@@ -10,12 +10,16 @@
  *     the visible label as its accessibilityLabel.
  *   - The error announces on string transition only (ref compare), never
  *     per keystroke while the same error stands.
+ *   - The hint/error slot reserves the hint's first rendered height
+ *     (lines × caption lineHeight) as its minHeight floor, so an error
+ *     swapping in cannot jump the content below; the row is a sunken
+ *     surface context, so its eye/clear buttons press to the sunken fill.
  *   - Search variant rests with a visible hairline like the other variants
  *     (focus only recolours it to accent), with a clear button gated on
  *     value && onClear; the secure toggle calls onSecureToggle.
  */
 
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import {
   AccessibilityInfo,
@@ -38,11 +42,51 @@ function flatten(node: { props: { style?: unknown } }): Record<string, unknown> 
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
 }
 
+/**
+ * Flatten the composite `Pressable`'s style callback for `host` at a given
+ * press state (the `Button.test.tsx` pattern): RNTL's tree is host-only and
+ * the host's style arrives pre-resolved at idle, so walk the fiber chain to
+ * the nearest `Pressable` fiber carrying the function style and invoke it
+ * directly.
+ */
+function flatPressableStyle(
+  host: unknown,
+  state: { pressed: boolean; hovered?: boolean; focused?: boolean }
+): Record<string, unknown> {
+  type Fiber = {
+    type?: unknown;
+    memoizedProps?: Record<string, unknown>;
+    return?: Fiber | null;
+  };
+  let fiber = (host as { unstable_fiber?: Fiber }).unstable_fiber;
+  while (fiber) {
+    if (
+      typeof fiber.type === 'function' &&
+      (fiber.type as { name?: string }).name === 'Pressable' &&
+      typeof fiber.memoizedProps?.style === 'function'
+    ) {
+      const styleFn = fiber.memoizedProps.style as (s: typeof state) => unknown;
+      return (StyleSheet.flatten(styleFn(state) as never) ?? {}) as Record<string, unknown>;
+    }
+    fiber = fiber.return ?? undefined;
+  }
+  throw new Error('no Pressable style callback found above host');
+}
+
 const eitherBorderStrong = [themes.light.colors.borderStrong, themes.dark.colors.borderStrong];
 const eitherAccent = [themes.light.colors.accent, themes.dark.colors.accent];
 const eitherDanger = [themes.light.colors.danger, themes.dark.colors.danger];
 const eitherWarning = [themes.light.colors.warning, themes.dark.colors.warning];
 const eitherTertiary = [themes.light.colors.textTertiary, themes.dark.colors.textTertiary];
+const eitherSurfacePressedSunken = [
+  themes.light.colors.surfacePressedSunken,
+  themes.dark.colors.surfacePressedSunken,
+];
+const eitherPressed = [themes.light.colors.surfacePressed, themes.dark.colors.surfacePressed];
+const eitherTwoLineCaption = [
+  2 * themes.light.type.caption.lineHeight,
+  2 * themes.dark.type.caption.lineHeight,
+];
 
 function field(error?: string | null) {
   return (
@@ -175,6 +219,69 @@ describe('TextField focus and error chrome', () => {
     expect(input.props.accessibilityLabel).toBe('API key');
     expect(input.props.accessibilityHint).toContain('Paste the key');
     expect(input.props.accessibilityHint).toContain('Invalid key');
+  });
+});
+
+describe('TextField hint/error slot reserve and sunken row', () => {
+  it('reserves the hint height as the slot floor so an error swap cannot jump it', async () => {
+    // The error swap below is a genuine announcement transition; absorb it
+    // here so its call cannot leak into the announcement suite's spy.
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const { rerender } = await renderInTheme(field());
+      const hint = screen.getByText('Paste the key', { includeHiddenElements: true });
+      const slotOf = (node: { parent?: unknown }) => flatten(node.parent as never);
+
+      // Before the first layout the slot shrink-wraps: no floor yet.
+      expect(slotOf(hint).minHeight).toBeUndefined();
+
+      // The hint wraps to two lines: the slot floor becomes 2 × caption
+      // lineHeight.
+      await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}, {}] } });
+      await waitFor(() => expect(eitherTwoLineCaption).toContain(slotOf(hint).minHeight));
+
+      // First capture wins: a later one-line rewrap must not move the floor.
+      await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}] } });
+      expect(eitherTwoLineCaption).toContain(slotOf(hint).minHeight);
+
+      // The error swaps in for the hint under the same floor.
+      const reserved = slotOf(hint).minHeight;
+      await rerender(<ThemeProvider>{field('A key is required')}</ThemeProvider>);
+      const errorText = screen.getByText('A key is required', { includeHiddenElements: true });
+      expect(slotOf(errorText).minHeight).toBe(reserved);
+      expect(eitherTwoLineCaption).toContain(slotOf(errorText).minHeight);
+    } finally {
+      announce.mockRestore();
+      announce.mockClear();
+    }
+  });
+
+  it('presses the secure toggle to the sunken pressed fill inside the row', async () => {
+    await renderInTheme(
+      <TextField
+        label="API key"
+        hint="Paste the key"
+        secure
+        onSecureToggle={jest.fn()}
+        value="sk-or-secret"
+        onChangeText={jest.fn()}
+        placeholder="sk-or-…"
+        testID="secret"
+      />
+    );
+
+    const toggle = screen.getByLabelText('Show text');
+    const pressed = flatPressableStyle(toggle, { pressed: true }).backgroundColor;
+    const hovered = flatPressableStyle(toggle, { pressed: false, hovered: true }).backgroundColor;
+    // Inside the sunken field row the press/hover wash steps one token past
+    // `surfacePressed` (invisible on `surfaceSunken`) to
+    // `surfacePressedSunken` — either theme, never `surfacePressed`.
+    expect(eitherSurfacePressedSunken).toContain(pressed);
+    expect(eitherPressed).not.toContain(pressed);
+    expect(hovered).toBe(pressed);
+    expect(flatPressableStyle(toggle, { pressed: false }).backgroundColor).not.toBe(pressed);
   });
 });
 
@@ -338,6 +445,76 @@ describe('TextField variants', () => {
     } finally {
       setFocusSpy.mockRestore();
     }
+  });
+
+  it('refocuses after clear for a callback-ref caller too (refs are merged, not chosen)', async () => {
+    const onClear = jest.fn();
+    const callbackRef = jest.fn();
+    const { unmount } = await renderInTheme(
+      <TextField
+        variant="search"
+        accessibilityLabel="Search providers"
+        value="openai"
+        onChangeText={jest.fn()}
+        placeholder="Search name or id"
+        onClear={onClear}
+        inputRef={callbackRef as (node: TextInput | null) => void}
+        testID="search"
+      />
+    );
+    // The callback received the mounted instance (forwarded, not swallowed
+    // by the internal handle) — the shape the chosen-not-merged ref got
+    // wrong: the internal handle stayed null, so Clear fired `onClear` and
+    // the refocus silently no-opped.
+    const mounted = callbackRef.mock.calls.map((call) => call[0]).filter(Boolean);
+    expect(mounted.length).toBeGreaterThan(0);
+    const focusSpy = jest.fn();
+    (mounted[mounted.length - 1] as unknown as { focus: () => void }).focus = focusSpy;
+
+    await fireEvent.press(screen.getByLabelText('Clear text'));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(focusSpy.mock.invocationCallOrder[0]).toBeGreaterThan(
+      onClear.mock.invocationCallOrder[0] ?? 0
+    );
+
+    // Detach forwards `null`, exactly as React calls a callback ref.
+    await unmount();
+    expect(callbackRef.mock.calls[callbackRef.mock.calls.length - 1]?.[0]).toBeNull();
+  });
+
+  it('hides the search clear button entirely while the field is inert (editable={false} pending)', async () => {
+    const onClear = jest.fn();
+    const search = (inertProps: { editable?: boolean; disabled?: boolean }) => (
+      <ThemeProvider>
+        <TextField
+          variant="search"
+          accessibilityLabel="Search models"
+          value="abc"
+          onChangeText={jest.fn()}
+          placeholder="Search name or id"
+          onClear={onClear}
+          testID="search"
+          {...inertProps}
+        />
+      </ThemeProvider>
+    );
+    const { rerender } = await renderInTheme(search({ editable: false }));
+    // Pending-mutation callers pass `editable={!pending}`: the field is
+    // inert, so a live Clear (firing `onClear`, then refocusing a
+    // non-editable input and popping the keyboard) must not render beside
+    // it — mirroring the secure toggle's `editable !== false` gate.
+    expect(screen.queryByLabelText('Clear text')).toBeNull();
+    expect(onClear).not.toHaveBeenCalled();
+    // `hasTrailingButton` derives from `showClear`, so with no button the
+    // row falls back to full padding at the same 48 floor.
+    expect(flatten(screen.getByTestId('search').parent as never).paddingVertical).toBe(
+      themes.light.spacing.sm
+    );
+
+    await rerender(search({ disabled: true }));
+    expect(screen.queryByLabelText('Clear text')).toBeNull();
+    expect(onClear).not.toHaveBeenCalled();
   });
 
   it('search variant keeps its hairline at rest and recolours to accent on focus', async () => {

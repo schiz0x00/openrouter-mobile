@@ -23,6 +23,24 @@ import {
   type DimensionName,
 } from './rows';
 
+/**
+ * Saturating accumulation, mirroring `summary.ts`: individual huge-but-finite
+ * reported values render fine (the formatters switch to exponential
+ * notation), but an unchecked sum of two `1e308` rows overflows to
+ * `Infinity`, which every formatter dashes — reading as "not reported" for a
+ * value that very much was. Clamping each accumulation at `±Number.MAX_VALUE`
+ * keeps the magnitude renderable instead of erasing it.
+ */
+function saturate(value: number): number {
+  return Number.isNaN(value)
+    ? value
+    : Math.min(Number.MAX_VALUE, Math.max(-Number.MAX_VALUE, value));
+}
+
+function saturatedAdd(a: number, b: number): number {
+  return saturate(a + b);
+}
+
 export interface SeriesPoint {
   /** Epoch ms of the bucket start. Retained even for an unmeasured rate bucket, so the time axis is never compressed. */
   t: number;
@@ -117,16 +135,30 @@ export interface RankedItem {
   /** Supporting metrics, when the query returned them. */
   requestCount: number;
   /**
-   * Prompt + completion tokens, when *both* halves were reported for this
-   * item (mirroring `summarizeRows`' `hasTokens` rule): half a measurement
-   * must not be presented as a total, so a prompt-only (or completion-only)
-   * item carries `tokens: 0` with `hasTokens: false` — unavailable, in the
-   * same way `hasShare: false` makes `share: 0` read as "undefined", never
-   * as a measured zero. `undefined` on hand-built legacy items means
-   * "assumed reported"; items built by {@link buildRanked} always carry it.
+   * The reportable token total for this item: the prompt + completion sum
+   * when *both* halves were reported for this item (mirroring
+   * `summarizeRows`' `hasTokens` rule), else the server-reported total sum
+   * (`tokens_total`/`total_tokens`) when any row carried one, else `0` —
+   * unavailable, in the same way `hasShare: false` makes `share: 0` read as
+   * "undefined", never as a measured zero. Half a measurement (a
+   * prompt-only item with no reported total) must not be presented as a
+   * total, so it carries `tokens: 0`. Whether `tokens` may be shown at all
+   * is what {@link RankedItem.totalTokens} answers (`null` = no total);
+   * `hasTokens` stays the narrower both-halves flag consumers have gated
+   * on. `undefined` on hand-built legacy items means "assumed reported";
+   * items built by {@link buildRanked} always carry it.
    */
   tokens: number;
   hasTokens?: boolean;
+  /**
+   * The reportable token total (`tokens` above), or `null` when no total
+   * exists for this item — neither both halves nor a server-reported total
+   * was carried. `null`/absent-unflagged means "no total to show", never a
+   * measured zero (a measured zero is `0`). Absent on hand-built legacy
+   * items, where the total falls back to `tokens` when `hasTokens` is not
+   * flagged false (see `collapseRanked`'s fold rule).
+   */
+  totalTokens?: number | null;
 }
 
 /**
@@ -168,6 +200,12 @@ export function buildTimeSeries(
   let hasValue = false;
 
   for (const row of rows) {
+    // Defence in depth for a *direct* call: schema-parsed rows are already
+    // guarded by `findBucketColumn` in `rows.ts`, but a caller handing this
+    // the raw array can include a `null` (or other non-object) entry, and
+    // `row[bucketColumn]` on it would throw. A non-object row carries no
+    // bucket and no value — skip it like any other unplaceable row.
+    if (row === null || typeof row !== 'object') continue;
     // Resolve the bucket column per row, not once from the first row: the
     // endpoint's column shape is explicitly not guaranteed homogeneous, and
     // locking onto row one's column silently dropped every later row that
@@ -429,15 +467,29 @@ export function collapseRanked(
 
   const grandTotal = items.reduce((sum, item) => sum + Math.max(0, item.value), 0);
   const hasShare = grandTotal > 0;
-  const restValue = tail.reduce((s, item) => s + item.value, 0);
-  const restRequests = tail.reduce((s, item) => s + item.requestCount, 0);
+  const restValue = tail.reduce((s, item) => saturatedAdd(s, item.value), 0);
+  const restRequests = tail.reduce((s, item) => saturatedAdd(s, item.requestCount), 0);
   // The folded token figure is only a total when every folded item's token
   // figure is one. A legacy item with no `hasTokens` flag is assumed
   // reported (the `SeriesPoint.reported` convention); a flagged-half item
   // makes the fold unavailable (`0` + `hasTokens: false`), never a partial
   // sum presented as the tail's total.
   const restHasTokens = tail.every((item) => item.hasTokens ?? true);
-  const restTokens = restHasTokens ? tail.reduce((s, item) => s + item.tokens, 0) : 0;
+  const restTokens = restHasTokens ? tail.reduce((s, item) => saturatedAdd(s, item.tokens), 0) : 0;
+  // The folded reportable total (`totalTokens`), gated more loosely than
+  // `tokens`/`hasTokens`: an item is reportable when it carries an explicit
+  // total (both-halves sum or server-reported total — either way
+  // `totalTokens` is set by `buildRanked`), falling back for legacy items
+  // without the field to `tokens` when `hasTokens` is not flagged false.
+  // The fold exists only when *every* tail item is reportable — one item
+  // with no total makes the tail's total unavailable (`null`), never a
+  // partial sum presented as the tail's total.
+  const tailTotals = tail.map(
+    (item) => item.totalTokens ?? ((item.hasTokens ?? true) ? item.tokens : null)
+  );
+  const restTotalTokens = tailTotals.every((t) => t !== null)
+    ? tailTotals.reduce((s, t) => saturatedAdd(s, t as number), 0)
+    : null;
   return [
     ...head,
     {
@@ -449,6 +501,7 @@ export function collapseRanked(
       requestCount: restRequests,
       tokens: restTokens,
       hasTokens: restHasTokens,
+      totalTokens: restTotalTokens,
     },
   ];
 }
@@ -456,15 +509,22 @@ export function collapseRanked(
 /**
  * Everything a raw-key label can hide behind, stripped from a *comparison
  * copy* (never from a label that is passed through): the full identifier
- * invisible set — C0/C1 controls, U+00AD, U+034F, U+061C, the
- * U+115F/U+1160/U+3164/U+FFA0 fillers, U+17B4–U+17B5, U+180E,
+ * invisible set — C0/C1 controls, U+00AD, U+034F, U+061C, U+070F, U+08E2,
+ * the U+115F/U+1160/U+3164/U+FFA0 fillers, U+17B4–U+17B5, the Mongolian
+ * free variation selectors (U+180B–U+180F, incl. U+180E), U+2800 BRAILLE
+ * PATTERN BLANK,
  * ZWSP–ZWNJ–ZWJ and the bidi / invisible operators
- * (U+200E–U+200F, U+202A–U+202E, U+2060–U+2069 incl. U+2065),
+ * (U+200E–U+200F, U+202A–U+202E, U+2060–U+206F incl. U+2065),
  * combining enclosing marks, *all* variation selectors (U+FE00–U+FE0F,
- * not just U+FE0F), U+FEFF, the interlinear anchors (U+FFF9–U+FFFB) and
- * the Unicode tags — plus every whitespace character (`\s`, which includes
+ * not just U+FE0F, plus the supplementary U+E0100–U+E01EF), U+FEFF, the
+ * interlinear anchors (U+FFF9–U+FFFB), the format specials
+ * (U+FFF0–U+FFF8, U+1BCA0–U+1BCA3, U+1D173–U+1D182) and the Unicode tags
+ * — plus every whitespace character (`\s`, which includes
  * U+00A0 NO-BREAK SPACE and U+202F NARROW NO-BREAK SPACE, also spelled out
- * in the class below) and the grouping separators `-`, `_` and `.`.
+ * in the class below) and the grouping separators `-`, `_`, `.`, `/` and
+ * `:`. The `/`/`:` separators (and the NFKC pass in `cleanedApiKeyText`)
+ * are comparison-copy only: `/` is a legitimate model-key character in
+ * `rows.ts` and is never stripped there.
  * Stripping only U+200B–U+200D/U+2060/U+FE0F,
  * as this mask once did, let a decorated hash through raw: interleaved
  * U+FE0B, U+034F or U+2065, grouped with spaces or hyphens, in upper case
@@ -476,44 +536,75 @@ export function collapseRanked(
  * every one of these code points from the label itself.
  */
 const API_KEY_LABEL_STRIP_RE =
-  /[\s\u00A0\u202F\-_.\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\s\u00A0\u202F\-_.\/:\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 function cleanedApiKeyText(value: string): string {
-  return value.replace(API_KEY_LABEL_STRIP_RE, '');
+  // NFKC first, on the comparison copy only: fullwidth hex letters/digits
+  // and separators fold to their ASCII forms so a fullwidth-decorated hash
+  // still contains a findable 64-hex run.
+  return value.normalize('NFKC').replace(API_KEY_LABEL_STRIP_RE, '');
 }
 
 /**
- * True when a label is nothing but a raw key in disguise: after cleaning, it
- * is a 64-hex hash (any case, grouped or interleaved — regardless of what
- * the key itself is) or it equals the cleaned key (case-insensitively, so an
- * upper-case hash still matches a lower-case key). Shared by the mask and by
- * `buildRanked`'s label repair, where a decorated raw id must count as the
- * fallback label it is, not as a real name.
+ * A run of at least 64 hex characters inside a cleaned label: the raw-hash
+ * shape *wherever it sits*, not only as the whole label. The maximal run
+ * (`{64,}`, greedy) is what matters — a word affixed to the hash
+ * (`prod <hash>`, `<hash> prod`, `key:<hash>`, `sk-or-v1-<hash>`) or an
+ * over-long 65+ hex string still contains the run, and the run's own last
+ * four are the mask suffix: never `label.slice(-4)`, which a trailing word
+ * affix would hijack (`<hash> prod` would mask to `Key ....prod`).
  */
-function isRawApiKeyLabel(key: string, label: string): boolean {
+const RAW_HASH_RUN_RE = /[a-f0-9]{64,}/i;
+
+function rawHashRun(cleanLabel: string): string | null {
+  const match = RAW_HASH_RUN_RE.exec(cleanLabel);
+  return match ? match[0] : null;
+}
+
+/**
+ * True when a label carries a raw key in disguise: after cleaning, it
+ * contains a 64+-hex run anywhere (any case, grouped, interleaved, or with
+ * a word affixed — regardless of what the key itself is) or it equals the
+ * cleaned key (case-insensitively, so an upper-case hash still matches a
+ * lower-case key). Shared by the mask and by `buildRanked`'s label repair,
+ * where a decorated raw id must count as the fallback label it is, not as
+ * a real name. Note there is deliberately no *substring* clause for the
+ * key itself: a short numeric id appearing inside a legitimate name
+ * (`Project 482910 backup`) must not brand that name raw — only whole-label
+ * equality does that, so short ids used as their own label still mask
+ * plainly while names merely containing the digits pass through.
+ */
+export function isRawApiKeyLabel(key: string, label: string): boolean {
   const cleanLabel = cleanedApiKeyText(label);
-  if (/^[a-f0-9]{64}$/i.test(cleanLabel)) return true;
-  return cleanLabel.toLowerCase() === cleanedApiKeyText(key).toLowerCase();
+  if (rawHashRun(cleanLabel) !== null) return true;
+  const cleanKey = cleanedApiKeyText(key);
+  return cleanKey.length > 0 && cleanLabel.toLowerCase() === cleanKey.toLowerCase();
 }
 
 /**
  * Masks an apiKey label that *is* the raw key, centrally in `buildRanked` so
  * every consumer (bars today, any future donut key wiring) is safe by
- * construction. The mask is unconditional, not equality-gated: a cleaned
- * label that is a 64-hex hash masks to its last four characters whatever the
- * key is (the hash can arrive via the `api_key_id_label` column on a
- * numeric-id key, upper-cased, grouped or interleaved with invisibles);
- * otherwise a cleaned label equal to the cleaned key masks plainly, because
- * a last-4 suffix on a short/numeric id exposes nearly all of it.
- * Server-supplied names that are neither a hash nor the key pass through
- * untouched.
+ * construction. The credential store (`state/credential.ts`) also runs every
+ * to-be-persisted profile label through it, so a raw hash the server returns
+ * as a key's label never reaches the vault profile. The mask is
+ * unconditional, not equality-gated: a cleaned label containing a 64+-hex
+ * run masks to the run's last four characters
+ * whatever the key is (the hash can arrive via the `api_key_id_label`
+ * column on a numeric-id key, upper-cased, grouped, interleaved with
+ * invisibles, or with a word affixed to it); otherwise a cleaned label
+ * equal to the cleaned key masks plainly, because a last-4 suffix on a
+ * short/numeric id exposes nearly all of it. Server-supplied names that
+ * neither contain a hash run nor equal the key pass through untouched —
+ * including names that merely contain a short numeric id as a substring.
  */
-function maskApiKeyLabel(key: string, label: string): string {
+export function maskApiKeyLabel(key: string, label: string): string {
   const cleanLabel = cleanedApiKeyText(label);
-  if (/^[a-f0-9]{64}$/i.test(cleanLabel)) {
-    return `Key ••••${cleanLabel.slice(-4)}`;
+  const run = rawHashRun(cleanLabel);
+  if (run !== null) {
+    return `Key ••••${run.slice(-4)}`;
   }
-  if (cleanLabel.toLowerCase() === cleanedApiKeyText(key).toLowerCase()) {
+  const cleanKey = cleanedApiKeyText(key);
+  if (cleanKey.length > 0 && cleanLabel.toLowerCase() === cleanKey.toLowerCase()) {
     return 'Key ••••';
   }
   return label;
@@ -560,6 +651,10 @@ export function buildRanked(
       tokens: number;
       promptReported: boolean;
       completionReported: boolean;
+      /** Any row for this item carried a server-reported `tokens_total`/`total_tokens`. */
+      totalReported: boolean;
+      /** Saturated sum of the server-reported totals (meaningful only when `totalReported`). */
+      totalSum: number;
     }
   >();
 
@@ -584,11 +679,18 @@ export function buildRanked(
     // `hasTokens` and `adaptRows`' both-halves rule, each item tracks whether
     // *any* of its rows reported each half; the exposed `tokens` is the sum
     // only when both halves were reported for that item, otherwise `0` with
-    // `hasTokens: false`.
+    // `hasTokens: false` — unless a row carried a server-reported total
+    // (`tokens_total`, else its `total_tokens` alias), which is the
+    // reportable total for a halves-incomplete item exactly as in
+    // `summarizeRows`: `adaptRows` synthesises `tokens_total` only when
+    // both halves are present, so a total read here on an incomplete item
+    // is the server's own figure, never a partial halves sum dressed as
+    // one. `hasTokens` keeps its both-halves meaning regardless.
     const promptTokens = readNumber(row, 'tokens_prompt') ?? readNumber(row, 'prompt_tokens');
     const completionTokens =
       readNumber(row, 'tokens_completion') ?? readNumber(row, 'completion_tokens');
-    const tokens = (promptTokens ?? 0) + (completionTokens ?? 0);
+    const tokens = saturatedAdd(promptTokens ?? 0, completionTokens ?? 0);
+    const reportedTotal = readNumber(row, 'tokens_total') ?? readNumber(row, 'total_tokens');
     if (existing) {
       // Repair a fallback label: if the first row for this key carried no
       // label column (the per-dimension "not reported" sentinel from
@@ -612,11 +714,13 @@ export function buildRanked(
       ) {
         existing.label = label;
       }
-      existing.value += value;
-      existing.requestCount += requestCount;
-      existing.tokens += tokens;
+      existing.value = saturatedAdd(existing.value, value);
+      existing.requestCount = saturatedAdd(existing.requestCount, requestCount);
+      existing.tokens = saturatedAdd(existing.tokens, tokens);
       existing.promptReported = existing.promptReported || promptTokens !== null;
       existing.completionReported = existing.completionReported || completionTokens !== null;
+      existing.totalReported = existing.totalReported || reportedTotal !== null;
+      existing.totalSum = saturatedAdd(existing.totalSum, reportedTotal ?? 0);
     } else {
       totals.set(key, {
         label,
@@ -625,6 +729,8 @@ export function buildRanked(
         tokens,
         promptReported: promptTokens !== null,
         completionReported: completionTokens !== null,
+        totalReported: reportedTotal !== null,
+        totalSum: reportedTotal ?? 0,
       });
     }
   }
@@ -644,14 +750,24 @@ export function buildRanked(
   // previously the only thing deciding the order of an all-zero ranking, so
   // "Chatroom · 4 req" sat above a key with 26,389 requests on insertion
   // order alone while claiming to be ranked.
-  // The token figure the ranking may claim: the summed halves only when both
-  // were reported for the item, else 0 — the same value `full` exposes, so a
-  // "ranked by tokens" tie-break never orders half measurements as totals.
+  // The token figure the ranking may claim: the summed halves when both
+  // were reported for the item, else the server-reported total sum when any
+  // row carried one, else 0 — the same value `full` exposes as `tokens`, so
+  // a "ranked by tokens" tie-break never orders half measurements as
+  // totals, while a server-reported total still ranks (and reads) as the
+  // total it is. Mirrors `summarizeRows`' reportable total.
   const reportableTokens = (item: {
     tokens: number;
     promptReported: boolean;
     completionReported: boolean;
-  }): number => (item.promptReported && item.completionReported ? item.tokens : 0);
+    totalReported: boolean;
+    totalSum: number;
+  }): number =>
+    item.promptReported && item.completionReported
+      ? item.tokens
+      : item.totalReported
+        ? item.totalSum
+        : 0;
   const sorted = [...totals.entries()].sort((a, b) => {
     if (b[1].value !== a[1].value) return b[1].value - a[1].value;
     const aTie = tieBreak === 'tokens' ? reportableTokens(a[1]) : a[1].requestCount;
@@ -673,6 +789,13 @@ export function buildRanked(
     requestCount: v.requestCount,
     tokens: reportableTokens(v),
     hasTokens: v.promptReported && v.completionReported,
+    // The reportable total: present exactly when `tokens` is one — both
+    // halves reported, or a server-reported total was carried — and `null`
+    // (no total exists) otherwise. `hasTokens` above intentionally stays
+    // the both-halves flag, so a total-only item reads `tokens > 0` with
+    // `hasTokens: false` but a non-null `totalTokens`.
+    totalTokens:
+      (v.promptReported && v.completionReported) || v.totalReported ? reportableTokens(v) : null,
   }));
 
   // One fold implementation, shared with callers who derive a capped ranking
@@ -776,16 +899,6 @@ export function plottableValues(series: Series): (number | null)[] {
   return series.points.map((p) =>
     p.v === null || (series.isRate && p.reported === false) ? null : p.v
   );
-}
-
-/**
- * The measured points of a series, in time order — the subset a caption may
- * describe. For additive series this is every point; for a rate series it is
- * the reported buckets only (their timestamps are their own, so a shape word
- * never claims the gaps were measurements).
- */
-export function reportedPoints(series: Series): SeriesPoint[] {
-  return numericPoints(series).map((n) => n.point);
 }
 
 /**

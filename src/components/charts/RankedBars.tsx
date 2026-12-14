@@ -7,7 +7,9 @@
  * sorted descending and normalised to the largest magnitude, not to the
  * total, so the largest-|value| bar is always full width and the comparison
  * is between items (a negative refund/credit row fills its magnitude in
- * tertiary ink against the same scale).
+ * the series colour at reduced opacity against the same scale — flat
+ * tertiary ink is reserved for the folded/unknown rows, so the two
+ * meanings never share a fill).
  *
  * Labels sit outside the bar and values are direct-labelled at the end, so no
  * legend and no axis are needed at all.
@@ -112,7 +114,28 @@ export interface RankedBarsProps {
    * a caller overriding it should not have to know that.
    */
   color?: string;
+  /**
+   * What the rows are ranked by, for the generated summary. Most callers
+   * rank by spend (the default), but a caller that re-values an all-zero
+   * spend ranking to tokens/requests must pass that metric here: the
+   * summary is built from the rendered values alone and cannot tell a
+   * tokens figure from a spend figure, so it would otherwise announce
+   * "by spend" (previously: the metric-free "by value") over rows the
+   * visible caption correctly calls token-ranked.
+   */
+  rankedBy?: RankedByMetric;
+  /**
+   * Visible caption rendered when there are no rows to show, in both the
+   * interactive and grouped branches. Defaults to `'No data to rank'`
+   * (the same words the grouped summary speaks), so a sighted reader gets
+   * the placeholder a screen-reader user already had instead of a
+   * zero-height blank that collapses the section.
+   */
+  emptyLabel?: string;
 }
+
+/** The metric a ranking can be ordered by, as named in the spoken summary. */
+export type RankedByMetric = 'spend' | 'tokens' | 'requests';
 
 const BAR_HEIGHT = 8;
 
@@ -134,6 +157,37 @@ const VALUE_COLUMN_WIDTH = 84;
  * check and keeps full-strength tone and pressability.
  */
 const OTHER_KEY = '__other__';
+
+/** The donut's folded-tail sentinel; the same aggregate under its other name. */
+const REST_KEY = '__rest__';
+
+/**
+ * Fill opacity for a negative (refund/credit) named row. The bar keeps the
+ * series hue — colour encodes the series, the formatted value carries the
+ * sign — at this reduced opacity, so a refund reads as a fainter version
+ * of its own series rather than as the flat tertiary ink that exclusively
+ * means the folded `__other__`/`__rest__` aggregate or `unknown`.
+ */
+const NEGATIVE_FILL_OPACITY = 0.45;
+
+/**
+ * Folded-tail keys, excluded from the summary's entry count: an aggregate
+ * is not an entry (the donut stopped counting its fold in "Spend by N
+ * categories" for the same reason). Exact matches only — a renamed real
+ * group (`__other__#name`) counts as the entry it is, and `'unknown'`
+ * keeps its place in the count like the donut's neutral slices do.
+ */
+function isFoldedKey(key: string): boolean {
+  return key === OTHER_KEY || key === REST_KEY;
+}
+
+/** The `N` in a producer fold label (`"4 more"`, `"Other · 4 more"`), or null. */
+function foldedCountFromLabel(label: string): number | null {
+  const match = /(\d+)\s+more\b/.exec(label);
+  if (!match?.[1]) return null;
+  const count = Number.parseInt(match[1], 10);
+  return Number.isFinite(count) && count > 0 ? count : null;
+}
 
 /** A detail segment that is nothing but a formatted percent, e.g. `0%`, `12%`. */
 const PERCENT_SEGMENT = /^-?<?[\d][\d,]*(\.\d+)?%$/;
@@ -224,7 +278,9 @@ function rankedBarsPropsEqual(prev: RankedBarsProps, next: RankedBarsProps): boo
     effectiveRankedMaxRows(prev.maxRows) === effectiveRankedMaxRows(next.maxRows) &&
     prev.accessibilityLabel === next.accessibilityLabel &&
     prev.accessibilityHint === next.accessibilityHint &&
-    prev.color === next.color
+    prev.color === next.color &&
+    prev.rankedBy === next.rankedBy &&
+    prev.emptyLabel === next.emptyLabel
   );
 }
 
@@ -239,6 +295,8 @@ export const RankedBars = memo(function RankedBars({
   accessibilityLabel,
   accessibilityHint,
   color,
+  rankedBy = 'spend',
+  emptyLabel,
 }: RankedBarsProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
@@ -311,20 +369,49 @@ export const RankedBars = memo(function RankedBars({
     () => rows.map((item) => visibleDetail(item, formatDetail)),
     [rows, formatDetail]
   );
+  // Each row's formatted value likewise computed exactly once here and
+  // shared by the summary and the row itself — the row used to format
+  // again for its visible text and a third time for its accessibility
+  // label (~45 rows × 2–3 Intl formats per landing on a low-end phone).
+  const formattedValues = useMemo(
+    () => rows.map((item) => formatValue(item.value)),
+    [rows, formatValue]
+  );
+  const emptyCaptionText = emptyLabel ?? 'No data to rank';
   const summary = useMemo(() => {
     if (onPressItem) return '';
     if (rows.length === 0) {
-      return accessibilityLabel ? `${accessibilityLabel}: no data to rank` : 'No data to rank';
+      if (!accessibilityLabel) return emptyCaptionText;
+      const lowered = `${emptyCaptionText.charAt(0).toLowerCase()}${emptyCaptionText.slice(1)}`;
+      return `${accessibilityLabel}: ${lowered}`;
     }
     const head = rows.map((item, index) => {
       const detail = details[index];
-      return `${item.label} ${formatValue(item.value)}${detail ? ` (${detail})` : ''}`;
+      return `${item.label} ${formattedValues[index]}${detail ? ` (${detail})` : ''}`;
     });
-    const data = `Ranked chart, ${rows.length} ${
-      rows.length === 1 ? 'entry' : 'entries'
-    } by value: ${head.join(', ')}`;
+    // The folded aggregate is not an entry (mirroring the donut): count
+    // only named rows and name the fold separately, so six models plus an
+    // "Other · 6 more" announces six entries plus the fold — neither five
+    // nor twelve. The fold's own row still appears in `head` above with
+    // its value, so no spend is dropped from the announcement.
+    const folded = rows.filter((item) => isFoldedKey(item.key));
+    const namedCount = rows.length - folded.length;
+    const foldText = folded
+      .map((item) => {
+        const count = foldedCountFromLabel(item.label);
+        return `Other${count != null ? ` (${count} more)` : ''}`;
+      })
+      .join(' plus ');
+    const byMetric = `by ${rankedBy}`;
+    const headline =
+      folded.length === 0
+        ? `Ranked chart, ${namedCount} ${namedCount === 1 ? 'entry' : 'entries'} ${byMetric}`
+        : namedCount > 0
+          ? `Ranked chart, ${namedCount} ${namedCount === 1 ? 'entry' : 'entries'} ${byMetric} plus ${foldText}`
+          : `Ranked chart, ${foldText} ${byMetric}`;
+    const data = `${headline}: ${head.join(', ')}`;
     return accessibilityLabel ? `${accessibilityLabel}. ${data}` : data;
-  }, [accessibilityLabel, rows, details, formatValue, onPressItem]);
+  }, [accessibilityLabel, rows, details, formattedValues, onPressItem, rankedBy, emptyCaptionText]);
 
   /**
    * One colour for the whole list, not one per row. §6.4 forbids categorical
@@ -358,6 +445,16 @@ export const RankedBars = memo(function RankedBars({
   const reserveDetail = details.some((detail) => detail !== undefined);
   const body = (
     <>
+      {rows.length === 0 && emptyCaptionText ? (
+        // Visible empty caption in both branches (like the donut's "No
+        // spend"): the grouped summary already speaks these words, and a
+        // sighted reader previously got a zero-height blank with a layout
+        // jump instead. Inside the grouped accessible container the text
+        // stays presentational, so it is still announced only once.
+        <Text variant="caption" tone="tertiary" style={styles.emptyCaption}>
+          {emptyCaptionText}
+        </Text>
+      ) : null}
       {rows.map((item, index) => {
         const isOther = item.key === OTHER_KEY || item.key === 'unknown';
         return (
@@ -368,7 +465,7 @@ export const RankedBars = memo(function RankedBars({
             fontScale={fontScale}
             index={index}
             color={isOther ? theme.colors.textTertiary : seriesColor}
-            formatValue={formatValue}
+            formattedValue={formattedValues[index] ?? ''}
             detail={details[index]}
             renderLeading={leading}
             reserveLeading={hasLeading}
@@ -412,7 +509,12 @@ interface RankedBarOwnProps {
   fontScale: number;
   index: number;
   color: string;
-  formatValue: (value: number) => string;
+  /**
+   * Precomputed by the parent (shared with the a11y summary) so the row
+   * formats its value zero times: the visible text and both accessibility
+   * labels reuse this one string instead of re-running the Intl formatter.
+   */
+  formattedValue: string;
   /** Precomputed by the parent (shared with the a11y summary) — see `details`. */
   detail?: string;
   /**
@@ -467,7 +569,7 @@ function rankedBarPropsEqual(prev: RankedBarOwnProps, next: RankedBarOwnProps): 
     Object.is(prev.fontScale, next.fontScale) &&
     prev.index === next.index &&
     prev.color === next.color &&
-    prev.formatValue === next.formatValue &&
+    prev.formattedValue === next.formattedValue &&
     prev.detail === next.detail &&
     prev.renderLeading === next.renderLeading &&
     prev.reserveLeading === next.reserveLeading &&
@@ -486,7 +588,7 @@ const RankedBar = memo(function RankedBar({
   fontScale,
   index,
   color,
-  formatValue,
+  formattedValue,
   detail,
   renderLeading,
   reserveLeading,
@@ -507,15 +609,20 @@ const RankedBar = memo(function RankedBar({
   // surviving signal and stays.
   const showTrack = scale > 0;
   // Magnitude ratio against the largest |value| in the list: a negative
-  // (refund/credit-adjustment) row fills |value|/scale of its track in
-  // the tertiary ink below — never clamped to the empty track a true
-  // zero draws — and an all-negative window keeps every track.
+  // (refund/credit-adjustment) row fills |value|/scale of its track —
+  // never clamped to the empty track a true zero draws — and an
+  // all-negative window keeps every track.
   const magnitudeRatio =
     showTrack && Number.isFinite(item.value) && Number.isFinite(scale)
       ? Math.min(1, Math.abs(item.value) / scale)
       : 0;
-  const fillColor =
-    Number.isFinite(item.value) && item.value < 0 ? theme.colors.textTertiary : color;
+  // Negatives keep the series colour at reduced opacity (the sign is in
+  // the formatted value); flat tertiary is the folded/unknown rows'
+  // `color` from the parent, so a refund can no longer read as the
+  // aggregate. An `isOther` negative keeps its flat tertiary fill.
+  const fillOpacity =
+    !isOther && Number.isFinite(item.value) && item.value < 0 ? NEGATIVE_FILL_OPACITY : undefined;
+  const fillColor = color;
   const progress = useSharedValue(animate ? 0 : magnitudeRatio);
   // Settled = the entrance/ratio animation has finished for this exact
   // target (`settledRatio`, set only from the animation completion
@@ -639,16 +746,21 @@ const RankedBar = memo(function RankedBar({
               width: valueColumnWidth,
               flexShrink: 1,
               // Reserve one detail line (value 18pt + detail 14pt at 1x,
-              // scaled with Dynamic Type) on every row when any row shows a
-              // detail, so bar tracks share one vertical rhythm grid instead
-              // of staggering by whichever rows happen to carry a detail.
-              minHeight: reserveDetail ? Math.round(32 * fontScale) : undefined,
+              // scaled with Dynamic Type up to the same 1.3 glyph cap as
+              // the column width and `labelMinHeight` — uncapped, this
+              // reserved 64pt at 2.0x for ~41.6pt of capped glyphs, a
+              // phantom blank under every detail row) on every row when
+              // any row shows a detail, so bar tracks share one vertical
+              // rhythm grid instead of staggering by whichever rows happen
+              // to carry a detail. A value that wraps to two lines still
+              // grows the column past this floor naturally.
+              minHeight: reserveDetail ? Math.round(32 * Math.min(1.3, fontScale)) : undefined,
             },
           ]}
         >
           {/* The value may wrap to two lines (the reserved `minHeight`
-              above already scales to hold value+detail at full Dynamic
-              Type, and a wrapped value grows the column past that floor):
+              above already scales to hold value+detail at the capped
+              Dynamic Type, and a wrapped value grows the column past that floor):
               a long figure — a revalued request count, a large exact
               amount — must never tail-ellipsise into a wrong primary
               number. The 1.3 glyph cap matches the column-width cap, so
@@ -661,7 +773,7 @@ const RankedBar = memo(function RankedBar({
             maxFontSizeMultiplier={1.3}
             style={styles.valueText}
           >
-            {formatValue(item.value)}
+            {formattedValue}
           </Text>
           {detail ? (
             <Text
@@ -701,6 +813,7 @@ const RankedBar = memo(function RankedBar({
                   styles.fill,
                   {
                     backgroundColor: fillColor,
+                    opacity: fillOpacity,
                     borderRadius: BAR_HEIGHT / 2,
                     transformOrigin: I18nManager.isRTL ? 'right center' : 'left center',
                     transform: [{ scaleX: magnitudeRatio }],
@@ -713,6 +826,7 @@ const RankedBar = memo(function RankedBar({
                   styles.fill,
                   {
                     backgroundColor: fillColor,
+                    opacity: fillOpacity,
                     borderRadius: BAR_HEIGHT / 2,
                     transformOrigin: I18nManager.isRTL ? 'right center' : 'left center',
                   },
@@ -733,7 +847,7 @@ const RankedBar = memo(function RankedBar({
       return (
         <View
           accessible
-          accessibilityLabel={`${item.label}, ${formatValue(item.value)}${detail ? `, ${detail}` : ''}`}
+          accessibilityLabel={`${item.label}, ${formattedValue}${detail ? `, ${detail}` : ''}`}
         >
           {content}
         </View>
@@ -750,7 +864,7 @@ const RankedBar = memo(function RankedBar({
       // The share is part of the row's meaning, so it belongs in the label —
       // otherwise a screen-reader user hears the value with no context for
       // what it is a share of.
-      accessibilityLabel={`${item.label}, ${formatValue(item.value)}${detail ? `, ${detail}` : ''}`}
+      accessibilityLabel={`${item.label}, ${formattedValue}${detail ? `, ${detail}` : ''}`}
       // The shared row content carries the vertical padding (so pressable
       // and inert rows keep one rhythm); `minHeight: 44` backstops the house
       // touch floor for the trackless all-zero case where the content alone
@@ -786,6 +900,9 @@ const RankedBar = memo(function RankedBar({
 
 const styles = StyleSheet.create({
   list: { gap: 8 },
+  // The visible empty caption: row-content rhythm (6pt above/below) so the
+  // placeholder takes a row's place instead of collapsing the list to 0.
+  emptyCaption: { paddingVertical: 6 },
   header: { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 6 },
   leading: { marginEnd: 8, justifyContent: 'center' },
   label: { flex: 1, marginEnd: 12 },

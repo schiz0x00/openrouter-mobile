@@ -24,7 +24,7 @@ import {
   type TextStyle,
 } from 'react-native';
 
-import { useTheme } from '../../theme/ThemeProvider';
+import { useBoldText, useTheme } from '../../theme/ThemeProvider';
 import type { Theme, ThemeColors, TypeStyle } from '../../theme/tokens';
 
 export type TextTone =
@@ -53,16 +53,32 @@ const TONE_COLOR: Record<TextTone, keyof ThemeColors> = {
 };
 
 /**
+ * iOS Bold Text weight bumps. RN applies no bold trait to custom-sized text,
+ * so the OS accommodation is applied here as weight bumps rather than in the
+ * tokens (raw `RNText` borrowers of token metrics keep OS-independent
+ * metrics). `600` steps only to `700` — where `700` itself goes to `800` —
+ * so already-strong styles do not overshoot the heaviest tier and the
+ * hierarchy stays strictly ordered at the top of the scale.
+ */
+const BOLD_FONT_WEIGHT: Record<string, TextStyle['fontWeight']> = {
+  '400': '600',
+  '500': '700',
+  '600': '700',
+  '700': '800',
+};
+
+/**
  * The base style (metrics + family + tone colour) is fully determined by
- * (theme, variant, tone, tabular), and thousands of `Text` nodes stay mounted
- * across the five tabs — so it is built once per theme and reused by reference
- * rather than constructed fresh for every node on every render (a parent
+ * (theme, variant, tone, tabular, boldText), and thousands of `Text` nodes
+ * stay mounted across the five tabs — so it is built once per theme and
+ * reused by reference rather than constructed fresh for every node on every
+ * render (a parent
  * re-render — poll flip, search keystroke, scrub tick — used to allocate one
  * 6-field object per leaf). The array around it still allocates when a caller
  * style is present, which is unavoidable; the saving is the object construct,
  * and identical refs let RN's style diffing skip unchanged leaves. Bounded:
- * variants × tones × tabular per theme. `center` is not part of the key — it
- * stays the `StyleSheet`-registered entry below, like `tabular`/`uppercase`
+ * variants × tones × tabular × boldText per theme. `center` is not part of
+ * the key — it stays the `StyleSheet`-registered entry below, like `tabular`/`uppercase`
  * as conditionals (keyed here only because the resolved flag is already paid
  * for, and it keeps the entry honest about everything the base was built from).
  */
@@ -96,6 +112,7 @@ export const Text = forwardRef<RNText, AppTextProps>(function Text(
   ref
 ) {
   const theme = useTheme();
+  const boldText = useBoldText();
   const scale = theme.type[variant];
   // `tabular ?? scale.tabular` already resolves the token default, so the
   // render condition is this alone: an explicit `tabular={false}` on a
@@ -104,14 +121,20 @@ export const Text = forwardRef<RNText, AppTextProps>(function Text(
   // Only `mono` carries a family today; the other styles have no such key.
   const fontFamily = 'fontFamily' in scale ? scale.fontFamily : undefined;
 
-  const base = baseStyleFor(theme, `${variant}|${tone}|${useTabular ? 1 : 0}`, () => ({
-    fontSize: scale.fontSize,
-    lineHeight: scale.lineHeight,
-    fontWeight: scale.fontWeight,
-    letterSpacing: scale.letterSpacing,
-    fontFamily,
-    color: theme.colors[TONE_COLOR[tone]],
-  }));
+  const base = baseStyleFor(
+    theme,
+    `${variant}|${tone}|${useTabular ? 1 : 0}|${boldText ? 1 : 0}`,
+    () => ({
+      fontSize: scale.fontSize,
+      lineHeight: scale.lineHeight,
+      fontWeight: boldText
+        ? (BOLD_FONT_WEIGHT[String(scale.fontWeight)] ?? scale.fontWeight)
+        : scale.fontWeight,
+      letterSpacing: scale.letterSpacing,
+      fontFamily,
+      color: theme.colors[TONE_COLOR[tone]],
+    })
+  );
 
   return (
     <RNText

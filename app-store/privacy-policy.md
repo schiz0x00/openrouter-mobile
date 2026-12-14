@@ -117,9 +117,10 @@ above happen server-side at the proxy. Logo requests carry no `Authorization` he
 Every authenticated account request sends your OpenRouter API key in the
 `Authorization` header, because that is how OpenRouter authenticates you. Two kinds of
 request carry no key: logo requests (above), and the public catalog reads (models,
-model endpoints, providers), which are made unauthenticated. Alongside the key on
-account requests the app sends two fixed attribution headers, which contain no
-information about you:
+model endpoints, providers), which are made unauthenticated. Sent on every client API
+request — account, public catalog, provider lists and the connect check; logo image
+loads themselves send neither header. The two fixed attribution headers, which
+contain no information about you, are:
 
 | Header | Value | Why |
 | --- | --- | --- |
@@ -158,6 +159,7 @@ All local. Account-derived items are the first two rows; the preferences below t
 | Your light / dark / system theme choice | On-device app storage (`AsyncStorage`, key `or.theme.v1`) | Not account data, and not declared. |
 | Your marketplace-visibility choice (whether newly created apps are hidden from OpenRouter's marketplace) | On-device app storage (`AsyncStorage`, key `or.appVisibility.v1`, storing the literal `hidden` when on) | Not account data. This is the one preference that is ever transmitted: when on, account and public API requests send `X-OpenRouter-App-Visibility: hidden` (see section 3). It is not declared as collected data because the value itself never identifies you, and no third party receives it. |
 | The public model catalog and provider-icon list | On-device app files, plus the image cache for lab logos | Credential-free public data (`GET /api/v1/models` needs no key), kept so the catalog opens instantly on the next launch. Nothing account-derived is written there, and the in-app wipe removes it. |
+| Cross-tab coordination markers (`or.credentialCleared.v1`, `or.credentialWipe.v1`) | Browser `localStorage` (web build only) | Not account data and not secret: a random nonce plus a timestamp, and an epoch-millisecond timestamp, written when the credential is cleared or all local data is wiped so other open tabs of the web build learn of the wipe/disconnect and drop the same session. Neither value contains the key, your account id, or any other account data. |
 
 Account figures you see — balance, spend, activity — are **not** stored to disk. They
 are held in memory for the life of the app process and are gone when the app closes or
@@ -176,6 +178,12 @@ item ever written in the web build is not the key: when you copy your key, the a
 one-way SHA-256 hash of it (never the key itself) in sessionStorage, solely so the
 clipboard copy can still be cleared after a page reload once its 60-second deadline passes.
 The hash is deleted when the clipboard copy is cleared and when you delete all local data.
+Two further web-only keys are coordination markers, not credential-derived and not
+secret: `or.credentialCleared.v1` holds a random nonce and a timestamp, and
+`or.credentialWipe.v1` holds an epoch-millisecond timestamp, each written when the
+credential is cleared or all local data is wiped so that other open tabs of the web
+build learn of the wipe/disconnect and drop the same session. Neither value contains
+the key, your account id, or any other account data.
 
 ## 5. Third parties
 

@@ -35,15 +35,16 @@
  * contract under test is exactly those props plus the pill styles.
  */
 
-import { act, fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, PixelRatio, Platform, StyleSheet } from 'react-native';
+import { Dimensions, Platform, StyleSheet } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 /* eslint-disable import/no-duplicates -- native and web are platform variants of one route file */
 import TabsLayout from '../_layout';
 import WebTabsLayout from '../_layout.web';
 /* eslint-enable import/no-duplicates */
-import { useTheme } from '@/theme/ThemeProvider';
+import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 import { Spacing, type Theme } from '@/theme/tokens';
 import { renderScreen } from '@/testing/screen';
 
@@ -186,6 +187,30 @@ jest.mock('expo-router/ui', () => {
   };
 });
 
+/**
+ * The house `announce()` singleton, captured at the `components/ui` boundary
+ * (the real barrel re-exported untouched otherwise) so the web layout's
+ * route-change announcement can be pinned without a DOM live region — the
+ * RNTL environment has no `document`, where the real web announce no-ops.
+ */
+jest.mock('../../../components/ui', () => {
+  const actual = jest.requireActual('../../../components/ui') as Record<string, unknown>;
+  return {
+    ...actual,
+    announce: (message: string) => {
+      const store = globalThis as unknown as { __webTabAnnounces?: string[] };
+      store.__webTabAnnounces ??= [];
+      store.__webTabAnnounces.push(message);
+    },
+  };
+});
+
+const tabAnnounces = (): string[] => {
+  const store = globalThis as unknown as { __webTabAnnounces?: string[] };
+  store.__webTabAnnounces ??= [];
+  return store.__webTabAnnounces;
+};
+
 let capturedTheme: Theme | null = null;
 
 function ThemeProbe() {
@@ -229,9 +254,17 @@ function setPlatformOS(os: string) {
   Object.defineProperty(Platform, 'OS', { value: os, configurable: true });
 }
 
-/** Pins the system font scale the layout reads, as DonutChart.test.tsx does. */
+/**
+ * Pins the system font scale the layout reads. The Android wrapper reads
+ * the shared `useDisplayFontScale` store, which re-syncs from
+ * `Dimensions.get('window')` when its first subscriber mounts (the
+ * Controls.test.tsx precedent) — a `PixelRatio.getFontScale` spy no longer
+ * reaches the layout.
+ */
 function mockFontScale(scale: number) {
-  return jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(scale);
+  return jest
+    .spyOn(Dimensions, 'get')
+    .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: scale }) as never);
 }
 
 /**
@@ -337,10 +370,12 @@ describe('native tab layout', () => {
   });
 
   it('applies a mid-session font-scale change without a relaunch', async () => {
-    // Dynamic Type is changed in Settings while the app is backgrounded; the
-    // user returns to the same mount. The layout subscribes to Dimensions
-    // `change` (whose payload carries `fontScale`) so the selected-only
-    // fallback engages then, not only on the next cold start.
+    // The font scale is enlarged in system Settings while the app is
+    // backgrounded; the user returns to the same mount. The Android
+    // wrapper subscribes through the shared `useDisplayFontScale` store
+    // (seeded from `Dimensions.get` on first subscribe, then driven by
+    // Dimensions `change`), so the selected-only fallback engages then,
+    // not only on the next cold start.
     setPlatformOS('android');
     const scaleSpy = mockFontScale(1);
     const changeHandlers: ((event: {
@@ -400,6 +435,7 @@ describe('native tab layout', () => {
 describe('web tab layout', () => {
   beforeEach(() => {
     capturedTheme = null;
+    tabAnnounces().length = 0;
     capture().tabListProps = undefined;
     // The shared expo-router stub has no usePathname; this layout is its only
     // reader here, so answer the current route directly.
@@ -553,6 +589,36 @@ describe('web tab layout', () => {
     expect(overviewPill.props['aria-current']).toBeUndefined();
     expect(flatStyleOf(settingsPill.props.style).backgroundColor).toBe(theme.colors.accentSubtle);
     expect(flatStyleOf(overviewPill.props.style).backgroundColor).toBeUndefined();
+  });
+
+  it('announces the new tab when the pathname changes, and not on mount', async () => {
+    // The pills are real links swapped client-side: pressing Enter on a pill
+    // keeps focus there and `aria-current` moves silently, so the layout
+    // names the new tab through `announce()` — but a direct load (the ref
+    // seeds with the initial pathname) must not announce the landing tab.
+    setWebPathname('/');
+    const makeUi = () => (
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <ThemeProvider>
+          <WebTabsLayout />
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+    const result = await render(makeUi());
+    expect(tabAnnounces()).toEqual([]);
+
+    setWebPathname('/usage');
+    await result.rerender(makeUi());
+    expect(tabAnnounces()).toEqual(['Usage tab']);
+
+    // A re-render that does not change the route does not re-announce.
+    await result.rerender(makeUi());
+    expect(tabAnnounces()).toEqual(['Usage tab']);
   });
 
   it('tightens pill padding below a 480px viewport so all five tabs fit a phone', async () => {

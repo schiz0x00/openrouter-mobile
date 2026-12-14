@@ -97,7 +97,7 @@ full dataset.
 | One generation by id | `/generation/[id]` | **Yes** | **Yes** | No — shows a "connect an account" panel; the record is per-key data |
 | Model detail | `/model/[id]` | **Yes** | **Yes** | **Yes** |
 | Key detail | `/key/[hash]` | **No** | **Yes** | No |
-| Bring-your-own-key | `/byok` | **No** | List / create / disable / delete | No |
+| Bring-your-own-key | `/byok` | **No** | List / create / enable / disable / delete | No |
 | Workspaces + spend caps | `/workspaces` | **No** | Read-only list; set or clear a spend cap. Workspaces are created and edited at openrouter.ai | No |
 | Organization members | `/members` | **No** | Read-only | No |
 | Guardrails | `/guardrails` | **No** | List / create / edit / delete; assign keys and members | No |
@@ -225,8 +225,9 @@ so "delete the app" is not a revoke.
   62-65). They are build-time constants containing no user information; they exist
   because OpenRouter attributes public app rankings. One further header is
   conditional: `X-OpenRouter-App-Visibility: hidden` is sent only when the user
-  turns on the marketplace-visibility toggle in Settings. Sent on API requests —
-  account, public catalog and the connect check; logo loads send neither header.
+  turns on the marketplace-visibility toggle in Settings. Sent on every client
+  API request — account, public catalog, provider lists and the connect check.
+  Logo image loads themselves send neither header.
 - The app logs nothing: there is no log statement anywhere in it, and ESLint's `no-console`
   rule is an error in app code (`warn`/`error` calls allowed; the rule is off only in
   scripts and tests).

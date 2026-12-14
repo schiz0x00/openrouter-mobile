@@ -33,6 +33,10 @@ const NUMERIC_CELL_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
  * disagreed about what the same value meant.
  */
 export function readNumber(row: AnalyticsRow, column: string): number | null {
+  // Defence in depth for direct callers bypassing the schema (which now
+  // isolates null rows): a null/non-object row reads as absent, never a
+  // `TypeError` on `row[column]`.
+  if (row === null || typeof row !== 'object') return null;
   const raw = row[column];
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
   if (typeof raw !== 'string') return null;
@@ -81,11 +85,15 @@ export function firstReported(
  * bidi marks and overrides/isolates (U+200E/U+200F, U+202A\u2013U+202E,
  * U+2066\u2013U+2069), U+FEFF, and the zero-display spoofers a label-length cap
  * alone does not neutralise \u2014 U+200B ZWSP, U+2060 WORD JOINER (with the
- * invisible operators U+2061\u2013U+2065 and U+2066\u2013U+2069),
- * U+00AD SOFT HYPHEN, U+034F COMBINING GRAPHEME JOINER, U+061C ALM, U+115F/
- * U+1160/U+3164/U+FFA0 fillers, U+17B4\u2013U+17B5 inherent Mn marks, U+180E,
- * variation selectors U+FE00\u2013U+FE0E, the interlinear anchors
- * U+FFF9\u2013U+FFFB, combining enclosing marks (U+20D0\u2013U+20FF) and the
+ * invisible operators U+2061\u2013U+206F),
+ * U+00AD SOFT HYPHEN, U+034F COMBINING GRAPHEME JOINER, U+061C ALM, U+070F,
+ * U+08E2, U+115F/U+1160/U+3164/U+FFA0 fillers, U+17B4\u2013U+17B5 inherent Mn
+ * marks, U+180B\u2013U+180F (Mongolian free variation selectors and vowel
+ * separator), U+2800 BRAILLE PATTERN BLANK, variation selectors
+ * U+FE00\u2013U+FE0E and the supplementary-plane U+E0100\u2013U+E01EF, the
+ * interlinear anchors and format specials U+FFF0\u2013U+FFFB (incl.
+ * U+FFF9\u2013U+FFFB), the format specials U+1BCA0\u2013U+1BCA3 and
+ * U+1D173\u2013U+1D182, combining enclosing marks (U+20D0\u2013U+20FF) and the
  * Unicode tags (U+E0001, U+E0020\u2013U+E007F). Retaining any of these let two
  * names differing only by an invisible character render identically yet group
  * separately \u2014 split spend, or one provider visually impersonating another
@@ -94,7 +102,7 @@ export function firstReported(
  * decorated label is stripped at read time, not only when masked centrally.
  */
 const PROSE_STRIP_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 /**
  * Extra stripping for the identifier/key path only: U+200C ZWNJ, U+200D ZWJ
  * and U+FE0F (completing the variation selectors to U+FE00\u2013U+FE0F).
@@ -104,7 +112,7 @@ const PROSE_STRIP_RE =
  * and there they only defeat grouping and hash masking.
  */
 const IDENTIFIER_STRIP_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 const WHITESPACE_CP_RE = /^\s$/u;
 
 /** Mirrors the strip regexes above for one code point (the bounded scan). */
@@ -115,23 +123,29 @@ function isStrippedCodePoint(cp: number, identifier: boolean): boolean {
     cp === 0x00ad ||
     cp === 0x034f ||
     cp === 0x061c ||
+    cp === 0x070f ||
+    cp === 0x08e2 ||
     cp === 0x115f ||
     cp === 0x1160 ||
     (cp >= 0x17b4 && cp <= 0x17b5) ||
-    cp === 0x180e ||
+    (cp >= 0x180b && cp <= 0x180f) ||
     cp === 0x200b ||
     cp === 0x200e ||
     cp === 0x200f ||
     (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2060 && cp <= 0x2069) ||
+    (cp >= 0x2060 && cp <= 0x206f) ||
     (cp >= 0x20d0 && cp <= 0x20ff) ||
+    cp === 0x2800 ||
     cp === 0x3164 ||
     (cp >= 0xfe00 && cp <= 0xfe0e) ||
     cp === 0xfeff ||
     cp === 0xffa0 ||
-    (cp >= 0xfff9 && cp <= 0xfffb) ||
+    (cp >= 0xfff0 && cp <= 0xfffb) ||
+    (cp >= 0x1bca0 && cp <= 0x1bca3) ||
+    (cp >= 0x1d173 && cp <= 0x1d182) ||
     cp === 0xe0001 ||
     (cp >= 0xe0020 && cp <= 0xe007f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef) ||
     (identifier && (cp === 0x200c || cp === 0x200d || cp === 0xfe0f))
   );
 }
@@ -184,6 +198,7 @@ export function readString(
   column: string,
   options?: { identifier?: boolean }
 ): string | null {
+  if (row === null || typeof row !== 'object') return null;
   const raw = row[column];
   if (typeof raw !== 'string' && typeof raw !== 'number') return null;
   if (typeof raw === 'number' && !Number.isFinite(raw)) return null;
@@ -223,6 +238,8 @@ function isUsableBucketCell(value: unknown): boolean {
  * hardcoding one, is what keeps every chart working across metrics.
  */
 export function findBucketColumn(row: AnalyticsRow): string | null {
+  // Same schema-bypass defence as `readNumber`: no bucket, not a throw.
+  if (row === null || typeof row !== 'object') return null;
   const keys = Object.keys(row);
   const dateColumn = keys.find((k) => k.startsWith('date__') && isUsableBucketCell(row[k]));
   if (dateColumn !== undefined) return dateColumn;
@@ -258,12 +275,35 @@ function calendarPrefixVerdict(text: string): boolean | null {
 }
 
 /**
+ * The only string shapes a bucket may take, anchored at both ends: a bare
+ * calendar day, or a day plus a `T`/space time (`HH`, `HH:MM` or
+ * `HH:MM:SS[.fraction]`) with an optional zone (`Z` or a `±HH:MM`/`±HHMM`
+ * offset). Anything else — trailing garbage, a missing separator, a
+ * zone word — is not a bucket.
+ */
+const STRICT_BUCKET_RE =
+  /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2})(?::(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?([Zz]|[+-]\d{2}:?\d{2})?)?$/;
+
+/**
  * Parses a bucket cell into a Date.
  *
  * The API sends a full ISO instant (`2025-01-01T00:00:00.000Z`) but has also
  * been observed sending a bare `YYYY-MM-DD`, so both are accepted. A bare date
  * is anchored to UTC midnight, never local midnight — bucketing is a UTC
  * concept throughout this app.
+ *
+ * String parsing is strict and full-string. The previous fallthrough handed
+ * anything the calendar verdict did not explicitly condemn to `new Date(raw)`,
+ * whose lenient Date.parse accepts trailing garbage (`2026-09-28junk` yields
+ * an unrelated instant on V8) — a junk `date__day` then shadowed a valid
+ * `created_at__day` sibling in {@link findBucketColumn} and dropped the row's
+ * spend — and parses a zone-less datetime (`2026-09-28 12:00:00`) as *device
+ * local*, shifting the bucket by the device's UTC offset. Here the whole
+ * string must match {@link STRICT_BUCKET_RE}; the instant is rebuilt
+ * zero-padded from validated components (the impossible-date verdict above
+ * still runs first, so `2026-02-31T…` is refused before padding can make it
+ * plausible), an absent zone is treated as UTC (`Z` appended, never local),
+ * and an explicit offset is normalised to `±HH:MM` for the parser.
  */
 export function parseBucket(value: unknown): Date | null {
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -278,17 +318,23 @@ export function parseBucket(value: unknown): Date | null {
   const raw = value.trim();
   if (raw === '') return null;
   if (calendarPrefixVerdict(raw) === false) return null;
-  // Bare dates — padded *or* single-digit (`2026-9-8`, which the verdict
-  // above deliberately accepts) — anchor to UTC midnight. The padded-only
-  // fast path sent non-padded dates to `new Date(raw)`, which parses them as
-  // *local* midnight: east of UTC (e.g. Auckland) that instant floors to the
-  // previous day's bucket, shifting the spend a day early. Rebuild zero-
-  // padded after the verdict, so an impossible date (`2026-2-29`) is already
-  // rejected before it can be padded into a plausible-looking string.
-  const bare = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(raw);
-  const iso = bare
-    ? `${bare[1]}-${bare[2]!.padStart(2, '0')}-${bare[3]!.padStart(2, '0')}T00:00:00.000Z`
-    : raw;
+  const m = STRICT_BUCKET_RE.exec(raw);
+  if (!m) return null;
+  const [, year, month, day, hour, minute, second, fraction, zone] = m;
+  const hh = hour === undefined ? 0 : Number(hour);
+  const mm = minute === undefined ? 0 : Number(minute);
+  const ss = second === undefined ? 0 : Number(second);
+  if (hh > 23 || mm > 59 || ss > 59) return null;
+  let zoneSuffix = 'Z';
+  if (zone !== undefined && zone !== 'Z' && zone !== 'z') {
+    const zm = /^([+-])(\d{2}):?(\d{2})$/.exec(zone);
+    if (!zm || Number(zm[2]) > 23 || Number(zm[3]) > 59) return null;
+    zoneSuffix = `${zm[1]}${zm[2]}:${zm[3]}`;
+  }
+  const frac = fraction ? `.${(fraction + '000').slice(0, 3)}` : '.000';
+  const iso =
+    `${year}-${month!.padStart(2, '0')}-${day!.padStart(2, '0')}` +
+    `T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}${frac}${zoneSuffix}`;
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? null : d;
 }
@@ -464,47 +510,60 @@ export function adaptRows(rows: readonly AnalyticsRow[]): AnalyticsRow[] {
   // typed as an array, so a truthiness guard here would be dead code that
   // reads as if it were protecting something.
   if (!Array.isArray(rows)) return [];
-  return rows.map((row) => {
-    const out: AnalyticsRow = { ...row };
-    alias(out, 'total_usage', 'cost');
-    alias(out, 'total_usage', 'usage');
-    alias(out, 'tokens_prompt', 'prompt_tokens');
-    alias(out, 'tokens_completion', 'completion_tokens');
+  // A null/non-object element (a direct caller bypassing the schema, which
+  // now isolates such rows) is skipped rather than crashing the spread /
+  // `Object.keys(row)` below: its neighbours still adapt and report.
+  return rows
+    .filter((row) => row !== null && typeof row === 'object')
+    .map((row) => {
+      const out: AnalyticsRow = { ...row };
+      alias(out, 'total_usage', 'cost');
+      alias(out, 'total_usage', 'usage');
+      alias(out, 'tokens_prompt', 'prompt_tokens');
+      alias(out, 'tokens_completion', 'completion_tokens');
 
-    // Synthesise `tokens_total` only when *both* halves are reported for
-    // this row (`readNumber` non-null — a blank/invalid half is not a
-    // measurement) and the row carries no total of its own: a reported
-    // total, `0` included, always wins, and a half-reported row is left
-    // absent rather than totalled from one half. This is the one home for
-    // the synthesis the Usage series used to apply per screen; rows it
-    // cannot total simply have no `tokens_total` cell, which every reader
-    // already treats as unreported.
-    if (readNumber(out, 'tokens_total') === null) {
-      const prompt = readNumber(out, 'tokens_prompt');
-      const completion = readNumber(out, 'tokens_completion');
-      if (prompt !== null && completion !== null) out.tokens_total = prompt + completion;
-    }
-
-    // One `Object.keys` for the whole bucket decision, and a `date__` key
-    // whose value is not a usable bucket (null/blank, wrong JSON type,
-    // garbage or impossible date string, numeric `0`) counts as absent: it
-    // must not shadow a valid `created_at__` bucket (the normalised copy
-    // overwrites the unusable cell).
-    const keys = Object.keys(row);
-    const hasDateBucket = keys.some((k) => k.startsWith('date__') && isUsableBucketCell(row[k]));
-    if (!hasDateBucket) {
-      const createdKey = keys.find(
-        (k) => k.startsWith('created_at__') && isUsableBucketCell(row[k])
-      );
-      const source = createdKey ?? (isUsableBucketCell(row.created_at) ? 'created_at' : null);
-      if (source) {
-        const suffix = source.startsWith('created_at__') ? source.slice('created_at__'.length) : '';
-        const value = row[source];
-        if (value !== undefined) out[suffix ? `date__${suffix}` : 'date'] = value;
+      // Synthesise `tokens_total` only when *both* halves are reported for
+      // this row (`readNumber` non-null — a blank/invalid half is not a
+      // measurement) and the row carries no total of its own: a reported
+      // total, `0` included, always wins, and a half-reported row is left
+      // absent rather than totalled from one half. This is the one home for
+      // the synthesis the Usage series used to apply per screen; rows it
+      // cannot total simply have no `tokens_total` cell, which every reader
+      // already treats as unreported.
+      if (readNumber(out, 'tokens_total') === null) {
+        const prompt = readNumber(out, 'tokens_prompt');
+        const completion = readNumber(out, 'tokens_completion');
+        if (prompt !== null && completion !== null) {
+          // Saturate at ±MAX_VALUE: a hostile pair (1e308 + 1e308) must never
+          // write `Infinity` into the row every downstream reader trusts —
+          // `readNumber` would then refuse the very total adaptation made.
+          const sum = prompt + completion;
+          out.tokens_total = Math.max(-Number.MAX_VALUE, Math.min(Number.MAX_VALUE, sum));
+        }
       }
-    }
-    return out;
-  });
+
+      // One `Object.keys` for the whole bucket decision, and a `date__` key
+      // whose value is not a usable bucket (null/blank, wrong JSON type,
+      // garbage or impossible date string, numeric `0`) counts as absent: it
+      // must not shadow a valid `created_at__` bucket (the normalised copy
+      // overwrites the unusable cell).
+      const keys = Object.keys(row);
+      const hasDateBucket = keys.some((k) => k.startsWith('date__') && isUsableBucketCell(row[k]));
+      if (!hasDateBucket) {
+        const createdKey = keys.find(
+          (k) => k.startsWith('created_at__') && isUsableBucketCell(row[k])
+        );
+        const source = createdKey ?? (isUsableBucketCell(row.created_at) ? 'created_at' : null);
+        if (source) {
+          const suffix = source.startsWith('created_at__')
+            ? source.slice('created_at__'.length)
+            : '';
+          const value = row[source];
+          if (value !== undefined) out[suffix ? `date__${suffix}` : 'date'] = value;
+        }
+      }
+      return out;
+    });
 }
 
 /**

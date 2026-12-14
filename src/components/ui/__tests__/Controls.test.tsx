@@ -15,7 +15,7 @@
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
-import { Dimensions, I18nManager, PixelRatio, Platform, StyleSheet, View } from 'react-native';
+import { Dimensions, I18nManager, Platform, StyleSheet, Text, View } from 'react-native';
 
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
@@ -42,6 +42,43 @@ function flatten(node: StyleNode, state?: Record<string, unknown>): Record<strin
 function textColor(text: string): unknown {
   const node = screen.getByText(text);
   return flatten(node as unknown as StyleNode).color;
+}
+
+/**
+ * The composite `Pressable`'s style callback for a host node: RNTL's tree
+ * is host-only and RN's `Pressable` has already resolved the style
+ * function into the host props, so a `hovered` state (web-only at runtime)
+ * cannot be driven through the host node. Walk the fiber chain above the
+ * host (the `Display.test.tsx` precedent) to the nearest `Pressable`
+ * fiber carrying a function style and return that callback.
+ */
+function pressableStyleOf(host: unknown): ((state: Record<string, unknown>) => unknown) | null {
+  type Fiber = {
+    type?: unknown;
+    memoizedProps?: Record<string, unknown>;
+    return?: Fiber | null;
+  };
+  let fiber = (host as { unstable_fiber?: Fiber }).unstable_fiber;
+  while (fiber) {
+    if (
+      typeof fiber.type === 'function' &&
+      (fiber.type as { name?: string }).name === 'Pressable' &&
+      typeof fiber.memoizedProps?.style === 'function'
+    ) {
+      return fiber.memoizedProps.style as (state: Record<string, unknown>) => unknown;
+    }
+    fiber = fiber.return ?? undefined;
+  }
+  return null;
+}
+
+/** Flatten a `Pressable` style callback driven with an explicit state. */
+function flattenStyleFn(
+  styleFn: ((state: Record<string, unknown>) => unknown) | null,
+  state: Record<string, unknown>
+): Record<string, unknown> {
+  if (!styleFn) throw new Error('no Pressable style function found on the fiber chain');
+  return flatten({ props: { style: styleFn } } as StyleNode, state);
 }
 
 const eitherAccent = [themes.light.colors.accent, themes.dark.colors.accent];
@@ -154,8 +191,18 @@ describe('Segmented', () => {
 
     const selected = screen.getByRole('radio', { name: '7D' });
     const unselected = screen.getByRole('radio', { name: '30D' });
-    expect(selected.props.accessibilityState).toEqual({ selected: true, disabled: false });
-    expect(unselected.props.accessibilityState).toEqual({ selected: false, disabled: false });
+    // `checked` mirrors `selected`: TalkBack reads isChecked for the radio
+    // class, so `selected` alone announced no segment as checked on Android.
+    expect(selected.props.accessibilityState).toEqual({
+      selected: true,
+      checked: true,
+      disabled: false,
+    });
+    expect(unselected.props.accessibilityState).toEqual({
+      selected: false,
+      checked: false,
+      disabled: false,
+    });
   });
 
   it('fills the selected segment with selectedSubtle and accents its label', async () => {
@@ -202,9 +249,12 @@ describe('Segmented', () => {
   it('pressed segments swap fill, never opacity (hover shares the wash)', async () => {
     // The responder grant is the event a real touch drives through
     // Pressability (the Button.test.tsx precedent); hover supplies the
-    // same surfacePressed wash on web, so pinning the pressed wash pins
-    // the hover choice too. Fresh element per render: reusing one element
-    // object lets React bail out before the pressed style settles.
+    // same wash on web, so pinning the pressed wash pins the hover choice
+    // too. The wash is `surfacePressedSunken`, not `surfacePressed`: the
+    // track always rests on `surfaceSunken`, against which
+    // `surfacePressed` is ~1.04:1 in light (tokens.ts) — invisible. Fresh
+    // element per render: reusing one element object lets React bail out
+    // before the pressed style settles.
     const onChange = jest.fn();
     const makeSegmented = () => <Segmented options={options} value="7d" onChange={onChange} />;
     const { rerender } = await renderInTheme(makeSegmented());
@@ -237,8 +287,30 @@ describe('Segmented', () => {
     const pressedSelected = flatten(
       screen.getByRole('radio', { name: '7D' }) as unknown as StyleNode
     );
-    expect(eitherPressedFill).toContain(pressedSelected.backgroundColor);
+    expect(eitherPressedSunkenFill).toContain(pressedSelected.backgroundColor);
     expect(pressedSelected.opacity).toBeUndefined();
+
+    // Every pressed/hover branch on the sunken track takes the
+    // sunken-stepped wash: pressing an *unselected* segment must visibly
+    // fill (the old `surfacePressed` was ~1.04:1 against the track in
+    // light — no visible change), and a hovered selected segment keeps
+    // its selected fill (hover never de-selects). Driven through the
+    // composite style callback directly, since `hovered` is web-only at
+    // runtime and the host node carries the already-resolved style.
+    const unselectedStyle = pressableStyleOf(screen.getByRole('radio', { name: '30D' }));
+    const selectedStyle = pressableStyleOf(screen.getByRole('radio', { name: '7D' }));
+    expect(eitherPressedSunkenFill).toContain(
+      flattenStyleFn(unselectedStyle, { pressed: true }).backgroundColor
+    );
+    expect(eitherPressedSunkenFill).toContain(
+      flattenStyleFn(unselectedStyle, { pressed: false, hovered: true }).backgroundColor
+    );
+    expect(eitherPressedSunkenFill).toContain(
+      flattenStyleFn(selectedStyle, { pressed: true }).backgroundColor
+    );
+    expect(eitherSelected).toContain(
+      flattenStyleFn(selectedStyle, { pressed: false, hovered: true }).backgroundColor
+    );
   });
 
   it('selects nothing when the value is not among the options', async () => {
@@ -253,7 +325,11 @@ describe('Segmented', () => {
     );
     for (const name of ['7D', '30D']) {
       const radio = screen.getByRole('radio', { name });
-      expect(radio.props.accessibilityState).toEqual({ selected: false, disabled: false });
+      expect(radio.props.accessibilityState).toEqual({
+        selected: false,
+        checked: false,
+        disabled: false,
+      });
       const style = flatten(radio as unknown as StyleNode);
       expect(style.borderColor).toBe('transparent');
     }
@@ -575,6 +651,25 @@ describe('ListRow', () => {
     expect(plainStyle.borderRadius).toBeUndefined();
   });
 
+  it('insets the web-focused outline so overflow-hidden surfaces cannot clip it', async () => {
+    await renderInTheme(<ListRow title="Focusable" testID="focusrow" onPress={jest.fn()} />);
+    // Drive the Pressable style callback directly (the Segmented
+    // precedent): `focused` is web-only at runtime, so the host node only
+    // ever carries the resolved resting style.
+    const styleFn = pressableStyleOf(screen.getByTestId('focusrow'));
+    const focused = flattenStyleFn(styleFn, { pressed: false, focused: true });
+    expect(eitherAccent).toContain(focused.outlineColor);
+    expect(focused.outlineWidth).toBe(2);
+    expect(focused.outlineStyle).toBe('solid');
+    // Inset inside the row box (the byok.tsx precedent): an outside-drawn
+    // outline is clipped to stray bars by the overflow-hidden surfaces
+    // (picker wells, padded cards) inset rows sit inside.
+    expect(focused.outlineOffset).toBe(-2);
+    const resting = flattenStyleFn(styleFn, { pressed: false, focused: false });
+    expect(resting.outlineColor).toBeUndefined();
+    expect(resting.outlineOffset).toBeUndefined();
+  });
+
   it('presses to the sunken fill inside a sunken surface, the base fill elsewhere', async () => {
     await renderInTheme(
       <Surface level="sunken">
@@ -745,6 +840,59 @@ describe('ListRow value column at large Dynamic Type', () => {
     expect(column.maxWidth).toBe('45%');
     expect(column.flexShrink).toBe(1);
   });
+
+  it('renders trailingBelow under detail inside the trailing value column', async () => {
+    await renderInTheme(
+      <ListRow
+        title="Key"
+        value="$1.00"
+        detail="40%"
+        trailingBelow={
+          <View testID="trailing-below">
+            <Text>Disabled</Text>
+          </View>
+        }
+        onPress={jest.fn()}
+      />
+    );
+    expect(screen.getByText('Disabled')).toBeTruthy();
+    const below = screen.getByTestId('trailing-below');
+    const wrapper = flatten(below.parent as unknown as StyleNode);
+    // A small gutter below the detail line, right-aligned like the column.
+    expect([themes.light.spacing.xxs, themes.dark.spacing.xxs]).toContain(wrapper.marginTop);
+    expect(wrapper.alignItems).toBe('flex-end');
+    // Same column as value/detail, and last in it: the KeyRow stack
+    // (spend, detail, chip) on the one shared column, no caller re-stack.
+    const column = below.parent?.parent as unknown;
+    expect(screen.getByText('$1.00').parent).toBe(column);
+    expect(screen.getByText('40%').parent).toBe(column);
+    const columnChildren = (column as { children: unknown[] }).children;
+    expect(columnChildren.indexOf(below.parent)).toBeGreaterThan(
+      columnChildren.indexOf(screen.getByText('40%'))
+    );
+    // The chip fact is NOT folded into the composed label (an opaque node):
+    // callers who need it spoken supply `accessibilityLabel` whole.
+    expect(screen.getByRole('button').props.accessibilityLabel).toBe('Key, $1.00, 40%');
+  });
+
+  it('renders trailingBelow alone in the capped column, with no top gutter', async () => {
+    await renderInTheme(
+      <ListRow
+        title="Key"
+        trailingBelow={
+          <View testID="trailing-below-only">
+            <Text>Uncapped</Text>
+          </View>
+        }
+        onPress={jest.fn()}
+      />
+    );
+    const below = screen.getByTestId('trailing-below-only');
+    const wrapper = flatten(below.parent as unknown as StyleNode);
+    expect(wrapper.marginTop).toBeUndefined();
+    const column = flatten(below.parent?.parent as unknown as StyleNode);
+    expect(column.maxWidth).toBe('45%');
+  });
 });
 
 describe('ListRow non-pressable branches keep testID and hint', () => {
@@ -794,7 +942,13 @@ describe('Segmented wraps four options onto two rows at large font scale', () =>
   ] as const;
 
   it('wraps at fontScale >= 1.3 with four options', async () => {
-    const spy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(2);
+    // The shared `useDisplayFontScale` store re-syncs from
+    // `Dimensions.get('window')` when its first subscriber mounts
+    // (the States.test.tsx precedent), so the scale is pinned there —
+    // a `PixelRatio.getFontScale` spy no longer reaches this control.
+    const spy = jest
+      .spyOn(Dimensions, 'get')
+      .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 2 }) as never);
     try {
       const { root } = await renderInTheme(
         <Segmented options={resetOptions} value="daily" onChange={jest.fn()} />
@@ -814,7 +968,9 @@ describe('Segmented wraps four options onto two rows at large font scale', () =>
   });
 
   it('stays a single row at fontScale 1', async () => {
-    const spy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(1);
+    const spy = jest
+      .spyOn(Dimensions, 'get')
+      .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 1 }) as never);
     try {
       const { root } = await renderInTheme(
         <Segmented options={resetOptions} value="daily" onChange={jest.fn()} />
@@ -836,11 +992,14 @@ describe('Segmented wraps four options onto two rows at large font scale', () =>
 
   it('applies a mid-session font-scale change without a remount', async () => {
     // Dynamic Type is enlarged in Settings while the app is backgrounded;
-    // the user returns to this same mount. The wrap decision subscribes to
-    // `Dimensions` change (seeded by the render-time `PixelRatio` read), so
-    // the two-row layout engages then — a render-only read kept the stale
-    // single row, ellipsizing labels at 2x for exactly those users.
-    const scaleSpy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(1);
+    // the user returns to this same mount. The wrap decision reads the
+    // shared `useDisplayFontScale` store (seeded from `Dimensions.get` on
+    // first subscribe), so the two-row layout engages then — a
+    // render-only read kept the stale single row, ellipsizing labels at
+    // 2x for exactly those users.
+    const scaleSpy = jest
+      .spyOn(Dimensions, 'get')
+      .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 1 }) as never);
     const changeHandlers: ((event: {
       window: { width: number; height: number; scale: number; fontScale: number };
       screen: { width: number; height: number; scale: number; fontScale: number };
@@ -871,6 +1030,15 @@ describe('Segmented wraps four options onto two rows at large font scale', () =>
         flatten(screen.getByRole('radio', { name: 'Monthly' }) as unknown as StyleNode).flexBasis
       ).toBe('48%');
 
+      // A width-only change at the same scale (rotation, split-screen
+      // drag, keyboard resize) must not move the wrap decision: the
+      // shared store bails out via `Object.is` on an unchanged scale.
+      await act(async () => {
+        for (const handler of changeHandlers)
+          handler({ window: { ...frame, width: 720 }, screen: { ...frame, width: 720 } });
+      });
+      expect(flexWrapNow()).toBe('wrap');
+
       // And back down again: the subscription is live for the whole mount,
       // not a one-shot re-read.
       await act(async () => {
@@ -878,6 +1046,61 @@ describe('Segmented wraps four options onto two rows at large font scale', () =>
           handler({ window: { ...frame, fontScale: 1 }, screen: { ...frame, fontScale: 1 } });
       });
       expect(flexWrapNow()).toBe('nowrap');
+    } finally {
+      scaleSpy.mockRestore();
+      dimensionsSpy.mockRestore();
+    }
+  });
+
+  it('shares one Dimensions subscription across instances instead of one per Segmented', async () => {
+    // The per-instance listener this replaced fanned every keyboard/
+    // rotation/resize tick out to each mounted `Segmented` (two lifetime
+    // instances on key detail, three in the create sheet, three across
+    // the always-mounted tabs) with an unguarded `setFontScale`. The
+    // shared store installs a single refcounted native subscription.
+    const scaleSpy = jest
+      .spyOn(Dimensions, 'get')
+      .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 1 }) as never);
+    const changeHandlers: ((event: {
+      window: { width: number; height: number; scale: number; fontScale: number };
+      screen: { width: number; height: number; scale: number; fontScale: number };
+    }) => void)[] = [];
+    const dimensionsSpy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: never
+    ) => {
+      if (type === 'change') changeHandlers.push(handler);
+      return { remove: jest.fn() };
+    }) as never);
+    const otherOptions = [
+      { value: 'a', label: 'Alpha' },
+      { value: 'b', label: 'Beta' },
+      { value: 'c', label: 'Gamma' },
+      { value: 'd', label: 'Delta' },
+    ] as const;
+    try {
+      await renderInTheme(
+        <View>
+          <Segmented options={resetOptions} value="daily" onChange={jest.fn()} />
+          <Segmented options={otherOptions} value="a" onChange={jest.fn()} />
+        </View>
+      );
+      expect(changeHandlers).toHaveLength(1);
+      // Neither instance wraps at scale 1 (no wrapped flex basis).
+      for (const name of ['Monthly', 'Gamma']) {
+        const segment = flatten(screen.getByRole('radio', { name }) as unknown as StyleNode);
+        expect(segment.flexBasis).toBeUndefined();
+      }
+
+      // One native event now re-wraps every mounted instance.
+      const frame = { width: 360, height: 740, scale: 2, fontScale: 2 };
+      await act(async () => {
+        for (const handler of changeHandlers) handler({ window: frame, screen: frame });
+      });
+      for (const name of ['Monthly', 'Gamma']) {
+        const segment = flatten(screen.getByRole('radio', { name }) as unknown as StyleNode);
+        expect(segment.flexBasis).toBe('48%');
+      }
     } finally {
       scaleSpy.mockRestore();
       dimensionsSpy.mockRestore();
@@ -937,7 +1160,11 @@ describe('Segmented per-option disabled', () => {
       />
     );
     const workspace = screen.getByRole('radio', { name: 'Workspace' });
-    expect(workspace.props.accessibilityState).toEqual({ selected: false, disabled: true });
+    expect(workspace.props.accessibilityState).toEqual({
+      selected: false,
+      checked: false,
+      disabled: true,
+    });
     expect(workspace.props.accessibilityHint).toBe('Workspaces have not loaded yet');
     // (`disabled` itself is consumed by Pressable and does not survive to
     // the host element RNTL queries — the state + refused press below are
@@ -998,10 +1225,12 @@ describe('Segmented per-option disabled', () => {
         <Segmented options={scopeOptions} value="workspace" onChange={jest.fn()} />
       );
       const workspace = screen.getByRole('radio', { name: 'Workspace' });
-      // `toMatchObject`: on web RN synthesises `checked` into the state from
-      // the segment's `aria-checked`, on top of the selected/disabled pair.
+      // `toMatchObject`: on web RN also folds the segment's `aria-checked`
+      // into the state, on top of the selected/checked/disabled triple the
+      // component now passes explicitly on every platform.
       expect(workspace.props.accessibilityState).toMatchObject({
         selected: true,
+        checked: true,
         disabled: true,
       });
       expect(workspace.props.tabIndex).toBe(-1);

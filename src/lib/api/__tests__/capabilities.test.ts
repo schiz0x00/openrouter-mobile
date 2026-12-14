@@ -19,6 +19,15 @@ describe('MANAGEMENT_REQUIRED_COPY', () => {
     });
   });
 
+  it('names the gated Activity feature, not the whole screen', () => {
+    // Regular keys hold `generation.detail`, so the lookup above this gate
+    // works for them; an "Activity needs a Management key" headline
+    // contradicted that working lookup.
+    expect(MANAGEMENT_REQUIRED_COPY['activity.rollup'].title).toBe(
+      '30-day history needs a Management key'
+    );
+  });
+
   it('does not repeat the analytics headline as the opening of its body', () => {
     const { title, body } = MANAGEMENT_REQUIRED_COPY['analytics.query'];
     expect(body.startsWith(title)).toBe(false);

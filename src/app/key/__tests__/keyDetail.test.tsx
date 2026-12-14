@@ -32,6 +32,9 @@ import React from 'react';
 import { AccessibilityInfo, Linking, Platform, StyleSheet } from 'react-native';
 
 const mockUseIsFocused = jest.fn(() => true);
+// Every options object handed to Stack.Screen, in render order, so a test can
+// pin object identity across keystrokes (the memoized-title fix).
+const mockStackScreenOptions: ({ title?: string } | undefined)[] = [];
 
 type BeforeRemoveHandler = (event: {
   preventDefault: () => void;
@@ -78,7 +81,12 @@ jest.mock('expo-router', () => {
     useNavigation: () => mockNavigation,
     Link: ({ children }: { children: unknown }) =>
       React.createElement(React.Fragment, null, children),
-    Stack: { Screen: () => null },
+    Stack: {
+      Screen: (props: { options?: { title?: string } }) => {
+        mockStackScreenOptions.push(props.options);
+        return null;
+      },
+    },
   };
 });
 
@@ -137,6 +145,7 @@ const CONNECTED_LABEL = 'sk-or-v1-test…test';
 const LINK_ROW = 'Open this key on openrouter.ai';
 
 beforeEach(() => {
+  mockStackScreenOptions.length = 0;
   mockUseIsFocused.mockReturnValue(true);
   mockNavigation.addListener.mockClear();
   mockNavigation.dispatch.mockClear();
@@ -237,7 +246,7 @@ describe('key detail hierarchy', () => {
       limit_remaining: null,
     });
 
-    expect(result.getByText('This is the key this app is connected with')).toBeTruthy();
+    expect(result.getByText('This looks like the key this app is connected with')).toBeTruthy();
     expect(result.queryByText('This key has no spend cap')).toBeNull();
     expect(result.queryByText('This key is disabled')).toBeNull();
     // …but both losing states still read as chips in the strip.
@@ -252,6 +261,10 @@ describe('key detail hierarchy', () => {
     // still-selected "No limit" must not repeat it.
     expect(result.getByText('This key has no spend cap')).toBeTruthy();
     expect(result.queryByText('This key can spend the entire balance')).toBeNull();
+    // The notice spells out the concrete consequence in plain words —
+    // never the abstract "largest blast radius on the account".
+    expect(result.getByText(/can spend your entire balance/)).toBeTruthy();
+    expect(result.queryByText(/blast radius/)).toBeNull();
 
     // Once the user chooses No limit this session, the inline warning is
     // the only place the choice itself is warned about, so it appears —
@@ -270,7 +283,7 @@ describe('key detail hierarchy', () => {
       limit_remaining: null,
     });
 
-    expect(result.getByText('This is the key this app is connected with')).toBeTruthy();
+    expect(result.getByText('This looks like the key this app is connected with')).toBeTruthy();
     expect(result.queryByText('This key has no spend cap')).toBeNull();
     // The connected notice says nothing about the missing cap, so the
     // inline warning under "No limit" is not a duplicate here.
@@ -344,6 +357,10 @@ describe('key detail hierarchy', () => {
     });
 
     expect(result.getByText('BYOK total')).toBeTruthy();
+    // The first BYOK window row expands the acronym once on screen.
+    expect(
+      result.getByText('Since the key was created · spend billed to your own provider keys (BYOK)')
+    ).toBeTruthy();
     expect(result.getByText('BYOK today')).toBeTruthy();
     expect(result.getByText('BYOK this month')).toBeTruthy();
     expect(result.queryByText('BYOK this week')).toBeNull();
@@ -374,6 +391,23 @@ describe('key detail hierarchy', () => {
       return flat.color !== undefined && warningColors.includes(flat.color);
     });
     expect(hasWarningTone).toBe(true);
+  });
+
+  it('keeps the Stack.Screen options object identical while typing Name', async () => {
+    const result = await renderKey();
+    mockStackScreenOptions.length = 0;
+
+    await fireEvent.changeText(result.getByLabelText('Name'), 'R');
+    await fireEvent.changeText(result.getByLabelText('Name'), 'Re');
+
+    // The title derives from the server record, so typing must not mint a
+    // fresh options literal per keystroke (expo-router would dispatch
+    // setOptions + a native header update every render).
+    expect(mockStackScreenOptions.length).toBeGreaterThan(1);
+    for (const options of mockStackScreenOptions) {
+      expect(options).toBe(mockStackScreenOptions[0]);
+    }
+    expect(mockStackScreenOptions[0]?.title).toBe('CI runner');
   });
 
   it('announces cap mode as a selected radio state, not colour alone', async () => {
@@ -429,6 +463,35 @@ describe('name length cap', () => {
     expect(submitted.name).toBe('x'.repeat(256));
     expect(submitted.name).toHaveLength(256);
   });
+
+  it('caps by code points at an astral boundary, never submitting a lone surrogate', async () => {
+    const ASTRAL = '\u{1F600}';
+    const result = await renderKey();
+    const field = result.getByLabelText('Name');
+
+    // 255 ASCII + one astral char = 256 code points in 257 UTF-16 units:
+    // a unit-based slice(0, 256) would split the pair into a lone high
+    // surrogate, which JSON escapes and the server stores as U+FFFD.
+    await fireEvent.changeText(field, 'a'.repeat(255) + ASTRAL);
+    givenApi({ updateApiKey: { ...KEY, name: 'x'.repeat(255) } });
+    await fireEvent.press(result.getByLabelText('Save changes'));
+
+    await waitFor(() => expect(mockedOpenrouter.updateApiKey).toHaveBeenCalled());
+    const calls = (mockedOpenrouter.updateApiKey as jest.Mock).mock.calls;
+    const submitted = calls[calls.length - 1]?.[1] as { name?: string };
+    // The harness field truncates by UTF-16 units under maxLength, so the
+    // submitted name is either the whole astral char at code point 256 or
+    // the 255 ASCII chars with the split pair dropped by the submit cap —
+    // either way within 256 code points and free of lone surrogates.
+    expect(submitted.name?.startsWith('a'.repeat(255))).toBe(true);
+    expect([...(submitted.name ?? '')].length).toBeLessThanOrEqual(256);
+    expect(
+      [...(submitted.name ?? '')].every((ch) => {
+        const cp = ch.codePointAt(0) ?? 0;
+        return cp < 0xd800 || cp > 0xdfff;
+      })
+    ).toBe(true);
+  });
 });
 
 describe('key detail refresh', () => {
@@ -462,6 +525,46 @@ describe('key detail refresh', () => {
       expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalled();
     });
     expect(mockedOpenrouter.fetchApiKeys).not.toHaveBeenCalled();
+  });
+});
+
+describe('key detail refresh inside a Retry-After wait', () => {
+  it('does not refetch when pulled inside the server-named wait', async () => {
+    const result = await renderKey();
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+    givenApiFailure(
+      'fetchApiKeys',
+      new ApiError({
+        kind: 'server',
+        message: 'OpenRouter is busy.',
+        retryAfterUntil: Date.now() + 60_000,
+      })
+    );
+
+    const scroller = result.getByTestId('key-detail-screen');
+    const refreshControl = scroller.props.refreshControl as React.ReactElement<{
+      onRefresh: () => void;
+      enabled: boolean;
+    }>;
+    refreshControl.props.onRefresh();
+    await waitFor(() => expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1));
+    // The retained error's deadline reaches the Screen: the pull control
+    // renders disabled instead of inviting a pull the handler would refuse.
+    await waitFor(() =>
+      expect(
+        (
+          result.getByTestId('key-detail-screen').props.refreshControl as React.ReactElement<{
+            enabled: boolean;
+          }>
+        ).props.enabled
+      ).toBe(false)
+    );
+
+    const gatedScroller = result.getByTestId('key-detail-screen');
+    (
+      gatedScroller.props.refreshControl as React.ReactElement<{ onRefresh: () => void }>
+    ).props.onRefresh();
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -523,7 +626,7 @@ describe('key detail delete flow', () => {
     );
 
     await fireEvent.press(
-      result.getByLabelText('I understand deleting this key signs the app out')
+      result.getByLabelText('I understand this may sign the app out if this is the connected key')
     );
 
     expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
@@ -757,24 +860,35 @@ describe('the key deep link', () => {
 
     await waitFor(() => expect(result.getByText('Key not found')).toBeTruthy());
     expect(mockedOpenrouter.fetchApiKey).not.toHaveBeenCalled();
+    // The copy claims only that the *identifier* was not looked up — the
+    // list read above still ran and settled the branch.
+    expect(result.getByText(/identifier itself was not looked up/)).toBeTruthy();
     expect(result.queryByText('Edit')).toBeNull();
   });
 });
 
-describe('unnamed key: dirtying elsewhere surfaces the blocking name error', () => {
-  it('shows the name error when only Disabled is toggled, and Save enables once named', async () => {
+describe('unnamed key: dirtying elsewhere saves without inventing a name', () => {
+  it('saves a Disabled toggle for a never-named key, sending no name', async () => {
     const result = await renderKey({ name: null });
     expect(result.queryByText('A key needs a name.', { hidden: true })).toBeNull();
 
     await fireEvent.press(result.getByRole('switch', { name: /Disabled/ }));
+    // Untouched-empty is not an error: the wire omits an untouched name, so
+    // requiring one here would block disabling a leaked unnamed key — the
+    // most urgent save — behind inventing a name.
     await waitFor(() =>
-      expect(result.getByText('A key needs a name.', { hidden: true })).toBeTruthy()
+      expect(result.queryByText('A key needs a name.', { hidden: true })).toBeNull()
     );
-    expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(true);
+    expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(false);
 
-    await fireEvent.changeText(result.getByLabelText('Name'), 'Named now');
+    givenApi({ updateApiKey: { ...KEY, name: null, disabled: true } });
+    await fireEvent.press(result.getByLabelText('Save changes'));
     await waitFor(() =>
-      expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(false)
+      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(
+        HASH,
+        { disabled: true },
+        expect.anything()
+      )
     );
   });
 
@@ -983,6 +1097,44 @@ describe('credential gates mirror the sibling management surfaces', () => {
     expect(gatedVerify).toHaveBeenCalledTimes(2);
   });
 
+  it('does not re-probe from pull-to-refresh inside the Retry-After wait', async () => {
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />, { tier: 'management', hydrated: false });
+
+    const verifySpy = jest.fn(async () => 'failed' as const);
+    await act(async () => {
+      useCredentialStore.setState({
+        hydrated: true,
+        status: 'checking',
+        profile: null,
+        verify: verifySpy as never,
+        error: new ApiError({
+          kind: 'server',
+          message: 'OpenRouter is busy.',
+          retryAfterUntil: Date.now() + 60_000,
+        }),
+      });
+    });
+    await waitFor(() =>
+      expect(
+        (
+          result.getByTestId('key-detail-screen').props.refreshControl as React.ReactElement<{
+            onRefresh: () => void;
+          }>
+        ).props.onRefresh
+      ).toBeTruthy()
+    );
+
+    (
+      result.getByTestId('key-detail-screen').props.refreshControl as React.ReactElement<{
+        onRefresh: () => void;
+      }>
+    ).props.onRefresh();
+    expect(verifySpy).not.toHaveBeenCalled();
+  });
+
   it('says the stored key was rejected once the credential settles invalid', async () => {
     const result = await renderKey();
 
@@ -1092,14 +1244,17 @@ describe('expiry chips and the BYOK-in-cap fact', () => {
   });
 
   it('pairs a neutral BYOK subtitle with Off and Not reported alike', async () => {
+    // The subtitle glosses BYOK in place: spend billed to your own
+    // provider keys, counted toward (or not) this key's cap.
+    const gloss = 'Whether spend billed to your own provider keys (BYOK) counts toward this cap';
     const off = await renderKey({ include_byok_in_limit: false });
     expect(off.getByText('Off')).toBeTruthy();
-    expect(off.getByText('Whether BYOK spend counts toward this cap')).toBeTruthy();
+    expect(off.getByText(gloss)).toBeTruthy();
     expect(off.queryByText('Counts BYOK spend toward this cap')).toBeNull();
 
     const unreported = await renderKey({ include_byok_in_limit: null });
     expect(unreported.getByText('Not reported')).toBeTruthy();
-    expect(unreported.getByText('Whether BYOK spend counts toward this cap')).toBeTruthy();
+    expect(unreported.getByText(gloss)).toBeTruthy();
     expect(unreported.queryByText('Counts BYOK spend toward this cap')).toBeNull();
   });
 
@@ -1249,6 +1404,19 @@ describe('status strip meter copy', () => {
     const result = await renderKey({ limit_remaining: null, usage: null });
     expect(result.getByText('Spend unreported')).toBeTruthy();
     expect(result.queryByText(/of the cap used/)).toBeNull();
+  });
+
+  it('shows no percent line under a capped meter with a fraction but no remaining figure', async () => {
+    // No `limit_remaining`, so no remaining line can be derived — but
+    // reported usage still yields a fraction, and the meter caption above
+    // already states "$7.50 of $20.00". A second "… of the cap used" line
+    // below the track only restates it, so none is rendered (and the
+    // spend is reported, so "Spend unreported" is wrong here too).
+    const result = await renderKey({ limit_remaining: null });
+    expect(result.getByText('$7.50 of $20.00', { hidden: true })).toBeTruthy();
+    expect(result.queryByText(/of the cap used/)).toBeNull();
+    expect(result.queryByText(/remaining/)).toBeNull();
+    expect(result.queryByText('Spend unreported')).toBeNull();
   });
 
   it('does not stack three “no cap” lines for an uncapped key', async () => {
@@ -1404,6 +1572,14 @@ describe('save in flight', () => {
       expect(
         result.getByRole('switch', { name: /Disabled/ }).props.accessibilityState.disabled
       ).toBe(true);
+      // The danger zone is inert too: confirming a delete mid-PATCH would
+      // let the late save resurrect the deleted cache entry. (The optimistic
+      // rename has already rewritten the record, hence the new name.)
+      expect(result.getByLabelText('Delete Renamed runner').props.accessibilityState.disabled).toBe(
+        true
+      );
+      await fireEvent.press(result.getByLabelText('Delete Renamed runner'));
+      expect(result.queryByText('Delete permanently')).toBeNull();
 
       await fireEvent.press(result.getByLabelText('No limit'));
       expect(result.getByLabelText('Cap it').props.accessibilityState.selected).toBe(true);
@@ -1514,6 +1690,45 @@ describe('whitespace and cadence edges', () => {
         expect.anything()
       )
     );
+  });
+
+  it('saves explicit Never alone over an unlisted cadence', async () => {
+    const result = await renderKey({ limit_reset: 'yearly' });
+    await fireEvent.press(result.getByLabelText('Never'));
+    await waitFor(() =>
+      expect(result.getByText(/so saving will set it to no reset period/)).toBeTruthy()
+    );
+    // Never alone is a change: both sides of the picker comparison map to
+    // 'never', so dirty must come from the wire diff — otherwise the
+    // announced consequence is uncommittable without an unrelated edit.
+    expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(false);
+
+    givenApi({ updateApiKey: { ...KEY, limit_reset: null } });
+    await fireEvent.press(result.getByLabelText('Save changes'));
+    await waitFor(() =>
+      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(
+        HASH,
+        { limit_reset: null },
+        expect.anything()
+      )
+    );
+  });
+
+  it('announces when Never would drop an unlisted cadence', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderKey({ limit_reset: 'yearly' });
+      await fireEvent.press(result.getByLabelText('Never'));
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith(
+          'Warning: The options above cannot express that cadence, so saving will set it to no reset period.'
+        )
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('syncs untouched fields from a concurrent server change without clobbering the edit', async () => {
@@ -1731,14 +1946,42 @@ describe('error precedence when the reads fail (#22)', () => {
 describe('connected-key cross-check', () => {
   it('does not treat a same-label inference key as the connected management credential', async () => {
     const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: false });
-    expect(result.queryByText('This is the key this app is connected with')).toBeNull();
+    expect(result.queryByText('This looks like the key this app is connected with')).toBeNull();
 
     await fireEvent.press(result.getByText('Delete CI runner'));
     await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
-    expect(result.queryByLabelText('I understand deleting this key signs the app out')).toBeNull();
+    expect(
+      result.queryByLabelText('I understand this may sign the app out if this is the connected key')
+    ).toBeNull();
     expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
       false
     );
+  });
+});
+
+describe('credential swap clears confirmation state', () => {
+  it('closes the delete sheet and its acknowledgement when the credential swaps', async () => {
+    const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
+
+    await fireEvent.press(result.getByText('Delete CI runner'));
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await fireEvent.press(
+      result.getByLabelText('I understand this may sign the app out if this is the connected key')
+    );
+
+    // Foreground verify rejects the old credential; a different key connects
+    // (epoch bump) while the sheet state still lives in this component.
+    await act(async () => {
+      useCredentialStore.setState({
+        epoch: 42,
+        status: 'connected',
+        profile: { label: 'sk-or-v1-other…other', tier: 'management', userId: 'user_2' },
+      });
+    });
+
+    await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+    // No resurrected sheet over the reconnected record.
+    expect(result.queryByText('Delete permanently')).toBeNull();
   });
 });
 
@@ -1752,12 +1995,18 @@ describe('delete completion', () => {
   it('announces and signs out when the connected key is deleted', async () => {
     const spy = spyAnnounce();
     givenApi({ deleteApiKey: { deleted: true } });
+    // The post-delete probe: the stored credential now answers 401, proving
+    // the deleted key really was the connected one.
+    givenApiFailure(
+      'fetchKeyInfo',
+      new ApiError({ kind: 'unauthorized', message: 'No such key.' })
+    );
     const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
     await fireEvent.press(result.getByText('Delete CI runner'));
     await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
     await fireEvent.press(
-      result.getByLabelText('I understand deleting this key signs the app out')
+      result.getByLabelText('I understand this may sign the app out if this is the connected key')
     );
     await fireEvent.press(result.getByText('Delete permanently'));
 
@@ -1781,7 +2030,7 @@ describe('delete completion', () => {
     await fireEvent.press(result.getByText('Delete CI runner'));
     await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
     await fireEvent.press(
-      result.getByLabelText('I understand deleting this key signs the app out')
+      result.getByLabelText('I understand this may sign the app out if this is the connected key')
     );
     await fireEvent.press(result.getByText('Delete permanently'));
     await waitFor(() =>
@@ -1823,24 +2072,29 @@ describe('delete completion', () => {
     });
     try {
       givenApi({ deleteApiKey: { deleted: true } });
+      givenApiFailure(
+        'fetchKeyInfo',
+        new ApiError({ kind: 'unauthorized', message: 'No such key.' })
+      );
       const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
       await fireEvent.press(result.getByText('Delete CI runner'));
       await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
       await fireEvent.press(
-        result.getByLabelText('I understand deleting this key signs the app out')
+        result.getByLabelText('I understand this may sign the app out if this is the connected key')
       );
       await fireEvent.press(result.getByText('Delete permanently'));
 
-      await waitFor(() =>
-        expect(spy).toHaveBeenCalledWith('The copied key could not be cleared from the clipboard.')
-      );
+      // One combined announcement: a second say() in the same turn would
+      // clobber the signed-out fact before it is ever heard.
+      const combined =
+        'Key deleted. You have been signed out. The copied key could not be cleared from the clipboard.';
+      await waitFor(() => expect(spy).toHaveBeenCalledWith(combined));
+      expect(spy).not.toHaveBeenCalledWith('Key deleted. You have been signed out.');
       await waitFor(() => expect(routerMock.back).toHaveBeenCalled());
       // The error is announced before the navigation it precedes, so it is
       // not swallowed by leaving this screen.
-      const errorCall = spy.mock.calls.findIndex(
-        ([message]) => message === 'The copied key could not be cleared from the clipboard.'
-      );
+      const errorCall = spy.mock.calls.findIndex(([message]) => message === combined);
       expect(spy.mock.invocationCallOrder[errorCall]).toBeLessThan(
         (routerMock.back as jest.Mock).mock.invocationCallOrder[0] as number
       );
@@ -1867,12 +2121,16 @@ describe('delete completion', () => {
     });
     try {
       givenApi({ deleteApiKey: { deleted: true } });
+      givenApiFailure(
+        'fetchKeyInfo',
+        new ApiError({ kind: 'unauthorized', message: 'No such key.' })
+      );
       const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
       await fireEvent.press(result.getByText('Delete CI runner'));
       await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
       await fireEvent.press(
-        result.getByLabelText('I understand deleting this key signs the app out')
+        result.getByLabelText('I understand this may sign the app out if this is the connected key')
       );
       await fireEvent.press(result.getByText('Delete permanently'));
 
@@ -1884,6 +2142,34 @@ describe('delete completion', () => {
       expect(routerMock.back).not.toHaveBeenCalled();
     } finally {
       useCredentialStore.setState({ disconnect: originalDisconnect });
+      spy.mockRestore();
+    }
+  });
+
+  it('stays connected when the probe proves a same-label different key was deleted', async () => {
+    const spy = spyAnnounce();
+    try {
+      givenApi({ deleteApiKey: { deleted: true }, fetchKeyInfo: { label: CONNECTED_LABEL } });
+      const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
+
+      await fireEvent.press(result.getByText('Delete CI runner'));
+      await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+      await fireEvent.press(
+        result.getByLabelText('I understand this may sign the app out if this is the connected key')
+      );
+      await fireEvent.press(result.getByText('Delete permanently'));
+
+      // The stored credential still answers GET /key, so it is a different
+      // key sharing the label: the session survives and says so.
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith(
+          'Key deleted. This app is still connected with a different key that shares the same label.'
+        )
+      );
+      expect(spy).not.toHaveBeenCalledWith('Key deleted. You have been signed out.');
+      expect(useCredentialStore.getState().status).toBe('connected');
+      await waitFor(() => expect(routerMock.back).toHaveBeenCalled());
+    } finally {
       spy.mockRestore();
     }
   });
@@ -1924,7 +2210,7 @@ describe('disabling the connected key warns before Save (#0)', () => {
 
       await fireEvent.press(result.getByRole('switch', { name: /Disabled/ }));
       await waitFor(() =>
-        expect(result.getByText('Disabling this key signs the app out')).toBeTruthy()
+        expect(result.getByText('Disabling this key may sign the app out')).toBeTruthy()
       );
       // The Notice body sits inside its accessible group, so it is queried
       // as a hidden element.
@@ -1940,7 +2226,7 @@ describe('disabling the connected key warns before Save (#0)', () => {
       await fireEvent.press(result.getByLabelText('Save changes'));
       await waitFor(() =>
         expect(spy).toHaveBeenCalledWith(
-          'Saved. This key is disabled, so this app can no longer load Management screens with it. Re-enable it from openrouter.ai or another management key.'
+          'Saved. This key is disabled. If it is the key this app is connected with, this app can no longer load Management screens with it. Re-enable it from openrouter.ai or another management key.'
         )
       );
       expect(spy).not.toHaveBeenCalledWith('Saved. OpenRouter applied the change to this key.');
@@ -1953,7 +2239,7 @@ describe('disabling the connected key warns before Save (#0)', () => {
     const result = await renderKey();
     expect(result.getByRole('switch', { name: /without deleting it\. Reversible\./ })).toBeTruthy();
     await fireEvent.press(result.getByRole('switch', { name: /Disabled/ }));
-    expect(result.queryByText('Disabling this key signs the app out')).toBeNull();
+    expect(result.queryByText('Disabling this key may sign the app out')).toBeNull();
   });
 });
 

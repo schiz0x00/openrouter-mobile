@@ -60,6 +60,30 @@ function installOffsetFetch(handler: (offset: number, url: string) => unknown) {
   return { calls, maxInFlight: () => maxInFlight };
 }
 
+/**
+ * Like `installOffsetFetch`, but the handler also chooses the HTTP status
+ * (a 400 is non-retryable, so a tampered page fails exactly once per call
+ * with no client-retry backoff muddying the call counts) and calls are
+ * countable per offset — the observable that proves a seeded fallback
+ * re-reads only from the first gap.
+ */
+function installOffsetFetchWithStatus(
+  handler: (offset: number) => { body: unknown; status?: number }
+) {
+  const calls: RecordedCall[] = [];
+  (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit) => {
+    calls.push({ url, init });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const { body, status } = handler(offsetOf(String(url)));
+    return bodyResponse(body, status ?? 200);
+  };
+  return {
+    calls,
+    countForOffset: (offset: number) =>
+      calls.filter((c) => offsetOf(String(c.url)) === offset).length,
+  };
+}
+
 beforeEach(async () => {
   await saveCredential('sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', {
     label: 'sk-or-v1-aaaa…aaaa',
@@ -210,6 +234,105 @@ describe('fetchAllOrganizationMembers paging', () => {
     }));
 
     await expect(fetchAllOrganizationMembers()).rejects.toMatchObject({ kind: 'server' });
+  });
+});
+
+describe('collectAllPages seeded fallback (resume from the first gap)', () => {
+  const memberRows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `u${i}` }));
+
+  it('seeds the anomaly fallback with leading pages instead of re-walking from page one (known total)', async () => {
+    // Offset 100's first (speculative) read reports a drifted total, then
+    // reads correctly. The fallback must keep the already-complete first
+    // page and re-read only from the anomalous offset — the old walk
+    // restarted bare at offset 0, roughly doubling requests on exactly
+    // the slow networks where the picker is already painful.
+    const rows = memberRows(250);
+    const seen100 = { count: 0 };
+    const { countForOffset } = installOffsetFetchWithStatus((offset) => {
+      if (offset === 100) {
+        seen100.count += 1;
+        if (seen100.count === 1) {
+          return { body: { data: rows.slice(100, 200), total_count: 999 } };
+        }
+      }
+      return { body: { data: rows.slice(offset, offset + 100), total_count: 250 } };
+    });
+
+    const res = await fetchAllOrganizationMembers();
+
+    expect(res.data.map((m) => m.id)).toEqual(rows.map((r) => r.id));
+    expect(res.totalCount).toBe(250);
+    // Page one was read once and seeded; the gap page was re-read
+    // serially, as was the page speculatively fetched past it (discarded,
+    // because its anchored offset cannot be trusted past a gap).
+    expect(countForOffset(0)).toBe(1);
+    expect(countForOffset(100)).toBe(2);
+    expect(countForOffset(200)).toBe(2);
+  });
+
+  it('resumes serially from a failed later page instead of discarding the fetched pages (known total)', async () => {
+    // Offset 100 fails once (400 — non-retryable) after page one and the
+    // offset-200 speculation already arrived. `Promise.all` used to reject
+    // the whole walk and lose them; the walk now keeps the leading page
+    // and continues serially from the gap, completing the roster.
+    const rows = memberRows(250);
+    const seen100 = { count: 0 };
+    const { countForOffset } = installOffsetFetchWithStatus((offset) => {
+      if (offset === 100) {
+        seen100.count += 1;
+        if (seen100.count === 1) return { body: { message: 'boom' }, status: 400 };
+      }
+      return { body: { data: rows.slice(offset, offset + 100), total_count: 250 } };
+    });
+
+    const res = await fetchAllOrganizationMembers();
+
+    expect(res.data.map((m) => m.id)).toEqual(rows.map((r) => r.id));
+    expect(countForOffset(0)).toBe(1);
+    expect(countForOffset(100)).toBe(2);
+    expect(countForOffset(200)).toBe(2);
+  });
+
+  it('throws only when the serial continuation of the gap page also fails', async () => {
+    // Partial rosters are never returned: if the gap page fails in the
+    // batch AND again as the continuation's first fetch, the walk throws
+    // that failure rather than presenting the fetched prefix as complete.
+    const rows = memberRows(250);
+    const { countForOffset } = installOffsetFetchWithStatus((offset) => {
+      if (offset === 100) return { body: { message: 'boom' }, status: 400 };
+      return { body: { data: rows.slice(offset, offset + 100), total_count: 250 } };
+    });
+
+    await expect(fetchAllOrganizationMembers()).rejects.toMatchObject({ kind: 'bad_request' });
+    // One batch attempt plus one continuation attempt — and page one,
+    // already read complete, is never re-fetched.
+    expect(countForOffset(0)).toBe(1);
+    expect(countForOffset(100)).toBe(2);
+  });
+
+  it('seeds every leading page, not just the first, in the no-total speculative walk', async () => {
+    // `/keys` (no limit/total): observed page size 2 over 7 rows. Offset
+    // 4's speculative read returns an over-long page (3 rows > observed),
+    // which is the anomaly gap. The fallback must seed pages at offsets
+    // 0 AND 2 and re-read only from offset 4 — seeding just page one
+    // would still re-fetch offset 2.
+    const rows = Array.from({ length: 7 }, (_, i) => ({ hash: `h${i}` }));
+    const seen4 = { count: 0 };
+    const { countForOffset } = installOffsetFetchWithStatus((offset) => {
+      if (offset === 4) {
+        seen4.count += 1;
+        if (seen4.count === 1) return { body: { data: rows.slice(4, 7) } };
+      }
+      return { body: { data: rows.slice(offset, offset + 2) } };
+    });
+
+    const keys = await fetchAllApiKeys();
+
+    expect(keys.map((k) => k.hash)).toEqual(rows.map((r) => r.hash));
+    expect(countForOffset(0)).toBe(1);
+    expect(countForOffset(2)).toBe(1);
+    expect(countForOffset(4)).toBe(2);
+    expect(countForOffset(6)).toBe(2);
   });
 });
 

@@ -234,7 +234,10 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
     body: 'OpenRouter only exposes total credits and total spend to Management API keys. A regular key can see its own usage and limits, but not the account balance behind it.',
   },
   'activity.rollup': {
-    title: 'Activity needs a Management key',
+    // Names the gated feature, not the screen: regular keys hold
+    // `generation.detail`, so the lookup above this gate works for them —
+    // "Activity needs a Management key" contradicted it.
+    title: '30-day history needs a Management key',
     body: 'Your last 30 days of requests by day, model and provider are only available to a Management key. A regular key cannot read them.',
   },
   'analytics.query': {

@@ -13,6 +13,7 @@
 import { CREDITS_URL, KEYS_URL, MANAGEMENT_KEYS_URL } from '../capabilities';
 import {
   ApiError,
+  MAX_RETRY_AFTER_MS,
   UNAUTHORIZED_REMEDY_BOTH_PAGES,
   errorFromResponse,
   retryAfterRemainingMs,
@@ -112,6 +113,22 @@ describe('401 from a presented key', () => {
     const refused = errorFromResponse(403, { error: { code: 403, message: 'Forbidden' } });
     expect(withUnauthorizedTierRemedy(refused, 'management')).toBe(refused);
   });
+
+  it('passes an unauthenticated 401 through unchanged — no key to re-tier', () => {
+    // A transport that provably sent no credential (client `attempt()` with
+    // no stored key) already carries its own remedy; stamping a tier remedy
+    // would pair 'No key is connected.' with contradictory 'create a new
+    // key at …/management-keys' advice.
+    const error = new ApiError({
+      kind: 'unauthorized',
+      message: 'No key is connected.',
+      remedy: 'Connect a key in Settings.',
+      remedyUrl: null,
+      authenticated: false,
+    });
+    expect(withUnauthorizedTierRemedy(error, 'management')).toBe(error);
+    expect(withUnauthorizedTierRemedy(error, null)).toBe(error);
+  });
 });
 
 describe('401/403 from a request that carried no credential', () => {
@@ -125,7 +142,8 @@ describe('401/403 from a request that carried no credential', () => {
     expect(error.kind).toBe('unauthorized');
     expect(error.message).toBe('OpenRouter did not accept this request.');
     expect(error.message).not.toMatch(/key/i);
-    expect(error.remedy).toBe('Try again shortly.');
+    // No remedy: retryable, so the "Try again" button already says it.
+    expect(error.remedy).toBeUndefined();
     expect(error.remedyUrl).toBeNull();
     expect(error.authenticated).toBe(false);
     // A WAF/edge refusal can clear; the manual retry affordances arm on
@@ -143,6 +161,7 @@ describe('401/403 from a request that carried no credential', () => {
     expect(error.kind).toBe('forbidden');
     expect(error.message).toBe('OpenRouter did not allow this request.');
     expect(error.message).not.toMatch(/key/i);
+    expect(error.remedy).toBeUndefined();
     expect(error.remedyUrl).toBeNull();
     expect(error.authenticated).toBe(false);
     expect(error.retryable).toBe(true);
@@ -189,7 +208,60 @@ describe('401/403 from a request that carried no credential', () => {
     const rebuilt = withRetryAfter(refused, 2_000, 0);
     expect(rebuilt.authenticated).toBe(false);
     expect(rebuilt.remedyUrl).toBeNull();
-    expect(rebuilt.remedy).toBe('Try again shortly.');
+    expect(rebuilt.remedy).toBeUndefined();
+  });
+
+  it('answers a key-less 402 with neutral copy — no account is blamed', () => {
+    const error = errorFromResponse(
+      402,
+      { error: { code: 402, message: 'Insufficient credits' } },
+      undefined,
+      { authenticated: false }
+    );
+    expect(error.kind).toBe('insufficient_credits');
+    expect(error.message).toBe('OpenRouter did not accept this request.');
+    expect(error.message).not.toMatch(/credits|account/i);
+    expect(error.remedy).toBeUndefined();
+    expect(error.remedyUrl).toBeNull();
+    expect(error.authenticated).toBe(false);
+    expect(error.retryable).toBe(true);
+  });
+
+  it('keeps account-blaming 402 copy when a key was presented', () => {
+    const error = errorFromResponse(402, { error: { code: 402, message: 'Insufficient credits' } });
+    expect(error.kind).toBe('insufficient_credits');
+    expect(error.message).toBe('Your OpenRouter account is out of credits.');
+    expect(error.remedy).toBe('Add credits at openrouter.ai/settings/credits.');
+    expect(error.remedyUrl).toBe(CREDITS_URL);
+    expect(error.retryable).toBe(false);
+  });
+
+  it('honours a caller remedy override on a key-less 402', () => {
+    const error = errorFromResponse(402, {}, undefined, {
+      authenticated: false,
+      remedy: 'Custom remedy.',
+      remedyUrl: null,
+    });
+    expect(error.remedy).toBe('Custom remedy.');
+    expect(error.remedyUrl).toBeNull();
+  });
+});
+
+describe('timeout/server carry no remedy duplicating the retry button', () => {
+  it('timeout has no kind-default remedy', () => {
+    const error = new ApiError({
+      kind: 'timeout',
+      message: 'OpenRouter took too long to respond.',
+    });
+    expect(error.remedy).toBeUndefined();
+    expect(error.retryable).toBe(true);
+  });
+
+  it('server has no kind-default remedy', () => {
+    const error = errorFromResponse(503, { error: { code: 503, message: 'down' } });
+    expect(error.kind).toBe('server');
+    expect(error.remedy).toBeUndefined();
+    expect(error.retryable).toBe(true);
   });
 });
 
@@ -207,7 +279,7 @@ describe('unknown errors', () => {
   it('honours remedy: null as explicit suppression of the kind default', () => {
     // The `remedyUrl: null` pattern applied to the text: without it a
     // `server` error could never render remedy-free — `??` resurrected
-    // "OpenRouter had a problem. Try again shortly.".
+    // its kind-default remedy.
     const error = new ApiError({
       kind: 'server',
       message: 'OpenRouter returned a server error.',
@@ -226,7 +298,7 @@ describe('unknown errors', () => {
     expect(rebuilt.remedy).toBeUndefined();
     // A wait past the honoured window still names the real wait.
     const waited = withRetryAfter(suppressed, 60_000, 0);
-    expect(waited.remedy).toBe('Wait 60 seconds before trying again.');
+    expect(waited.remedy).toBe('Wait 1m before trying again.');
   });
 });
 
@@ -303,7 +375,7 @@ describe('Retry-After carried on the error', () => {
       const error = errorFromResponse(429, { error: {} }, 60_000);
       expect(error.retryAfterMs).toBe(60_000);
       expect(error.retryAfterUntil).toBe(1_060_000);
-      expect(error.remedy).toBe('Wait 60 seconds before trying again.');
+      expect(error.remedy).toBe('Wait 1m before trying again.');
       expect(retryAfterRemainingMs(error, 1_030_000)).toBe(30_000);
       expect(retryAfterRemainingMs(error, 1_060_000)).toBe(0);
       expect(retryAfterRemainingMs(error, 1_999_999)).toBe(0);
@@ -344,6 +416,17 @@ describe('Retry-After carried on the error', () => {
     expect(rebuilt.retryAfterUntil).toBe(60_000);
   });
 
+  it('clamps a directly-constructed wait to the one-hour cap', () => {
+    // Bypassing `client.ts`'s `parseRetryAfter` (the connect probe, a future
+    // caller) must not stamp an unbounded deadline gating connect/verify.
+    expect(MAX_RETRY_AFTER_MS).toBe(3_600_000);
+    const now = 1_000_000;
+    const rebuilt = withRetryAfter(errorFromResponse(429, { error: {} }), 31_536_000_000, now);
+    expect(rebuilt.retryAfterMs).toBe(3_600_000);
+    expect(rebuilt.retryAfterUntil).toBe(now + 3_600_000);
+    expect(rebuilt.remedy).toBe('Wait 1h before trying again.');
+  });
+
   it('carries no wait when the caller read no header', () => {
     const error = errorFromResponse(429, { error: {} });
     expect(error.retryAfterMs).toBeUndefined();
@@ -351,11 +434,17 @@ describe('Retry-After carried on the error', () => {
     expect(retryAfterRemainingMs(error)).toBe(0);
   });
 
-  it('pluralises the named wait', () => {
+  it('pluralises the named wait and scales past a minute', () => {
     expect(retryAfterWaitRemedy(500)).toBe('Wait 1 second before trying again.');
     expect(retryAfterWaitRemedy(1_000)).toBe('Wait 1 second before trying again.');
     expect(retryAfterWaitRemedy(1_500)).toBe('Wait 2 seconds before trying again.');
-    expect(retryAfterWaitRemedy(60_000)).toBe('Wait 60 seconds before trying again.');
+    expect(retryAfterWaitRemedy(59_000)).toBe('Wait 59 seconds before trying again.');
+    // At/above a minute the compact dialect takes over (minutes rounded
+    // up, never floored) — no raw "3600 seconds" at any magnitude.
+    expect(retryAfterWaitRemedy(60_000)).toBe('Wait 1m before trying again.');
+    expect(retryAfterWaitRemedy(90_000)).toBe('Wait 2m before trying again.');
+    expect(retryAfterWaitRemedy(3_600_000)).toBe('Wait 1h before trying again.');
+    expect(retryAfterWaitRemedy(5_400_000)).toBe('Wait 1h 30m before trying again.');
   });
 });
 

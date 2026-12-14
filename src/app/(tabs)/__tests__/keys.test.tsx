@@ -22,13 +22,13 @@ import * as Clipboard from 'expo-clipboard';
 import * as ScreenCapture from 'expo-screen-capture';
 import React from 'react';
 import { onlineManager } from '@tanstack/react-query';
-import { AccessibilityInfo, Platform, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Platform, RefreshControl, StyleSheet } from 'react-native';
 
 import KeysScreen, {
   KEY_NAME_MAX_LENGTH,
+  capKeyNameForSubmit,
   chunkKeyForDisplay,
   revealedChunkSize,
-  trailingChipSlotWidthForFontScale,
 } from '../keys';
 import { ScreenChromeProvider } from '../../../components/ui';
 import { useTheme } from '../../../theme/ThemeProvider';
@@ -254,7 +254,7 @@ describe('the list', () => {
     expect(result.getByText(/Updated/)).toBeTruthy();
     // Label-in-name: the toggle's accessible name is the visible text and
     // the action rides in the hint (FreshnessNote).
-    expect(result.getByLabelText(/Updated/).props.accessibilityHint).toBe('Show absolute time');
+    expect(result.getByLabelText(/Updated/).props.accessibilityHint).toBe('Show the exact time');
   });
 
   it('says no spend yet at a genuine $0, and omits headroom it cannot sum honestly', async () => {
@@ -490,13 +490,28 @@ describe('list honesty at the edges', () => {
     });
     const result = await renderScreen(<KeysScreen />);
     await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    // Type a search that actually filters (Beta stays, Alpha goes) *before*
+    // the epoch bump, so the reset below is pinned against a non-empty
+    // search value — asserting '' on a never-typed field would pass even
+    // with the `setSearch('')` half of the epoch effect deleted.
+    await userEvent.type(result.getByTestId('keys-search'), 'beta');
+    await waitFor(() => expect(result.getByText('Beta key')).toBeTruthy());
+    expect(result.queryByText('Alpha key')).toBeNull();
+    expect(result.getByTestId('keys-search').props.value).toBe('beta');
     await fireEvent.press(result.getByLabelText(/Uncapped, 1 key/));
     expect(result.queryByText('Alpha key')).toBeNull();
+    // Beta is the uncapped key, so the pill keeps it while Alpha (capped,
+    // and already search-filtered out) stays hidden. Alpha reappearing
+    // after the bump therefore pins *both* halves of the reset: a leftover
+    // search would hide it by name, a leftover filter by cap.
+    expect(result.getByText('Beta key')).toBeTruthy();
     await act(async () => {
       useCredentialStore.setState({ epoch: 2 });
     });
     await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    expect(result.getByText('Beta key')).toBeTruthy();
     expect(result.getByTestId('keys-search').props.value).toBe('');
+    expect(result.getByLabelText(/All, 2 keys/).props.accessibilityState.selected).toBe(true);
   });
 });
 
@@ -805,6 +820,36 @@ describe('the reveal, honestly', () => {
     expect(result.queryByTestId('created-key-value')).toBeNull();
   });
 
+  it('reserves the revealed height in both states so Show/Hide does not jump the actions', async () => {
+    const LONG_KEY = `sk-or-v1-${'a1b2c3d4'.repeat(9)}`;
+    givenApi({
+      fetchApiKeys: [keyFixture({})],
+      createApiKey: { ...CREATED_KEY, key: LONG_KEY },
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+
+    const reservedHeight = (testID: string) =>
+      (
+        StyleSheet.flatten(result.getByTestId(testID).parent?.props.style as never) as Record<
+          string,
+          unknown
+        >
+      ).minHeight;
+    const maskedHeight = reservedHeight('created-key-masked');
+    expect(typeof maskedHeight).toBe('number');
+    expect(maskedHeight as number).toBeGreaterThan(0);
+
+    await fireEvent.press(result.getByLabelText('Show the key'));
+    // Identical reserve revealed: the meta line, Copy and "I've saved it"
+    // below stay put when the bullets swap for the chunked key.
+    expect(reservedHeight('created-key-value')).toBe(maskedHeight);
+  });
+
   it('cannot mint a duplicate during the deferred screen-capture window', async () => {
     let releaseCapture: () => void = () => {};
     screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
@@ -833,6 +878,12 @@ describe('the reveal, honestly', () => {
     releaseCapture();
     await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
     expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1);
+    // The engaged guard holds with no gap, so the caption may claim the
+    // protection in full — the weaker wording is reserved for the honest
+    // could-not-be-blocked branch below.
+    expect(
+      result.getByText('Screen capture is fully blocked while this key is on screen.')
+    ).toBeTruthy();
   });
 
   it('claims no capture entirely when the block refuses, and keeps the secret on screen', async () => {
@@ -847,7 +898,30 @@ describe('the reveal, honestly', () => {
     await waitFor(() =>
       expect(result.getByText(/Screen capture could not be blocked/)).toBeTruthy()
     );
-    expect(result.queryByText('Screen capture is blocked while this key is on screen.')).toBeNull();
+    expect(
+      result.queryByText('Screen capture is fully blocked while this key is on screen.')
+    ).toBeNull();
+    expect(result.getByTestId('created-key-masked')).toBeTruthy();
+  });
+
+  it('does not claim capture is blocked when the iOS app-switcher engage fails inside the guard', async () => {
+    // The shared guard swallows a failed enableAppSwitcherProtectionAsync
+    // and still resolves — `acquire` resolving is not full protection, so
+    // the caption must reconcile against the guard's gap report.
+    screenCapture.enableAppSwitcherProtectionAsync.mockRejectedValueOnce(new Error('unsupported'));
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+
+    await waitFor(() =>
+      expect(result.getByText(/Screen capture could not be blocked/)).toBeTruthy()
+    );
+    expect(
+      result.queryByText('Screen capture is fully blocked while this key is on screen.')
+    ).toBeNull();
     expect(result.getByTestId('created-key-masked')).toBeTruthy();
   });
 
@@ -1033,6 +1107,10 @@ describe('empty state carries the sole create CTA (item 3)', () => {
     await waitFor(() => expect(result.getByText('No API keys yet')).toBeTruthy());
     expect(result.queryByTestId('create-key-button')).toBeNull();
     expect(result.getAllByText('Create key')).toHaveLength(1);
+
+    // The sole CTA opens the create sheet.
+    await fireEvent.press(result.getByText('Create key'));
+    expect(await result.findByTestId('create-key-name')).toBeTruthy();
   });
 });
 
@@ -1248,7 +1326,12 @@ describe('hashless keys', () => {
     expect(result.getByText('Manage this key at openrouter.ai/settings/keys')).toBeTruthy();
     expect(result.getByLabelText(/Bulk key/)).toBeTruthy();
     const row = result.getByLabelText(/not manageable in this app/);
-    expect(row.props.accessibilityLabel).toMatch(/not manageable in this app$/);
+    // The spoken label must carry the destination the sighted subtitle
+    // shows — the accessible wrap overrides the subtitle text for AT.
+    expect(row.props.accessibilityLabel).toMatch(/not manageable in this app/);
+    expect(row.props.accessibilityLabel).toMatch(
+      /manage this key at openrouter\.ai\/settings\/keys$/
+    );
     expect(row.props.accessibilityRole).not.toBe('button');
     expect(result.queryByRole('button', { name: /Bulk key/ })).toBeNull();
   });
@@ -1591,7 +1674,9 @@ describe('web screen-capture honesty', () => {
     await waitFor(() =>
       expect(result.getByText(/On web, screenshots are not blocked/)).toBeTruthy()
     );
-    expect(result.queryByText('Screen capture is blocked while this key is on screen.')).toBeNull();
+    expect(
+      result.queryByText('Screen capture is fully blocked while this key is on screen.')
+    ).toBeNull();
   });
 });
 
@@ -1746,8 +1831,8 @@ describe('unnamed key rows', () => {
   });
 });
 
-describe('row trailing slot, disabled tone and static meters', () => {
-  it('reserves the same trailing slot on every row and de-emphasises disabled spend', async () => {
+describe('row trailing column, disabled tone and static meters', () => {
+  it('stacks the chip under the spend value with no fixed slot, and de-emphasises disabled spend', async () => {
     givenApi({
       fetchApiKeys: [
         keyFixture({ hash: 'hash-capped', name: 'Capped key', usage: 10, limit: 50 }),
@@ -1775,16 +1860,20 @@ describe('row trailing slot, disabled tone and static meters', () => {
     );
     await waitFor(() => expect(result.getByText('Capped key')).toBeTruthy());
 
-    const slots = result.getAllByTestId('key-row-trailing-slot');
-    expect(slots).toHaveLength(3);
-    // The harness window reports fontScale 2, so the reserved slot is the
-    // scaled width; the pure helper pins the 1x/1.3x widths below.
-    for (const slot of slots) {
-      const flat = StyleSheet.flatten(slot.props.style as never) as Record<string, unknown>;
-      expect(flat.width).toBe(trailingChipSlotWidthForFontScale(2));
+    const trailingColumns = result.getAllByTestId('key-row-trailing');
+    expect(trailingColumns).toHaveLength(3);
+    // No fixed chip slot: the column shrink-wraps its real content, so a
+    // capped row reserves only the spend value's width (the round-7 slot
+    // reserved 104dp — 208dp at 2x — on rows that never render a chip).
+    for (const column of trailingColumns) {
+      const flat = StyleSheet.flatten(column.props.style as never) as Record<string, unknown>;
+      expect(flat.width).toBeUndefined();
+      expect(flat.alignItems).toBe('flex-end');
     }
-    expect(trailingChipSlotWidthForFontScale(1)).toBe(104);
-    expect(trailingChipSlotWidthForFontScale(1.3)).toBe(Math.ceil(104 * 1.3));
+    // Chip precedence in the stack: uncapped and disabled rows carry
+    // their chip under the value; the capped row carries none.
+    expect(result.getByText('No spend cap')).toBeTruthy();
+    expect(result.getByText('Disabled')).toBeTruthy();
 
     // Disabled spend and title render in the secondary tone, live ones in
     // primary (host-observable via the flattened Text colours against the
@@ -1832,6 +1921,10 @@ describe('filter pills share one row', () => {
     const rowFlat = StyleSheet.flatten(row?.props.style as never) as Record<string, unknown>;
     expect(rowFlat.flexDirection).toBe('row');
     expect(rowFlat.flexWrap).toBeUndefined();
+
+    // The label wraps to two lines instead of ellipsising the count at
+    // large type (the visible label must keep matching the spoken one).
+    expect(result.getByText(/All · 2/).props.numberOfLines).toBe(2);
   });
 });
 
@@ -1868,6 +1961,14 @@ describe('uncapped warning row affordance', () => {
     expect(flat.paddingHorizontal).toBe(Spacing.lg);
     // Warning glyph plus the trailing chevron glyph, both rendered.
     expect(countHostType(warningRow, 'ViewManagerAdapter_SymbolModule')).toBe(2);
+
+    // Pressing the warning row applies the Uncapped filter.
+    await fireEvent.press(warningRow);
+    await waitFor(() => expect(result.getByText('Beta key')).toBeTruthy());
+    expect(result.queryByText('Alpha key')).toBeNull();
+    expect(result.getByLabelText(/Uncapped, 1 key/).props.accessibilityState).toMatchObject({
+      selected: true,
+    });
   });
 });
 
@@ -1896,5 +1997,262 @@ describe('settled screen does not re-render per credential probe', () => {
     });
     expect(commits).toBe(0);
     expect(result.getByText('Alpha key')).toBeTruthy();
+  });
+});
+
+describe('list expiry surface', () => {
+  it('chips expired keys (never over Disabled), drops the Uncapped chip on expired-uncapped, and speaks expiry', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({
+          hash: 'hash-exp-capped',
+          name: 'Expired capped',
+          expires_at: '2020-01-01T00:00:00Z',
+        }),
+        keyFixture({
+          hash: 'hash-exp-uncapped',
+          name: 'Expired uncapped',
+          limit: null,
+          limit_remaining: null,
+          expires_at: '2020-01-01T00:00:00Z',
+        }),
+        keyFixture({
+          hash: 'hash-exp-disabled',
+          name: 'Expired disabled',
+          disabled: true,
+          expires_at: '2020-01-01T00:00:00Z',
+        }),
+        keyFixture({
+          hash: 'hash-soon',
+          name: 'Soon key',
+          expires_at: new Date(Date.now() + 5 * 86_400_000).toISOString(),
+        }),
+        keyFixture({ hash: 'hash-live', name: 'Live key' }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Expired capped')).toBeTruthy());
+
+    // Capped-expired and uncapped-expired both wear "Expired"; the
+    // disabled+expired row keeps precedence (Disabled), and the
+    // expired-uncapped row loses its visual Uncapped chip to it.
+    expect(result.getAllByText('Expired')).toHaveLength(2);
+    expect(result.getByText('Disabled')).toBeTruthy();
+    expect(result.queryByText('No spend cap')).toBeNull();
+
+    // The spoken label always carries the expiry fact, soon included.
+    expect(result.getByLabelText(/Expired capped, expired,/)).toBeTruthy();
+    expect(result.getByLabelText(/Expired uncapped, expired,.*no spend cap/)).toBeTruthy();
+    expect(result.getByLabelText(/Soon key, expiring soon,/)).toBeTruthy();
+    expect(result.getByLabelText(/Live key,/)).toBeTruthy();
+    expect(result.getByLabelText(/Live key/).props.accessibilityLabel).not.toMatch(/expir/);
+  });
+});
+
+describe('capped percent printed once', () => {
+  it('drops the ListRow percent detail (meter caption + spoken label still carry it)', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+
+    expect(result.queryByText('20% of cap', { includeHiddenElements: true })).toBeNull();
+    expect(result.getAllByText('20%', { includeHiddenElements: true })).toHaveLength(1);
+    expect(result.getByLabelText(/20% of a \$50\.00 cap/)).toBeTruthy();
+  });
+});
+
+describe('create name code-point cap', () => {
+  const ASTRAL = '\u{1F600}';
+
+  it('caps by code points and drops unpaired surrogates', () => {
+    // 255 ASCII + one astral char = 256 code points in 257 UTF-16 units:
+    // a unit-based slice(0, 256) would split the pair into a lone surrogate.
+    expect(capKeyNameForSubmit('a'.repeat(255) + ASTRAL)).toBe('a'.repeat(255) + ASTRAL);
+    expect(capKeyNameForSubmit('a'.repeat(256) + ASTRAL)).toBe('a'.repeat(256));
+    expect(capKeyNameForSubmit(ASTRAL.repeat(300))).toBe(ASTRAL.repeat(256));
+    // Lone surrogates already in state (platform maxLength truncation)
+    // are dropped, not counted toward the cap.
+    expect(capKeyNameForSubmit('ab\uD83Dcd')).toBe('abcd');
+    expect(capKeyNameForSubmit('\uDE00x')).toBe('x');
+  });
+
+  it('submits an astral-boundary name whole, with no lone surrogate', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    const input = await result.findByTestId('create-key-name');
+    await userEvent.type(input, 'a'.repeat(255) + ASTRAL);
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalled());
+    const submitted = (mockedOpenrouter.createApiKey as jest.Mock).mock.calls[0]?.[0];
+    // The harness field truncates by UTF-16 units under maxLength, so the
+    // submitted name is either the whole astral char at code point 256 or
+    // the 255 ASCII chars with the split pair dropped by the submit cap —
+    // either way it starts with the 255 a's, stays within 256 code
+    // points, and never carries a lone surrogate to the server.
+    expect(submitted.name.startsWith('a'.repeat(255))).toBe(true);
+    expect([...submitted.name].length).toBeLessThanOrEqual(256);
+    expect(
+      [...submitted.name].every((ch) => {
+        const cp = ch.codePointAt(0) ?? 0;
+        return cp < 0xd800 || cp > 0xdfff;
+      })
+    ).toBe(true);
+  });
+});
+
+describe('clear-search focus restoration', () => {
+  const originalOS = Platform.OS;
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('in-field Clear empties the query and returns focus to the search input', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})] });
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      const search = result.getByTestId('keys-search');
+      await userEvent.type(search, 'zzz-no-match');
+      await waitFor(() => expect(result.getByText(/No keys match/)).toBeTruthy());
+
+      focusSpy.mockClear();
+      await fireEvent.press(result.getByLabelText('Clear search'));
+
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      expect(result.getByTestId('keys-search').props.value).toBe('');
+      // Focus landed back on the input (iOS accessibility focus), not nowhere.
+      expect(focusSpy).toHaveBeenCalled();
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
+
+  it('filtered-empty "Clear search and filters" restores the list', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await userEvent.type(result.getByTestId('keys-search'), 'zzz-no-match');
+    await waitFor(() => expect(result.getByText(/No keys match/)).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Clear search and filters'));
+
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    expect(result.getByTestId('keys-search').props.value).toBe('');
+    expect(result.queryByText(/No keys match/)).toBeNull();
+  });
+});
+
+describe('retained-empty while merely offline', () => {
+  it('says offline — never that a refresh failed, and no pull instruction', async () => {
+    givenApi({ fetchApiKeys: [] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('No API keys yet')).toBeTruthy());
+
+    onlineManager.setOnline(false);
+    try {
+      await waitFor(() =>
+        expect(
+          result.getByText(/You are offline\. The last successful read found no keys/)
+        ).toBeTruthy()
+      );
+      expect(result.queryByText(/refreshing failed/)).toBeNull();
+      expect(result.queryByText(/Pull to refresh/)).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+});
+
+describe('pull-to-refresh gate and title on the list control', () => {
+  // The FlatList's `refreshControl` element is now the `KeysRefreshControl`
+  // descendant: it carries `refreshing`/`onRefresh`/`title` through, while
+  // `enabled` and the spinner tints are decided inside it from Screen's
+  // deadline-retired refresh-disabled context. So title/onRefresh are read
+  // off the element the list was handed, and enabled/colors off the
+  // native control it renders.
+  function refreshControlProps(result: Awaited<ReturnType<typeof renderScreen>>) {
+    const list = result.getByTestId('keys-list');
+    return (list.props as { refreshControl?: { props: Record<string, unknown> } }).refreshControl
+      ?.props;
+  }
+
+  function nativeRefreshControlProps(result: Awaited<ReturnType<typeof renderScreen>>) {
+    // RNTL 14's `root` is a host-only tree (and UNSAFE_getByType is gone),
+    // so the composite RefreshControl's props are read off its fiber: find
+    // the native refresh host node, then walk its fiber `return` chain to
+    // the RefreshControl fiber the activity suite's precedent walks.
+    type FiberLike = {
+      type?: unknown;
+      return?: FiberLike | null;
+      memoizedProps?: Record<string, unknown> | null;
+    };
+    let hostFiber: FiberLike | undefined;
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object' || hostFiber) return;
+      const current = node as {
+        type?: unknown;
+        children?: unknown;
+        unstable_fiber?: FiberLike;
+      };
+      if (current.type === 'RCTRefreshControl' || current.type === 'AndroidSwipeRefreshLayout') {
+        hostFiber = current.unstable_fiber;
+        return;
+      }
+      if (Array.isArray(current.children)) current.children.forEach(walk);
+    };
+    walk(result.root);
+    let fiber = hostFiber;
+    while (fiber) {
+      if (fiber.type === RefreshControl) return fiber.memoizedProps ?? undefined;
+      fiber = fiber.return ?? undefined;
+    }
+    return undefined;
+  }
+
+  it('carries the last-updated title and stays enabled with no Retry-After running', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(
+      <>
+        <KeysScreen />
+        <ThemeProbe />
+      </>
+    );
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    expect(String(refreshControlProps(result)?.title)).toMatch(/Updated/);
+    const control = nativeRefreshControlProps(result);
+    expect(control?.enabled).toBe(true);
+    // The spinner never takes the brand accent: both tints are the
+    // tertiary step, matching Screen's own control.
+    const theme = capturedColors;
+    if (!theme) throw new Error('theme probe did not capture the theme colors');
+    expect(control?.tintColor).toBe(theme.textTertiary);
+    expect(control?.colors).toEqual([theme.textTertiary]);
+    expect(control?.colors).not.toContain(theme.accent);
+  });
+
+  it('disables the pull while a failed refetch’s Retry-After is still running', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockRejectedValueOnce(
+      new ApiError({
+        kind: 'server',
+        message: 'Slow down.',
+        retryAfterUntil: Date.now() + 60_000,
+      })
+    );
+    const onRefresh = refreshControlProps(result)?.onRefresh as (() => void) | undefined;
+    await act(async () => {
+      onRefresh?.();
+    });
+
+    await waitFor(() => expect(nativeRefreshControlProps(result)?.enabled).toBe(false));
   });
 });

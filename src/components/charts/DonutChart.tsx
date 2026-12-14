@@ -100,6 +100,14 @@ export function donutCentreSizeScale(size: number): number {
   return Math.min(MAX_CENTRE_FONT_SCALE, Math.max(1, size / BASE_DONUT_SIZE));
 }
 
+/**
+ * One legend slice as handed to `isItemPressable`: the (already filtered and
+ * folded) ranked item the row stands for. The internal slice shape extends
+ * this with its ring angles/colour, so a predicate written against
+ * `DonutItem` is always called with at least the key/label/value it needs.
+ */
+export type DonutItem = RankedItem;
+
 export interface DonutChartProps {
   items: readonly RankedItem[];
   size?: number;
@@ -124,9 +132,22 @@ export interface DonutChartProps {
    * — route: the folded row and slash-less keys such as `unknown` stay
    * inert, mirroring Usage's `openModelByKey` guard. Receives the slice's
    * `key`, so a model row can route to its detail the same way the ranked
-   * bars below it do.
+   * bars below it do. Without a handler no row is pressable at all: every
+   * legend row is one grouped accessible stop, never a dead button.
    */
   onPressItem?: (key: string) => void;
+  /**
+   * Whether a legend row is pressable, asked of the slice itself. When
+   * provided it replaces the default model-id heuristic
+   * (`key.includes('/')`) — a caller whose routing guard is stricter than
+   * "contains a slash" (Usage passes `isSafeIdentifier`, so an id whose
+   * characters would make the router throw never renders as a button its
+   * own press handler would refuse) gets its rule honoured by the row's
+   * pressable state, chevron and button role alike. The folded/unknown
+   * neutral rows stay inert regardless of the predicate. Keep the callback
+   * identity stable (`useCallback`): it keys the legend rows' memo.
+   */
+  isItemPressable?: (item: DonutItem) => boolean;
   accessibilityHint?: string;
 }
 
@@ -149,6 +170,7 @@ const DonutChartInner = memo(function DonutChartInner({
   maxSlices = 6,
   legend = false,
   onPressItem,
+  isItemPressable,
   accessibilityHint,
   focusedAtMount,
 }: DonutChartInnerProps) {
@@ -181,9 +203,38 @@ const DonutChartInner = memo(function DonutChartInner({
   // The centre total is the sum of the *filtered positives* — the same items
   // the ring is drawn from. A caller-supplied `centerValue` should be that
   // sum too; the default computed here always is (charts#11).
-  const total = slices.reduce((sum, s) => sum + s.value, 0);
+  //
+  // Summed scaled-then-clamped, like `prepareSlices`: every slice value is
+  // finite, but their raw sum need not be (two 1e308 slices sum to
+  // Infinity), and the centre/spoken formatters must never be handed
+  // Infinity — `formatValue(total)` would render its dash and
+  // `formatExact(total)` likewise, for a ring that plainly has spend.
+  // Scaling by the largest slice keeps the scaled sum <= the slice count;
+  // scaling back and clamping at `Number.MAX_VALUE` keeps the result
+  // finite while preserving proportions. When a caller supplies
+  // `centerValue` this total still backs the spoken label and the
+  // empty-ring gate, so it is computed the same way either way.
+  const totalMax = slices.reduce((m, s) => Math.max(m, s.value), 0);
+  const total =
+    totalMax > 0
+      ? Math.min(
+          slices.reduce((sum, s) => sum + s.value / totalMax, 0) * totalMax,
+          Number.MAX_VALUE
+        )
+      : 0;
   const hasNegatives = useMemo(
     () => items.some((item) => Number.isFinite(item.value) && item.value < 0),
+    [items]
+  );
+  // The excluded negatives' own sum, for the all-negative empty state: the
+  // ring has nothing positive to draw, but the credits are real and must not
+  // be reported as "No spend" beside ranked -$X rows below.
+  const negativeTotal = useMemo(
+    () =>
+      items.reduce(
+        (sum, item) => (Number.isFinite(item.value) && item.value < 0 ? sum + item.value : sum),
+        0
+      ),
     [items]
   );
 
@@ -252,12 +303,18 @@ const DonutChartInner = memo(function DonutChartInner({
   const centreScale = cappedCentreFontScale(windowFontScale) * donutCentreSizeScale(size);
   const lastPressRef = useRef(0);
   const handleLegendPress = useCallback(
-    (key: string) => {
+    (item: DonutItem) => {
+      const key = item.key;
       // Mirror Usage's `openModelByKey` guard: folded sentinels and
       // slash-less keys (`unknown` is not a model id) never route.
       // Validated *before* the latch, so a no-op press never arms it
-      // against a real model press landing within the same 600ms.
-      if (isFoldedKey(key) || !key.includes('/')) return;
+      // against a real model press landing within the same 600ms. A
+      // caller-supplied `isItemPressable` replaces the slash heuristic
+      // here too — the handler must refuse exactly the rows it rendered
+      // inert, never a different set.
+      if (isNeutralKey(key)) return;
+      const allowed = isItemPressable ? isItemPressable(item) : key.includes('/');
+      if (!allowed) return;
       const now = Date.now();
       if (now - lastPressRef.current < 600) return;
       lastPressRef.current = now;
@@ -267,17 +324,41 @@ const DonutChartInner = memo(function DonutChartInner({
       void haptics.selection();
       onPressItem?.(key);
     },
-    [onPressItem]
+    [onPressItem, isItemPressable]
   );
   const centreFontSize = theme.type.title2.fontSize * centreScale;
   const centreLineHeight = theme.type.title2.lineHeight * centreScale;
 
+  // One formatted share/exact pair per slice, shared by the spoken summary
+  // and the legend rows below: formatting per slice in each of the two
+  // memos duplicated the `formatPercent`/`formatExact` work (and risked the
+  // two surfaces disagreeing), so it is derived once here and consumed by
+  // index from both.
+  const formattedSlices = useMemo(
+    () =>
+      slices.map((slice) => ({
+        shareText: slice.hasShare === false ? undefined : formatPercent(slice.share),
+        exact: formatExact(slice.value),
+      })),
+    [slices]
+  );
+
   const a11y = useMemo(() => {
-    if (slices.length === 0) return 'No spending to break down';
+    if (slices.length === 0) {
+      // Spoken form of the empty branch below, which labels its container
+      // with this string: an all-negative window has real (negative) spend
+      // to name — formatted with the caller's `formatValue`, never the
+      // money-hardcoded `formatExact` — while a merely empty/all-zero one
+      // is plain "No spend".
+      return hasNegatives
+        ? `No positive spend to split. Negative total ${formatValue(negativeTotal)} (negative values excluded)`
+        : 'No spend';
+    }
     const parts = slices
-      .map((s) => {
-        const share = s.hasShare === false ? '' : ` ${formatPercent(s.share)}`;
-        return `${s.label}${share} ${formatExact(s.value)}`;
+      .map((s, index) => {
+        const formatted = formattedSlices[index];
+        const share = formatted?.shareText ? ` ${formatted.shareText}` : '';
+        return `${s.label}${share} ${formatted?.exact ?? formatExact(s.value)}`;
       })
       .join(', ');
     const exclusion = hasNegatives ? ' (negative values excluded)' : '';
@@ -306,7 +387,7 @@ const DonutChartInner = memo(function DonutChartInner({
         ? `Spend by ${categoryCount} ${categoryCount === 1 ? 'category' : 'categories'} plus ${foldedText}`
         : `Spend by ${foldedText}`;
     return `${headline}: ${parts}. ${totalText}`;
-  }, [slices, total, hasNegatives, centerLabel]);
+  }, [slices, formattedSlices, total, hasNegatives, centerLabel, formatValue, negativeTotal]);
 
   // A single non-zero slice is a full ring: drawing a 2π arc degenerates.
   const single = slices.length === 1;
@@ -346,23 +427,49 @@ const DonutChartInner = memo(function DonutChartInner({
     [single, slices, cx, cy, outer, inner, ringThickness, colors, theme.colors.accent]
   );
 
+  // Legend rows anchor to the label's *first* line, mirroring RankedBars'
+  // header (`flex-start` + a fixed-height chevron slot centred on line
+  // one): when a label wraps to two lines the dot and chevron stay beside
+  // line one instead of floating midway down the row, so the same
+  // affordances do not jump ~11pt between the donut legend and the ranked
+  // bars stacked under it. The slot height is the first caption line at
+  // the legend's capped (1.3x, matching `maxFontSizeMultiplier` below)
+  // scale — not RankedBars' hard-coded 18pt, which would mis-centre at
+  // larger Dynamic Type.
+  const legendFirstLineHeight = Math.round(
+    theme.type.caption.lineHeight * Math.min(1.3, windowFontScale)
+  );
+
   // Legend rows memoised on the same terms: a tab-focus flip rebuilds
   // neither the arcs above nor these rows. Computed unconditionally (even
   // when `legend` is off) so hook order stays stable; mounted only when
   // the legend is asked for.
   const legendRows = useMemo(
     () =>
-      slices.map((slice) => {
+      slices.map((slice, index) => {
         const isRest = isNeutralKey(slice.key);
-        // Only model-id keys route (mirroring Usage's `openModelByKey`):
-        // folded sentinels and slash-less keys such as `unknown` stay inert
-        // rows — visible and announced, but neither pressable nor chevroned.
-        const isPressable = !isRest && slice.key.includes('/');
-        const shareText = slice.hasShare === false ? undefined : formatPercent(slice.share);
-        const exact = formatExact(slice.value);
+        // Only routable keys become buttons (mirroring Usage's
+        // `openModelByKey`): folded sentinels and slash-less keys such as
+        // `unknown` stay inert rows — visible and announced, but neither
+        // pressable nor chevroned. A caller-supplied `isItemPressable`
+        // replaces the slash heuristic (`key.includes('/')`) with its own
+        // stricter rule; the neutral rows stay inert either way, so a
+        // predicate that would admit `__rest__`/`unknown` cannot mint a
+        // button routing a meaningless key. A handler must also exist:
+        // without `onPressItem` no row is a button at all — a handler-less
+        // "Opens details" Pressable that fired a haptic and then
+        // `onPressItem?.()` no-op was a fake button (RankedBars gates on
+        // the handler the same way).
+        const isPressable =
+          onPressItem != null &&
+          !isRest &&
+          (isItemPressable ? isItemPressable(slice) : slice.key.includes('/'));
+        const formatted = formattedSlices[index];
+        const shareText = formatted?.shareText;
+        const exact = formatted?.exact ?? formatExact(slice.value);
         const row = (
           <>
-            <View style={styles.legendDotSlot}>
+            <View style={[styles.legendDotSlot, { height: legendFirstLineHeight }]}>
               <View
                 style={[
                   styles.legendDot,
@@ -405,27 +512,25 @@ const DonutChartInner = memo(function DonutChartInner({
               {exact}
             </Text>
             {onPressItem ? (
-              <View style={styles.legendChevronSlot}>
+              <View style={[styles.legendChevronSlot, { height: legendFirstLineHeight }]}>
                 {isPressable ? <RowChevron size={16} tone="tertiary" /> : null}
               </View>
             ) : null}
           </>
         );
         if (!isPressable) {
-          if (onPressItem) {
-            return (
-              <View
-                key={slice.key}
-                accessible
-                accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
-                style={[styles.legendRow, styles.legendRowPressable]}
-              >
-                {row}
-              </View>
-            );
-          }
+          // One grouped stop with the same composed label a pressable row
+          // uses — never fragmented loose texts, and never a hinted
+          // pseudo-button: this row activates nothing, whether the reason
+          // is a folded/slash-less key or that no handler was passed at all
+          // (RankedBars' inert branch does the same).
           return (
-            <View key={slice.key} style={styles.legendRow}>
+            <View
+              key={slice.key}
+              accessible
+              accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
+              style={[styles.legendRow, styles.legendRowPressable]}
+            >
               {row}
             </View>
           );
@@ -433,7 +538,7 @@ const DonutChartInner = memo(function DonutChartInner({
         return (
           <Pressable
             key={slice.key}
-            onPress={() => handleLegendPress(slice.key)}
+            onPress={() => handleLegendPress(slice)}
             accessibilityRole="button"
             accessibilityHint={accessibilityHint ?? 'Opens details'}
             accessibilityLabel={`${slice.label}${shareText ? `, ${shareText}` : ''}, ${exact}`}
@@ -467,19 +572,40 @@ const DonutChartInner = memo(function DonutChartInner({
           </Pressable>
         );
       }),
-    [slices, theme, onPressItem, accessibilityHint, handleLegendPress]
+    [
+      slices,
+      formattedSlices,
+      theme,
+      onPressItem,
+      isItemPressable,
+      accessibilityHint,
+      handleLegendPress,
+      legendFirstLineHeight,
+    ]
   );
 
   // `slices` is already filtered to positive values, so a non-empty list with
   // a zero total would mean a rounding artefact rather than spend. Refusing to
   // draw keeps a fully-occluded ring off the screen instead of showing a
-  // coloured band for nothing.
+  // coloured band for nothing. An all-negative window is not "No spend",
+  // though: the credits are real, so it names them (via the caller's
+  // `formatValue`) instead of hiding them beside ranked -$X rows.
   if (slices.length === 0 || total <= 0) {
     return (
-      <View style={[styles.center, { width: size, height: size }]}>
+      <View
+        style={[styles.center, { width: size, height: size }]}
+        accessible
+        accessibilityRole="image"
+        accessibilityLabel={a11y}
+      >
         <Text variant="caption" tone="tertiary" center>
-          No spend
+          {hasNegatives ? 'No positive spend to split' : 'No spend'}
         </Text>
+        {hasNegatives ? (
+          <Text variant="captionStrong" tone="primary" center tabular>
+            {formatValue(negativeTotal)}
+          </Text>
+        ) : null}
       </View>
     );
   }
@@ -673,7 +799,7 @@ export function effectiveDonutMaxSlices(maxSlices: number, paletteLength: number
   return paletteLength > 0 ? Math.min(cap, paletteLength) : cap;
 }
 
-function prepareSlices(
+export function prepareSlices(
   items: readonly RankedItem[],
   maxSlices: number,
   otherColor: string,
@@ -682,10 +808,22 @@ function prepareSlices(
   const withValue = items.filter((i) => Number.isFinite(i.value) && i.value > 0);
   if (withValue.length === 0) return [];
 
+  // Scale every value by the maximum before any summing. Proportions are
+  // scale-invariant, but raw sums are not overflow-invariant: two finite
+  // 1e308 slices sum to Infinity, and `value / total` then zeroed every
+  // share and sweep — a blank ring for real spend (and a saturating total
+  // alone would corrupt the proportions it was meant to save). In scaled
+  // units each value is <= 1 and the total <= the slice count, so the
+  // tail fold and the folded-merger accumulation below cannot overflow
+  // either; the display value is restored — clamped — only on the
+  // returned slices.
+  const maxValue = withValue.reduce((m, i) => Math.max(m, i.value), 0);
+  const scaledTotal = withValue.reduce((s, i) => s + i.value / maxValue, 0);
+  const scaledItems = withValue.map((i) => ({ ...i, value: i.value / maxValue }));
+
   const cap = effectiveDonutMaxSlices(maxSlices, palette.length);
-  const head = withValue.slice(0, cap);
-  const tail = withValue.slice(cap);
-  const total = withValue.reduce((s, i) => s + i.value, 0);
+  const head = scaledItems.slice(0, cap);
+  const tail = scaledItems.slice(cap);
 
   const rawFinal: RankedItem[] =
     tail.length > 0
@@ -756,10 +894,13 @@ function prepareSlices(
       merged.push(item);
     }
   }
+  // `item.value` here is still in scaled units (the fold above accumulated
+  // scaled copies), so the share is against the scaled total — the same
+  // proportion the raw total would have given, without the overflow.
   const finalItems: RankedItem[] = merged.map((item) => ({
     ...item,
-    share: total > 0 ? item.value / total : 0,
-    hasShare: total > 0,
+    share: scaledTotal > 0 ? item.value / scaledTotal : 0,
+    hasShare: scaledTotal > 0,
   }));
 
   // Stable entity colours: sort the displayed (non-folded) keys alphabetically
@@ -775,8 +916,16 @@ function prepareSlices(
 
   let angle = 0;
   return finalItems.map((item) => {
-    const sweep = total > 0 ? (item.value / total) * Math.PI * 2 : 0;
-    const slice: Slice = { ...item, startAngle: angle, endAngle: angle + sweep };
+    const sweep = scaledTotal > 0 ? (item.value / scaledTotal) * Math.PI * 2 : 0;
+    // Restore the display value from scaled units, clamped so a folded
+    // tail of huge slices (scaled back past `Number.MAX_VALUE`) still
+    // hands every formatter a finite number.
+    const slice: Slice = {
+      ...item,
+      value: Math.min(item.value * maxValue, Number.MAX_VALUE),
+      startAngle: angle,
+      endAngle: angle + sweep,
+    };
     if (isNeutralKey(item.key)) {
       slice.color = otherColor;
     } else {
@@ -813,10 +962,20 @@ const styles = StyleSheet.create({
   // 20pt leading slot + 8pt margin) and the value column ends 20pt from the
   // trailing edge (the chevron slot's -8 start margin cancels the row gap
   // before it, leaving the slot's 20pt — the bars' 4pt margin + 16pt icon).
-  legendChevronSlot: { width: 20, marginStart: -8, alignItems: 'flex-end', flexShrink: 0 },
-  legendRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 24 },
+  // Anchored to the label's first line like RankedBars' header: the row
+  // aligns flex-start and each slot is one first-line tall (height set
+  // inline from the capped font scale) with its glyph centred inside it,
+  // so a two-line label does not drag the dot/chevron to mid-row.
+  legendChevronSlot: {
+    width: 20,
+    marginStart: -8,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  legendRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 8, minHeight: 24 },
   legendRowPressable: { minHeight: 44 },
-  legendDotSlot: { width: 20, alignItems: 'center', flexShrink: 0 },
+  legendDotSlot: { width: 20, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   legendDot: { width: 10, height: 10, borderRadius: 5, flexShrink: 0 },
   legendLabel: { flex: 1 },
   legendValue: { flexShrink: 0, textAlign: 'right' },

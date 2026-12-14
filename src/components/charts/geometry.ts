@@ -51,9 +51,16 @@ export function domainMaxFor(max: number, targetCount = 4): number {
   if (!Number.isFinite(max) || max <= 0) return 1;
   const step = niceStep(max, targetCount);
   if (!Number.isFinite(step) || step <= 0) return max;
+  const extended = Math.ceil(max / step) * step;
+  // Near MAX_VALUE the extension itself overflows to Infinity
+  // (`ceil(1.7e308 / 5e307) * 5e307` = 2e308), which would collapse the
+  // whole series onto the baseline. The raw finite max is the honest
+  // ceiling there: the peak touches the top gridline instead of the axis
+  // vanishing.
+  if (!Number.isFinite(extended)) return max;
   // Re-round to kill floating point dust (0.004 must stay 0.004, not
   // 0.004000000000000001).
-  return Number((Math.ceil(max / step) * step).toPrecision(12));
+  return Number(extended.toPrecision(12));
 }
 
 export function niceTicks(min: number, max: number, targetCount = 4): number[] {
@@ -67,6 +74,10 @@ export function niceTicks(min: number, max: number, targetCount = 4): number[] {
   let v = first;
   let guard = 0;
   while (v <= max + step * 1e-9 && guard++ < 10000) {
+    // Near MAX_VALUE the accumulated tick — or the tolerance-extended
+    // bound itself (`max + step * 1e-9` overflows to Infinity) — goes
+    // non-finite: break rather than emit an `Infinity` tick label.
+    if (!Number.isFinite(v)) break;
     // Re-round to kill floating point dust like 0.30000000000000004. But when
     // the accumulated value lands within tolerance of an endpoint, emit the
     // endpoint itself: on an all-negative axis the zero endpoint is reached
@@ -81,6 +92,7 @@ export function niceTicks(min: number, max: number, targetCount = 4): number[] {
       tick = max === 0 ? 0 : max;
     }
     if (tick === 0) tick = 0;
+    if (!Number.isFinite(tick)) break;
     ticks.push(tick);
     const next = v + step;
     if (next === v) break;
@@ -112,7 +124,11 @@ export function countDomainMaxFor(max: number, targetCount = 4): number {
   if (!Number.isFinite(max) || max <= 0) return 1;
   const step = Math.max(1, niceStep(max, countTargetCount(max, targetCount)));
   if (!Number.isFinite(step) || step <= 0) return Math.ceil(max);
-  return Number((Math.ceil(max / step) * step).toPrecision(12));
+  const extended = Math.ceil(max / step) * step;
+  // Same MAX_VALUE overflow as `domainMaxFor`: the nice extension runs
+  // past the largest finite double. Fall back to the raw ceiling.
+  if (!Number.isFinite(extended)) return Math.ceil(max);
+  return Number(extended.toPrecision(12));
 }
 
 /** Integral ticks for a count axis: `0` up to `countDomainMaxFor(max)`. */
@@ -120,8 +136,15 @@ export function countTicksFor(max: number, targetCount = 4): number[] {
   if (!Number.isFinite(max) || max <= 0) return [0, 1];
   const step = Math.max(1, niceStep(max, countTargetCount(max, targetCount)));
   if (!Number.isFinite(step) || step <= 0) return [0, Math.ceil(max)];
-  const domain = Number((Math.ceil(max / step) * step).toPrecision(12));
+  const extended = Math.ceil(max / step) * step;
+  const domain = Number.isFinite(extended) ? Number(extended.toPrecision(12)) : NaN;
   const intervals = Math.round(domain / step);
+  // A non-finite domain/intervals here looped `i <= Infinity` until the
+  // array threw RangeError (V8) or hung (Hermes) mid-render. The honest
+  // count axis at that magnitude is just its two endpoints.
+  if (!Number.isFinite(domain) || !Number.isFinite(intervals)) {
+    return [0, Math.ceil(max)];
+  }
   const ticks: number[] = [];
   for (let i = 0; i <= intervals; i++) ticks.push(Number((i * step).toPrecision(12)));
   return ticks;

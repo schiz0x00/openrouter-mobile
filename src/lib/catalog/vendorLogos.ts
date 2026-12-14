@@ -316,13 +316,20 @@ function isPublicHttpsUrl(parsed: URL): boolean {
   if (parsed.protocol !== 'https:') return false;
   if (parsed.username || parsed.password) return false;
   if (parsed.port !== '' && parsed.port !== '443') return false;
-  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  // Strip *all* trailing dots, not one: `localhost..` must still read as
+  // `localhost` to the checks below (a single legal FQDN dot passes too).
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
   if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
   if (host.includes(':') || host.startsWith('[')) return false;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
   if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/.test(host)) return false;
   const labels = host.split('.');
   if (labels.length < 2) return false;
+  // An empty label (`.metadata.google`, `metadata..google`,
+  // `.instance-data.example.com`) names the same host to a resolver that
+  // treats stray dots as root-relative markers, while defeating every
+  // exact/suffix/label check above — reject the respelling outright.
+  if (labels.some((label) => label === '')) return false;
   if (labels[0] === 'metadata' && labels[1] === 'google') return false;
   if ((labels[0] ?? '').startsWith('instance-data')) return false;
   return true;
@@ -573,6 +580,3 @@ export function clearVendorLogoCaches(): void {
   cachedIconMap = null;
   candidateCache = new WeakMap<object, Map<string, string[]>>();
 }
-
-/** Alias named for the set it empties; the wipe calls whichever reads clearer. */
-export const clearLoadedLogoUris = clearVendorLogoCaches;

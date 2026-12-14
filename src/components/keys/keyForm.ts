@@ -122,6 +122,49 @@ function capLabelCodePoints(value: string, max: number): string {
 }
 
 /**
+ * Key-name length cap, matching the read-side display cap
+ * (`sanitizeDisplayString`, 256 code points in `lib/api/schemas`): an
+ * unbounded paste (the classic wrong-field paste from a password manager)
+ * must never land a multi-megabyte string in controlled state or in the
+ * create/edit payload. Enforced at the field (`maxLength`) and again by
+ * slice at submit, so the cap holds even if a platform ignores the prop.
+ */
+export const KEY_NAME_MAX_LENGTH = 256;
+
+/**
+ * Caps a key name at `max` CODE POINTS for submission, dropping unpaired
+ * surrogates. `String.slice(0, 256)` counts UTF-16 code units: an astral
+ * character (emoji, some CJK) straddling the boundary splits into a lone
+ * high surrogate, which JSON escapes and the server stores as U+FFFD — the
+ * created name silently differs from what the field showed. Native
+ * `maxLength` truncation can produce the same lone surrogate in state on
+ * some platforms, so the submit-side cap must also drop unpaired
+ * surrogates already present, not merely avoid splitting a pair (`for…of`
+ * yields a lone surrogate as its own "code point" in D800–DFFF, which a
+ * valid pair never produces — pairs surface as a single >U+FFFF point, so
+ * `codePointAt` in D800–DFFF occurs only when unpaired).
+ *
+ * This is deliberately NOT `capLabelCodePoints` above: that display
+ * fallback preserves a lone surrogate already in a stored label (its
+ * fast path returns short strings untouched), which is harmless when
+ * merely rendering but wrong on submit, where the string is sent to the
+ * server. The one home for the submit cap — both the Keys tab create
+ * sheet and the key detail rename go through it.
+ */
+export function capKeyNameForSubmit(value: string, max = KEY_NAME_MAX_LENGTH): string {
+  let out = '';
+  let count = 0;
+  for (const ch of value) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined && cp >= 0xd800 && cp <= 0xdfff) continue;
+    if (count >= max) break;
+    out += ch;
+    count += 1;
+  }
+  return out;
+}
+
+/**
  * The label fallback, sanitised for display. Schema-parsed labels already
  * went through this strip at the boundary, but a legacy stored profile can
  * reach the form unsanitised, so the strip/cap runs here too — before the

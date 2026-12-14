@@ -30,6 +30,21 @@ import {
   useAppVisibilityStore,
 } from '../appVisibility';
 
+// The save-failure announcement is gated on tab focus + app-active (the
+// `FreshnessNote` precedent). The router stub reports every screen focused
+// and there is no app-state driver in this suite, so the two signals are
+// mocked behind mutable flags the gating tests flip.
+let mockTabFocused = true;
+let mockAppActive = true;
+jest.mock('../../hooks/useTabWarm', () => {
+  const actual = jest.requireActual('../../hooks/useTabWarm') as Record<string, unknown>;
+  return {
+    ...actual,
+    useIsAppActive: () => mockAppActive,
+    useTabFocused: () => mockTabFocused,
+  };
+});
+
 const storageMock = AsyncStorage as unknown as {
   __store: Map<string, string>;
   getItem: jest.Mock;
@@ -38,6 +53,8 @@ const storageMock = AsyncStorage as unknown as {
 };
 
 beforeEach(() => {
+  mockTabFocused = true;
+  mockAppActive = true;
   jest.clearAllMocks();
   storageMock.__store.clear();
   storageMock.getItem.mockImplementation(async (k: string) => storageMock.__store.get(k) ?? null);
@@ -51,6 +68,8 @@ beforeEach(() => {
     hidden: false,
     hydrated: false,
     saveFailed: false,
+    saveFailedOrigin: null,
+    hasToggled: false,
     readFailed: false,
   });
   setAppVisibility(false);
@@ -327,7 +346,12 @@ describe('useAppVisibilitySection failure truth and announcement', () => {
   it('does not announce a save failure already present at mount', async () => {
     const spy = spyAnnounce();
     try {
-      useAppVisibilityStore.setState({ hidden: true, hydrated: true, saveFailed: true });
+      useAppVisibilityStore.setState({
+        hidden: true,
+        hydrated: true,
+        saveFailed: true,
+        saveFailedOrigin: 'user',
+      });
       const { result } = await renderHook(() => useAppVisibilitySection());
       expect(result.current.saveFailed).toBe(true);
       expect(saveFailedAnnouncements(spy)).toBe(0);
@@ -347,6 +371,151 @@ describe('useAppVisibilitySection failure truth and announcement', () => {
         await flushSave();
       });
       expect(result.current.saveFailed).toBe(false);
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('arms hasToggled synchronously on a user toggle, never on a reset', async () => {
+    const { result } = await renderHook(() => useAppVisibilitySection());
+    expect(result.current.hasToggled).toBe(false);
+
+    // A programmatic reset applies the value but is not a Settings toggle:
+    // it must not arm the caption-slot reservation (or the announcement).
+    await act(async () => {
+      result.current.setHidden(true, { origin: 'reset' });
+    });
+    expect(result.current.hasToggled).toBe(false);
+    await act(async () => {
+      await flushSave();
+    });
+    expect(result.current).toMatchObject({ saveFailed: false, hasToggled: false });
+
+    // The user's own toggle (the one-argument call the switch makes) arms
+    // it in the same synchronous step, before any save settles.
+    await act(async () => {
+      result.current.setHidden(false);
+    });
+    expect(result.current.hasToggled).toBe(true);
+  });
+
+  it('keeps a reset-origin save failure truthful but never announces it', async () => {
+    const spy = spyAnnounce();
+    try {
+      storageMock.setItem.mockRejectedValueOnce(new Error('disk full'));
+      const { result } = await renderHook(() => useAppVisibilitySection());
+
+      await act(async () => {
+        result.current.setHidden(true, { origin: 'reset' });
+      });
+      await act(async () => {
+        await flushSave();
+      });
+
+      // The caption still renders in Settings (saveFailed + origin are
+      // truthful), but "Could not save this choice" is not spoken for a
+      // choice nobody made — it would race the rejection/disconnect
+      // announcement that owns the moment.
+      expect(result.current).toMatchObject({
+        saveFailed: true,
+        saveFailedOrigin: 'reset',
+        hasToggled: false,
+      });
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('defers a user-origin announcement made while blurred until focus returns', async () => {
+    const spy = spyAnnounce();
+    try {
+      mockTabFocused = false;
+      storageMock.setItem.mockRejectedValueOnce(new Error('disk full'));
+      const { result, rerender } = await renderHook(() => useAppVisibilitySection());
+
+      await act(async () => {
+        result.current.setHidden(true);
+      });
+      await act(async () => {
+        await flushSave();
+      });
+      // Settled while blurred: not spoken over the focused tab, and the
+      // edge is not consumed — the ref was not advanced.
+      expect(result.current.saveFailed).toBe(true);
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+
+      mockTabFocused = true;
+      await act(async () => {
+        rerender({});
+      });
+      expect(saveFailedAnnouncements(spy)).toBe(1);
+
+      // Exactly once: a further focused render does not repeat it.
+      await act(async () => {
+        rerender({});
+      });
+      expect(saveFailedAnnouncements(spy)).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('defers while the app is inactive and announces on return to foreground', async () => {
+    const spy = spyAnnounce();
+    try {
+      mockAppActive = false;
+      storageMock.setItem.mockRejectedValueOnce(new Error('disk full'));
+      const { result, rerender } = await renderHook(() => useAppVisibilitySection());
+
+      await act(async () => {
+        result.current.setHidden(true);
+      });
+      await act(async () => {
+        await flushSave();
+      });
+      expect(result.current.saveFailed).toBe(true);
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+
+      mockAppActive = true;
+      await act(async () => {
+        rerender({});
+      });
+      expect(saveFailedAnnouncements(spy)).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('consumes a reset-origin flip silently on return — a later origin change cannot announce it', async () => {
+    const spy = spyAnnounce();
+    try {
+      mockTabFocused = false;
+      storageMock.setItem.mockRejectedValueOnce(new Error('disk full'));
+      const { result, rerender } = await renderHook(() => useAppVisibilitySection());
+
+      await act(async () => {
+        result.current.setHidden(true, { origin: 'reset' });
+      });
+      await act(async () => {
+        await flushSave();
+      });
+      expect(result.current).toMatchObject({ saveFailed: true, saveFailedOrigin: 'reset' });
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+
+      // Return: the edge is consumed without speaking (reset origin)...
+      mockTabFocused = true;
+      await act(async () => {
+        rerender({});
+      });
+      expect(saveFailedAnnouncements(spy)).toBe(0);
+
+      // ...so even flipping the recorded origin to 'user' afterwards
+      // cannot resurrect the announcement for a choice never made here.
+      await act(async () => {
+        useAppVisibilityStore.setState({ saveFailedOrigin: 'user' });
+      });
       expect(saveFailedAnnouncements(spy)).toBe(0);
     } finally {
       spy.mockRestore();

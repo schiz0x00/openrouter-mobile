@@ -60,8 +60,13 @@ function invokeNative<T>(op: () => Promise<T>): Promise<T> {
  * `vault.ts` `withVaultTimeout` shape): the abandoned operation may settle
  * long after the race is lost, and that late rejection must not surface as
  * unhandled, so it is caught-and-dropped before racing.
+ *
+ * Exported for the theme preference write in `theme/ThemeProvider.tsx`,
+ * which serialises behind its own chain and needs the same bound: one
+ * wedged `setItem`/`removeItem` there would otherwise pin
+ * `themeWriteChain` (and every later toggle) for the whole session.
  */
-function withPreferenceTimeout<T>(operation: Promise<T>): Promise<T> {
+export function withPreferenceTimeout<T>(operation: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new PreferenceTimeoutError()), PREFERENCE_OP_TIMEOUT_MS);

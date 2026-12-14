@@ -40,7 +40,11 @@ type BeforeRemoveHandler = (event: {
 let mockBeforeRemoveHandler: BeforeRemoveHandler | null = null;
 
 const mockNavigation = {
-  addListener: jest.fn((_event: string, handler: BeforeRemoveHandler) => {
+  addListener: jest.fn((event: string, handler: BeforeRemoveHandler) => {
+    // Only the removal guard is recorded: focus/blur subscriptions (the
+    // tab-focus hooks the screen's leaves now use) are unrelated to the
+    // back-guard contract pinned here and must not read as an armed guard.
+    if (event !== 'beforeRemove') return () => undefined;
     mockBeforeRemoveHandler = handler;
     return () => {
       if (mockBeforeRemoveHandler === handler) mockBeforeRemoveHandler = null;

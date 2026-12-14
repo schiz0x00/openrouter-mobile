@@ -14,6 +14,7 @@ import {
   attempt,
   bodyTooLarge,
   MAX_RESPONSE_BODY_BYTES,
+  MAX_RETRY_AFTER_MS,
   parseBody,
   parseResponseError,
   parseRetryAfter,
@@ -110,6 +111,22 @@ describe('parseRetryAfter', () => {
     const parsed = parseRetryAfter(new Date(Date.now() + 30_000).toUTCString());
     expect(parsed).toBeGreaterThan(25_000);
     expect(parsed).toBeLessThanOrEqual(30_000);
+  });
+
+  it('clamps an absurd delta-seconds value to the one-hour cap', () => {
+    // One hostile/buggy header must not stamp a `retryAfterUntil` days to
+    // years out: the credential store gates connect/verify on that deadline,
+    // so an unbounded wait bricks the session for the life of the process.
+    expect(MAX_RETRY_AFTER_MS).toBe(3_600_000);
+    expect(parseRetryAfter('31536000')).toBe(MAX_RETRY_AFTER_MS);
+    expect(parseRetryAfter('3601')).toBe(MAX_RETRY_AFTER_MS);
+    expect(parseRetryAfter('3600')).toBe(MAX_RETRY_AFTER_MS);
+    expect(parseRetryAfter('3599')).toBe(3_599_000);
+  });
+
+  it('clamps a far-future HTTP-date to the same cap', () => {
+    const farFuture = new Date(Date.now() + 100 * 365 * 24 * 60 * 60 * 1000).toUTCString();
+    expect(parseRetryAfter(farFuture)).toBe(MAX_RETRY_AFTER_MS);
   });
 
   it('returns undefined for absent, malformed, zero and past values', () => {
@@ -210,7 +227,21 @@ describe('attempt: Retry-After goes through the shared error helper', () => {
     expect(error.retryAfterMs).toBe(60_000);
     expect(error.retryAfterUntil).toBeGreaterThanOrEqual(before + 60_000);
     expect(error.retryAfterUntil).toBeLessThanOrEqual(after + 60_000);
-    expect(error.remedy).toBe('Wait 60 seconds before trying again.');
+    expect(error.remedy).toBe('Wait 1m before trying again.');
+  });
+
+  it('never stamps a retryAfterUntil past the one-hour cap, however absurd the header', async () => {
+    const { queue } = stubFetch();
+    queue({ status: 429, headers: { 'retry-after': '31536000' }, body: { error: {} } });
+
+    const before = Date.now();
+    const error = (await attempt({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
+    const after = Date.now();
+
+    expect(error.retryAfterMs).toBe(MAX_RETRY_AFTER_MS);
+    expect(error.retryAfterUntil).toBeLessThanOrEqual(after + MAX_RETRY_AFTER_MS);
+    expect(error.retryAfterUntil).toBeGreaterThanOrEqual(before + MAX_RETRY_AFTER_MS);
+    expect(error.remedy).toBe('Wait 1h before trying again.');
   });
 
   it('preserves the 408 retryable exception when a Retry-After is present', async () => {
@@ -221,7 +252,7 @@ describe('attempt: Retry-After goes through the shared error helper', () => {
     expect(error.kind).toBe('bad_request');
     expect(error.retryable).toBe(true);
     expect(error.retryAfterMs).toBe(60_000);
-    expect(error.remedy).toBe('Wait 60 seconds before trying again.');
+    expect(error.remedy).toBe('Wait 1m before trying again.');
   });
 
   it('keeps the default remedy for a wait inside the honoured window', async () => {
@@ -300,8 +331,12 @@ describe('request: cancellation', () => {
 
     expect(error.kind).toBe('timeout');
     // A timeout the user can act on: this is the kind that renders a retry.
+    // The "too long" fact rides the headline; `timeout` carries no kind
+    // remedy by design (the retry button already says the action — pinned
+    // in errors.test).
     expect(error.retryable).toBe(true);
-    expect(error.remedy).toMatch(/too long/i);
+    expect(error.message).toMatch(/too long/i);
+    expect(error.remedy).toBeUndefined();
     // The deadline must still have attempted: exactly one fetch fired before
     // its deadline aborted it. Counting inside the replacement fetch (not a
     // recorder from a stubFetch replaced above) is what makes this observable.

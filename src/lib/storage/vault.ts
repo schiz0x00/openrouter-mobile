@@ -27,6 +27,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
+import { DISPLAY_CONTROL_RE, isDisplayStrippedCodePoint } from '../format/display';
+
 import { clearPersistSuppressed } from './queryCache';
 import {
   clearAppStorageWritesSuppressed,
@@ -67,6 +69,21 @@ export class VaultReadUnavailable extends Error {
 }
 
 /**
+ * A keychain write that timed out or rejected natively, typed at the vault
+ * boundary. Distinct from `VaultReadUnavailable` so `connect()` can map a
+ * failed *save* of a probe-verified key to the same retryable 'Secure store
+ * unavailable.' without wrapping every rejection into the read error. The
+ * native cause stays private/non-enumerable, never in `message`.
+ */
+export class VaultWriteUnavailable extends Error {
+  constructor(cause?: unknown) {
+    super('Secure store unavailable. Try again.');
+    this.name = 'VaultWriteUnavailable';
+    Object.defineProperty(this, 'cause', { value: cause, enumerable: false });
+  }
+}
+
+/**
  * How far ahead of the device clock a stored `verifiedAt` may legitimately
  * be — a key verified moments ago on a clock a few minutes fast, or restored
  * from a backup made on a clock that has since been corrected. Anything
@@ -96,7 +113,15 @@ const CLOCK_SKEW_MS = 5 * 60_000;
  * keychain. Reads awaiting the queue are deadline-bounded separately
  * (`awaitAppliedMutations` throws `VaultReadUnavailable`), so a wedged native
  * op surfaces as retryable-unavailable rather than hanging launch — but
- * mutations still apply strictly in request order behind it.
+ * mutations still apply strictly in request order behind it. The caller-facing
+ * half of a mutation is bounded from *enqueue* time (`serialise` races the
+ * returned promise against the same deadline), so a mutation queued behind a
+ * never-settling native op settles for its caller instead of hanging forever;
+ * its slot still runs, in order, whenever the wedged op finally settles, and
+ * boundary wrappers translate that queued-deadline rejection into each
+ * caller's contract (`clearCredential` → `false`, `persistProfile` and the
+ * profile sweep → swallowed, `saveCredential` → `VaultWriteUnavailable`
+ * for `connect`).
  */
 const VAULT_OP_TIMEOUT_MS = 5_000;
 
@@ -232,6 +257,25 @@ let requestedGeneration = 0;
 let appliedGeneration = 0;
 
 /**
+ * The same requested/applied pair, narrowed to *secret* mutations (`save` /
+ * `clear`) only. Profile-only mutations (`persistProfile`, the profile
+ * sweep) claim the main generation above — they must, so a read in flight
+ * cannot publish a stale value over them and `loadProfile` still waits for
+ * a pending profile write — but they do not touch the secret, so
+ * `loadCredential` must not wait for them: while only a profile write is
+ * pending (`appliedSecret === requestedSecret` yet `applied < requested`),
+ * the memory mirror already describes the current secret and is served
+ * immediately. Holding every pinned credential read behind an AsyncStorage
+ * `setItem` coupled request latency to flash speed on low-end Android for
+ * no benefit — `verify()` fires that write on most cold launches (whenever
+ * the stored `verifiedAt` is over an hour stale). The values held here are
+ * main-generation numbers of the last secret mutation claimed/applied, so
+ * the pair compares correctly against intervening profile-only claims.
+ */
+let requestedSecretGeneration = 0;
+let appliedSecretGeneration = 0;
+
+/**
  * How many times a read will re-ask the keychain when a mutation keeps
  * overtaking it. A vault under three consecutive mutation races has no stable
  * answer to give, and `null` is the answer every caller fails closed on.
@@ -272,7 +316,11 @@ interface SerialisedMutation<T> {
   underlying?: Promise<unknown>;
 }
 
-function serialise<T>(generation: number, mutation: () => SerialisedMutation<T>): Promise<T> {
+function serialise<T>(
+  generation: number,
+  mutation: () => SerialisedMutation<T>,
+  secretMutation = false
+): Promise<T> {
   let underlying: Promise<unknown> | undefined;
   const run = mutationQueue.then(async () => {
     const handle = mutation();
@@ -283,8 +331,17 @@ function serialise<T>(generation: number, mutation: () => SerialisedMutation<T>)
   // once the underlying native op has settled, however long after the
   // caller-facing race gave up. Reads waiting on the tail cannot hang
   // forever behind a wedged op: `awaitAppliedMutations` bounds its own wait
-  // and throws `VaultReadUnavailable`. Later *mutations* do wait, by design:
-  // applying them out of order is how a deleted credential resurrects.
+  // and throws `VaultReadUnavailable`. Later *mutation slots* do wait, by
+  // design: applying them out of order is how a deleted credential
+  // resurrects. But their *callers* must not wait forever behind that slot:
+  // the returned promise races `run` against a deadline armed here, at
+  // enqueue, so a mutation queued behind a never-settling native op rejects
+  // `VaultTimeoutError` in bounded time even though its own slot — and the
+  // in-slot `withVaultTimeout` races inside it — have not started yet. The
+  // tail/`appliedGeneration` chain stays on the un-raced `run` + `underlying`,
+  // so the timed-out caller's slot still applies strictly in order when the
+  // wedged op settles. Boundary wrappers translate the queued-deadline
+  // rejection per contract (see the mutators below).
   const applied = run
     .then(
       () => undefined,
@@ -299,6 +356,9 @@ function serialise<T>(generation: number, mutation: () => SerialisedMutation<T>)
         }
       }
       if (generation > appliedGeneration) appliedGeneration = generation;
+      if (secretMutation && generation > appliedSecretGeneration) {
+        appliedSecretGeneration = generation;
+      }
     });
   // The queue must never reject: one failed write would otherwise make every
   // later mutation reject with a stale error.
@@ -306,7 +366,7 @@ function serialise<T>(generation: number, mutation: () => SerialisedMutation<T>)
     () => undefined,
     () => undefined
   );
-  return run;
+  return withVaultTimeout(run);
 }
 
 /**
@@ -339,10 +399,14 @@ async function awaitAppliedMutations(): Promise<void> {
 /**
  * Claims the next generation for a mutation about to be queued. Synchronous,
  * before any await, so a read that starts after this call can see that the
- * mirror is stale.
+ * mirror is stale. Secret mutations (`save`/`clear`) also claim the secret
+ * generation pair, synchronously, so `loadCredential` waits for them (and
+ * only them) before serving the mirror; profile-only mutations claim the
+ * main generation solely to stale-date in-flight reads.
  */
-function claimGeneration(): number {
+function claimGeneration(secretMutation = false): number {
   requestedGeneration += 1;
+  if (secretMutation) requestedSecretGeneration = requestedGeneration;
   return requestedGeneration;
 }
 
@@ -402,43 +466,25 @@ function readProfileShared(): SharedRead<string | null> {
 }
 
 /**
- * The stored-label rules, mirroring the schema boundary (`schemas.ts`
- * `DISPLAY_CONTROL_RE`) exactly: strip C0/C1 controls, the bidi
+ * The stored-label rules, sharing the schema boundary's strip set
+ * (`lib/format/display.ts`, the one table `DISPLAY_CONTROL_RE` and its
+ * per-code-point predicate derive from): strip C0/C1 controls, the bidi
  * marks/overrides/isolates (U+061C, U+200E/U+200F, U+202A-U+202E,
- * U+2066-U+2069, U+FEFF) and the zero-display spoofers (U+00AD, U+180E,
- * U+200B, U+2060-U+2064, U+20D0-U+20FF, Unicode tags U+E0001/U+E0020-U+E007F)
- * that let a crafted label visually reorder or spoof the text beside it —
- * tag characters can even encode invisible ASCII inside the rendered label —
- * trim, and cap at 256 code points via a bounded scan.
- * Returns `undefined` when nothing usable remains — the schema boundary's
- * "label dropped" outcome, which is what makes the caller's mask fallback
- * fire instead of a blank ever being persisted or rendered.
+ * U+2066-U+2069, U+FEFF) and the zero-display spoofers (U+00AD, U+034F,
+ * U+115F/U+1160, U+17B4-U+17B5, U+180E, U+200B, U+2060-U+2069 contiguous,
+ * U+20D0-U+20FF, U+3164, U+FFA0, U+FFF9-U+FFFB, Unicode tags
+ * U+E0001/U+E0020-U+E007F) that let a crafted label visually reorder or
+ * spoof the text beside it — tag characters can even encode invisible ASCII
+ * inside the rendered label — trim, and cap at 256 code points via a
+ * bounded scan. Returns `undefined` when nothing usable remains — the
+ * schema boundary's "label dropped" outcome, which is what makes the
+ * caller's mask fallback fire instead of a blank ever being persisted or
+ * rendered. (This used to hand-mirror those ranges with literal invisible
+ * characters embedded in the regex; the copies drifted and narrower
+ * stripping let legacy invisibles survive restore, hence the shared table
+ * and the parity test against `keyInfoSchema` in `vault.test.ts`.)
  */
-const STORED_LABEL_INVISIBLE_RE =
-  /[\u0000-\u001F\u007F-\u009F­؜᠎​‎‏‪-‮⁠-⁤⁦-⁩⃐-⃿﻿\u{E0001}\u{E0020}-\u{E007F}]/gu;
-
 const STORED_LABEL_MAX_CODE_POINTS = 256;
-
-/** Mirrors `DISPLAY_CONTROL_RE` in `schemas.ts` for one code point. */
-function isStoredStrippedCodePoint(cp: number): boolean {
-  return (
-    cp <= 0x1f ||
-    (cp >= 0x7f && cp <= 0x9f) ||
-    cp === 0x00ad ||
-    cp === 0x061c ||
-    cp === 0x180e ||
-    cp === 0x200b ||
-    cp === 0x200e ||
-    cp === 0x200f ||
-    (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2060 && cp <= 0x2064) ||
-    (cp >= 0x2066 && cp <= 0x2069) ||
-    (cp >= 0x20d0 && cp <= 0x20ff) ||
-    cp === 0xfeff ||
-    cp === 0xe0001 ||
-    (cp >= 0xe0020 && cp <= 0xe007f)
-  );
-}
 
 const STORED_WHITESPACE_CP_RE = /^\s$/u;
 
@@ -453,14 +499,14 @@ const STORED_WHITESPACE_CP_RE = /^\s$/u;
  */
 function sanitiseStoredBoundedString(value: string, maxCodePoints: number): string {
   if (value.length <= maxCodePoints) {
-    return value.replace(STORED_LABEL_INVISIBLE_RE, '').trim();
+    return value.replace(DISPLAY_CONTROL_RE, '').trim();
   }
   let out = '';
   let count = 0;
   let pendingWs = '';
   let truncated = false;
   for (const cp of value) {
-    if (isStoredStrippedCodePoint(cp.codePointAt(0)!)) continue;
+    if (isDisplayStrippedCodePoint(cp.codePointAt(0)!)) continue;
     if (STORED_WHITESPACE_CP_RE.test(cp)) {
       if (count > 0 && pendingWs.length < maxCodePoints) pendingWs += cp;
       continue;
@@ -567,23 +613,19 @@ function parseStoredProfile(raw: unknown): CredentialProfile | null {
 }
 
 /**
- * Writes the profile mirror to AsyncStorage. Failures are swallowed: the
- * profile is a cache for UI speed, and losing it only costs the next launch
- * its optimistic session, never the credential itself.
- *
- * The direct write (no queue hop) is the one `saveCredential` uses inside its
- * own slot — queueing a second mutation from inside a slot would deadlock
- * against itself. `persistProfile` is the queued public form.
- */
-/**
  * The raw profile write, or `undefined` when no write should happen: web
  * (AsyncStorage is localStorage and the profile must not persist there — the
  * memory mirror serves the session), and post-wipe suppression (a queued
  * write landing after the wipe sweep must not resurrect
  * `or.credentialProfile.v1`; see `storageWriteSuppression.ts`). Returning the
- * raw promise lets `persistProfile` hand it to `serialise` as the underlying
- * op the queue tail waits on, so a slow profile write cannot be overtaken by
- * a later clear's remove.
+ * raw promise lets each mutator hand it (or a composite containing it) to
+ * `serialise` as the underlying op the queue tail waits on, so a slow profile
+ * write cannot be overtaken by a later clear's remove — and lets the slot
+ * race it against the caller deadline and swallow a profile-cache loss,
+ * which is never fatal: losing the profile only costs the next launch its
+ * optimistic session, never the credential itself. The direct write (no
+ * queue hop) is the one `saveCredential` uses inside its own slot — queueing
+ * a second mutation from inside a slot would deadlock against itself.
  */
 function profileWriteUnderlying(profile: CredentialProfile): Promise<void> | undefined {
   if (isWeb) return undefined;
@@ -591,16 +633,6 @@ function profileWriteUnderlying(profile: CredentialProfile): Promise<void> | und
   return invokeNative(() =>
     AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(sanitiseProfile(profile)))
   );
-}
-
-async function writeProfileToStorage(profile: CredentialProfile): Promise<void> {
-  const underlying = profileWriteUnderlying(profile);
-  if (!underlying) return;
-  try {
-    await withVaultTimeout(underlying);
-  } catch {
-    // The profile is a cache for UI speed; losing it is not fatal.
-  }
 }
 
 /**
@@ -612,7 +644,12 @@ async function writeProfileToStorage(profile: CredentialProfile): Promise<void> 
  * showing its stale label forever, and a lost first write repeated the cold
  * `checking` path on every launch. Serialised behind the mutation queue like
  * every other vault write, so a disconnect requested after this call still
- * wins: its slot runs last and removes the profile this one wrote.
+ * wins: its slot runs last and removes the profile this one wrote. It claims
+ * only the main generation, never the secret one, so a pending profile write
+ * does not make `loadCredential` wait (see the secret-generation pair).
+ * A queued-deadline rejection (wedged ahead of it in the queue) is swallowed:
+ * the profile is a cache, and the slot still applies in order behind the
+ * wedged op whenever that settles.
  */
 export function persistProfile(profile: CredentialProfile): Promise<void> {
   const generation = claimGeneration();
@@ -633,6 +670,9 @@ export function persistProfile(profile: CredentialProfile): Promise<void> {
       }
     })();
     return { result, underlying: underlying ? underlying.catch(() => {}) : undefined };
+  }).catch((err: unknown) => {
+    if (err instanceof VaultTimeoutError) return;
+    throw err;
   });
 }
 
@@ -662,75 +702,121 @@ export function isEphemeralStorage(): boolean {
  * the last-requested state is the state the vault is left in.
  */
 export function saveCredential(secret: string, profile: CredentialProfile): Promise<void> {
-  const generation = claimGeneration();
-  return serialise(generation, () => {
-    let underlying: Promise<unknown> | undefined;
-    const result = (async () => {
-      const store = secureStore();
-      if (store) {
-        // Deadline-bounded for the caller inside the slot: a hung keychain
-        // write rejects (connect surfaces the failure) instead of hanging the
-        // connect attempt forever. But the queue tail waits on the underlying
-        // native write (handed to `serialise` below), NOT on this race: on
-        // timeout the mirror is deliberately NOT committed — the abandoned
-        // native write may still land later, and a later mutation (a
-        // disconnect/wipe clear) must not complete in the gap only for that
-        // write to resurrect the credential afterwards. When the native write
-        // does land, it lands *inside* its queue slot — before any later
-        // mutation's slot starts — and a cold read reconciles against the
-        // keychain; publishing the secret here would let the app authenticate
-        // with a credential the durable write never confirmed.
-        const nativeWrite = invokeNative(() =>
-          store.setItemAsync(SECRET_KEY, secret, {
-            keychainService: KEYCHAIN_SERVICE,
-            // Readable only while the device is unlocked, and never migrated to a
-            // new device by a backup restore. A credential that rides a backup onto
-            // another phone is a credential the user never meant to share.
-            keychainAccessible: (
-              SecureStore as unknown as { WHEN_UNLOCKED_THIS_DEVICE_ONLY?: unknown }
-            ).WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-          })
-        );
-        underlying = nativeWrite.catch(() => {});
-        await withVaultTimeout(nativeWrite);
-      }
-      // Only now is the credential actually stored (or, on web, deliberately
-      // session-only). Nothing above this line may mutate the mirror.
-      memorySecret = secret;
-      memoryProfile = sanitiseProfile(profile);
-      // A successful (re)connect after a wipe: the wipe suppressed app-storage
-      // writes and public-query-cache persistence for the rest of the process
-      // (see `storageWriteSuppression.ts` / `queryCache.ts`), which would
-      // otherwise strand this reconnected session unable to persist the
-      // profile mirrored below or any later preference until relaunch. Clear
-      // both — but only if this save is still the current mutation
-      // (`requestedGeneration` unchanged since this save was claimed): a
-      // disconnect/wipe requested while the keychain write was in flight
-      // superseded this save, and its slot must not undo that wipe's
-      // suppression.
-      if (requestedGeneration === generation) {
-        clearAppStorageWritesSuppressed();
-        clearPersistSuppressed();
-      }
-      await writeProfileToStorage(profile);
-      // Web: a successful connect invalidates any cross-tab clear tombstone, so
-      // a stale tombstone in a fresh/another tab cannot instantly re-wipe this
-      // session (see the cross-tab section below).
-      if (isWeb) broadcastCredentialConnected();
-    })();
-    return { result, underlying };
-  });
+  const generation = claimGeneration(true);
+  return serialise(
+    generation,
+    () => {
+      let underlying: Promise<unknown> | undefined;
+      // The composite underlying handed to the queue must settle only after
+      // BOTH native writes this slot performs: the keychain secret write and
+      // the AsyncStorage profile write below. `profileSettled` resolves when
+      // the profile write settles, or at the points where this slot decides
+      // no profile write will start (secret write failed/timed out for the
+      // caller, or the write is web/suppressed). Chaining the profile leg
+      // only onto the secret leg would release the tail while a >5s profile
+      // `setItem` is still in flight (its caller race already swallowed the
+      // timeout), and a later clear's `removeItem` — issued before the
+      // abandoned `setItem` lands — would be overwritten by it, resurrecting
+      // `or.credentialProfile.v1` after the wipe reported it deleted.
+      let resolveProfileSettled!: () => void;
+      const profileSettled = new Promise<void>((resolve) => {
+        resolveProfileSettled = resolve;
+      });
+      const result = (async () => {
+        const store = secureStore();
+        if (store) {
+          // Deadline-bounded for the caller inside the slot: a hung keychain
+          // write rejects (connect surfaces the failure) instead of hanging the
+          // connect attempt forever. But the queue tail waits on the underlying
+          // native write (handed to `serialise` below), NOT on this race: on
+          // timeout the mirror is deliberately NOT committed — the abandoned
+          // native write may still land later, and a later mutation (a
+          // disconnect/wipe clear) must not complete in the gap only for that
+          // write to resurrect the credential afterwards. When the native write
+          // does land, it lands *inside* its queue slot — before any later
+          // mutation's slot starts — and a cold read reconciles against the
+          // keychain; publishing the secret here would let the app authenticate
+          // with a credential the durable write never confirmed.
+          const nativeWrite = invokeNative(() =>
+            store.setItemAsync(SECRET_KEY, secret, {
+              keychainService: KEYCHAIN_SERVICE,
+              // Readable only while the device is unlocked, and never migrated to a
+              // new device by a backup restore. A credential that rides a backup onto
+              // another phone is a credential the user never meant to share.
+              keychainAccessible: (
+                SecureStore as unknown as { WHEN_UNLOCKED_THIS_DEVICE_ONLY?: unknown }
+              ).WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+            })
+          );
+          underlying = nativeWrite.catch(() => {}).then(() => profileSettled);
+          try {
+            await withVaultTimeout(nativeWrite);
+          } catch (err) {
+            // No profile write will start from this slot (the mirror is not
+            // committed either); release the profile leg so the composite
+            // underlying settles exactly when the abandoned secret write does.
+            // Surface the failure as the typed write-unavailable error at
+            // this boundary (timeout and native rejection alike) so
+            // `connect()` maps it without a broad catch-all wrap.
+            resolveProfileSettled();
+            throw new VaultWriteUnavailable(err);
+          }
+        }
+        // Only now is the credential actually stored (or, on web, deliberately
+        // session-only). Nothing above this line may mutate the mirror.
+        memorySecret = secret;
+        memoryProfile = sanitiseProfile(profile);
+        // A successful (re)connect after a wipe: the wipe suppressed app-storage
+        // writes and public-query-cache persistence for the rest of the process
+        // (see `storageWriteSuppression.ts` / `queryCache.ts`), which would
+        // otherwise strand this reconnected session unable to persist the
+        // profile mirrored below or any later preference until relaunch. Clear
+        // both — but only if this save is still the current mutation
+        // (`requestedGeneration` unchanged since this save was claimed): a
+        // disconnect/wipe requested while the keychain write was in flight
+        // superseded this save, and its slot must not undo that wipe's
+        // suppression.
+        if (requestedGeneration === generation) {
+          clearAppStorageWritesSuppressed();
+          clearPersistSuppressed();
+        }
+        const profileRaw = profileWriteUnderlying(profile);
+        if (profileRaw) {
+          profileRaw.then(resolveProfileSettled, resolveProfileSettled);
+          try {
+            await withVaultTimeout(profileRaw);
+          } catch {
+            // The profile is a cache for UI speed; losing it is not fatal. The
+            // queue tail still waits on the composite underlying above, so this
+            // write cannot land after a later clear's remove.
+          }
+        } else {
+          resolveProfileSettled();
+        }
+        // Web: a successful connect invalidates any cross-tab clear tombstone, so
+        // a stale tombstone in a fresh/another tab cannot instantly re-wipe this
+        // session (see the cross-tab section below).
+        if (isWeb) broadcastCredentialConnected();
+      })();
+      return { result, underlying };
+    },
+    true
+  );
 }
 
 /**
  * Reads the stored secret.
  *
- * Read-your-writes first: while a mutation is requested but not yet applied
- * (`applied < requested`), the mirror and the keychain both still describe
- * the superseded credential, so the read awaits the queue tail and only then
- * serves the mirror. Serving the old secret in that window is how a request
- * issued during a sign-out — or a read during connect — authenticated as the
- * wrong account.
+ * Read-your-writes first: while a *secret* mutation is requested but not yet
+ * applied (`appliedSecret < requestedSecret`), the mirror and the keychain
+ * both still describe the superseded credential, so the read awaits the
+ * queue tail and only then serves the mirror. Serving the old secret in that
+ * window is how a request issued during a sign-out — or a read during
+ * connect — authenticated as the wrong account. A merely *profile* mutation
+ * pending (the common `verify()` persist behind a cold launch) does not
+ * trigger the wait: it cannot change the secret the mirror holds, so the
+ * read falls through to the mirror/keychain below instead of sitting behind
+ * an AsyncStorage write.
  *
  * With nothing pending, the mirror short-circuits; a cold read falls through
  * to the keychain under a generation guard, so a value read before a mutation
@@ -746,10 +832,13 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
 export async function loadCredential(): Promise<string | null> {
   const store = secureStore();
   for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
-    if (appliedGeneration < requestedGeneration) {
+    if (
+      appliedGeneration < requestedGeneration &&
+      appliedSecretGeneration < requestedSecretGeneration
+    ) {
       await awaitAppliedMutations();
-      // The mutation(s) applied while we waited published the new mirror (or
-      // cleared it). Serve that — never the pre-mutation keychain value.
+      // The secret mutation(s) applied while we waited published the new
+      // mirror (or cleared it). Serve that — never the pre-mutation value.
       if (memorySecret) return memorySecret;
       continue;
     }
@@ -789,21 +878,49 @@ export async function loadCredential(): Promise<string | null> {
 }
 
 /**
+ * Queued best-effort removal of the stored profile.
+ *
+ * This used to issue `AsyncStorage.removeItem` directly, outside the
+ * mutation queue: a profile write still in flight ahead of it (a connect's
+ * or a persist's `setItem` abandoned at its caller deadline) could land
+ * *after* this remove and resurrect `or.credentialProfile.v1` — or, on the
+ * invalid-profile path in `loadProfile`, delete a newer valid profile a
+ * queued write had just stored. Claiming a (profile-only) generation and
+ * handing the raw remove to `serialise` as the underlying op puts the
+ * remove strictly after every earlier-requested profile write, and the
+ * queue tail waits on the remove itself before any later write starts.
+ * The caller is bounded by the enqueue deadline and a queued timeout is
+ * swallowed (best-effort legacy cleanup); the slot still applies in order.
+ * It never claims the secret generation, so `loadCredential` does not wait
+ * behind it.
+ */
+export function removeStoredProfileBestEffort(): Promise<void> {
+  const generation = claimGeneration();
+  memoryProfile = null;
+  return serialise(generation, () => {
+    memoryProfile = null;
+    const underlying = invokeNative(() => AsyncStorage.removeItem(PROFILE_KEY));
+    const result = (async () => {
+      try {
+        await withVaultTimeout(underlying);
+      } catch {
+        /* best-effort legacy cleanup */
+      }
+    })();
+    return { result, underlying: underlying.catch(() => {}) };
+  }).catch((err: unknown) => {
+    if (err instanceof VaultTimeoutError) return;
+    throw err;
+  });
+}
+
+/**
  * Reads the mirrored profile. Same pending-mutation wait and generation
  * guard as `loadCredential`, so a wipe that reported success cannot leave a
  * profile behind in memory either — and a stored profile that fails
  * validation (see `parseStoredProfile`) is dropped and cleared rather than
  * trusted, forcing the caller back to a full re-verify.
  */
-export async function removeStoredProfileBestEffort(): Promise<void> {
-  memoryProfile = null;
-  try {
-    await withVaultTimeout(AsyncStorage.removeItem(PROFILE_KEY));
-  } catch {
-    /* best-effort legacy cleanup */
-  }
-}
-
 export async function loadProfile(): Promise<CredentialProfile | null> {
   for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
     if (appliedGeneration < requestedGeneration) {
@@ -851,11 +968,11 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
       // same garbage on every launch, and trusting it would start the session
       // connected under whatever tier it happened to claim.
       memoryProfile = null;
-      try {
-        await withVaultTimeout(AsyncStorage.removeItem(PROFILE_KEY));
-      } catch {
-        /* the in-memory drop above is the half that gates this session */
-      }
+      // Queued, not a bare removeItem: an abandoned earlier profile write
+      // must not resurrect the garbage this drop just removed (see
+      // `removeStoredProfileBestEffort`). The in-memory drop above is the
+      // half that gates this session; the queued remove settles the disk.
+      await removeStoredProfileBestEffort();
       return null;
     }
     memoryProfile = profile;
@@ -890,50 +1007,78 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
  * it.
  */
 export function clearCredential(): Promise<boolean> {
-  const generation = claimGeneration();
+  const generation = claimGeneration(true);
   memorySecret = null;
   memoryProfile = null;
-  return serialise(generation, () => {
-    let underlying: Promise<unknown> | undefined;
-    const result = (async () => {
-      memorySecret = null;
-      memoryProfile = null;
-      const store = secureStore();
-      let keychainCleared = true;
-      if (store) {
-        try {
-          // Deadline-bounded for the caller inside the slot: a hung delete
-          // reports `keychainCleared: false` (the entry may still be there; a
-          // later cold delete reconciles) instead of hanging
-          // disconnect/retry/wipe forever. The queue tail, however, waits on
-          // the underlying native delete handed to `serialise` below — not
-          // on this race. Releasing the slot at the deadline would let a
-          // later save complete in the gap, after which the abandoned delete
-          // lands and silently empties the vault under a connected session
-          // (and, mirrored, releasing a save's slot at its deadline is how a
-          // timed-out save resurrects a credential after a wipe).
-          const nativeDelete = invokeNative(() =>
-            store.deleteItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE })
-          );
-          underlying = nativeDelete.catch(() => {});
-          await withVaultTimeout(nativeDelete);
-        } catch {
-          // The in-memory copy is already gone, but the keychain entry may not be.
-          keychainCleared = false;
+  const run = serialise(
+    generation,
+    () => {
+      let underlying: Promise<unknown> | undefined;
+      let resolveProfileRemoved!: () => void;
+      const profileRemoved = new Promise<void>((resolve) => {
+        resolveProfileRemoved = resolve;
+      });
+      const result = (async () => {
+        memorySecret = null;
+        memoryProfile = null;
+        const store = secureStore();
+        let keychainCleared = true;
+        if (store) {
+          try {
+            // Deadline-bounded for the caller inside the slot: a hung delete
+            // reports `keychainCleared: false` (the entry may still be there; a
+            // later cold delete reconciles) instead of hanging
+            // disconnect/retry/wipe forever. The queue tail, however, waits on
+            // the underlying native delete handed to `serialise` below — not
+            // on this race. Releasing the slot at the deadline would let a
+            // later save complete in the gap, after which the abandoned delete
+            // lands and silently empties the vault under a connected session
+            // (and, mirrored, releasing a save's slot at its deadline is how a
+            // timed-out save resurrects a credential after a wipe).
+            const nativeDelete = invokeNative(() =>
+              store.deleteItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE })
+            );
+            // Composite underlying (see `saveCredential`): the tail waits for
+            // the profile remove below as well as the keychain delete, so an
+            // abandoned slow remove cannot land after a later save's profile
+            // `setItem` and delete the profile that save just stored.
+            underlying = nativeDelete.catch(() => {}).then(() => profileRemoved);
+            await withVaultTimeout(nativeDelete);
+          } catch {
+            // The in-memory copy is already gone, but the keychain entry may not be.
+            keychainCleared = false;
+          }
+        } else {
+          underlying = profileRemoved;
         }
-      }
-      try {
-        await withVaultTimeout(AsyncStorage.removeItem(PROFILE_KEY));
-      } catch {
-        /* non-fatal — the profile holds no secret, and the wipe sweeps it anyway */
-      }
-      // Web: tell every other tab of this origin that the session credential
-      // is gone, so no sibling tab keeps authenticating with it after this
-      // tab reported disconnect/wipe complete (see cross-tab section below).
-      if (isWeb) broadcastCredentialCleared();
-      return keychainCleared;
-    })();
-    return { result, underlying };
+        const removeRaw = invokeNative(() => AsyncStorage.removeItem(PROFILE_KEY));
+        removeRaw.then(resolveProfileRemoved, resolveProfileRemoved);
+        try {
+          await withVaultTimeout(removeRaw);
+        } catch {
+          /* non-fatal — the profile holds no secret, and the wipe sweeps it anyway */
+        }
+        // Web: tell every other tab of this origin that the session credential
+        // is gone, so no sibling tab keeps authenticating with it after this
+        // tab reported disconnect/wipe complete (see cross-tab section below).
+        if (isWeb) broadcastCredentialCleared();
+        return keychainCleared;
+      })();
+      return { result, underlying };
+    },
+    true
+  );
+  // Boolean contract: a queued-deadline rejection (this clear waited behind
+  // a wedged op and its slot never started within the bound) reads as
+  // "the keychain entry is not proven gone" — `false`, exactly like an
+  // in-slot timed-out delete — never a rejection. Callers (`disconnect`,
+  // the wipe, `verify`'s auth-failure path) do not catch here, and a
+  // rejection would escape `verify`'s catch block or turn disconnect's
+  // honest `false` into a throw. The slot still applies in order when the
+  // wedged op settles, so the entry is removed then, just not reported.
+  return run.catch((err: unknown) => {
+    if (err instanceof VaultTimeoutError) return false;
+    throw err;
   });
 }
 
@@ -1069,14 +1214,30 @@ function broadcastCredentialCleared(): void {
   }
 }
 
-function broadcastCredentialConnected(): void {
+/**
+ * Removes the cross-tab cleared tombstone. Exported for the Delete-all
+ * reconciliation in Settings: its follow-up `disconnect()` re-runs
+ * `clearCredential()`, which rewrites the tombstone *after* the wipe sweep
+ * reported storage clean, so the caller removes the rewritten copy once
+ * that reconciliation settles. Storage-only by design — unlike
+ * `broadcastCredentialConnected()` it posts no `connected` message (a wipe
+ * must not announce a connect) and leaves `lastClearNonce` untouched, so
+ * this tab's own-clear echo guard survives. Best-effort: a no-op off web
+ * and when storage is unavailable (private mode).
+ */
+export function clearCredentialClearedTombstone(): void {
   if (!isWeb) return;
-  lastClearNonce = null;
   try {
     crossTabStorage()?.removeItem(CROSS_TAB_TOMBSTONE_KEY);
   } catch {
-    /* best-effort invalidation */
+    /* best-effort coordination cleanup */
   }
+}
+
+function broadcastCredentialConnected(): void {
+  if (!isWeb) return;
+  lastClearNonce = null;
+  clearCredentialClearedTombstone();
   postCrossTab({ type: 'connected', nonce: newCrossTabNonce(), at: Date.now() });
 }
 
@@ -1101,10 +1262,13 @@ function applyExternalClear(nonce: string): void {
   lastClearNonce = nonce;
   memorySecret = null;
   memoryProfile = null;
-  // Advance both generations together: the mirror now describes the cleared
-  // state, so no read may wait on (or publish over) a phantom queued slot.
+  // Advance both generations together (and the secret pair with them): the
+  // mirror now describes the cleared state, so no read may wait on (or
+  // publish over) a phantom queued slot.
   requestedGeneration += 1;
+  requestedSecretGeneration += 1;
   appliedGeneration = requestedGeneration;
+  appliedSecretGeneration = requestedSecretGeneration;
   for (const listener of externalClearListeners) {
     try {
       listener();

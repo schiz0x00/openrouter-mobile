@@ -192,18 +192,35 @@ const sleep = (ms: number, signal?: AbortSignal) =>
   });
 
 /**
+ * The longest server-named `Retry-After` wait this app will honour at all —
+ * by far longer than {@link MAX_HONOURED_RETRY_AFTER_MS}, the window the
+ * retry loop will actually sit through, and far shorter than the unbounded
+ * values a hostile edge, captive portal, WAF rule or server bug can send
+ * (`31536000`, a year-9999 HTTP-date). The parsed wait is stamped onto the
+ * error as `retryAfterUntil`, and the credential store gates `connect()` /
+ * `verify()` on that deadline: an unbounded value would brick both for the
+ * life of the process, with relaunch the only escape. Re-probing after the
+ * cap merely earns a fresh server deadline, so clamping here loses nothing
+ * the store needs.
+ */
+export const MAX_RETRY_AFTER_MS = 3_600_000;
+
+/**
  * `Retry-After` is either delta-seconds or an HTTP-date (RFC 9110). Returns
- * milliseconds to wait, or `undefined` when the header is absent, malformed, or
- * already in the past.
+ * milliseconds to wait, clamped to {@link MAX_RETRY_AFTER_MS} in both forms,
+ * or `undefined` when the header is absent, malformed, or already in the
+ * past.
  */
 export function parseRetryAfter(raw: string | null): number | undefined {
   if (!raw) return undefined;
   const seconds = Number(raw);
-  if (Number.isFinite(seconds)) return seconds > 0 ? seconds * 1000 : undefined;
+  if (Number.isFinite(seconds)) {
+    return seconds > 0 ? Math.min(seconds * 1000, MAX_RETRY_AFTER_MS) : undefined;
+  }
   const at = Date.parse(raw);
   if (Number.isNaN(at)) return undefined;
   const delta = at - Date.now();
-  return delta > 0 ? delta : undefined;
+  return delta > 0 ? Math.min(delta, MAX_RETRY_AFTER_MS) : undefined;
 }
 
 function cancelled(): ApiError {
@@ -602,10 +619,19 @@ export async function attempt(
     }
     if (!secret) {
       cleanup();
+      // This transport provably sent no credential, so it is the one that
+      // sets `authenticated: false` (the `errors.ts` contract) — and
+      // `remedyUrl: null`, explicitly, so no kind-derived link to a key page
+      // can sneak in for a key that does not exist. Without the flag the
+      // tier-remedy rebuild in the credential store would keep this message
+      // but swap in "create a new key at …/management-keys" advice: a
+      // contradictory pair for a session with no key at all.
       throw new ApiError({
         kind: 'unauthorized',
-        message: 'No OpenRouter credential is connected.',
-        remedy: 'Connect an API key in Settings.',
+        message: 'No key is connected.',
+        remedy: 'Connect a key in Settings.',
+        authenticated: false,
+        remedyUrl: null,
       });
     }
     headers.Authorization = `Bearer ${secret}`;
@@ -724,18 +750,23 @@ export async function request(options: RequestOptions): Promise<unknown> {
         throw cancelled();
       }
       if ((options.method ?? 'GET').toUpperCase() !== 'GET') {
-        if (pinErr instanceof VaultReadUnavailable) {
+        if (
+          pinErr instanceof VaultReadUnavailable ||
+          (pinErr instanceof Error && pinErr.name === 'AbortError')
+        ) {
+          // The pin slice elapsed (the caller's signal is intact, checked
+          // above) or the vault rejected the read outright. Both are the
+          // same local cause — a slow/wedged secure store — and no HTTP
+          // request was ever sent, so neither is evidence OpenRouter timed
+          // out: report the secure store, retryable, with no second vault
+          // read and no fetch. (Mapping the slice to `timeout` blamed
+          // OpenRouter's servers for a device keychain stall.)
           throw new ApiError({
             kind: 'unknown',
             message: 'Secure store unavailable.',
             retryable: true,
             cause: pinErr,
           });
-        }
-        if (pinErr instanceof Error && pinErr.name === 'AbortError') {
-          // The pin slice elapsed (the caller's signal is intact, checked
-          // above): one honest deadline, no second vault read, no fetch.
-          throw timedOutError(pinErr);
         }
         throw toApiError(pinErr);
       }

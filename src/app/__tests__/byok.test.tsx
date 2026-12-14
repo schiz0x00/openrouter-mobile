@@ -524,6 +524,49 @@ describe('creating a credential', () => {
     });
   });
 
+  it('sends all three Behaviour flags when their switches are on', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      createByokCredential: OPENAI,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+
+    await openCreateForm(result);
+    await typeSecret(result);
+
+    // The three Behaviour switches, by their merged label+detail names.
+    // The setters previously never executed in this suite (Fallback was
+    // only read mid-submit, for its disabled state), and every create
+    // assertion used a subset omitting the flags — so a swapped
+    // `is_fallback`/`is_required`/`is_byok_only` body field, or a
+    // mis-wired ToggleRow, shipped green while changing routing.
+    for (const label of [/^Fallback,/, /^Required,/, /^BYOK only,/]) {
+      const toggle = result.getByLabelText(label);
+      expect(toggle.props.accessibilityState).toMatchObject({ checked: false });
+      await fireEvent.press(toggle);
+      await waitFor(() =>
+        expect(result.getByLabelText(label).props.accessibilityState).toMatchObject({
+          checked: true,
+        })
+      );
+    }
+
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+    // The FULL create call object, not a subset: all three flags true.
+    expect((mockedOpenrouter.createByokCredential as jest.Mock).mock.calls[0][0]).toEqual({
+      provider: 'openai',
+      key: 'sk-proj-test',
+      name: undefined,
+      workspace_id: undefined,
+      is_fallback: true,
+      is_required: true,
+      is_byok_only: true,
+    });
+  });
+
   it('keeps the global scope submittable while workspaces are still loading', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
@@ -859,6 +902,9 @@ describe('provider filter pills are radios with counts (item 33)', () => {
       });
       const result = await renderScreen(<ByokScreen />);
       await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      // Pill display names ride the secondary providers read, which can
+      // land a beat after the credentials (slug fallback meanwhile).
+      await waitFor(() => expect(result.getByText('OpenAI · 1')).toBeTruthy());
 
       const radios = result.getAllByRole('radio');
       const labels = radios.map((r) => r.props.accessibilityLabel);
@@ -1437,15 +1483,30 @@ describe('production-pass pins', () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
     await openCreateForm(result);
-    const cancelStyle = (result.getByLabelText('Cancel').props as { style?: unknown }).style;
-    expect(flattenedStyle(cancelStyle)).toMatchObject({});
-    const bases = walkStyles(result.root)
-      .map((style) => style.flexBasis)
-      .filter((value) => typeof value === 'number');
-    expect(bases).toContain(112);
-    expect(bases).toContain(168);
-    expect(bases).not.toContain(132);
-    expect(bases).not.toContain(200);
+    // Scoped to the two sheet actions themselves: each Button's `style`
+    // (the `flexBasis`) lands on its scaling wrapper — the box the parent
+    // lays out — reached by climbing from the labelled host Pressable.
+    // The old whole-tree walk passed on any unrelated node's 112/168
+    // anywhere in the tree, and its `toMatchObject({})` Cancel matcher
+    // matched every object, so a regressed sheet basis shipped green.
+    const flexBasisOf = (label: string): unknown => {
+      let node: unknown = result.getByLabelText(label);
+      while (node && typeof node === 'object') {
+        const style = (node as { props?: { style?: unknown } }).props?.style;
+        if (style) {
+          try {
+            const basis = (flattenedStyle(style) as Record<string, unknown>).flexBasis;
+            if (typeof basis === 'number') return basis;
+          } catch {
+            // A style function needing richer press state: keep climbing.
+          }
+        }
+        node = (node as { parent?: unknown }).parent;
+      }
+      return undefined;
+    };
+    expect(flexBasisOf('Cancel')).toBe(112);
+    expect(flexBasisOf('Add credential')).toBe(168);
   });
 
   it('replaces the form with the discard confirmation instead of stacking (#1)', async () => {
@@ -1535,7 +1596,9 @@ describe('production-pass pins', () => {
     expect(result.queryByText(/m\/four/)).toBeNull();
     await fireEvent.press(result.getByText('+2 more'));
     await waitFor(() => expect(result.getByText('Show less')).toBeTruthy());
-    expect(result.getByText(/m\/one, m\/two, m\/three, m\/four/)).toBeTruthy();
+    expect(
+      result.getByText(/m\/one, m\/two, m\/three, m\/four/, { includeHiddenElements: true })
+    ).toBeTruthy();
   });
 
   it('does not assert a zero count when the first load fails uncached (#7)', async () => {
@@ -1628,7 +1691,8 @@ describe('production-pass pins', () => {
       .getAllByRole('radio')
       .find(
         (node) =>
-          (node.props as { accessibilityLabel?: string }).accessibilityLabel === 'Alpha workspace'
+          (node.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          'Alpha workspace, alpha'
       );
     expect(radio).toBeTruthy();
     const radioStyle = flattenedStyle((radio?.props as { style?: unknown }).style) as Record<
@@ -1691,7 +1755,8 @@ describe('production-pass pins', () => {
       .getAllByRole('radio')
       .find(
         (node) =>
-          (node.props as { accessibilityLabel?: string }).accessibilityLabel === 'Alpha workspace'
+          (node.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          'Alpha workspace, alpha'
       );
     expect(radio?.props.accessibilityState).toMatchObject({ selected: true, disabled: true });
     const radioStyle = flattenedStyle((radio?.props as { style?: unknown }).style) as Record<
@@ -1850,6 +1915,34 @@ describe('production-pass pins', () => {
     await fireEvent.press(result.getByText('Show more workspaces (5 more)'));
     await waitFor(() => expect(result.getByText('Workspace 25')).toBeTruthy());
     expect(result.queryByText(/Show more workspaces/)).toBeNull();
+  });
+
+  it('caps the workspace picker at 100 mounted rows and names the remainder (#9)', async () => {
+    const roster = Array.from({ length: 130 }, (_, index) => ({
+      id: `ws_${index + 1}`,
+      name: `Workspace ${index + 1}`,
+      slug: `workspace-${index + 1}`,
+    }));
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      fetchWorkspaces: roster,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await fireEvent.press(result.getByLabelText('Workspace'));
+    await waitFor(() => expect(result.getByText('Workspace 1')).toBeTruthy());
+
+    // Page 20 → 40 → 60 → 80 → 100 (the cap): the mount count never exceeds
+    // the window, and the remainder is named instead of paged further.
+    for (let page = 0; page < 4; page += 1) {
+      await fireEvent.press(result.getByText(/Show more workspaces/));
+    }
+    await waitFor(() => expect(result.getByText('Workspace 100')).toBeTruthy());
+    expect(result.queryByText('Workspace 101')).toBeNull();
+    expect(result.queryByText(/Show more workspaces/)).toBeNull();
+    expect(result.getByText('30 more — refine search.')).toBeTruthy();
   });
 
   it('renders the checking-error retry instead of the Management gate (#16)', async () => {
@@ -2112,16 +2205,36 @@ describe('web announcements and paused retries', () => {
     });
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
-    // Mirror the models suite: this renderer surfaces the web
-    // `aria-checked` spread on the role node (falling back to the checked
-    // accessibility state), and keyboard events drive selection by hand.
+    // Strict `aria-checked` reads only (#21): the old helper fell back to
+    // `accessibilityState.selected` (FilterPill sets no `checked`), so
+    // dropping the hand-wired web spread — which RNW needs because it drops
+    // `accessibilityState` from the DOM — kept this green. This renderer
+    // strips `aria-*` before the host node, so read the prop where the
+    // spread actually lands: the composite Pressable's props, reached by
+    // walking the fiber chain (the `Button.test.tsx` flatPressableStyle
+    // pattern). The assertions below require the literal true/false prop.
     const all = result.getByRole('radio', { name: 'All providers, 2 credentials' });
     const openai = result.getByRole('radio', { name: 'OpenAI, 1 credential' });
-    const ariaChecked = (node: { props: Record<string, unknown> }) =>
-      node.props['aria-checked'] ??
-      (node.props.accessibilityState as { checked?: boolean; selected?: boolean } | undefined)
-        ?.checked ??
-      (node.props.accessibilityState as { selected?: boolean } | undefined)?.selected;
+    const ariaChecked = (node: { props: Record<string, unknown> }): unknown => {
+      type Fiber = {
+        type?: unknown;
+        memoizedProps?: Record<string, unknown>;
+        return?: Fiber | null;
+      };
+      let fiber = (node as unknown as { unstable_fiber?: Fiber }).unstable_fiber;
+      while (fiber) {
+        if (
+          typeof fiber.type === 'function' &&
+          (fiber.type as { name?: string }).name === 'Pressable' &&
+          fiber.memoizedProps != null &&
+          'aria-checked' in fiber.memoizedProps
+        ) {
+          return fiber.memoizedProps['aria-checked'];
+        }
+        fiber = fiber.return ?? undefined;
+      }
+      return undefined;
+    };
     expect(all.props.tabIndex).toBe(0);
     expect(openai.props.tabIndex).toBe(-1);
     expect(ariaChecked(all)).toBe(true);
@@ -2321,8 +2434,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
 
     // Every unselected row carries the reserved 16pt trailing placeholder
     // in its subtree, so selecting a row cannot reflow title/value sideways.
-    for (const title of ['Alpha workspace', 'Beta workspace']) {
-      const radio = result.getByLabelText(title);
+    for (const label of ['Alpha workspace, alpha', 'Beta workspace, beta'] as const) {
+      const radio = result.getByLabelText(label);
       let hasReservedSlot = false;
       walk(radio, (node) => {
         const style = (node.props as { style?: unknown } | undefined)?.style;
@@ -2339,8 +2452,9 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     const radioNames = result
       .getAllByRole('radio')
       .map((node) => (node.props as { accessibilityLabel?: string }).accessibilityLabel);
-    expect(radioNames).toContain('Alpha workspace');
-    expect(radioNames).toContain('Beta workspace');
+    // Same-named workspaces stay distinguishable to SR by slug (#12).
+    expect(radioNames).toContain('Alpha workspace, alpha');
+    expect(radioNames).toContain('Beta workspace, beta');
   });
 
   it('claims only reported order in the header and states the runtime fallback rule in the footer (#5)', async () => {
@@ -2415,10 +2529,15 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     expect(secondKey).toHaveLength(firstKey.length);
     await typeSecret(result, firstKey);
     // Select-all + paste the corrected key: equal length, delta 0 — the old
-    // growth->1 registration test missed exactly this replacement.
-    await fireEvent.changeText(result.getByTestId('byok-secret'), secondKey);
-
+    // growth->1 registration test missed exactly this replacement. A real
+    // paste means the clipboard holds the new value at paste time (#17):
+    // the sheet confirms the genuine re-paste against the clipboard async.
     clipboardMock.getStringAsync.mockImplementation(async () => secondKey);
+    await fireEvent.changeText(result.getByTestId('byok-secret'), secondKey);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
     clipboardMock.setStringAsync.mockClear();
     await expect(clearCopiedSecretNow()).resolves.toBe(true);
     expect(clipboardMock.setStringAsync).toHaveBeenCalledWith('');
@@ -2579,7 +2698,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     }
   });
 
-  it('announces the resulting count on Clear filter and lands focus on the All pill (#19)', async () => {
+  it('auto-clears an orphaned filter, announces the count and lands focus on the All pill (#10/#19)', async () => {
     const announceSpy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2606,11 +2725,12 @@ describe('gauntlet round 7 pins (fix-3)', () => {
       await act(async () => {
         await client?.refetchQueries({ queryKey: ['byok', 'management', 1], exact: true });
       });
-      await waitFor(() => expect(result.getByText('Clear filter')).toBeTruthy());
-
+      // The orphaned filter clears itself (#10): the selected provider is
+      // gone, so the list returns to unfiltered with the landing
+      // announcement and focus on the always-mounted All pill — there is
+      // no filtered-empty state left for a manual Clear filter to rescue.
       announceSpy.mockClear();
       focusSpy.mockClear();
-      await fireEvent.press(result.getByText('Clear filter'));
       await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
       await waitFor(() => expect(announceSpy).toHaveBeenCalledWith('2 credentials shown'));
       if (Platform.OS === 'ios') expect(focusSpy).toHaveBeenCalled();
@@ -2620,7 +2740,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     }
   });
 
-  it('uses singular grammar in the settled-filter announcement for a single credential (#8)', async () => {
+  it('auto-clears the orphaned filter silently when the rail unmounts (#8/#10)', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2644,10 +2764,13 @@ describe('gauntlet round 7 pins (fix-3)', () => {
       await act(async () => {
         await client?.refetchQueries({ queryKey: ['byok', 'management', 1], exact: true });
       });
-      await waitFor(() => expect(spy).toHaveBeenCalledWith('0 of 1 credential shown'), {
-        timeout: 3000,
-      });
+      // Only one provider remains, so the rail unmounts and the landing is
+      // not armed (#10): the orphaned filter clears, the unfiltered list
+      // returns, and no stale "0 shown" announcement (in either grammar)
+      // fires for a filter that no longer exists.
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
       expect(spy).not.toHaveBeenCalledWith('0 of 1 credentials shown');
+      expect(spy).not.toHaveBeenCalledWith('0 of 1 credential shown');
     } finally {
       spy.mockRestore();
     }
@@ -2672,5 +2795,311 @@ describe('gauntlet round 7 pins (fix-3)', () => {
       openURL.mockRestore();
       spy.mockRestore();
     }
+  });
+});
+
+describe('gauntlet round 8 pins (fix-1)', () => {
+  it('suppresses the intro notice when the loaded list is empty (#0)', async () => {
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('No provider credentials')).toBeTruthy());
+    // The educational block sits above the FlatList empty slot; with
+    // nothing visible it burying the recovery CTA below the fold was the
+    // defect — the empty state itself stays.
+    expect(result.queryByText('Your provider keys, held by OpenRouter')).toBeNull();
+    expect(result.queryByText(/Providers include OpenAI, Anthropic and Google/)).toBeNull();
+  });
+
+  it('does not describe a disabled unrestricted credential as currently usable (#4)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [{ ...OPENAI, disabled: true }], totalCount: 1 },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() =>
+      expect(
+        result.getByText('No allowlists — currently disabled, so no key can use it until enabled')
+      ).toBeTruthy()
+    );
+    // The aggregate header warning must not claim the disabled credential
+    // "can be spent by any key"; it qualifies the disabled state instead.
+    expect(result.queryByText(/can be spent by any key/)).toBeNull();
+    expect(result.getByText(/currently disabled, so no key can spend/)).toBeTruthy();
+  });
+
+  it('keeps allowlist sizes for a disabled restricted credential, prefixed (#4)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [{ ...RESTRICTED, disabled: true }], totalCount: 1 },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() =>
+      expect(
+        result.getByText(
+          'Currently disabled — Models: 2 allowed · OpenRouter keys: 1 allowed · Users: any'
+        )
+      ).toBeTruthy()
+    );
+  });
+
+  it('de-emphasizes a disabled credential title like the Keys screen (#2)', async () => {
+    givenApi({
+      fetchByokCredentials: {
+        data: [OPENAI, { ...ANTHROPIC, disabled: true }],
+        totalCount: 2,
+      },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+    const colorOf = (text: string) =>
+      (StyleSheet.flatten(result.getByText(text).props.style as never) as { color?: string }).color;
+    expect(colorOf('CI runner')).not.toBe(colorOf('Work laptop'));
+    expect(result.getByText('Disabled')).toBeTruthy();
+  });
+
+  it('announces reported order, never try position, in the row label (#20)', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    expect(result.getByLabelText(/reported order 1/)).toBeTruthy();
+    expect(result.queryByLabelText(/try position/)).toBeNull();
+    expect(result.queryByLabelText(/try order/)).toBeNull();
+  });
+
+  it('moves the scope consequence below the Segmented, selection-aware (#1)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      fetchWorkspaces: [WORKSPACE],
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await typeSecret(result);
+    await waitFor(() =>
+      expect(
+        result.getByText('Global means every workspace on the account can use this key.')
+      ).toBeTruthy()
+    );
+    await fireEvent.press(result.getByLabelText('Workspace'));
+    await waitFor(() =>
+      expect(
+        result.getByText(
+          'Workspace scope means only the workspace you pick below can use this key.'
+        )
+      ).toBeTruthy()
+    );
+    expect(
+      result.queryByText('Global means every workspace on the account can use this key.')
+    ).toBeNull();
+  });
+
+  it('blanks the first-pasted secret on submit after a one-character correction (#17)', async () => {
+    clipboardMock.getStringAsync.mockImplementation(async () => 'sk-firstpaste');
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      createByokCredential: OPENAI,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    await typeSecret(result, 'sk-firstpaste');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // Correct one character by typing: the field now holds the corrected
+    // value, but the system clipboard still holds the first paste.
+    await fireEvent.changeText(result.getByTestId('byok-secret'), 'sk-firstpastf');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    clipboardMock.setStringAsync.mockClear();
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(clipboardMock.setStringAsync).toHaveBeenCalledWith(''));
+  });
+
+  it('announces shown/hidden on reveal even without field focus (#13)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchProviders: PROVIDER_CATALOGUE });
+      const result = await renderScreen(<ByokScreen />);
+      await openCreateForm(result);
+      await typeSecret(result);
+      spy.mockClear();
+      // No field focus/blur precedes this press (the SR eye-button path).
+      await fireEvent.press(result.getByLabelText('Show the provider key'));
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('Provider key shown'));
+      await fireEvent.press(result.getByLabelText('Hide the provider key'));
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('Provider key hidden'));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('does not flip reveal when a rejecting capture await was superseded by typing (#18)', async () => {
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    let rejectPrevent: (error: unknown) => void = () => {};
+    prevent.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectPrevent = reject as (error: unknown) => void;
+        })
+    );
+    givenApi({ fetchProviders: PROVIDER_CATALOGUE });
+    const result = await renderScreen(<ByokScreen />);
+    await openCreateForm(result);
+    await typeSecret(result);
+    // Dispatch the press without awaiting the handler's async tail (the
+    // connect suite's deferred-engage pattern): fireEvent returns after
+    // dispatch while toggleReveal still awaits the engage.
+    await fireEvent.press(result.getByLabelText('Show the provider key'));
+    // Typing during the engage masks + releases — the exact signal the
+    // catch branch must respect instead of flipping reveal back on.
+    await fireEvent.changeText(result.getByTestId('byok-secret'), 'sk-proj-test2');
+    await act(async () => {
+      rejectPrevent(new Error('unavailable'));
+    });
+    expect(result.getByLabelText('Show the provider key')).toBeTruthy();
+    expect(result.queryByLabelText('Hide the provider key')).toBeNull();
+    prevent.mockImplementation(async () => undefined);
+  });
+
+  it('announces the choices when hardware back hits the discard confirmation (#16)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({
+        fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+        fetchProviders: PROVIDER_CATALOGUE,
+      });
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      await openCreateForm(result);
+      await typeSecret(result);
+      await fireEvent.press(
+        result.getByTestId('byok-create-sheet-scrim', { includeHiddenElements: true })
+      );
+      await waitFor(() =>
+        expect(result.getByText('Discard changes to this credential?')).toBeTruthy()
+      );
+      spy.mockClear();
+      await pressHardwareBack(result);
+      expect(spy).toHaveBeenCalledWith('Choose Keep editing or Discard changes');
+      // The swallow itself is unchanged: the confirmation is still up.
+      expect(result.getByText('Discard changes to this credential?')).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('leaves the secret field without a truncating maxLength (#21)', async () => {
+    givenApi({ fetchProviders: PROVIDER_CATALOGUE });
+    const result = await renderScreen(<ByokScreen />);
+    await openCreateForm(result);
+    expect(
+      (result.getByTestId('byok-secret').props as { maxLength?: number }).maxLength
+    ).toBeUndefined();
+  });
+
+  it('disables Load more while the toggle-restore walk runs (#7)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+        async (params?: { offset?: number }) =>
+          params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+      );
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      await fireEvent.press(result.getByText('Load more credentials'));
+      await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+      givenApiFailure(
+        'updateByokCredential',
+        new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+      );
+      await fireEvent.press(result.getAllByText('Disable')[1] as never);
+      await waitFor(() => expect(result.queryByText('CI runner')).toBeNull());
+
+      let rejectWalk: (error: unknown) => void = () => {};
+      (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+        async (params?: { offset?: number }) => {
+          if (params?.offset)
+            return new Promise((_, reject) => {
+              rejectWalk = reject;
+            });
+          return { data: [OPENAI], totalCount: 2 };
+        }
+      );
+      await fireEvent.press(result.getByLabelText('Retry'));
+      await waitFor(() =>
+        expect(
+          result.getByLabelText('Load more credentials').props.accessibilityState
+        ).toMatchObject({
+          disabled: true,
+        })
+      );
+      await act(async () => {
+        rejectWalk(
+          new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+        );
+      });
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith(expect.stringContaining("Couldn't reload that credential"))
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('gauntlet round 8 web pins (fix-1)', () => {
+  const originalOS = Platform.OS;
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('warns on web where a capture-protection resolve is a noop (#18/#24)', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchProviders: PROVIDER_CATALOGUE });
+    const result = await renderScreen(<ByokScreen />);
+    await openCreateForm(result);
+    await typeSecret(result);
+    await fireEvent.press(result.getByLabelText('Show the provider key'));
+    await waitFor(() =>
+      expect(
+        result.getByText(/Screen-capture protection is unavailable/, {
+          includeHiddenElements: true,
+        })
+      ).toBeTruthy()
+    );
+  });
+
+  it('gives provider rows one roving tab stop; arrows move focus only (#15)', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchProviders: PROVIDER_CATALOGUE });
+    const result = await renderScreen(<ByokScreen />);
+    await fireEvent.press(result.getByText('Add a credential'));
+    await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+    const openaiRow = result.getByRole('button', { name: 'OpenAI, openai' });
+    const anthropicRow = result.getByRole('button', { name: 'Anthropic, anthropic' });
+    // Rows sort by display name: Anthropic is first and holds the tab stop.
+    expect(anthropicRow.props.tabIndex).toBe(0);
+    expect(openaiRow.props.tabIndex).toBe(-1);
+    // Arrow navigation must not pick a provider (no form yet)...
+    await fireEvent(anthropicRow as never, 'onKeyDown', {
+      key: 'ArrowDown',
+      repeat: false,
+      preventDefault: jest.fn(),
+    });
+    expect(result.queryByTestId('byok-secret')).toBeNull();
+    // ...but Space activates the focused row.
+    await fireEvent(anthropicRow as never, 'onKeyDown', {
+      key: ' ',
+      repeat: false,
+      preventDefault: jest.fn(),
+    });
+    await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
   });
 });

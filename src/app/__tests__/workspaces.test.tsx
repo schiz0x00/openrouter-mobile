@@ -41,7 +41,7 @@
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
-import { AccessibilityInfo, Platform } from 'react-native';
+import { AccessibilityInfo, Linking, Platform } from 'react-native';
 
 import WorkspacesScreen from '../workspaces';
 import { ApiError } from '../../lib/api/errors';
@@ -131,6 +131,21 @@ async function expandCard(result: Awaited<ReturnType<typeof renderScreen>>, work
   await fireEvent.press(result.getByTestId(`workspace-expand-${workspaceId}`));
 }
 
+/**
+ * Refetches one workspace's budgets directly. Pull-to-refresh now invalidates
+ * only the exact list key (a prefix invalidate burst-refetched every opened
+ * card's budgets), so tests that need a budgets refetch drive that query
+ * itself — the tab-return/expand path it now relies on.
+ */
+async function invalidateBudgets(workspaceId = 'w1') {
+  const client = harnessQueryClients[harnessQueryClients.length - 1];
+  if (!client) throw new Error('harness query client missing');
+  const epoch = useCredentialStore.getState().epoch;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['workspaces', 'budgets', workspaceId, epoch] });
+  });
+}
+
 /** Depth-first search by host type (the removed findAllByType API). */
 function findAllByType(root: unknown, type: unknown): { props: Record<string, unknown> }[] {
   const found: { props: Record<string, unknown> }[] = [];
@@ -204,13 +219,18 @@ function hostTextProps(
   };
 }
 
-/** Captures the rendered Modal's `onDismiss` (the Sheet dismiss wrapper). */
-function captureModalOnDismiss(result: Awaited<ReturnType<typeof renderScreen>>): () => void {
-  type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
-  const holder: { node: TreeNode | null } = { node: null };
+type ModalTreeNode = {
+  key?: string | null;
+  props?: Record<string, unknown>;
+  children?: unknown[];
+};
+
+/** The rendered Modal node (its `key` is the editor instance nonce). */
+function findModalNode(result: Awaited<ReturnType<typeof renderScreen>>): ModalTreeNode | null {
+  const holder: { node: ModalTreeNode | null } = { node: null };
   const walk = (node: unknown): void => {
     if (!node || typeof node !== 'object' || holder.node) return;
-    const current = node as TreeNode;
+    const current = node as ModalTreeNode;
     if (
       typeof current.props?.testID === 'string' &&
       current.props.testID.startsWith('budget-editor-') &&
@@ -223,8 +243,14 @@ function captureModalOnDismiss(result: Awaited<ReturnType<typeof renderScreen>>)
     (Array.isArray(current.children) ? current.children : []).forEach(walk);
   };
   walk(result.root);
-  expect(holder.node).toBeTruthy();
-  return holder.node!.props!.onDismiss as () => void;
+  return holder.node;
+}
+
+/** Captures the rendered Modal's `onDismiss` (the Sheet dismiss wrapper). */
+function captureModalOnDismiss(result: Awaited<ReturnType<typeof renderScreen>>): () => void {
+  const node = findModalNode(result);
+  expect(node).toBeTruthy();
+  return node!.props!.onDismiss as () => void;
 }
 
 /** Opens the Sheet editor for one interval row. */
@@ -1141,12 +1167,9 @@ describe('round-5 corrections', () => {
     const result = await openEditor('Monthly');
     expect(result.getByTestId('budget-input-monthly').props.value).toBe('500');
 
-    // Another client removes the cap; a refetch now answers with none.
+    // Another client removes the cap; a budgets refetch now answers with none.
     (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockResolvedValue([]);
-    const list = result.getByTestId('workspaces-list');
-    await act(async () => {
-      list.props.refreshControl.props.onRefresh();
-    });
+    await invalidateBudgets();
     await waitFor(() => expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(2));
 
     // Frozen seed: the field, Remove cap and the clean (non-dirty) state hold.
@@ -1246,35 +1269,19 @@ describe('round-5 corrections', () => {
       .mockImplementation(() => undefined);
     try {
       const result = await openEditor('Monthly');
-      // Capture the Modal's onDismiss while the sheet is presented (a closed
-      // Modal renders no host to find). Walk the test-renderer tree to the
-      // Modal composite — the Sheet.test pattern.
-      type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
-      const holder: { node: TreeNode | null } = { node: null };
-      const walk = (node: unknown): void => {
-        if (!node || typeof node !== 'object' || holder.node) return;
-        const current = node as TreeNode;
-        if (
-          current.props?.testID === 'budget-editor-monthly' &&
-          typeof current.props?.onDismiss === 'function' &&
-          'visible' in (current.props ?? {})
-        ) {
-          holder.node = current;
-          return;
-        }
-        (Array.isArray(current.children) ? current.children : []).forEach(walk);
-      };
-      walk(result.root);
-      expect(holder.node).toBeTruthy();
-      const fireDismiss = holder.node!.props!.onDismiss as () => void;
+      // Capture the Modal's onDismiss while presented (the harness prunes a
+      // hidden Modal from the tree, and its mock never fires onDismiss
+      // itself). Production fires this prop when the live instance's visible
+      // flips false — which now happens on a stable-key instance instead of
+      // an unmount (RN never calls onDismiss on unmount).
+      const fireDismiss = captureModalOnDismiss(result);
 
       const field = result.getByTestId('budget-input-monthly');
       await userEvent.type(field, '250');
       await fireEvent.press(result.getByTestId('budget-save-monthly'));
       await waitFor(() => expect(result.queryByTestId('budget-save-monthly')).toBeNull());
 
-      // The sheet has closed; focus returns only once the Modal reports
-      // dismissal complete (Sheet's onDismiss), not from the close handler.
+      // The sheet closed via the real Save path first; now fire dismissal.
       spy.mockClear();
       await act(async () => {
         fireDismiss();
@@ -1292,18 +1299,16 @@ describe('round-5 corrections', () => {
     await waitFor(() => expect(result.getByText('1 capped')).toBeTruthy());
     expect(result.queryByText('Caps stale')).toBeNull();
 
-    // Collapse, then fail the refetch a pull-to-refresh triggers: the cached
-    // count stays, but the collapsed header must say it is stale.
+    // Collapse, then fail a budgets refetch (pull-to-refresh no longer
+    // refetches budgets — exact list invalidation): the cached count stays,
+    // but the collapsed header must say it is stale.
     await expandCard(result);
     await waitFor(() => expect(result.queryByTestId('budget-monthly')).toBeNull());
     givenApiFailure(
       'fetchWorkspaceBudgets',
       new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
     );
-    const list = result.getByTestId('workspaces-list');
-    await act(async () => {
-      list.props.refreshControl.props.onRefresh();
-    });
+    await invalidateBudgets();
     await waitFor(() => expect(result.getByText('Caps stale')).toBeTruthy());
     expect(result.getByText('1 capped')).toBeTruthy();
   });
@@ -1343,7 +1348,7 @@ describe('the parsed cap amount echo', () => {
     const result = await openEditor('Monthly');
     const field = result.getByTestId('budget-input-monthly');
     await userEvent.type(field, '12,50');
-    await waitFor(() => expect(result.getByText('$12.50')).toBeTruthy());
+    await waitFor(() => expect(result.getByText(/New cap \$12\.50/)).toBeTruthy());
   });
 });
 
@@ -1707,7 +1712,7 @@ describe('round-6 list integrity', () => {
     await waitFor(() =>
       expect(
         result.getByLabelText(
-          'Default text model, The model a request gets when it does not name one., openai/gpt-5'
+          'Default text model, The model a request gets when it does not name one, openai/gpt-5'
         )
       ).toBeTruthy()
     );
@@ -1838,6 +1843,26 @@ describe('load-more announcement (spillover #9)', () => {
       await fireEvent.press(result.getByText('Load more workspaces'));
       await waitFor(() => expect(result.getByText('Staging')).toBeTruthy());
       await waitFor(() => expect(spy).toHaveBeenCalledWith('2 workspaces shown'));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces the singular when the known total is one', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      // Empty page 1 under a positive total: Load more lives in the empty
+      // state, and its first page reports the account's only workspace.
+      (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+        async (params: { offset?: number }) =>
+          params?.offset === 0 ? { data: [WORKSPACE], totalCount: 1 } : { data: [], totalCount: 1 }
+      );
+      const result = await renderScreen(<WorkspacesScreen />);
+      await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+      await fireEvent.press(result.getByText('Load more workspaces'));
+      await waitFor(() => expect(spy).toHaveBeenCalledWith('Showing 1 of 1 workspace'));
     } finally {
       spy.mockRestore();
     }
@@ -2034,7 +2059,8 @@ describe('recording-scope flags', () => {
     await expandCard(result);
     await waitFor(() => expect(result.getByText('Observability broadcast')).toBeTruthy());
     expect(result.getByText('Data-discount logging')).toBeTruthy();
-    expect(result.getByText(/specific keys with their own logging scope/)).toBeTruthy();
+    // Both flags carry the qualification now (logging + sample rate).
+    expect(result.getAllByText(/specific keys with their own logging scope/)).toHaveLength(2);
   });
 
   it('omits the extra recording rows when unreported', async () => {
@@ -2053,7 +2079,7 @@ describe('budget editor preview slot and chevron', () => {
     expect(slot.props.style.minHeight).toBeGreaterThan(0);
     const field = result.getByTestId('budget-input-monthly');
     await userEvent.type(field, '12,50');
-    await waitFor(() => expect(result.getByText('$12.50')).toBeTruthy());
+    await waitFor(() => expect(result.getByText(/New cap \$12\.50/)).toBeTruthy());
     expect(result.getByTestId('budget-preview-slot-monthly')).toBeTruthy();
   });
 
@@ -2101,10 +2127,9 @@ describe('paused budgets read as stale', () => {
 
     onlineManager.setOnline(false);
     try {
-      const list = result.getByTestId('workspaces-list');
-      await act(async () => {
-        list.props.refreshControl.props.onRefresh();
-      });
+      // No fetch in flight: going offline idle (fetchStatus 'idle', not
+      // 'paused') must still mark retained caps stale — the card folds
+      // `!online` into its paused predicate.
       await waitFor(() => expect(result.getByText('Caps stale')).toBeTruthy());
       expect(result.getByTestId('workspace-expand-w1').props.accessibilityLabel).toContain(
         'caps stale, offline'
@@ -2283,10 +2308,7 @@ describe('optimistic rollback guard', () => {
     (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockResolvedValue([
       { ...MONTHLY_CAP, limit_usd: 99 },
     ]);
-    const list = result.getByTestId('workspaces-list');
-    await act(async () => {
-      list.props.refreshControl.props.onRefresh();
-    });
+    await invalidateBudgets();
     await waitFor(() => expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(2));
 
     deferred.reject?.(new ApiError({ kind: 'server', message: 'Save failed badly.' }));
@@ -2312,6 +2334,16 @@ describe('editor dismissal return focus', () => {
     try {
       const result = await openEditor('Monthly');
       const fireDismiss = captureModalOnDismiss(result);
+      // Close through the real Cancel path first (untouched amount closes
+      // directly): the frozen label must survive the close commit — it used
+      // to live on the editing target nullified by that very close, so the
+      // Android announcement read `undefined` and stayed silent. (The mock
+      // Modal never fires onDismiss itself, so fire the captured prop after
+      // the real close — the call production's visible flip now makes on
+      // the stable-key instance.)
+      await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+      await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
+      announceSpy.mockClear();
       await act(async () => {
         fireDismiss();
       });
@@ -2321,6 +2353,422 @@ describe('editor dismissal return focus', () => {
     } finally {
       platform.OS = originalOS;
       announceSpy.mockRestore();
+    }
+  });
+});
+
+/* -------- gauntlet round 8: expanded order, labels, shortfalls, failures -- */
+
+describe('expanded card order and description (Spend caps first)', () => {
+  it('leads with Spend caps, then defaults and flags, identifiers trailing', async () => {
+    givenApi({
+      fetchWorkspaces: [
+        {
+          ...WORKSPACE,
+          description: 'Primary production account for the main app',
+          default_text_model: 'openai/gpt-5',
+        },
+      ],
+      fetchWorkspaceBudgets: [MONTHLY_CAP],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('Spend caps')).toBeTruthy());
+    const leaves = subtreeText(result.root);
+    const indexOf = (text: string) => leaves.indexOf(text);
+    expect(indexOf('Spend caps')).toBeGreaterThanOrEqual(0);
+    expect(indexOf('Spend caps')).toBeLessThan(indexOf('Default text model'));
+    expect(indexOf('Default text model')).toBeLessThan(indexOf('BYOK spend in budgets'));
+    expect(indexOf('BYOK spend in budgets')).toBeLessThan(indexOf('Slug'));
+    expect(indexOf('Slug')).toBeLessThan(indexOf('Description'));
+    // The description is a labelled, line-capped block, not bare caption text
+    // wedged between ID and default rows.
+    expect(result.getByText('Description')).toBeTruthy();
+    expect(
+      hostTextProps(result.root, 'Primary production account for the main app')?.numberOfLines
+    ).toBe(5);
+  });
+});
+
+describe('header and default-row accessible names', () => {
+  it('does not duplicate "caps unread" in the header name', async () => {
+    givenApiFailure(
+      'fetchWorkspaceBudgets',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('Caps unread')).toBeTruthy());
+    const label = result.getByTestId('workspace-expand-w1').props.accessibilityLabel as string;
+    expect(label).not.toContain('Caps unread, caps unread');
+    expect(label.split('Caps unread')).toHaveLength(2);
+  });
+
+  it('expands "incl." to "including" in the header accessible name', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, reset_interval: null, limit_usd: 5000 }],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('1 capped · incl. lifetime')).toBeTruthy());
+    const label = result.getByTestId('workspace-expand-w1').props.accessibilityLabel as string;
+    expect(label).toContain('1 capped · including lifetime');
+    expect(label).not.toContain('incl.');
+  });
+
+  it('keeps every default-row label free of the "one.," double punctuation', async () => {
+    givenApi({
+      fetchWorkspaces: [
+        {
+          ...WORKSPACE,
+          default_text_model: 'openai/gpt-5',
+          default_image_model: 'openai/gpt-image-1',
+          default_provider_sort: 'throughput',
+          default_guardrail_id: 'guard-1',
+        },
+      ],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(
+        result.getByLabelText(
+          'Default image model, The image model when an image request names none, openai/gpt-image-1'
+        )
+      ).toBeTruthy()
+    );
+    expect(
+      result.getByLabelText(
+        'Provider order, How providers are ranked for the same model, throughput'
+      )
+    ).toBeTruthy();
+    expect(
+      result.getByLabelText(
+        'Default guardrail, Guardrail used when a request does not name one, guard-1'
+      )
+    ).toBeTruthy();
+  });
+});
+
+describe('sampling copy with per-key logging scope', () => {
+  it('does not flatly contradict the logging flag when per-key ids are reported', async () => {
+    givenApi({
+      fetchWorkspaces: [
+        {
+          ...WORKSPACE,
+          is_observability_io_logging_enabled: false,
+          io_logging_api_key_ids: [7, 8],
+        },
+      ],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(result.getAllByText(/specific keys with their own logging scope/)).toHaveLength(2)
+    );
+    // Both the logging flag and the sample-rate flag carry the qualification.
+    expect(result.getAllByText(/may still be stored/).length).toBeGreaterThanOrEqual(2);
+    expect(
+      result.queryByText(
+        'Text is not being stored for this workspace, so this rate does not currently apply.'
+      )
+    ).toBeNull();
+  });
+});
+
+describe('duplicate read-only cadences', () => {
+  it('does not promise an edit for a duplicated lifetime budget', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [
+        { ...MONTHLY_CAP, reset_interval: null, limit_usd: 5000 },
+        { ...MONTHLY_CAP, id: 'b2', reset_interval: null, limit_usd: 7000 },
+      ],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByTestId('budget-duplicate-lifetime-0')).toBeTruthy());
+    expect(result.getByText(/also read-only here/)).toBeTruthy();
+    expect(result.queryByText(/Only the first one listed above can be edited here/)).toBeNull();
+  });
+});
+
+describe('empty first page with a positive total', () => {
+  it('reports the total instead of asserting "No workspaces", with one Load more', async () => {
+    givenApi({ fetchWorkspaces: { data: [], totalCount: 3 } });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('No workspaces listed yet')).toBeTruthy());
+    expect(result.getByText(/reports 3 workspaces for this account/)).toBeTruthy();
+    expect(result.queryByText('No workspaces')).toBeNull();
+    // The remedy lives in the empty state; the footer does not duplicate it.
+    expect(result.getAllByText('Load more workspaces')).toHaveLength(1);
+  });
+
+  it('qualifies the BYOK-excluded count to those shown under a shortfall', async () => {
+    givenApi({
+      fetchWorkspaces: {
+        data: [{ ...WORKSPACE, include_byok_in_budgets: false }],
+        totalCount: 40,
+      },
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() =>
+      expect(result.getByText(/1 of those shown not counting your own provider keys/)).toBeTruthy()
+    );
+  });
+});
+
+describe('budget editor untouched save and preview', () => {
+  it('disables Save for the seeded amount and suppresses the preview until a real change', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await openEditor('Monthly');
+    const saveState = () =>
+      hostWithTextAndState(result.root, 'Save cap')?.props.accessibilityState as
+        { disabled?: boolean } | undefined;
+    // Untouched seed ($500): no PUT (it could resurrect a cap removed
+    // elsewhere while the sheet was open), and no bare '$500.00' preview.
+    expect(saveState()).toMatchObject({ disabled: true });
+    expect(result.queryByText(/New cap/)).toBeNull();
+
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, '0');
+    await waitFor(() =>
+      expect(result.getByText(/A cap has to be above \$0\./, { includeHiddenElements: true }))
+    );
+    // '$0.00' under its own error reads as a stray second value.
+    expect(result.queryByText(/New cap/)).toBeNull();
+    expect(saveState()).toMatchObject({ disabled: true });
+
+    await userEvent.clear(field);
+    await userEvent.type(field, '250');
+    await waitFor(() => expect(result.getByText(/New cap \$250\.00/)).toBeTruthy());
+    expect(saveState()).toMatchObject({ disabled: false });
+    expect(mockedOpenrouter.upsertWorkspaceBudget).not.toHaveBeenCalled();
+  });
+});
+
+describe('budget rollback restore (stored-token guard)', () => {
+  it('restores the pre-patch cap when the save fails and the refetch also fails', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    (mockedOpenrouter.upsertWorkspaceBudget as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'server', message: 'Save failed badly.' })
+    );
+    const result = await openEditor('Monthly');
+    const field = result.getByTestId('budget-input-monthly');
+    await userEvent.clear(field);
+    await userEvent.type(field, '250');
+    // The post-error refetch fails too, so only a real rollback can put the
+    // pre-patch $500 back — the old reference guard never fired (structural
+    // sharing minted a new array) and the phantom $250 stayed as truth.
+    (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockRejectedValue(
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    await fireEvent.press(result.getByTestId('budget-save-monthly'));
+    await waitFor(() => expect(result.getByText('Save failed badly.')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.getByText(/Discard changes\?/)).toBeTruthy());
+    await fireEvent.press(result.getByTestId('budget-discard-monthly'));
+    await waitFor(() => expect(result.getByText('$500.00')).toBeTruthy());
+    expect(result.queryByText('$250.00')).toBeNull();
+  });
+});
+
+describe('native announcement of async failures', () => {
+  it('announces a failed save', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      givenApiFailure(
+        'upsertWorkspaceBudget',
+        new ApiError({ kind: 'server', message: 'Save failed badly.' })
+      );
+      const result = await openEditor('Monthly');
+      const field = result.getByTestId('budget-input-monthly');
+      await userEvent.clear(field);
+      await userEvent.type(field, '250');
+      spy.mockClear();
+      await fireEvent.press(result.getByTestId('budget-save-monthly'));
+      await waitFor(() => expect(result.getByText('Save failed badly.')).toBeTruthy());
+      expect(spy).toHaveBeenCalledWith('Save failed badly.');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces a failed load-more', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+        async (params: { offset?: number }) => {
+          if (params?.offset === 1) {
+            throw new ApiError({ kind: 'server', message: 'Load more failed badly.' });
+          }
+          return { data: [WORKSPACE], totalCount: 3 };
+        }
+      );
+      const result = await renderScreen(<WorkspacesScreen />);
+      await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+      spy.mockClear();
+      await fireEvent.press(result.getByText('Load more workspaces'));
+      await waitFor(() => expect(result.getByText('Load more failed badly.')).toBeTruthy());
+      expect(spy).toHaveBeenCalledWith('Load more failed badly.');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('load-more stall remedy and stale error clearing', () => {
+  it('offers an operable Refresh list beside the stall text', async () => {
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 1 ? { data: [], totalCount: 3 } : { data: [WORKSPACE], totalCount: 3 }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() =>
+      expect(result.getByText(/returned no rows for the next page but reports more/)).toBeTruthy()
+    );
+    await fireEvent.press(result.getByText('Refresh list'));
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    expect(result.queryByText(/returned no rows for the next page but reports more/)).toBeNull();
+  });
+
+  it('restores Load more on refresh after exhaustion even when page 1 is deep-identical', async () => {
+    // The load-more page reports a total the shown rows already cover, so
+    // the empty page latches exhaustion while page 1's total still shows a
+    // shortfall — the footer offers refresh as the only way back.
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 1 ? { data: [], totalCount: 1 } : { data: [WORKSPACE], totalCount: 3 }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() => expect(result.getByText(/returned no further workspaces/)).toBeTruthy());
+    expect(result.queryByText('Load more workspaces')).toBeNull();
+
+    // The refresh refetches a deep-identical page 1: structural sharing
+    // preserves its identity, so the anchoredPage reset never fires — the
+    // settled refresh itself must clear the latch ("pull to refresh").
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      list.props.refreshControl.props.onRefresh();
+    });
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    expect(result.queryByText(/returned no further workspaces/)).toBeNull();
+  });
+
+  it('clears a stale first-load-more error when a refresh lands a new page 1', async () => {
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (params?.offset === 1) {
+          throw new ApiError({ kind: 'server', message: 'Load more failed badly.' });
+        }
+        return { data: [WORKSPACE], totalCount: 3 };
+      }
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('Load more workspaces')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more workspaces'));
+    await waitFor(() => expect(result.getByText('Load more failed badly.')).toBeTruthy());
+
+    // A successful refresh with a genuinely new page 1: the failed first
+    // load-more left extras empty and the cursor null, which used to keep
+    // the stale footer error anchored forever.
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockResolvedValue({
+      data: [{ ...WORKSPACE, name: 'Production v2' }],
+      totalCount: 3,
+    });
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      list.props.refreshControl.props.onRefresh();
+    });
+    await waitFor(() => expect(result.getByText('Production v2')).toBeTruthy());
+    await waitFor(() => expect(result.queryByText('Load more failed badly.')).toBeNull());
+  });
+});
+
+describe('offline-idle retained states', () => {
+  it('disables the list refresh Retry while offline with no fetch in flight', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('1 workspace')).toBeTruthy());
+    onlineManager.setOnline(false);
+    try {
+      await waitFor(() =>
+        expect(result.getByText(/showing the last workspace list we loaded/)).toBeTruthy()
+      );
+      const retryState = () =>
+        hostWithTextAndState(result.root, 'Retry')?.props.accessibilityState as
+          { disabled?: boolean } | undefined;
+      await waitFor(() => expect(retryState()).toMatchObject({ disabled: true }));
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+});
+
+describe('refresh scope and list tuning', () => {
+  it('does not refetch opened cards’ budgets on pull-to-refresh', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('$500.00')).toBeTruthy());
+    expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(1);
+    const callsBefore = (mockedOpenrouter.fetchWorkspaces as jest.Mock).mock.calls.length;
+    const list = result.getByTestId('workspaces-list');
+    await act(async () => {
+      list.props.refreshControl.props.onRefresh();
+    });
+    await waitFor(() =>
+      expect((mockedOpenrouter.fetchWorkspaces as jest.Mock).mock.calls.length).toBeGreaterThan(
+        callsBefore
+      )
+    );
+    expect(mockedOpenrouter.fetchWorkspaceBudgets).toHaveBeenCalledTimes(1);
+  });
+
+  it('tunes the FlatList like Keys (6/5/3)', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByTestId('workspaces-list')).toBeTruthy());
+    const list = result.getByTestId('workspaces-list');
+    expect(list.props.windowSize).toBe(3);
+    expect(list.props.initialNumToRender).toBe(6);
+    expect(list.props.maxToRenderPerBatch).toBe(5);
+  });
+});
+
+describe('empty-state external open single-flight', () => {
+  it('fires one browser open on a double press', async () => {
+    givenApi({ fetchWorkspaces: { data: [], totalCount: 0 } });
+    let resolveOpen: ((value: void) => void) | undefined;
+    const openURL = jest.spyOn(Linking, 'openURL').mockImplementation(
+      (() =>
+        new Promise<void>((resolve) => {
+          resolveOpen = resolve;
+        })) as never
+    );
+    try {
+      const result = await renderScreen(<WorkspacesScreen />);
+      await waitFor(() =>
+        expect(result.getByText('Workspaces at openrouter.ai/workspaces')).toBeTruthy()
+      );
+      const button = result.getByText('Workspaces at openrouter.ai/workspaces');
+      await fireEvent.press(button);
+      await fireEvent.press(button);
+      expect(openURL).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        resolveOpen?.();
+      });
+    } finally {
+      openURL.mockRestore();
     }
   });
 });

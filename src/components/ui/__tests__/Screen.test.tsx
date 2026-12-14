@@ -14,7 +14,9 @@
 
 import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
-import { Platform, StyleSheet } from 'react-native';
+import { Platform, StyleSheet, Text as RNText } from 'react-native';
+
+import { useScreenRefreshDisabled } from '../Screen';
 
 import { Screen, ScreenChromeProvider, ScreenTitle } from '@/components/ui';
 import { useCredentialStore } from '@/state/credential';
@@ -388,6 +390,80 @@ describe('Screen scroll chrome', () => {
     expect(pastControl?.enabled).toBe(true);
   });
 
+  it('colours the pull spinner textTertiary on Android too, never the accent', async () => {
+    // `colors` is Android-only while `tintColor` is iOS-only: pinning only
+    // `tintColor` left the Android spinner brand-bright accent, against the
+    // §6.9 rule the comment above the control states.
+    capturedTheme = null;
+    const result = await renderScreen(
+      <>
+        <ThemeProbe />
+        <Screen
+          testID="the-screen"
+          onRefresh={() => {}}
+          refreshing={false}
+          refreshTitle={undefined}
+        >
+          <ScreenTitle title="Overview" />
+        </Screen>
+      </>
+    );
+    const control = (
+      result.getByTestId('the-screen').props.refreshControl as
+        { props: { tintColor?: string; colors?: string[] } } | undefined
+    )?.props;
+    const theme = () => capturedTheme;
+    expect(control?.tintColor).toBe(theme()?.colors.textTertiary);
+    expect(control?.colors).toEqual([theme()?.colors.textTertiary]);
+    expect(control?.colors).not.toContain(theme()?.colors.accent);
+  });
+
+  function RefreshDisabledProbe() {
+    const disabled = useScreenRefreshDisabled();
+    return <RNText testID="refresh-disabled-probe">{disabled ? 'disabled' : 'enabled'}</RNText>;
+  }
+
+  it('publishes the deadline-retired disabled state to scroll={false} descendants', async () => {
+    // A list-owning screen renders its own RefreshControl inside Screen;
+    // the hook is how that control learns the wait is still running — and,
+    // critically, that it has retired at the deadline via Screen's own
+    // wake, with no parent re-render to recompute a local boolean.
+    jest.useFakeTimers();
+    try {
+      const result = await renderScreen(
+        <Screen
+          scroll={false}
+          onRefresh={() => {}}
+          refreshing={false}
+          refreshDisabledUntil={Date.now() + 30_000}
+          refreshTitle={undefined}
+        >
+          <RefreshDisabledProbe />
+        </Screen>
+      );
+      expect(result.getByTestId('refresh-disabled-probe').props.children).toBe('disabled');
+
+      await act(async () => {
+        jest.advanceTimersByTime(30_000);
+      });
+      expect(result.getByTestId('refresh-disabled-probe').props.children).toBe('enabled');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('publishes refreshDisabled (boolean form) and defaults to enabled outside Screen', async () => {
+    const inside = await renderScreen(
+      <Screen scroll={false} refreshDisabled>
+        <RefreshDisabledProbe />
+      </Screen>
+    );
+    expect(inside.getByTestId('refresh-disabled-probe').props.children).toBe('disabled');
+
+    const outside = await renderScreen(<RefreshDisabledProbe />);
+    expect(outside.getByTestId('refresh-disabled-probe').props.children).toBe('enabled');
+  });
+
   // react-native-web supplies `hovered` to the style callback at runtime;
   // the host element's style arrives pre-resolved at rest, so drive the
   // composite Pressable's own callback directly (the `Display.test`
@@ -433,9 +509,12 @@ describe('Screen scroll chrome', () => {
     expect(hovered.borderColor).toBe(capturedTheme?.colors.borderStrong);
   });
 
-  it('takes surfacePressed on press', async () => {
+  it('takes surfacePressed on press, with no pressed opacity over the wash', async () => {
     const pressed = await flatPillStyleFor({ refreshing: false }, { pressed: true });
     expect(pressed.backgroundColor).toBe(capturedTheme?.colors.surfacePressed);
+    // Compositing press opacity over the wash washes the accent caption
+    // below the house contrast rule; the fill change alone is the feedback.
+    expect(pressed.opacity).toBeUndefined();
   });
 
   it('does not wash on hover while refreshing', async () => {

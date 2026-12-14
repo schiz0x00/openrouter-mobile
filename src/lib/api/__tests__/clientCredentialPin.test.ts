@@ -163,10 +163,13 @@ describe('request: the credential is pinned for the whole logical request', () =
     expect(calls).toHaveLength(0);
   });
 
-  it('spends a single bounded deadline on a hung vault for a write — one read, no fetch', async () => {
+  it('spends a single bounded slice on a hung vault for a write — one read, no fetch, secure-store copy', async () => {
     // A vault that never answers: the pin slice (min(timeoutMs, 2s)) is the
     // only deadline. Falling back would read a second time and arm a second
     // deadline inside `attempt` — allowed for GETs, forbidden for writes.
+    // The slice bounds only the local vault read and no HTTP request was
+    // ever sent, so the failure is the secure store — never "OpenRouter
+    // took too long to respond."
     mockLoadCredential.mockImplementation(() => new Promise<string | null>(() => {}));
     const calls = stubFetch([{ status: 200, body: {} }]);
 
@@ -177,7 +180,9 @@ describe('request: the credential is pinned for the whole logical request', () =
       timeoutMs: 50,
     }).catch((e: unknown) => e)) as ApiError;
 
-    expect(error.kind).toBe('timeout');
+    expect(error.kind).toBe('unknown');
+    expect(error.message).toBe('Secure store unavailable.');
+    expect(error.retryable).toBe(true);
     expect(mockLoadCredential).toHaveBeenCalledTimes(1);
     expect(calls).toHaveLength(0);
   });
@@ -220,6 +225,15 @@ describe('request: the credential is pinned for the whole logical request', () =
     const error = (await request({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
 
     expect(error.kind).toBe('unauthorized');
+    // This transport provably sent no credential: it must say so via the
+    // `authenticated: false` contract (which is what stops the credential
+    // store's tier-remedy rebuild from swapping in "create a new key at
+    // …/management-keys" advice for a key that does not exist), suppress
+    // any kind-derived link explicitly, and use key vocabulary.
+    expect(error.authenticated).toBe(false);
+    expect(error.remedyUrl).toBeNull();
+    expect(error.message).toBe('No key is connected.');
+    expect(error.remedy).toBe('Connect a key in Settings.');
     expect(mockLoadCredential).toHaveBeenCalledTimes(1);
     expect(calls).toHaveLength(0);
   });

@@ -60,7 +60,7 @@ or suspension."* Every answer below is the true answer, not the lowest-risk answ
 ### Category
 | Question | Answer |
 |---|---|
-| Which category best describes your app? | **Utility / Productivity / Developer tool** (not a game) |
+| Which category best describes your app? | **Business** (not a game) — see `play-store-listing.md` § "App category and type" (alternative: Productivity; Google offers no "Developer Tools" category, and "Tools" means device utilities) |
 
 ### Violence
 | Does your app contain depictions of violence? | **No** |

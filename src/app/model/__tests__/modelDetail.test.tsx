@@ -18,7 +18,7 @@
 import * as Clipboard from 'expo-clipboard';
 import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
-import { AccessibilityInfo, Linking, PixelRatio, Platform, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Dimensions, Linking, Platform, StyleSheet } from 'react-native';
 import React from 'react';
 
 import ModelDetailScreen from '../[id]';
@@ -106,6 +106,19 @@ const ENDPOINTS = [endpoint('Amazon Bedrock', 'amazon-bedrock', 0.00000006, 0.00
  * opt back in explicitly.
  */
 const VIS = { includeHiddenElements: true } as const;
+
+/**
+ * Pin the window font scale the shared `useDisplayFontScale` store seeds
+ * from on first subscribe (#1) — a PixelRatio spy no longer
+ * reaches this screen, which deleted both of its one-shot reads. Restore
+ * with `spy.mockRestore()` in the test's `finally`, like the Controls
+ * suite's Segmented tests.
+ */
+function givenFontScale(fontScale: number) {
+  return jest
+    .spyOn(Dimensions, 'get')
+    .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale }) as never);
+}
 
 async function renderModel(model: object = MODEL, endpoints: object[] = ENDPOINTS) {
   givenApi({
@@ -569,10 +582,16 @@ describe('provider variants: half-priced, unpriced, windows, meta', () => {
       }),
     ]);
 
-    await waitFor(() => expect(result.getByText('850 ms · 43 tok/s · FP8')).toBeTruthy());
+    // One trailing window for both 30-minute samples (they are
+    // `*_last_30m` fields, like the explicitly-windowed uptime beside them).
+    await waitFor(() =>
+      expect(result.getByText('850 ms · 43 tok/s · last 30 min · FP8')).toBeTruthy()
+    );
     const summary = result.getByLabelText(/Meta Provider, route meta/);
-    expect(summary.props.accessibilityLabel).toContain('latency 850 ms');
-    expect(summary.props.accessibilityLabel).toContain('throughput 43 tok/s');
+    expect(summary.props.accessibilityLabel).toContain('latency 850 ms over the last 30 minutes');
+    expect(summary.props.accessibilityLabel).toContain(
+      'throughput 43 tok/s over the last 30 minutes'
+    );
     expect(summary.props.accessibilityLabel).toContain('FP8');
   });
 
@@ -684,7 +703,7 @@ describe('provider variants: half-priced, unpriced, windows, meta', () => {
     // the hint, so match on the hint-bearing buttons.
     const freshnessToggles = result
       .getAllByRole('button')
-      .filter((node) => String(node.props.accessibilityHint ?? '').includes('Show absolute time'));
+      .filter((node) => String(node.props.accessibilityHint ?? '').includes('Show the exact time'));
     expect(freshnessToggles.length).toBeGreaterThanOrEqual(2);
   });
 });
@@ -1055,10 +1074,10 @@ describe('freshness lines are scoped', () => {
     const result = await renderModel();
     await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
     // Label-in-name: the accessible name is the visible freshness line;
-    // "Show absolute time" lives in the hint now.
+    // "Show the exact time" lives in the hint now.
     const labels = result
       .getAllByRole('button')
-      .filter((node) => String(node.props.accessibilityHint ?? '').includes('Show absolute time'))
+      .filter((node) => String(node.props.accessibilityHint ?? '').includes('Show the exact time'))
       .map((node) => String(node.props.accessibilityLabel));
     expect(labels.some((label) => label.includes('· model'))).toBe(true);
     expect(labels.some((label) => label.includes('· providers'))).toBe(true);
@@ -1272,7 +1291,9 @@ describe('external links never fail silently', () => {
       await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
       await fireEvent.press(result.getByText('View this model on openrouter.ai'));
       await waitFor(() =>
-        expect(spy).toHaveBeenCalledWith("Couldn't open that page — go to openrouter.ai yourself.")
+        expect(spy).toHaveBeenCalledWith(
+          "Couldn't open that page — go to openrouter.ai/amazon/nova-lite-1.0 yourself."
+        )
       );
     } finally {
       openURL.mockRestore();
@@ -1493,7 +1514,7 @@ describe('spillover fixes: free tones, price guards, weekday dedupe, refresh lat
   });
 
   it('scales the pricing stat cells at large Dynamic Type sizes', async () => {
-    const spy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(2);
+    const spy = givenFontScale(2);
     try {
       const result = await renderModel();
       await waitFor(() => expect(result.getByText('Blended')).toBeTruthy());
@@ -1518,7 +1539,7 @@ describe('provider price column and header order (layout fixes)', () => {
   it('anchors the logo to the first line and fixes the price column width', async () => {
     // Pin the base width: the jest env's default font scale is 2, which
     // legitimately scales the column (asserted separately at 2x below).
-    const scaleSpy = jest.spyOn(PixelRatio, 'getFontScale').mockReturnValue(1);
+    const scaleSpy = givenFontScale(1);
     const result = await renderModel();
     await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
     const summary = result.getByLabelText(/Amazon Bedrock, route amazon-bedrock/);
@@ -1817,7 +1838,12 @@ describe('providers PartialNotice retry busy state', () => {
   });
 });
 
-describe('copyable value change clears the Copied swap', () => {
+describe('copyable keyed remount clears the Copied swap', () => {
+  // The mechanism pinned here is the callers' `key={value}`: a value
+  // change remounts CopyableText and resets its state. (A value-change
+  // effect inside the component was dead code under keyed callers — every
+  // caller keys by value — and was removed; this test would pass with or
+  // without it, so it now names the remount contract it actually pins.)
   it('does not stick on Copied when the base slug changes inside the feedback window', async () => {
     mockedClipboard.setStringAsync.mockClear();
     mockedClipboard.setStringAsync.mockResolvedValue(true);
@@ -1894,5 +1920,396 @@ describe('provider reveal focus moves on every platform', () => {
       announceSpy.mockRestore();
       (Platform as { OS: string }).OS = originalOS;
     }
+  });
+});
+
+describe('gauntlet round 8: caption direction folds surcharges (#0)', () => {
+  it('never captions a cache-only repricing at base token rates as the same rate', async () => {
+    // Mirrors the provider-chip test ('never chips a cache-only provider
+    // override as Same rate') at model level: token rates unchanged above
+    // the threshold, cache-read doubles — the caption must not claim the
+    // same rate applies, directly above the override row showing otherwise.
+    const result = await renderModel({
+      ...MODEL,
+      pricing: {
+        prompt: 0.00000006,
+        completion: 0.00000024,
+        input_cache_read: 0.00000001,
+        overrides: [
+          {
+            prompt: 0.00000006,
+            completion: 0.00000024,
+            input_cache_read: 0.00000002,
+            min_prompt_tokens: 128000,
+          },
+        ],
+      },
+    });
+    await waitFor(() => expect(result.getByText(/Cache read: \$0\.02/)).toBeTruthy());
+    expect(result.getByText(/a different rate may apply above it/)).toBeTruthy();
+    expect(result.queryByText(/the same rate applies above it/)).toBeNull();
+  });
+
+  it('adds a request fee is not the same rate either', async () => {
+    const result = await renderModel({
+      ...MODEL,
+      pricing: {
+        prompt: 0.00000006,
+        completion: 0.00000024,
+        overrides: [
+          {
+            prompt: 0.00000006,
+            completion: 0.00000024,
+            request: 0.01,
+            min_prompt_tokens: 128000,
+          },
+        ],
+      },
+    });
+    await waitFor(() =>
+      expect(result.getByText(/a different rate may apply above it/)).toBeTruthy()
+    );
+    expect(result.queryByText(/the same rate applies above it/)).toBeNull();
+  });
+
+  it('drops the Base rate prefix when an unconditional override reprices everything', async () => {
+    const result = await renderModel({
+      ...MODEL,
+      pricing: {
+        prompt: 0.00000006,
+        completion: 0.00000024,
+        overrides: [
+          {
+            prompt: 0.00000012,
+            completion: 0.00000048,
+            min_prompt_tokens: 128000,
+            utc_start: null,
+            utc_end: null,
+            utc_days: [],
+          },
+          // Nulls as the schema delivers them: every condition vacuous.
+          {
+            prompt: 0.00000009,
+            completion: 0.00000036,
+            min_prompt_tokens: null,
+            utc_start: null,
+            utc_end: null,
+            utc_days: [],
+          },
+        ],
+      },
+    });
+    await waitFor(() => expect(result.getByText(/All requests/)).toBeTruthy());
+    expect(result.queryByText(/Base rate, for requests at or below/)).toBeNull();
+  });
+
+  it('drops the Base rate prefix when the base itself is not priced', async () => {
+    const result = await renderModel({
+      ...MODEL,
+      pricing: {
+        prompt: -1,
+        completion: -1,
+        overrides: [{ prompt: 0.00000012, completion: 0.00000048, min_prompt_tokens: 128000 }],
+      },
+    });
+    await waitFor(() => expect(result.getAllByText('Not priced').length).toBeGreaterThan(0));
+    expect(result.queryByText(/Base rate, for requests at or below/)).toBeNull();
+  });
+});
+
+describe('gauntlet round 8: endpoint max output vs the model maximum (#1)', () => {
+  it('does not call an endpoint limited when its max equals the model maximum', async () => {
+    // Default fixture endpoint (4096) equals MODEL top_provider (4096): the
+    // Capabilities card already states the figure, so no card may imply a
+    // restriction that does not exist.
+    const result = await renderModel();
+    await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
+    expect(result.queryByText(/Limited to .* output/, VIS)).toBeNull();
+    const summary = result.getByLabelText(/Amazon Bedrock, route amazon-bedrock/);
+    expect(String(summary.props.accessibilityLabel)).not.toContain('limited to');
+    expect(String(summary.props.accessibilityLabel)).not.toContain('max output');
+  });
+
+  it('states the cap neutrally when the model maximum is unknown', async () => {
+    const result = await renderModel({ ...MODEL, top_provider: null });
+    await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
+    expect(result.getByText('Max output 4.1K', VIS)).toBeTruthy();
+    expect(result.queryByText(/Limited to .* output/, VIS)).toBeNull();
+    const summary = result.getByLabelText(/Amazon Bedrock, route amazon-bedrock/);
+    expect(String(summary.props.accessibilityLabel)).toContain('max output 4.1K tokens');
+    expect(String(summary.props.accessibilityLabel)).not.toContain('limited to');
+  });
+});
+
+describe('gauntlet round 8: cheapest tie at display precision (#10)', () => {
+  it('chips both 1-ulp-apart $3 blends as Joint cheapest', async () => {
+    // 0.1 + 2.9 blends to 3.0000000000000004 in float; 1.5 + 1.5 to exactly
+    // 3. Both display "$3" — strict equality crowned the second row sole
+    // Cheapest and chipped nothing on its twin.
+    const result = await renderModel(MODEL, [
+      endpoint('Split A', 'split-a', 0.0000001, 0.0000029),
+      endpoint('Split B', 'split-b', 0.0000015, 0.0000015),
+    ]);
+    await waitFor(() => expect(result.getAllByText('Joint cheapest', VIS)).toHaveLength(2));
+    expect(result.queryByText('Cheapest', VIS)).toBeNull();
+  });
+});
+
+describe('gauntlet round 8: chipless provider cards carry no phantom chip gap (#5)', () => {
+  it('mounts no chip wrap on a card that earns no chips', async () => {
+    const result = await renderModel(MODEL, [
+      endpoint('Cheap', 'cheap', 0.00000006, 0.00000024),
+      endpoint('Bare', '', 0.00000007, 0.00000025, {
+        status: null,
+        supports_tool_choice: null,
+        tag: null,
+      }),
+    ]);
+    await waitFor(() => expect(result.getByText('Bare')).toBeTruthy());
+    const summary = result.getByLabelText(/Bare,/);
+    // The card body (flex column with gap) wraps the spoken head; with no
+    // tag and no chips the head is its only child — the always-mounted
+    // empty chip wrap used to add a phantom 8dp gap after it.
+    const body = summary.parent as unknown as { children?: unknown[] };
+    expect(body.children).toHaveLength(1);
+  });
+});
+
+describe('gauntlet round 8: price column cap at AX sizes (#4)', () => {
+  it('caps the scaled provider price column instead of growing without bound', async () => {
+    const scaleSpy = givenFontScale(3);
+    try {
+      const result = await renderModel();
+      await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
+      const summary = result.getByLabelText(/Amazon Bedrock, route amazon-bedrock/);
+      const head = (summary.children as unknown[])[0] as {
+        props: { style: unknown };
+        children: unknown[];
+      };
+      const priceColumn = head.children[2] as { props: { style: unknown } };
+      const priceStyle = StyleSheet.flatten(priceColumn.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      // 116 * 3 = 348 uncapped would crush the name column; the cap is 168.
+      expect(priceStyle.width).toBe(168);
+    } finally {
+      scaleSpy.mockRestore();
+    }
+  });
+});
+
+describe('gauntlet round 8: providers intro only with providers (#7)', () => {
+  it('does not claim cheapest-first sorting above the empty surface', async () => {
+    const result = await renderModel(MODEL, []);
+    await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
+    expect(result.queryByText(/Sorted cheapest first/)).toBeNull();
+  });
+});
+
+describe('gauntlet round 8: external-link copy matches the link (#8)', () => {
+  it('suppresses the model-page sentence when no page URL exists', async () => {
+    const result = await renderModel({ ...MODEL, id: 'bad id model' }, []);
+    await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
+    expect(result.queryByText(/on the model page at openrouter\.ai/)).toBeNull();
+    expect(result.queryByText('View this model on openrouter.ai')).toBeNull();
+  });
+
+  it('falls back to Show fewer at the 36 cap when no page URL exists', async () => {
+    const many = Array.from({ length: 40 }, (_, i) =>
+      endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
+    );
+    const result = await renderModel({ ...MODEL, id: 'bad id model' }, many);
+    await waitFor(() => expect(result.getByText('Provider 12')).toBeTruthy());
+    await fireEvent.press(result.getByText('Show 12 more providers'));
+    await waitFor(() => expect(result.getByText('Provider 24')).toBeTruthy());
+    await fireEvent.press(result.getByText('Show 12 more providers'));
+    await waitFor(() => expect(result.getByText('Provider 36')).toBeTruthy());
+    // No live link target: the dead "Show all providers" link must not
+    // render — collapsing back is offered instead.
+    expect(result.queryByLabelText('Show all providers on openrouter.ai')).toBeNull();
+    expect(result.getByText('Show fewer providers')).toBeTruthy();
+  });
+});
+
+describe('gauntlet round 8: Retry-After gates refresh paths (#3, #11)', () => {
+  it('refuses a second pull while the endpoints wait still runs', async () => {
+    const result = await renderModel();
+    await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
+    const fetchEndpoints = mockedOpenrouter.fetchModelEndpoints as unknown as jest.Mock;
+    (mockedOpenrouter.fetchModelEndpoints as unknown as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'rate_limited', message: 'slow down', retryAfterMs: 90_000 })
+    );
+    pullToRefresh(result);
+    await waitFor(() => expect(result.getByText("Couldn't refresh")).toBeTruthy());
+
+    const calls = fetchEndpoints.mock.calls.length;
+    pullToRefresh(result);
+    await act(async () => {});
+    expect(fetchEndpoints.mock.calls.length).toBe(calls);
+
+    // The PartialNotice retry is disabled for the same wait.
+    expect(result.getByLabelText(/Retry/).props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+  });
+
+  it('disables the empty-surface Try again while its wait runs', async () => {
+    const result = await renderModel(MODEL, []);
+    await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
+    const tryAgain = result.getByLabelText('Try again');
+    expect(tryAgain.props.accessibilityState?.disabled).not.toBe(true);
+
+    (mockedOpenrouter.fetchModelEndpoints as unknown as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'rate_limited', message: 'slow down', retryAfterMs: 90_000 })
+    );
+    await fireEvent.press(tryAgain);
+    await waitFor(() =>
+      expect(result.getByLabelText(/Retry/).props.accessibilityState).toMatchObject({
+        disabled: true,
+      })
+    );
+    expect(result.getByLabelText('Try again').props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+  });
+});
+
+describe('gauntlet round 8: benchmark metric strip covers the full class (#12)', () => {
+  it('strips word-joiner and tag characters from metric keys', async () => {
+    const WJ = String.fromCharCode(0x2060);
+    const TAG_A = String.fromCodePoint(0xe0041);
+    const result = await renderModel({
+      ...MODEL,
+      benchmarks: {
+        artificial_analysis: { [`mmlu${WJ}${TAG_A}xx`]: 50 },
+      },
+    });
+    await waitFor(() => expect(result.getByText('Mmluxx')).toBeTruthy());
+    const strings: string[] = [];
+    const collect = (node: unknown): void => {
+      if (typeof node === 'string') strings.push(node);
+      else if (Array.isArray(node)) node.forEach(collect);
+      else if (node && typeof node === 'object') collect((node as { children?: unknown }).children);
+    };
+    collect(result.toJSON());
+    expect(strings.some((t) => t.includes(WJ) || t.includes(TAG_A))).toBe(false);
+  });
+});
+
+describe('spillover: a mid-session Dynamic Type change resizes columns (#1)', () => {
+  it('resizes the stat cells and price column on a live fontScale change, without a remount', async () => {
+    // The root reads the shared `useDisplayFontScale` store, whose single
+    // refcounted Dimensions subscription is captured here — firing the
+    // captured handlers is the OS enlarged-type-in-Settings event. The old
+    // one-shot PixelRatio reads kept the mount scale forever.
+    const scaleSpy = givenFontScale(1);
+    const changeHandlers: ((event: {
+      window: { width: number; height: number; scale: number; fontScale: number };
+      screen: { width: number; height: number; scale: number; fontScale: number };
+    }) => void)[] = [];
+    const dimensionsSpy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: never
+    ) => {
+      if (type === 'change') changeHandlers.push(handler);
+      return { remove: jest.fn() };
+    }) as never);
+    try {
+      const result = await renderModel();
+      await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
+      expect(changeHandlers.length).toBeGreaterThan(0);
+      const priceWidth = () => {
+        const summary = result.getByLabelText(/Amazon Bedrock, route amazon-bedrock/);
+        const head = (summary.children as unknown[])[0] as {
+          props: { style: unknown };
+          children: unknown[];
+        };
+        const priceColumn = head.children[2] as { props: { style: unknown } };
+        return (StyleSheet.flatten(priceColumn.props.style as never) as Record<string, unknown>)
+          .width;
+      };
+      const hasScaledBasis = (node: { props: { style?: unknown }; parent?: unknown }) => {
+        let current: typeof node | null = node;
+        for (let depth = 0; depth < 8 && current; depth += 1) {
+          const flat = StyleSheet.flatten(current.props.style as never) as Record<string, unknown>;
+          if (flat?.flexBasis === Math.ceil(88 * 2)) return true;
+          current = (current.parent as typeof node | null) ?? null;
+        }
+        return false;
+      };
+      // At 1x the column is the base width and the stat cells carry no
+      // scaled basis.
+      expect(priceWidth()).toBe(116);
+      expect(result.getAllByText(/\$0\.3/).some((node) => hasScaledBasis(node as never))).toBe(
+        false
+      );
+
+      const frame = { width: 360, height: 740, scale: 2, fontScale: 2 };
+      await act(async () => {
+        for (const handler of changeHandlers) handler({ window: frame, screen: frame });
+      });
+
+      // 116 × 2 capped at 168; the stat-cell basis grows to 88 × 2 — on this
+      // same mount, no remount or reload.
+      expect(priceWidth()).toBe(168);
+      expect(result.getAllByText(/\$0\.3/).some((node) => hasScaledBasis(node as never))).toBe(
+        true
+      );
+    } finally {
+      scaleSpy.mockRestore();
+      dimensionsSpy.mockRestore();
+    }
+  });
+});
+
+describe('spillover: non-retryable first-load failures still offer a remedy (#14)', () => {
+  it('carries a manual Try again on a parse-failed model first load, and it re-asks', async () => {
+    givenApi({ fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
+    givenApiFailure(
+      'fetchModel',
+      new ApiError({ kind: 'parse', message: 'garbled model response' })
+    );
+    setSearchParams({ id: MODEL.id });
+    const result = await renderScreen(<ModelDetailScreen />);
+
+    await waitFor(() => expect(result.getByText('garbled model response')).toBeTruthy());
+    // `ErrorState` renders no button of its own for a non-retryable kind, so
+    // the remedy must be the ONE Try again on screen — not zero, not two.
+    expect(result.getAllByLabelText('Try again')).toHaveLength(1);
+    const fetchModel = mockedOpenrouter.fetchModel as unknown as jest.Mock;
+    const calls = fetchModel.mock.calls.length;
+    await fireEvent.press(result.getByLabelText('Try again'));
+    await waitFor(() => expect(fetchModel.mock.calls.length).toBeGreaterThan(calls));
+  });
+
+  it('carries a manual Try again on a parse-failed endpoints first load, and it re-asks', async () => {
+    givenApi({ fetchModel: MODEL, fetchProviderIcons: [] });
+    givenApiFailure(
+      'fetchModelEndpoints',
+      new ApiError({ kind: 'parse', message: 'garbled endpoints response' })
+    );
+    setSearchParams({ id: MODEL.id });
+    const result = await renderScreen(<ModelDetailScreen />);
+
+    await waitFor(() => expect(result.getByText('garbled endpoints response')).toBeTruthy());
+    expect(result.queryByText('No providers published')).toBeNull();
+    expect(result.getAllByLabelText('Try again')).toHaveLength(1);
+    const fetchModelEndpoints = mockedOpenrouter.fetchModelEndpoints as unknown as jest.Mock;
+    const calls = fetchModelEndpoints.mock.calls.length;
+    await fireEvent.press(result.getByLabelText('Try again'));
+    await waitFor(() => expect(fetchModelEndpoints.mock.calls.length).toBeGreaterThan(calls));
+  });
+
+  it('keeps exactly one (ErrorState-owned) Try again on a retryable model first load', async () => {
+    givenApi({ fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
+    givenApiFailure('fetchModel', new ApiError({ kind: 'server', message: 'boom from upstream' }));
+    setSearchParams({ id: MODEL.id });
+    const result = await renderScreen(<ModelDetailScreen />);
+
+    await waitFor(() => expect(result.getByText('boom from upstream')).toBeTruthy());
+    // Retryable: the remedy stands down and ErrorState's own filled retry
+    // is the single button — a second one would read as two remedies.
+    expect(result.getAllByLabelText('Try again')).toHaveLength(1);
   });
 });

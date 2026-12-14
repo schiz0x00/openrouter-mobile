@@ -118,7 +118,9 @@ describe('FreshnessNote absolute toggle', () => {
     // Label-in-name: the accessible name is the visible string in both
     // forms; the action rides in the hint, never the hidden opposite form.
     expect(screen.getByRole('button').props.accessibilityLabel).toBe(relative);
-    expect(screen.getByRole('button').props.accessibilityHint).toContain('Show absolute time');
+    // Plain-words hint: "Show the exact time", never the relative/absolute
+    // jargon a screen-reader user has to decode on every data-age screen.
+    expect(screen.getByRole('button').props.accessibilityHint).toBe('Show the exact time');
 
     await fireEvent.press(screen.getByRole('button'));
     const absolute = screen.queryByText(/ago · Last 7 days/);
@@ -127,11 +129,63 @@ describe('FreshnessNote absolute toggle', () => {
     expect(absoluteText).not.toBe(relative);
     expect(absoluteText).toContain('Last 7 days');
     expect(screen.getByRole('button').props.accessibilityLabel).toBe(absoluteText);
-    expect(screen.getByRole('button').props.accessibilityHint).toContain('Show relative time');
+    expect(screen.getByRole('button').props.accessibilityHint).toBe('Show how long ago');
 
     await fireEvent.press(screen.getByRole('button'));
     expect(screen.getByText(/Updated .*ago · Last 7 days/).props.children).toBe(relative);
     expect(screen.getByRole('button').props.accessibilityLabel).toBe(relative);
+  });
+
+  it('announces the newly-shown form on toggle, instead of swapping silently', async () => {
+    // The label swap alone fires nothing on VoiceOver/TalkBack: without the
+    // announcement a screen-reader user double-taps, hears no change, and
+    // must swipe away and back to discover the new form was spoken nowhere.
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    // The preset's announce mock keeps file-wide history (the toggle test
+    // above presses without a spy installed); start this assertion clean.
+    announceSpy.mockClear();
+    try {
+      await render(tree());
+      const relative = screen.getByText(/Updated .*ago · Last 7 days/).props.children as string;
+      expect(announceSpy).not.toHaveBeenCalled();
+
+      await fireEvent.press(screen.getByRole('button'));
+      const absoluteText = screen.getByText(/Updated .*Last 7 days/).props.children as string;
+      expect(announceSpy).toHaveBeenCalledTimes(1);
+      expect(announceSpy).toHaveBeenLastCalledWith(absoluteText);
+
+      await fireEvent.press(screen.getByRole('button'));
+      expect(screen.getByText(/Updated .*ago · Last 7 days/).props.children).toBe(relative);
+      expect(announceSpy).toHaveBeenCalledTimes(2);
+      expect(announceSpy).toHaveBeenLastCalledWith(relative);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('folds the toggle action into the web label, where RNW drops the hint', async () => {
+    const originalOS = Platform.OS;
+    (Platform as { OS: string }).OS = 'web';
+    try {
+      await render(tree());
+      const relative = screen.getByText(/Updated .*ago · Last 7 days/).props.children as string;
+      const button = screen.getByRole('button');
+      // The visible text stays the label's prefix (label-in-name); the
+      // action is appended because the hint never reaches web AT.
+      expect(button.props.accessibilityLabel).toBe(`${relative}, show exact time`);
+      expect(button.props.accessibilityHint).toBeUndefined();
+
+      await fireEvent.press(button);
+      const absoluteText = screen.getByText(/Updated .*Last 7 days/).props.children as string;
+      expect(screen.getByRole('button').props.accessibilityLabel).toBe(
+        `${absoluteText}, show how long ago`
+      );
+      expect(screen.getByRole('button').props.accessibilityHint).toBeUndefined();
+    } finally {
+      (Platform as { OS: string }).OS = originalOS;
+    }
   });
 
   it('does not dim with press opacity (the tertiary footnote would drop below contrast)', async () => {

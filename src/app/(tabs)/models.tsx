@@ -29,7 +29,7 @@
  * column header still scroll with the list.
  */
 
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'expo-router';
 import React, {
   memo,
@@ -45,16 +45,19 @@ import {
   AccessibilityInfo,
   findNodeHandle,
   FlatList,
-  PixelRatio,
+  InteractionManager,
   Platform,
   Pressable,
   RefreshControl,
   StyleSheet,
   TextInput,
   View,
+  type ViewToken,
 } from 'react-native';
 
 import { VendorLogo } from '../../components/VendorLogo';
+import { RowChevron } from '../../components/ui/Icon';
+import { useDisplayFontScale } from '../../components/ui/useDisplayFontScale';
 import {
   Button,
   EmptyState,
@@ -67,14 +70,15 @@ import {
   TextField,
   announce,
   isOfflinePending,
+  useScaledLineHeight,
   useScreenInsets,
 } from '../../components/ui';
 import { FreshnessNote } from '../../components/FreshnessNote';
+import { useScreenRefreshDisabled } from '../../components/ui/Screen';
 import {
   queryKeys,
   settleOrPaused,
-  useProviderIcons,
-  useProviderIconsUpdatedAt,
+  useProviderIconsWithMeta,
   useModels,
 } from '../../hooks/queries';
 import { ApiError, retryAfterRemainingMs, toApiError } from '../../lib/api/errors';
@@ -137,10 +141,29 @@ const PRICE_COLUMN_WIDTH = 92;
  * `PixelRatio.getFontScale() >= 1.3` precedent `Segmented` uses for
  * wrapping. A four-figure rate at 1.3x (`In $1,000.00`, ~103dp of glyphs)
  * overflows a flat 92dp box, and at 2x even an ordinary `$15.00` does, so
- * the column — not the figure — gives way.
+ * the column — not the figure — gives way. Capped at 150dp (mirroring the
+ * detail screen's 168 cap): past that the figures wrap rather than the
+ * column swallowing the name column on a narrow phone at AX3+.
  */
 export function priceColumnWidthForFontScale(fontScale: number): number {
-  return fontScale >= 1.3 ? Math.ceil(PRICE_COLUMN_WIDTH * fontScale) : PRICE_COLUMN_WIDTH;
+  return fontScale >= 1.3
+    ? Math.min(150, Math.ceil(PRICE_COLUMN_WIDTH * fontScale))
+    : PRICE_COLUMN_WIDTH;
+}
+
+/** Module-scope key extractor (stable identity — see the FlatList memo note). */
+function modelKeyExtractor(item: Model): string {
+  return item.id;
+}
+
+/**
+ * Bound the search echo shown in the no-match empty-state title: the needle
+ * is capped at input (`maxLength`), but a 256-char paste still makes a
+ * megabyte-scale spoken/visual title on a low-end phone. ~80 chars + ellipsis.
+ */
+export function truncatedSearchEcho(search: string): string {
+  const trimmed = search.trim();
+  return trimmed.length > 80 ? `${trimmed.slice(0, 79)}…` : trimmed;
 }
 
 /** Shared empty haystack index, used until the first search builds a real one. */
@@ -383,6 +406,54 @@ function focusRowNode(node: unknown, label: string): void {
   }
 }
 
+/**
+ * The catalog list's pull-to-refresh control, as a descendant of `Screen`.
+ *
+ * The screen component that returns `<Screen>` sits *outside* the
+ * `ScreenRefreshDisabledContext` provider `Screen` renders, so it cannot
+ * call `useScreenRefreshDisabled()` itself — the deadline-retired disabled
+ * state (the catalog + provider-icons Retry-After wait, retired by
+ * `Screen`'s own wake) is only readable inside the tree. This wrapper is
+ * that reader: it renders inside `Screen`, gates the native control with
+ * the same value the web pill uses, and forwards `children` untouched —
+ * on Android RN's `ScrollView` clones the refresh element with the
+ * `NativeScrollView` as its child, so dropping `children` would drop the
+ * list itself. The spinner uses `textTertiary` for both tints (never the
+ * brand accent: a bright spinner on a refresh the user already triggered
+ * reads as an error state). Memoized — both the component and the element
+ * it returns — so a keystroke-driven parent re-render with unchanged
+ * `refreshing`/`onRefresh` props preserves the control's identity instead
+ * of churning it per chatty render (the FlatList-chrome concern at the
+ * `refreshControl` memo below).
+ */
+const ModelsRefreshControl = memo(function ModelsRefreshControl({
+  refreshing,
+  onRefresh,
+  children,
+}: {
+  refreshing: boolean;
+  onRefresh: () => void;
+  children?: React.ReactNode;
+}) {
+  const refreshDisabled = useScreenRefreshDisabled();
+  const theme = useTheme();
+  return useMemo(
+    () => (
+      <RefreshControl
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+        enabled={!refreshDisabled}
+        tintColor={theme.colors.textTertiary}
+        colors={[theme.colors.textTertiary]}
+        progressBackgroundColor={theme.colors.surfaceElevated}
+      >
+        {children}
+      </RefreshControl>
+    ),
+    [refreshing, onRefresh, refreshDisabled, theme, children]
+  );
+});
+
 /* --------------------------------------------------------------- screen -- */
 
 export default function ModelsScreen() {
@@ -414,6 +485,12 @@ export default function ModelsScreen() {
   // (below) can read it: `NativeTabs` mounts this screen at launch whether
   // or not it is the visible tab.
   const isFocused = useTabFocused();
+  // Live font scale (shared store): a mid-session Dynamic Type change busts
+  // the row memos exactly once via the derived width/`largeType` props,
+  // instead of one-shot `PixelRatio.getFontScale()` reads leaving 1x widths
+  // under 2x glyphs until an unrelated re-render.
+  const fontScale = useDisplayFontScale();
+  const scaledFootnoteLineHeight = useScaledLineHeight(theme.type.footnote.lineHeight);
   const models = query.data;
 
   // Rows whose id the app cannot navigate to are dropped before anything
@@ -428,15 +505,17 @@ export default function ModelsScreen() {
   // screen and handed to every row, so a hundred mounted logos share one
   // query observer and one map build instead of each subscribing — and each
   // rebuilding the same map on the same tick — for themselves.
-  const icons = useProviderIcons(modelsWarm);
-  const iconsUpdatedAt = useProviderIconsUpdatedAt(modelsWarm);
-  // `useProviderIcons` swallows its read's error by design (a logo is
-  // decoration), so the Retry-After deadline behind a failed icons read is
-  // read off a disabled observer on the same query key — the `useModel`
-  // catalog-observer pattern in `hooks/queries`. It never fetches; it only
-  // surfaces the shared query's `error` so the refresh gate below can honour
-  // the icons read's cooldown alongside the catalog's.
-  const iconsQuery = useQuery({ queryKey: queryKeys.providerIcons(), enabled: false });
+  // One observer for the map, its success stamp, and the read's error:
+  // `useProviderIcons` swallows its error by design (a logo is decoration),
+  // so the Retry-After deadline behind a failed icons read surfaces here
+  // for the refresh gate below to honour alongside the catalog's. A single
+  // subscription also avoids two tab-return refetch registrations racing
+  // and cancelling each other.
+  const {
+    icons,
+    dataUpdatedAt: iconsUpdatedAt,
+    error: iconsError,
+  } = useProviderIconsWithMeta(modelsWarm);
 
   // Offline-safe pull-to-refresh (the house pattern every sibling screen
   // uses): TanStack pauses an offline refetch (`fetchStatus: 'paused'`,
@@ -458,6 +537,10 @@ export default function ModelsScreen() {
     // so the handler itself refuses while the catalog read's server-named
     // wait still runs.
     if (query.error && retryAfterRemainingMs(toApiError(query.error)) > 0) return;
+    // The icons half of the same wait (#11): `refreshDisabledUntil` counts
+    // both reads, so the gate must too — an icons-only cooldown otherwise
+    // let a native pull / Try again re-invalidate icons inside its wait.
+    if (iconsError && retryAfterRemainingMs(toApiError(iconsError)) > 0) return;
     refreshInFlightRef.current = true;
     setManualRefreshing(true);
     try {
@@ -469,7 +552,7 @@ export default function ModelsScreen() {
       refreshInFlightRef.current = false;
       setManualRefreshing(false);
     }
-  }, [queryClient, query]);
+  }, [queryClient, query, iconsError]);
   const refreshing = manualRefreshing || query.isRefetching;
 
   const listRef = useRef<FlatList<Model>>(null);
@@ -611,7 +694,9 @@ export default function ModelsScreen() {
     // while hidden). While blurred the list simply holds catalog order;
     // the first focused render pays for the requested sort/filter.
     if (!isFocused) return catalogModels;
-    const tokens = needle ? needle.split(' ') : [];
+    // Dedupe + cap: an accidental long paste must not degenerate the filter
+    // into thousands of repeated `includes` over every haystack (#12).
+    const tokens = needle ? [...new Set(needle.split(' '))].slice(0, 8) : [];
     const sorted = catalog.sortedFor(sortKey);
     if (tokens.length === 0) {
       return freeOnly ? sorted.filter((m) => isFreeVariant(m.id)) : sorted;
@@ -622,6 +707,83 @@ export default function ModelsScreen() {
       return tokens.every((token) => haystack.includes(token));
     });
   }, [catalog, catalogModels, isFocused, needle, searchIndex, sortKey, freeOnly]);
+
+  // Blurred-tab pre-sort (#10): the name collation is the largest synchronous
+  // task in the tab switch, so pay it while this tab is hidden and idle
+  // (after interactions) instead of inside the first focused render, where
+  // it competes with the transition animation. The result lands in the
+  // catalog closure's cache, so the focus flip is paint-only when the
+  // interaction queue has drained first.
+  useEffect(() => {
+    if (isFocused || catalogModels.length === 0) return;
+    const handle = InteractionManager.runAfterInteractions(() => {
+      catalog.sortedFor(sortKey);
+    });
+    return () => handle.cancel();
+  }, [catalog, catalogModels, isFocused, sortKey]);
+
+  // Web roving tabindex for the rows (#2): RNW gives every mounted row
+  // tabIndex 0 (~60 stops). Exactly one mounted row — the anchor — carries
+  // 0; Arrow/Home/End move DOM focus between mounted neighbours via the
+  // row-node registry. Native untouched.
+  const [rowAnchorIndex, setRowAnchorIndex] = useState(0);
+  const visibleRef = useRef(visible);
+  useEffect(() => {
+    visibleRef.current = visible;
+  }, [visible]);
+  const focusRowAtIndex = useCallback((index: number) => {
+    const list = visibleRef.current;
+    if (list.length === 0) return;
+    const clamped = Math.max(0, Math.min(index, list.length - 1));
+    setRowAnchorIndex(clamped);
+    const target = list[clamped];
+    if (!target) return;
+    const focusNode = () => rowNodesRef.current.get(target.id)?.focus?.();
+    if (rowNodesRef.current.has(target.id)) {
+      focusNode();
+    } else {
+      listRef.current?.scrollToIndex({ index: clamped, animated: false });
+      setTimeout(focusNode, 80);
+    }
+  }, []);
+  const handleRowKeyDown = useCallback(
+    (id: string, e: { key: string; preventDefault?: () => void; repeat?: boolean }) => {
+      if (e.repeat) return;
+      const list = visibleRef.current;
+      const current = list.findIndex((m) => m.id === id);
+      if (current < 0) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault?.();
+        focusRowAtIndex(current + 1);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault?.();
+        focusRowAtIndex(current - 1);
+      } else if (e.key === 'Home') {
+        e.preventDefault?.();
+        focusRowAtIndex(0);
+      } else if (e.key === 'End') {
+        e.preventDefault?.();
+        focusRowAtIndex(list.length - 1);
+      }
+    },
+    [focusRowAtIndex]
+  );
+  // Keep the anchor inside the mounted/viewable window as the reader
+  // scrolls (wheel/trackpad): only move it when it has left the viewable
+  // range, so this does not re-render the window per scroll frame.
+  const handleViewableItemsChanged = useCallback(
+    ({ viewableItems }: { viewableItems: ViewToken[] }) => {
+      if (Platform.OS !== 'web' || viewableItems.length === 0) return;
+      const indices = viewableItems
+        .map((v) => v.index)
+        .filter((i): i is number => typeof i === 'number');
+      if (indices.length === 0) return;
+      const first = Math.min(...indices);
+      const last = Math.max(...indices);
+      setRowAnchorIndex((prev) => (prev < first || prev > last ? first : prev));
+    },
+    []
+  );
 
   // Double-tap guard: on a slow device the first tap's transition can lag
   // enough that a second tap reads as "that missed" and pushes the same
@@ -711,19 +873,38 @@ export default function ModelsScreen() {
     focusSearchInput();
   }, [scrollToTop, focusSearchInput]);
 
+  // `focused`/`online` are deliberately NOT threaded here (#0): they are
+  // consumed only by each logo leaf's image gate, and as row props they
+  // defeated every row memo on each flip. Omitting both at the VendorLogo
+  // call routes to its signalling wrapper, so a flip re-renders logo leaves
+  // only. The web anchor is clamped here so a shrunken result keeps exactly
+  // one tabbable row.
+  const effectiveAnchorIndex = Math.max(
+    0,
+    Math.min(rowAnchorIndex, Math.max(0, visible.length - 1))
+  );
   const renderItem = useCallback(
-    ({ item }: { item: Model }) => (
+    ({ item, index }: { item: Model; index: number }) => (
       <ModelRow
         model={item}
         icons={icons}
         iconsUpdatedAt={iconsUpdatedAt}
-        focused={isFocused}
-        online={online}
+        fontScale={fontScale}
+        webTabbable={Platform.OS === 'web' && index === effectiveAnchorIndex}
+        onRowKeyDown={handleRowKeyDown}
         onPress={openModel}
         rowRef={registerRowNode}
       />
     ),
-    [icons, iconsUpdatedAt, isFocused, online, openModel, registerRowNode]
+    [
+      icons,
+      iconsUpdatedAt,
+      fontScale,
+      effectiveAnchorIndex,
+      handleRowKeyDown,
+      openModel,
+      registerRowNode,
+    ]
   );
 
   const totalCount = catalogModels.length;
@@ -732,7 +913,7 @@ export default function ModelsScreen() {
   // returned rows this app cannot use" and "a filter matched nothing" are
   // three different causes with three different remedies.
   const rawCount = models?.length ?? 0;
-  const priceColumnWidth = priceColumnWidthForFontScale(PixelRatio.getFontScale());
+  const priceColumnWidth = priceColumnWidthForFontScale(fontScale);
   const modelNoun = totalCount === 1 ? 'model' : 'models';
   const filtering = needle.length > 0 || freeOnly;
   /**
@@ -815,23 +996,45 @@ export default function ModelsScreen() {
   // one of which this app must drop as unusable (`rawCount > 0`, usable 0 —
   // the persisted pre-schema path). Neither may borrow the no-match copy or
   // its Clear-search remedy: there is nothing to clear a filter *to*.
-  const catalogEmptyState = (
-    <EmptyState
-      compact
-      title="The catalog came back empty"
-      body="OpenRouter returned no models. That is the server's answer, not a filter — tap Try again or pull to refresh to ask again."
-      action={<Button label="Try again" variant="secondary" onPress={() => void handleRefresh()} />}
-    />
+  const catalogEmptyState = useMemo(
+    () => (
+      <EmptyState
+        compact
+        title="The catalog came back empty"
+        body="OpenRouter returned no models. That is the server's answer, not a filter — tap Try again or pull to refresh to ask again."
+        action={
+          <Button
+            label="Try again"
+            variant="secondary"
+            onPress={() => void handleRefresh()}
+            loading={manualRefreshing || query.isFetching}
+            disabled={query.fetchStatus === 'paused'}
+          />
+        }
+      />
+    ),
+    [handleRefresh, manualRefreshing, query.isFetching, query.fetchStatus]
   );
-  const unusableCatalogState = (
-    <EmptyState
-      compact
-      title="No usable models in the catalog"
-      body={`OpenRouter returned ${formatInteger(rawCount)} ${
-        rawCount === 1 ? 'model' : 'models'
-      }, but the app could not use ${rawCount === 1 ? 'it' : 'them'} — every entry had an id the app cannot open. Tap Try again or pull to refresh to ask again.`}
-      action={<Button label="Try again" variant="secondary" onPress={() => void handleRefresh()} />}
-    />
+  const unusableCatalogState = useMemo(
+    () => (
+      <EmptyState
+        compact
+        title="No usable models in the catalog"
+        body={`OpenRouter returned ${formatInteger(rawCount)} ${
+          rawCount === 1 ? 'model' : 'models'
+        }, but the app could not use ${rawCount === 1 ? 'it' : 'them'} — every entry had an id the app cannot open. Tap Try again or pull to refresh to ask again.`}
+        action={
+          <Button
+            label="Try again"
+            variant="secondary"
+            onPress={() => void handleRefresh()}
+            loading={manualRefreshing || query.isFetching}
+            disabled={query.fetchStatus === 'paused'}
+          />
+        }
+      />
+    ),
+    [handleRefresh, rawCount, manualRefreshing, query.isFetching, query.fetchStatus]
   );
 
   // The later of the two reads this screen's refresh re-asks (catalog +
@@ -841,8 +1044,186 @@ export default function ModelsScreen() {
   const refreshDisabledUntil =
     Math.max(
       query.error ? (toApiError(query.error).retryAfterUntil ?? 0) : 0,
-      iconsQuery.error ? (toApiError(iconsQuery.error).retryAfterUntil ?? 0) : 0
+      iconsError ? (toApiError(iconsError).retryAfterUntil ?? 0) : 0
     ) || undefined;
+
+  // Self-retiring wake at the deadline (#11): nothing else re-renders this
+  // screen when the wait expires, so the native pull would stay disabled
+  // (or the web pill stale) until an unrelated render. Mirrors Screen's own
+  // wake pattern.
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (refreshDisabledUntil === undefined) return;
+    const remaining = refreshDisabledUntil - Date.now();
+    const timer = setTimeout(() => setNowTick(Date.now()), Math.max(remaining, 0));
+    return () => clearTimeout(timer);
+  }, [refreshDisabledUntil]);
+  const refreshCoolingDown = refreshDisabledUntil !== undefined && nowTick < refreshDisabledUntil;
+
+  // Memoized FlatList chrome (#9): header/footer/empty/refresh identities
+  // must not churn per keystroke — VirtualizedList reconciles those cells
+  // whenever identity changes, competing with the keystroke frame.
+  const showColumnHeader = countLine !== null;
+  const listHeader = useMemo(
+    () => (
+      <View style={styles.header}>
+        <Text variant="caption" tone="tertiary">
+          The catalog is public — it works with no API key connected. Prices are the published list
+          rates, before provider routing.
+        </Text>
+        {showColumnHeader ? (
+          <View
+            testID="models-column-header"
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            {...(Platform.OS === 'web'
+              ? ({ 'aria-hidden': true } as Record<string, unknown>)
+              : null)}
+            style={styles.columnHeader}
+          >
+            <Text variant="overline" tone="tertiary" style={styles.columnHeaderModel}>
+              Model
+            </Text>
+            <View style={[styles.columnHeaderPrice, { width: priceColumnWidth }]}>
+              <Text variant="overline" tone="tertiary" tabular>
+                In · per 1M
+              </Text>
+              <Text variant="overline" tone="tertiary" tabular>
+                Out
+              </Text>
+            </View>
+          </View>
+        ) : null}
+      </View>
+    ),
+    [showColumnHeader, priceColumnWidth]
+  );
+  const listFooter = useMemo(
+    () =>
+      visible.length > 0 ? (
+        <Text variant="caption" tone="tertiary" style={styles.footer}>
+          {visible.length === totalCount
+            ? `End of the catalog · ${formatInteger(totalCount)} ${modelNoun}`
+            : `End of results · ${formatInteger(visible.length)} of ${formatInteger(totalCount)}`}
+        </Text>
+      ) : null,
+    [visible.length, totalCount, modelNoun]
+  );
+  // The native control is the `ModelsRefreshControl` descendant above: it
+  // reads `Screen`'s deadline-retired refresh-disabled state (published
+  // only inside `Screen`, where this component cannot read it) and carries
+  // the `textTertiary` spinner tints. This memo keeps the element identity
+  // stable across keystrokes (#9); the local `refreshCoolingDown` remains
+  // for the in-flow remedy button below, which is not a `Screen`
+  // descendant's control to gate.
+  const refreshControl = useMemo(
+    () => <ModelsRefreshControl refreshing={refreshing} onRefresh={handleRefresh} />,
+    [refreshing, handleRefresh]
+  );
+  const listEmpty = useMemo(() => {
+    if (countLine === null) {
+      if (
+        query.data === undefined &&
+        isOfflinePending(query.isPending, query.fetchStatus, online)
+      ) {
+        return (
+          <ErrorState
+            compact
+            error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+            onRetry={() => void handleRefresh()}
+            busy={query.isFetching || manualRefreshing}
+            paused={query.fetchStatus === 'paused'}
+          />
+        );
+      }
+      if (query.isError && query.error) {
+        const apiError = toApiError(query.error);
+        return (
+          <ErrorState
+            compact
+            error={query.error}
+            onRetry={() => void handleRefresh()}
+            // Non-retryable kinds (parse/bad_request/not_found) render no
+            // ErrorState button of their own (#14) — a first-load failure
+            // must still offer an in-flow remedy, mirroring the detail
+            // screen's 404 surface.
+            remedyAction={
+              apiError.retryable ? undefined : (
+                <Button
+                  label="Try again"
+                  variant="secondary"
+                  onPress={() => void handleRefresh()}
+                  loading={query.isFetching || manualRefreshing}
+                  disabled={refreshCoolingDown || query.fetchStatus === 'paused'}
+                />
+              )
+            }
+            busy={query.isFetching || manualRefreshing}
+            paused={query.fetchStatus === 'paused'}
+          />
+        );
+      }
+      return <CatalogSkeletonList />;
+    }
+    if (rawCount === 0) return catalogEmptyState;
+    if (totalCount === 0) return unusableCatalogState;
+    if (filtering) {
+      const echo = truncatedSearchEcho(deferredSearch);
+      return (
+        <EmptyState
+          compact
+          title={
+            needle.length > 0 && freeOnly
+              ? `No free models match “${echo}”`
+              : needle.length > 0
+                ? `No models match “${echo}”`
+                : 'No free models in the catalog'
+          }
+          body={
+            needle.length > 0 && freeOnly
+              ? 'Search checks the name, id, vendor, modalities and supported parameters. Turning Free only off or clearing search shows matches again.'
+              : needle.length > 0
+                ? 'Search checks the name, id, vendor, modalities and supported parameters — try fewer words, or a capability like “image” or “tools”.'
+                : 'No model in the catalog carries a “:free” variant right now. Turning the filter off shows the full catalog again.'
+          }
+          action={
+            <Button
+              label="Clear search and filters"
+              variant="secondary"
+              onPress={() => {
+                clearFilters();
+                void haptics.selection();
+              }}
+            />
+          }
+        />
+      );
+    }
+    return catalogEmptyState;
+    // `query`/`catalogEmptyState` etc. are read whole; keying on the stable
+    // primitives they project keeps identity churn off the keystroke path.
+  }, [
+    countLine,
+    rawCount,
+    totalCount,
+    filtering,
+    needle,
+    deferredSearch,
+    freeOnly,
+    online,
+    query.data,
+    query.isPending,
+    query.fetchStatus,
+    query.isError,
+    query.error,
+    query.isFetching,
+    manualRefreshing,
+    refreshCoolingDown,
+    catalogEmptyState,
+    unusableCatalogState,
+    handleRefresh,
+    clearFilters,
+  ]);
 
   return (
     <Screen
@@ -888,7 +1269,7 @@ export default function ModelsScreen() {
           <View
             testID="models-freshness-placeholder"
             style={{
-              minHeight: Platform.OS === 'web' ? 44 : theme.type.footnote.lineHeight,
+              minHeight: Platform.OS === 'web' ? 44 : scaledFootnoteLineHeight,
             }}
           />
         )}
@@ -901,7 +1282,8 @@ export default function ModelsScreen() {
           clearAccessibilityLabel="Clear search"
           onSubmitEditing={scrollToTop}
           inputRef={searchInputRef}
-          placeholder="Search name, id, vendor or capability"
+          placeholder="Search models"
+          maxLength={256}
           returnKeyType="search"
           testID="models-search"
         />
@@ -921,7 +1303,7 @@ export default function ModelsScreen() {
         // under the pinned controls.
         contentInsetAdjustmentBehavior="never"
         data={visible}
-        keyExtractor={(item) => item.id}
+        keyExtractor={modelKeyExtractor}
         renderItem={renderItem}
         ItemSeparatorComponent={ModelSeparator}
         keyboardShouldPersistTaps="handled"
@@ -932,134 +1314,15 @@ export default function ModelsScreen() {
         windowSize={5}
         removeClippedSubviews
         contentContainerStyle={styles.listContent}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => void handleRefresh()}
-            tintColor={theme.colors.textTertiary}
-            colors={[theme.colors.accent]}
-            progressBackgroundColor={theme.colors.surfaceElevated}
-          />
-        }
-        ListHeaderComponent={
-          <View style={styles.header}>
-            <Text variant="caption" tone="tertiary">
-              The catalog is public — it works with no API key connected. Prices are the published
-              list rates, before provider routing.
-            </Text>
-
-            {/* The one place the unit is stated (visual#44): the column
-                header over the fixed-width price column, instead of the
-                same "per 1M tokens" repeated under every price. */}
-            {countLine !== null ? (
-              // Scaffolding for sighted readers only: the rows already state
-              // their own prices per 1M (in each row's spoken label), so
-              // three header stops between the pinned controls and the
-              // first row were pure traversal static. Hidden from AT the
-              // `Avatar` way; the price header takes the rows' own column
-              // width (font-scale aware) so its left edge delineates the
-              // column it heads instead of overhanging the name column.
-              <View
-                testID="models-column-header"
-                accessibilityElementsHidden
-                importantForAccessibility="no-hide-descendants"
-                {...(Platform.OS === 'web'
-                  ? ({ 'aria-hidden': true } as Record<string, unknown>)
-                  : null)}
-                style={styles.columnHeader}
-              >
-                <Text variant="overline" tone="tertiary" style={styles.columnHeaderModel}>
-                  Model
-                </Text>
-                {/* Two stacked lines mirroring the rows' stacked In/Out pair;
-                    the unit is stated once, on the first line. */}
-                <View style={[styles.columnHeaderPrice, { width: priceColumnWidth }]}>
-                  <Text variant="overline" tone="tertiary" tabular>
-                    In · per 1M
-                  </Text>
-                  <Text variant="overline" tone="tertiary" tabular>
-                    Out
-                  </Text>
-                </View>
-              </View>
-            ) : null}
-          </View>
-        }
-        ListEmptyComponent={
-          countLine === null ? (
-            // Nothing has answered yet. The offline branch requires
-            // `isPending` (`isOfflinePending`): a settled first read that
-            // genuinely failed (500 retained as error) must keep showing
-            // its real error and remedy when connectivity toggles, not
-            // swap to a synthetic offline state that hides the cause.
-            query.data === undefined &&
-            isOfflinePending(query.isPending, query.fetchStatus, online) ? (
-              <ErrorState
-                compact
-                error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
-                onRetry={() => void handleRefresh()}
-                busy={query.isFetching || manualRefreshing}
-                paused={query.fetchStatus === 'paused'}
-              />
-            ) : query.isError && query.error ? (
-              <ErrorState
-                compact
-                error={query.error}
-                onRetry={() => void handleRefresh()}
-                busy={query.isFetching || manualRefreshing}
-                paused={query.fetchStatus === 'paused'}
-              />
-            ) : (
-              <CatalogSkeletonList />
-            )
-          ) : rawCount === 0 ? (
-            catalogEmptyState
-          ) : totalCount === 0 ? (
-            unusableCatalogState
-          ) : filtering ? (
-            // The filter that produced this emptiness, named: `needle` is the
-            // deferred value the list itself filtered with, so the heading and
-            // the rows can never describe different searches.
-            <EmptyState
-              compact
-              title={
-                needle.length > 0 && freeOnly
-                  ? `No free models match “${deferredSearch.trim()}”`
-                  : needle.length > 0
-                    ? `No models match “${deferredSearch.trim()}”`
-                    : 'No free models in the catalog'
-              }
-              body={
-                needle.length > 0 && freeOnly
-                  ? 'Search checks the name, id, vendor, modalities and supported parameters. Turning Free only off or clearing search shows matches again.'
-                  : needle.length > 0
-                    ? 'Search checks the name, id, vendor, modalities and supported parameters — try fewer words, or a capability like “image” or “tools”.'
-                    : 'No model in the catalog carries a “:free” variant right now. Turning the filter off shows the full catalog again.'
-              }
-              action={
-                <Button
-                  label="Clear search and filters"
-                  variant="secondary"
-                  onPress={() => {
-                    clearFilters();
-                    void haptics.selection();
-                  }}
-                />
-              }
-            />
-          ) : (
-            catalogEmptyState
-          )
-        }
-        ListFooterComponent={
-          visible.length > 0 ? (
-            <Text variant="caption" tone="tertiary" style={styles.footer}>
-              {visible.length === totalCount
-                ? `End of the catalog · ${formatInteger(totalCount)} ${modelNoun}`
-                : `End of results · ${formatInteger(visible.length)} of ${formatInteger(totalCount)}`}
-            </Text>
-          ) : null
-        }
+        refreshControl={refreshControl}
+        ListHeaderComponent={listHeader}
+        ListEmptyComponent={listEmpty}
+        ListFooterComponent={listFooter}
+        onViewableItemsChanged={handleViewableItemsChanged}
+        viewabilityConfig={{ itemVisiblePercentThreshold: 50 }}
+        onScrollToIndexFailed={(info) => {
+          listRef.current?.scrollToOffset({ offset: info.index * 64, animated: false });
+        }}
       />
     </Screen>
   );
@@ -1083,19 +1346,26 @@ export default function ModelsScreen() {
  */
 function CatalogSkeletonList() {
   const theme = useTheme();
-  const skeletonPriceWidth = priceColumnWidthForFontScale(PixelRatio.getFontScale());
+  const skeletonFontScale = useDisplayFontScale();
+  const skeletonPriceWidth = priceColumnWidthForFontScale(skeletonFontScale);
+  // Scaled heights (#13): real text line boxes rescale with fontScale but a
+  // dp height never does, so raw token heights made each skeleton row
+  // shorter than the real row replacing it at large Dynamic Type.
+  const bodyLineHeight = useScaledLineHeight(theme.type.body.lineHeight);
+  const captionLineHeight = useScaledLineHeight(theme.type.caption.lineHeight);
+  const calloutLineHeight = useScaledLineHeight(theme.type.callout.lineHeight);
   return (
     <SkeletonPulse accessibilityLabel="Loading the public catalog">
       {[0, 1, 2, 3, 4, 5].map((i) => (
         <View key={i} style={styles.skeletonRow}>
           <Skeleton width={LOGO_SIZE} height={LOGO_SIZE} radius={theme.radius.sm} />
           <View style={{ flex: 1, gap: Spacing.xs }}>
-            <Skeleton width="70%" height={theme.type.body.lineHeight} />
-            <Skeleton width="45%" height={theme.type.caption.lineHeight} />
+            <Skeleton width="70%" height={bodyLineHeight} />
+            <Skeleton width="45%" height={captionLineHeight} />
           </View>
           <View style={[styles.skeletonPrice, { width: skeletonPriceWidth }]}>
-            <Skeleton width="100%" height={theme.type.callout.lineHeight} />
-            <Skeleton width="70%" height={theme.type.callout.lineHeight} />
+            <Skeleton width="100%" height={calloutLineHeight} />
+            <Skeleton width="70%" height={calloutLineHeight} />
           </View>
         </View>
       ))}
@@ -1149,8 +1419,9 @@ const ModelRow = memo(function ModelRow({
   model,
   icons,
   iconsUpdatedAt,
-  focused,
-  online,
+  fontScale,
+  webTabbable,
+  onRowKeyDown,
   onPress,
   rowRef,
 }: {
@@ -1158,9 +1429,20 @@ const ModelRow = memo(function ModelRow({
   icons: ProviderIconMap;
   /** The provider-icons read's `dataUpdatedAt`, forwarded as the logo's `retryKey`. */
   iconsUpdatedAt: number;
-  /** Hoisted screen-root signals, forwarded to the logo so a row subscribes to neither itself. */
-  focused: boolean;
-  online: boolean;
+  /**
+   * Live display font scale from the screen root's shared subscription.
+   * Deliberately NOT the focus/online pair (#0): those are consumed only by
+   * the logo leaf, which now subscribes itself via VendorLogo's signalling
+   * wrapper, so a flip no longer busts every row memo.
+   */
+  fontScale: number;
+  /** Web only: this row is the roving-tabindex anchor (#2). */
+  webTabbable: boolean;
+  /** Web Arrow/Home/End navigation, screen-owned and stable. */
+  onRowKeyDown: (
+    id: string,
+    e: { key: string; preventDefault?: () => void; repeat?: boolean }
+  ) => void;
   onPress: (id: string) => void;
   /** Stable screen-owned registry for the row's host node, keyed by model id (#8 return-focus). */
   rowRef: (id: string, node: ComponentRef<typeof Pressable> | null) => void;
@@ -1209,18 +1491,24 @@ const ModelRow = memo(function ModelRow({
         ? `input not priced, output ${formatPricePer1M(output)} per 1M tokens`
         : `input ${formatPricePer1M(input)}, output not priced, per 1M tokens`
       : freePerToken
-        ? hasPricedOverride
-          ? 'free at base rate'
-          : hasSurcharge
-            ? 'free per token'
-            : 'free'
+        ? hasPricedOverride && hasSurcharge
+          ? 'free per token at base rate'
+          : hasPricedOverride
+            ? 'free at base rate'
+            : hasSurcharge
+              ? 'free per token'
+              : 'free'
         : `input ${formatPricePer1M(input)}, output ${formatPricePer1M(output)}, per 1M tokens`;
   // Large Dynamic Type: the price column scales with the font and the name
   // is uncapped, so identifiers and figures survive 1.3x–2x by growing the
   // row instead of truncating inside a flat 92dp box.
-  const fontScale = PixelRatio.getFontScale();
   const largeType = fontScale >= 1.3;
   const rowPriceColumnWidth = priceColumnWidthForFontScale(fontScale);
+  // Reserve the paid pair's height (#6): single-line Free/Not-priced states
+  // centered in a variable-height column floated ~12dp below the In line.
+  // Two scaled callout lines + the column gap tracks Dynamic Type.
+  const scaledCalloutLineHeight = useScaledLineHeight(theme.type.callout.lineHeight);
+  const priceColumnMinHeight = scaledCalloutLineHeight * 2 + Spacing.xxs;
   return (
     <Pressable
       ref={(node) => rowRef(model.id, node)}
@@ -1230,6 +1518,13 @@ const ModelRow = memo(function ModelRow({
       }}
       accessibilityRole="button"
       accessibilityLabel={[displayName, subtitle, spokenPrice].filter(Boolean).join(', ')}
+      {...(Platform.OS === 'web'
+        ? ({
+            tabIndex: webTabbable ? 0 : -1,
+            onKeyDown: (e: { key: string; preventDefault?: () => void; repeat?: boolean }) =>
+              onRowKeyDown(model.id, e),
+          } as Record<string, unknown>)
+        : null)}
       accessibilityHint="Opens pricing, capabilities and providers for this model"
       style={({
         pressed,
@@ -1247,15 +1542,15 @@ const ModelRow = memo(function ModelRow({
       ]}
     >
       <View style={styles.row}>
-        <VendorLogo
-          vendor={vendor}
-          size={LOGO_SIZE}
-          icons={icons}
-          transitionMs={0}
-          focused={focused}
-          online={online}
-          retryKey={iconsUpdatedAt}
-        />
+        <View style={styles.logoOffset}>
+          <VendorLogo
+            vendor={vendor}
+            size={LOGO_SIZE}
+            icons={icons}
+            transitionMs={0}
+            retryKey={iconsUpdatedAt}
+          />
+        </View>
         <View style={styles.rowMain}>
           <Text variant="body" numberOfLines={largeType ? undefined : 2}>
             {displayName}
@@ -1270,7 +1565,10 @@ const ModelRow = memo(function ModelRow({
           </Text>
         </View>
         <View
-          style={[styles.priceColumn, { width: rowPriceColumnWidth }]}
+          style={[
+            styles.priceColumn,
+            { width: rowPriceColumnWidth, minHeight: priceColumnMinHeight },
+          ]}
           testID="model-price-column"
         >
           {unknownPrice ? (
@@ -1300,7 +1598,16 @@ const ModelRow = memo(function ModelRow({
               <Text variant="callout" tone="success" tabular>
                 Free
               </Text>
-              {hasPricedOverride ? (
+              {hasPricedOverride && hasSurcharge ? (
+                <>
+                  <Text variant="caption" tone="tertiary" tabular>
+                    per token
+                  </Text>
+                  <Text variant="caption" tone="tertiary" tabular>
+                    at base rate
+                  </Text>
+                </>
+              ) : hasPricedOverride ? (
                 <Text variant="caption" tone="tertiary" tabular>
                   at base rate
                 </Text>
@@ -1321,6 +1628,9 @@ const ModelRow = memo(function ModelRow({
             </>
           )}
         </View>
+        {/* Static-SVG disclosure glyph (#4): the same 16dp RowChevron every
+            other navigable list uses — no per-row SymbolView font-load. */}
+        <RowChevron size={16} tone="tertiary" />
       </View>
     </Pressable>
   );
@@ -1466,7 +1776,7 @@ function SortControl({ value, onChange }: { value: SortKey; onChange: (key: Sort
                   },
                 } as Record<string, unknown>)
               : null)}
-            accessibilityState={{ selected }}
+            accessibilityState={{ selected, checked: selected }}
             // The label is the option's *name* and the hint is its explanation.
             // Swapping them made all four pills announce as "the option's hint",
             // so a screen-reader user could not tell which sort was selected.
@@ -1633,7 +1943,11 @@ const styles = StyleSheet.create({
   },
   row: {
     flexDirection: 'row',
-    alignItems: 'center',
+    // flex-start (#6): the price column reserves its two-line height, so
+    // the first figure's baseline is row-invariant; the logo takes the
+    // optical top offset below instead of centering against the tallest
+    // sibling (ProviderCard precedent).
+    alignItems: 'flex-start',
     // A floor, never a frame (mirrors `ListRow`): at large Dynamic Type the
     // two-line name/subtitle grow the row instead of clipping inside it.
     minHeight: 56,
@@ -1642,9 +1956,11 @@ const styles = StyleSheet.create({
     gap: Spacing.md,
   },
   rowMain: { flex: 1, minWidth: 0 },
+  logoOffset: { marginTop: Spacing.xxs },
   priceColumn: {
     width: PRICE_COLUMN_WIDTH,
     alignItems: 'flex-end',
+    justifyContent: 'flex-start',
     flexShrink: 0,
     gap: Spacing.xxs,
   },

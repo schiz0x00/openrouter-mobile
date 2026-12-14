@@ -5,8 +5,7 @@ Status: ready to transcribe into Play Console → **Grow users → Store presenc
 Character limits confirmed against Google's store-listing documentation on 2026-09-28:
 **App name 30**, **Short description 80**, **Full description 4000**. Google notes the limits
 *"apply to both full-width and half-width characters"*, so the counts below are verified
-character-for-character (the full description is plain ASCII except the seven em dashes in
-its WHAT YOU GET rows, each counted once).
+character-for-character (the full description is plain ASCII, so the count is exact).
 
 ---
 
@@ -109,11 +108,10 @@ Alternates, all within 80:
 
 ## Full description
 
-Copy this verbatim (verified: 3,689 characters joined with newlines, within
-the 4,000 character limit — 311 spare; re-count after any edit — Google counts
-full- and half-width characters alike, and this copy is plain ASCII except the
-seven em dashes in the WHAT YOU GET rows, which count once each, so the count
-is exact):
+Copy this verbatim (verified: 3,728 characters joined with newlines, within
+the 4,000 character limit — 272 spare; re-count after any edit — Google counts
+full- and half-width characters alike, and this copy is plain ASCII, so the
+count is exact):
 
 ```
 An unofficial, open-source Android client for OpenRouter. Not affiliated with, endorsed by, or supported by OpenRouter. Your account, your keys, your data.
@@ -141,19 +139,30 @@ OpenRouter has two kinds of key, and a regular key cannot do everything:
 The app detects which kind you supplied and unlocks only the screens it supports, so no empty dashboard leaves you guessing.
 
 WHAT YOU GET
-  Balance and credits — Credit balance and spend, refreshed when you open or pull; for management keys
-  Analytics — Credits, spend, token counts and latency, broken down by model, by provider and by key
-  Per-model breakdown — Which models you actually use, and what they cost
-  30-day activity rollup — Spend, requests and tokens per completed UTC day, grouped by model and provider
-  Request lookup — One request in full: cost, tokens, timings and the provider fallback chain, given its generation id
-  Key inventory — The keys on your account, their limits and their spend
-  Model catalog — The full model list with pricing, per-provider endpoints and context windows, browsable with no key
+- Balance and credits
+  Credit balance and spend, refreshed when you open or pull; for management keys
+- Analytics
+  Credits, spend, token counts and latency, broken down by model, by provider and by key
+- Per-model breakdown
+  Which models you actually use, and what they cost
+- 30-day activity rollup
+  Spend, requests and tokens per completed UTC day, grouped by model and provider
+- Request lookup
+  One request in full: cost, tokens, timings and the provider fallback chain, given its generation id
+- Key inventory
+  The keys on your account, their limits and their spend
+- Model catalog
+  The full model list with pricing, per-provider endpoints and context windows, browsable with no key
 
 WHAT THIS APP CANNOT DO
   OpenRouter offers no endpoint listing requests, so there is no request log and none is faked. The activity view is a daily aggregate; one request is readable only given its generation id.
 
 DESIGNED TO BE HONEST
-A regular key cannot see your balance. Rather than showing zeros the app says which key class you connected and why the rest is empty. Any number the API does not report is a dash, never a zero, and a capped analytics query says so instead of understating spend. Settings is plain about its limits: it raises the bar against casual extraction, but anyone with your unlocked device can still read the Keystore. Set a spend cap and expiry with a Management key in the app, or at openrouter.ai for a regular key.
+A regular key cannot see your balance.
+Rather than showing zeros the app says which key class you connected and why the rest is empty.
+Any number the API does not report is a dash, never a zero, and a capped analytics query says so instead of understating spend.
+Settings is plain about its limits: it raises the bar against casual extraction, but anyone with your unlocked device can still read the Keystore.
+Set a spend cap in the app with a Management key - and an expiry when you create the key - or set both at openrouter.ai for a regular key.
 
 PRIVACY
   - Your API key is stored only on your device, in the Android Keystore.
@@ -204,7 +213,7 @@ with them:
 | Claim | Where it is true in the code |
 |---|---|
 | "talks directly to OpenRouter's public API — no server" | `API_BASE_URL` in `src/lib/api/client.ts` (line 40), a hard-coded `https://openrouter.ai/api/v1` |
-| "two fixed attribution headers that contain nothing about you" | `ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` (lines 62-65) — build-time constants, no device value. The conditional `X-OpenRouter-App-Visibility: hidden` header is sent only when the user enables it in Settings (in `attempt()` in `src/lib/api/client.ts`, gated on `appHiddenFromMarketplace`). Sent on API requests — account, public catalog and the connect check; logo loads send neither header |
+| "two fixed attribution headers that contain nothing about you" | `ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` (lines 62-65) — build-time constants, no device value. The conditional `X-OpenRouter-App-Visibility: hidden` header is sent only when the user enables it in Settings (in `attempt()` in `src/lib/api/client.ts`, gated on `appHiddenFromMarketplace`). Sent on every client API request — account, public catalog, provider lists and the connect check. Logo image loads themselves send neither header |
 | "The developer collects nothing" | Zero `console.*` in `src/`; no analytics or crash SDK in `package.json`; only 23 Expo first-party modules autolink |
 | "asks for no runtime permissions at all" | `app.json` blocks `SYSTEM_ALERT_WINDOW`, `READ_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES` and `WRITE_EXTERNAL_STORAGE`. The release merged manifest (`android/app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml`, re-verified 2026-12-13) declares `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `DETECT_SCREEN_CAPTURE` (minSdk 34), `USE_BIOMETRIC`, `USE_FINGERPRINT` and the app's own signature-level `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`. **Confirm on the real artifact** with `aapt2 dump permissions app-release.apk` against that list. |
 | "no runtime permissions" | Every permission in the release merged manifest is a normal, install-time permission, granted at install and never prompted for; the app never invokes a biometric prompt despite the library-declared `USE_BIOMETRIC`/`USE_FINGERPRINT` |

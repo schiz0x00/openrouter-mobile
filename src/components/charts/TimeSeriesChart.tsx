@@ -10,9 +10,13 @@
  *     `ClipPath` whose rect width is driven by `useAnimatedProps` — a
  *     stationary left-to-right wipe on the UI thread. (Animating the overlay
  *     container's width would force Yoga layout of the chart subtree per
- *     frame; a translateX would slide the tail in first.) The `tsFill`
+ *     frame; a translateX would slide the tail in first.) The fill
  *     gradient is defined inside the overlay's own `Svg` because a
- *     `fill="url(#id)"` reference resolves within one SVG document. The
+ *     `fill="url(#id)"` reference resolves within one SVG document — and
+ *     its id (like the reveal clip's) is scoped per chart instance from
+ *     `useId`, because on web that resolution is document-global and two
+ *     simultaneously mounted charts (Overview + Usage behind native tabs)
+ *     would otherwise paint from whichever `tsFill` registered first. The
  *     overlay is the *bottom* layer: the base `Svg` (gridlines, crosshair,
  *     handle) renders after it, so the scrub affordances are never painted
  *     under the reveal's gradient. The overlay is *temporary*: when the
@@ -38,7 +42,7 @@
  * not be gesture-only (a11y-platform#0).
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   Platform,
@@ -83,6 +87,7 @@ import {
 import { easeOut } from '../../theme/motion';
 import { useTabFocused } from '../../hooks/useTabWarm';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { announce } from '../ui/States';
 import { Text } from '../ui/Text';
 import {
   countDomainMaxFor,
@@ -157,8 +162,9 @@ export interface TimeSeriesChartProps {
    * `null` is an *unmeasured* bucket (the timestamp is retained, so the axis
    * does not compress): the line breaks at the gap and restarts after it,
    * never bridging across unreported data with a fabricated segment — and
-   * never plotting it as a zero. An isolated measured bucket between gaps
-   * draws as a dot. A measured `0` is a real point on the baseline.
+   * never plotting it as a zero. A non-finite number (`NaN`/`±Infinity`) is
+   * the same gap, never a plotted zero. An isolated measured bucket between
+   * gaps draws as a dot. A measured `0` is a real point on the baseline.
    */
   values: readonly (number | null)[];
   granularity: 'hour' | 'day' | 'week';
@@ -273,13 +279,21 @@ export const READOUT_MIN_HEIGHT_PT = 22;
 
 /**
  * Minimum readout height for a font scale: one scaled caption line, floored
- * at the original reserve. The readoutTexts are capped to a single line
- * (the label ellipsizes), so rest and scrub states have the same one-line
+ * at the original reserve. The readout texts are capped to a single line
+ * (the label ellipsizes) — and, like the tick axis and the sibling charts,
+ * capped at 1.3x Dynamic Type (`maxFontSizeMultiplier` on every readout
+ * Text) — so the reserve must cap at the same 1.3x: reserving the uncapped
+ * scale grew a phantom second-line band at 1.6-2x while the text itself
+ * stopped growing, and (uncapped) the rest-state hint ellipsized mid-word
+ * at large scales. Rest and scrub states therefore have the same one-line
  * height at every scale and the plot never jumps mid-scrub when a long
  * hourly timestamp would otherwise wrap. Exported for tests.
  */
 export function readoutMinHeight(fontScale: number): number {
-  return Math.max(READOUT_MIN_HEIGHT_PT, Math.ceil(READOUT_LINE_HEIGHT_PT * fontScale));
+  return Math.max(
+    READOUT_MIN_HEIGHT_PT,
+    Math.ceil(READOUT_LINE_HEIGHT_PT * Math.min(MAX_FONT_SCALE, fontScale))
+  );
 }
 
 /** A touch sample on the plot, for the stationary-tap guard below. */
@@ -415,6 +429,174 @@ export function hourAxisTickLabel(date: Date, tickDates: readonly Date[]): strin
   const label = formatHourAxisLabel(date, tickDates);
   if (!isFirstTickOfNewLocalDay(date, tickDates)) return label;
   return `${hourAxisDayFormat().format(date)}, ${label}`;
+}
+
+/** Final hour-tick labels for one surviving tick set, plus its day starts. */
+export interface HourTickLabelsForSet {
+  labels: ReadonlyMap<number, string>;
+  dayStartIndices: ReadonlySet<number>;
+}
+
+export interface HourTickPrecompute {
+  labelsForSet: (indices: readonly number[]) => HourTickLabelsForSet;
+}
+
+/**
+ * Per-candidate-set hour-tick precomputation. Thinning, the tick-box width
+ * and the rendered `TickAxis` labels all used to re-derive every label —
+ * fresh `Date`s, an `.some()` scan formatting every other tick per pair —
+ * for each candidate pair and iteration on every geometry change
+ * (rotation/resize) of a 24H chart.
+ *
+ * Instead, per candidate index the *set-independent* pieces are formatted
+ * exactly once for the candidate set this factory was built from: its
+ * `Date`, its plain time label (`formatBucketLabel` at hour granularity is
+ * the same Intl format `formatHourAxisLabel` starts from), and lazily its
+ * day-stamp prefix and colliding-hour offset label. What depends on the
+ * surviving set — repeated-hour collisions and first-tick-of-day flags —
+ * is then derived per set from those cached strings/timestamps alone:
+ * collisions by counting base labels per distinct timestamp, day starts by
+ * scanning the set's timestamps in time order. A plain
+ * timestamp→final-label map cannot do this, because thinning drops ticks:
+ * a dropped tick can un-collide a label (the offset suffix goes away) and a
+ * dropped day-boundary tick migrates the date stamp to the next surviving
+ * tick of the new day. Results are cached per index set, so the repeated
+ * `labelsForSet` calls thinning makes for the same set cost one map build.
+ * Exported for tests.
+ */
+export function createHourTickPrecompute(timestamps: readonly number[]): HourTickPrecompute {
+  const dateByIndex = new Map<number, Date>();
+  const baseLabelByIndex = new Map<number, string>();
+  const dayPrefixByIndex = new Map<number, string>();
+  const offsetLabelByIndex = new Map<number, string>();
+  const setCache = new Map<string, HourTickLabelsForSet>();
+
+  interface Entry {
+    index: number;
+    timestamp: number;
+    date: Date;
+    baseLabel: string;
+    valid: boolean;
+  }
+
+  const entryFor = (index: number): Entry => {
+    let date = dateByIndex.get(index);
+    if (date === undefined) {
+      date = new Date(timestamps[index] ?? 0);
+      dateByIndex.set(index, date);
+    }
+    let baseLabel = baseLabelByIndex.get(index);
+    if (baseLabel === undefined) {
+      baseLabel = formatBucketLabel(date, 'hour');
+      baseLabelByIndex.set(index, baseLabel);
+    }
+    return {
+      index,
+      timestamp: date.getTime(),
+      date,
+      baseLabel,
+      valid: !Number.isNaN(date.getTime()),
+    };
+  };
+
+  const offsetLabelFor = (entry: Entry, partner: Entry): string => {
+    let label = offsetLabelByIndex.get(entry.index);
+    if (label === undefined) {
+      // A two-entry set whose second tick collides with the first makes
+      // `formatHourAxisLabel` return this tick's offset label, at the cost
+      // of one Intl pass over the pair rather than a scan over the set —
+      // and it is computed at most once per candidate index.
+      label = formatHourAxisLabel(entry.date, [entry.date, partner.date]);
+      offsetLabelByIndex.set(entry.index, label);
+    }
+    return label;
+  };
+
+  const dayPrefixFor = (entry: Entry): string => {
+    let prefix = dayPrefixByIndex.get(entry.index);
+    if (prefix === undefined) {
+      prefix = hourAxisDayFormat().format(entry.date);
+      dayPrefixByIndex.set(entry.index, prefix);
+    }
+    return prefix;
+  };
+
+  const labelsForSet = (indices: readonly number[]): HourTickLabelsForSet => {
+    const key = indices.join(',');
+    const cached = setCache.get(key);
+    if (cached) return cached;
+
+    const entries = indices.map(entryFor);
+
+    // Repeated-hour detection by counting the precomputed base labels:
+    // a label is colliding when more than one *distinct* timestamp in the
+    // set carries it (the same definition `formatHourAxisLabel` scans for).
+    const timestampsByLabel = new Map<string, Set<number>>();
+    for (const entry of entries) {
+      if (!entry.valid) continue;
+      let seen = timestampsByLabel.get(entry.baseLabel);
+      if (seen === undefined) {
+        seen = new Set<number>();
+        timestampsByLabel.set(entry.baseLabel, seen);
+      }
+      seen.add(entry.timestamp);
+    }
+    const repeatedLabels = new Set<string>();
+    for (const [label, seen] of timestampsByLabel) {
+      if (seen.size > 1) repeatedLabels.add(label);
+    }
+
+    // Day starts from timestamps alone: a tick is a day start when the
+    // previous *distinct* timestamp in the set falls on an earlier local
+    // day — the same predecessor `isFirstTickOfNewLocalDay` searches for.
+    const dayStartIndices = new Set<number>();
+    const validByTime = entries
+      .filter((entry) => entry.valid)
+      .sort((a, b) => a.timestamp - b.timestamp);
+    // Group equal timestamps: every index sharing the group's timestamp
+    // shares its predecessor, so the whole group is (or is not) a day start.
+    const timeGroups: Entry[][] = [];
+    for (const entry of validByTime) {
+      const group = timeGroups[timeGroups.length - 1];
+      if (group && group[0]?.timestamp === entry.timestamp) group.push(entry);
+      else timeGroups.push([entry]);
+    }
+    for (let g = 1; g < timeGroups.length; g++) {
+      const prev = timeGroups[g - 1]?.[0];
+      const first = timeGroups[g]?.[0];
+      if (prev && first && !sameLocalDay(prev.date, first.date)) {
+        for (const entry of timeGroups[g] ?? []) dayStartIndices.add(entry.index);
+      }
+    }
+
+    const labels = new Map<number, string>();
+    for (const entry of entries) {
+      if (!entry.valid) {
+        labels.set(entry.index, '—');
+        continue;
+      }
+      let core = entry.baseLabel;
+      if (repeatedLabels.has(entry.baseLabel)) {
+        const partner = entries.find(
+          (other) =>
+            other.valid &&
+            other.timestamp !== entry.timestamp &&
+            other.baseLabel === entry.baseLabel
+        );
+        if (partner) core = offsetLabelFor(entry, partner);
+      }
+      labels.set(
+        entry.index,
+        dayStartIndices.has(entry.index) ? `${dayPrefixFor(entry)}, ${core}` : core
+      );
+    }
+
+    const result: HourTickLabelsForSet = { labels, dayStartIndices };
+    setCache.set(key, result);
+    return result;
+  };
+
+  return { labelsForSet };
 }
 
 /**
@@ -566,6 +748,8 @@ interface StaticPlotProps {
   handleBaselineY: number;
   plotHeight: number;
   revealDone: boolean;
+  /** Per-instance SVG gradient id (see `useId` in the chart root). */
+  fillGradientId: string;
 }
 
 const StaticPlot = React.memo(function StaticPlot({
@@ -600,6 +784,7 @@ const StaticPlot = React.memo(function StaticPlot({
   handleBaselineY,
   plotHeight,
   revealDone,
+  fillGradientId,
 }: StaticPlotProps) {
   // Both affordances snap to the data point, not the finger: at daily
   // granularity the raw finger x sat visibly off the bucket it inspected
@@ -652,7 +837,7 @@ const StaticPlot = React.memo(function StaticPlot({
     >
       <Svg width={width} height={height}>
         <Defs>
-          <LinearGradient id="tsFill" x1="0" y1="0" x2="0" y2="1">
+          <LinearGradient id={fillGradientId} x1="0" y1="0" x2="0" y2="1">
             <Stop offset="0" stopColor={accent} stopOpacity={0.28} />
             <Stop offset="1" stopColor={accent} stopOpacity={0.02} />
           </LinearGradient>
@@ -683,10 +868,10 @@ const StaticPlot = React.memo(function StaticPlot({
         />
 
         {/* The settled series draws in this (base) Svg once the reveal overlay
-          has unmounted (charts#12) — its `tsFill` gradient above is the one
-          the area fill references. Area first, stroke last (after the
+          has unmounted (charts#12) — its per-instance gradient above is the
+          one the area fill references. Area first, stroke last (after the
           gridlines below), so the line always sits on top of its own fill. */}
-        {revealDone && hasData && area ? <Path d={area} fill="url(#tsFill)" /> : null}
+        {revealDone && hasData && area ? <Path d={area} fill={`url(#${fillGradientId})`} /> : null}
 
         {/* Horizontal gridlines only — vertical ones on a dense time axis are
           pure noise. Each is drawn *and* labelled: an unlabelled gridline
@@ -789,6 +974,9 @@ interface RevealOverlayProps {
   line: string;
   area: string;
   drawProgress: { readonly value: number };
+  /** Per-instance SVG gradient/clip ids (see `useId` in the chart root). */
+  fillGradientId: string;
+  revealClipId: string;
 }
 
 /**
@@ -804,6 +992,8 @@ const RevealOverlay = React.memo(function RevealOverlay({
   line,
   area,
   drawProgress,
+  fillGradientId,
+  revealClipId,
 }: RevealOverlayProps) {
   const revealClipProps = useAnimatedProps(() => ({
     width: drawProgress.value * width,
@@ -818,16 +1008,16 @@ const RevealOverlay = React.memo(function RevealOverlay({
     >
       <Svg width={width} height={height}>
         <Defs>
-          <LinearGradient id="tsFill" x1="0" y1="0" x2="0" y2="1">
+          <LinearGradient id={fillGradientId} x1="0" y1="0" x2="0" y2="1">
             <Stop offset="0" stopColor={accent} stopOpacity={0.28} />
             <Stop offset="1" stopColor={accent} stopOpacity={0.02} />
           </LinearGradient>
-          <ClipPath id="tsReveal">
+          <ClipPath id={revealClipId}>
             <AnimatedRect x={0} y={0} height={height} {...revealClipProps} />
           </ClipPath>
         </Defs>
-        <G clipPath="url(#tsReveal)">
-          {area ? <Path d={area} fill="url(#tsFill)" /> : null}
+        <G clipPath={`url(#${revealClipId})`}>
+          {area ? <Path d={area} fill={`url(#${fillGradientId})`} /> : null}
           <Path
             d={line}
             stroke={accent}
@@ -952,6 +1142,13 @@ const ChartReadout = React.memo(function ChartReadout({
   // drag-only hint gave sighted keyboard-only users no visible path to it.
   const dragHintText =
     Platform.OS === 'web' ? 'Drag or use arrow keys to inspect' : 'Drag to inspect';
+  // At >1.3x on web the 33-char keyboard hint beside the period label no
+  // longer fits a 360dp row and tail-ellipsized mid-word. All readout text
+  // is capped at 1.3x (like the tick axis and sibling charts), and above the
+  // cap the period sibling is dropped instead of letting either text wrap
+  // or ellipsize — the one-line reserve (`readoutMinHeight`, capped to match)
+  // is preserved, and the period count still lives in the summary sentence.
+  const hidePeriodForWebHint = Platform.OS === 'web' && fontScale > MAX_FONT_SCALE && showDragHint;
   return (
     <View style={[styles.readout, { minHeight: readoutMinHeight(fontScale) }]}>
       {activeValueText !== undefined && activeLabelText !== undefined ? (
@@ -961,6 +1158,7 @@ const ChartReadout = React.memo(function ChartReadout({
             tone="primary"
             tabular
             numberOfLines={1}
+            maxFontSizeMultiplier={MAX_FONT_SCALE}
             style={styles.readoutValue}
           >
             {activeValueText}
@@ -969,6 +1167,7 @@ const ChartReadout = React.memo(function ChartReadout({
             variant="caption"
             tone="tertiary"
             numberOfLines={1}
+            maxFontSizeMultiplier={MAX_FONT_SCALE}
             ellipsizeMode="middle"
             style={styles.readoutLabel}
           >
@@ -977,14 +1176,23 @@ const ChartReadout = React.memo(function ChartReadout({
         </>
       ) : hasData ? (
         <>
-          <Text
-            variant="caption"
-            tone="tertiary"
-            numberOfLines={1}
-            style={styles.readoutLabel}
-          >{`${n} ${unitWord}`}</Text>
+          {hidePeriodForWebHint ? null : (
+            <Text
+              variant="caption"
+              tone="tertiary"
+              numberOfLines={1}
+              maxFontSizeMultiplier={MAX_FONT_SCALE}
+              style={styles.readoutLabel}
+            >{`${n} ${unitWord}`}</Text>
+          )}
           {showDragHint ? (
-            <Text variant="caption" tone="tertiary" numberOfLines={1} style={styles.readoutLabel}>
+            <Text
+              variant="caption"
+              tone="tertiary"
+              numberOfLines={1}
+              maxFontSizeMultiplier={MAX_FONT_SCALE}
+              style={styles.readoutLabel}
+            >
               {dragHintText}
             </Text>
           ) : null}
@@ -1022,6 +1230,12 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
 }: TimeSeriesChartInnerProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
+  // Per-instance SVG ids: on web `url(#…)` resolution is document-global, so
+  // two mounted charts must never share a gradient/clip id (see the header).
+  // `useId`'s colons are stripped like `TextField`'s description id.
+  const svgIdPrefix = useId().replace(/:/g, '');
+  const fillGradientId = `${svgIdPrefix}-fill`;
+  const revealClipId = `${svgIdPrefix}-reveal`;
   const [width, setWidth] = useState(0);
   const accent = chartLineColor(color, theme.series, theme.colors.accent);
 
@@ -1073,6 +1287,10 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     return seen ? m : 0;
   }, [effValues]);
   const hasData = n > 0 && effValues.some((v) => Number.isFinite(v) && v !== 0);
+  // Any finite measurement at all (zeros included): separates "measured,
+  // but nothing happened" (all-zero) from "nothing was measured" (every
+  // bucket unmeasured/non-finite) for the summary sentence below.
+  const hasFiniteValue = effValues.some((v) => Number.isFinite(v));
   const peakIndex = useMemo(() => {
     if (n === 0) return 0;
     const idx = effValues.indexOf(displayPeak);
@@ -1182,15 +1400,18 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     const xs = effTimestamps.map((t) => xScale(t));
     // With negatives in the window the domain extends below zero and raw
     // values plot through it; otherwise the exact [0, max] behaviour (with
-    // the max(0,·) clamp) is preserved. A non-finite value plots at zero,
-    // never at PADDING_TOP as a phantom peak (charts#13). A `null` value is
-    // not a point at all: it stays a gap (`null` in `points`) that the line
-    // and area break at, while `xs`/`ys` still carry its bucket so the
-    // scrubber snaps to it and the handle parks on the baseline there.
+    // the max(0,·) clamp) is preserved. A `null` value is not a point at
+    // all: it stays a gap (`null` in `points`) that the line and area break
+    // at, while `xs`/`ys` still carry its bucket so the scrubber snaps to
+    // it and the handle parks on the baseline there. A non-finite value
+    // (`NaN`/`±Infinity`) is the same kind of gap — it must never plot at
+    // the baseline as a measured zero bridging the line, when every
+    // formatter reads it back as `—`; `ys` still falls back to the baseline
+    // for handle parking (`p?.y ?? zeroY` below).
     const points: (Point | null)[] = xs.map((x, i) => {
       const v = effValues[i];
-      if (v === null || v === undefined) return null;
-      return { x, y: yScale(Number.isFinite(v) ? (minValue < 0 ? v : Math.max(0, v)) : 0) };
+      if (v === null || v === undefined || !Number.isFinite(v)) return null;
+      return { x, y: yScale(minValue < 0 ? v : Math.max(0, v)) };
     });
     const ys = points.map((p) => p?.y ?? zeroY);
     const line = linearPathWithGaps(points);
@@ -1286,7 +1507,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   const pan = useMemo(
     () =>
       Gesture.Pan()
-        .enabled(scrubbable && n > 1)
+        .enabled(scrubbable && n > 1 && hasData)
         .minDistance(0)
         // Direction intent (charts#0): a horizontal drag scrubs, a vertical
         // one fails through to the enclosing Screen ScrollView instead of
@@ -1364,7 +1585,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     // is for. Adding them here to satisfy `exhaustive-deps` reintroduces that
     // error, so the rule is suppressed on this one call with this reason.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [scrubbable, n, xsRef, reduceMotion]
+    [scrubbable, n, hasData, xsRef, reduceMotion]
   );
 
   // The crosshair/handle animated props live in `StaticPlot` (below): the
@@ -1386,7 +1607,10 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   // trips the compiler's ref tracking on this file (the touch handlers in
   // the JSX below are plain for the same reason and lint clean).
   const selectBucket = (idx: number) => {
-    if (n === 0) return;
+    // No measured non-zero bucket, no scrubbing: an all-zero/all-unmeasured
+    // series has nothing to inspect, and exposing the slider there would
+    // announce only `—`/`$0` over a parked handle (see `adjustable`).
+    if (n === 0 || !hasData) return;
     const clamped = Math.max(0, Math.min(n - 1, idx));
     bridgedIndex.value = clamped;
     const x = geometry.xs[clamped] ?? geometry.xs[peakIndex];
@@ -1449,7 +1673,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   };
 
   const handlePlotTouchEnd = (event: GestureResponderEvent) => {
-    if (!scrubbable || n <= 1 || geometry.xs.length === 0) return;
+    if (!scrubbable || n <= 1 || !hasData || geometry.xs.length === 0) return;
     const end = tapSampleFromEvent(event);
     const start = tapStartRef.current;
     tapStartRef.current = null;
@@ -1535,11 +1759,14 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     // against the new window), but it must not be silent for a focused
     // assistive-tech user: without a word, their next step starts from
     // the peak instead of the bucket they were inspecting, announced as
-    // if it were one step away. Native only (web has no
-    // `announceForAccessibility`); this is a passive window change, not a
+    // if it were one step away. This is a passive window change, not a
     // user increment, so no platform speaks it from the value change alone.
-    if (hadSelection && Platform.OS !== 'web') {
-      AccessibilityInfo.announceForAccessibility('Selection cleared, new window loaded');
+    // `announce()` (ui/States) routes native through
+    // `announceForAccessibility` and web through its aria-live region —
+    // `announceForAccessibility` itself is an empty stub on web — so it is
+    // called unconditionally, with no double-speak on any platform.
+    if (hadSelection) {
+      announce('Selection cleared, new window loaded');
     }
 
     // eslint-disable-next-line react-hooks/exhaustive-deps -- shared values are stable for the component's life; naming them as deps makes the immutability rule treat them as frozen (see the pan gesture)
@@ -1574,13 +1801,13 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   };
 
   const onAccessibilityAction = (event: { nativeEvent: { actionName: string } }) => {
-    if (!scrubbable || n <= 1) return;
+    if (!scrubbable || n <= 1 || !hasData) return;
     if (event.nativeEvent.actionName === 'increment') stepBucket(1);
     else if (event.nativeEvent.actionName === 'decrement') stepBucket(-1);
   };
 
   const onPlotKeyDown = (event: { key: string; preventDefault?: () => void }) => {
-    if (!scrubbable || n <= 1) return;
+    if (!scrubbable || n <= 1 || !hasData) return;
     // The axis is *not* mirrored in RTL — bucket x positions are computed
     // LTR with no RTL transform — so the keys are not either: ArrowRight
     // steps to the next bucket, exactly like the AT increment action and
@@ -1615,7 +1842,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   // Cast through `ViewProps` so the extra handler rides along on web only;
   // native gets the standard adjustable actions above.
   const [plotFocused, setPlotFocused] = useState(false);
-  const adjustableEarly = scrubbable && n > 1;
+  const adjustableEarly = scrubbable && n > 1 && hasData;
   // The bucket the web slider currently speaks for — the same index
   // `accessibilityValue` carries natively: the scrub selection, else the peak.
   const ariaNowIndex = Math.max(0, Math.min(Math.max(0, n - 1), clampedScrubIndex ?? peakIndex));
@@ -1685,48 +1912,58 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
 
   /* ------------------------------------------------------------- render -- */
 
-  const adjustable = scrubbable && n > 1;
+  // Scrubbing requires something to scrub: an all-zero or all-unmeasured
+  // series (`hasData` false) exposes no slider, no pan and no parked handle —
+  // a focusable control announcing only `—`/`$0` over an empty plot is a trap.
+  const adjustable = scrubbable && n > 1 && hasData;
+
+  const hourCandidates = useMemo(
+    () => selectTickIndices(n, Math.max(2, Math.floor(plotWidth / (tickLabelWidthBase + 16)))),
+    [n, plotWidth, tickLabelWidthBase]
+  );
+
+  // Hour labels are precomputed once per candidate index (see
+  // `createHourTickPrecompute`): thinning, the tick-box width and the
+  // rendered tick labels all consume those strings instead of rebuilding
+  // `Date`s and re-formatting every other tick per pair/iteration/label.
+  const hourPrecompute = useMemo(
+    () =>
+      granularity === 'hour' && !formatBucket ? createHourTickPrecompute(effTimestamps) : null,
+    [granularity, formatBucket, effTimestamps]
+  );
 
   const tickIndices = useMemo(() => {
-    const candidates = selectTickIndices(
-      n,
-      Math.max(2, Math.floor(plotWidth / (tickLabelWidthBase + 16)))
-    );
-    if (granularity !== 'hour' || formatBucket || candidates.length < 2) return candidates;
+    if (!hourPrecompute || hourCandidates.length < 2) return hourCandidates;
     // Hour labels can widen past the base box — a date stamp on the first
     // tick of a new local day, or a UTC-offset suffix on a colliding
     // (fall-back) hour. Budget those *actual* widths against the pixel
     // distance between neighbouring ticks and thin only where neighbours
     // would collide, instead of widening the box over a tick set that was
     // selected as if every label were 48pt.
-    const datesFor = (indices: readonly number[]) =>
-      indices.map((i) => new Date(effTimestamps[i] ?? 0));
     return thinCollidingTickIndices({
-      indices: candidates,
+      indices: hourCandidates,
       xs: geometry.xs,
       labelWidthFor: (idx, indices) =>
         Math.ceil(
-          hourAxisTickLabel(new Date(effTimestamps[idx] ?? 0), datesFor(indices)).length *
+          (hourPrecompute.labelsForSet(indices).labels.get(idx) ?? '').length *
             AXIS_CHAR_WIDTH *
             fontScale
         ) + 4,
-      isProtected: (idx, indices) =>
-        isFirstTickOfNewLocalDay(new Date(effTimestamps[idx] ?? 0), datesFor(indices)),
+      isProtected: (idx, indices) => hourPrecompute.labelsForSet(indices).dayStartIndices.has(idx),
     });
-  }, [
-    n,
-    plotWidth,
-    tickLabelWidthBase,
-    granularity,
-    formatBucket,
-    effTimestamps,
-    geometry.xs,
-    fontScale,
-  ]);
+  }, [hourCandidates, hourPrecompute, geometry.xs, fontScale]);
 
-  // The selected ticks' dates, memoised once: both the label-width estimate
-  // below and every rendered tick label read from this single set instead
-  // of rebuilding `Date` objects per label per render.
+  // Final labels for the surviving tick set, from the same precompute the
+  // thinning consumed — the width estimate and the axis below read these
+  // strings instead of re-deriving `hourAxisTickLabel` per tick.
+  const hourTickLabels = useMemo(
+    () => (hourPrecompute ? hourPrecompute.labelsForSet(tickIndices) : null),
+    [hourPrecompute, tickIndices]
+  );
+
+  // The selected ticks' dates, memoised once, kept only as the fallback for
+  // a timestamp the precomputed map does not carry (TickAxis asks by
+  // timestamp, not index).
   const hourTickDates = useMemo(
     () => tickIndices.map((i) => new Date(effTimestamps[i] ?? 0)),
     [tickIndices, effTimestamps]
@@ -1740,19 +1977,32 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   // already thinned neighbours that would collide at that width.
   const tickLabelWidth = useMemo(() => {
     const base = tickLabelWidthBase;
-    if (granularity !== 'hour' || formatBucket) return base;
-    const longest = hourTickDates.reduce(
-      (m, d) => Math.max(m, hourAxisTickLabel(d, hourTickDates).length),
+    if (!hourTickLabels) return base;
+    const longest = [...hourTickLabels.labels.values()].reduce(
+      (m, label) => Math.max(m, label.length),
       0
     );
     return longest > 0
       ? Math.max(base, Math.ceil(longest * AXIS_CHAR_WIDTH * fontScale) + 4)
       : base;
-  }, [tickLabelWidthBase, granularity, formatBucket, hourTickDates, fontScale]);
+  }, [tickLabelWidthBase, hourTickLabels, fontScale]);
+
+  const hourLabelByTimestamp = useMemo(() => {
+    const byTimestamp = new Map<number, string>();
+    if (hourTickLabels) {
+      for (const idx of tickIndices) {
+        const label = hourTickLabels.labels.get(idx);
+        const ts = effTimestamps[idx] ?? 0;
+        if (label !== undefined && !byTimestamp.has(ts)) byTimestamp.set(ts, label);
+      }
+    }
+    return byTimestamp;
+  }, [hourTickLabels, tickIndices, effTimestamps]);
 
   const hourTickBucketLabel = useCallback(
-    (ts: number): string => hourAxisTickLabel(new Date(ts), hourTickDates),
-    [hourTickDates]
+    (ts: number): string =>
+      hourLabelByTimestamp.get(ts) ?? hourAxisTickLabel(new Date(ts), hourTickDates),
+    [hourLabelByTimestamp, hourTickDates]
   );
 
   /**
@@ -1770,7 +2020,13 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   const a11y = useMemo(() => {
     if (accessibilityLabel) return accessibilityLabel;
     if (n === 0) return 'No data in this period';
-    if (!hasData) return 'No activity recorded in this period';
+    // "No activity" is a measured claim (every bucket measured, all zero);
+    // a window with no finite value at all was never measured, and saying
+    // so must not differ from the all-zero sentence.
+    if (!hasData)
+      return hasFiniteValue
+        ? 'No activity recorded in this period'
+        : 'No measured data in this period';
     const total = effValues.reduce<number>(
       (s, v) => s + (v !== null && Number.isFinite(v) ? v : 0),
       0
@@ -1795,6 +2051,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     effTimestamps,
     effValues,
     hasData,
+    hasFiniteValue,
     valueKind,
     valueFormatter,
     displayPeak,
@@ -1820,7 +2077,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
           hasData={hasData}
           n={n}
           unitWord={unitWord}
-          showDragHint={scrubbable && n > 1}
+          showDragHint={scrubbable && n > 1 && hasData}
           fontScale={windowFontScale}
         />
       </View>
@@ -1878,7 +2135,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
               tick and changed nothing. The clip lives on this static wrapper
               so the animated node grows *inside* a fixed box, and the
               gradient is defined in the overlay's own Svg because a
-              `url(#tsFill)` reference resolves within one SVG document.
+              `url(#…)` reference resolves within one SVG document.
               Rendered *before* the base Svg, so it is the bottom layer:
               gridlines, crosshair and handle all paint above it (charts#5).
               It unmounts when the reveal settles and the base Svg draws the
@@ -1891,6 +2148,8 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
               line={geometry.line}
               area={geometry.area}
               drawProgress={drawProgress}
+              fillGradientId={fillGradientId}
+              revealClipId={revealClipId}
             />
           ) : null}
 
@@ -1918,7 +2177,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
               area={geometry.area}
               baseline={geometry.baseline}
               isolatedPoints={geometry.isolatedPoints}
-              interactive={scrubbable && n > 1}
+              interactive={scrubbable && n > 1 && hasData}
               scrubX={scrubX}
               scrubActive={scrubActive}
               xs={geometry.xs}
@@ -1927,6 +2186,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
               handleBaselineY={baselineY}
               plotHeight={plotHeight}
               revealDone={revealDone}
+              fillGradientId={fillGradientId}
             />
           ) : null}
         </View>

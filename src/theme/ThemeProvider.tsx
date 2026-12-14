@@ -11,7 +11,11 @@ import React, {
 } from 'react';
 import { AccessibilityInfo, Appearance, Platform } from 'react-native';
 
-import { isAppStorageWriteSuppressed } from '../lib/storage/storageWriteSuppression';
+import { withPreferenceTimeout } from '../lib/storage/preferences';
+import {
+  isAppStorageWriteSuppressed,
+  onAppStorageWritesRestored,
+} from '../lib/storage/storageWriteSuppression';
 import { themes, type Theme, type ThemeName } from './tokens';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -31,12 +35,13 @@ interface ThemePreferenceContextValue {
   setPreference: (p: ThemePreference) => void;
   /**
    * True when the most recent attempt to persist the preference FAILED
-   * (storage full/unavailable), so the in-memory choice above will NOT be
-   * remembered across a relaunch. Cleared by the next successful write.
-   * Settings reads this to warn instead of claiming the choice is
-   * remembered; deliberately NOT set for the post-wipe suppression skip,
-   * which Settings already reports through
-   * `isAppStorageWriteSuppressed()`.
+   * (storage full/unavailable) or was SKIPPED by the post-wipe write
+   * suppression, so the in-memory choice above will NOT be remembered
+   * across a relaunch. Cleared by the next successful write. Settings
+   * reads this to warn instead of claiming the choice is remembered —
+   * for a suppressed write the flag outlives the suppression itself
+   * (which a reconnect lifts), so the warning covers the skip until a
+   * later choice actually lands on disk.
    */
   persistFailed: boolean;
 }
@@ -56,18 +61,83 @@ interface ThemePreferenceContextValue {
  */
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 const ReduceMotionContext = createContext<boolean | null>(null);
+const BoldTextContext = createContext<boolean | null>(null);
 
-/** Module-scope cache for the OS reduce-motion answer, started at import (mirroring themePreferenceReady) so the startup flip lands before first paint where possible. */
+/**
+ * Module-scope caches for the OS accessibility answers, started at import
+ * (mirroring themePreferenceReady) so the startup flips land before first
+ * paint where possible. Each read is generation-stamped like the theme
+ * preference read: `resetAccessibilityPreferencesForTests` bumps the
+ * generation, and a still-in-flight pre-reset answer is dropped rather than
+ * landing in the freshly cleared cache.
+ *
+ * The reads go through `Promise.resolve().then(...)` rather than calling
+ * `AccessibilityInfo` directly: on web, react-native-web has no
+ * `isBoldTextEnabled` at all, so the call itself throws synchronously there
+ * (no native manager) — inside the chain that becomes the same settled
+ * catch as a native rejection, leaving the safe default in place. Android
+ * resolves bold text `false` from RN's own implementation.
+ */
 let storedReduceMotion: boolean | null = null;
 let reduceMotionSettled = false;
-export const reduceMotionReady: Promise<void> = AccessibilityInfo.isReduceMotionEnabled()
-  .then((enabled) => {
-    storedReduceMotion = enabled;
+let reduceMotionGeneration = 0;
+
+function startReduceMotionRead(): Promise<void> {
+  const generationAtReadStart = reduceMotionGeneration;
+  const settle = (enabled: boolean | null) => {
+    if (generationAtReadStart !== reduceMotionGeneration) return;
+    if (enabled !== null) storedReduceMotion = enabled;
     reduceMotionSettled = true;
-  })
-  .catch(() => {
-    reduceMotionSettled = true;
-  });
+  };
+  return Promise.resolve()
+    .then(() => AccessibilityInfo.isReduceMotionEnabled())
+    .then((enabled) => settle(enabled))
+    .catch(() => settle(null));
+}
+
+export let reduceMotionReady: Promise<void> = startReduceMotionRead();
+
+/**
+ * iOS Bold Text (`AccessibilityInfo.isBoldTextEnabled` / `boldTextChanged`):
+ * an explicit low-vision accommodation RN never applies to custom-sized text
+ * on its own — Dynamic Type scaling works, the weight trait does not — so the
+ * provider carries it like reduce-motion and `ui/Text` bumps its weights
+ * when it is on (see `useBoldText` below). Unsettled/rejected reads settle as
+ * `false`, the common case, so a hung read can never leave the app bold.
+ */
+let storedBoldText: boolean | null = null;
+let boldTextGeneration = 0;
+
+function startBoldTextRead(): Promise<void> {
+  const generationAtReadStart = boldTextGeneration;
+  const settle = (enabled: boolean | null) => {
+    if (generationAtReadStart !== boldTextGeneration) return;
+    if (enabled !== null) storedBoldText = enabled;
+  };
+  return Promise.resolve()
+    .then(() => AccessibilityInfo.isBoldTextEnabled())
+    .then((enabled) => settle(enabled))
+    .catch(() => settle(null));
+}
+
+export let boldTextReady: Promise<void> = startBoldTextRead();
+
+/**
+ * Test seam (parallel to `resetStoredThemePreferenceForTests`): clear both
+ * accessibility caches and arm fresh reads. Install the `AccessibilityInfo`
+ * mocks FIRST — the fresh reads start eagerly here, so they capture the
+ * mocks in place; the generation stamps keep any pre-reset in-flight answer
+ * out of the cleared caches. Production never resets.
+ */
+export function resetAccessibilityPreferencesForTests(): void {
+  reduceMotionGeneration += 1;
+  storedReduceMotion = null;
+  reduceMotionSettled = false;
+  reduceMotionReady = startReduceMotionRead();
+  boldTextGeneration += 1;
+  storedBoldText = null;
+  boldTextReady = startBoldTextRead();
+}
 const ThemePreferenceContext = createContext<ThemePreferenceContextValue | null>(null);
 
 function subscribeToColorScheme(onChange: () => void): () => void {
@@ -157,6 +227,16 @@ let userPreferenceGeneration = 0;
 let themeWriteChain: Promise<void> = Promise.resolve();
 
 /**
+ * The most recent preference whose persistence did not land — skipped by
+ * the post-wipe suppression at chain-callback time, or failed/timed out —
+ * or `null` once a write lands. Module-level (like `storedPreference`) so
+ * it survives a provider remount: a remount seeds `persistFailed` from it
+ * instead of presenting the unpersisted choice as remembered. Cleared by
+ * the next successful write of the same value, and by the test reset.
+ */
+export let pendingThemePreference: ThemePreference | null = null;
+
+/**
  * Starts the one storage read of the stored preference and resolves when it
  * has answered (with or without a value). The provider's mount effect awaits
  * this promise instead of issuing a second concurrent `getItem` for the same
@@ -228,6 +308,7 @@ export function resetStoredThemePreferenceForTests(): void {
   // before ending; the reset is the backstop, not the mechanism.
   userPreferenceGeneration += 1;
   themeWriteChain = Promise.resolve();
+  pendingThemePreference = null;
   themePreferenceReady = lazyThemePreferenceRead();
 }
 
@@ -237,9 +318,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     () => storedPreference ?? 'system'
   );
   // The last persistence attempt's outcome (see `persistFailed` on the
-  // context value). Component state, so a remount starts clean — the write
-  // chain below is what would re-report a still-failing store.
-  const [persistFailed, setPersistFailed] = useState(false);
+  // context value). Component state, seeded from the module-level
+  // `pendingThemePreference` so a remount still reports a choice that
+  // never reached disk; the write chain below is what clears it.
+  const [persistFailed, setPersistFailed] = useState(() => pendingThemePreference !== null);
   // Native children wait for the stored preference, so the first frame they
   // paint is the right palette. The splash is still up while this is pending.
   // On web the children render at once and the preference lands afterwards.
@@ -254,6 +336,13 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [reduceMotion, setReduceMotion] = useState<boolean>(
     () => storedReduceMotion ?? (reduceMotionSettled ? false : true)
   );
+  // Bold Text seeds `false` and settles to the OS answer: unlike
+  // reduce-motion's optimistic `true` (which exists to suppress the launch
+  // animation for users who asked for stillness), `false` is both the
+  // common case and the safe settle for a hung or rejected read — a late
+  // `true` simply repaints heavier once, the same flip reduce-motion makes
+  // in the other direction.
+  const [boldText, setBoldText] = useState<boolean>(() => storedBoldText ?? false);
 
   useEffect(() => {
     let cancelled = false;
@@ -306,15 +395,56 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
+    let eventReceived = false;
+    // The boot deadline, applied to the value itself (the root layout's race
+    // only gates the first render): if the OS read never settles — the same
+    // OEM hang class the theme deadline exists for — the optimistic `true`
+    // seed would otherwise pin the whole session static for a user who never
+    // enabled Reduce Motion, with no recourse short of relaunch. At the
+    // deadline an unanswered read settles `false`; a late resolution (or a
+    // later OS change event) still applies through the paths below.
+    const deadlineTimer = setTimeout(() => {
+      if (!cancelled && !eventReceived && storedReduceMotion === null) {
+        setReduceMotion(false);
+      }
+    }, BOOT_DEADLINE_MS);
     void reduceMotionReady.then(() => {
       if (!cancelled) setReduceMotion(storedReduceMotion ?? false);
     });
     const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', (enabled) => {
+      eventReceived = true;
+      storedReduceMotion = enabled;
+      reduceMotionSettled = true;
       setReduceMotion(enabled);
     });
     return () => {
       cancelled = true;
+      clearTimeout(deadlineTimer);
       sub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void boldTextReady.then(() => {
+      if (!cancelled) setBoldText(storedBoldText ?? false);
+    });
+    // Guarded subscription: platforms/mocks without the iOS-only event
+    // (react-native-web registers nothing for it; a manager-less native
+    // build may throw) keep the read-only value instead of crashing the
+    // provider mount.
+    let sub: { remove: () => void } | null = null;
+    try {
+      sub = AccessibilityInfo.addEventListener('boldTextChanged', (enabled) => {
+        storedBoldText = enabled;
+        setBoldText(enabled);
+      });
+    } catch {
+      sub = null;
+    }
+    return () => {
+      cancelled = true;
+      sub?.remove();
     };
   }, []);
 
@@ -333,11 +463,33 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       // the sweep's `multiRemove` and resurrect `or.theme.v1`. Only the
       // persistence is skipped — the memory updates above already ran, and
       // the wipe's caller reset them, so the no-op is harmless (a relaunch
-      // simply reads defaults until the user chooses again).
-      if (isAppStorageWriteSuppressed()) return;
+      // simply reads defaults until the user chooses again). The skip is
+      // NOT silent, though: the choice is recorded as pending and
+      // `persistFailed` is set, so Settings' warning caption/announce
+      // cover it — including after a reconnect lifts the suppression,
+      // until a later write actually lands. The check stays at callback
+      // time (not call time) so a late-landing pre-wipe write cannot
+      // resurrect the key past the sweep.
+      if (isAppStorageWriteSuppressed()) {
+        pendingThemePreference = next;
+        setPersistFailed(true);
+        return;
+      }
       try {
-        if (next === 'system') await AsyncStorage.removeItem(THEME_STORAGE_KEY);
-        else await AsyncStorage.setItem(THEME_STORAGE_KEY, next);
+        // Deadline-bounded with the same 5s race `preferences.ts` puts on
+        // the visibility preference: without it one wedged `setItem`
+        // would pin `themeWriteChain` — and every later toggle behind
+        // it — for the whole session. A timeout lands in the catch
+        // below, exactly like a rejection.
+        if (next === 'system') {
+          await withPreferenceTimeout(AsyncStorage.removeItem(THEME_STORAGE_KEY));
+        } else {
+          await withPreferenceTimeout(AsyncStorage.setItem(THEME_STORAGE_KEY, next));
+        }
+        // Serialised chain: a landing write supersedes every earlier
+        // unpersisted choice, so pending clears unconditionally — a
+        // later callback has not run yet, so nothing newer can be lost.
+        pendingThemePreference = null;
         setPersistFailed(false);
       } catch {
         // A failed preference write is non-fatal to the session — the
@@ -348,6 +500,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         // instead of claiming persistence that never happened. The write
         // chain still never rejects (below), so later toggles keep
         // serialising — and the next success clears the flag.
+        pendingThemePreference = next;
         setPersistFailed(true);
       }
     });
@@ -358,6 +511,20 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       () => undefined
     );
   }, []);
+
+  // Flush-on-lift (see `storageWriteSuppression`): a choice made while
+  // writes were suppressed was recorded as `pendingThemePreference` and
+  // its write skipped. When a reconnect lifts the suppression, replay
+  // that choice through the same serialised, deadline-bounded path
+  // instead of leaving it to revert silently at the next relaunch; the
+  // replay's success clears `persistFailed` (and pending), its failure
+  // re-records pending for the next restore. Registered per mount and
+  // unsubscribed on unmount, so a stale provider never flushes.
+  useEffect(() => {
+    return onAppStorageWritesRestored(() => {
+      if (pendingThemePreference !== null) setPreference(pendingThemePreference);
+    });
+  }, [setPreference]);
 
   const resolvedName: ThemeName =
     preference === 'system' ? (systemScheme === 'dark' ? 'dark' : 'light') : preference;
@@ -404,7 +571,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     <ThemePreferenceContext.Provider value={preferenceValue}>
       <ThemeContext.Provider value={value}>
         <ReduceMotionContext.Provider value={reduceMotion}>
-          {hydrated || Platform.OS === 'web' ? children : null}
+          <BoldTextContext.Provider value={boldText}>
+            {hydrated || Platform.OS === 'web' ? children : null}
+          </BoldTextContext.Provider>
         </ReduceMotionContext.Provider>
       </ThemeContext.Provider>
     </ThemePreferenceContext.Provider>
@@ -426,8 +595,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
  * difference from freezing the subtree with Suspense, which hid the old
  * content and showed a blank page until the catch-up render finished.
  *
- * Only the theme is gated. Other app-wide updates still reach a blurred tab;
- * none of them is a full-tree repaint.
+ * Only the theme, reduce-motion and bold-text values are gated — the three
+ * that repaint the whole tree. Other app-wide updates still reach a blurred
+ * tab; none of them is a full-tree repaint.
  */
 export function ThemeGate({
   focused,
@@ -439,10 +609,16 @@ export function ThemeGate({
 }) {
   const live = useContext(ThemeContext);
   const liveReduceMotion = useContext(ReduceMotionContext);
+  const liveBoldText = useContext(BoldTextContext);
   if (!live) throw new Error('ThemeGate must be used inside <ThemeProvider>');
   if (liveReduceMotion === null) throw new Error('ThemeGate must be used inside <ThemeProvider>');
+  if (liveBoldText === null) throw new Error('ThemeGate must be used inside <ThemeProvider>');
   const [gated, setGated] = useState(live);
   const [gatedReduceMotion, setGatedReduceMotion] = useState(liveReduceMotion);
+  // Bold text is gated with the other two for the same reason: it changes
+  // every `Text` weight in the tree, so a blurred tab must not repaint for
+  // it mid-session either — it catches up on focus like the palette does.
+  const [gatedBoldText, setGatedBoldText] = useState(liveBoldText);
   // The children are held too, not only the context value. The screen
   // component that renders this gate reads the theme itself, above the gate,
   // so it re-renders on a theme change and hands down a *new* children
@@ -453,12 +629,15 @@ export function ThemeGate({
   if (focused) {
     if (gated !== live) setGated(live);
     if (gatedReduceMotion !== liveReduceMotion) setGatedReduceMotion(liveReduceMotion);
+    if (gatedBoldText !== liveBoldText) setGatedBoldText(liveBoldText);
     if (held !== children) setHeld(children);
   }
   return (
     <ThemeContext.Provider value={focused ? live : gated}>
       <ReduceMotionContext.Provider value={focused ? liveReduceMotion : gatedReduceMotion}>
-        {focused ? children : held}
+        <BoldTextContext.Provider value={focused ? liveBoldText : gatedBoldText}>
+          {focused ? children : held}
+        </BoldTextContext.Provider>
       </ReduceMotionContext.Provider>
     </ThemeContext.Provider>
   );
@@ -479,6 +658,18 @@ export function useThemePreference(): [ThemePreference, (p: ThemePreference) => 
 export function useReduceMotion(): boolean {
   const ctx = useContext(ReduceMotionContext);
   if (ctx === null) throw new Error('useReduceMotion must be used inside <ThemeProvider>');
+  return ctx;
+}
+
+/**
+ * The OS Bold Text setting (iOS; always `false` on Android and web, where
+ * the read settles unsupported). `ui/Text` is the consumer: it bumps each
+ * token weight while this is on, since RN applies no bold trait to
+ * custom-sized text by itself.
+ */
+export function useBoldText(): boolean {
+  const ctx = useContext(BoldTextContext);
+  if (ctx === null) throw new Error('useBoldText must be used inside <ThemeProvider>');
   return ctx;
 }
 

@@ -313,6 +313,25 @@ describe('formatDurationAxis', () => {
     expect(formatDurationAxis(1000)).not.toContain('K');
   });
 
+  it('keeps fractional milliseconds instead of rounding sub-second ticks to whole ms', () => {
+    // Rounding the sub-second band to integer ms labelled a real 0.4ms
+    // measurement a false `0ms` and collapsed fractional steps into
+    // duplicate axis labels (`0ms|1ms|1ms|2ms|2ms`).
+    expect(formatDurationAxis(0.4)).toBe('0.4ms');
+    expect(formatDurationAxis(0.5)).toBe('0.5ms');
+    expect(formatDurationAxis(1.5)).toBe('1.5ms');
+    expect(formatDurationAxis(250.25)).toBe('250.25ms');
+    expect(formatDurationAxis(-0.5)).toBe('-0.5ms');
+    const labels = [0, 0.5, 1, 1.5, 2].map((t) => formatDurationAxis(t));
+    expect(labels).toEqual(['0ms', '0.5ms', '1ms', '1.5ms', '2ms']);
+    expect(new Set(labels).size).toBe(labels.length);
+  });
+
+  it('falls through to seconds when the 2dp sub-second rendering reaches 1000ms', () => {
+    expect(formatDurationAxis(999.999)).toBe('1s');
+    expect(formatDurationAxis(1000)).toBe('1s');
+  });
+
   it('renders a dash for non-finite values', () => {
     expect(formatDurationAxis(Number.NaN)).toBe('—');
     expect(formatDurationAxis(Number.POSITIVE_INFINITY)).toBe('—');

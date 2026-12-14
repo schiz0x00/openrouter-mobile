@@ -15,7 +15,14 @@
  *   without ever overwriting a live primary registration, or via
  *   `rememberCopiedSecretIfSlotFree` for callers that must not displace an
  *   occupied secondary slot. Either slot's secret gets the same 60s
- *   auto-clear and wipe/disconnect coverage.
+ *   auto-clear and wipe/disconnect coverage. A secondary entry superseded
+ *   by a newer secondary registration is *retained* as an extra compare
+ *   candidate until a sweep finalizes it: the disconnect/wipe capture
+ *   registration reuses this slot for a secret that was never copied to
+ *   the clipboard by the app, so evicting the live pasted secret outright
+ *   would compare only against the captured one, mismatch as "not ours",
+ *   and falsely report the clipboard clean while the pasted secret stays
+ *   pasteable with no registration left to clear it.
  *
  * Reload/bfcache safety (web): the in-memory registry dies with the page, so
  * each registration also persists a non-secret SHA-256 comparator
@@ -60,10 +67,34 @@ type Entry = {
   /** A past-deadline failed clear gets exactly one scheduled retry; after
    * that the entry stays registered (timer-less) for the next sweep. */
   retryUsed: boolean;
+  /** True once a secondary entry has been evicted from its slot by a newer
+   * secondary registration and demoted to a compare-only candidate (see
+   * `retainedSecondaryCandidates`): it no longer owns the slot or its
+   * persisted comparator, but sweeps still compare against it. */
+  retained: boolean;
 };
 
 let primary: Entry | null = null;
 let secondary: Entry | null = null;
+
+/**
+ * Secondary secrets evicted from the live slot by a newer secondary
+ * registration, kept as extra compare candidates until a sweep finalizes
+ * them (match → blanked, confirmed mismatch → dropped). The motivating
+ * case is the disconnect/wipe capture in `state/credential.ts` /
+ * `lib/storage/clearAll.ts`: registering the captured connected secret
+ * into the secondary slot must not make a still-live pasted secret (a
+ * BYOK key registered within its 60s window) invisible to the sweep that
+ * immediately follows — the clipboard can only hold one of them, and a
+ * sweep comparing against just the captured secret would mismatch the
+ * pasted one as "user-replaced content", finalize everything, and report
+ * clean while the pasted secret remains pasteable forever. Retained
+ * entries keep their original deadline/timer, so they still auto-clear
+ * on schedule even if no explicit sweep intervenes. They carry no
+ * persisted comparator (the evicting registration dropped the slot's),
+ * so this coverage is in-memory only.
+ */
+const retainedSecondaryCandidates: Entry[] = [];
 
 /**
  * Monotonic registration generation. Bumped by every registration and every
@@ -160,6 +191,8 @@ function detach(entry: Entry): void {
   clearEntryTimer(entry);
   if (entry.kind === 'primary' && primary === entry) primary = null;
   if (entry.kind === 'secondary' && secondary === entry) secondary = null;
+  const retainedIndex = retainedSecondaryCandidates.indexOf(entry);
+  if (retainedIndex >= 0) retainedSecondaryCandidates.splice(retainedIndex, 1);
 }
 
 function restore(entries: Entry[], capturedGeneration: number): boolean {
@@ -171,6 +204,18 @@ function restore(entries: Entry[], capturedGeneration: number): boolean {
   // Leave the live registration completely untouched.
   if (generation !== capturedGeneration) return false;
   for (const entry of entries) {
+    if (entry.retained) {
+      // A demoted compare candidate goes back on the retained list, not
+      // into its old slot: the live secondary registration that evicted
+      // it owns the slot (and now sits in it, restored from this same
+      // snapshot), so slot-restoring the candidate would lose one of
+      // the two secrets this snapshot was covering.
+      if (!retainedSecondaryCandidates.includes(entry)) {
+        retainedSecondaryCandidates.push(entry);
+        armTimer(entry);
+      }
+      continue;
+    }
     if (entry.kind === 'primary' && primary === null) {
       primary = entry;
       armTimer(entry);
@@ -184,14 +229,33 @@ function restore(entries: Entry[], capturedGeneration: number): boolean {
 }
 
 /**
+ * Detailed verdict of a `clearCopiedSecretNow()` sweep, so a caller that
+ * must distinguish "the registered secret was on the clipboard and is now
+ * blanked" (`matched-cleared`) from "the clipboard verifiably no longer
+ * holds it" (`mismatch`) and from "nothing was registered to compare
+ * against" (`none`) does not have to guess from a boolean. `failed` is
+ * every inconclusive case: a backgrounded read, a read/write/timeout
+ * failure, or a registration landing while the sweep was in flight (the
+ * read value is stale either way, so the sweep cannot claim the clipboard
+ * is clean). `clearCopiedSecretNow()` maps this to a boolean
+ * (`outcome !== 'failed'`) for its existing callers.
+ */
+export type ClearCopiedSecretNowOutcome = 'matched-cleared' | 'mismatch' | 'none' | 'failed';
+
+/**
  * Compare-then-clear for a detached snapshot. The clipboard holds at most
  * one of the snapshot's secrets, so a match against any entry (plus a
- * successful blanking) finalizes the whole snapshot; a confirmed mismatch
- * (the user replaced the clipboard, or it is verifiably empty while active)
- * also finalizes. Only an inconclusive read (backgrounded Android returns
- * ''), a failed read/write, or a timeout restores the snapshot for a retry.
+ * successful blanking) finalizes the whole snapshot as `matched-cleared`;
+ * a confirmed mismatch (the user replaced the clipboard, or it is
+ * verifiably empty while active) also finalizes, as `mismatch`. Only an
+ * inconclusive read (backgrounded Android returns ''), a failed
+ * read/write, or a timeout restores the snapshot for a retry and reports
+ * `failed`. A registration landing while the read is in flight is the
+ * fourth case: the read's value is stale, so the snapshot finalizes
+ * *without* touching the clipboard (blanking would destroy the newer
+ * copy) and the sweep reports `failed`.
  */
-async function clearSnapshot(entries: Entry[]): Promise<boolean> {
+async function clearSnapshotDetailed(entries: Entry[]): Promise<ClearCopiedSecretNowOutcome> {
   const capturedGeneration = generation;
   for (const entry of entries) detach(entry);
   try {
@@ -199,28 +263,58 @@ async function clearSnapshot(entries: Entry[]): Promise<boolean> {
     if (current === '' && AppState.currentState !== 'active') {
       // Android backgrounded reads return '' (restricted) — inconclusive,
       // not "user replaced it". Restore for the foreground sweep.
-      return restore(entries, capturedGeneration);
+      restore(entries, capturedGeneration);
+      return 'failed';
+    }
+    if (generation !== capturedGeneration) {
+      // A newer registration (or a reset) landed while the read was in
+      // flight: the clipboard may now hold that newer secret, so the
+      // value this read returned is stale either way. Blanking on it
+      // would destroy the newer copy (possibly a just-revealed,
+      // once-only key) — the exact race `restore()` already guards on
+      // the failure paths, now applied to the success path too. The
+      // snapshot is finalized without restoring (its secrets are
+      // superseded) and without touching the clipboard or any stored
+      // comparator: the live registration owns both. Report `failed` —
+      // this sweep did not leave the clipboard clean — so a wipe/disk
+      // verdict stays honest and the newer registration's own timer
+      // (or an explicit retry) performs the clear.
+      return 'failed';
     }
     const match = entries.some(
       (entry) => stripWhitespace(current) === stripWhitespace(entry.secret)
     );
     // Each persisted comparator mirrors its own slot: only a snapshot that
     // included (and has now finalized) that slot may drop its comparator.
+    // A retained candidate never owns the secondary comparator — that key
+    // now mirrors the *live* secondary registration — so a snapshot of
+    // retained candidates alone must leave it in place.
     const includedPrimary = entries.some((entry) => entry.kind === 'primary');
-    const includedSecondary = entries.some((entry) => entry.kind === 'secondary');
+    const includedSecondary = entries.some(
+      (entry) => entry.kind === 'secondary' && !entry.retained
+    );
     const deleteIncludedComparators = () => {
       if (includedPrimary) deleteStoredComparator();
       if (includedSecondary) deleteStoredSecondaryComparator();
     };
     if (!match) {
       deleteIncludedComparators();
-      return true;
+      return 'mismatch';
     }
     await withTimeout(Clipboard.setStringAsync(''));
+    if (generation !== capturedGeneration) {
+      // A newer registration landed while the blanking write was in
+      // flight. The write already happened (native ordering decides
+      // whose content the clipboard now holds), but the newer
+      // registration's comparator must not be deleted by this stale
+      // snapshot, and this sweep cannot claim `matched-cleared`.
+      return 'failed';
+    }
     deleteIncludedComparators();
-    return true;
+    return 'matched-cleared';
   } catch {
-    return restore(entries, capturedGeneration);
+    restore(entries, capturedGeneration);
+    return 'failed';
   }
 }
 
@@ -419,40 +513,56 @@ function persistSecondaryComparator(
  * comparators; a confirmed mismatch drops only the eligible (stale)
  * comparators without touching the user's current clipboard content, leaving
  * any unexpired comparator for its own deadline. Without crypto.subtle or
- * sessionStorage this never clears.
+ * sessionStorage this never clears. Outcomes: `none` when there is no
+ * stored comparator (or none eligible, or no subtle/sessionStorage to
+ * compare with), `matched-cleared` on a hash match plus a successful
+ * blanking, `mismatch` on a confirmed mismatch, and `failed` on any
+ * exception, inconclusive read, or mid-sweep registration.
  */
-async function clearFromStoredComparator(requireExpired: boolean): Promise<boolean> {
+async function clearFromStoredComparatorDetailed(
+  requireExpired: boolean
+): Promise<ClearCopiedSecretNowOutcome> {
+  const capturedGeneration = generation;
   const stored: { kind: SlotKind; hash: string; deadline: number }[] = [];
   const primaryStored = readStoredComparator();
   if (primaryStored) stored.push({ kind: 'primary', ...primaryStored });
   const secondaryStored = readStoredSecondaryComparator();
   if (secondaryStored) stored.push({ kind: 'secondary', ...secondaryStored });
-  if (stored.length === 0) return true;
+  if (stored.length === 0) return 'none';
   const now = Date.now();
   const eligible = requireExpired ? stored.filter((entry) => now >= entry.deadline) : stored;
-  if (eligible.length === 0) return true;
+  if (eligible.length === 0) return 'none';
   const subtle = getSubtle();
-  if (!subtle || !getSessionStorage()) return true;
+  if (!subtle || !getSessionStorage()) return 'none';
   try {
     const current = await withTimeout(Clipboard.getStringAsync());
     if (current === '' && AppState.currentState !== 'active') {
       // Inconclusive backgrounded read: keep the comparators for the next sweep.
-      return false;
+      return 'failed';
     }
     const hashed = await hashSecretValue(subtle, current);
+    if (generation !== capturedGeneration) {
+      // A registration/reset landed while the read/hash was in flight:
+      // the stored comparators captured above may already be superseded
+      // (the newer registration dropped and replaced its slot's), and
+      // the clipboard may hold the newer secret. Touch neither the
+      // clipboard nor the comparators — the live registration owns both.
+      return 'failed';
+    }
     if (eligible.some((entry) => entry.hash === hashed)) {
       await withTimeout(Clipboard.setStringAsync(''));
+      if (generation !== capturedGeneration) return 'failed';
       deleteStoredComparator();
       deleteStoredSecondaryComparator();
-      return true;
+      return 'matched-cleared';
     }
     // The clipboard verifiably no longer holds the eligible secrets; drop
     // those stale comparators. An unexpired comparator (matched or not) is
     // kept: its deadline has not arrived, and its sweep may still need it.
     for (const entry of eligible) deleteStoredComparatorForKind(entry.kind);
-    return true;
+    return 'mismatch';
   } catch {
-    return false;
+    return 'failed';
   }
 }
 
@@ -479,6 +589,7 @@ function registerPrimary(text: string, persist: boolean): void {
     generation,
     timer: null,
     retryUsed: false,
+    retained: false,
   };
   primary = entry;
   armTimer(entry);
@@ -519,7 +630,24 @@ function registerSecondary(secret: string): void {
   // (Also bumps the secondary comparator generation, invalidating its
   // in-flight persist; the capture below is the post-delete generation.)
   deleteStoredSecondaryComparator();
-  if (secondary) detach(secondary);
+  if (secondary) {
+    // Retain the evicted secret as an extra compare candidate instead of
+    // dropping it (see `retainedSecondaryCandidates`): the disconnect /
+    // wipe capture registers into this slot a secret that is *not* what
+    // the clipboard holds, and the sweep that follows must still be able
+    // to match — and clear — the live pasted secret registered here
+    // moments earlier. Its original timer is re-armed so it still
+    // auto-clears at its own deadline if no sweep finalizes it first.
+    // Same-secret re-registration needs no candidate: the live entry
+    // already covers that exact value.
+    const evicted = secondary;
+    detach(evicted);
+    if (evicted.secret !== secret) {
+      evicted.retained = true;
+      retainedSecondaryCandidates.push(evicted);
+      armTimer(evicted);
+    }
+  }
   const entry: Entry = {
     kind: 'secondary',
     secret,
@@ -527,6 +655,7 @@ function registerSecondary(secret: string): void {
     generation,
     timer: null,
     retryUsed: false,
+    retained: false,
   };
   secondary = entry;
   armTimer(entry);
@@ -577,25 +706,44 @@ export function deleteStoredClipboardComparator(): void {
   deleteStoredSecondaryComparator();
 }
 
-/** Clear now if a registered secret is still the clipboard content. */
-export async function clearCopiedSecretNow(): Promise<boolean> {
-  const entries = [primary, secondary].filter((entry): entry is Entry => entry !== null);
-  if (entries.length > 0) return clearSnapshot(entries);
+/**
+ * Clear now if a registered secret is still the clipboard content, and
+ * report exactly how the sweep settled: `matched-cleared` when the
+ * clipboard held a registered secret and was blanked, `mismatch` when it
+ * verifiably no longer did, `none` when nothing was registered (and no
+ * stored comparator existed to compare against), `failed` when the sweep
+ * was inconclusive. A failed sweep never falls through to the comparator
+ * path — the live registrations (or their restored entries) own the next
+ * attempt, exactly as the boolean clear behaved.
+ */
+export async function clearCopiedSecretNowDetailed(): Promise<ClearCopiedSecretNowOutcome> {
+  // Retained candidates are part of the comparison set: a sweep that
+  // cannot see an evicted-but-still-pasteable secret would mismatch it
+  // as user-replaced content and falsely report the clipboard clean.
+  const entries = [primary, secondary, ...retainedSecondaryCandidates].filter(
+    (entry): entry is Entry => entry !== null
+  );
+  if (entries.length > 0) return clearSnapshotDetailed(entries);
   // No in-memory registration (e.g. after a reload): the persisted
   // comparator is the only remaining coverage a wipe can act on.
-  return clearFromStoredComparator(false);
+  return clearFromStoredComparatorDetailed(false);
+}
+
+/** Clear now if a registered secret is still the clipboard content. */
+export async function clearCopiedSecretNow(): Promise<boolean> {
+  return (await clearCopiedSecretNowDetailed()) !== 'failed';
 }
 
 /** Sweep after suspension past the deadline (called on foreground). */
 export async function clearIfExpired(): Promise<boolean> {
   const now = Date.now();
-  const entries = [primary, secondary].filter(
+  const entries = [primary, secondary, ...retainedSecondaryCandidates].filter(
     (entry): entry is Entry => entry !== null && now >= entry.deadline
   );
-  if (entries.length > 0) return clearSnapshot(entries);
-  if (primary !== null || secondary !== null) return true;
+  if (entries.length > 0) return (await clearSnapshotDetailed(entries)) !== 'failed';
+  if (primary !== null || secondary !== null || retainedSecondaryCandidates.length > 0) return true;
   // In-memory registry empty (reload/bfcache): fall back to the comparator.
-  return clearFromStoredComparator(true);
+  return (await clearFromStoredComparatorDetailed(true)) !== 'failed';
 }
 
 /**
@@ -608,6 +756,8 @@ export function resetClipboardSecretRegistry(): void {
   generation += 1;
   if (primary) detach(primary);
   if (secondary) detach(secondary);
+  // Copy first: `detach` splices each entry out of the retained list.
+  for (const entry of [...retainedSecondaryCandidates]) detach(entry);
   deleteStoredComparator();
   deleteStoredSecondaryComparator();
 }

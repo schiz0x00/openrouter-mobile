@@ -94,6 +94,63 @@ function bucketUri(bucket: PersistBucket): string | null {
 }
 
 /**
+ * Deadline for one native file op (read/write/delete), mirroring the
+ * storage deadline in `lib/storage/clearAll`. A wedged `expo-file-system`
+ * call that never settles must not hold the write chain — and with it every
+ * later flush, the legacy migration, or the Delete-all wipe awaiting that
+ * chain — open forever: the race abandons the op, reports it as a failure,
+ * and lets the chain move on. The abandoned native op may still settle
+ * long after the race is lost (its late rejection is swallowed here; for a
+ * write, `clearPublicQueryCache` chains a follow-up delete behind it).
+ */
+export const FILE_OP_TIMEOUT_MS = 5_000;
+
+class QueryCacheFileTimeoutError extends Error {
+  constructor(operation: string) {
+    super(`Public query cache ${operation} timed out.`);
+    this.name = 'QueryCacheFileTimeoutError';
+  }
+}
+
+/** Invokes a native op, converting a synchronous throw into a rejection. */
+function invokeFileOp<T>(op: () => Promise<T>): Promise<T> {
+  try {
+    return op();
+  } catch (err) {
+    return Promise.reject(err);
+  }
+}
+
+/** Races one file op against {@link FILE_OP_TIMEOUT_MS} (see its doc). */
+function withFileTimeout<T>(operation: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new QueryCacheFileTimeoutError(label)), FILE_OP_TIMEOUT_MS);
+  });
+  operation.catch(() => {});
+  return Promise.race([operation, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/**
+ * Native writes still in flight — including ones a {@link withFileTimeout}
+ * race has already abandoned. `clearPublicQueryCache` snapshots this set so
+ * a write that lands *after* its foreground delete still gets a follow-up
+ * delete behind it, instead of quietly resurrecting the wiped bucket file.
+ */
+const pendingRawWrites = new Set<Promise<unknown>>();
+
+function trackRawWrite<T>(write: Promise<T>): Promise<T> {
+  pendingRawWrites.add(write);
+  const done = () => {
+    pendingRawWrites.delete(write);
+  };
+  void write.then(done, done);
+  return write;
+}
+
+/**
  * Which persisted bucket a query belongs to, or `null` when it is not
  * persisted at all. Exact keys only — `['models', 'public']` alone in the
  * catalog bucket, `['providers', 'icons']` and `['providers', 'public']`
@@ -282,7 +339,10 @@ async function restoreFile(
   if (!uri) return false;
   let raw: string;
   try {
-    raw = await readAsStringAsync(uri);
+    raw = await withFileTimeout(
+      invokeFileOp(() => readAsStringAsync(uri)),
+      `read from ${uri}`
+    );
   } catch {
     return false;
   }
@@ -295,7 +355,10 @@ async function deleteLegacyFileBestEffort(): Promise<void> {
   const uri = fileUri(PUBLIC_QUERY_CACHE_FILE);
   if (!uri) return;
   try {
-    await deleteAsync(uri, { idempotent: true });
+    await withFileTimeout(
+      invokeFileOp(() => deleteAsync(uri, { idempotent: true })),
+      `delete of ${uri}`
+    );
   } catch {
     // The bucket files take precedence on every later launch, so a legacy
     // file that refuses to die is inert, not wrong.
@@ -512,7 +575,14 @@ function flushBucket(client: QueryClient, bucket: PersistBucket): void {
       // one; it is awaiting this very chain, so skipping here is safe — the
       // delete that follows still removes the previous file.
       if (persistSuppressed) return;
-      await writeAsStringAsync(uri, payload);
+      // Deadline the native write: without the race one wedged write would
+      // wedge `persistWriting` itself, and every later flush (and a wipe
+      // awaiting the chain) would queue behind it forever. On timeout the
+      // fingerprint is *not* recorded (the catch below returns first), so
+      // the next flush retries; the abandoned write stays tracked in
+      // `pendingRawWrites` for the wipe's follow-up delete.
+      const rawWrite = trackRawWrite(invokeFileOp(() => writeAsStringAsync(uri, payload)));
+      await withFileTimeout(rawWrite, `write to ${uri}`);
       // A `removed` event (cache clear, gc) or the wipe landed while this
       // write was in flight: the fingerprint it captured is orphaned, and
       // recording it would resurrect the strong reference the eviction just
@@ -668,6 +738,14 @@ export function clearPersistSuppressed(): void {
  * A write already serialising when the wipe starts therefore lands *before*
  * the deletes, never after them. Idempotent; part of the local-data wipe.
  *
+ * Every await here is deadline-bounded ({@link FILE_OP_TIMEOUT_MS}): the
+ * chain drain and each delete race the storage deadline, so a wedged
+ * filesystem cannot hold "delete all local data" open forever. A write
+ * abandoned by its deadline can still land after the foreground deletes,
+ * so when one is stranded this schedules a background follow-up delete
+ * behind it (the bucket file is eventually removed) and throws the timeout
+ * in the foreground, which the wipe reports as its partial-failure line.
+ *
  * Also called from `_layout.tsx`'s cross-tab receipt handler, but only for
  * a `'wipe'`-kind message (another tab's Delete-all): this process's module
  * state is its own, so without the call its `persistSuppressed` would stay
@@ -682,18 +760,64 @@ export async function clearPublicQueryCache(): Promise<void> {
   fingerprintGenerations.providers += 1;
   persistedFingerprints.models.clear();
   persistedFingerprints.providers.clear();
-  await persistWriting;
+  // Bounded drain of the write chain: each link already races its own
+  // write, but a chain of links (or a wedged link predating the deadline)
+  // must not hold the wipe open without bound either.
+  let chainTimedOut = false;
+  let chainError: unknown = null;
+  try {
+    await withFileTimeout(persistWriting, 'write chain drain');
+  } catch (err) {
+    if (err instanceof QueryCacheFileTimeoutError) chainTimedOut = true;
+    else chainError = err;
+  }
   const uris = [
     fileUri(PUBLIC_QUERY_CACHE_FILE),
     bucketUri('models'),
     bucketUri('providers'),
   ].filter((uri): uri is string => uri !== null);
-  if (uris.length === 0) return;
+  if (uris.length === 0) {
+    if (chainTimedOut) throw new QueryCacheFileTimeoutError('write chain drain');
+    if (chainError) throw chainError;
+    return;
+  }
+  // A native write abandoned by its deadline (still in `pendingRawWrites`)
+  // — or a chain that timed out above — can land *after* the foreground
+  // deletes below and resurrect the bucket file the wipe just removed.
+  // Chain a background follow-up delete behind whatever is stranded so the
+  // file is eventually removed, and report the timeout in the foreground
+  // (the wipe's existing partial-failure line) rather than a false "gone".
+  const strandedWrites = [...pendingRawWrites];
+  const stranded = chainTimedOut || strandedWrites.length > 0;
+  if (stranded) {
+    const chain = persistWriting;
+    void (async () => {
+      await Promise.allSettled([chain, ...strandedWrites]);
+      for (const uri of uris) {
+        try {
+          await withFileTimeout(
+            invokeFileOp(() => deleteAsync(uri, { idempotent: true })),
+            `delete of ${uri}`
+          );
+        } catch {
+          // Best-effort background cleanup; the foreground already
+          // reported the timeout, and a later launch's wipe can retry.
+        }
+      }
+    })();
+  }
   // Attempt every delete even if one fails, so a single refusal cannot
   // strand the other files; the first failure is then reported to the caller.
   const results = await Promise.allSettled(
-    uris.map((uri) => deleteAsync(uri, { idempotent: true }))
+    uris.map((uri) =>
+      withFileTimeout(
+        invokeFileOp(() => deleteAsync(uri, { idempotent: true })),
+        `delete of ${uri}`
+      )
+    )
   );
   const failed = results.find((result) => result.status === 'rejected');
   if (failed?.status === 'rejected') throw failed.reason;
+  if (stranded) throw new QueryCacheFileTimeoutError('write to a public query cache file');
+  if (chainError) throw chainError;
 }

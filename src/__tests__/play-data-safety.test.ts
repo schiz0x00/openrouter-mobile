@@ -68,6 +68,11 @@ describe('play data safety — evidence pointers', () => {
     expect(themeIndex).toBeGreaterThanOrEqual(0);
     expect(normalized).toContain(`src/theme/ThemeProvider.tsx:${themeIndex + 1}`);
   });
+
+  it('qualifies clipboard deletion to copies this app registered', () => {
+    expect(normalized).toContain('that this app registered');
+    expect(normalized).not.toContain('any clipboard copy');
+  });
 });
 
 describe('play data safety — prominent disclosure quotes', () => {

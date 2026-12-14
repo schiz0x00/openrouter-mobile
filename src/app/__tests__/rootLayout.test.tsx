@@ -29,7 +29,13 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-
 import * as ScreenCapture from 'expo-screen-capture';
 import * as SplashScreen from 'expo-splash-screen';
 import React from 'react';
-import { AccessibilityInfo, AppState, InteractionManager, Platform } from 'react-native';
+import {
+  AccessibilityInfo,
+  AppState,
+  InteractionManager,
+  Platform,
+  StyleSheet,
+} from 'react-native';
 
 // `_layout` is imported lazily in `renderRoot`, *after* the AppState spy
 // below is installed: its module scope registers the focusManager wiring
@@ -283,6 +289,32 @@ describe('root layout heading contract', () => {
 
   it("aligns the members fallback with the screen's own 'Members' title", () => {
     expect(routeOptions(captured, 'members').title).toBe('Members');
+  });
+
+  it('derives the web document title per route instead of one constant', () => {
+    const layout = require('../_layout') as typeof import('../_layout');
+    // Tab labels mirror `_layout.web.tsx`; stack titles mirror the
+    // Stack.Screen titles, with byok/connect naming their in-body headings.
+    expect(layout.documentTitleForPathname('/')).toBe('Overview · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/usage')).toBe('Usage · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/models')).toBe('Models · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/keys')).toBe('Keys · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/settings')).toBe('Settings · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/activity')).toBe('Activity · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/members')).toBe('Members · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/workspaces')).toBe('Workspaces · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/guardrails')).toBe('Guardrails · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/byok')).toBe('BYOK credentials · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/connect')).toBe('Connect · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/model/openai/gpt-5')).toBe(
+      'Model · OpenRouter Mobile'
+    );
+    expect(layout.documentTitleForPathname('/key/abc123')).toBe('API key · OpenRouter Mobile');
+    expect(layout.documentTitleForPathname('/generation/gen-1')).toBe(
+      'Request · OpenRouter Mobile'
+    );
+    expect(layout.documentTitleForPathname('/no-such-route')).toBe('OpenRouter Mobile');
+    expect(layout.documentTitleForPathname(null)).toBe('OpenRouter Mobile');
   });
 
   it('wires NetInfo connectivity into onlineManager (null counts as online)', async () => {
@@ -782,6 +814,163 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
     }
   });
 
+  it('warns when iOS blocks screenshots but the app-switcher thumbnail is uncovered', async () => {
+    const enable = ScreenCapture.enableAppSwitcherProtectionAsync as jest.Mock;
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(async () => true);
+    prevent.mockClear();
+    enable.mockClear();
+    enable.mockImplementationOnce(async () => {
+      throw new Error('app-switcher protection unavailable');
+    });
+    // Members is the exact exposure: the recents thumbnail is a roster of
+    // third-party email addresses, and the guard resolves with screenshots
+    // blocked while that thumbnail stays uncovered.
+    setRootPathname('/members');
+    try {
+      await renderRoot();
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          'Screen-capture protection is unavailable, so this screen can be captured.'
+        )
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryAllByTestId('capture-protection-unavailable', { includeHiddenElements: true })
+            .length
+        ).toBeGreaterThan(0)
+      );
+      // Stack route: the banner sits below the native header (44pt iOS bar
+      // over the zero mocked inset), never over its title/back button.
+      const banner = screen.getAllByTestId('capture-protection-unavailable')[0];
+      expect(banner?.props.style.top).toBe(44 + themes.light.spacing.sm);
+    } finally {
+      announceSpy.mockRestore();
+      enable.mockImplementation(async () => undefined);
+      prevent.mockImplementation(async () => undefined);
+      setRootPathname('/');
+    }
+  });
+
+  it('retries a failed engage once per protected entry and clears only on success', async () => {
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(async () => true);
+    prevent.mockClear();
+    prevent
+      .mockImplementationOnce(async () => {
+        throw new Error('capture unavailable');
+      })
+      .mockImplementation(async () => undefined);
+    const RootLayout = require('../_layout') as typeof import('../_layout');
+    function Harness() {
+      return <RootLayout.default />;
+    }
+    setRootPathname('/');
+    const view = await render(<Harness />);
+    try {
+      await waitFor(() =>
+        expect(
+          screen.queryAllByTestId('capture-protection-unavailable', { includeHiddenElements: true })
+            .length
+        ).toBeGreaterThan(0)
+      );
+      // Tab route: no stack header, so the banner sits below the inset
+      // (zero mocked) plus the small gap alone.
+      const banner = screen.getAllByTestId('capture-protection-unavailable')[0];
+      expect(banner?.props.style.top).toBe(themes.light.spacing.sm);
+      expect(prevent.mock.calls.length).toBe(1);
+
+      // A protected→protected move is a new entry: the failed engage
+      // retries there (the bounded backoff is cancelled by the switch)
+      // instead of stranding the warning for the whole session.
+      setRootPathname('/usage');
+      await view.rerender(<Harness />);
+      await waitFor(() =>
+        expect(
+          screen.queryAllByTestId('capture-protection-unavailable', { includeHiddenElements: true })
+        ).toHaveLength(0)
+      );
+      expect(prevent.mock.calls.length).toBe(2);
+    } finally {
+      announceSpy.mockRestore();
+      prevent.mockImplementation(async () => undefined);
+      setRootPathname('/');
+    }
+  });
+
+  it('retries a failed engage once after a bounded backoff while still protected', async () => {
+    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
+    // Spied (and restored) like the neighbouring capture tests: roots
+    // accumulate in this suite, and an unspied announcement lands on the
+    // preset mock's shared history, leaking into the next spy's counts.
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(async () => true);
+    prevent.mockClear();
+    prevent
+      .mockImplementationOnce(async () => {
+        throw new Error('capture unavailable');
+      })
+      .mockImplementation(async () => undefined);
+    setRootPathname('/usage');
+    try {
+      await renderRoot();
+      await waitFor(() =>
+        expect(
+          screen.queryAllByTestId('capture-protection-unavailable', { includeHiddenElements: true })
+            .length
+        ).toBeGreaterThan(0)
+      );
+      // No navigation: the one 1500ms backoff retry lands the engage and
+      // clears the warning on success.
+      await waitFor(
+        () =>
+          expect(
+            screen.queryAllByTestId('capture-protection-unavailable', {
+              includeHiddenElements: true,
+            })
+          ).toHaveLength(0),
+        { timeout: 4000 }
+      );
+      expect(prevent.mock.calls.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      announceSpy.mockRestore();
+      prevent.mockImplementation(async () => undefined);
+      setRootPathname('/');
+    }
+  });
+
+  it('seeds the web background cover when the tab loads already hidden', async () => {
+    const platform = Platform as unknown as { OS: string };
+    const originalOS = platform.OS;
+    const globals = globalThis as unknown as Record<string, unknown>;
+    globals.document = {
+      hidden: true,
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+    };
+    globals.window = { addEventListener: jest.fn(), removeEventListener: jest.fn() };
+    platform.OS = 'web';
+    setRootPathname('/usage');
+    try {
+      await renderRoot();
+      // A background tab (ctrl-click / session restore) starts covered:
+      // no future visibilitychange fires while it stays hidden.
+      await waitFor(() =>
+        expect(
+          screen.queryAllByTestId('background-cover', { includeHiddenElements: true }).length
+        ).toBeGreaterThan(0)
+      );
+    } finally {
+      platform.OS = originalOS;
+      setRootPathname('/');
+    }
+  });
+
   it('never engages or announces capture protection on web', async () => {
     const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
     const platform = Platform as unknown as { OS: string };
@@ -1184,6 +1373,14 @@ describe('credential rejection announcement (#16)', () => {
         screen.queryAllByTestId('credential-invalid-heading', { includeHiddenElements: true })
           .length
       ).toBeGreaterThan(0);
+      // The root focus-landing node is not a heading: the screens'
+      // NoKeyState headline is the one header-role stop, and a second
+      // invisible header made VoiceOver's rotor land twice on the claim.
+      for (const node of screen.queryAllByTestId('credential-invalid-heading', {
+        includeHiddenElements: true,
+      })) {
+        expect(node.props.accessibilityRole).toBeUndefined();
+      }
 
       // Connect-origin: the Connect screen surfaces that throw itself, so
       // the root announcer stays silent (no focus move, no announcement).
@@ -1301,6 +1498,21 @@ describe('root ErrorBoundary', () => {
     });
     expect(retry).toHaveBeenCalledTimes(1);
 
+    // One-shot latch: a fast double-tap must not queue a second retry
+    // before the re-render lands (mirrors `+not-found`'s sole-CTA guard).
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('root-error-retry'));
+    });
+    expect(retry).toHaveBeenCalledTimes(1);
+
+    // The failsafe re-arms after 1500ms, so a retry that rethrows without
+    // remounting this fallback does not leave a dead button.
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 1600);
+      });
+    });
+
     // "Back to Overview" leaves the throwing route first (navigation lives
     // outside the boundary), then retries into the fresh tree.
     await act(async () => {
@@ -1308,6 +1520,85 @@ describe('root ErrorBoundary', () => {
     });
     expect(replace).toHaveBeenCalledWith('/');
     expect(retry).toHaveBeenCalledTimes(2);
+
+    // The same latch covers the home action: an immediate second tap does
+    // not replace + retry again.
+    await act(async () => {
+      fireEvent.press(screen.getByTestId('root-error-home'));
+    });
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(retry).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives both recovery buttons Button press/hover/focus feedback at radius.md', async () => {
+    const { ErrorBoundary } = layout;
+    await render(
+      <ErrorBoundary error={new Error('catalog exploded')} retry={jest.fn(async () => undefined)} />
+    );
+    const light = themes.light;
+    // Flatten the composite Pressable's style callback for the host at a
+    // given state (the Button.test.tsx pattern): RNTL's tree is host-only
+    // and the host style arrives pre-resolved at idle, so walk the fiber
+    // chain to the nearest Pressable carrying the function style.
+    // `hovered`/`focused` are web-runtime supplies — invoking the callback
+    // with them is the contract under test on native.
+    const flatStyle = (
+      testID: string,
+      state: { pressed: boolean; hovered?: boolean; focused?: boolean }
+    ): Record<string, unknown> => {
+      type Fiber = {
+        type?: unknown;
+        memoizedProps?: Record<string, unknown>;
+        return?: Fiber | null;
+      };
+      let fiber = (screen.getByTestId(testID) as unknown as { unstable_fiber?: Fiber })
+        .unstable_fiber;
+      while (fiber) {
+        if (
+          typeof fiber.type === 'function' &&
+          (fiber.type as { name?: string }).name === 'Pressable' &&
+          typeof fiber.memoizedProps?.style === 'function'
+        ) {
+          const styleFn = fiber.memoizedProps.style as (s: typeof state) => unknown;
+          return (StyleSheet.flatten(styleFn(state) as never) ?? {}) as Record<string, unknown>;
+        }
+        fiber = fiber.return ?? undefined;
+      }
+      throw new Error('no Pressable style callback found above host');
+    };
+
+    // Primary: resting accent fill at Button's radius.md; press and hover
+    // wash to accentPressed; web focus gets the 2dp accent outline.
+    expect(flatStyle('root-error-retry', { pressed: false })).toMatchObject({
+      backgroundColor: light.colors.accent,
+      borderRadius: light.radius.md,
+    });
+    expect(flatStyle('root-error-retry', { pressed: true }).backgroundColor).toBe(
+      light.colors.accentPressed
+    );
+    expect(flatStyle('root-error-retry', { pressed: false, hovered: true }).backgroundColor).toBe(
+      light.colors.accentPressed
+    );
+    expect(flatStyle('root-error-retry', { pressed: false, focused: true })).toMatchObject({
+      outlineColor: light.colors.accent,
+      outlineWidth: 2,
+      outlineStyle: 'solid',
+    });
+
+    // Secondary: radius.md rest; press/hover wash to surfacePressed; same
+    // focus outline.
+    expect(flatStyle('root-error-home', { pressed: false }).borderRadius).toBe(light.radius.md);
+    expect(flatStyle('root-error-home', { pressed: true }).backgroundColor).toBe(
+      light.colors.surfacePressed
+    );
+    expect(flatStyle('root-error-home', { pressed: false, hovered: true }).backgroundColor).toBe(
+      light.colors.surfacePressed
+    );
+    expect(flatStyle('root-error-home', { pressed: false, focused: true })).toMatchObject({
+      outlineColor: light.colors.accent,
+      outlineWidth: 2,
+      outlineStyle: 'solid',
+    });
   });
 });
 
@@ -1352,25 +1643,33 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
       });
     }
 
-    it('re-verifies a retryable checking credential when connectivity returns', async () => {
+    it('re-verifies any retryable non-disconnected credential when connectivity returns', async () => {
       setRootPathname('/models');
       await renderRoot();
+      // Transport failures settle as checking / connected / invalid with the
+      // retryable error retained (credential.ts): an in-app reconnect with
+      // no foreground edge must re-probe all three, or fresh account data
+      // sits under the stale credential error indefinitely. The probe goes
+      // through the foreground path so verify's recency guard applies.
+      for (const status of ['checking', 'connected', 'invalid'] as const) {
+        await act(async () => {
+          useCredentialStore.setState({
+            status,
+            error: new errors.ApiError({ kind: 'offline', message: 'offline' }),
+          });
+        });
+        verifySpy.mockClear();
+        await toggleOnline();
+        expect(verifySpy).toHaveBeenCalledTimes(1);
+        expect(verifySpy).toHaveBeenCalledWith({ source: 'foreground' });
+      }
+
+      // A non-retryable failure is terminal for this arm: reconnecting must
+      // not re-probe a credential the server definitively refused to parse
+      // (a genuine 401 settles retryable:false, so it never reaches here).
       await act(async () => {
         useCredentialStore.setState({
           status: 'checking',
-          error: new errors.ApiError({ kind: 'offline', message: 'offline' }),
-        });
-      });
-
-      verifySpy.mockClear();
-      await toggleOnline();
-      expect(verifySpy).toHaveBeenCalledTimes(1);
-      expect(verifySpy.mock.calls[0][0]).toBeUndefined();
-
-      // A non-retryable failure is terminal for this arm: reconnecting must
-      // not re-probe a credential the server definitively refused to parse.
-      await act(async () => {
-        useCredentialStore.setState({
           error: new errors.ApiError({ kind: 'parse', message: 'bad payload' }),
         });
       });
@@ -1378,11 +1677,10 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
       await toggleOnline();
       expect(verifySpy).not.toHaveBeenCalled();
 
-      // A connected credential with a retained error needs no reconnect
-      // probe either — the arm is for the stuck-checking state only.
+      // Disconnected holds no credential to re-probe.
       await act(async () => {
         useCredentialStore.setState({
-          status: 'connected',
+          status: 'disconnected',
           error: new errors.ApiError({ kind: 'offline', message: 'offline' }),
         });
       });
@@ -1593,15 +1891,36 @@ describe('cross-tab wipe propagation (web)', () => {
     }
   }
 
+  interface FakeAnnounceNode {
+    textContent: string;
+    style: { cssText: string };
+    setAttribute: jest.Mock;
+  }
+
   interface FakeWindow {
     storage: Map<string, string>;
     windowListeners: Map<string, (() => void)[]>;
+    announceNodes: FakeAnnounceNode[];
   }
 
   function installWebFakes(): FakeWindow {
     const storage = new Map<string, string>();
     const windowListeners = new Map<string, (() => void)[]>();
     const documentListeners = new Map<string, (() => void)[]>();
+    // The web `announce()` singleton live region (`States.webAnnounceRegion`)
+    // creates its node through `document.createElement`: the fake document
+    // must provide it (and a `body` to append to), or a receipt-path
+    // announcement throws inside the handler under test.
+    const announceNodes: FakeAnnounceNode[] = [];
+    const makeAnnounceNode = (): FakeAnnounceNode => {
+      const node: FakeAnnounceNode = {
+        textContent: '',
+        style: { cssText: '' },
+        setAttribute: jest.fn(),
+      };
+      announceNodes.push(node);
+      return node;
+    };
     FakeBroadcastChannel.instances = [];
     globals.BroadcastChannel = FakeBroadcastChannel;
     globals.window = {
@@ -1623,6 +1942,14 @@ describe('cross-tab wipe propagation (web)', () => {
     };
     globals.document = {
       hidden: false,
+      body: {
+        contains: () => false,
+        appendChild: jest.fn(),
+      },
+      documentElement: {
+        appendChild: jest.fn(),
+      },
+      createElement: () => makeAnnounceNode(),
       addEventListener: (type: string, callback: () => void) => {
         const list = documentListeners.get(type) ?? [];
         list.push(callback);
@@ -1631,7 +1958,7 @@ describe('cross-tab wipe propagation (web)', () => {
       removeEventListener: jest.fn(),
     };
     platform.OS = 'web';
-    return { storage, windowListeners };
+    return { storage, windowListeners, announceNodes };
   }
 
   let previousStatus: ReturnType<typeof useCredentialStore.getState>['status'];
@@ -1688,28 +2015,44 @@ describe('cross-tab wipe propagation (web)', () => {
 
   it('disconnects this tab when another tab broadcasts a wipe', async () => {
     installWebFakes();
-    setRootPathname('/models');
-    await renderRoot();
-    await connectAfterMount();
+    const statesModule =
+      require('../../components/ui/States') as typeof import('../../components/ui/States');
+    const announceSpy = jest.spyOn(statesModule, 'announce');
+    try {
+      setRootPathname('/models');
+      await renderRoot();
+      await connectAfterMount();
 
-    // No `disconnect` spy: spying on the zustand action and restoring it
-    // leaves the store's `disconnect` returning `undefined` for later tests
-    // in this file (the same restore pathology as the AsyncStorage mock
-    // above). The outcome assertions below *are* the proof it ran — the
-    // receipt handler's only path to `disconnected` + null profile is the
-    // real `disconnect()` settling.
-    const otherTab = new FakeBroadcastChannel(crossTab.CROSS_TAB_WIPE_CHANNEL);
-    await act(async () => {
-      // Timestamped after this session connected (future-proofed a few
-      // seconds against same-ms equality in the baseline comparison).
-      otherTab.postMessage({
-        type: 'or.credential-wiped',
-        at: Date.now() + 5_000,
-        source: 'tab-a',
+      // No `disconnect` spy: spying on the zustand action and restoring it
+      // leaves the store's `disconnect` returning `undefined` for later tests
+      // in this file (the same restore pathology as the AsyncStorage mock
+      // above). The outcome assertions below *are* the proof it ran — the
+      // receipt handler's only path to `disconnected` + null profile is the
+      // real `disconnect()` settling.
+      const otherTab = new FakeBroadcastChannel(crossTab.CROSS_TAB_WIPE_CHANNEL);
+      await act(async () => {
+        // Timestamped after this session connected (future-proofed a few
+        // seconds against same-ms equality in the baseline comparison).
+        otherTab.postMessage({
+          type: 'or.credential-wiped',
+          at: Date.now() + 5_000,
+          source: 'tab-a',
+        });
       });
-    });
-    await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
-    expect(useCredentialStore.getState().profile).toBeNull();
+      await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
+      expect(useCredentialStore.getState().profile).toBeNull();
+      // The layout receipt is the transport that dropped this session, so it
+      // speaks the kind-specific settle (the vault listener's kind-neutral
+      // claim stays silent — one announcement, claimed once). This is the
+      // suite's first receipt, so the claim token is unspent. Asserted on
+      // the `announce` call, not the live-region text: the disconnect's own
+      // epoch bump legitimately clears the region right after.
+      expect(announceSpy.mock.calls.map((call) => call[0])).toContain(
+        'Disconnected in another tab. This tab is now disconnected.'
+      );
+    } finally {
+      announceSpy.mockRestore();
+    }
   });
 
   it('does not clear the public query cache on a plain disconnect-kind receipt', async () => {
@@ -1832,5 +2175,87 @@ describe('cross-tab wipe propagation (web)', () => {
       kind: 'disconnect',
       source: expect.any(String),
     });
+  });
+
+  it('clears the web announce region on a credential epoch change and on disconnect', async () => {
+    installWebFakes();
+    const statesModule =
+      require('../../components/ui/States') as typeof import('../../components/ui/States');
+    const clearSpy = jest.spyOn(statesModule, 'clearAnnounceRegion');
+    try {
+      setRootPathname('/models');
+      await renderRoot();
+      await connectAfterMount();
+      clearSpy.mockClear();
+
+      // An epoch-only change (status unchanged) must still clear: the early
+      // return for an unchanged status runs after the epoch check, so
+      // account-derived text from the previous epoch cannot outlive it in
+      // the permanent aria-live node.
+      const epoch = useCredentialStore.getState().epoch;
+      await act(async () => {
+        useCredentialStore.setState({ epoch: epoch + 1 });
+      });
+      expect(clearSpy).toHaveBeenCalled();
+
+      // A disconnect transition clears even without an epoch bump.
+      clearSpy.mockClear();
+      await act(async () => {
+        useCredentialStore.setState({ status: 'disconnected', profile: null });
+      });
+      expect(clearSpy).toHaveBeenCalled();
+    } finally {
+      clearSpy.mockRestore();
+    }
+  });
+
+  it('does not republish the wipe sentinel for the wipe-caused disconnect, then publishes again after reconnect', async () => {
+    const { storage } = installWebFakes();
+    setRootPathname('/models');
+    await renderRoot();
+    const otherTab = new FakeBroadcastChannel(crossTab.CROSS_TAB_WIPE_CHANNEL);
+    const received: { kind?: unknown }[] = [];
+    otherTab.addEventListener('message', (event) => {
+      received.push(event.data as { kind?: unknown });
+    });
+    await connectAfterMount();
+    expect(storage.has(crossTab.CROSS_TAB_WIPE_STORAGE_KEY)).toBe(false);
+
+    const clearAll =
+      require('../../lib/storage/clearAll') as typeof import('../../lib/storage/clearAll');
+    // The generation claim is synchronous (before the wipe's first await):
+    // the `'wipe'` publish and the publish-suppression claim for this wipe's
+    // own follow-up disconnect both land immediately.
+    const wiping = clearAll.clearAllLocalData(null);
+    await waitFor(() => expect(received.some((message) => message.kind === 'wipe')).toBe(true));
+    const wipeSentinel = storage.get(crossTab.CROSS_TAB_WIPE_STORAGE_KEY);
+    expect(wipeSentinel).toBeTruthy();
+    const receivedAfterWipe = received.length;
+
+    // The wipe-caused disconnect must not republish: a second sentinel would
+    // land after the sweep reported the first one removed (#11).
+    await act(async () => {
+      useCredentialStore.setState({ status: 'disconnected', profile: null });
+    });
+    expect(received.length).toBe(receivedAfterWipe);
+    expect(storage.get(crossTab.CROSS_TAB_WIPE_STORAGE_KEY)).toBe(wipeSentinel);
+
+    // Reconnecting supersedes the consumed claim: this session's own later
+    // disconnect publishes normally.
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'connected',
+        profile: { label: 'sk-or-v1-abcd…wxyz', tier: 'regular', userId: null },
+        error: null,
+      });
+    });
+    await act(async () => {
+      useCredentialStore.setState({ status: 'disconnected', profile: null });
+    });
+    await waitFor(() => expect(received.length).toBeGreaterThan(receivedAfterWipe));
+    expect(storage.get(crossTab.CROSS_TAB_WIPE_STORAGE_KEY)).not.toBe(wipeSentinel);
+
+    // Let the wipe's sweeps settle so nothing dangles past the test.
+    await wiping;
   });
 });

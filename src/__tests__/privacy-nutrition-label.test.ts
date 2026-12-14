@@ -73,10 +73,10 @@ describe('privacy nutrition label — storage table', () => {
     expect(normalized).toContain('Delete all local data sweeps every `or.*` key');
     // The reset the label describes is the one onDisconnect actually
     // performs: scope the assertion to that callback's body (the same
-    // `setHiddenFromMarketplace(false)` call also appears in the full wipe,
-    // so a whole-file string check cannot tell the two apart), gated on
-    // disconnect()'s boolean — a superseded disconnect must not reset the
-    // new account's choice.
+    // `setHiddenFromMarketplace(false, { origin: 'reset' })` call also
+    // appears in the full wipe, so a whole-file string check cannot tell
+    // the two apart), gated on disconnect()'s boolean — a superseded
+    // disconnect must not reset the new account's choice.
     const settings = read('../app/(tabs)/settings.tsx');
     const onDisconnectStart = settings.indexOf('const onDisconnect');
     const onDisconnectEnd = settings.indexOf('const onDeleteAll', onDisconnectStart);
@@ -85,7 +85,7 @@ describe('privacy nutrition label — storage table', () => {
     const onDisconnectBody = settings.slice(onDisconnectStart, onDisconnectEnd);
     expect(onDisconnectBody).toContain('const ok = await disconnect();');
     expect(onDisconnectBody).toContain('if (!ok)');
-    expect(onDisconnectBody).toContain('setHiddenFromMarketplace(false)');
+    expect(onDisconnectBody).toContain("setHiddenFromMarketplace(false, { origin: 'reset' })");
     // And `false` really means removal, not a stored 'visible' literal:
     // saveAppVisibility(false) removes the persisted key.
     const preferences = read('../lib/storage/preferences.ts');

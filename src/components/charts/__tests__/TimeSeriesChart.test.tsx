@@ -32,6 +32,7 @@ import {
   chartDomainMax,
   chartLineColor,
   contiguousSegments,
+  createHourTickPrecompute,
   hourAxisTickLabel,
   isFirstTickOfNewLocalDay,
   isolatedPoints,
@@ -687,6 +688,46 @@ describe('pure scrub/domain helpers (charts#5/#8/#13/#16/#17)', () => {
     ).toEqual([0, 2, 4]);
   });
 
+  it('precomputes hour labels per surviving set: collisions and day stamps follow the set', () => {
+    // Local-component construction: independent of the runner's timezone.
+    // Same clock time 24h apart collides (distinct timestamps, one label);
+    // the second is also the first tick of the new local day once both
+    // survive — but neither property is a per-timestamp constant.
+    const day = 24 * 60 * 60 * 1000;
+    const first = new Date(2026, 0, 5, 13).getTime();
+    const precompute = createHourTickPrecompute([first, first + day]);
+
+    const both = precompute.labelsForSet([0, 1]);
+    expect(both.labels.get(0)).toMatch(/GMT[+-]\d+$/);
+    expect(both.labels.get(1)).toMatch(/^\w{3} \d{1,2}, .*GMT[+-]\d+$/);
+    expect(both.dayStartIndices.has(1)).toBe(true);
+    expect(both.dayStartIndices.has(0)).toBe(false);
+
+    // Alone, each tick is plain: no collision partner, no predecessor.
+    expect(precompute.labelsForSet([0]).labels.get(0)).not.toMatch(/GMT/);
+    expect(precompute.labelsForSet([1]).labels.get(1)).not.toMatch(/GMT|^\w{3} \d/);
+
+    // Same set twice returns the cached object — thinning asks per pair
+    // and per iteration, and may compute each set only once.
+    expect(precompute.labelsForSet([0, 1])).toBe(both);
+  });
+
+  it('migrates the day stamp to the next surviving tick when thinning drops the boundary tick', () => {
+    const ticks = [
+      new Date(2026, 8, 27, 22),
+      new Date(2026, 8, 28, 0),
+      new Date(2026, 8, 28, 2),
+    ].map((d) => d.getTime());
+    const precompute = createHourTickPrecompute(ticks);
+    expect(precompute.labelsForSet([0, 1, 2]).dayStartIndices.has(1)).toBe(true);
+    // Tick 1 dropped: tick 2 becomes the first surviving tick of Sep 28 and
+    // inherits the stamp, exactly as the old per-set re-derivation did.
+    const thinned = precompute.labelsForSet([0, 2]);
+    expect(thinned.dayStartIndices.has(2)).toBe(true);
+    expect(thinned.labels.get(2)).toMatch(/^Sep 28, /);
+    expect(thinned.labels.get(2)).not.toMatch(/GMT/);
+  });
+
   it('defaults the line to series slot 1, the brand hue — not the drifted light accent', () => {
     // Light drift: accent #5C7500 vs slot 1 #617d00 — the line must match
     // the ranked bars / donut slice beside it, which use slot 1.
@@ -703,8 +744,12 @@ describe('pure scrub/domain helpers (charts#5/#8/#13/#16/#17)', () => {
 
   it('reserves a scaled one-line readout height, floored at the original reserve', () => {
     expect(readoutMinHeight(1)).toBe(22);
-    expect(readoutMinHeight(2)).toBe(36);
-    expect(readoutMinHeight(3)).toBe(54);
+    // The reserve caps at the same 1.3x as the readout texts'
+    // `maxFontSizeMultiplier` (18 * 1.3, ceil) — reserving the uncapped
+    // scale left a phantom band at 2x while the text stopped growing.
+    expect(readoutMinHeight(1.3)).toBe(24);
+    expect(readoutMinHeight(2)).toBe(24);
+    expect(readoutMinHeight(3)).toBe(24);
     // Below 1x the floor keeps the pre-existing reserve.
     expect(readoutMinHeight(0.85)).toBe(22);
   });
@@ -775,6 +820,24 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
     expect(off.queryByRole('adjustable')).toBeNull();
     const empty = await renderChart([]);
     expect(empty.queryByRole('adjustable')).toBeNull();
+  });
+
+  it('exposes no adjustable plot or parked handle over an all-zero or all-unmeasured series', async () => {
+    // Settled mount, so a handle *would* draw if `interactive` allowed it:
+    // there is nothing to inspect in either series, and a slider announcing
+    // only `—`/`$0` over a parked handle is a trap, not a control.
+    setIsFocused(false);
+    const zeros = await renderChart([0, 0, 0]);
+    expect(zeros.queryByRole('adjustable')).toBeNull();
+    expect(hosts(zeros, 'RNSVGCircle').some((c) => c.props.r === 5)).toBe(false);
+    expect(zeros.getByLabelText('No activity recorded in this period')).toBeTruthy();
+
+    const unmeasured = await renderChart([null, null, null]);
+    expect(unmeasured.queryByRole('adjustable')).toBeNull();
+    expect(hosts(unmeasured, 'RNSVGCircle').some((c) => c.props.r === 5)).toBe(false);
+    // Never measured is not "measured, all zero": the summary must not
+    // claim no activity was recorded when nothing was recorded at all.
+    expect(unmeasured.getByLabelText('No measured data in this period')).toBeTruthy();
   });
 
   it('names the adjustable plot from metricLabel and matches the y-axis type style', async () => {
@@ -852,6 +915,39 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
     ]).toContain(hex);
   });
 
+  it('scopes SVG gradient and clip ids per chart instance', async () => {
+    // Two charts mounted at once (Overview + Usage behind native tabs):
+    // hardcoded ids made web's document-global `url(#…)` resolution paint
+    // one chart's fill from the other's gradient.
+    const result = await renderScreen(
+      <>
+        <TimeSeriesChart timestamps={timestamps(4)} values={[0.4, 0, 1.2, 0.6]} granularity="day" />
+        <TimeSeriesChart timestamps={timestamps(4)} values={[0.6, 1.2, 0.4, 0]} granularity="day" />
+      </>
+    );
+    for (const frame of result.getAllByTestId('time-series-chart')) {
+      await act(async () => {
+        await fireEvent(frame, 'layout', {
+          nativeEvent: { layout: { x: 0, y: 0, width: 320, height: 180 } },
+        });
+      });
+    }
+    // react-native-svg carries the element `id` on the host as `name`.
+    const fillIds = hosts(result, 'RNSVGLinearGradient').map((n) => n.props.name as string);
+    const clipIds = hosts(result, 'RNSVGClipPath').map((n) => n.props.name as string);
+    // Base + reveal overlay of one chart share that chart's instance id
+    // (identical gradient stops in two separate Svg documents); across
+    // charts the ids must differ — one distinct fill id per instance.
+    expect(fillIds).toHaveLength(4);
+    expect(new Set(fillIds).size).toBe(2);
+    for (const id of fillIds) expect(id).toMatch(/-fill$/);
+    // Focused mount: each chart's reveal overlay is playing, so each owns
+    // exactly one (distinct) clip id.
+    expect(clipIds).toHaveLength(2);
+    expect(new Set(clipIds).size).toBe(clipIds.length);
+    for (const id of clipIds) expect(id).toMatch(/-reveal$/);
+  });
+
   it('keeps the readout one line high at 2x Dynamic Type, ellipsizing the label', async () => {
     const originalWindow = Dimensions.get('window');
     const originalScreen = Dimensions.get('screen');
@@ -867,13 +963,18 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
       });
       const value = result.getByText('$0.6000');
       expect(value.props.numberOfLines).toBe(1);
+      // Capped at 1.3x like the tick axis and sibling charts, so neither
+      // text ellipsizes/squeezes at 1.6-2x Dynamic Type.
+      expect(value.props.maxFontSizeMultiplier).toBe(1.3);
       const label = result.getByText('Jan 8');
       expect(label.props.numberOfLines).toBe(1);
+      expect(label.props.maxFontSizeMultiplier).toBe(1.3);
       expect(label.props.ellipsizeMode).toBe('middle');
-      // The readout container reserves the scaled caption line (18 * 2),
-      // so rest and scrub heights are identical and the plot cannot jump.
+      // The readout container reserves the caption line capped at 1.3x
+      // (18 * 1.3, ceil), so rest and scrub heights are identical and the
+      // plot cannot jump.
       const containerStyle = StyleSheet.flatten(value.parent?.props.style);
-      expect(containerStyle.minHeight).toBe(36);
+      expect(containerStyle.minHeight).toBe(24);
       // The y-axis text takes the same subscribed scale, capped at 1.3x.
       const yLabels = hosts(result, 'RNSVGText');
       expect(yLabels.length).toBeGreaterThan(0);
@@ -894,6 +995,52 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
         expect(Number(yLabel.props.font?.fontSize)).toBe(11);
       }
     } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
+  });
+
+  it('caps the rest-state period and drag hint at 1.3x too', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    try {
+      await act(async () => {
+        setWindowFontScale(2);
+      });
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      // Rest state (nothing scrubbed): both texts cap at 1.3x, so the hint
+      // cannot ellipsize mid-word at 1.6-2x Dynamic Type.
+      expect(result.getByText('4 days').props.maxFontSizeMultiplier).toBe(1.3);
+      expect(result.getByText('Drag to inspect').props.maxFontSizeMultiplier).toBe(1.3);
+      const containerStyle = StyleSheet.flatten(result.getByText('4 days').parent?.props.style);
+      expect(containerStyle.minHeight).toBe(24);
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
+  });
+
+  it('drops the period sibling beside the long web hint above 1.3x instead of ellipsizing it', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    const originalOS = Platform.OS;
+    try {
+      await act(async () => {
+        setWindowFontScale(2);
+      });
+      setPlatformOS('web');
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      // The 33-char web hint keeps the whole row at 2x; the period label
+      // (still in the summary sentence) gives way rather than wrapping.
+      const hint = result.getByText('Drag or use arrow keys to inspect');
+      expect(hint.props.maxFontSizeMultiplier).toBe(1.3);
+      expect(result.queryByText('4 days')).toBeNull();
+      const containerStyle = StyleSheet.flatten(hint.parent?.props.style);
+      expect(containerStyle.minHeight).toBe(24);
+    } finally {
+      setPlatformOS(originalOS);
       await act(async () => {
         Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
       });
@@ -1023,6 +1170,67 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
     // discover their place silently reset to the peak on the next step.
     expect(announce).toHaveBeenCalledWith('Selection cleared, new window loaded');
     announce.mockRestore();
+  });
+
+  it('announces a selection clear on web too, through the shared aria-live announcer', async () => {
+    // `announce()` (ui/States) speaks web through a visually-hidden
+    // aria-live region and never calls `announceForAccessibility` there, so
+    // the web clear must land in that region — silently jumping the slider
+    // back to the peak was the defect.
+    const node = {
+      textContent: '',
+      style: { cssText: '' },
+      setAttribute: jest.fn(),
+    };
+    const originalDocument = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        createElement: () => node,
+        body: { appendChild: jest.fn(), contains: (n: unknown) => n === node },
+        documentElement: { appendChild: jest.fn() },
+      },
+      configurable: true,
+    });
+    const originalOS = Platform.OS;
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    const nativeAnnounce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      // Pin 1x: above 1.3x the web readout drops its period sibling by
+      // design, and the mock's default scale is above the cap.
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      setPlatformOS('web');
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      await act(async () => {
+        await fireEvent(result.getByRole('adjustable'), 'accessibilityAction', {
+          nativeEvent: { actionName: 'increment' },
+        });
+      });
+      expect(result.getByText('$0.6000')).toBeTruthy();
+      nativeAnnounce.mockClear();
+
+      const shifted = timestamps(4).map((t) => t + 30 * DAY);
+      await rerenderChart(result, shifted, [0.4, 0, 1.2, 0.6]);
+      expect(result.queryByText('$0.6000')).toBeNull();
+      expect(result.getByText('4 days')).toBeTruthy();
+      expect(node.textContent).toContain('Selection cleared, new window loaded');
+      // No double-speak: the native stub is never used on web.
+      expect(nativeAnnounce).not.toHaveBeenCalled();
+    } finally {
+      nativeAnnounce.mockRestore();
+      setPlatformOS(originalOS);
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+      Object.defineProperty(globalThis, 'document', {
+        value: originalDocument,
+        configurable: true,
+      });
+    }
   });
 
   it('does not announce a selection clear when nothing was selected', async () => {
@@ -1268,7 +1476,24 @@ describe('unmeasured buckets (null gaps)', () => {
     expect(hosts(result, 'RNSVGText')).toHaveLength(0);
     expect(hosts(result, 'RNSVGCircle').filter((c) => c.props.r === 3.5)).toHaveLength(0);
     expect(hosts(result, 'RNSVGPath').some((p) => p.props.strokeWidth === 2)).toBe(false);
-    expect(result.getByLabelText('No activity recorded in this period')).toBeTruthy();
+    expect(result.queryByRole('adjustable')).toBeNull();
+    expect(result.getByLabelText('No measured data in this period')).toBeTruthy();
+  });
+
+  it('breaks the line at a non-finite bucket instead of plotting it as a measured zero', async () => {
+    setIsFocused(false);
+    const result = await renderChart([5, Number.NaN, 3]);
+
+    const line = hosts(result, 'RNSVGPath').find((p) => p.props.strokeWidth === 2);
+    expect(line).toBeTruthy();
+    // Two isolated runs (bare movetos, no `L` segment bridging the NaN):
+    // the baseline dip a fabricated zero would draw is gone.
+    expect(String(line?.props.d).match(/\bM\b/g)).toHaveLength(2);
+    expect(String(line?.props.d)).not.toContain('L');
+    // And no gradient area is closed across the gap.
+    expect(hosts(result, 'RNSVGPath').some((p) => String(p.props.d).includes('Z'))).toBe(false);
+    // The two sides of the gap are isolated measured buckets: dots.
+    expect(hosts(result, 'RNSVGCircle').filter((c) => c.props.r === 3.5)).toHaveLength(2);
   });
 
   it('reads an unmeasured bucket as an em dash everywhere a value is spoken', async () => {

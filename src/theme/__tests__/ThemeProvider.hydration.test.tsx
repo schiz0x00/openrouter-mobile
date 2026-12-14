@@ -24,6 +24,7 @@ import React, { act } from 'react';
 import { Appearance, Platform } from 'react-native';
 
 import { resetStoredThemePreferenceForTests, ThemeProvider, useTheme } from '../ThemeProvider';
+import { themes } from '../tokens';
 
 // jsdom does not implement the web globals React's DOM server build reads at
 // module scope. Node's are drop-ins, and they have to exist before that module
@@ -197,12 +198,26 @@ describe('the theme hydrates against the palette the server rendered', () => {
         await act(async () => {});
       }
       expect(container.textContent).toBe('dark');
+      // Relational, not the literal hex: pinning the expectation to
+      // `themes.dark.colors.background` means a dark-token change that the
+      // provider faithfully syncs still passes, while a provider that
+      // stops syncing (leaving a stale seed behind) fails — a literal
+      // expectation would stay green through a token change that left
+      // the two sides disagreeing. The seed literals above stay as the
+      // simulated pre-hydration `+html.tsx` HTML. The document
+      // background expectation is the same token parsed to the
+      // `rgb()` form jsdom normalises a hex assignment to.
+      const darkBackground = themes.dark.colors.background;
+      const darkMatch = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(darkBackground);
+      const darkBackgroundRgb = darkMatch
+        ? `rgb(${Number.parseInt(darkMatch[1] ?? '0', 16)}, ${Number.parseInt(darkMatch[2] ?? '0', 16)}, ${Number.parseInt(darkMatch[3] ?? '0', 16)})`
+        : darkBackground;
       for (const meta of metas) {
         expect(meta.getAttribute('media')).toBeNull();
-        expect(meta.getAttribute('content')).toBe('#03080A');
+        expect(meta.getAttribute('content')).toBe(themes.dark.colors.background);
       }
-      expect(document.documentElement.style.backgroundColor).toBe('rgb(3, 8, 10)');
-      expect(document.body.style.backgroundColor).toBe('rgb(3, 8, 10)');
+      expect(document.documentElement.style.backgroundColor).toBe(darkBackgroundRgb);
+      expect(document.body.style.backgroundColor).toBe(darkBackgroundRgb);
       expect(colorSchemeMeta.getAttribute('content')).toBe('dark');
       expect(document.documentElement.style.colorScheme).toBe('dark');
     } finally {

@@ -27,6 +27,8 @@ import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import { AccessibilityInfo, Platform } from 'react-native';
 import React from 'react';
 
+import { Stack } from 'expo-router';
+
 import GuardrailsScreen from '../guardrails';
 import { ApiError } from '../../lib/api/errors';
 import { useCredentialStore } from '../../state/credential';
@@ -1132,7 +1134,7 @@ describe('load more paging', () => {
     expect(result.getByText('Production')).toBeTruthy();
   });
 
-  it('restores loaded pages when a pull-to-refresh does not land (#23)', async () => {
+  it('keeps loaded pages when a pull-to-refresh does not land (#23/#9)', async () => {
     const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
     (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
       async (params: { offset?: number }) =>
@@ -1155,9 +1157,59 @@ describe('load more paging', () => {
     });
 
     // The refetch failed, so the already-loaded second page survives
-    // instead of collapsing back to a lone first page.
+    // instead of collapsing back to a lone first page. (Extras are never
+    // cleared up front now — #9 — so there is nothing to restore.)
     await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
     expect(result.getByText('Production')).toBeTruthy();
+  });
+
+  it('keeps loaded pages through a refresh flight and drops them on success, single-flighted (#9)', async () => {
+    const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+    let resolveRefetch: (value: unknown) => void = () => {};
+    const refetchPage = new Promise((resolve) => {
+      resolveRefetch = resolve as (value: unknown) => void;
+    });
+    let firstPageCalls = 0;
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (params?.offset) return { data: [second], totalCount: 2 };
+        firstPageCalls += 1;
+        // The mount fetch resolves immediately; the pull-to-refresh refetch
+        // hangs until the test resolves it.
+        return firstPageCalls === 1 ? { data: [GUARDRAIL], totalCount: 2 } : refetchPage;
+      }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Load more guardrails')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+
+    const refreshControlOf = () =>
+      result.getByTestId('guardrails-list').props.refreshControl as {
+        props: { onRefresh: () => void };
+      };
+    await act(async () => {
+      refreshControlOf().props.onRefresh();
+    });
+    // A second press while the first refresh is in flight is a no-op.
+    await act(async () => {
+      refreshControlOf().props.onRefresh();
+    });
+    // The loaded extra page is NOT cleared up front (#9): 'Staging policy'
+    // stays on screen for the whole flight instead of collapsing to page 1
+    // (and instead of a blind snapshot restore on failure ever being able
+    // to resurrect a row deleted mid-flight).
+    expect(result.getByText('Staging policy')).toBeTruthy();
+    expect(firstPageCalls).toBe(2);
+
+    await act(async () => {
+      resolveRefetch({ data: [GUARDRAIL], totalCount: 2 });
+    });
+    // Success makes the refreshed first page the sole authority: the extra
+    // page drops and Load more offers the shortfall again.
+    await waitFor(() => expect(result.queryByText('Staging policy')).toBeNull());
+    expect(result.getByText('Production')).toBeTruthy();
+    expect(result.getByText('Load more guardrails')).toBeTruthy();
   });
 });
 
@@ -1440,19 +1492,28 @@ describe('the shared delete mutation', () => {
     await waitFor(() => expect(result.getByText('delete exploded')).toBeTruthy());
     expect(result.getByText(/Delete Production\?/)).toBeTruthy();
 
-    // B may delete now; its success must not overwrite A's retained error.
-    await fireEvent.press(nth(result.getAllByText('Delete guardrail'), 0));
+    // The confirmation is a modal Sheet (#0): B's trigger is not reachable
+    // until A's decision is closed with Keep it. A's failure stays retained
+    // in screen state (cleared on reopen — pinned in the delete-guards
+    // suite), and B's later delete must not overwrite it.
+    await fireEvent.press(result.getByLabelText('Keep it'));
+    await waitFor(() => expect(result.queryByText(/Delete Production\?/)).toBeNull());
+    await fireEvent.press(nth(result.getAllByText('Delete guardrail'), 1));
     await waitFor(() => expect(result.getByText(/Delete Staging policy\?/)).toBeTruthy());
-    // A's confirmation is still open above B's, so B's button is the second.
-    await fireEvent.press(nth(result.getAllByText('Delete permanently'), 1));
+    await fireEvent.press(result.getByText('Delete permanently'));
     await waitFor(() => expect(mockedOpenrouter.deleteGuardrail).toHaveBeenCalledTimes(2));
     expect(mockedOpenrouter.deleteGuardrail).toHaveBeenLastCalledWith('g2', expect.anything());
     await act(async () => {
       nth(pending, 1).resolve({});
     });
     await waitFor(() => expect(result.queryByText(/Delete Staging policy\?/)).toBeNull());
-    expect(result.getByText(/Delete Production\?/)).toBeTruthy();
-    expect(result.getByText('delete exploded')).toBeTruthy();
+    expect(result.getByText('Production')).toBeTruthy();
+    // A's retained error is not showing anywhere (its Sheet is closed), and
+    // reopening A clears it rather than replaying B-era state (#17).
+    expect(result.queryByText('delete exploded')).toBeNull();
+    await fireEvent.press(result.getByLabelText('Delete Production'));
+    await waitFor(() => expect(result.getByText(/Delete Production\?/)).toBeTruthy());
+    expect(result.queryByText('delete exploded')).toBeNull();
   });
 });
 
@@ -1931,6 +1992,11 @@ describe('collapsed card: summary subtitle, description line, policy behind deta
     // The cap value speaks the shared label (#2), never the old ad-hoc word.
     expect(result.getByText('No spend cap')).toBeTruthy();
     expect(result.queryByText('Uncapped')).toBeNull();
+    // The header stop carries name, cap and summary only (#14): the
+    // description is not interpolated into it, because it already renders
+    // as the next stop below the header row.
+    expect(result.getByLabelText(/Production, No spend cap/)).toBeTruthy();
+    expect(result.queryByLabelText(/Live traffic/)).toBeNull();
     // Collapsed means collapsed: no policy fact rows are mounted yet.
     expect(result.queryByText('Models')).toBeNull();
     expect(result.queryByText('Zero data retention')).toBeNull();
@@ -2246,6 +2312,39 @@ describe('assignment feedback, locking and windows (#14/#16/#19/#20)', () => {
     );
     // The stale assign error is gone — it was reset when the unassign began,
     // not left displayed (or masking a later unassign failure) forever.
+    await waitFor(() => expect(result.queryByText('assign exploded')).toBeNull());
+  });
+
+  it('clears retained assignment failures when a pull-to-refresh lands (#11)', async () => {
+    givenApi({
+      fetchApiKeys: [
+        { hash: 'k1', name: 'Alpha', label: null },
+        { hash: 'k2', name: 'Beta', label: null },
+      ],
+    });
+    givenApiFailure('assignKeysToGuardrail', new Error('assign exploded'));
+    const result = await showAssignments();
+    await waitFor(() => expect(result.getByText('Assign keys')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Beta')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Beta'));
+    await fireEvent.press(result.getByText('Assign 1 key'));
+    await waitFor(() => expect(result.getByText('assign exploded')).toBeTruthy());
+    await fireEvent.press(result.getByText('Cancel'));
+    // The retained failure is still showing in the section after the picker
+    // closes — refresh has not happened yet.
+    expect(result.getByText('assign exploded')).toBeTruthy();
+
+    // Land the refresh on a later cache clock than the mount fetch, then
+    // pull-to-refresh: the re-read assignment state supersedes the retained
+    // failure, so it must not render over the fresh rows (#11).
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const refreshControl = result.getByTestId('guardrails-list').props.refreshControl as {
+      props: { onRefresh: () => void };
+    };
+    await act(async () => {
+      refreshControl.props.onRefresh();
+    });
     await waitFor(() => expect(result.queryByText('assign exploded')).toBeNull());
   });
 
@@ -2723,11 +2822,36 @@ describe('byok-parity spillover (#3/#7/#13/#14/#15/#18/#19/#20/#21/#24)', () => 
 
       const alpha = result.getByRole('checkbox', { name: 'Alpha' });
       const beta = result.getByRole('checkbox', { name: 'Beta' });
-      // Mirror the byok suite: this renderer surfaces the web aria-checked
-      // spread on the role node, falling back to the checked state.
-      const ariaChecked = (node: { props: Record<string, unknown> }) =>
-        node.props['aria-checked'] ??
-        (node.props.accessibilityState as { checked?: boolean } | undefined)?.checked;
+      // Strict `aria-checked` reads only (#21), mirroring the byok suite:
+      // the old helper fell back to `accessibilityState.checked`, and
+      // CandidateRow sets that alongside the hand-wired web spread — so
+      // dropping the spread (which RNW needs because it drops
+      // `accessibilityState` from the DOM) kept this green. This renderer
+      // strips `aria-*` before the host node, so read the prop where the
+      // spread actually lands: the composite Pressable's props, reached by
+      // walking the fiber chain (the byok/`Button.test.tsx`
+      // flatPressableStyle pattern). The assertions below require the
+      // literal true/false prop.
+      const ariaChecked = (node: { props: Record<string, unknown> }): unknown => {
+        type Fiber = {
+          type?: unknown;
+          memoizedProps?: Record<string, unknown>;
+          return?: Fiber | null;
+        };
+        let fiber = (node as unknown as { unstable_fiber?: Fiber }).unstable_fiber;
+        while (fiber) {
+          if (
+            typeof fiber.type === 'function' &&
+            (fiber.type as { name?: string }).name === 'Pressable' &&
+            fiber.memoizedProps != null &&
+            'aria-checked' in fiber.memoizedProps
+          ) {
+            return fiber.memoizedProps['aria-checked'];
+          }
+          fiber = fiber.return ?? undefined;
+        }
+        return undefined;
+      };
       expect(alpha.props.tabIndex).toBe(0);
       expect(beta.props.tabIndex).toBe(-1);
       expect(ariaChecked(alpha)).toBe(false);
@@ -2746,17 +2870,79 @@ describe('byok-parity spillover (#3/#7/#13/#14/#15/#18/#19/#20/#21/#24)', () => 
     }
   });
 
-  it('makes the delete confirmation a focusable header and moves focus to it (#24)', async () => {
+  it('moves focus into the delete Sheet, back to the trigger on Keep it, and to the title after a successful delete (#0/#13/#24)', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
       .mockImplementation(() => undefined);
     try {
       const result = await renderScreen(<GuardrailsScreen />);
       await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+
+      // Capture the presenting delete Sheet's Modal handlers (the editor
+      // test's pattern): onShow focuses the Sheet header, onDismiss runs
+      // the Sheet's return-focus chain.
+      type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
+      const presentedModal = () => {
+        const holder: { node: TreeNode | null } = { node: null };
+        const walk = (node: unknown): void => {
+          if (!node || typeof node !== 'object' || holder.node) return;
+          const current = node as TreeNode;
+          if (
+            current.props?.visible === true &&
+            typeof current.props?.onDismiss === 'function' &&
+            typeof current.props?.onShow === 'function' &&
+            'animationType' in (current.props ?? {})
+          ) {
+            holder.node = current;
+            return;
+          }
+          (Array.isArray(current.children) ? current.children : []).forEach(walk);
+        };
+        walk(result.root);
+        return holder.node;
+      };
+
       await fireEvent.press(result.getByLabelText('Delete Production'));
       await waitFor(() => expect(result.getByText('Delete Production?')).toBeTruthy());
-      expect(result.getByLabelText(/Delete Production\? Every key and member/)).toBeTruthy();
-      await waitFor(() => expect(spy).toHaveBeenCalled());
+      // The Sheet header is the focusable "Delete …?" stop; the consequence
+      // copy (#3, neutral for a policy that may govern nobody) is body text.
+      expect(result.getByLabelText('Delete Production?')).toBeTruthy();
+      expect(result.getByText(/Any keys or members governed by this policy/)).toBeTruthy();
+
+      const modal = presentedModal();
+      expect(modal).toBeTruthy();
+      spy.mockClear();
+      await act(async () => {
+        (modal!.props!.onShow as () => void)();
+      });
+      expect(spy).toHaveBeenCalled();
+      const fireDismiss = modal!.props!.onDismiss as () => void;
+
+      // Keep it: dismissal returns focus to the Delete trigger (#13).
+      await fireEvent.press(result.getByLabelText('Keep it'));
+      await waitFor(() => expect(result.queryByText('Delete Production?')).toBeNull());
+      spy.mockClear();
+      await act(async () => {
+        fireDismiss();
+      });
+      expect(spy).toHaveBeenCalled();
+
+      // Successful delete: the invoker card is gone, so dismissal falls
+      // back to the pinned screen title instead of stranding focus (#13).
+      await fireEvent.press(result.getByLabelText('Delete Production'));
+      await waitFor(() => expect(result.getByText('Delete Production?')).toBeTruthy());
+      const modal2 = presentedModal();
+      expect(modal2).toBeTruthy();
+      const fireDismiss2 = modal2!.props!.onDismiss as () => void;
+      await fireEvent.press(result.getByText('Delete permanently'));
+      // The mock's refetched page still lists the guardrail, but the Sheet
+      // decision is over and the invoker registration was pruned (#11/#13).
+      await waitFor(() => expect(result.queryByText('Delete Production?')).toBeNull());
+      spy.mockClear();
+      await act(async () => {
+        fireDismiss2();
+      });
+      expect(spy).toHaveBeenCalled();
     } finally {
       spy.mockRestore();
     }
@@ -2798,5 +2984,261 @@ describe('byok-parity spillover (#3/#7/#13/#14/#15/#18/#19/#20/#21/#24)', () => 
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('round-8: sheets, picker flags, windows, refresh and copy', () => {
+  it('keeps keyboard dismissal off while an expanded picker is open, and restores it when the card collapses (#1/#12)', async () => {
+    givenApi({
+      fetchApiKeys: [{ hash: 'k1', name: 'Alpha', label: null }],
+    });
+    const result = await showAssignments();
+    const list = () => result.getByTestId('guardrails-list');
+    expect(list().props.keyboardDismissMode).toBe('on-drag');
+
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
+    // Typing in the picker search: dragging the list must not dismiss the
+    // keyboard and drop focus mid-search.
+    expect(list().props.keyboardDismissMode).toBe('none');
+
+    // Collapsing retains the open picker (by design) but unmounts its UI:
+    // dismissal returns, or it would stay disabled for the screen's life.
+    await fireEvent.press(result.getByText('Hide details'));
+    expect(list().props.keyboardDismissMode).toBe('on-drag');
+  });
+
+  it('does not refetch the keys roster on pull-to-refresh for a collapsed card’s retained picker (#12)', async () => {
+    givenApi({
+      fetchApiKeys: [{ hash: 'k1', name: 'Alpha', label: null }],
+    });
+    const result = await showAssignments();
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Hide details'));
+
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockClear();
+    const refreshControl = (
+      result.getByTestId('guardrails-list').props as {
+        refreshControl?: { props: { onRefresh?: () => void } };
+      }
+    ).refreshControl;
+    await act(async () => {
+      refreshControl?.props.onRefresh?.();
+    });
+    await waitFor(() => expect(mockedOpenrouter.fetchGuardrails).toHaveBeenCalled());
+    expect(mockedOpenrouter.fetchApiKeys).not.toHaveBeenCalled();
+  });
+
+  it('does not re-walk stale-gated secondary reads on a fresh pull-to-refresh (#10)', async () => {
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    // Let the secondary reads land so their cache clocks are fresh.
+    await waitFor(() => expect(result.getByLabelText(/no assignments/)).toBeTruthy());
+
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchAllKeyAssignments as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchAllMemberAssignments as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockClear();
+    const refreshControl = (
+      result.getByTestId('guardrails-list').props as {
+        refreshControl?: { props: { onRefresh?: () => void } };
+      }
+    ).refreshControl;
+    await act(async () => {
+      refreshControl?.props.onRefresh?.();
+    });
+    // The headline list is the explicit gesture: always refetched.
+    await waitFor(() => expect(mockedOpenrouter.fetchGuardrails).toHaveBeenCalled());
+    // Counts/workspaces were fetched seconds ago (5-minute staleTime):
+    // the pull must not re-spend their account-wide walks.
+    expect(mockedOpenrouter.fetchAllKeyAssignments).not.toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchAllMemberAssignments).not.toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it('keeps one Stack.Screen options identity across renders (#7)', async () => {
+    // The expo-router stub's Screen renders null and records nothing, so
+    // patch the (shared mock) component for this test only and record the
+    // options objects it receives: an inline literal would mint a fresh
+    // identity per render, re-dispatching navigation.setOptions each time.
+    const stack = Stack as unknown as {
+      Screen: (props: { options?: unknown }) => null;
+    };
+    const recorded: unknown[] = [];
+    const originalScreen = stack.Screen;
+    function RecordingScreen(props: { options?: unknown }) {
+      recorded.push(props.options);
+      return null;
+    }
+    stack.Screen = RecordingScreen;
+    const guardrailOptions = () =>
+      recorded.filter(
+        (options) => (options as { title?: string } | undefined)?.title === 'Guardrails'
+      );
+    try {
+      const result = await renderScreen(<GuardrailsScreen />);
+      await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+      const before = guardrailOptions();
+      expect(before.length).toBeGreaterThan(0);
+      await fireEvent.press(result.getByText('Show details'));
+      await waitFor(() => expect(result.getByText('Hide details')).toBeTruthy());
+      expect(guardrailOptions().some((options) => before.includes(options))).toBe(true);
+    } finally {
+      stack.Screen = originalScreen;
+    }
+  });
+
+  it('names an unnamed assigned/candidate key "Unnamed key", never its hash (#4)', async () => {
+    givenApi({
+      fetchAllGuardrailKeyAssignments: {
+        data: [
+          {
+            id: 'a1',
+            guardrail_id: 'g1',
+            key_hash: 'longassignedhash123',
+            key_name: null,
+            key_label: null,
+            assigned_by: null,
+            created_at: null,
+          },
+        ],
+        totalCount: 1,
+      },
+      fetchApiKeys: [{ hash: 'candidatehash999', name: null, label: null }],
+    });
+    const result = await showAssignments();
+    await waitFor(() => expect(result.getByText('Unnamed key')).toBeTruthy(), { timeout: 5_000 });
+    expect(result.queryByText('longassignedhash123')).toBeNull();
+
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getAllByText('Unnamed key').length).toBeGreaterThan(1), {
+      timeout: 5_000,
+    });
+    expect(result.queryByText('candidatehash999')).toBeNull();
+  });
+
+  it('joins exclusions with a separator, and suppresses them on an empty allow-list (#5)', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, allowed_models: ['a', 'b', 'c', 'd'], ignored_models: ['x'] }],
+        totalCount: 1,
+      },
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Show details'));
+    await waitFor(() => expect(result.getByText('a, b, c, and 1 more · Excluded: x')).toBeTruthy());
+    expect(result.getByLabelText(/Models, a, b, c, d · Excluded: x/)).toBeTruthy();
+  });
+
+  it('states no exclusions when the allow-list permits nothing (#5)', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, allowed_models: [], ignored_models: ['x'] }],
+        totalCount: 1,
+      },
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByText('Show details'));
+    await waitFor(() => expect(result.getByText('Empty — nothing permitted.')).toBeTruthy());
+    expect(result.queryByText(/Excluded/)).toBeNull();
+  });
+
+  it('omits the Created line when the server reports no creation date (#6)', async () => {
+    givenApi({
+      fetchGuardrails: { data: [{ ...GUARDRAIL, created_at: null }], totalCount: 1 },
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    expect(result.queryByText('Created —')).toBeNull();
+    expect(result.queryAllByText(/Created /)).toHaveLength(0);
+  });
+
+  it('states the editor subtitle without claiming governed subjects exist (#3)', async () => {
+    const result = await openEditor();
+    expect(
+      result.getByText(
+        'Saved changes apply on OpenRouter to any keys or members this guardrail governs'
+      )
+    ).toBeTruthy();
+    expect(
+      result.queryByText('Changes apply to every key and member this guardrail governs')
+    ).toBeNull();
+  });
+
+  it('shows the workspace id fragment only while the workspace name is unresolved (#2)', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, workspace_id: 'w1abcd1234567890' }],
+        totalCount: 1,
+      },
+      fetchWorkspaces: [
+        { id: 'w1abcd1234567890', name: 'Team workspace', default_guardrail_id: null },
+      ],
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    await waitFor(() => expect(result.getByText('Team workspace')).toBeTruthy());
+    expect(result.queryByText('w1abcd12')).toBeNull();
+  });
+
+  it('shows the workspace id fragment beside "Unknown workspace" (#2)', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, workspace_id: 'w1abcd1234567890' }],
+        totalCount: 1,
+      },
+      fetchWorkspaces: [],
+    });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    await waitFor(() => expect(result.getByText('Unknown workspace')).toBeTruthy());
+    expect(result.getByText('w1abcd12')).toBeTruthy();
+  });
+
+  it('caps the candidate window and says to refine the search beyond it (#9)', async () => {
+    givenApi({
+      fetchApiKeys: Array.from({ length: 130 }, (_, i) => ({
+        hash: `hash${i}`,
+        name: `Key ${i}`,
+        label: null,
+      })),
+    });
+    const result = await showAssignments();
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Key 0')).toBeTruthy(), { timeout: 5_000 });
+
+    for (const more of [110, 90, 70, 50]) {
+      await fireEvent.press(result.getByText(new RegExp(`Show more keys \\(${more} more\\)`)));
+    }
+    await waitFor(() => expect(result.getByText('30 more — refine search.')).toBeTruthy());
+    expect(result.queryByText(/Show more keys/)).toBeNull();
+    expect(result.getByText('Key 99')).toBeTruthy();
+    expect(result.queryByText('Key 100')).toBeNull();
+  });
+
+  it('resets the candidate window on collapse so re-expand does not remount it whole (#9)', async () => {
+    givenApi({
+      fetchApiKeys: Array.from({ length: 50 }, (_, i) => ({
+        hash: `hash${i}`,
+        name: `Key ${i}`,
+        label: null,
+      })),
+    });
+    const result = await showAssignments();
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Key 0')).toBeTruthy(), { timeout: 5_000 });
+    await fireEvent.press(result.getByText(/Show more keys \(30 more\)/));
+    await waitFor(() => expect(result.getByText('Key 39')).toBeTruthy());
+    expect(result.queryByText('Key 40')).toBeNull();
+
+    await fireEvent.press(result.getByText('Hide details'));
+    await fireEvent.press(result.getByText('Show details'));
+    // Picker (and search/selection) retained, window back to the first page.
+    await waitFor(() => expect(result.getByText('Key 19')).toBeTruthy(), { timeout: 5_000 });
+    expect(result.queryByText('Key 39')).toBeNull();
   });
 });

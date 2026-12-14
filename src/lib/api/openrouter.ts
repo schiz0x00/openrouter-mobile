@@ -785,6 +785,19 @@ export async function fetchOrganizationMembers(
  *    an overflow. Any anomaly falls back to the sequential walk, which
  *    rejects a repeated page as no-progress instead of inflating the roster.
  *
+ *  - **Seeded fallback.** An anomaly or a failed speculative batch never
+ *    discards work already fetched: batches settle with `allSettled`, each
+ *    page is validated as it is accepted, and the sequential fallback is
+ *    seeded with every *leading complete* page (the consecutive validated
+ *    pages before the first anomaly/failure), so it re-fetches only from
+ *    the first gap. Seeded pages run through the sequential walk's own
+ *    dedupe/total/short-page checks, so seeding cannot smuggle a duplicate
+ *    or truncated page past them. A batch failure therefore surfaces only
+ *    if the serial continuation of the gap page fails too (a first-page
+ *    failure, or a cancellation, throws at once). No partial roster is
+ *    ever returned: the continuation either completes the walk honestly
+ *    or the whole walk throws.
+ *
  * `identityOf` receives the row's index *within its page*. Content-based
  * identities (assignments, id-less members, hash-less keys) therefore see
  * the same value for the same row when a server ignoring `offset` repeats
@@ -825,22 +838,40 @@ async function collectAllPages<T>(opts: {
     return added;
   };
 
-  const sequentialFrom = async (first?: Page): Promise<Page> => {
+  // A cancelled walk must not "continue": the continuation would only
+  // re-issue requests against an aborted signal (or, worse, a screen the
+  // user has left). Cancellation is the one batch failure that throws
+  // immediately instead of resuming serially from the gap.
+  const isCancelled = (err: unknown): boolean =>
+    err instanceof ApiError && err.kind === 'cancelled';
+
+  /**
+   * The sequential walk, optionally seeded with already-fetched leading
+   * pages. Seeded pages are consumed through exactly the same checks as
+   * fetched ones (dedupe/no-progress, exact total, short-page termination)
+   * in seeded order — only the network fetch is skipped — and paging then
+   * continues by rows received from the first unseeded offset, so an
+   * anomaly/failure fallback never re-walks pages that were already read
+   * complete and in order.
+   */
+  const sequentialFrom = async (seedPages: readonly Page[] = []): Promise<Page> => {
     const data: T[] = [];
     const seen = new Set<string>();
     let totalCount: number | null = null;
     let offset = 0;
     let observedPageSize: number | null = null;
     let complete = false;
-    let pendingFirst: Page | undefined = first
-      ? { data: first.data, totalCount: sanitizeTotalCount(first.totalCount) }
-      : undefined;
+    const seeds = seedPages.map((page) => ({
+      data: page.data,
+      totalCount: sanitizeTotalCount(page.totalCount),
+    }));
+    let seedIndex = 0;
     // `page === maxPages` is the terminator-only iteration: exactly
     // `maxPages` data pages may still prove complete with one empty fetch,
     // while a further data page there is a genuine overflow.
     for (let page = 0; page <= maxPages && !complete; page++) {
-      const res = pendingFirst ?? (await fetchAnchoredPage(offset));
-      pendingFirst = undefined;
+      const seed = seedIndex < seeds.length ? seeds[seedIndex++] : undefined;
+      const res = seed ?? (await fetchAnchoredPage(offset));
       if (res.totalCount !== null) totalCount = res.totalCount;
       if (res.data.length === 0) {
         // An empty page before the server total is met is a truncated
@@ -885,35 +916,61 @@ async function collectAllPages<T>(opts: {
   // now tracks the observed size and so survives a capped page size.
   if (first.totalCount === null) {
     if (!opts.speculateWithoutTotal || first.data.length === 0) {
-      return sequentialFrom(first);
+      return sequentialFrom([first]);
     }
     const data: T[] = [];
     const seen = new Set<string>();
+    // Every accepted page is retained so an anomaly/failure fallback can
+    // seed the sequential walk with the leading complete pages instead of
+    // re-reading the whole roster one page at a time.
+    const pages: Page[] = [first];
     dedupeInto(first, data, seen);
     const observed = first.data.length;
     let dataPages = 1;
     let nextOffset = observed;
     for (;;) {
       if (dataPages >= maxPages) {
-        const terminator = await fetchAnchoredPage(nextOffset);
+        let terminator: Page;
+        try {
+          terminator = await fetchAnchoredPage(nextOffset);
+        } catch (err) {
+          // Resume serially from the gap (the terminator offset); the
+          // seeded walk throws that same failure only if its own fetch of
+          // the page fails too. A cancellation never resumes.
+          if (isCancelled(err)) throw err;
+          return sequentialFrom(pages);
+        }
         if (terminator.data.length === 0) return { data, totalCount: null };
         const probe: T[] = [];
         const probeSeen = new Set(seen);
-        if (dedupeInto(terminator, probe, probeSeen) === 0) return sequentialFrom();
+        if (dedupeInto(terminator, probe, probeSeen) === 0) return sequentialFrom(pages);
         throw overflow();
       }
       const batchCount = Math.min(4, maxPages - dataPages);
       const batchOffsets = Array.from({ length: batchCount }, (_, i) => nextOffset + i * observed);
-      const results = await Promise.all(batchOffsets.map((offset) => fetchAnchoredPage(offset)));
+      const results = await Promise.allSettled(
+        batchOffsets.map((offset) => fetchAnchoredPage(offset))
+      );
       let terminated = false;
-      for (const res of results) {
-        if (res.totalCount !== null) return sequentialFrom();
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          // Keep only the leading complete pages (`pages` holds exactly
+          // those accepted before this gap — fulfilled pages after it were
+          // speculatively anchored past the failure and are discarded) and
+          // continue serially from the gap. The walk throws only if that
+          // continuation fails; a cancellation throws at once.
+          if (isCancelled(result.reason)) throw result.reason;
+          return sequentialFrom(pages);
+        }
+        const res = result.value;
+        if (res.totalCount !== null) return sequentialFrom(pages);
         if (res.data.length === 0) {
           terminated = true;
           break;
         }
-        if (res.data.length > observed) return sequentialFrom();
-        if (dedupeInto(res, data, seen) === 0) return sequentialFrom();
+        if (res.data.length > observed) return sequentialFrom(pages);
+        if (dedupeInto(res, data, seen) === 0) return sequentialFrom(pages);
+        pages.push(res);
         dataPages += 1;
         nextOffset += res.data.length;
         if (res.data.length < observed) {
@@ -929,36 +986,54 @@ async function collectAllPages<T>(opts: {
   // (a full first page); a short first page goes sequential, where the
   // total (not the page shape) decides completion.
   if (first.data.length < pageSize) {
-    return sequentialFrom(first);
+    return sequentialFrom([first]);
   }
   // Non-null: the no-total branch above returns on every path.
   const total = first.totalCount!;
   const pageCount = Math.ceil(total / pageSize);
   if (pageCount > maxPages) throw overflow();
-  if (pageCount <= 1) return sequentialFrom(first);
+  if (pageCount <= 1) return sequentialFrom([first]);
   const pages: Page[] = [first];
   const offsets: number[] = [];
   for (let i = 1; i < pageCount; i++) offsets.push(i * pageSize);
   for (let start = 0; start < offsets.length; start += 4) {
     const batch = offsets.slice(start, start + 4);
-    const results = await Promise.all(batch.map((offset) => fetchAnchoredPage(offset)));
-    for (const res of results) pages.push(res);
+    const results = await Promise.allSettled(batch.map((offset) => fetchAnchoredPage(offset)));
+    for (let bi = 0; bi < results.length; bi++) {
+      const result = results[bi]!;
+      const pageIndex = start + bi + 1;
+      if (result.status === 'rejected') {
+        // Keep the leading complete pages and continue serially from the
+        // first gap; fulfilled pages after the failure in this batch were
+        // anchored past the gap and are discarded, not trusted. The walk
+        // throws only if the continuation itself fails — a cancellation
+        // throws at once instead of resuming against an aborted signal.
+        if (isCancelled(result.reason)) throw result.reason;
+        return sequentialFrom(pages);
+      }
+      const res = result.value;
+      // Validate each page as it is accepted — the expected lengths sum
+      // exactly to `total`, so this subsumes the old whole-walk raw-rows
+      // count. The first page that drifts (total or shape) is the gap:
+      // it and everything speculatively fetched past it are re-read by the
+      // seeded sequential walk, at offsets stepped by rows received.
+      const expected = pageIndex < pageCount - 1 ? pageSize : total - (pageCount - 1) * pageSize;
+      if (res.totalCount !== total || res.data.length !== expected) {
+        return sequentialFrom(pages);
+      }
+      pages.push(res);
+    }
   }
-  let anomaly = false;
-  let rawRows = 0;
-  for (let i = 0; i < pages.length; i++) {
-    const pg = pages[i]!;
-    rawRows += pg.data.length;
-    if (pg.totalCount !== total) anomaly = true;
-    if (i < pages.length - 1 && pg.data.length !== pageSize) anomaly = true;
-  }
-  if (anomaly || rawRows !== total) return sequentialFrom();
   const data: T[] = [];
   const seen = new Set<string>();
   for (const pg of pages) dedupeInto(pg, data, seen);
   // Exactly the total, never "at least": more deduped rows than the total
-  // (duplicates under a stale total) is as much an anomaly as fewer.
-  if (data.length !== total) return sequentialFrom();
+  // (duplicates under a stale total) is as much an anomaly as fewer. Every
+  // page individually validated above, so the only remaining suspect is
+  // cross-page duplication — the seeded walk re-runs its dedupe checks
+  // over these same pages (rejecting a repeated page as no-progress) and
+  // probes one page past them rather than re-walking the roster.
+  if (data.length !== total) return sequentialFrom(pages);
   return { data, totalCount: total };
 }
 

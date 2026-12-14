@@ -5,11 +5,11 @@
  *     style — the prop must not be OR-ed over by the token.
  */
 
-import { render, screen } from '@testing-library/react-native';
+import { render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
-import { Platform, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Platform, StyleSheet } from 'react-native';
 
-import { ThemeProvider } from '@/theme/ThemeProvider';
+import { resetAccessibilityPreferencesForTests, ThemeProvider } from '@/theme/ThemeProvider';
 import { darkTheme, lightTheme } from '@/theme/tokens';
 
 import { Text } from '../Text';
@@ -114,5 +114,60 @@ describe('Text base-style cache', () => {
     const first = styleOf('first')[0];
     expect(styleOf('second')[0]).toBe(first);
     expect(styleOf('third')[0]).not.toBe(first);
+  });
+});
+
+/**
+ * iOS Bold Text: RN applies no bold trait to custom-sized text, so `Text`
+ * bumps token weights while the OS setting is on (400→600, 500→700,
+ * 600→700) and leaves them untouched while it is off. The bump lives in
+ * `Text`, not the tokens, so token metrics stay OS-independent for raw
+ * `RNText` borrowers. The mock is installed before
+ * `resetAccessibilityPreferencesForTests()` (the AccessibilityPreferences
+ * suite's pattern): the seam arms its fresh read eagerly, capturing the
+ * mock, and `afterEach` below restores mocks and re-arms the preset reads
+ * so the module-level bold cache cannot leak `true` into later tests.
+ */
+describe('Text iOS Bold Text weights', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+    resetAccessibilityPreferencesForTests();
+  });
+
+  function mockBoldText(enabled: boolean): void {
+    jest.spyOn(AccessibilityInfo, 'isBoldTextEnabled').mockResolvedValue(enabled);
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    resetAccessibilityPreferencesForTests();
+  }
+
+  function baseWeightOf(text: string): unknown {
+    const style = screen.getByText(text).props.style as unknown[];
+    return (style[0] as { fontWeight?: unknown }).fontWeight;
+  }
+
+  async function renderWeights() {
+    await renderInTheme(
+      <>
+        <Text variant="body">bold body</Text>
+        <Text variant="caption">bold caption</Text>
+        <Text variant="bodyStrong">bold strong</Text>
+      </>
+    );
+  }
+
+  it('bumps base fontWeights 400→600, 500→700 and 600→700 when Bold Text is on', async () => {
+    mockBoldText(true);
+    await renderWeights();
+    await waitFor(() => expect(baseWeightOf('bold body')).toBe('600'));
+    expect(baseWeightOf('bold caption')).toBe('700');
+    expect(baseWeightOf('bold strong')).toBe('700');
+  });
+
+  it('leaves token fontWeights untouched when Bold Text is off', async () => {
+    mockBoldText(false);
+    await renderWeights();
+    await waitFor(() => expect(baseWeightOf('bold body')).toBe('400'));
+    expect(baseWeightOf('bold caption')).toBe('500');
+    expect(baseWeightOf('bold strong')).toBe('600');
   });
 });

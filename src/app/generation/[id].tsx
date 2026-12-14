@@ -75,11 +75,16 @@ import { Icon } from '../../components/ui/Icon';
 import { useGeneration, useGenerationContent } from '../../hooks/queries';
 import { useIsAppActive, useIsOnline, useTabFocused } from '../../hooks/useTabWarm';
 import { LOGS_URL } from '../../lib/api/capabilities';
-import { rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
+import { rememberCopiedText } from '../../lib/storage/clipboardSecret';
 import { ApiError, toApiError } from '../../lib/api/errors';
 import { validGenerationId, type Generation, type GenerationContent } from '../../lib/api/schemas';
 import { openExternalOrSay } from '../../lib/external';
-import { formatLastUpdated, formatRelative, formatTimestamp } from '../../lib/format/dates';
+import {
+  formatLastUpdated,
+  formatRelative,
+  formatTimestamp,
+  hasImpossibleCalendarPrefix,
+} from '../../lib/format/dates';
 import {
   formatDuration,
   formatInteger,
@@ -111,6 +116,16 @@ const NOT_RECORDED = 'Not recorded';
 /** Spoken/shown when a read is paused offline and will resume on reconnect. */
 const WAITING_FOR_CONNECTION =
   'Waiting for connection — will retry automatically when you are back online.';
+
+/**
+ * The one capture-failure sentence, shared by the header warning and the
+ * engage-failure announcement so the two can never drift apart again. Web
+ * names the browser limitation; native names the device.
+ */
+const CAPTURE_UNAVAILABLE =
+  Platform.OS === 'web'
+    ? 'Browser screenshots and screen-sharing cannot be blocked — stored content below can be captured.'
+    : 'Screen capture could not be blocked on this device — stored content below can be captured.';
 
 /** Real public OpenRouter pages, opened when the API cannot answer something. */
 const DOCS_URL = 'https://openrouter.ai/docs/api-reference/generation/get-generation';
@@ -156,6 +171,46 @@ function text(value: string | null | undefined, fallback = NOT_REPORTED): string
   return cleaned.length === 0 ? fallback : cleaned;
 }
 
+/**
+ * Verbatim-but-safe display text (#9): BiDi/C0/C1 controls are stripped but
+ * line breaks and tabs survive, and there is NO length cap — callers that
+ * need a bound apply `truncate` themselves and say so. Used for the main
+ * error message and the stacked routing ids, whose whole purpose is to be
+ * read/copied in full; routing them through `text()` silently capped them
+ * at 256 chars while selectable copy presented the slice as complete.
+ */
+function displayText(value: string | null | undefined, fallback = NOT_REPORTED): string {
+  if (value === null || value === undefined) return fallback;
+  const cleaned = value
+    .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
+    .trim();
+  return cleaned.length === 0 ? fallback : cleaned;
+}
+
+/**
+ * The one nothing-stored predicate (#18): settled, no query error, no input,
+ * no completion/reasoning (an all-null output object is nothing stored,
+ * exactly like a null output), and no recorded error. Shared by the header
+ * verdict, the body reveal edge and the content section so the same empty
+ * payload gets the same treatment spelled three ways no longer possible.
+ */
+function isNothingStored(
+  data: GenerationContent | undefined,
+  isPending: boolean,
+  isError: boolean
+): boolean {
+  return (
+    !isPending &&
+    !isError &&
+    data !== undefined &&
+    data.input === null &&
+    !data.output?.completion &&
+    !data.output?.reasoning &&
+    (data.error === null || data.error === undefined)
+  );
+}
+
 function num(
   value: number | null | undefined,
   format: (n: number) => string,
@@ -168,6 +223,21 @@ function num(
 /** Money, with a named fallback so a nulled cost never reads as `$0.00`. */
 function money(value: number | null | undefined, fallback = NOT_REPORTED): string {
   return num(value, (n) => formatMoney(n), fallback);
+}
+
+/**
+ * Clamp an arithmetic result to the finite double range. Extreme server
+ * values overflow naive arithmetic to Infinity (1e308 − −1e308, a token sum
+ * past the finite range, a speed over a subnormal generation time), which
+ * the exponential formatters render as '—' — a fabricated absence.
+ * Saturated, the same figures render at their true magnitude instead.
+ */
+function saturate(value: number): number {
+  return value > Number.MAX_VALUE
+    ? Number.MAX_VALUE
+    : value < -Number.MAX_VALUE
+      ? -Number.MAX_VALUE
+      : value;
 }
 
 /** Never truncate silently: say so, and say how much was dropped. */
@@ -526,15 +596,54 @@ function boundedJson(value: unknown): { text: string; total: number; totalIsLowe
   let total = 0;
   // Depth-capped subtrees are replaced by a constant, so past the cap the
   // accumulated total is a floor, not the exact length (#22). Circular
-  // references are known constants and do not taint it.
+  // references are known constants and do not taint it. The same flag takes
+  // over once walking stops at the output cap (#5): past it the total is a
+  // floor, and the remaining structure is never visited at all.
   let totalIsLowerBound = false;
   const append = (s: string) => {
     total += s.length;
     if (out.length >= BOUNDED_JSON_MAX_OUTPUT) return;
     out += s.slice(0, BOUNDED_JSON_MAX_OUTPUT - out.length);
   };
+  /**
+   * Exact JSON-escaped length of `s` (quotes included) without materialising
+   * the escaped copy: a multi-MB base64 string is scanned by one native
+   * regex pass that only visits characters needing an escape. Extras over
+   * the raw length: quote/backslash +1, short escapes (\b \t \n \f \r)
+   * +1, other C0 controls +5 (`\uXXXX`), lone surrogates +5 (well-formed
+   * `JSON.stringify` escapes them), valid surrogate pairs +0.
+   */
+  const escapedJsonLength = (s: string): number => {
+    let extra = 0;
+    const re = /["\\]|[\u0000-\u001F]|[\uD800-\uDFFF]/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(s)) !== null) {
+      const code = m[0].charCodeAt(0);
+      if (code === 0x22 || code === 0x5c) {
+        extra += 1;
+      } else if (code < 0x20) {
+        extra +=
+          code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d ? 1 : 5;
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        const next = s.charCodeAt(m.index + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          re.lastIndex += 1;
+        } else {
+          extra += 5;
+        }
+      } else {
+        extra += 5;
+      }
+    }
+    return s.length + 2 + extra;
+  };
+  const overCap = (): boolean => total >= BOUNDED_JSON_MAX_OUTPUT;
   const ancestors = new Set<unknown>();
   const walk = (v: unknown, depth: number, indent: string): void => {
+    if (overCap()) {
+      totalIsLowerBound = true;
+      return;
+    }
     if (v === null) return append('null');
     if (typeof v === 'string') {
       if (v.length > BOUNDED_JSON_STRING_KEEP) {
@@ -542,18 +651,14 @@ function boundedJson(value: unknown): { text: string; total: number; totalIsLowe
           `${v.slice(0, BOUNDED_JSON_STRING_KEEP)}…[${v.length} chars]`
         );
         append(placeholder);
-        // Native-speed exact count (#14): `JSON.stringify` is well-formed
-        // (lone surrogates escape to \udXXX, pairs stay 2 units, controls
-        // match the escape-aware walk this replaced) — a char-by-char loop
-        // over a multi-MB base64 string blocked the JS thread for the sake
-        // of a number the native serializer computes in one pass.
-        total += JSON.stringify(v).length - placeholder.length;
+        total += escapedJsonLength(v) - placeholder.length;
         return;
       }
       append(JSON.stringify(v));
       return;
     }
     if (typeof v === 'number' || typeof v === 'boolean') return append(String(v));
+    if (v === undefined) return append('null');
     if (typeof v !== 'object') return append(JSON.stringify(String(v)) ?? 'null');
     if (depth >= BOUNDED_JSON_MAX_DEPTH || ancestors.has(v)) {
       if (!ancestors.has(v)) totalIsLowerBound = true;
@@ -565,24 +670,49 @@ function boundedJson(value: unknown): { text: string; total: number; totalIsLowe
       if (Array.isArray(v)) {
         if (v.length === 0) return append('[]');
         append('[\n');
-        v.forEach((item, i) => {
+        for (let i = 0; i < v.length; i += 1) {
+          if (overCap()) {
+            totalIsLowerBound = true;
+            break;
+          }
           append(childIndent);
-          walk(item, depth + 1, childIndent);
+          walk(v[i], depth + 1, childIndent);
           append(i < v.length - 1 ? ',\n' : '\n');
-        });
-        append(indent + ']');
+        }
+        if (overCap()) totalIsLowerBound = true;
+        else append(indent + ']');
         return;
       }
-      const entries = Object.entries(v as Record<string, unknown>);
+      // Mirror `JSON.stringify`: `undefined`/function/symbol values are
+      // dropped from objects rather than rendered as a fabricated body.
+      const entries = Object.entries(v as Record<string, unknown>).filter(
+        ([, val]) => val !== undefined && typeof val !== 'function' && typeof val !== 'symbol'
+      );
       if (entries.length === 0) return append('{}');
       append('{\n');
-      entries.forEach(([key, val], i) => {
+      for (let i = 0; i < entries.length; i += 1) {
+        if (overCap()) {
+          totalIsLowerBound = true;
+          break;
+        }
+        const entry = entries[i];
+        if (!entry) break;
+        const [key, val] = entry;
         append(childIndent);
-        append(`${JSON.stringify(key)}: `);
+        if (key.length > BOUNDED_JSON_STRING_KEEP) {
+          const keyPlaceholder = JSON.stringify(
+            `${key.slice(0, BOUNDED_JSON_STRING_KEEP)}…[${key.length} chars]`
+          );
+          append(`${keyPlaceholder}: `);
+          total += escapedJsonLength(key) - keyPlaceholder.length;
+        } else {
+          append(`${JSON.stringify(key)}: `);
+        }
         walk(val, depth + 1, childIndent);
         append(i < entries.length - 1 ? ',\n' : '\n');
-      });
-      append(indent + '}');
+      }
+      if (overCap()) totalIsLowerBound = true;
+      else append(indent + '}');
     } finally {
       ancestors.delete(v);
     }
@@ -607,7 +737,13 @@ const MessageItem = memo(
     const cleanedRole =
       record && typeof record.role === 'string' ? sanitizeSingleLine(record.role) : '';
     const role = cleanedRole !== '' ? cleanedRole : null;
-    const content = record ? record.content : message;
+    // A content-less record (tool_calls / function_call shapes, legacy
+    // no-content messages) renders the WHOLE message as JSON — mirroring
+    // `resolveInput`'s unrecognised-shape fallback — instead of fabricating
+    // a '"undefined"' / '"null"' body and dropping the real payload.
+    const rawContent = record ? record.content : message;
+    const content =
+      record && (rawContent === null || rawContent === undefined) ? message : rawContent;
     const bounded = useMemo(
       () =>
         typeof content === 'string'
@@ -635,10 +771,16 @@ const MessageItem = memo(
         ]}
       >
         <View style={styles.messageHead}>
-          <Text variant="overline" tone="tertiary">
+          <Text variant="overline" tone="tertiary" numberOfLines={2} style={styles.messageHeadRole}>
             {role ? `Message ${index + 1} · ${role}` : `Message ${index + 1}`}
           </Text>
-          <Text variant="caption" tone="tertiary" tabular>
+          <Text
+            variant="caption"
+            tone="tertiary"
+            tabular
+            numberOfLines={1}
+            style={styles.messageHeadCount}
+          >
             {`${lowerBound ? 'at least ' : ''}${formatInteger(total)} ${
               total === 1 ? 'char' : 'chars'
             }`}
@@ -703,13 +845,18 @@ function MessageList({ items }: { items: readonly unknown[] }) {
     setPrevItems(items);
     setPages(1);
   }
-  const visibleCount = Math.min(items.length, MESSAGE_LIMIT * pages);
+  // First page is a short 8 (the attempt/error first-page size) so the
+  // reveal commit mounts a handful of cards, not forty; later pages add a
+  // full MESSAGE_LIMIT at a time on an explicit press.
+  const visibleCount = Math.min(items.length, 8 + MESSAGE_LIMIT * (pages - 1));
   const shown = items.slice(0, visibleCount);
   const hidden = items.length - shown.length;
 
-  // Final-page focus successor (#16): the press that reveals the last page
-  // unmounts the button itself, so move keyboard/switch focus to the first
-  // newly revealed message and leave a standing "all shown" status behind.
+  // Focus successor (#16, extended): EVERY press arms focus to the first
+  // newly revealed message. Intermediate presses keep the button mounted
+  // but push it a full page down the order — offscreen, with keyboard/SR
+  // focus still on it — while the final press unmounts it outright; in
+  // both cases focus must land on the first new card and scroll there.
   // One stable callback per index: an inline ref closure is a new
   // identity every render, so React would detach and reattach every
   // mounted message's ref (Map delete+set churn) on every parent
@@ -745,7 +892,7 @@ function MessageList({ items }: { items: readonly unknown[] }) {
 
   const showMore = useCallback(() => {
     const next = Math.min(items.length, visibleCount + MESSAGE_LIMIT);
-    if (next >= items.length) focusIndexRef.current = visibleCount;
+    focusIndexRef.current = visibleCount;
     setPages((page) => page + 1);
     announce(`Showing ${formatInteger(next)} of ${formatInteger(items.length)} messages`);
   }, [items.length, visibleCount]);
@@ -957,19 +1104,37 @@ function GenerationErrorCard({
   useEffect(() => {
     if (announceCopy) announce(announceCopy);
   }, [announceCopy]);
+  // Generic branch (#14): `ErrorState` seeds its announcement with the mount
+  // message, so an error that mounts already-settled — replacing the
+  // skeleton — is never announced natively. Announce it once on mount here
+  // (native only; on web the role=alert block announces on insertion, so
+  // `announce()` there would double-speak). The ref guards the announce-once
+  // contract: a later message change is announced by `ErrorState` itself.
+  const mountAnnouncedRef = React.useRef(false);
+  useEffect(() => {
+    if (mountAnnouncedRef.current) return;
+    mountAnnouncedRef.current = true;
+    // Offline excluded: the paused-waiting announcement already speaks that
+    // state once, and this would stack a second "You are offline." over it.
+    if (!announceCopy && error.kind !== 'offline' && Platform.OS !== 'web') announce(error.message);
+  }, [announceCopy, error.message, error.kind]);
+
+  // Stacked so the logs label plus Retry cannot overflow side by side at
+  // large type: Retry (the live recovery — a fresh id can 404 transiently
+  // under eventual consistency) above the logs exit.
+  const retryLogsAction = (
+    <View style={{ gap: 8 }}>
+      <Button label="Retry" variant="primary" onPress={onRetry} loading={busy} disabled={paused} />
+      <Button label="Open your logs on openrouter.ai" variant="secondary" onPress={openLogsPage} />
+    </View>
+  );
 
   if (error.kind === 'not_found') {
     return (
       <EmptyState
         title="That request was not found"
         body="OpenRouter returned nothing for this id with this key. Check the id was copied exactly; a request made under a different key or account may not be visible here."
-        action={
-          <Button
-            label="Open your logs on openrouter.ai"
-            variant="secondary"
-            onPress={openLogsPage}
-          />
-        }
+        action={retryLogsAction}
       />
     );
   }
@@ -1003,13 +1168,7 @@ function GenerationErrorCard({
       <EmptyState
         title="This key cannot see this request"
         body="OpenRouter returned nothing for this id with this key. Check the id was copied exactly; a request made under a different key or account may not be visible here."
-        action={
-          <Button
-            label="Open your logs on openrouter.ai"
-            variant="secondary"
-            onPress={openLogsPage}
-          />
-        }
+        action={retryLogsAction}
       />
     );
   }
@@ -1051,9 +1210,12 @@ export default function GenerationDetailScreen() {
     if (!rawGeneration) return null;
     const serverId = validGenerationId(rawGeneration.id) ?? validId;
     if (!serverId) return null;
+    // Unchanged id: return the query's own object so its identity survives
+    // re-renders — a fresh spread every time busted the header memo on
+    // every background refetch for no data difference.
     return serverId !== rawGeneration.id
       ? { ...rawGeneration, id: serverId }
-      : { ...rawGeneration, id: serverId };
+      : (rawGeneration as Generation & { id: string });
   }, [rawGeneration, validId]);
 
   // Stored content is lifted to the screen (keyed by the route id, enabled
@@ -1179,6 +1341,14 @@ export default function GenerationDetailScreen() {
     );
   }
 
+  // The record-level paused wait: no generation on screen and no offline
+  // verdict card already saying it (#1) — one screen, one verdict. Drives
+  // both the pre-mounted live region's fill and the visible caption below.
+  const showRecordWaiting =
+    query.fetchStatus === 'paused' &&
+    generation === null &&
+    !isOfflinePending(query.isPending, query.fetchStatus, online);
+
   return (
     <Screen
       testID="generation-detail"
@@ -1214,17 +1384,20 @@ export default function GenerationDetailScreen() {
         />
       ) : null}
 
-      {/* The waiting caption stands only when no offline verdict card is
-          already saying it (#1) — one screen, one verdict. */}
-      {query.fetchStatus === 'paused' &&
-      generation === null &&
-      !isOfflinePending(query.isPending, query.fetchStatus, online) ? (
-        <Text
-          variant="caption"
-          tone="secondary"
-          accessibilityLiveRegion="polite"
-          style={{ marginTop: theme.spacing.md }}
-        >
+      {/* Pre-mounted empty polite live region (the TextField/activity
+          pattern): a region that mounts already containing text stays
+          silent, so it stands empty from mount and is filled on the
+          transition into the paused wait. The visible caption carries no
+          live region of its own. */}
+      <Text
+        accessibilityLiveRegion="polite"
+        testID="generation-record-waiting-live-region"
+        style={styles.srOnly}
+      >
+        {showRecordWaiting ? WAITING_FOR_CONNECTION : ''}
+      </Text>
+      {showRecordWaiting ? (
+        <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.md }}>
           {WAITING_FOR_CONNECTION}
         </Text>
       ) : null}
@@ -1241,6 +1414,10 @@ export default function GenerationDetailScreen() {
           onRefetchContent={onRefetchContent}
           freshnessTimestamp={query.dataUpdatedAt || null}
           freshnessError={freshnessError}
+          recordIsError={query.isError}
+          recordFetchStatus={query.fetchStatus}
+          recordIsFetching={query.isFetching}
+          onRefetchRecord={refetchBoth}
         />
       ) : null}
     </Screen>
@@ -1293,18 +1470,30 @@ function headerVerdict(
     };
   }
 
-  const nothingStored =
-    !isPending &&
-    !isError &&
-    data !== undefined &&
-    data.input === null &&
-    data.output === null &&
-    (data.error === null || data.error === undefined);
-  if (nothingStored) {
+  if (isNothingStored(data, isPending, isError)) {
     return { text: 'No content stored for this request', tone: 'secondary', icon: 'info' };
   }
 
   return null;
+}
+
+/**
+ * Verdict interning (#7): `headerVerdict` builds a fresh object per call,
+ * and the memo feeding the header re-runs on online/fetch-status flips —
+ * so an identical verdict (same text/tone/icon) arrived as a new identity
+ * and busted the header memo, re-rendering the whole card for a flap that
+ * changed nothing on screen. Intern by value: equal verdicts are the same
+ * object. The cache is keyed by the full visible/spoken content and holds
+ * at most a handful of distinct verdicts a screen can produce.
+ */
+const verdictCache = new Map<string, HeaderVerdict>();
+function internVerdict(verdict: HeaderVerdict | null): HeaderVerdict | null {
+  if (verdict === null) return null;
+  const key = `${verdict.tone}|${verdict.icon}|${verdict.text}`;
+  const cached = verdictCache.get(key);
+  if (cached) return cached;
+  verdictCache.set(key, verdict);
+  return verdict;
 }
 
 /** Bounded wait for the deferred reveal if `transitionEnd` never fires. */
@@ -1387,9 +1576,12 @@ function useHeavyContentReady(): boolean {
 /**
  * Announce the transition into the offline-paused waiting state, once.
  * Seeded so a read that mounts already paused counts as the transition (the
- * waiting line is new information then, too). Web is skipped: the polite
- * live-region line carries it there, and announcing as well would speak it
- * twice — the same split `ErrorState` uses for its message changes.
+ * waiting line is new information then, too). Runs on every platform:
+ * `announce()` speaks natively and writes the singleton aria-live region on
+ * web, while the pre-mounted srOnly polite regions beside the visible
+ * captions fill on the same transition — the mount-with-content captions
+ * this replaced stayed silent, so web previously delegated to a region
+ * that never spoke.
  */
 /**
  * Module-level dedupe for the paused-waiting announcement: this hook is
@@ -1412,7 +1604,6 @@ function useAnnouncePausedWaiting(
   useEffect(() => {
     const prev = prevRef.current;
     prevRef.current = fetchStatus;
-    if (Platform.OS === 'web') return;
     if (active && prev !== 'paused' && fetchStatus === 'paused') {
       const now = Date.now();
       if (
@@ -1452,6 +1643,12 @@ const GenerationHeader = memo(function GenerationHeader({
   const { fontScale } = useWindowDimensions();
   const [copied, setCopied] = useState(false);
   const [idCopied, setIdCopied] = useState(false);
+  // Visible copy-failure state (#16), mirroring MoneyDisplay: a refused
+  // clipboard write must change something a sighted user can see, not only
+  // announce — otherwise the unchanged label reads as success and the user
+  // pastes whatever the clipboard already held.
+  const [copyFailed, setCopyFailed] = useState(false);
+  const [idCopyFailed, setIdCopyFailed] = useState(false);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -1461,10 +1658,14 @@ const GenerationHeader = memo(function GenerationHeader({
   }, []);
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const idCopiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyFailedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const idCopyFailedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
       if (copiedTimer.current) clearTimeout(copiedTimer.current);
       if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
+      if (copyFailedTimer.current) clearTimeout(copyFailedTimer.current);
+      if (idCopyFailedTimer.current) clearTimeout(idCopyFailedTimer.current);
     },
     []
   );
@@ -1474,8 +1675,9 @@ const GenerationHeader = memo(function GenerationHeader({
     void Clipboard.setStringAsync(summary)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
-        rememberCopiedSecret(summary);
+        rememberCopiedText(summary, { persistComparator: false });
         if (!mountedRef.current) return;
+        setCopyFailed(false);
         setCopied(true);
         void haptics.success();
         announce(`Debug summary copied — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`);
@@ -1486,7 +1688,11 @@ const GenerationHeader = memo(function GenerationHeader({
         if (!mountedRef.current) return;
         if (copiedTimer.current) clearTimeout(copiedTimer.current);
         setCopied(false);
+        setCopyFailed(true);
+        void haptics.warning();
         announce('Copy failed — the clipboard refused the copy');
+        if (copyFailedTimer.current) clearTimeout(copyFailedTimer.current);
+        copyFailedTimer.current = setTimeout(() => setCopyFailed(false), 2200);
       });
   }, [g]);
 
@@ -1494,8 +1700,9 @@ const GenerationHeader = memo(function GenerationHeader({
     void Clipboard.setStringAsync(g.id)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
-        rememberCopiedSecret(g.id);
+        rememberCopiedText(g.id, { persistComparator: false });
         if (!mountedRef.current) return;
+        setIdCopyFailed(false);
         setIdCopied(true);
         announce(`Generation ID copied — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`);
         if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
@@ -1505,12 +1712,26 @@ const GenerationHeader = memo(function GenerationHeader({
         if (!mountedRef.current) return;
         if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
         setIdCopied(false);
+        setIdCopyFailed(true);
+        void haptics.warning();
         announce('Copy failed — the clipboard refused the copy');
+        if (idCopyFailedTimer.current) clearTimeout(idCopyFailedTimer.current);
+        idCopyFailedTimer.current = setTimeout(() => setIdCopyFailed(false), 2200);
       });
   }, [g]);
 
   const createdMs = g.created_at ? new Date(g.created_at).getTime() : null;
-  const validCreated = createdMs !== null && Number.isFinite(createdMs) ? createdMs : null;
+  // `Date.parse` leniency rolls impossible calendar strings ('2026-02-31…',
+  // trailing junk) to a neighbouring instant with a finite time, while
+  // `formatTimestamp` rightfully refuses them as '—' — gating only on
+  // finiteness paired a bare dash with a fabricated "months ago" age. The
+  // shared impossible-prefix guard owns that call.
+  const validCreated =
+    createdMs !== null &&
+    Number.isFinite(createdMs) &&
+    !(g.created_at && hasImpossibleCalendarPrefix(g.created_at))
+      ? createdMs
+      : null;
 
   return (
     <Surface level="base" padding={theme.spacing.lg}>
@@ -1577,9 +1798,7 @@ const GenerationHeader = memo(function GenerationHeader({
         <FreshnessNote timestamp={freshnessTimestamp} suffix="" error={freshnessError} />
         {captureFailed ? (
           <Text variant="caption" tone="warning" accessibilityLiveRegion="polite">
-            {Platform.OS === 'web'
-              ? 'Browser screenshots and screen-sharing cannot be blocked — stored content below can be captured.'
-              : 'Screen-capture protection could not be blocked on this device — stored content below can be captured.'}
+            {CAPTURE_UNAVAILABLE}
           </Text>
         ) : null}
       </View>
@@ -1607,27 +1826,43 @@ const GenerationHeader = memo(function GenerationHeader({
           {g.id}
         </Text>
         <IconButton
-          label={idCopied ? 'Copy generation ID. Copied' : 'Copy generation ID'}
+          label={
+            idCopyFailed
+              ? 'Copy generation ID. Copy failed'
+              : idCopied
+                ? 'Copy generation ID. Copied'
+                : 'Copy generation ID'
+          }
           testID="copy-generation-id"
           onPress={onCopyId}
           accessibilityHint={`Copies the generation ID — ${CLIPBOARD_AUTO_CLEAR_CLAIM}.`}
         >
           <Icon
-            name={idCopied ? 'check' : 'copy'}
+            name={idCopyFailed ? 'warning' : idCopied ? 'check' : 'copy'}
             size={20}
-            tone={idCopied ? 'success' : 'secondary'}
+            tone={idCopyFailed ? 'warning' : idCopied ? 'success' : 'secondary'}
           />
         </IconButton>
       </View>
 
       <View style={{ marginTop: theme.spacing.md }}>
         <Button
-          label={copied ? 'Copied' : 'Copy debug summary'}
+          label={copyFailed ? 'Copy failed' : copied ? 'Copied' : 'Copy debug summary'}
           accessibilityLabel={
-            copied ? 'Copy debug summary. Debug summary copied' : 'Copy debug summary'
+            copyFailed
+              ? 'Copy debug summary. Copy failed'
+              : copied
+                ? 'Copy debug summary. Debug summary copied'
+                : 'Copy debug summary'
           }
           variant="primary"
-          leading={copied ? <Icon name="check" size={16} tone="onAccent" /> : undefined}
+          leading={
+            copyFailed ? (
+              <Icon name="warning" size={16} tone="onAccent" />
+            ) : copied ? (
+              <Icon name="check" size={16} tone="onAccent" />
+            ) : undefined
+          }
           onPress={onCopy}
           testID="copy-debug-summary"
           accessibilityHint={`Copies ids, costs, token counts, routing and timings of this request as plain text (no stored content, external user id, user agent or referer); ${CLIPBOARD_AUTO_CLEAR_CLAIM}.`}
@@ -1648,6 +1883,10 @@ function GenerationBody({
   onRefetchContent,
   freshnessTimestamp,
   freshnessError,
+  recordIsError,
+  recordFetchStatus,
+  recordIsFetching,
+  onRefetchRecord,
 }: {
   generation: Generation & { id: string };
   contentData: GenerationContent | undefined;
@@ -1659,6 +1898,11 @@ function GenerationBody({
   onRefetchContent: () => void;
   freshnessTimestamp: number | null;
   freshnessError: ApiError | null;
+  /** The generation record's own refresh failed over retained data (#13). */
+  recordIsError: boolean;
+  recordFetchStatus: 'fetching' | 'paused' | 'idle';
+  recordIsFetching: boolean;
+  onRefetchRecord: () => void;
 }) {
   const theme = useTheme();
   const { fontScale } = useWindowDimensions();
@@ -1694,10 +1938,6 @@ function GenerationBody({
     let release: (() => void) | null = null;
     let cancelled = false;
     let timedOut = false;
-    const CAPTURE_UNAVAILABLE =
-      Platform.OS === 'web'
-        ? 'Browser screenshots and screen-sharing cannot be blocked — stored content below can be captured.'
-        : 'Screen-capture protection could not be blocked on this device — stored content below can be captured.';
     // Deadline the engage: the platform flight is serialised behind one
     // shared queue, so a hung native call on a cheap OEM build would
     // otherwise leave `captureBlockedState` null forever — skeletons
@@ -1743,14 +1983,38 @@ function GenerationBody({
   }, [sensitiveVisible]);
   const captureSettled = !sensitiveVisible || captureBlockedState !== null;
 
+  // Staged heavy reveal (#6): the single heavyReady+capture flip used to
+  // mount the error history overflow, up to 40 messages (bounded-JSON walks
+  // included) and the waterfall overflow in one synchronous commit. Advance
+  // one stage per animation frame instead — 1: error retry history,
+  // 2: stored content, 3: waterfall overflow — so each commit carries a
+  // bounded slice of work. Stages only advance while both gates are open,
+  // and a closed gate (new sensitive payload re-arming capture) resets to 0.
+  const revealReady = heavyReady && captureSettled;
+  const [revealStage, setRevealStage] = useState(0);
+  const [prevRevealReady, setPrevRevealReady] = useState(revealReady);
+  if (prevRevealReady !== revealReady) {
+    setPrevRevealReady(revealReady);
+    if (!revealReady) setRevealStage(0);
+  }
+  useEffect(() => {
+    if (!revealReady || revealStage >= 3) return;
+    const raf = requestAnimationFrame(() => {
+      setRevealStage((stage) => Math.min(3, stage + 1));
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [revealReady, revealStage]);
+
   const verdict = useMemo(
     () =>
-      headerVerdict(
-        contentData,
-        contentIsPending,
-        contentIsError,
-        contentError,
-        !online && (contentIsPending || contentFetchStatus === 'paused')
+      internVerdict(
+        headerVerdict(
+          contentData,
+          contentIsPending,
+          contentIsError,
+          contentError,
+          !online && (contentIsPending || contentFetchStatus === 'paused')
+        )
       ),
     [contentData, contentIsPending, contentIsError, contentError, contentFetchStatus, online]
   );
@@ -1770,18 +2034,11 @@ function GenerationBody({
       contentData.output?.completion ||
       contentData.output?.reasoning)
   );
-  const nothingStored =
-    !contentIsPending &&
-    !contentIsError &&
-    contentData !== undefined &&
-    contentData.input === null &&
-    contentData.output === null &&
-    (contentData.error === null || contentData.error === undefined);
+  const nothingStored = isNothingStored(contentData, contentIsPending, contentIsError);
   const contentUnavailable =
     contentError !== null && isContentUnavailable(contentError) && contentData === undefined;
   const contentVisible =
-    heavyReady &&
-    captureSettled &&
+    revealStage >= 3 &&
     (hasStoredPayload || !!contentData?.error || nothingStored || contentUnavailable);
   const prevVisibleRef = useRef<{ id: string; visible: boolean }>({ id: g.id, visible: false });
   const hasErrorPayload = !!contentData?.error;
@@ -1804,12 +2061,33 @@ function GenerationBody({
   // lives in the error section and the routing ids, not only in the stored
   // payload — named here once, above all of them.
   const hasRoutingIds = [g.request_id, g.user_agent, g.http_referer, g.upstream_id].some(
-    (v) => text(v, '') !== ''
+    (v) => displayText(v, '') !== ''
   );
   const showCopyDisclosure = sensitiveVisible || hasRoutingIds;
 
+  // Record-refresh failure over retained data (#13): the header footnote
+  // alone was the only signal — no inline notice, no retry. Mirror Activity:
+  // PartialNotice+Retry owns the failure, and the header FreshnessNote drops
+  // its error prop below so one failure is not announced twice.
+  const showRecordNotice = recordIsError;
+  const showRecordPaused = !recordIsError && recordFetchStatus === 'paused';
+
   return (
     <Section gap={theme.spacing.xl}>
+      {showRecordNotice ? (
+        <PartialNotice
+          failedCount={1}
+          noun="refresh"
+          onRetry={onRefetchRecord}
+          busy={recordIsFetching}
+          paused={recordFetchStatus === 'paused'}
+        />
+      ) : showRecordPaused ? (
+        <Text variant="caption" tone="secondary">
+          Offline — showing the last loaded request.
+        </Text>
+      ) : null}
+
       {/* 1 — header: identity, verdict, cost, and both copy actions. The
           export actions used to sit after eight sections at the very
           bottom; they are the screen's exit actions, so they live here. */}
@@ -1817,16 +2095,15 @@ function GenerationBody({
         g={g}
         verdict={verdict}
         freshnessTimestamp={freshnessTimestamp}
-        freshnessError={freshnessError}
+        freshnessError={showRecordNotice ? null : freshnessError}
         captureFailed={sensitiveVisible && captureBlockedState === false}
       />
 
       {showCopyDisclosure ? (
-        <Text variant="caption" tone="tertiary">
-          Copies you make by long-pressing selectable text on this screen — stored content, any
-          error or raw response, and routing ids below — are not registered: they will not
-          auto-clear, survive wipe and disconnect, and on Android a clipboard preview may flash.
-        </Text>
+        <Note
+          title="Copying text from this screen"
+          body="Copies you make by long-pressing selectable text on this screen — stored content, any error or raw response, and routing ids below — are not registered: they will not auto-clear, survive wipe and disconnect, and on Android a clipboard preview may flash."
+        />
       ) : null}
 
       {/* 2 — the failure itself, when the generation failed. It used to
@@ -1849,7 +2126,7 @@ function GenerationBody({
         <GenerationErrorSection
           content={contentData}
           totalCost={g.total_cost}
-          heavyReady={heavyReady}
+          heavyReady={revealStage >= 1}
         />
       ) : null}
 
@@ -1862,11 +2139,11 @@ function GenerationBody({
         fetchStatus={contentFetchStatus}
         isFetching={contentIsFetching}
         onRefetch={onRefetchContent}
-        heavyReady={heavyReady && captureSettled}
+        heavyReady={revealStage >= 2}
       />
 
       {/* 4 — provider waterfall */}
-      <WaterfallSection g={g} heavyReady={heavyReady} />
+      <WaterfallSection g={g} heavyReady={revealStage >= 3} />
 
       {/* 5 — cost */}
       <CostSection g={g} />
@@ -1904,7 +2181,8 @@ function CostSection({ g }: { g: Generation }) {
   // charge (#6) — treating it as reported invented a whole-charge margin.
   const hasUpstream =
     upstream !== null && upstream !== undefined && (upstream !== 0 || g.is_byok === true);
-  const spread = hasUpstream && cost !== null && cost !== undefined ? cost - upstream : null;
+  const spread =
+    hasUpstream && cost !== null && cost !== undefined ? saturate(cost - upstream) : null;
 
   return (
     <View>
@@ -2038,7 +2316,11 @@ function TokenTile({
   const unit = unavailable ? '' : value === 1 ? ' token' : ' tokens';
   return (
     <View accessible accessibilityLabel={`${label}: ${fullValue}${unit}`} style={style}>
-      <Stat label={label} value={unavailable ? '—' : fullValue} detail="tokens" />
+      <Stat
+        label={label}
+        value={unavailable ? '—' : fullValue}
+        detail={unavailable || value !== 1 ? 'tokens' : 'token'}
+      />
     </View>
   );
 }
@@ -2053,7 +2335,7 @@ function TokenSection({ g }: { g: Generation }) {
   const hasOpenRouterCompletion = g.tokens_completion !== null && g.tokens_completion !== undefined;
   const openRouterTotal =
     hasOpenRouterPrompt && hasOpenRouterCompletion
-      ? (g.tokens_prompt ?? 0) + (g.tokens_completion ?? 0)
+      ? saturate((g.tokens_prompt ?? 0) + (g.tokens_completion ?? 0))
       : null;
 
   const hasNativePrompt = g.native_tokens_prompt !== null && g.native_tokens_prompt !== undefined;
@@ -2061,7 +2343,7 @@ function TokenSection({ g }: { g: Generation }) {
     g.native_tokens_completion !== null && g.native_tokens_completion !== undefined;
   const nativeTotal =
     hasNativePrompt && hasNativeCompletion
-      ? (g.native_tokens_prompt ?? 0) + (g.native_tokens_completion ?? 0)
+      ? saturate((g.native_tokens_prompt ?? 0) + (g.native_tokens_completion ?? 0))
       : null;
 
   const nativeExtras: { label: string; value: number | null | undefined; note: string }[] = [
@@ -2187,7 +2469,7 @@ function PerformanceSection({ g }: { g: Generation }) {
     g.tokens_completion !== null &&
     g.tokens_completion !== undefined &&
     g.tokens_completion > 0
-      ? g.tokens_completion / (g.generation_time / 1000)
+      ? saturate(g.tokens_completion / (g.generation_time / 1000))
       : null;
 
   return (
@@ -2255,27 +2537,31 @@ function PerformanceSection({ g }: { g: Generation }) {
 function RoutingSection({ g }: { g: Generation }) {
   const theme = useTheme();
 
+  // Short enums stay in the label-left/value-right Field rows.
   const simple: { label: string; value: string | null | undefined; note?: string }[] = [
     { label: 'Data region', value: g.data_region, note: 'Where this request was processed.' },
     { label: 'Service tier', value: g.service_tier },
     { label: 'Router', value: g.router },
     { label: 'API type', value: g.api_type },
     { label: 'Origin', value: g.origin },
+    { label: 'App', value: g.app_id === null || g.app_id === undefined ? null : String(g.app_id) },
+    { label: 'Preset', value: g.preset_id },
+  ];
+  const present = simple.filter((entry) => text(entry.value, '') !== '');
+
+  // Identifier-shaped values get the mono stacked treatment: a 36-char
+  // workspace/session id or an email cannot fit beside its label in the
+  // right-aligned Field column, and these are values a reader copies.
+  const long: { label: string; value: string | null | undefined; note?: string }[] = [
+    { label: 'Request id', value: g.request_id, note: 'OpenRouter’s per-request trace id.' },
     { label: 'Workspace', value: g.workspace_id },
     { label: 'Session', value: g.session_id },
     { label: 'External user', value: g.external_user },
-    { label: 'App', value: g.app_id === null || g.app_id === undefined ? null : String(g.app_id) },
-    { label: 'Preset', value: g.preset_id },
     {
       label: 'Response cache',
       value: g.response_cache_source_id,
       note: 'Set when OpenRouter served this from its own response cache.',
     },
-  ];
-  const present = simple.filter((entry) => text(entry.value, '') !== '');
-
-  const long: { label: string; value: string | null | undefined; note?: string }[] = [
-    { label: 'Request id', value: g.request_id, note: 'OpenRouter’s per-request trace id.' },
     { label: 'User agent', value: g.user_agent },
     { label: 'HTTP referer', value: g.http_referer },
     {
@@ -2284,7 +2570,7 @@ function RoutingSection({ g }: { g: Generation }) {
       note: 'The provider’s own id for this completion.',
     },
   ];
-  const presentLong = long.filter((entry) => text(entry.value, '') !== '');
+  const presentLong = long.filter((entry) => displayText(entry.value, '') !== '');
 
   return (
     <View>
@@ -2312,14 +2598,30 @@ function RoutingSection({ g }: { g: Generation }) {
             }}
           >
             {present.length > 0 ? <Divider /> : null}
-            {presentLong.map((entry) => (
-              <StackedField
-                key={entry.label}
-                label={entry.label}
-                value={text(entry.value)}
-                note={entry.note}
-              />
-            ))}
+            {presentLong.map((entry) => {
+              // Verbatim path (#9): strip controls/BiDi only, then bound at
+              // 900 with an honest clipped note — never the 256 single-line
+              // cap, which truncated silently and let selectable copy pass
+              // the slice off as the complete value.
+              const cleaned = displayText(entry.value, '');
+              const clippedValue = truncate(cleaned, 900);
+              const note = [
+                entry.note,
+                clippedValue.clipped
+                  ? `Showing the first 900 of ${formatInteger(cleaned.length)} characters.`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' ');
+              return (
+                <StackedField
+                  key={entry.label}
+                  label={entry.label}
+                  value={clippedValue.text}
+                  note={note !== '' ? note : undefined}
+                />
+              );
+            })}
           </View>
         ) : null}
       </Surface>
@@ -2614,19 +2916,17 @@ function ContentSection({
 
   const hasRetained = data !== undefined;
   const unavailable = error !== null && isContentUnavailable(error) && !hasRetained;
-  const nothingStored =
-    !isPending &&
-    !isError &&
-    data !== undefined &&
-    data.input === null &&
-    data.output === null &&
-    (data.error === null || data.error === undefined);
+  const nothingStored = isNothingStored(data, isPending, isError);
 
   // Cheap shape predicate only — the resolving walk lives in the deferred
-  // payload above, so nothing heavy runs before the gate opens.
+  // payload above, so nothing heavy runs before the gate opens. An all-null
+  // output object is NOT a payload shape (#18): it falls through to the
+  // nothing-stored explanation instead of an empty payload render.
   const hasPayloadShape =
     data !== undefined &&
-    ((data.input !== null && data.input !== undefined) || Boolean(data.output));
+    ((data.input !== null && data.input !== undefined) ||
+      Boolean(data.output?.completion) ||
+      Boolean(data.output?.reasoning));
 
   // One verdict per state (#1): with retained data the offline pause is a
   // single PartialNotice-style line over the payload, never an ErrorState
@@ -2634,10 +2934,45 @@ function ContentSection({
   const showOfflineError = offlinePending && !hasRetained;
   const showOfflineRetained = offlinePending && hasRetained;
   const showRetainedError = error !== null && hasRetained && !showOfflineRetained;
+  // The paused-wait caption stands only when neither offline verdict above
+  // is already saying it. Drives both the pre-mounted live region's fill
+  // and the visible caption below.
+  const showPausedWaiting = fetchStatus === 'paused' && !showOfflineError && !showOfflineRetained;
+
+  // Error-only payload (#11): a recorded failure with no input and no
+  // completion/reasoning. The GenerationErrorSection above owns that story,
+  // so this section must not leave a bare "Stored content" heading over
+  // nothing — unless a retained-data notice still needs rendering here, in
+  // which case the notices render without the heading.
+  const errorOnly =
+    Boolean(data?.error) &&
+    !(data?.input !== null && data?.input !== undefined) &&
+    !data?.output?.completion &&
+    !data?.output?.reasoning;
+  const showNoticesOnly = errorOnly && (showOfflineRetained || showRetainedError);
+
+  // Generic content-error announcement (#14): `ErrorState` seeds its
+  // announcement at mount, so a content read settling into its error branch
+  // (which the header verdict deliberately excludes for generic failures)
+  // was never announced natively. Announce on the off->on/message edge here,
+  // native only — on web the alert block announces on insertion.
+  const prevContentErrorRef = useRef<string | null>(null);
+  const genericContentMessage =
+    error !== null && !unavailable && !hasRetained && !offlinePending ? error.message : null;
+  useEffect(() => {
+    const prev = prevContentErrorRef.current;
+    prevContentErrorRef.current = genericContentMessage;
+    if (Platform.OS === 'web') return;
+    if (genericContentMessage !== null && prev !== genericContentMessage) {
+      announce(genericContentMessage);
+    }
+  }, [genericContentMessage]);
+
+  if (errorOnly && !showNoticesOnly) return null;
 
   return (
     <View>
-      <SectionHeader title="Stored content" />
+      {errorOnly ? null : <SectionHeader title="Stored content" />}
 
       {showOfflineError ? (
         <ErrorState
@@ -2664,13 +2999,19 @@ function ContentSection({
         </Text>
       ) : null}
 
-      {fetchStatus === 'paused' && !showOfflineError && !showOfflineRetained ? (
-        <Text
-          variant="caption"
-          tone="secondary"
-          accessibilityLiveRegion="polite"
-          style={{ marginTop: theme.spacing.sm }}
-        >
+      {/* Pre-mounted empty polite live region (the TextField/activity
+          pattern): filled on the transition into the paused wait instead
+          of mounting with its text. The visible caption carries no live
+          region of its own. */}
+      <Text
+        accessibilityLiveRegion="polite"
+        testID="generation-content-waiting-live-region"
+        style={styles.srOnly}
+      >
+        {showPausedWaiting ? WAITING_FOR_CONNECTION : ''}
+      </Text>
+      {showPausedWaiting ? (
+        <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
           {WAITING_FOR_CONNECTION}
         </Text>
       ) : null}
@@ -2732,7 +3073,13 @@ function ContentSection({
         />
       ) : null}
 
-      {hasPayloadShape && !heavyReady ? (
+      {/* Gated on `!data?.error`: an error payload that also carries
+          input/output would otherwise co-mount this deferred skeleton with
+          the error section's capture-settle skeleton above — two sibling
+          outermost SkeletonPulse animations running at once for up to the
+          capture-settle deadline. The error skeleton owns the wait; the
+          payload itself follows at heavyReady. */}
+      {hasPayloadShape && !heavyReady && !data?.error ? (
         <Surface level="base" padding={theme.spacing.lg}>
           <SkeletonPulse>
             <Skeleton width="40%" height={scaledLineHeight(theme.type.overline.lineHeight)} />
@@ -2798,6 +3145,18 @@ const ErrorAttemptRow = memo(function ErrorAttemptRow({
     () => (attempt.message ? truncate(attempt.message, 900) : null),
     [attempt.message]
   );
+  // One built string for eye and ear (#17): the grouped row's explicit
+  // accessibility label swallows descendants, so the clipped suffix the
+  // sighted reader sees must be folded into the label, not only the Text.
+  const visibleMessage = truncated
+    ? `${truncated.text}${
+        truncated.clipped
+          ? ` … (clipped, ${formatInteger(attempt.message?.length ?? truncated.total)} ${
+              (attempt.message?.length ?? truncated.total) === 1 ? 'character' : 'characters'
+            } total)`
+          : ''
+      }`
+    : null;
   return (
     <View
       style={[
@@ -2815,7 +3174,7 @@ const ErrorAttemptRow = memo(function ErrorAttemptRow({
         `Earlier attempt ${index + 1}`,
         provider,
         ...(attempt.code !== null && attempt.code !== undefined ? [`code ${attempt.code}`] : []),
-        truncated ? truncated.text : 'no message',
+        visibleMessage ?? 'no message',
       ].join(', ')}
     >
       <View style={styles.attemptHead}>
@@ -2833,10 +3192,7 @@ const ErrorAttemptRow = memo(function ErrorAttemptRow({
       </View>
       {attempt.message && truncated ? (
         <Text variant="caption" tone="secondary" style={{ marginTop: 4 }} selectable>
-          {truncated.text}
-          {truncated.clipped
-            ? ` … (clipped, ${formatInteger(attempt.message.length)} ${attempt.message.length === 1 ? 'character' : 'characters'} total)`
-            : ''}
+          {visibleMessage}
         </Text>
       ) : null}
     </View>
@@ -2856,7 +3212,15 @@ function GenerationErrorSection({
   const error = content.error;
   if (!error) return null;
 
-  const messageText = text(error.message, 'OpenRouter recorded the failure without a message.');
+  // Verbatim path (#9): the schema keeps error messages uncapped, so render
+  // them the same way — strip controls/BiDi only, then `truncate(900)` with
+  // its clipped total actually reachable. Routing through the 256-char
+  // single-line `text()` made the 900 cap and its honest total dead code
+  // and silently ate the tail of long provider errors.
+  const messageText = displayText(
+    error.message,
+    'OpenRouter recorded the failure without a message.'
+  );
   const messageTruncated = truncate(messageText, 900);
   const history = error.previous_errors ?? [];
   const visibleRows = heavyReady ? history.slice(0, 40) : history.slice(0, FIRST_ERROR_ROWS);
@@ -3088,6 +3452,26 @@ const styles = StyleSheet.create({
   attemptTags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 },
   block: {},
   message: {},
-  messageHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  messageHead: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  messageHeadRole: { flex: 1, flexShrink: 1 },
+  messageHeadCount: { flexShrink: 0 },
   errorHead: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  // Visually hidden but NOT display:none/visibility:hidden (which would
+  // remove the live region from the accessibility tree): a 1px clipped,
+  // transparent node carrying the paused-waiting announcement in place
+  // (the TextField/activity srOnly pattern).
+  srOnly: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    left: -9999,
+    top: 0,
+    opacity: 0,
+    overflow: 'hidden',
+  },
 });

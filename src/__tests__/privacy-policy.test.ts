@@ -103,15 +103,61 @@ describe('hosted privacy policy — §4 profile row web qualification', () => {
 
   it('matches the vault refusing to write the profile on web', () => {
     const vault = read('../lib/storage/vault.ts');
-    const writeStart = vault.indexOf('async function writeProfileToStorage');
-    expect(writeStart).toBeGreaterThanOrEqual(0);
-    const writeBody = vault.slice(writeStart, vault.indexOf('\n}\n', writeStart));
-    expect(writeBody).toContain('if (!underlying) return;');
-    // The web refusal itself lives in the underlying-op helper the write
-    // delegates to: on web it yields no op, so the write above is a no-op.
+    // The profile write is `persistProfile` (plus `saveCredential`'s direct
+    // slot write): both delegate to `profileWriteUnderlying`, which yields
+    // no op on web, so neither write ever lands there. `persistProfile`
+    // awaits the op only when one exists (`if (underlying)`).
+    const persistStart = vault.indexOf('export function persistProfile');
+    expect(persistStart).toBeGreaterThanOrEqual(0);
+    const persistBody = vault.slice(persistStart, vault.indexOf('\n}\n', persistStart));
+    expect(persistBody).toContain('profileWriteUnderlying(clean)');
+    expect(persistBody).toContain('if (underlying)');
+    // The web refusal itself lives in the underlying-op helper the writes
+    // delegate to: on web it yields no op, so the writes above are no-ops.
     const underlyingStart = vault.indexOf('function profileWriteUnderlying');
     expect(underlyingStart).toBeGreaterThanOrEqual(0);
     const underlyingBody = vault.slice(underlyingStart, vault.indexOf('\n}\n', underlyingStart));
     expect(underlyingBody).toContain('if (isWeb) return undefined;');
+  });
+});
+
+describe('hosted privacy policy — §3 attribution-header scope', () => {
+  const section3Start = policy.indexOf('## 3.');
+  const section4StartWithin3 = policy.indexOf('## 4.', section3Start);
+  const section3 = policy.slice(section3Start, section4StartWithin3);
+
+  it('sends the attribution headers on every client API request, not account requests only', () => {
+    expect(section3Start).toBeGreaterThanOrEqual(0);
+    expect(section4StartWithin3).toBeGreaterThan(section3Start);
+    expect(section3).toContain(
+      'Sent on every client API request — account, public catalog, provider lists and the connect check; logo image loads themselves send neither header.'
+    );
+    // The old account-only scope must not come back.
+    expect(section3).not.toContain('Alongside the key on account requests');
+  });
+});
+
+describe('hosted privacy policy — §4 cross-tab coordination keys', () => {
+  it('discloses both keys, as non-secret nonce/timestamp markers, in the table and the web paragraph', () => {
+    const count = (needle: string): number => section4.split(needle).length - 1;
+    // At least twice each: once in the §4 storage table, once in the
+    // web-storage paragraph that follows it.
+    expect(count('`or.credentialCleared.v1`')).toBeGreaterThanOrEqual(2);
+    expect(count('`or.credentialWipe.v1`')).toBeGreaterThanOrEqual(2);
+    expect(section4).toContain(
+      'coordination markers, not credential-derived and not secret: `or.credentialCleared.v1` holds a random nonce and a timestamp, and `or.credentialWipe.v1` holds an epoch-millisecond timestamp'
+    );
+    expect(section4).toContain(
+      'Neither value contains the key, your account id, or any other account data.'
+    );
+  });
+
+  it('matches the coordination keys the app actually writes on web', () => {
+    const vault = read('../lib/storage/vault.ts');
+    expect(vault).toContain("const CROSS_TAB_TOMBSTONE_KEY = 'or.credentialCleared.v1';");
+    const crossTabWipe = read('../app/crossTabWipe.ts');
+    expect(crossTabWipe).toContain(
+      "export const CROSS_TAB_WIPE_STORAGE_KEY = 'or.credentialWipe.v1';"
+    );
   });
 });

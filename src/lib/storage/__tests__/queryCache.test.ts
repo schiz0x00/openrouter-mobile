@@ -12,6 +12,7 @@ import { AppState, InteractionManager } from 'react-native';
 
 import { queryKeys } from '../../../hooks/queryKeys';
 import {
+  FILE_OP_TIMEOUT_MS,
   isPersistedPublicQuery,
   PUBLIC_QUERY_CACHE_FILE,
   PUBLIC_QUERY_CACHE_FILES,
@@ -540,6 +541,83 @@ describe('persistPublicQueryCache + clearPublicQueryCache', () => {
     expect(order).toEqual(['write', 'delete', 'delete', 'delete']);
     expect(fs.__store.has(MODELS_URI)).toBe(false);
     stop();
+  });
+
+  it('times out a never-settling write instead of wedging the chain forever', async () => {
+    const { qc, fs } = freshQueryCache();
+    const client = persistClient();
+    let releaseWrite!: () => void;
+    let writeEntered = false;
+    fs.writeAsStringAsync.mockImplementationOnce(async (uri: string, data: string) => {
+      writeEntered = true;
+      await new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      fs.__store.set(uri, data);
+    });
+    const stop = qc.persistPublicQueryCache(client);
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(writeEntered).toBe(true);
+
+    // The deadline abandons the wedged write, and the timed-out flush
+    // records no fingerprint...
+    await jest.advanceTimersByTimeAsync(FILE_OP_TIMEOUT_MS);
+    // ...so the next success is not queued behind the dead write forever.
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt-2' }]);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(fs.writeAsStringAsync).toHaveBeenCalledTimes(2);
+    expect(fs.__store.get(MODELS_URI)).toContain('gpt-2');
+    releaseWrite();
+    stop();
+  });
+
+  it('clear times out a stranded write, still deletes in the foreground, then re-deletes behind it', async () => {
+    const { qc, fs } = freshQueryCache();
+    const client = persistClient();
+    for (const uri of [LEGACY_URI, MODELS_URI, PROVIDERS_URI]) fs.__store.set(uri, '{}');
+    let releaseWrite!: () => void;
+    let writeEntered = false;
+    fs.writeAsStringAsync.mockImplementationOnce(async (uri: string, data: string) => {
+      writeEntered = true;
+      await new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      fs.__store.set(uri, data);
+    });
+    const stop = qc.persistPublicQueryCache(client);
+    client.setQueryData(queryKeys.models(), [{ id: 'openai/gpt' }]);
+    await jest.advanceTimersByTimeAsync(WRITE_DEBOUNCE_MS);
+    expect(writeEntered).toBe(true);
+
+    const assertion = expect(qc.clearPublicQueryCache()).rejects.toThrow(/timed out/);
+    await jest.advanceTimersByTimeAsync(FILE_OP_TIMEOUT_MS);
+    // The wipe reports the timeout (its partial-failure line) instead of
+    // hanging, but every foreground delete was still attempted.
+    await assertion;
+    expect(fs.deleteAsync).toHaveBeenCalledTimes(3);
+    expect(fs.__store.size).toBe(0);
+
+    // The stranded native write finally lands and resurrects the bucket
+    // file; the background follow-up chained behind it removes it again.
+    releaseWrite();
+    for (let i = 0; i < 5; i += 1) {
+      for (let j = 0; j < 20; j += 1) await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+    }
+    expect(fs.__store.has(MODELS_URI)).toBe(false);
+    expect(fs.deleteAsync.mock.calls.length).toBeGreaterThan(3);
+    stop();
+  });
+
+  it('clear rejects instead of hanging when a delete never settles', async () => {
+    const { qc, fs } = freshQueryCache();
+    fs.deleteAsync.mockImplementation(() => new Promise<never>(() => {}));
+    const assertion = expect(qc.clearPublicQueryCache()).rejects.toThrow(/timed out/);
+    await jest.advanceTimersByTimeAsync(FILE_OP_TIMEOUT_MS);
+    await assertion;
+    // Every delete was attempted; each raced its own deadline.
+    expect(fs.deleteAsync).toHaveBeenCalledTimes(3);
   });
 });
 

@@ -14,6 +14,7 @@
  * worse than showing it at secondary size.
  */
 
+import { formatWaitDuration } from '../format/dates';
 import { CREDITS_URL, KEYS_URL, MANAGEMENT_KEYS_URL } from './capabilities';
 
 export type ApiErrorKind =
@@ -102,6 +103,17 @@ export interface ApiErrorOptions {
 export const MAX_HONOURED_RETRY_AFTER_MS = 5_000;
 
 /**
+ * The longest server-named `Retry-After` wait this app will honour at all
+ * (one hour). `client.ts`'s `parseRetryAfter` already clamps the wire header
+ * to this bound, but {@link withRetryAfter} is also callable with a directly
+ * constructed wait — the connect probe and any future caller included — so
+ * the clamp lives here too, at the one rebuild both transport paths share:
+ * an unbounded wait would otherwise stamp an unbounded `retryAfterUntil`
+ * deadline gating `connect()`/`verify()` for the life of the process.
+ */
+export const MAX_RETRY_AFTER_MS = 3_600_000;
+
+/**
  * The tier-blind 401 remedy: a rejected key of unknown class is told where
  * *both* credential classes are created, and carries no tappable link
  * (`remedyUrl: null` below) — linking the inference-keys page from a revoked
@@ -118,7 +130,13 @@ const KIND_DEFAULTS: Record<
   { retryable: boolean; remedy?: string; remedyUrl?: string | null }
 > = {
   offline: { retryable: true, remedy: 'Check your connection and try again.' },
-  timeout: { retryable: true, remedy: 'The request took too long. Try again.' },
+  // No remedy: `timeout` is retryable, so `ErrorState` renders the filled
+  // "Try again" button — a remedy paraphrasing it ("The request took too
+  // long. Try again.") stacked the same sentence twice above the button,
+  // the duplication already removed for `unknown` below. The headline
+  // ("OpenRouter took too long to respond.") carries the fact; the button
+  // carries the action.
+  timeout: { retryable: true },
   // No remedy: a cancellation is never user-facing — the user is the one who
   // caused it, and react-query discards the error rather than rendering it.
   cancelled: { retryable: false },
@@ -155,7 +173,10 @@ const KIND_DEFAULTS: Record<
   rate_limited: { retryable: true, remedy: 'Wait a moment before retrying.' },
   not_found: { retryable: false },
   bad_request: { retryable: false },
-  server: { retryable: true, remedy: 'OpenRouter had a problem. Try again shortly.' },
+  // No remedy, for the same reason as `timeout`/`unknown` above: retryable,
+  // so the button already says "Try again" and a paraphrasing remedy
+  // ("OpenRouter had a problem. Try again shortly.") only repeated it.
+  server: { retryable: true },
   parse: { retryable: false },
   // No remedy: `unknown` is retryable, so `ErrorState` already renders a
   // filled "Try again" button above which a literal "Try again." remedy
@@ -231,10 +252,25 @@ export function retryAfterRemainingMs(error: ApiError, now: number = Date.now())
   return Math.max(0, error.retryAfterUntil - now);
 }
 
-/** The remedy that names a server-requested wait, pluralised: "Wait 1 second…" / "Wait 60 seconds…". */
+/**
+ * A bounded, never-understated wait duration in the app's compact dialect:
+ * exact seconds under a minute ("45 seconds"), whole minutes rounded *up*
+ * at/above it ("2m", "1h", "1h 30m") — the same rounding `ErrorState`'s
+ * countdown uses (`formatWaitDuration` in `lib/format/dates.ts`), so
+ * `formatCountdown`'s flooring (90s → "1m", inviting a retry 30s early) is
+ * corrected by ceiling to the next whole minute first. One dialect for one
+ * concept, at every magnitude: a raw-seconds rendering ("Wait 3600
+ * seconds…") wrapped to two lines at 360dp and made the card a different
+ * height depending on the server's wait.
+ */
+export function formatRetryAfterDuration(waitMs: number): string {
+  if (!Number.isFinite(waitMs) || waitMs <= 0) return '1 second';
+  return formatWaitDuration(waitMs);
+}
+
+/** The remedy that names a server-requested wait: "Wait 1 second…" / "Wait 2m before trying again." / "Wait 1h …". */
 export function retryAfterWaitRemedy(waitMs: number): string {
-  const seconds = Math.max(1, Math.ceil(waitMs / 1000));
-  return `Wait ${seconds} second${seconds === 1 ? '' : 's'} before trying again.`;
+  return `Wait ${formatRetryAfterDuration(waitMs)} before trying again.`;
 }
 
 /**
@@ -255,6 +291,7 @@ export function withRetryAfter(
   retryAfterMs: number,
   now: number = Date.now()
 ): ApiError {
+  const boundedRetryAfterMs = Math.min(retryAfterMs, MAX_RETRY_AFTER_MS);
   return new ApiError({
     kind: error.kind,
     status: error.status,
@@ -265,14 +302,14 @@ export function withRetryAfter(
     // `remedy === undefined`, and passing that back would resurrect the
     // kind default on the rebuild. `null` re-suppresses it.
     remedy:
-      retryAfterMs > MAX_HONOURED_RETRY_AFTER_MS
-        ? retryAfterWaitRemedy(retryAfterMs)
+      boundedRetryAfterMs > MAX_HONOURED_RETRY_AFTER_MS
+        ? retryAfterWaitRemedy(boundedRetryAfterMs)
         : (error.remedy ?? null),
     retryable: error.retryable,
     authenticated: error.authenticated,
     remedyUrl: error.remedyUrl,
-    retryAfterMs,
-    retryAfterUntil: now + retryAfterMs,
+    retryAfterMs: boundedRetryAfterMs,
+    retryAfterUntil: now + boundedRetryAfterMs,
     cause: error.cause,
   });
 }
@@ -295,6 +332,11 @@ export function withUnauthorizedTierRemedy(
   tier: 'management' | 'regular' | null | undefined
 ): ApiError {
   if (!error.isAuthFailure) return error;
+  // A transport which provably sent no credential (`authenticated: false` —
+  // client `attempt()` with no stored key: 'No key is connected.') must pass
+  // through unchanged: rebuilding its remedy by tier would pair it with
+  // contradictory 'create a new key at …/management-keys' advice.
+  if (error.authenticated === false) return error;
   const base: ApiErrorOptions = {
     kind: error.kind,
     status: error.status,
@@ -404,8 +446,8 @@ const CREDITS_HINT = /insufficient credits|not enough credits|add credits/i;
  *
  * `options.authenticated` is threaded from the transport that made the
  * request (`client.ts` passes `(options.auth !== false)`): `false` means no
- * credential was attached, so a 401/403 is answered with neutral "this
- * request" copy — blaming "your key" for a refusal of a key-less public
+ * credential was attached, so a 401/402/403 is answered with neutral "this
+ * request" copy — blaming "your key"/account for a refusal of a key-less public
  * request (a WAF/geo 403 on the catalog) sends a key-less reader hunting a
  * nonexistent key problem. `options.remedy`/`remedyUrl` let a caller that
  * knows more (the credential tier, via {@link withUnauthorizedTierRemedy}'s
@@ -446,7 +488,10 @@ function errorFromResponseInternal(
         status,
         code: envelope?.code,
         message: 'OpenRouter did not accept this request.',
-        remedy: options?.remedy ?? 'Try again shortly.',
+        // No default remedy: this branch is retryable, so the retry button
+        // already says "Try again" — "Try again shortly." above it added
+        // nothing (the caller may still supply its own via `options`).
+        remedy: options?.remedy ?? null,
         remedyUrl: options?.remedyUrl ?? null,
         authenticated: false,
         retryable: true,
@@ -466,11 +511,35 @@ function errorFromResponseInternal(
   }
 
   if (status === 402) {
+    if (unauthenticated) {
+      // No credential was presented, so no account can be blamed: a 402
+      // from a key-less public request (`auth: false` catalog/provider/icon
+      // routes) must not render "Your OpenRouter account is out of
+      // credits." plus the credits remedy/link — dead prose for a possibly
+      // disconnected user, prescribing a top-up for a key never sent.
+      // Mirror the unauthenticated 401/403 guards: neutral copy, no
+      // link, retryable (a transient edge refusal can clear; the manual
+      // retry affordances read `retryable`).
+      return new ApiError({
+        kind: 'insufficient_credits',
+        status,
+        code: envelope?.code,
+        message: 'OpenRouter did not accept this request.',
+        remedy: options?.remedy ?? null,
+        remedyUrl: options?.remedyUrl ?? null,
+        authenticated: false,
+        retryable: true,
+        cause: body,
+      });
+    }
     return new ApiError({
       kind: 'insufficient_credits',
       status,
       code: envelope?.code,
       message: 'Your OpenRouter account is out of credits.',
+      remedy: options?.remedy,
+      remedyUrl: options?.remedyUrl,
+      authenticated: options?.authenticated,
       cause: body,
     });
   }
@@ -490,7 +559,9 @@ function errorFromResponseInternal(
         status,
         code: envelope?.code,
         message: 'OpenRouter did not allow this request.',
-        remedy: options?.remedy ?? 'Try again shortly.',
+        // No default remedy, as on the unauthenticated 401: retryable, so
+        // the button already says "Try again".
+        remedy: options?.remedy ?? null,
         remedyUrl: options?.remedyUrl ?? null,
         authenticated: false,
         retryable: true,

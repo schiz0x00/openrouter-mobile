@@ -38,7 +38,7 @@
  * comment.
  */
 
-import { openExternalOrSay } from '../lib/external';
+import { useOpenExternal } from '../lib/external';
 import {
   clearCopiedSecretNow,
   rememberCopiedSecretSecondary,
@@ -53,7 +53,6 @@ import {
   Platform,
   Pressable,
   StyleSheet,
-  useWindowDimensions,
   View,
 } from 'react-native';
 
@@ -82,7 +81,10 @@ import {
   looksLikeOpenRouterKey,
   type CredentialTier,
 } from '../lib/storage/vault';
-import { useCredentialStore } from '../state/credential';
+import { formatWaitDuration } from '../lib/format/dates';
+import { useDisplayFontScale } from '../components/ui/useDisplayFontScale';
+import { useRetryWaiting } from '../hooks/useRetryWaiting';
+import { CLIPBOARD_CLEAR_ERROR_MESSAGE, useCredentialStore } from '../state/credential';
 import { haptics, useTheme } from '../theme/ThemeProvider';
 
 interface TierCopy {
@@ -105,7 +107,7 @@ const TIER_COPY: Record<CredentialTier, TierCopy> = {
     unlocks:
       'On OpenRouter it runs completions; here it reads your own key usage and limits, the model catalog, and one generation by id.',
     cannot:
-      'Cannot read the account balance, the 30-day activity rollup, analytics, or the list of keys on the account, and cannot manage BYOK provider credentials, workspace budgets, organization members or guardrails. Those are Management-key surfaces.',
+      'Cannot read the account balance, the 30-day activity rollup, analytics, the list of keys on the account, or the organization member list, and cannot manage BYOK provider credentials, workspace budgets or guardrails. Those are Management-key surfaces.',
     nextWhenNoBack: 'Next: browse the model catalog.',
   },
   management: {
@@ -121,11 +123,15 @@ const TIER_COPY: Record<CredentialTier, TierCopy> = {
 
 const NEXT_WHEN_BACK = 'Head back to pick up where you left off.';
 
-/** Pre-submission Management consequence. It rides inside the tier-swapped
- *  verdict block directly above the field whenever the management guidance
- *  is on screen, so the warning precedes entry for every arrival type
- *  (prominent-disclosure requirement) without a separately inserted row
- *  pushing the Connect button down when the tier flips. */
+/** Pre-submission Management consequence. It renders as its own warning row
+ *  (warning glyph + warning tone, like the stored-key warning beneath it)
+ *  directly above the field whenever the management guidance is on screen,
+ *  so the warning precedes entry for every arrival type
+ *  (prominent-disclosure requirement) and reads at least as alarming as the
+ *  lesser stored-key fact below it. The row lives in a reserved slot (three
+ *  scaled caption lines, always rendered) so flipping the guidance tier
+ *  swaps the row into space that was already there instead of pushing the
+ *  field and Connect down. */
 const MANAGEMENT_CONSEQUENCE =
   'A Management key can create, edit and delete every key. Add a spend limit and expiry before pasting it.';
 /** Footer notice texts, kept as constants so the visual notice and the
@@ -148,9 +154,33 @@ const FORMAT_AND_KEYBOARD_WARNING =
  *  `useScaledLineHeight` pattern). */
 function useScaledCaptionLineHeight(): number {
   const theme = useTheme();
-  const { fontScale } = useWindowDimensions();
+  // The shared refcounted subscription (`ui/useDisplayFontScale`), not
+  // `useWindowDimensions`: a fresh dimensions object on every change
+  // re-rendered this screen root (and SecretFooter) on each keyboard /
+  // rotation resize tick even though the font scale alone is read here.
+  const fontScale = useDisplayFontScale();
   const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
   return theme.type.caption.lineHeight * scale;
+}
+
+/**
+ * Clears a pasted key from the clipboard, but only while it is still the
+ * clipboard content (the BYOK `clearPastedSecretFromClipboard` pattern):
+ * register it in the secondary slot first, so a failed or raced direct
+ * clear still gets the registry's 60s sweep and wipe coverage, then blank
+ * the clipboard only on an exact (whitespace-insensitive) match so a newer
+ * copy by the user is never wiped.
+ */
+async function clearPastedKeyFromClipboard(secret: string): Promise<void> {
+  const trimmed = secret.replace(/\s+/g, '');
+  if (!trimmed) return;
+  rememberCopiedSecretSecondary(trimmed);
+  try {
+    const current = await Clipboard.getStringAsync();
+    if (current.replace(/\s+/g, '') === trimmed) await Clipboard.setStringAsync('');
+  } catch {
+    // Best effort only: a failed clear must not break discard.
+  }
 }
 /** One line at 360dp: the preamble above the field stays short enough that
  *  Connect clears the keyboard on small phones (see the header note). */
@@ -187,6 +217,17 @@ export default function ConnectScreen() {
   const profile = useCredentialStore((s) => s.profile);
   const hydrated = useCredentialStore((s) => s.hydrated);
   const scaledCaptionLineHeight = useScaledCaptionLineHeight();
+  // Ephemeral (web) storage holds the key in memory for the browsing
+  // session only — the "already stored" / "saves it to this device" strings
+  // must not promise device persistence there, contradicting the
+  // session-memory disclosures on this same screen.
+  const ephemeral = isEphemeralStorage();
+  const storedKeyWarning = ephemeral
+    ? 'A key is already stored for this browsing session — connecting another replaces it.'
+    : 'A key is already stored on this device — connecting another replaces it.';
+  const connectButtonHint = ephemeral
+    ? 'Verifies the key with OpenRouter and saves it only in memory for this browsing session'
+    : 'Verifies the key with OpenRouter and saves it to this device';
 
   const params = useLocalSearchParams<{ intent?: string | string[] }>();
   const navigation = useNavigation?.() as unknown as NavigationLike | null | undefined;
@@ -213,6 +254,10 @@ export default function ConnectScreen() {
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const pasteSeqRef = useRef(0);
+  // Synchronous mirror of the raw field value: paste-shaped-change
+  // detection in `handleSecretChange` and the blur/unmount clipboard
+  // backstops read the previous/current value without waiting for a render.
+  const secretRef = useRef('');
   // One announcement mechanism on every platform: `announce()` speaks
   // natively and, on web, writes the singleton aria-live region (repeats
   // re-announce via its alternated suffix), so this screen carries no live
@@ -253,36 +298,29 @@ export default function ConnectScreen() {
   // A server Retry-After wait must not be editable away: the ErrorState
   // countdown only ever gated its own button, so the deadline carried by
   // the retained error gates Connect itself. The error is kept on screen
-  // (and kept by `handleSecretChange`) for the whole wait; `retryNow`
-  // ticks on the same adaptive cadence ErrorState uses (minute boundaries
-  // above a minute, then per-second to the deadline) so Connect
-  // re-enables exactly when the wait the user was shown expires.
-  const [retryNow, setRetryNow] = useState(() => Date.now());
-  const errorRetryUntil = error?.retryAfterUntil;
+  // (and kept by `handleSecretChange`) for the whole wait. The ticking
+  // itself lives in the Connect button leaf (`ConnectButton` /
+  // `useRetryWaiting`, gated on focus + app-active like ErrorState's own
+  // ticker) so the final-minute per-second wakes re-render that subtree
+  // alone — never this root, with its field possibly mid-edit, and never
+  // while backgrounded. `onConnect` additionally refuses a submit against
+  // a fresh deadline read, so the keyboard path needs no root tick either.
   useEffect(() => {
-    if (!errorRetryUntil) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = (): void => {
-      const remaining = errorRetryUntil - Date.now();
-      if (remaining <= 0) {
-        setRetryNow(Date.now());
-        return;
-      }
-      const delay =
-        remaining > 60_000 ? remaining - (Math.ceil(remaining / 60_000) - 1) * 60_000 : 1000;
-      timer = setTimeout(() => {
-        setRetryNow(Date.now());
-        schedule();
-      }, delay);
-    };
-    schedule();
-    return () => {
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [errorRetryUntil]);
-  const retryWaiting = errorRetryUntil !== undefined && errorRetryUntil > retryNow;
-  useEffect(() => {
-    if (seededErrorRef.current) clearError();
+    // The clipboard-clear error is deliberately NOT cleared here: it is
+    // not a shown-once probe verdict but the live retry state for a secret
+    // still sitting on the clipboard after a disconnect, whose only
+    // manual retry lives on Settings. Clearing it on this mount (the
+    // screen disconnect navigates to) destroyed that retry surface, so
+    // Settings went back to showing a plain no-key state while the copied
+    // secret stayed pasteable. The seeded local copy above still shows it
+    // once on this screen; the store copy stays until Settings' retry (or
+    // a new connect) settles it.
+    if (
+      seededErrorRef.current &&
+      seededErrorRef.current.message !== CLIPBOARD_CLEAR_ERROR_MESSAGE
+    ) {
+      clearError();
+    }
   }, [clearError]);
   const [connectedTier, setConnectedTier] = useState<CredentialTier | null>(null);
   // autoFocus only on a genuine first run. `profile === null` alone cannot
@@ -315,8 +353,35 @@ export default function ConnectScreen() {
       // `announce()` owns web too (the singleton live region), so this one
       // call is the whole non-iOS announcement.
       announce(`Connected — ${TIER_COPY[connectedTier].title}`);
+      if (Platform.OS === 'web') {
+        // The form (with its focused field/button) just unmounted: without
+        // this, DOM focus falls to <body> and the next Tab restarts at the
+        // top chrome. Landing focus on the heading (tabIndex -1, the
+        // Disclosure web-focus pattern) keeps keyboard order at the
+        // success card's primary action.
+        const el = successRef.current as unknown as { focus?: () => void } | null;
+        el?.focus?.();
+      }
     }
   }, [connectedTier]);
+
+  // Announce the replacement warning when a late-hydrating stored key
+  // materialises it above wherever focus already is (the reserved slot
+  // prevents the layout shift, but a screen-reader user who has passed the
+  // empty slot and landed in the field would otherwise never hear that
+  // connecting replaces the stored key). The ref is seeded with the mount
+  // profile, so a key already present at mount is not announced — the
+  // warning is simply there to be traversed. A profile landing from this
+  // screen's own successful connect is skipped (`busyRef` / already on the
+  // success branch): the Connected announcement owns that transition.
+  const prevProfileRef = useRef(profile);
+  useEffect(() => {
+    const previousProfile = prevProfileRef.current;
+    prevProfileRef.current = profile;
+    if (previousProfile === null && profile !== null && !busyRef.current && !connectedTier) {
+      say(storedKeyWarning);
+    }
+  }, [profile, say, storedKeyWarning, connectedTier]);
 
   // The pasted secret lives in component state for exactly as long as the form
   // is on screen. Clearing it on the way out means it cannot be captured by a
@@ -341,6 +406,14 @@ export default function ConnectScreen() {
       captureRequestedRef.current = false;
       captureReleaseRef.current?.();
       captureReleaseRef.current = null;
+      // Clipboard backstop (the BYOK blur/unmount pattern): a key entered
+      // or pasted without a paste-shaped registration — typed char by
+      // char, say — is the clipboard-relevant secret to cover once the
+      // field leaves the screen, so it still gets the 60s auto-clear and
+      // wipe coverage instead of sitting pasteable indefinitely.
+      const remainingSecret = secretRef.current.replace(/\s+/g, '');
+      if (remainingSecret) rememberCopiedSecretSecondary(remainingSecret);
+      secretRef.current = '';
       setSecret('');
     };
   }, []);
@@ -403,7 +476,10 @@ export default function ConnectScreen() {
   // The server stays authoritative: an off-pattern key can still be submitted
   // (the pattern is a local heuristic, not a proof), it just *looks* different
   // while the user decides — see the warning hint below.
-  const canSubmit = trimmed.length > 0 && !busy && !retryWaiting;
+  // The Retry-After half of the gate lives in the Connect button leaf
+  // (which owns the ticking) and in `onConnect`'s fresh deadline read, so
+  // this root-level flag — the keyboard-submit gate — needs no timer.
+  const canSubmit = trimmed.length > 0 && !busy;
   const formatState: 'empty' | 'warning' | 'looks-valid' =
     trimmed.length === 0 ? 'empty' : showWarning ? 'warning' : 'looks-valid';
   const previousFormatStateRef = useRef(formatState);
@@ -446,14 +522,50 @@ export default function ConnectScreen() {
   // and error clearing can never disagree between them.
   const handleSecretChange = useCallback((next: string) => {
     pasteSeqRef.current += 1;
-    setSecret(next.slice(0, SECRET_MAX_LENGTH));
+    const sliced = next.slice(0, SECRET_MAX_LENGTH);
+    const previous = secretRef.current;
+    secretRef.current = sliced;
+    setSecret(sliced);
     // A Retry-After error survives an edit: clearing it here let the user
     // re-probe inside the very wait the error named, with the countdown
     // gone. The corrected key can be prepared during the wait; Connect
     // stays disabled (and `onConnect` refuses) until it expires. Every
     // other error still clears on the first correction, as before.
     setError((prev) => (prev && retryAfterRemainingMs(prev) > 0 ? prev : null));
+    // Register a pasted secret for clipboard auto-clear/wipe coverage at
+    // entry time, not only on a successful connect: a pasted key whose
+    // probe then fails (typo, offline, timeout) or that is abandoned via
+    // the discard sheet otherwise stays verbatim in the system clipboard
+    // indefinitely. The signal is a replacement-shaped change (the BYOK
+    // rule): the trimmed value changed, it is not a single-char append to
+    // the previous raw value (typing), and it is not a pure deletion
+    // (previous starts with next). Char-by-char typing is covered by the
+    // blur/unmount backstops instead.
+    const trimmedNext = sliced.replace(/\s+/g, '');
+    if (
+      trimmedNext &&
+      trimmedNext !== previous.replace(/\s+/g, '') &&
+      !(sliced.length === previous.length + 1 && sliced.startsWith(previous)) &&
+      !previous.startsWith(sliced)
+    ) {
+      rememberCopiedSecretSecondary(trimmedNext);
+    }
   }, []);
+
+  // The one way to abandon the field's contents: through
+  // `handleSecretChange`, so a slow in-flight clipboard read is always
+  // seq-invalidated (a late `Paste` resolution can never resurrect a
+  // cleared key), and reveal/capture state resets with it — clearing must
+  // not leave an empty-but-revealed field still holding screen-capture
+  // protection.
+  const clearField = useCallback(() => {
+    handleSecretChange('');
+    captureRequestedRef.current = false;
+    captureReleaseRef.current?.();
+    captureReleaseRef.current = null;
+    setRevealed(false);
+    setCaptureBlocked(false);
+  }, [handleSecretChange]);
 
   const onPaste = useCallback(async () => {
     if (busy || busyRef.current) return;
@@ -463,13 +575,22 @@ export default function ConnectScreen() {
       // platforms — no permission prompt, no polling. An empty or refused
       // read (web prompt denied, nothing copied yet) leaves the field exactly
       // as it was: a dead Paste press must never clear what is already typed.
+      // Whitespace-only content (a lone newline off a text file) is empty
+      // for this purpose too — trim first and guard on the trimmed value,
+      // or a truthy-but-blank paste would silently erase the typed key.
       const pasted = await Clipboard.getStringAsync();
       if (pasteSeqRef.current !== seq || busyRef.current) return;
-      if (!pasted) {
+      const trimmedPaste = pasted.trim();
+      if (!trimmedPaste) {
         say('Clipboard is empty — nothing pasted. Type or use your system paste menu.');
         return;
       }
-      handleSecretChange(pasted.trim().slice(0, SECRET_MAX_LENGTH));
+      // Register at paste time (never clobbering an app-copied primary):
+      // if the probe then fails or the paste is abandoned, the registry's
+      // deadline sweep, discard compare-clear and wipe coverage still
+      // blank it instead of leaving the key pasteable indefinitely.
+      rememberCopiedSecretSecondary(trimmedPaste);
+      handleSecretChange(trimmedPaste.slice(0, SECRET_MAX_LENGTH));
     } catch {
       if (pasteSeqRef.current !== seq) return;
       say('Clipboard unavailable — type the key or use your system paste menu.');
@@ -512,6 +633,7 @@ export default function ConnectScreen() {
       rememberCopiedSecretSecondary(trimmed);
       void clearCopiedSecretNow();
       void haptics.success();
+      secretRef.current = '';
       setSecret('');
       captureRequestedRef.current = false;
       captureReleaseRef.current?.();
@@ -537,6 +659,10 @@ export default function ConnectScreen() {
     setConfirmingBusy(false);
   }, []);
   const handleDiscardConnect = useCallback(() => {
+    // The discard sheet promises the pasted key is cleared from this
+    // screen; the clipboard copy must not survive it either. Compare-clear
+    // (register + blank only on an exact match) before navigating away.
+    void clearPastedKeyFromClipboard(secretRef.current);
     const action = pendingRemoveActionRef.current;
     pendingRemoveActionRef.current = null;
     discardAllowedRef.current = true;
@@ -549,12 +675,23 @@ export default function ConnectScreen() {
     if (router.canGoBack()) router.back();
   }, []);
 
+  // GET A KEY opens, from the shared hook (`lib/external`): the settlement
+  // token orders concurrent row presses (a slow first failure cannot
+  // announce or note over a later press's outcome), and `failedDest` makes
+  // a failed open *visible* under the rows below — the spoken announcement
+  // alone left a sighted user staring at a dead row (the Settings
+  // `ExternalFailureNote` shape). `clearOnStart` dismisses the stale note
+  // the moment the next attempt starts, as Settings does.
+  const { open: openExternalLink, failedDest: failedExternalDest } = useOpenExternal({
+    say,
+    clearOnStart: true,
+  });
   const onOpenRegularKeyPage = useCallback(() => {
-    void openExternalOrSay(KEYS_URL, say, 'openrouter.ai/settings/keys');
-  }, [say]);
+    void openExternalLink(KEYS_URL, 'openrouter.ai/settings/keys');
+  }, [openExternalLink]);
   const onOpenManagementKeyPage = useCallback(() => {
-    void openExternalOrSay(MANAGEMENT_KEYS_URL, say, 'openrouter.ai/settings/management-keys');
-  }, [say]);
+    void openExternalLink(MANAGEMENT_KEYS_URL, 'openrouter.ai/settings/management-keys');
+  }, [openExternalLink]);
 
   if (connectedTier) {
     const canGoBack = router.canGoBack();
@@ -600,12 +737,33 @@ export default function ConnectScreen() {
     <Screen testID="connect">
       <Section gap={theme.spacing.sm}>
         <Text variant="title2" accessibilityRole="header">
-          Connect an OpenRouter account
+          Connect an account
         </Text>
         <Text variant="callout" tone="secondary">
           {guidanceCopy.verdict}
-          {guidanceTier === 'management' ? ` ${MANAGEMENT_CONSEQUENCE}` : ''}
         </Text>
+        {/* Reserved slot (three scaled caption lines) for the Management
+            consequence row: always rendered so flipping the guidance tier
+            swaps the warning row into space that was already there instead
+            of pushing the field and Connect down (however far, at raised
+            font scales), and the consequence reads as its own warning —
+            glyph + warning tone — not as a second sentence of marketing
+            verdict in plain secondary text. */}
+        <View
+          style={[
+            styles.hintRow,
+            { gap: theme.spacing.sm, minHeight: scaledCaptionLineHeight * 3 },
+          ]}
+        >
+          {guidanceTier === 'management' ? (
+            <>
+              <Icon name="warning" size={16} color={theme.colors.warning} />
+              <Text variant="caption" tone="warning" style={styles.hintText}>
+                {MANAGEMENT_CONSEQUENCE}
+              </Text>
+            </>
+          ) : null}
+        </View>
         {/* Reserved slot (two caption lines) while a stored key exists or is
             still hydrating: the late-hydration arrival of this warning then
             swaps into space that was already there instead of pushing the
@@ -623,7 +781,7 @@ export default function ConnectScreen() {
               <>
                 <Icon name="warning" size={16} color={theme.colors.warning} />
                 <Text variant="caption" tone="warning" style={styles.hintText}>
-                  A key is already stored on this device — connecting another replaces it.
+                  {storedKeyWarning}
                 </Text>
               </>
             ) : null}
@@ -656,6 +814,13 @@ export default function ConnectScreen() {
           autoComplete="off"
           value={secret}
           onChangeText={handleSecretChange}
+          onBlur={() => {
+            // Registration backstop for a secret typed char by char (no
+            // paste-shaped delta): once the field is left, the typed
+            // value is the clipboard-relevant secret to cover.
+            const trimmedSecret = secretRef.current.replace(/\s+/g, '');
+            if (trimmedSecret) rememberCopiedSecretSecondary(trimmedSecret);
+          }}
           editable={!busy}
           returnKeyType="go"
           onSubmitEditing={() => {
@@ -676,35 +841,26 @@ export default function ConnectScreen() {
           }
         />
 
-        <Button
-          ref={connectInvokerRef}
-          label="Connect"
-          onPress={() => {
-            void onConnect();
-          }}
-          loading={busy}
-          disabled={!canSubmit}
-          block
-          size="lg"
-          accessibilityHint="Verifies the key with OpenRouter and saves it to this device"
+        <ConnectButton
+          buttonRef={connectInvokerRef}
+          canSubmitBase={canSubmit}
+          busy={busy}
+          retryError={error}
+          onSubmit={onConnect}
+          defaultHint={connectButtonHint}
         />
 
         {error ? (
           <View>
-            {/* Start-aligned inside this left-aligned form: the centred
-                full-screen composition (24dp side padding, 20dp vertical
-                padding, centred text and retry) broke the form's left
-                edge. The style override stands in until `ErrorState`
-                grows a proper start-aligned variant. */}
+            {/* Start-aligned inside this left-aligned form via ErrorState's
+                own `align="start"` variant (container, alert block, texts
+                and retry all lead-align): the centred full-screen
+                composition broke the form's left edge, and a container-only
+                style override could not un-centre the inner alert block. */}
             <ErrorState
               error={error}
               compact
-              style={{
-                alignItems: 'flex-start',
-                justifyContent: 'flex-start',
-                paddingHorizontal: 0,
-                paddingVertical: 0,
-              }}
+              align="start"
               onRetry={
                 // A seeded (mount) error with an empty field must keep its
                 // explanation: an unconditional retry fires `onConnect`
@@ -717,14 +873,18 @@ export default function ConnectScreen() {
               busy={busy}
             />
             {!error.retryable ? (
-              <View style={styles.retryRow}>
+              <View style={[styles.retryRow, { marginTop: theme.spacing.md }]}>
                 <Button
                   label="Clear the key and try another"
                   variant="secondary"
                   onPress={() => {
+                    // Through the funnel (`clearField`): bumps the paste
+                    // sequence so a slow in-flight clipboard read cannot
+                    // resurrect the rejected key, and resets reveal /
+                    // capture state with the field.
+                    clearField();
                     setError(null);
                     clearError();
-                    setSecret('');
                   }}
                 />
               </View>
@@ -805,6 +965,7 @@ export default function ConnectScreen() {
       <GetKeySection
         onOpenRegular={onOpenRegularKeyPage}
         onOpenManagement={onOpenManagementKeyPage}
+        failedDest={failedExternalDest}
       />
     </Screen>
   );
@@ -812,15 +973,63 @@ export default function ConnectScreen() {
 
 /* ------------------------------------------------------------ fragments -- */
 
+/**
+ * The primary Connect action as its own leaf: it owns the Retry-After tick
+ * (`useRetryWaiting`, focus/app-active gated, adaptive cadence) so the
+ * final-minute per-second wakes re-render this subtree alone instead of
+ * the whole form root — including a field the user may be editing — and
+ * never fire while backgrounded. While the server wait runs, the hint says
+ * why the button is disabled and how long remains (the ErrorState
+ * countdown below the button uses the same minute-ceiling format);
+ * otherwise it is the storage-aware verify hint from the screen.
+ */
+function ConnectButton({
+  buttonRef,
+  canSubmitBase,
+  busy,
+  retryError,
+  onSubmit,
+  defaultHint,
+}: {
+  buttonRef: React.RefObject<View | null>;
+  /** The non-timer half of the gate: non-empty trimmed secret, not busy. */
+  canSubmitBase: boolean;
+  busy: boolean;
+  retryError: ApiError | null;
+  onSubmit: () => void | Promise<void>;
+  defaultHint: string;
+}) {
+  const { waiting, remainingMs } = useRetryWaiting(retryError);
+  return (
+    <Button
+      ref={buttonRef}
+      label="Connect"
+      onPress={() => {
+        void onSubmit();
+      }}
+      loading={busy}
+      disabled={!canSubmitBase || waiting}
+      block
+      size="lg"
+      accessibilityHint={waiting ? `Try again in ${formatWaitDuration(remainingMs)}` : defaultHint}
+    />
+  );
+}
+
 /** GET A KEY reference, rendered below the paste action for every arrival so
  *  field + Connect sit directly under the verdict. Memoized: rebuilt from
- *  stable callbacks only, so per-keystroke renders skip it entirely. */
+ *  stable callbacks and the primitive `failedDest` only, so per-keystroke
+ *  renders skip it entirely. */
 const GetKeySection = memo(function GetKeySection({
   onOpenRegular,
   onOpenManagement,
+  failedDest,
 }: {
   onOpenRegular: () => void;
   onOpenManagement: () => void;
+  /** Destination of the last failed external open (the hook's `noteKey`,
+   *  which here is the destination itself) — its visible half below. */
+  failedDest: string | null;
 }) {
   const theme = useTheme();
   return (
@@ -848,6 +1057,19 @@ const GetKeySection = memo(function GetKeySection({
           accessibilityHint="Opens openrouter.ai in your browser"
         />
       </RowGroup>
+      {/* The visible half of a failed open (#8, the Settings
+          `ExternalFailureNote` shape): `openExternalLink` already announced
+          the destination, but speech-only left a sighted user with a dead
+          row and no explanation. Rendered below the group — a note among
+          `RowGroup`'s children would take a row divider between the row
+          and its own explanation — naming the destination it failed on.
+          `failedDest` is that destination here (no per-row `noteKey`:
+          each row owns a distinct one). */}
+      {failedDest ? (
+        <Text variant="caption" tone="warning">
+          {`Couldn't open that page — go to ${failedDest} yourself.`}
+        </Text>
+      ) : null}
     </Section>
   );
 });
@@ -1003,7 +1225,12 @@ const KeyTypeRow = memo(function KeyTypeRow({
           backgroundColor: theme.colors.surface,
           borderRadius: theme.radius.md,
           borderWidth: theme.hairline,
-          borderColor: active ? theme.colors.accent : theme.colors.border,
+          // `borderElevated` (the lifted-surface outline) plus the card
+          // elevation shadow in light: plain `border` on `surface` over
+          // the Screen plane was ~1.03:1 in dark and ~1.02:1 in light, so
+          // the two-word choice the flow hinges on read as loose text.
+          borderColor: active ? theme.colors.accent : theme.colors.borderElevated,
+          ...theme.elevation.card,
         },
         (pressed || hovered) && !disabled ? { backgroundColor: theme.colors.surfacePressed } : null,
         focused && !disabled
@@ -1060,12 +1287,14 @@ const KeyTypeRow = memo(function KeyTypeRow({
 });
 
 /**
- * A can/cannot line. The glyph carries the meaning, not just colour: a
- * check for the granted fact (never a plus — plus reads as "add", not
- * "granted", the house rule Settings' FactList states). Memoized like its
- * sibling fragments: props are primitives that change only with the
- * guidance tier, so an open disclosure must not re-render both rows (and
- * their SymbolViews) on every keystroke.
+ * A can/cannot line. The glyph carries the meaning for sighted users, not
+ * just colour: a check for the granted fact (never a plus — plus reads as
+ * "add", not "granted", the house rule Settings' FactList states); for
+ * assistive tech the line is one stop whose label states it in words
+ * ("Available:" / "Not available:") with the glyph hidden (#9). Memoized
+ * like its sibling fragments: props are primitives that change only with
+ * the guidance tier, so an open disclosure must not re-render both rows
+ * (and their SymbolViews) on every keystroke.
  */
 const Bullet = memo(function Bullet({
   icon,
@@ -1076,9 +1305,25 @@ const Bullet = memo(function Bullet({
   tone: 'success' | 'warning';
   text: string;
 }) {
+  // One accessible stop (#9, the Settings FactList shape): the whole line
+  // reads as "Available: …" / "Not available: …" so a screen-reader user
+  // hears the granted/refused meaning in words — colour + glyph alone left
+  // the close line reading as a bare sentence with no refusal. The glyph
+  // is decorative-hidden (native + web mirrors) so it cannot become its
+  // own stop or speak a glyph name beside the label.
+  const available = icon === 'check';
   return (
-    <View style={styles.bullet}>
-      <View style={styles.bulletIcon}>
+    <View
+      accessible
+      accessibilityLabel={`${available ? 'Available' : 'Not available'}: ${text}`}
+      style={styles.bullet}
+    >
+      <View
+        style={styles.bulletIcon}
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+        {...(Platform.OS === 'web' ? ({ 'aria-hidden': true } as Record<string, unknown>) : null)}
+      >
         <Icon name={icon} size={13} tone={tone} />
       </View>
       <Text variant="caption" tone="secondary" style={styles.bulletText}>
@@ -1118,6 +1363,10 @@ function ResultNotice({
         center
         accessibilityRole="header"
         style={{ marginTop: theme.spacing.lg }}
+        // Web focus landing (see the success effect): -1 keeps the heading
+        // out of the tab order but programmatically focusable, so focus
+        // moves here instead of falling to <body> when the form unmounts.
+        {...(Platform.OS === 'web' ? { tabIndex: -1 } : null)}
       >
         Connected
       </Text>

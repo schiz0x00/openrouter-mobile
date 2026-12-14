@@ -45,12 +45,23 @@
  *     changes text in place on an already-live node and announces; a region
  *     mounted with its content would stay silent (one speech mechanism per
  *     platform, so nothing double-speaks).
+ *   - The hint/error slot reserves its height: the hint's first rendered
+ *     height (lines × caption lineHeight, via `onTextLayout`) becomes the
+ *     slot's `minHeight`, so an error swapping in for the hint does not
+ *     jump the content below the field. The hint always mounts first, so
+ *     the reserve is known by swap time. The row is likewise a sunken
+ *     surface context, so its eye/clear IconButtons press to the sunken
+ *     pressed fill instead of washing out on the well.
  *   - Clearing returns focus to the input: the clear button takes focus on
  *     press and then unmounts with the emptied value, which would drop
  *     focus to the body/next stop (#24 — byok's provider-search local
  *     refocus, generalised here so every search field gets it). The input
  *     is re-focused (`focus()`, plus iOS accessibility focus to match the
- *     models/keys search pattern) after `onClear` fires.
+ *     models/keys search pattern) after `onClear` fires. The caller's
+ *     `inputRef` is merged with the internal handle (never chosen
+ *     between), so object refs and callback refs both keep working and
+ *     both get the refocus; while the field is inert (`disabled` or
+ *     `editable === false`) no clear button renders at all.
  */
 
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
@@ -70,6 +81,7 @@ import {
 import { useTheme } from '../../theme/ThemeProvider';
 import { IconButton } from './Button';
 import { Icon } from './Icon';
+import { SurfaceLevelContext } from './Surface';
 import { Text } from './Text';
 
 interface TextFieldBaseProps {
@@ -199,14 +211,43 @@ export function TextField(props: TextFieldProps) {
   const theme = useTheme();
   const [focused, setFocused] = useState(false);
 
-  // The input ref is chosen, not merged: the caller's `inputRef` attaches
-  // exactly as it did before, and only a caller that passes none gets the
-  // internal handle the clear-refocus below drives. (Merging both into one
-  // callback would mean assigning through the caller's ref object — the
-  // React Compiler immutability rule rightly refuses prop mutation, and
-  // every production caller passes an object ref this reads back.)
+  // The hint/error slot's height reserve: captured once, from the hint's
+  // first layout (lines × caption lineHeight). The hint always mounts
+  // before an error can appear, so by swap time the slot holds the hint's
+  // height as a floor and the error replacing it cannot jump the content
+  // below. First capture wins — a later hint rewrap must not move the
+  // floor under a standing error.
+  const [hintHeight, setHintHeight] = useState<number | undefined>(undefined);
+  const captureHintHeight = (event: { nativeEvent: { lines: readonly unknown[] } }) => {
+    const lines = event.nativeEvent.lines.length;
+    if (lines > 0) {
+      setHintHeight((current) => current ?? lines * theme.type.caption.lineHeight);
+    }
+  };
+
+  // The input ref is merged, never chosen between: the internal handle
+  // below is what the clear-refocus drives, so it must be populated for
+  // every caller shape the type allows (`React.Ref<TextInput>` is an
+  // object ref, a callback ref, or null). A merged callback stores the
+  // node internally and forwards it to the caller's ref — function refs
+  // are called (with `null` on detach, as React would), object refs get
+  // `.current` assigned. Choosing instead left the internal handle
+  // permanently null for callback-ref callers, so their Clear silently
+  // never refocused.
   const internalInputRef = useRef<TextInput>(null);
-  const effectiveInputRef = inputRef ?? internalInputRef;
+  const mergedInputRef = useCallback(
+    // eslint-disable-next-line react-hooks/immutability -- the callback only ever runs as React's ref attachment after commit (the States.tsx `withFirstTextRef` capture precedent): forwarding the node to the caller's callback ref is React's own ref protocol, never a render-phase mutation
+    (node: TextInput | null) => {
+      internalInputRef.current = node;
+      if (typeof inputRef === 'function') {
+        (inputRef as (instance: TextInput | null) => void)(node);
+      } else if (inputRef && typeof inputRef === 'object') {
+        // eslint-disable-next-line react-hooks/immutability -- assigning a caller object ref's `current` from a ref callback is the one mutation React itself performs on that object; `useCallback` hides that context from the rule
+        (inputRef as { current: TextInput | null }).current = node;
+      }
+    },
+    [inputRef]
+  );
 
   // Clearing unmounts the clear button itself (#24): land focus back on the
   // still-mounted input instead of dropping it to the body. Mirrors the
@@ -214,13 +255,9 @@ export function TextField(props: TextFieldProps) {
   // focus so VoiceOver lands on the emptied field too. Best-effort: a
   // detached/test-renderer node has no focus target.
   const refocusInput = useCallback(() => {
-    // Read at press time, not render time: a caller object ref is assigned
-    // in the commit phase, after the render that mounted the input.
-    const callerNode =
-      inputRef && typeof inputRef === 'object'
-        ? ((inputRef as { current: TextInput | null }).current ?? null)
-        : null;
-    const node = callerNode ?? internalInputRef.current;
+    // Read at press time, not render time: refs are assigned in the commit
+    // phase, after the render that mounted the input.
+    const node = internalInputRef.current;
     if (node == null) return;
     try {
       node.focus?.();
@@ -231,7 +268,7 @@ export function TextField(props: TextFieldProps) {
     } catch {
       // Focus is best-effort only.
     }
-  }, [inputRef]);
+  }, []);
 
   // Announce the error on string transition only (see the header contract).
   // Seeded from the first-render error: an error already present at mount
@@ -263,7 +300,16 @@ export function TextField(props: TextFieldProps) {
   // enabled edit boxes while typing was already rejected.
   const inert = disabled || editable === false;
 
-  const showClear = isSearch && !trailing && Boolean(onClear) && value.length > 0 && !disabled;
+  // Inert gates Clear exactly like the secure toggle below: a pending
+  // caller (`editable={!pending}`) must not offer a live clear (and its
+  // refocus into a non-editable input) beside an inert field.
+  const showClear =
+    isSearch &&
+    !trailing &&
+    Boolean(onClear) &&
+    value.length > 0 &&
+    !disabled &&
+    editable !== false;
   const showSecureToggle =
     !trailing && Boolean(onSecureToggle) && !isSearch && !disabled && editable !== false;
   const revealIcon: RevealIconName = secure ? 'eye' : 'eye-off';
@@ -319,112 +365,130 @@ export function TextField(props: TextFieldProps) {
         </Text>
       ) : null}
 
-      <View
-        style={[
-          styles.row,
-          {
-            minHeight: theme.spacing.huge,
-            borderRadius: isSearch ? theme.radius.md : theme.radius.sm,
-            borderWidth: theme.hairline,
-            borderColor,
-            backgroundColor: theme.colors.surfaceSunken,
-            paddingHorizontal: theme.spacing.md,
-            paddingVertical: hasTrailingButton ? theme.spacing.xxs : theme.spacing.sm,
-            gap: theme.spacing.sm,
-            alignItems: multiline ? 'flex-start' : 'center',
-          },
-        ]}
-      >
-        {leading ?? (isSearch ? <Icon name="search" size={18} tone="tertiary" /> : null)}
+      <SurfaceLevelContext.Provider value="sunken">
+        <View
+          style={[
+            styles.row,
+            {
+              minHeight: theme.spacing.huge,
+              borderRadius: isSearch ? theme.radius.md : theme.radius.sm,
+              borderWidth: theme.hairline,
+              borderColor,
+              backgroundColor: theme.colors.surfaceSunken,
+              paddingHorizontal: theme.spacing.md,
+              paddingVertical: hasTrailingButton ? theme.spacing.xxs : theme.spacing.sm,
+              gap: theme.spacing.sm,
+              alignItems: multiline ? 'flex-start' : 'center',
+            },
+          ]}
+        >
+          {leading ?? (isSearch ? <Icon name="search" size={18} tone="tertiary" /> : null)}
 
-        <TextInput
-          ref={effectiveInputRef}
-          testID={testID}
-          value={value}
-          onChangeText={onChangeText}
-          placeholder={placeholder}
-          placeholderTextColor={theme.colors.textTertiary}
-          selectionColor={theme.colors.accent}
-          cursorColor={theme.colors.accent}
-          secureTextEntry={secure}
-          editable={editable ?? !disabled}
-          multiline={multiline}
-          keyboardType={keyboardType}
-          autoComplete={autoComplete}
-          returnKeyType={returnKeyType}
-          onSubmitEditing={onSubmitEditing}
-          autoFocus={autoFocus}
-          maxLength={maxLength}
-          selection={selection}
-          onSelectionChange={onSelectionChange}
-          autoCapitalize={autoCapitalize}
-          autoCorrect={false}
-          spellCheck={false}
-          accessibilityLabel={accessibilityLabel}
-          accessibilityHint={[hint, error].filter(Boolean).join(' ') || undefined}
-          accessibilityState={{ disabled: inert }}
-          {...(Platform.OS === 'web'
-            ? ({
-                'aria-invalid': Boolean(error),
-                ...(describedById ? { 'aria-describedby': describedById } : null),
-                // `disabled` keeps the house pattern (out of tab order);
-                // a merely non-editable field takes `aria-readonly` and
-                // stays tabbable/readable, matching `editable` semantics.
-                ...(disabled
-                  ? { 'aria-disabled': true, tabIndex: -1 }
-                  : editable === false
-                    ? { 'aria-readonly': true }
-                    : null),
-              } as Record<string, unknown>)
-            : null)}
-          onFocus={(event) => {
-            setFocused(true);
-            onFocus?.(event);
-          }}
-          onBlur={(event) => {
-            setFocused(false);
-            onBlur?.(event);
-          }}
-          style={inputTextStyle}
-        />
+          <TextInput
+            ref={mergedInputRef}
+            testID={testID}
+            value={value}
+            onChangeText={onChangeText}
+            placeholder={placeholder}
+            placeholderTextColor={theme.colors.textTertiary}
+            selectionColor={theme.colors.accent}
+            cursorColor={theme.colors.accent}
+            secureTextEntry={secure}
+            editable={editable ?? !disabled}
+            multiline={multiline}
+            keyboardType={keyboardType}
+            autoComplete={autoComplete}
+            returnKeyType={returnKeyType}
+            onSubmitEditing={onSubmitEditing}
+            autoFocus={autoFocus}
+            maxLength={maxLength}
+            selection={selection}
+            onSelectionChange={onSelectionChange}
+            autoCapitalize={autoCapitalize}
+            autoCorrect={false}
+            spellCheck={false}
+            accessibilityLabel={accessibilityLabel}
+            accessibilityHint={[hint, error].filter(Boolean).join(' ') || undefined}
+            accessibilityState={{ disabled: inert }}
+            {...(Platform.OS === 'web'
+              ? ({
+                  'aria-invalid': Boolean(error),
+                  ...(describedById ? { 'aria-describedby': describedById } : null),
+                  // `disabled` keeps the house pattern (out of tab order);
+                  // a merely non-editable field takes `aria-readonly` and
+                  // stays tabbable/readable, matching `editable` semantics.
+                  ...(disabled
+                    ? { 'aria-disabled': true, tabIndex: -1 }
+                    : editable === false
+                      ? { 'aria-readonly': true }
+                      : null),
+                } as Record<string, unknown>)
+              : null)}
+            onFocus={(event) => {
+              setFocused(true);
+              onFocus?.(event);
+            }}
+            onBlur={(event) => {
+              setFocused(false);
+              onBlur?.(event);
+            }}
+            style={inputTextStyle}
+          />
 
-        {trailing ??
-          (showSecureToggle ? (
-            <IconButton
-              label={secureToggleLabel ?? (secure ? 'Show text' : 'Hide text')}
-              size={36}
-              disabled={disabled}
-              onPress={() => onSecureToggle?.()}
-            >
-              <Icon name={revealIcon} size={18} tone="tertiary" />
-            </IconButton>
-          ) : showClear ? (
-            <IconButton
-              label={clearAccessibilityLabel}
-              size={36}
-              onPress={() => {
-                onClear?.();
-                refocusInput();
-              }}
-            >
-              <Icon name="close" size={16} tone="tertiary" />
-            </IconButton>
-          ) : null)}
-      </View>
+          {trailing ??
+            (showSecureToggle ? (
+              <IconButton
+                label={secureToggleLabel ?? (secure ? 'Show text' : 'Hide text')}
+                size={36}
+                disabled={disabled}
+                onPress={() => onSecureToggle?.()}
+              >
+                <Icon name={revealIcon} size={18} tone="tertiary" />
+              </IconButton>
+            ) : showClear ? (
+              <IconButton
+                label={clearAccessibilityLabel}
+                size={36}
+                disabled={inert}
+                onPress={() => {
+                  onClear?.();
+                  refocusInput();
+                }}
+              >
+                <Icon name="close" size={16} tone="tertiary" />
+              </IconButton>
+            ) : null)}
+        </View>
+      </SurfaceLevelContext.Provider>
 
       {Platform.OS === 'web' ? (
         <Text accessibilityLiveRegion="polite" style={styles.srOnly} testID="textfield-live-region">
           {error ?? ''}
         </Text>
       ) : null}
-      {error ? (
-        <Text variant="caption" tone="danger" nativeID={descriptionId} {...nativeDuplicateHiding}>
-          {error}
-        </Text>
-      ) : hint ? (
-        <Text variant="caption" tone="tertiary" nativeID={descriptionId} {...nativeDuplicateHiding}>
-          {hint}
-        </Text>
+      {error || hint ? (
+        <View style={hintHeight != null ? { minHeight: hintHeight } : undefined}>
+          {error ? (
+            <Text
+              variant="caption"
+              tone="danger"
+              nativeID={descriptionId}
+              {...nativeDuplicateHiding}
+            >
+              {error}
+            </Text>
+          ) : (
+            <Text
+              variant="caption"
+              tone="tertiary"
+              nativeID={descriptionId}
+              {...nativeDuplicateHiding}
+              onTextLayout={captureHintHeight}
+            >
+              {hint}
+            </Text>
+          )}
+        </View>
       ) : null}
 
       {footer}

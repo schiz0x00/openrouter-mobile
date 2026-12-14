@@ -17,8 +17,13 @@ import { AppState } from 'react-native';
 import { QueryClient } from '@tanstack/query-core';
 import * as SecureStore from 'expo-secure-store';
 import * as Clipboard from 'expo-clipboard';
+import { Image } from 'expo-image';
 import { LOADED_URIS, loadedEpoch, markLoaded } from '../../catalog/vendorLogos';
-import { rememberCopiedSecret, resetClipboardSecretRegistry } from '../clipboardSecret';
+import {
+  rememberCopiedSecret,
+  rememberCopiedSecretSecondary,
+  resetClipboardSecretRegistry,
+} from '../clipboardSecret';
 
 import {
   clearAllLocalData,
@@ -34,7 +39,7 @@ import {
   isCredentialSupersessionCurrent,
 } from '../credentialSupersession';
 import { isAppStorageWriteSuppressed } from '../storageWriteSuppression';
-import { loadCredential, loadProfile, saveCredential } from '../vault';
+import { clearCredential, loadCredential, loadProfile, saveCredential } from '../vault';
 
 jest.mock('expo-clipboard', () => {
   const state = { current: '' };
@@ -176,8 +181,16 @@ describe('clearAllLocalData', () => {
     expect(result.keychainCleared).toBe(true);
     expect(result.cacheCleared).toBe(true);
     expect(result.queriesDiscarded).toBe(3);
+    // Exactly the keys seeded above. The two web coordination keys in
+    // `PERSISTED_STORAGE_KEYS` were not seeded here (and are never counted
+    // even when present — see the coordination-keys test below).
     expect(result.storageKeysRemoved).toEqual(
-      expect.arrayContaining([...PERSISTED_STORAGE_KEYS, 'or.someFutureKey.v1'])
+      expect.arrayContaining([
+        'or.credentialProfile.v1',
+        'or.theme.v1',
+        'or.appVisibility.v1',
+        'or.someFutureKey.v1',
+      ])
     );
   });
 
@@ -275,6 +288,164 @@ describe('clearAllLocalData', () => {
     // The mutation's write landed *before* the clear, so nothing resurrects.
     expect(client.getQueryCache().getAll()).toHaveLength(0);
     expect(client.getQueryData(['credits'])).toBeUndefined();
+  });
+
+  describe('mutation settle wait (subscribe, not poll)', () => {
+    /**
+     * A minimal client double whose mutation cache is one array the test
+     * flips from `pending` to settled. `subscribeMode` models the three
+     * cache shapes the settle wait must handle: a real TanStack cache
+     * (`present`), a minimal double with no `subscribe` (`absent`), and one
+     * whose `subscribe` throws (`throws`); `flipOnSubscribe` models a
+     * mutation settling in the window between subscription and first check.
+     */
+    function makeSettleStub(
+      mutations: { state: { status: string } }[],
+      options: {
+        subscribeMode?: 'present' | 'absent' | 'throws';
+        flipOnSubscribe?: boolean;
+      } = {}
+    ) {
+      let listener: (() => void) | null = null;
+      const unsubscribe = jest.fn(() => {
+        listener = null;
+      });
+      const getAll = jest.fn(() => mutations);
+      const subscribe = jest.fn((cb: () => void) => {
+        if (options.subscribeMode === 'throws') throw new Error('subscribe unavailable');
+        listener = cb;
+        if (options.flipOnSubscribe) mutations[0] = { state: { status: 'success' } };
+        return unsubscribe;
+      });
+      const mutationCache = {
+        getAll,
+        ...(options.subscribeMode === 'absent' ? {} : { subscribe }),
+      };
+      const stub = {
+        cancelQueries: jest.fn(async () => undefined),
+        // A real `clear()` empties the mutation cache; mirror that so the
+        // wipe's post-clear verification reads an empty cache, not the
+        // settled-but-present entries the test arranged.
+        clear: jest.fn(() => {
+          mutations.length = 0;
+        }),
+        getQueryCache: () => ({ getAll: () => [] }),
+        getMutationCache: () => mutationCache,
+      };
+      return {
+        stub,
+        getAll,
+        subscribe,
+        unsubscribe,
+        notify: () => listener?.(),
+      };
+    }
+
+    async function until(condition: () => boolean): Promise<void> {
+      for (let i = 0; i < 100 && !condition(); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(condition()).toBe(true);
+    }
+
+    it('resolves on a mutation-cache event without polling getAll every 10ms', async () => {
+      const mutations = [{ state: { status: 'pending' } }];
+      const { stub, getAll, subscribe, unsubscribe, notify } = makeSettleStub(mutations);
+
+      let settled = false;
+      const wiping = clearAllLocalData(stub).then((result) => {
+        settled = true;
+        return result;
+      });
+      await until(() => subscribe.mock.calls.length === 1);
+      const callsAtSubscribe = getAll.mock.calls.length;
+
+      // Busy-waiting would re-read the cache ~6 times in 60ms; the evented
+      // wait reads nothing until the cache actually says something.
+      await new Promise((r) => setTimeout(r, 60));
+      expect(settled).toBe(false);
+      expect(getAll.mock.calls.length).toBe(callsAtSubscribe);
+
+      mutations[0] = { state: { status: 'success' } };
+      notify();
+      const result = await wiping;
+
+      expect(result.ok).toBe(true);
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not miss a mutation that settles between subscribe and the first check', async () => {
+      const mutations = [{ state: { status: 'pending' } }];
+      const { stub, unsubscribe } = makeSettleStub(mutations, { flipOnSubscribe: true });
+
+      const result = await clearAllLocalData(stub);
+
+      expect(result.ok).toBe(true);
+      expect(result.errors.join(' ')).not.toMatch(/still finishing/i);
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls back to polling when the mutation cache has no subscribe', async () => {
+      const mutations = [{ state: { status: 'pending' } }];
+      const { stub, getAll } = makeSettleStub(mutations, { subscribeMode: 'absent' });
+
+      let settled = false;
+      const wiping = clearAllLocalData(stub).then((result) => {
+        settled = true;
+        return result;
+      });
+      // The poll is observable: repeated reads while still pending.
+      await until(() => getAll.mock.calls.length >= 3);
+      expect(settled).toBe(false);
+
+      mutations[0] = { state: { status: 'success' } };
+      const result = await wiping;
+      expect(result.ok).toBe(true);
+    });
+
+    it('falls back to polling when subscribe throws', async () => {
+      const mutations = [{ state: { status: 'pending' } }];
+      const { stub, getAll, subscribe } = makeSettleStub(mutations, { subscribeMode: 'throws' });
+
+      const wiping = clearAllLocalData(stub);
+      await until(() => getAll.mock.calls.length >= 3);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+
+      mutations[0] = { state: { status: 'success' } };
+      const result = await wiping;
+      expect(result.ok).toBe(true);
+    });
+
+    it('still honours the 2s bound on the subscribe path and unsubscribes', async () => {
+      const mutations = [{ state: { status: 'pending' } }];
+      const { stub, unsubscribe, notify } = makeSettleStub(mutations);
+
+      jest.useFakeTimers();
+      try {
+        let settled = false;
+        const wiping = clearAllLocalData(stub).then((result) => {
+          settled = true;
+          return result;
+        });
+        // A cache event that still reports pending must not settle early.
+        await jest.advanceTimersByTimeAsync(100);
+        notify();
+        await jest.advanceTimersByTimeAsync(100);
+        expect(settled).toBe(false);
+
+        for (let i = 0; i < 40 && !settled; i++) {
+          await jest.advanceTimersByTimeAsync(100);
+        }
+        expect(settled).toBe(true);
+
+        const result = await wiping;
+        expect(result.ok).toBe(false);
+        expect(result.errors.join(' ')).toMatch(/still finishing/i);
+        expect(unsubscribe).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
   });
 
   it('bumps the wipe generation so superseded mutation handlers can refuse to write', async () => {
@@ -424,6 +595,31 @@ describe('clearAllLocalData', () => {
     const result = await clearAllLocalData(makeClient());
 
     expect(result.storageKeysRemoved).toEqual([PERSISTED_STORAGE_KEYS[0]]);
+  });
+
+  it('sweeps the cross-tab coordination keys without counting them as removed', async () => {
+    // Both web coordination keys are inventoried as persisted keys and are
+    // swept like any other `or.` key — but never counted in
+    // `storageKeysRemoved`: they are rewritten during the wipe itself and
+    // again by the caller's follow-up `disconnect()` after the sweep, so
+    // counting them would claim a clean removal the full Settings flow
+    // only achieves once it clears the rewritten copies after that
+    // reconciliation. The count must stay conservative; the sweep must
+    // still delete the stale copies present at wipe time.
+    expect(PERSISTED_STORAGE_KEYS).toEqual(
+      expect.arrayContaining(['or.credentialCleared.v1', 'or.credentialWipe.v1'])
+    );
+    const { async: asyncStorage } = rawStores();
+    asyncStorage.set('or.credentialCleared.v1', '{"type":"cleared","nonce":"n","at":1}');
+    asyncStorage.set('or.credentialWipe.v1', '1234567890');
+    asyncStorage.set('or.theme.v1', 'dark');
+
+    const result = await clearAllLocalData(makeClient());
+
+    expect(result.ok).toBe(true);
+    expect(asyncStorage.has('or.credentialCleared.v1')).toBe(false);
+    expect(asyncStorage.has('or.credentialWipe.v1')).toBe(false);
+    expect(result.storageKeysRemoved).toEqual(['or.theme.v1']);
   });
 
   it('leaves storage it does not own alone', async () => {
@@ -596,6 +792,82 @@ describe('clearAllLocalData', () => {
       }
     });
   });
+
+  describe('a wedged SecureStore op ahead of the wipe', () => {
+    it('bounds the wipe keychain clear at the enqueue deadline instead of hanging', async () => {
+      // The vault queue is serialised: a native write that never settles
+      // holds every later mutation's slot behind it. The wipe's
+      // `clearCredential()` enqueues behind that wedged write, so its slot —
+      // and the in-slot timeout races inside it — never start. The contract
+      // (vault.test.ts pins it for `clearCredential()` itself) is that the
+      // enqueue-time deadline still bounds the caller: the wipe must resolve
+      // with `keychainCleared: false` and the refused-delete line in
+      // `errors`, complete the rest of the sweep, and never hang or reject.
+      await saveCredential(RAW_KEY, PROFILE);
+      const { secure } = rawStores();
+      expect(secure.get('or.credential.v1')).toBe(RAW_KEY);
+
+      const setItemAsync = (SecureStore as unknown as { setItemAsync: jest.Mock }).setItemAsync;
+      const originalSetItem = setItemAsync.getMockImplementation();
+      let releaseWrite: () => void = () => {};
+      const wedgedWrite = new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      setItemAsync.mockImplementationOnce(async (key: string, value: string) => {
+        await wedgedWrite;
+        secure.set(key, value);
+      });
+
+      jest.useFakeTimers();
+      try {
+        // Enqueue the wedged save and let its own caller deadline elapse:
+        // the caller is told it timed out, but the queue tail still waits on
+        // the underlying native write, which has not settled.
+        const saving = saveCredential(RAW_KEY, PROFILE);
+        const savingAssertion = expect(saving).rejects.toThrow(/timed out/i);
+        await jest.advanceTimersByTimeAsync(5_000);
+        await savingAssertion;
+
+        let settled = false;
+        const wiping = clearAllLocalData(makeClient()).then((result) => {
+          settled = true;
+          return result;
+        });
+        // Each advance fires the next 5s deadline the wipe reaches: the two
+        // credential-capture reads (each bounded awaiting the wedged queue),
+        // then the clear's enqueue deadline.
+        for (let i = 0; i < 30 && !settled; i++) {
+          await jest.advanceTimersByTimeAsync(5_000);
+        }
+        expect(settled).toBe(true);
+        const result = await wiping;
+
+        expect(result.ok).toBe(false);
+        expect(result.keychainCleared).toBe(false);
+        expect(result.errors).toContain(
+          'The secure store refused the delete. The key may still be on this device.'
+        );
+        // The rest of the wipe still completed behind the bounded clear.
+        expect(result.cacheCleared).toBe(true);
+        // The clear's slot never started, so the entry is honestly still
+        // there — exactly what the refused-delete line above reports.
+        expect(secure.has('or.credential.v1')).toBe(true);
+      } finally {
+        jest.useRealTimers();
+        if (originalSetItem) setItemAsync.mockImplementation(originalSetItem);
+        // Release the wedged write so the queue drains: the wipe's clear
+        // slot still applies, in order, after the abandoned write lands.
+        // Left wedged, it would poison every later vault call in this file.
+        releaseWrite();
+      }
+
+      for (let i = 0; i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      expect(secure.has('or.credential.v1')).toBe(false);
+      expect(await loadCredential()).toBeNull();
+    });
+  });
 });
 
 describe('wipe with a registered clipboard secret', () => {
@@ -620,7 +892,10 @@ describe('wipe with a registered clipboard secret', () => {
     const result = await clearAllLocalData(new QueryClient());
     expect(result.ok).toBe(false);
     expect(result.errors.join(' ')).toMatch(/clipboard/i);
-    // Registration survived the failed wipe for a later retry.
+    // The one rejected read fails the *first* sweep; the post-capture sweep
+    // then reads fine and clears the copy — but the wipe still reports the
+    // failure, because either sweep failing is reported (see step 3c).
+    expect(clip.__state.current).toBe('');
     clip.getStringAsync.mockResolvedValue(RAW_KEY);
     resetClipboardSecretRegistry();
   });
@@ -650,12 +925,80 @@ describe('wipe with a registered clipboard secret', () => {
     };
     clip.__state.current = RAW_KEY;
     resetClipboardSecretRegistry();
+    // The before-capture sweep has nothing to compare against and takes
+    // the empty path without reading; the single rejection therefore
+    // lands on the after-capture compare read, which fails and restores
+    // the registration — the copy remains and the failure is reported.
     clip.getStringAsync.mockRejectedValueOnce(new Error('clipboard busy'));
     const result = await clearAllLocalData(makeClient());
     expect(result.ok).toBe(false);
     expect(result.errors.join(' ')).toMatch(/clipboard/i);
     expect(clip.__state.current).toBe(RAW_KEY);
     clip.getStringAsync.mockResolvedValue(RAW_KEY);
+    resetClipboardSecretRegistry();
+  });
+
+  it('clears a live pasted (secondary) secret before registering the captured connected secret', async () => {
+    // A BYOK key pasted seconds ago sits in the secondary slot with the
+    // clipboard holding *it*, not the connected key. Registering the
+    // captured connected secret would replace that slot, so the wipe
+    // sweeps first (against the live secondary registration) and only then
+    // registers the capture and sweeps again — both secrets are covered
+    // and neither sweep reports a failure.
+    await saveCredential(RAW_KEY, PROFILE);
+    const PASTED_KEY = 'sk-or-v1-ccccccccccccccccdddddddddddddddd';
+    const clip = Clipboard as unknown as { __state: { current: string } };
+    clip.__state.current = PASTED_KEY;
+    resetClipboardSecretRegistry();
+    rememberCopiedSecretSecondary(PASTED_KEY);
+    const result = await clearAllLocalData(makeClient());
+    expect(result.ok).toBe(true);
+    expect(result.errors.join(' ')).not.toMatch(/clipboard/i);
+    expect(clip.__state.current).toBe('');
+    resetClipboardSecretRegistry();
+  });
+
+  it('retries a failed credential capture once and still compare-clears a prior-process copy', async () => {
+    // First keychain read throws (transient), the retry succeeds: only a
+    // successful read may settle absence, and here the retry returns the
+    // secret, so the prior-process copy is compare-cleared as usual.
+    const { secure } = rawStores();
+    await clearCredential(); // drop any mirror a previous test left behind
+    secure.set('or.credential.v1', RAW_KEY);
+    const getItemAsync = (SecureStore as unknown as { getItemAsync: jest.Mock }).getItemAsync;
+    getItemAsync.mockRejectedValueOnce(new Error('keystore busy'));
+    const clip = Clipboard as unknown as { __state: { current: string } };
+    clip.__state.current = RAW_KEY;
+    resetClipboardSecretRegistry();
+    const result = await clearAllLocalData(makeClient());
+    expect(result.ok).toBe(true);
+    expect(result.errors.join(' ')).not.toMatch(/clipboard/i);
+    expect(clip.__state.current).toBe('');
+    resetClipboardSecretRegistry();
+  });
+
+  it('reports the clipboard as not cleared when the credential capture fails twice', async () => {
+    // Both capture reads throw: inconclusive, not absence. No secret is
+    // registered, so neither sweep can compare against the connected key
+    // and both take the empty path's `true` without looking — the failed
+    // capture must force the honest clipboard failure instead of letting
+    // that `true` settle the wipe as clean while the copy stays pasteable.
+    const { secure } = rawStores();
+    await clearCredential(); // drop any mirror a previous test left behind
+    secure.set('or.credential.v1', RAW_KEY);
+    const getItemAsync = (SecureStore as unknown as { getItemAsync: jest.Mock }).getItemAsync;
+    getItemAsync
+      .mockRejectedValueOnce(new Error('keystore busy'))
+      .mockRejectedValueOnce(new Error('keystore busy'));
+    const clip = Clipboard as unknown as { __state: { current: string } };
+    clip.__state.current = RAW_KEY;
+    resetClipboardSecretRegistry();
+    const result = await clearAllLocalData(makeClient());
+    expect(result.ok).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/clipboard/i);
+    // Nothing could compare against the copy, so it remains — reported,
+    // never silently waved through.
+    expect(clip.__state.current).toBe(RAW_KEY);
     resetClipboardSecretRegistry();
   });
 
@@ -713,5 +1056,34 @@ describe('wipe with vendor logo caches', () => {
     expect(result.errors.join(' ')).not.toMatch(/cached images/i);
     expect(LOADED_URIS.has('https://example.test/logo.png')).toBe(false);
     expect(loadedEpoch()).toBe(epochBefore + 1);
+  });
+
+  it('does not hang when a native image-cache clear never settles: the 5s deadline reports the partial failure', async () => {
+    // Both expo-image clears race the same 5s storage deadline as the
+    // AsyncStorage calls: a wedged `clearDiskCache` must complete the wipe
+    // with the cached-images line reported, not hold Delete-all open.
+    const spy = jest
+      .spyOn(Image, 'clearDiskCache')
+      .mockImplementation(() => new Promise<boolean>(() => {}));
+    jest.useFakeTimers();
+    try {
+      let settled = false;
+      const wiping = clearAllLocalData(makeClient()).then((result) => {
+        settled = true;
+        return result;
+      });
+      for (let i = 0; i < 30 && !settled; i++) {
+        await jest.advanceTimersByTimeAsync(5_000);
+      }
+      expect(settled).toBe(true);
+      const result = await wiping;
+      expect(result.ok).toBe(false);
+      expect(result.errors.join(' ')).toMatch(/cached images/i);
+      // The rest of the wipe still completed behind the timed-out clear.
+      expect(result.cacheCleared).toBe(true);
+    } finally {
+      jest.useRealTimers();
+      spy.mockRestore();
+    }
   });
 });

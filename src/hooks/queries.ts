@@ -121,6 +121,11 @@ import {
 } from '../lib/storage/clearAll';
 import type { CredentialTier } from '../lib/storage/vault';
 import { useCredentialEpoch, useCredentialStore } from '../state/credential';
+import {
+  currentCredentialWriteRevocation,
+  isCredentialWriteRevocationCurrent,
+  subscribeCredentialWriteRevocation,
+} from './credentialWriteRevocation';
 import { queryKeys } from './queryKeys';
 import { useIsAppActive, useIsOnline, useTabFocused } from './useTabWarm';
 
@@ -224,9 +229,35 @@ export const REFETCH_INTERVALS = {
  * are already fresh without a 60s refetch cadence. One shared constant per
  * hook keeps `staleTime` and the tab-return threshold from drifting apart.
  */
-const WORKSPACE_BUDGETS_STALE_TIME = 5 * 60_000;
-const GUARDRAIL_COUNTS_STALE_TIME = 5 * 60_000;
-const GUARDRAIL_ASSIGNMENTS_STALE_TIME = 5 * 60_000;
+// Exported so callers that stale-gate a manual refresh by hand (the
+// guardrails screen's pull-to-refresh) read the same windows the hooks
+// themselves use, instead of mirroring a duplicate literal that can drift.
+export const WORKSPACE_BUDGETS_STALE_TIME = 5 * 60_000;
+export const GUARDRAIL_COUNTS_STALE_TIME = 5 * 60_000;
+export const GUARDRAIL_ASSIGNMENTS_STALE_TIME = 5 * 60_000;
+export const ORGANIZATION_MEMBERS_STALE_TIME = 5 * 60_000;
+export const ALL_API_KEYS_STALE_TIME = 5 * 60_000;
+export const ALL_ORGANIZATION_MEMBERS_STALE_TIME = 5 * 60_000;
+export const WORKSPACES_STALE_TIME = 5 * 60_000;
+
+/**
+ * Deterministic return-edge stagger buckets (250 ms steps, like the
+ * per-workspace budgets stagger) for the guardrail screen's secondary
+ * reads. One commit returning after >5 minutes makes every one of these
+ * hooks stale at once — the guardrails list, two full assignment-count
+ * walks, the workspaces list, both picker rosters, and two assignment
+ * walks per expanded card — so fixed buckets for the singleton reads and a
+ * per-id hash bucket per card keep them from firing in the same frame.
+ * `useRefetchWhenFocused` cancels the timer on blur/unmount, so a walk
+ * that is no longer needed never fires.
+ */
+const GUARDRAIL_RETURN_STAGGER_MS = {
+  guardrails: 250,
+  counts: 500,
+  workspaces: 750,
+  allKeys: 1_000,
+  allMembers: 1_250,
+} as const;
 
 /** Milliseconds of a server-named `Retry-After` wait still ahead of us. */
 function retryAfterRemaining(error: unknown): number {
@@ -321,9 +352,11 @@ type TabReturnQuery = {
  * one `useTabFocused()` subscription (the per-workspace budgets cards,
  * which hoist focus so each opened card holds exactly one) can reuse the
  * rising-edge logic without paying for a second subscription per card.
- * `refetchDelayMs` staggers the rising-edge refetch (see
- * `useWorkspaceBudgetsWithEpoch`); the Retry-After timer below is not
- * delayed — it already fires at the server-named moment.
+ * `refetchDelayMs` staggers both the rising-edge refetch (see
+ * `useWorkspaceBudgetsWithEpoch`) and the Retry-After timer below: the
+ * server-named wait is a minimum, so firing `refetchDelayMs` past it is
+ * compliant, and cards that burst-blocked together do not re-fire into a
+ * fresh 429 in the same millisecond.
  */
 function useRefetchWhenFocused(
   query: TabReturnQuery,
@@ -389,14 +422,27 @@ function useRefetchWhenFocused(
     if (!enabled || !foreground || !isOnline) return;
     const remaining = retryAfterRemaining(error);
     if (remaining <= 0) return;
+    // Staggered like the rising edge: burst rate-limiting several cards
+    // stores near-identical deadlines, so the same per-id `refetchDelayMs`
+    // spreads the deadline refetches instead of refiring them together.
     const timer = setTimeout(() => {
       if (retryAfterRemaining(error) > 0) return;
       const isStale =
         queryIsStale ?? (dataUpdatedAt === 0 || Date.now() - dataUpdatedAt > staleTime);
       if (isStale) void refetch();
-    }, remaining);
+    }, remaining + refetchDelayMs);
     return () => clearTimeout(timer);
-  }, [enabled, foreground, isOnline, queryIsStale, dataUpdatedAt, staleTime, error, refetch]);
+  }, [
+    enabled,
+    foreground,
+    isOnline,
+    queryIsStale,
+    dataUpdatedAt,
+    staleTime,
+    error,
+    refetch,
+    refetchDelayMs,
+  ]);
 }
 
 /** `useRefetchWhenFocused` with its own `useTabFocused()` read — the common case. */
@@ -764,9 +810,13 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
   // comparison would flip — resuming polls on an immutable window for the
   // rest of the session. (Comparison only; the memoised `derivedRange`
   // above is untouched.)
-  const liveCurrentStart = buildTimeRange(range, nowBucketStart(range, new Date())).start;
+  // Computed lazily inside the short-circuited comparison: derived-window
+  // hooks (the majority) pass no explicit range, and building a live range
+  // per render for a discarded result is pure cost on scrub-rate renders.
   const isPreviousPeriod =
-    explicitRange !== undefined && explicitRange.end.getTime() <= liveCurrentStart.getTime();
+    explicitRange !== undefined &&
+    explicitRange.end.getTime() <=
+      buildTimeRange(range, nowBucketStart(range, new Date())).start.getTime();
 
   const query = useQuery<
     { rows: AnalyticsRow[]; truncated: boolean; rowCount: number | null },
@@ -979,11 +1029,13 @@ export function useModels(
     // from refetching for nobody.
     refetchOnWindowFocus: focused,
     refetchOnReconnect: focused,
-    // The catalog is hundreds of rows; structural sharing deep-compares it on
-    // every refetch for no visible gain, and the persisted-cache layer defers
-    // this query's stringify off the commit frame (`meta.persist: 'deferred'`,
-    // honoured by `lib/storage/queryCache.ts`).
-    structuralSharing: false,
+    // Structural sharing stays ON: the catalog is hundreds of rows, but the
+    // memoised `ModelRow` bails out only while unchanged rows keep their
+    // identity — `structuralSharing: false` rebuilt every row object on each
+    // hourly refetch and re-rendered the whole visible list mid-scroll. The
+    // deep-compare runs once per fetch against a payload whose JSON.parse
+    // already dominates that cost, and the persisted-cache fingerprint is
+    // stringify-based, not identity-based.
     meta: { persist: 'deferred' },
   });
   // Navigation-focus edge only: TanStack's focused policies above own the
@@ -1054,6 +1106,25 @@ export function useProviderIconsUpdatedAt(enabled = true): number {
 }
 
 /**
+ * One subscription carrying everything a screen that needs fresh icons on
+ * pull-to-refresh needs: the map, the success stamp, and the read's error
+ * (for its Retry-After cooldown). Subscribing twice — `useProviderIcons` +
+ * `useProviderIconsUpdatedAt` — registers two `useTabFocused` /
+ * `useRefetchOnTabReturn` subscriptions whose tab-return `refetch()` calls
+ * race and cancel/restart each other; screens that also need the error for
+ * refresh gating should take this single-observer hook instead of adding a
+ * third disabled observer on the same key.
+ */
+export function useProviderIconsWithMeta(enabled = true) {
+  const query = useProviderIconsQuery(enabled);
+  return {
+    icons: query.data ?? EMPTY_ICONS,
+    dataUpdatedAt: query.dataUpdatedAt,
+    error: query.error,
+  };
+}
+
+/**
  * One model, seeded from the catalog.
  *
  * `/model/{id}` answers the same record the `/models` list already holds, so
@@ -1121,12 +1192,14 @@ export function useModel(modelId: string | null) {
     if (!modelId || !listed) return;
     const state = client.getQueryState(queryKeys.model(modelId));
     if (!state || listed.updatedAt <= state.dataUpdatedAt) return;
-    // Cancel any in-flight detail fetch first: it snapshots pre-refresh
+    // Cancel any in-flight detail fetch first (`exact: true`: the endpoints
+    // key extends this one, and a prefix cancel would abort its fetch and
+    // strand Providers on a skeleton — see `useModelEndpoints`): it snapshots pre-refresh
     // state, and if it resolved after this seed it would stamp a *later*
     // `dataUpdatedAt` with the older record — after which the guard above
     // (`listed.updatedAt <= state.dataUpdatedAt`) would permanently block
     // the newer catalog record from re-seeding.
-    void client.cancelQueries({ queryKey: queryKeys.model(modelId) });
+    void client.cancelQueries({ queryKey: queryKeys.model(modelId), exact: true });
     client.setQueryData(queryKeys.model(modelId), listed.model, {
       updatedAt: listed.updatedAt,
     });
@@ -1294,6 +1367,8 @@ const API_KEY_HASH_RE = /^[A-Za-z0-9_-]{1,128}$/;
  */
 export function useApiKey(hash: string | null, tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
+  const focused = useTabFocused();
+  const appActive = useIsAppActive();
   // Defense in depth (#10): the key-detail screen already gates on the
   // same charset/length check and keeps its list-matched bypass at the
   // call site (`listed`), but folding it into `enabled` here means a
@@ -1325,8 +1400,12 @@ export function useApiKey(hash: string | null, tier: CredentialTier | null, enab
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     // The update mutation invalidates this key beside the list, so an edit made
-    // here is visible here. No cadence of its own: the list beside it is what
-    // re-reads on a timer.
+    // here is visible here. The detail carries its own 5-minute cadence (the
+    // list's), gated on focus+active like the list: a beyond-page key's detail
+    // screen switches the list observer off, so with no interval here its
+    // spend meter, day/week/month windows and expiry chip would freeze for
+    // the screen's whole foreground lifetime.
+    refetchInterval: gatedPollInterval(focused && appActive, REFETCH_INTERVALS.keyList),
   });
   useRefetchOnTabReturn(query, 30_000, apiKeyEnabled);
   return query;
@@ -1600,9 +1679,28 @@ export function useDeleteApiKey(tier: CredentialTier | null) {
  */
 export type ListWithTotal<T> = T[] & { totalCount: number | null };
 
-/** Attaches the server total to a fetched page without mutating the source array. */
+/**
+ * Attaches the server total to a fetched page without mutating the source array.
+ *
+ * Keyed on the underlying rows' identity: structural sharing preserves the
+ * rows array across a background refetch that changed only `total_count`,
+ * and screens anchor their loaded extra pages to this array's identity
+ * (`anchoredPage`). Returning the previous array (with its `totalCount`
+ * updated) keeps that anchor — and every page + scroll position beyond
+ * page 1 — across a total-only refetch, instead of silently resetting to
+ * page 1 because the number beside the page changed.
+ */
+const withTotalCache = new WeakMap<object, ListWithTotal<unknown>>();
+
 export function withTotal<T>(rows: readonly T[], totalCount: number | null): ListWithTotal<T> {
-  return Object.assign([...rows], { totalCount });
+  const cached = withTotalCache.get(rows) as ListWithTotal<T> | undefined;
+  if (cached) {
+    if (cached.totalCount !== totalCount) cached.totalCount = totalCount;
+    return cached;
+  }
+  const created = Object.assign([...rows], { totalCount });
+  withTotalCache.set(rows, created as ListWithTotal<unknown>);
+  return created;
 }
 
 /**
@@ -1842,10 +1940,10 @@ export function useOrganizationMembers(tier: CredentialTier | null, enabled = tr
     enabled: membersEnabled,
     queryFn: async ({ signal }) =>
       normalizeListResponse<OrganizationMember>(await fetchOrganizationMembers({}, signal)),
-    staleTime: 5 * 60_000,
+    staleTime: ORGANIZATION_MEMBERS_STALE_TIME,
     // The roster is other people's email addresses: keep it in memory only
     // briefly once unmounted, instead of the 30-minute default retention.
-    gcTime: 5 * 60_000,
+    gcTime: ORGANIZATION_MEMBERS_STALE_TIME,
     // Focus-gated: this is a stack screen that stays mounted under screens
     // it pushes, and window focus (AppState) knows nothing of navigation —
     // an unconditional `true` refetched the covered screen on every
@@ -1858,7 +1956,7 @@ export function useOrganizationMembers(tier: CredentialTier | null, enabled = tr
     // the memoised cards/memos downstream — disabling it rebuilt every
     // row on every refetch.
   });
-  useRefetchOnTabReturn(query, 5 * 60_000, membersEnabled);
+  useRefetchOnTabReturn(query, ORGANIZATION_MEMBERS_STALE_TIME, membersEnabled);
   const data = useMemo(
     () => (query.data ? withTotal(query.data.data, query.data.totalCount) : undefined),
     [query.data]
@@ -1878,12 +1976,12 @@ export function useAllApiKeys(tier: CredentialTier | null, enabled = true) {
     queryKey: ['keys', 'list-all', tier ?? 'none', epoch],
     enabled: allKeysEnabled,
     queryFn: ({ signal }) => fetchAllApiKeys(signal),
-    staleTime: 5 * 60_000,
+    staleTime: ALL_API_KEYS_STALE_TIME,
     // Same short retention as its picker sibling
     // `useAllOrganizationMembers`: this roster is only called from the
     // guardrails picker, and the full account key list should not linger
     // for the client's 30-minute default after the picker closes.
-    gcTime: 5 * 60_000,
+    gcTime: ALL_API_KEYS_STALE_TIME,
     // Picker rosters stay enabled for the whole expanded lifetime of a
     // guardrail card, so opting out of focus/reconnect refetch served
     // keys/members as of first expand indefinitely. Focus-gated like
@@ -1895,7 +1993,9 @@ export function useAllApiKeys(tier: CredentialTier | null, enabled = true) {
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  useRefetchOnTabReturn(query, 5 * 60_000, allKeysEnabled);
+  useRefetchOnTabReturn(query, ALL_API_KEYS_STALE_TIME, allKeysEnabled, {
+    refetchDelayMs: GUARDRAIL_RETURN_STAGGER_MS.allKeys,
+  });
   return query;
 }
 
@@ -1908,17 +2008,19 @@ export function useAllOrganizationMembers(tier: CredentialTier | null, enabled =
     enabled: allMembersEnabled,
     queryFn: async ({ signal }) =>
       normalizeListResponse<OrganizationMember>(await fetchAllOrganizationMembers(signal)),
-    staleTime: 5 * 60_000,
+    staleTime: ALL_ORGANIZATION_MEMBERS_STALE_TIME,
     // Same short retention as `useOrganizationMembers`: picker rosters of
     // email addresses should not linger in memory for 30 minutes.
-    gcTime: 5 * 60_000,
+    gcTime: ALL_ORGANIZATION_MEMBERS_STALE_TIME,
     // Focus-gated like `useAllApiKeys` above; structural sharing stays ON
     // (see `useOrganizationMembers` — the total is not part of the shared
     // comparison problem it was blamed for).
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  useRefetchOnTabReturn(query, 5 * 60_000, allMembersEnabled);
+  useRefetchOnTabReturn(query, ALL_ORGANIZATION_MEMBERS_STALE_TIME, allMembersEnabled, {
+    refetchDelayMs: GUARDRAIL_RETURN_STAGGER_MS.allMembers,
+  });
   return query;
 }
 
@@ -1933,7 +2035,7 @@ export function useWorkspaces(tier: CredentialTier | null, enabled = true) {
     queryKey: ['workspaces', tier ?? 'none', epoch],
     enabled: workspacesEnabled,
     queryFn: async ({ signal }) => normalizeListResponse<Workspace>(await fetchWorkspaces(signal)),
-    staleTime: 5 * 60_000,
+    staleTime: WORKSPACES_STALE_TIME,
     // Focus-gated (see `useOrganizationMembers`): a covered stack screen
     // must not refetch on foreground/reconnect. Structural sharing stays
     // ON so memoised `WorkspaceCard`s keep stable row identity across
@@ -1941,7 +2043,9 @@ export function useWorkspaces(tier: CredentialTier | null, enabled = true) {
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  useRefetchOnTabReturn(query, 5 * 60_000, workspacesEnabled);
+  useRefetchOnTabReturn(query, WORKSPACES_STALE_TIME, workspacesEnabled, {
+    refetchDelayMs: GUARDRAIL_RETURN_STAGGER_MS.workspaces,
+  });
   const data = useMemo(
     () => (query.data ? withTotal(query.data.data, query.data.totalCount) : undefined),
     [query.data]
@@ -2029,6 +2133,16 @@ export function useWorkspaceBudgetsWithEpoch(
  * captured at invocation from the store / counter directly, never from a
  * hook closure a re-render could refresh.
  *
+ * The credential-write revocation counter (`credentialWriteRevocation`,
+ * claimed synchronously at `disconnect()` entry and on `verify()`'s
+ * auth-failure path) closes the remaining window: `disconnect()` flips
+ * status and bumps the epoch only in its final store write, after awaiting
+ * the keychain delete, the clipboard clear and the cache drop — throughout
+ * which the checks above still read "connected, same epoch" while the
+ * client retry loop replays the pinned secret. The revocation claim lands
+ * before those awaits and notifies synchronously, so the abort fires on
+ * the next backoff tick, before the sign-out settles.
+ *
  * Exported (with `withCredentialGuard`) so screens making direct
  * credentialed reads outside these hooks — the members load-more, and
  * workspaces' alike — reuse this single implementation instead of
@@ -2037,12 +2151,14 @@ export function useWorkspaceBudgetsWithEpoch(
 export function credentialWriteGuard(): { signal: AbortSignal; dispose: () => void } {
   const capturedEpoch = useCredentialStore.getState().epoch;
   const capturedWipe = currentWipeGeneration();
+  const capturedRevocation = currentCredentialWriteRevocation();
   const controller = new AbortController();
   const check = () => {
     if (controller.signal.aborted) return;
     if (
       !isEpochCurrent(capturedEpoch) ||
       !isWipeGenerationCurrent(capturedWipe) ||
+      !isCredentialWriteRevocationCurrent(capturedRevocation) ||
       useCredentialStore.getState().status !== 'connected'
     ) {
       controller.abort();
@@ -2051,6 +2167,7 @@ export function credentialWriteGuard(): { signal: AbortSignal; dispose: () => vo
   check();
   const unsubscribeEpoch = useCredentialStore.subscribe(check);
   const unsubscribeWipe = subscribeWipeGeneration(check);
+  const unsubscribeRevocation = subscribeCredentialWriteRevocation(check);
   let disposed = false;
   return {
     signal: controller.signal,
@@ -2059,6 +2176,7 @@ export function credentialWriteGuard(): { signal: AbortSignal; dispose: () => vo
       disposed = true;
       unsubscribeEpoch();
       unsubscribeWipe();
+      unsubscribeRevocation();
     },
   };
 }
@@ -2217,7 +2335,9 @@ export function useGuardrails(tier: CredentialTier | null, enabled = true) {
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  useRefetchOnTabReturn(query, 60_000, guardrailsEnabled);
+  useRefetchOnTabReturn(query, 60_000, guardrailsEnabled, {
+    refetchDelayMs: GUARDRAIL_RETURN_STAGGER_MS.guardrails,
+  });
   return query;
 }
 
@@ -2276,11 +2396,45 @@ export function useGuardrailAssignmentCounts(tier: CredentialTier | null, enable
     queryKey: queryKeys.guardrailAssignmentCounts(tier, epoch),
     enabled: countsEnabled,
     queryFn: async ({ signal }) => {
-      const [keys, members] = await Promise.all([
+      // `allSettled`, not `all`: the two walks are independent paged reads,
+      // and `Promise.all` discarded a completed walk when its sibling
+      // failed late, forcing both to re-walk on the next attempt. If
+      // exactly one walk rejects with a non-cancelled `ApiError`, re-run
+      // only that walk once and keep the other's roster; a cancelled
+      // rejection (aborted signal / unmount) is rethrown immediately —
+      // retrying it would resurrect a fetch the caller already abandoned.
+      // Partial counts are never returned: a guardrail governing only keys
+      // is a different policy from one governing nothing.
+      const [keysResult, membersResult] = await Promise.allSettled([
         fetchAllKeyAssignments({}, signal),
         fetchAllMemberAssignments({}, signal),
       ]);
-      return countGuardrailAssignments(keys.data, members.data);
+      if (keysResult.status === 'fulfilled' && membersResult.status === 'fulfilled') {
+        return countGuardrailAssignments(keysResult.value.data, membersResult.value.data);
+      }
+      const isCancelled = (error: unknown) => isApiError(error) && error.kind === 'cancelled';
+      for (const result of [keysResult, membersResult]) {
+        if (result.status === 'rejected' && isCancelled(result.reason)) {
+          throw result.reason;
+        }
+      }
+      if (keysResult.status === 'rejected' && membersResult.status === 'rejected') {
+        throw keysResult.reason;
+      }
+      if (keysResult.status === 'rejected' && membersResult.status === 'fulfilled') {
+        if (!isApiError(keysResult.reason)) throw keysResult.reason;
+        const keys = await fetchAllKeyAssignments({}, signal);
+        return countGuardrailAssignments(keys.data, membersResult.value.data);
+      }
+      // membersResult is the rejected one here (both-fulfilled and
+      // both-rejected returned above).
+      if (membersResult.status === 'rejected' && keysResult.status === 'fulfilled') {
+        if (!isApiError(membersResult.reason)) throw membersResult.reason;
+        const members = await fetchAllMemberAssignments({}, signal);
+        return countGuardrailAssignments(keysResult.value.data, members.data);
+      }
+      // Unreachable: one of the two settled results is fulfilled above.
+      throw new ApiError({ kind: 'unknown', message: 'Could not load assignment counts.' });
     },
     staleTime: GUARDRAIL_COUNTS_STALE_TIME,
     // Focus-gated (see `useOrganizationMembers`): this query is two full
@@ -2289,7 +2443,9 @@ export function useGuardrailAssignmentCounts(tier: CredentialTier | null, enable
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  useRefetchOnTabReturn(query, GUARDRAIL_COUNTS_STALE_TIME, countsEnabled);
+  useRefetchOnTabReturn(query, GUARDRAIL_COUNTS_STALE_TIME, countsEnabled, {
+    refetchDelayMs: GUARDRAIL_RETURN_STAGGER_MS.counts,
+  });
   return query;
 }
 
@@ -2344,7 +2500,7 @@ export function useGuardrailAssignments(
     // Walked rows (up to 100 pages) retained per guardrail ever expanded:
     // 5 minutes like every sibling large payload, not the 30-minute
     // default — retention and freshness now agree at 5 minutes.
-    gcTime: 5 * 60_000,
+    gcTime: GUARDRAIL_ASSIGNMENTS_STALE_TIME,
     // Focus-gated (see `useOrganizationMembers`); both walks are actively
     // mounted on every expanded card, so an unconditional policy re-walked
     // the untouched side behind every foreground return while covered.
@@ -2356,12 +2512,17 @@ export function useGuardrailAssignments(
     enabled: active,
     queryFn: ({ signal }) => fetchAllGuardrailMemberAssignments(guardrailId as string, {}, signal),
     staleTime: GUARDRAIL_ASSIGNMENTS_STALE_TIME,
-    gcTime: 5 * 60_000,
+    gcTime: GUARDRAIL_ASSIGNMENTS_STALE_TIME,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  useRefetchOnTabReturn(keys, GUARDRAIL_ASSIGNMENTS_STALE_TIME, active);
-  useRefetchOnTabReturn(members, GUARDRAIL_ASSIGNMENTS_STALE_TIME, active);
+  const assignmentBucket = simpleHash(guardrailId ?? '') % 8;
+  useRefetchOnTabReturn(keys, GUARDRAIL_ASSIGNMENTS_STALE_TIME, active, {
+    refetchDelayMs: assignmentBucket * 250,
+  });
+  useRefetchOnTabReturn(members, GUARDRAIL_ASSIGNMENTS_STALE_TIME, active, {
+    refetchDelayMs: ((assignmentBucket + 1) % 8) * 250,
+  });
   return { keys, members };
 }
 
@@ -2439,6 +2600,20 @@ export function useUpdateGuardrail(tier: CredentialTier | null) {
       );
       void client.invalidateQueries({ queryKey: context.listKey, refetchType: 'none' });
     },
+    // A failed write whose response was lost may still have committed
+    // server-side (mirrors the budget mutations' onError): without this the
+    // cached list keeps asserting the pre-write name/cap until staleTime —
+    // on a containment surface, a cap the server no longer has. Whole
+    // invalidation is the correction; there is no optimistic write here.
+    onError: (_error, _variables, context) => {
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      void client.invalidateQueries({ queryKey: context.listKey });
+    },
   });
 }
 
@@ -2488,6 +2663,19 @@ export function useDeleteGuardrail(tier: CredentialTier | null) {
           memberCount: Math.max(0, previous.memberCount - memberCount),
         };
       });
+    },
+    // Mirror of the update hook's onError: a genuine failure (a converged
+    // 404 settles as success inside `mutationFn`, so it never reaches here)
+    // may still have committed server-side with its response lost — re-read
+    // the list so a deleted row does not linger showing a live policy.
+    onError: (_error, _variables, context) => {
+      if (
+        !context ||
+        !isWipeGenerationCurrent(context.wipeGeneration) ||
+        !isEpochCurrent(context.epoch)
+      )
+        return;
+      void client.invalidateQueries({ queryKey: queryKeys.guardrails(tier, context.epoch) });
     },
   });
 }

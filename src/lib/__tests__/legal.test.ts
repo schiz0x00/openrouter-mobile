@@ -157,6 +157,48 @@ describe('buildDataSummary platform branches', () => {
     expect(web).toContain('deleted when the copy is cleared or when all local data is deleted');
   });
 
+  it('discloses the two cross-tab coordination keys on web, and not on native', () => {
+    // Sibling tabs learn of a wipe/disconnect through the vault tombstone
+    // and the wipe sentinel in localStorage (both web-only): a random
+    // nonce + timestamp / an epoch-ms string, never the key. Without
+    // this sentence the web disclosure claimed the sessionStorage hash
+    // was the only thing written, which these two keys contradict.
+    const web = buildDataSummary(true);
+    expect(web).toContain(
+      'Two cross-tab coordination keys (or.credentialCleared.v1, or.credentialWipe.v1 — a random nonce and timestamp, never the key) may be present on web so other tabs learn of a wipe/disconnect.'
+    );
+    const native = buildDataSummary(false);
+    expect(native).not.toContain('or.credentialCleared.v1');
+    expect(native).not.toContain('or.credentialWipe.v1');
+    expect(native).not.toContain('cross-tab coordination');
+  });
+
+  it('breaks the web storage disclosure into separate paragraphs, not one caption block', () => {
+    // Settings renders `split('\n')` lines as separate caption Texts; the
+    // web storage half was a single 687-char paragraph (~15 wrapped lines at
+    // phone width) with profile, preferences, caches and the sessionStorage
+    // hash in one breath. Each sentence is now its own paragraph (wording
+    // unchanged except the final `; it is deleted…` clause, now a sentence),
+    // so the panel can be skimmed by topic.
+    const web = buildDataSummary(true);
+    expect(web).toContain(
+      'your theme and marketplace-visibility choices are stored on this device.\nThe public model catalog and provider logos are kept in memory only on the web — no account data.\nThe only credential-derived item ever written on web is a one-way SHA-256 hash of a copied key'
+    );
+    expect(web).toContain(
+      'past its 60-second deadline.\nIt is deleted when the copy is cleared or when all local data is deleted.'
+    );
+    // No storage paragraph (the four split lines after the key paragraph)
+    // is the old unbroken block any more.
+    for (const paragraph of web.split('\n').slice(1, 5)) {
+      expect(paragraph.length).toBeLessThan(400);
+    }
+    // The native branch is untouched by the split.
+    const native = buildDataSummary(false);
+    expect(native).toContain(
+      'stored alongside them. The public model catalog and provider logos are cached on this device — no account data.'
+    );
+  });
+
   it('claims a persisted profile only where the vault writes one (native)', () => {
     const native = buildDataSummary(false);
     expect(native).toContain('label, type and account id are stored in this app’s storage');
@@ -298,5 +340,65 @@ describe('hosted privacy policy (app-store/privacy-policy.md)', () => {
     expect(section6).toContain('where it captured one, a copy of the connected key');
     expect(section6).toContain('which this app cannot identify, may remain');
     expect(section6).not.toContain('anything copied from the clipboard');
+  });
+});
+
+/**
+ * The hosted Terms (`app-store/terms-of-service.md`) must not overclaim in
+ * the two places the privacy policy already qualifies: §2.4/§2.5 storage
+ * (there is no secure store on web — the key is memory-only for the browsing
+ * session) and §7 clipboard deletion (only copies this app registered are
+ * cleared; a copy from elsewhere may remain). Whitespace-normalised like the
+ * privacy-policy pins above.
+ */
+describe('hosted terms of service (app-store/terms-of-service.md)', () => {
+  const terms = fs
+    .readFileSync(nodePath.join(__dirname, '../../../app-store/terms-of-service.md'), 'utf8')
+    .replace(/\s+/g, ' ');
+  const section = (heading: string, nextHeading: string): string => {
+    const start = terms.indexOf(heading);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const end = terms.indexOf(nextHeading, start);
+    expect(end).toBeGreaterThan(start);
+    return terms.slice(start, end);
+  };
+
+  it('scopes the secure-store claim to iOS/Android and discloses the web build in §2.4/§2.5', () => {
+    const section2 = section('## 2.', '## 3.');
+    expect(section2).toContain(
+      "On iOS and Android, the App stores your key in your device's secure store (iOS Keychain / Android Keystore)"
+    );
+    expect(section2).not.toContain('2.4 The App stores your key');
+    // Mirrors privacy-policy.md §4's web paragraph: no secure store, the app
+    // refuses to persist, memory for the browsing session only, and any
+    // script on the page could read it there.
+    expect(section2).toContain('The web build is different: there is no system secure store');
+    expect(section2).toContain(
+      'refuses to persist your key at all and holds it in memory for that browsing session only'
+    );
+    expect(section2).toContain('any script on the page could read it there');
+    expect(section2).toContain(
+      'On iOS and Android, the key is protected by the platform keychain and the device lock, and nothing more.'
+    );
+    expect(section2).toContain('On the web build neither protects it');
+    expect(section2).not.toContain(
+      'The key is protected by the platform keychain and the device lock, and nothing more.'
+    );
+  });
+
+  it('scopes §7 wipe and Disconnect clipboard promises to registered copies', () => {
+    const section7 = section('## 7.', '## 8.');
+    expect(section7).toContain(
+      'copies of the key on the clipboard that this app registered — including, where it captured one, a copy of the connected key'
+    );
+    expect(section7).toContain(
+      'A copy still on your clipboard from elsewhere, which this app cannot identify, may remain — clear it from your clipboard app'
+    );
+    // Disconnect restates the qualifier itself rather than inheriting "does
+    // the same" from the wipe sentence.
+    expect(section7).toContain(
+      'clearing copies of the key on the clipboard that this app registered, including, where it captured one, a copy of the connected key (a copy from elsewhere may remain — clear it from your clipboard app)'
+    );
+    expect(section7).not.toContain('any copies of the key on the clipboard');
   });
 });

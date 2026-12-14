@@ -15,12 +15,13 @@ import {
   buildTimeSeries,
   collapseRanked,
   describeShape,
+  isRawApiKeyLabel,
+  maskApiKeyLabel,
   peakInfo,
   peakPoint,
   peakTieCount,
   percentChange,
   plottableValues,
-  reportedPoints,
   trendDirection,
   trendWord,
   type Series,
@@ -1443,6 +1444,101 @@ describe('buildRanked masks a raw apiKey label centrally', () => {
     });
     expect(ranked[0]?.label).toBe(hash);
   });
+
+  it('masks a hash with a word affixed on either side, on any key', () => {
+    // The whole-label shape test let any extra word character through:
+    // "hash prod", "prod hash" and "key:hash" all rendered (and were
+    // spoken) verbatim under the "masked when it is a raw id" caption.
+    for (const label of [`${hash} prod`, `prod ${hash}`, `key:${hash}`, `prod key ${hash}`]) {
+      for (const key of [hash, '482910']) {
+        const ranked = byKey([{ api_key_id: key, api_key_id_label: label, total_usage: 1 }]);
+        expect(ranked[0]?.label).toBe('Key ••••cdef');
+        expect(ranked[0]?.label).not.toMatch(/[0-9a-f]{64}/i);
+      }
+    }
+    // The suffix is the matched run's last four, never the label's: a
+    // trailing word must not hijack it (`label.slice(-4)` gave "prod").
+    const trailing = byKey([
+      { api_key_id: '482910', api_key_id_label: `${hash} prod`, total_usage: 1 },
+    ]);
+    expect(trailing[0]?.label).toBe('Key ••••cdef');
+    expect(trailing[0]?.label).not.toContain('prod');
+  });
+
+  it('masks an sk-or-v1-prefixed hash label on a numeric-id key', () => {
+    const ranked = byKey([
+      { api_key_id: '482910', api_key_id_label: `sk-or-v1-${hash}`, total_usage: 1 },
+    ]);
+    expect(ranked[0]?.label).toBe('Key ••••cdef');
+  });
+
+  it('masks supplementary-plane and format invisibles interleaved in the hash', () => {
+    // String.fromCodePoint reaches the planes fromCharCode cannot: the
+    // variation-selector supplement (U+E0101), a Mongolian FVS (U+180B),
+    // the braille blank (U+2800) and deprecated format controls
+    // (U+206A, U+070F) all used to survive the strip sets and defeat
+    // both the exact-shape test and sibling repair.
+    for (const cp of [0xe0101, 0x180b, 0x2800, 0x206a, 0x070f]) {
+      const decorated = `${hash.slice(0, 12)}${String.fromCodePoint(cp)}${hash.slice(12, 40)}${String.fromCodePoint(cp)}${hash.slice(40)}`;
+      const ranked = byKey([{ api_key_id: '482910', api_key_id_label: decorated, total_usage: 1 }]);
+      expect(ranked[0]?.label).toBe('Key ••••cdef');
+      expect(ranked[0]?.label).not.toMatch(/[0-9a-f]{64}/i);
+    }
+  });
+
+  it('masks a slash- or colon-grouped hash label', () => {
+    const grouped = (sep: string) =>
+      Array.from({ length: 8 }, (_, i) => hash.slice(i * 8, i * 8 + 8)).join(sep);
+    for (const sep of ['/', ':']) {
+      const ranked = byKey([
+        { api_key_id: '482910', api_key_id_label: grouped(sep), total_usage: 1 },
+      ]);
+      expect(ranked[0]?.label).toBe('Key ••••cdef');
+    }
+  });
+
+  it('masks a fullwidth hash label (NFKC comparison copy)', () => {
+    const fullwidth = hash.replace(/[0-9a-f]/g, (ch) => {
+      const code = ch.charCodeAt(0);
+      // 0-9 -> U+FF10.., a-f -> U+FF41..
+      return String.fromCodePoint(code <= 57 ? 0xff10 + (code - 48) : 0xff41 + (code - 97));
+    });
+    const ranked = byKey([{ api_key_id: '482910', api_key_id_label: fullwidth, total_usage: 1 }]);
+    expect(ranked[0]?.label).toBe('Key ••••cdef');
+    expect(ranked[0]?.label).not.toContain(fullwidth);
+  });
+
+  it('masks an over-long 65-hex run, keeping the run last four', () => {
+    const ranked = byKey([{ api_key_id: '482910', api_key_id_label: `${hash}a`, total_usage: 1 }]);
+    // The run is 65 hex ("...cdef" + "a"); its last four are "defa".
+    expect(ranked[0]?.label).toBe('Key ••••defa');
+    expect(ranked[0]?.label).not.toMatch(/[0-9a-f]{16}/i);
+  });
+
+  it('does not mask a legitimate name that merely contains a short numeric id', () => {
+    // No key-as-substring clause: the digits appearing inside a real name
+    // must not brand it a raw id.
+    const named = byKey([
+      { api_key_id: '482910', api_key_id_label: 'Project 482910 backup', total_usage: 1 },
+    ]);
+    expect(named[0]?.label).toBe('Project 482910 backup');
+  });
+
+  it('repairs a word-affixed decorated hash label from a sibling real name', () => {
+    const ranked = byKey([
+      { api_key_id: hash, api_key_id_label: `prod ${hash}`, total_usage: 1 },
+      { api_key_id: hash, api_key_id_label: 'Production key', total_usage: 2 },
+    ]);
+    expect(ranked[0]?.label).toBe('Production key');
+    expect(ranked[0]?.value).toBe(3);
+
+    const braille = `${hash.slice(0, 10)}${String.fromCodePoint(0x2800)}${hash.slice(10)}`;
+    const repaired = byKey([
+      { api_key_id: '482910', api_key_id_label: braille, total_usage: 1 },
+      { api_key_id: '482910', api_key_id_label: 'Production key', total_usage: 2 },
+    ]);
+    expect(repaired[0]?.label).toBe('Production key');
+  });
 });
 
 describe('buildTimeSeries: a row exactly one step before the start is outside', () => {
@@ -1506,7 +1602,6 @@ describe('rate series: quiet buckets are absent, not 0 ms', () => {
     expect(series.points[1]).toMatchObject({ v: 200, reported: true });
     expect(series.points[3]).toMatchObject({ v: 100, reported: true });
     expect(plottableValues(series)).toEqual([null, 200, null, 100, null, null, null]);
-    expect(reportedPoints(series).map((p) => p.v)).toEqual([200, 100]);
     // The headline was always right; now the plot stops contradicting it.
     expect(series.weightedMean).toBeCloseTo(150, 5);
     expect(peakPoint(series)?.v).toBe(200);
@@ -1555,5 +1650,205 @@ describe('rate series: quiet buckets are absent, not 0 ms', () => {
     expect(series.points.every((p) => p.v !== null)).toBe(true);
     expect(series.points[0]?.v).toBe(0);
     expect(plottableValues(series)[0]).toBe(0);
+  });
+});
+
+describe('spillover: exported apiKey mask helpers', () => {
+  const hash = '0123456789abcdef'.repeat(4); // 64-hex, ends "cdef"
+
+  it('flags a hash run anywhere in the label and masks to the run suffix', () => {
+    expect(isRawApiKeyLabel('482910', `${hash} prod`)).toBe(true);
+    expect(maskApiKeyLabel('482910', `${hash} prod`)).toBe('Key ••••cdef');
+    expect(isRawApiKeyLabel(hash, hash.toUpperCase())).toBe(true);
+  });
+
+  it('flags whole-label equality with the key and masks plainly', () => {
+    expect(isRawApiKeyLabel('482910', '482910')).toBe(true);
+    expect(maskApiKeyLabel('482910', '482910')).toBe('Key ••••');
+  });
+
+  it('leaves a legitimate name merely containing a short id untouched', () => {
+    expect(isRawApiKeyLabel('482910', 'Project 482910 backup')).toBe(false);
+    expect(maskApiKeyLabel('482910', 'Project 482910 backup')).toBe('Project 482910 backup');
+    expect(maskApiKeyLabel('k1', 'My Key')).toBe('My Key');
+  });
+});
+
+describe('spillover: buildTimeSeries skips non-object rows', () => {
+  it('does not throw on a direct [null, validRow] call and keeps the valid row', () => {
+    const range = buildTimeRange('7d', NOW);
+    const rows = [
+      null,
+      'junk',
+      42,
+      { date__day: '2026-09-21T00:00:00.000Z', total_usage: 5 },
+    ] as unknown as Parameters<typeof buildTimeSeries>[0];
+    const series = buildTimeSeries(rows, { valueColumn: 'total_usage', range });
+    expect(series.hasValue).toBe(true);
+    expect(series.total).toBe(5);
+    expect(series.points[0]?.v).toBe(5);
+  });
+});
+
+describe('spillover: buildRanked reportable totalTokens', () => {
+  it('uses a server-reported total when the halves are incomplete, keeping hasTokens false', () => {
+    const ranked = buildRanked(
+      [{ model: 'a/b', total_usage: 10, tokens_prompt: 100, tokens_total: 1000 }],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked[0]).toMatchObject({ tokens: 1000, hasTokens: false, totalTokens: 1000 });
+  });
+
+  it('reads the total_tokens alias, with a reported tokens_total of 0 winning', () => {
+    const alias = buildRanked(
+      [{ model: 'a/b', total_usage: 10, tokens_completion: 7, total_tokens: 70 }],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(alias[0]).toMatchObject({ tokens: 70, hasTokens: false, totalTokens: 70 });
+
+    const zero = buildRanked(
+      [{ model: 'a/b', total_usage: 10, tokens_prompt: 5, tokens_total: 0, total_tokens: 70 }],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(zero[0]).toMatchObject({ tokens: 0, hasTokens: false, totalTokens: 0 });
+  });
+
+  it('prefers the both-halves sum when both halves are reported, and totals split rows', () => {
+    const both = buildRanked(
+      [
+        {
+          model: 'a/b',
+          total_usage: 10,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+          tokens_total: 9999,
+        },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(both[0]).toMatchObject({ tokens: 150, hasTokens: true, totalTokens: 150 });
+
+    const split = buildRanked(
+      [
+        { model: 'a/b', total_usage: 10, tokens_total: 300 },
+        { model: 'a/b', total_usage: 10, tokens_total: 200 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(split[0]).toMatchObject({ tokens: 500, hasTokens: false, totalTokens: 500 });
+  });
+
+  it('exposes totalTokens: null (not 0) when neither halves nor a total were reported', () => {
+    const ranked = buildRanked([{ model: 'a/b', total_usage: 10, tokens_prompt: 100 }], {
+      dimension: 'model',
+      valueColumn: 'total_usage',
+    });
+    expect(ranked[0]).toMatchObject({ tokens: 0, hasTokens: false, totalTokens: null });
+  });
+
+  it('ranks a server-total item by that total in the tokens tie-break', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'half', total_usage: 0, request_count: 1, tokens_prompt: 100_000 },
+        { model: 'totalled', total_usage: 0, request_count: 1, tokens_total: 50 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage', tieBreak: 'tokens' }
+    );
+    expect(ranked.map((i) => i.key)).toEqual(['totalled', 'half']);
+  });
+
+  it('saturates per-item accumulations at Number.MAX_VALUE instead of Infinity', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'big', total_usage: 1e308, request_count: 1e308, tokens_total: 1e308 },
+        { model: 'big', total_usage: 1e308, request_count: 1e308, tokens_total: 1e308 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked[0]?.value).toBe(Number.MAX_VALUE);
+    expect(ranked[0]?.requestCount).toBe(Number.MAX_VALUE);
+    expect(ranked[0]).toMatchObject({ tokens: Number.MAX_VALUE, totalTokens: Number.MAX_VALUE });
+  });
+});
+
+describe('spillover: collapseRanked folds totalTokens', () => {
+  it('sums reportable totals across the tail, including total-only items', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a/b', total_usage: 10, tokens_prompt: 1, tokens_completion: 1 },
+        { model: 'c/d', total_usage: 5, tokens_prompt: 100, tokens_completion: 100 },
+        { model: 'e/f', total_usage: 1, tokens_total: 23 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage', limit: 1 }
+    );
+    const other = ranked.find((i) => i.key === '__other__');
+    // c/d is both-halves (200); e/f is total-only (23). The tail total is
+    // reportable even though the both-halves `tokens` fold is not.
+    expect(other?.totalTokens).toBe(223);
+    expect(other).toMatchObject({ tokens: 0, hasTokens: false });
+  });
+
+  it('folds to null when any tail item has no reportable total', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a/b', total_usage: 10, tokens_prompt: 1, tokens_completion: 1 },
+        { model: 'c/d', total_usage: 5, tokens_prompt: 100, tokens_completion: 100 },
+        { model: 'e/f', total_usage: 1, tokens_prompt: 999 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage', limit: 1 }
+    );
+    expect(ranked.find((i) => i.key === '__other__')?.totalTokens).toBeNull();
+  });
+
+  it('falls back to tokens for legacy items without totalTokens, gated on hasTokens', () => {
+    const legacy = (over: { tokens?: number; hasTokens?: boolean } = {}) => ({
+      key: 'k',
+      label: 'K',
+      value: 1,
+      share: 0,
+      hasShare: true,
+      requestCount: 1,
+      tokens: 10,
+      ...over,
+    });
+    const ok = collapseRanked(
+      [
+        { ...legacy({ tokens: 5 }), key: 'head', value: 10 },
+        { ...legacy({}), key: 't1' },
+        { ...legacy({ hasTokens: true, tokens: 7 }), key: 't2' },
+      ],
+      1,
+      true
+    );
+    expect(ok.find((i) => i.key === '__other__')?.totalTokens).toBe(17);
+
+    const flagged = collapseRanked(
+      [
+        { ...legacy({ tokens: 5 }), key: 'head', value: 10 },
+        { ...legacy({ hasTokens: false }), key: 't1' },
+      ],
+      1,
+      true
+    );
+    expect(flagged.find((i) => i.key === '__other__')?.totalTokens).toBeNull();
+  });
+
+  it('saturates the folded value/requests/token sums', () => {
+    // Limit 0 folds everything: each item saturates to MAX_VALUE from its
+    // own two rows, and the fold of MAX_VALUE + MAX_VALUE saturates again
+    // instead of overflowing to Infinity.
+    const ranked = buildRanked(
+      [
+        { model: 'c/d', total_usage: 1e308, request_count: 1e308, tokens_total: 1e308 },
+        { model: 'c/d', total_usage: 1e308, request_count: 1e308, tokens_total: 1e308 },
+        { model: 'e/f', total_usage: 1e308, request_count: 1e308, tokens_total: 1e308 },
+        { model: 'e/f', total_usage: 1e308, request_count: 1e308, tokens_total: 1e308 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage', limit: 0 }
+    );
+    const other = ranked.find((i) => i.key === '__other__');
+    expect(other?.value).toBe(Number.MAX_VALUE);
+    expect(other?.requestCount).toBe(Number.MAX_VALUE);
+    expect(other?.totalTokens).toBe(Number.MAX_VALUE);
   });
 });

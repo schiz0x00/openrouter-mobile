@@ -24,7 +24,7 @@ import UsageScreen from '@/app/(tabs)/usage';
 import { ApiError } from '@/lib/api/errors';
 import { buildTimeRange, formatBucketLabel } from '@/lib/format/dates';
 import { useAnalyticsRangeStore } from '@/state/analyticsRange';
-import { useCredentialStore } from '@/state/credential';
+import { CLIPBOARD_CLEAR_ERROR_MESSAGE, useCredentialStore } from '@/state/credential';
 import {
   givenApi,
   mockedOpenrouter,
@@ -460,27 +460,147 @@ describe('the empty verdict is a claim about the data, not about the request', (
     await fireEvent.press(await screen.findByText('Latency'));
 
     await waitFor(() => expect(screen.getByLabelText(/^Latency: —,/)).toBeTruthy());
-    expect(screen.getByText(/No request counts reported/)).toBeTruthy();
+    expect(
+      screen.getByText(/No request counts reported/, { includeHiddenElements: true })
+    ).toBeTruthy();
+    // The label carries the *cause*, not the generic metric definition:
+    // a dash beside "weighted by requests" would explain the metric while
+    // never saying why there is no figure.
+    expect(
+      screen.getByLabelText(
+        'Latency: —, No request counts reported, so a weighted average cannot be computed.'
+      )
+    ).toBeTruthy();
   });
 
   it('keeps the latency caveat in the accessibility tree when latency is unavailable', async () => {
-    // The spend explainer duplicates the headline's label, so it is hidden
-    // from AT. Over 90 days the caption is replaced by the latency caveat —
-    // a different sentence the headline label does not carry — so hiding it
-    // would leave screen-reader users never hearing why latency is missing.
+    // The explainer caption duplicates the headline's label, so it is
+    // hidden from AT — for *every* unavailable cause now: over 90 days
+    // the caption's latency caveat is the same sentence the headline
+    // label carries (the per-cause `headlineExplain`), so hiding it
+    // leaves nothing unheard. The spend explainer here is the
+    // `total_usage` wording: that column includes estimated BYOK cost,
+    // so "credits charged" would understate the picked figure.
     givenTrendRows([{ total_usage: 5, request_count: 10, avg_latency: 1200 }]);
     await renderScreen(<UsageScreen />);
     await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
     const explain = screen.getByText(
-      'Credits charged across every model and provider in this range, in USD.',
+      'OpenRouter credits plus estimated BYOK provider cost where used, across every model and provider in this range, in USD.',
       { includeHiddenElements: true }
     );
     expect(explain.props.accessibilityElementsHidden).toBe(true);
+    expect(
+      screen.getByLabelText(
+        'Spend: $5.00, OpenRouter credits plus estimated BYOK provider cost where used, across every model and provider in this range, in USD.'
+      )
+    ).toBeTruthy();
+    // The hero overline ("Spend") is hidden from AT: the headline label
+    // already begins "Spend: …", so the metric name was spoken twice.
+    const spendOverline = screen
+      .getAllByText('Spend', { includeHiddenElements: true })
+      .find((node) => node.props.accessibilityElementsHidden === true);
+    expect(spendOverline).toBeTruthy();
 
     await fireEvent.press(screen.getByText('90D'));
     await fireEvent.press(await screen.findByText('Latency'));
-    const caveat = await screen.findByText(/only reports latency for windows of 31 days or less/);
-    expect(caveat.props.accessibilityElementsHidden).not.toBe(true);
+    const caveat = await screen.findByText(/only reports latency for windows of 31 days or less/, {
+      includeHiddenElements: true,
+    });
+    expect(caveat.props.accessibilityElementsHidden).toBe(true);
+    // …but the headline label carries the caveat itself.
+    expect(
+      screen.getByLabelText(
+        'Latency: —, OpenRouter only reports latency for windows of 31 days or less, so it is not fetched over 90 days.'
+      )
+    ).toBeTruthy();
+  });
+
+  it('names the no-row cause in the headline when a metric column was picked but no row carried it', async () => {
+    // The dash must say *why*: the generic definition ("Average time to a
+    // result…") explains the metric while never stating that no row in
+    // this range reported latency at all.
+    givenTrendRows([{ total_usage: 5, request_count: 10 }]);
+    await renderScreen(<UsageScreen />);
+    await fireEvent.press(await screen.findByText('Latency'));
+
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText('Latency: —, This account reported no latency in this range.')
+      ).toBeTruthy()
+    );
+    const caption = screen.getByText('This account reported no latency in this range.', {
+      includeHiddenElements: true,
+    });
+    expect(caption.props.accessibilityElementsHidden).toBe(true);
+  });
+
+  it('names the column-absent cause in the headline when meta does not advertise the metric', async () => {
+    givenApi({
+      fetchAnalyticsMeta: {
+        metrics: [
+          { name: 'total_usage' },
+          { name: 'request_count' },
+          { name: 'tokens_total' },
+          { name: 'tokens_prompt' },
+          { name: 'tokens_completion' },
+          { name: 'reasoning_tokens' },
+        ],
+        dimensions: [{ name: 'model' }, { name: 'provider' }, { name: 'api_key_id' }],
+        granularities: [{ name: 'day' }, { name: 'hour' }, { name: 'week' }],
+        operators: [],
+      },
+    });
+    givenTrendRows([{ total_usage: 5, request_count: 10 }]);
+    await renderScreen(<UsageScreen />);
+    await fireEvent.press(await screen.findByText('Latency'));
+
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText('Latency: —, This account does not report this metric.')
+      ).toBeTruthy()
+    );
+    expect(
+      screen.getByText('This account does not report this metric.', {
+        includeHiddenElements: true,
+      })
+    ).toBeTruthy();
+  });
+
+  it('keeps credits-charged wording when meta forces the cost fallback column', async () => {
+    // `total_usage` includes estimated BYOK spend (never charged as
+    // credits), so its explainer says so — but the `cost` fallback is
+    // credits only, and must keep the credits-charged sentence.
+    givenApi({
+      fetchAnalyticsMeta: {
+        metrics: [
+          { name: 'cost' },
+          { name: 'request_count' },
+          { name: 'tokens_total' },
+          { name: 'tokens_prompt' },
+          { name: 'tokens_completion' },
+          { name: 'reasoning_tokens' },
+          { name: 'avg_latency' },
+        ],
+        dimensions: [{ name: 'model' }, { name: 'provider' }, { name: 'api_key_id' }],
+        granularities: [{ name: 'day' }, { name: 'hour' }, { name: 'week' }],
+        operators: [],
+      },
+    });
+    givenTrendRows([{ cost: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 50 }]);
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+    expect(
+      screen.getByLabelText(
+        'Spend: $5.00, Credits charged across every model and provider in this range, in USD.'
+      )
+    ).toBeTruthy();
+    expect(
+      screen.getByText('Credits charged across every model and provider in this range, in USD.', {
+        includeHiddenElements: true,
+      })
+    ).toBeTruthy();
+    expect(screen.queryByText(/estimated BYOK/, { includeHiddenElements: true })).toBeNull();
   });
 
   it('labels each loading region distinctly instead of five identical Loading stops', async () => {
@@ -503,11 +623,12 @@ describe('the screen header', () => {
     await renderScreen(<UsageScreen />);
 
     // The freshness line's accessible name is the visible age text; the
-    // absolute-time toggle rides in its hint (the models/keys pattern).
+    // absolute-time toggle rides in its hint in plain words (the
+    // keys/FreshnessNote pattern: "Show the exact time").
     const freshnessButtons = () =>
       screen
         .getAllByRole('button')
-        .filter((node) => node.props.accessibilityHint === 'Show absolute time');
+        .filter((node) => node.props.accessibilityHint === 'Show the exact time');
     await waitFor(() => expect(freshnessButtons()).toHaveLength(1));
     const title = screen.getByText('Usage');
     expect(title.props.accessibilityRole).toBe('header');
@@ -711,6 +832,22 @@ describe('the donut', () => {
     expect(screen.queryByText('total')).toBeNull();
     expect(screen.getByText('Partial total')).toBeTruthy();
     expect(screen.getByText(/centre figure excludes smaller models/)).toBeTruthy();
+  });
+
+  it('scopes the empty donut to this window, not to the account history', async () => {
+    // No model rows in the selected window says nothing about whether the
+    // account has ever billed a request — a quiet 24H on an established
+    // account must not be told its first bill is still to come.
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          'No model spend was recorded in this range, so there is nothing to split by model.'
+        )
+      ).toBeTruthy()
+    );
+    expect(screen.queryByText(/Once this account bills a request/)).toBeNull();
   });
 });
 
@@ -1002,6 +1139,118 @@ describe('the warm-tick burst is staggered behind the primary series', () => {
       jest.useRealTimers();
     }
   });
+
+  it('re-arms the secondary latch on a stale tab return, then releases after the hero settles', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date('2026-01-08T10:00:00.000Z'));
+      let releaseHero: () => void = () => undefined;
+      // The hero hangs only once armed (the stale tab-return segment
+      // below): the meta-driven second series read during the initial
+      // settle must still answer, or the latch never releases at all.
+      let hangHero = false;
+      (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+        async (body: AnalyticsBodyShape) => {
+          if (body.dimensions) return emptyResponse();
+          const rows = [
+            projectRow(
+              {
+                date__day: body.timeRange!.start,
+                total_usage: 5,
+                request_count: 10,
+                tokens_prompt: 100,
+                tokens_completion: 50,
+              },
+              body
+            ),
+          ];
+          const respond = (data: Record<string, unknown>[]) => ({
+            data: {
+              data,
+              metadata: { query_time_ms: 1, row_count: data.length, truncated: false },
+            },
+          });
+          if (!hangHero) return respond(rows);
+          // Every later hero read hangs until released: the tab-return
+          // refetch must not drag the secondaries along in its commit.
+          const settled = await new Promise<Record<string, unknown>[]>((resolve) => {
+            releaseHero = () => resolve(rows);
+          });
+          return respond(settled);
+        }
+      );
+      const breakdownCalls = () => sentBodies().filter((b) => b.dimensions).length;
+
+      await renderScreen(<UsageScreen />);
+      // Flush in small steps until the meta → series (re-keyed once meta
+      // lands) → latch chain settles and the breakdowns fire. Stepped
+      // advances (not just 0ms ticks) let each hop's render flush; the
+      // total stays far below the latch's 3s fallback and the 30s poll.
+      const flushUntil = async (done: () => boolean) => {
+        for (let i = 0; i < 40 && !done(); i += 1) {
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(5);
+          });
+        }
+      };
+      await flushUntil(() => breakdownCalls() > 0);
+      expect(breakdownCalls()).toBeGreaterThan(0);
+
+      // Hero data goes stale (past the 30s live interval), then blur→focus.
+      // The focus stub has no subscription, so each flip is paired with an
+      // `error` store change the root subscribes to, forcing the render
+      // that observes the edge.
+      hangHero = true;
+      jest.setSystemTime(new Date('2026-01-08T10:00:31.000Z'));
+      const before = breakdownCalls();
+      setIsFocused(false);
+      await act(async () => {
+        useCredentialStore.setState({
+          error: new ApiError({ kind: 'unknown', message: 'Blur probe.' }),
+        });
+      });
+      setIsFocused(true);
+      await act(async () => {
+        useCredentialStore.setState({ error: null });
+      });
+      // Let the return commit fully land (still far below the 3s fallback).
+      for (let i = 0; i < 10; i += 1) {
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(5);
+        });
+      }
+
+      // No breakdown fired in the return commit while the hero hangs.
+      expect(breakdownCalls()).toBe(before);
+
+      hangHero = false;
+      releaseHero();
+      await flushUntil(() => breakdownCalls() > before);
+      expect(breakdownCalls()).toBeGreaterThan(before);
+
+      // A quick flip with fresh hero data must not re-arm: nothing is
+      // stale, so nothing bursts — and no breakdown re-reads either.
+      const settled = breakdownCalls();
+      setIsFocused(false);
+      await act(async () => {
+        useCredentialStore.setState({
+          error: new ApiError({ kind: 'unknown', message: 'Blur probe.' }),
+        });
+      });
+      setIsFocused(true);
+      await act(async () => {
+        useCredentialStore.setState({ error: null });
+      });
+      for (let i = 0; i < 10; i += 1) {
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(5);
+        });
+      }
+      expect(breakdownCalls()).toBe(settled);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('no key connected', () => {
@@ -1035,15 +1284,19 @@ describe('no key connected', () => {
 
     // Leave and come back (the user backed out of /connect): the focus edge
     // must clear the latch, or Connect is dead for the whole session. The
-    // `isRevalidating` flips are the paired re-renders that let the focus
-    // edge land (`setIsFocused` alone does not re-render the screen).
+    // `error` flips are the paired re-renders that let the focus edge land
+    // (`setIsFocused` alone does not re-render the screen; `error` is a
+    // slice the root subscribes to, unlike `isRevalidating`, which only
+    // the checking-gate leaf reads now).
     setIsFocused(false);
     await act(async () => {
-      useCredentialStore.setState({ isRevalidating: true });
+      useCredentialStore.setState({
+        error: new ApiError({ kind: 'unknown', message: 'Blur probe.' }),
+      });
     });
     setIsFocused(true);
     await act(async () => {
-      useCredentialStore.setState({ isRevalidating: false });
+      useCredentialStore.setState({ error: null });
     });
 
     const freshAction = await waitFor(() => screen.getByText('Connect a key'));
@@ -1092,6 +1345,111 @@ describe('the credential-checking gate', () => {
     await waitFor(() => expect(screen.getByText('You are offline.')).toBeTruthy());
     expect(screen.queryByText('No account connected')).toBeNull();
     expect(screen.getByText('Try again')).toBeTruthy();
+  });
+
+  it('retries the probe once on Try again and drops a rapid second attempt', async () => {
+    await renderScreen(<UsageScreen />, { tier: null });
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: null,
+        hydrated: true,
+        // Pin the flag the harness seed does not reset: a leaked `true`
+        // from an earlier test would disable the retry button under test.
+        isRevalidating: false,
+        error: new ApiError({ kind: 'server', message: 'Could not reach OpenRouter.' }),
+      });
+    });
+    await waitFor(() => expect(screen.getByText('Could not reach OpenRouter.')).toBeTruthy());
+
+    // Replace the probe with a controllable spy (Overview's twin test):
+    // the wiring under test is "retry calls verify() exactly once".
+    const originalVerify = useCredentialStore.getState().verify;
+    let resolveVerify: (value: 'failed') => void = () => {};
+    const verifyPromise = new Promise<'failed'>((resolve) => {
+      resolveVerify = resolve;
+    });
+    const verifyMock = jest.fn(() => verifyPromise);
+    try {
+      await act(async () => {
+        useCredentialStore.setState({ verify: verifyMock as never });
+      });
+      await fireEvent.press(screen.getByText('Try again'));
+      expect(verifyMock).toHaveBeenCalledTimes(1);
+
+      // A rapid second attempt through pull-to-refresh bypasses the busy
+      // button, so the handler's single-flight guard is the only thing
+      // stopping a second probe superseding the one in flight.
+      refreshControlOf()?.props.onRefresh?.();
+      await act(async () => {});
+      expect(verifyMock).toHaveBeenCalledTimes(1);
+    } finally {
+      resolveVerify('failed');
+      await act(async () => {});
+      useCredentialStore.setState({ verify: originalVerify });
+    }
+  });
+
+  it('does not re-probe inside a server Retry-After wait, by button or pull', async () => {
+    // The round-7 bug class: a pull inside the named wait re-fired
+    // `GET /key` and earned a fresh full deadline — an extendable 429
+    // lockout. Both entry points must honour the remaining wait.
+    await renderScreen(<UsageScreen />, { tier: null });
+    const originalVerify = useCredentialStore.getState().verify;
+    const verifyMock = jest.fn(async () => 'failed' as const);
+    try {
+      await act(async () => {
+        useCredentialStore.setState({
+          status: 'checking',
+          profile: null,
+          hydrated: true,
+          isRevalidating: false,
+          verify: verifyMock as never,
+          error: new ApiError({
+            kind: 'rate_limited',
+            message: 'OpenRouter is rate limiting this key.',
+            retryAfterUntil: Date.now() + 60_000,
+          }),
+        });
+      });
+      await waitFor(() => expect(screen.getByText(/Try again in/)).toBeTruthy());
+
+      await fireEvent.press(screen.getByText(/Try again in/));
+      refreshControlOf()?.props.onRefresh?.();
+      await act(async () => {});
+      expect(verifyMock).not.toHaveBeenCalled();
+    } finally {
+      useCredentialStore.setState({ verify: originalVerify, error: null });
+    }
+  });
+
+  it('wires the clipboard-clear retry against the exported message constant', async () => {
+    // The security disclosure (and its retry) gates on the store's
+    // exported message, not a hand-copied literal: seeding the error
+    // *from the constant* fails if the screen's comparison ever drifts
+    // from the definition again.
+    await renderScreen(<UsageScreen />, { tier: null });
+    await waitFor(() => expect(screen.getByText('No account connected')).toBeTruthy());
+    const original = useCredentialStore.getState().retryClipboardClear;
+    const retryMock = jest.fn().mockResolvedValue(true);
+    try {
+      await act(async () => {
+        useCredentialStore.setState({
+          retryClipboardClear: retryMock,
+          error: new ApiError({
+            kind: 'unknown',
+            message: CLIPBOARD_CLEAR_ERROR_MESSAGE,
+            remedy: 'Copy something else to replace the stored key on the clipboard.',
+            retryable: true,
+          }),
+        });
+      });
+      const retry = await waitFor(() => screen.getByText('Try clearing the clipboard again'));
+      await fireEvent.press(retry);
+      await waitFor(() => expect(retryMock).toHaveBeenCalledTimes(1));
+    } finally {
+      useCredentialStore.setState({ retryClipboardClear: original, error: null });
+    }
   });
 
   it('does not claim no account is connected while a check is in flight with a stored profile', async () => {
@@ -1180,6 +1538,24 @@ describe('refund (negative) windows', () => {
     expect(screen.queryByText(/all \$0/i)).toBeNull();
     // The per-request reading names the credit, not a "fraction of a cent".
     expect(screen.getByText('Net credit in this window — refunds outweigh charges.')).toBeTruthy();
+  });
+
+  it('reads a net-zero window as no net spend, not a fraction of a cent', async () => {
+    // Charges and a refund exactly cancel: cost per request is $0.00 but
+    // the traffic was not free (the per-row gate correctly withholds
+    // `spendFree`), so the reading must not claim each gross request
+    // "costs a fraction of a cent".
+    givenRowsByDimension({}, [
+      { total_usage: 0.05, request_count: 5, tokens_prompt: 100, tokens_completion: 50 },
+      { total_usage: -0.05, request_count: 5, tokens_prompt: 100, tokens_completion: 50 },
+    ]);
+
+    await renderScreen(<UsageScreen />);
+
+    await waitFor(() => expect(screen.getByText('Per-request shape')).toBeTruthy());
+    expect(screen.getByText('No net spend in this window.')).toBeTruthy();
+    expect(screen.queryByText(/fraction of a cent/)).toBeNull();
+    expect(screen.queryByText('Free in this window.')).toBeNull();
   });
 
   it('discloses donut exclusions visibly when negatives sit beside positive spend', async () => {
@@ -1406,7 +1782,16 @@ describe('metric switching and explainers', () => {
       .mockImplementation(() => {});
     try {
       givenRowsByDimension({}, [
-        { total_usage: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 50 },
+        {
+          total_usage: 5,
+          request_count: 10,
+          tokens_prompt: 100,
+          tokens_completion: 50,
+          // Latency reported (with request weights) so the Latency switch
+          // below has a figure: its label then carries the definition,
+          // not the unavailability cause this fixture used to trigger.
+          avg_latency: 1200,
+        },
       ]);
       await renderScreen(<UsageScreen />);
       await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
@@ -2035,6 +2420,73 @@ describe('the donut scales with its container', () => {
     });
     await waitFor(() => expect(ringSizes()).toContain(240));
   });
+
+  it('sizes the pending skeleton from its own measured width, not a screen-root state', async () => {
+    // The skeleton reads the same ring size as the chart, so its measured
+    // width must live in the skeleton leaf too: a screen-root width state
+    // (the old design) re-rendered the whole screen on every width tick.
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (!body.dimensions) {
+          return {
+            data: {
+              data: [
+                projectRow(
+                  {
+                    date__day: body.timeRange!.start,
+                    total_usage: 10,
+                    request_count: 100,
+                    tokens_prompt: 1_000,
+                    tokens_completion: 500,
+                  },
+                  body
+                ),
+              ],
+              metadata: { query_time_ms: 1, row_count: 1, truncated: false },
+            },
+          };
+        }
+        if (body.dimensions[0] === 'model') return new Promise<never>(() => undefined);
+        return emptyResponse();
+      }
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByLabelText('Loading spend split')).toBeTruthy());
+
+    const squareSizes = (): number[] => {
+      const sizes: number[] = [];
+      const walk = (node: unknown): void => {
+        if (Array.isArray(node)) {
+          node.forEach(walk);
+        } else if (node !== null && typeof node === 'object') {
+          const record = node as {
+            props?: { style?: unknown };
+            children?: unknown;
+          };
+          const styles = Array.isArray(record.props?.style)
+            ? record.props.style
+            : [record.props?.style];
+          for (const style of styles) {
+            if (style !== null && typeof style === 'object') {
+              const sized = style as { width?: unknown; height?: unknown };
+              if (typeof sized.width === 'number' && sized.width === sized.height) {
+                sizes.push(sized.width);
+              }
+            }
+          }
+          walk(record.children);
+        }
+      };
+      walk(screen.toJSON());
+      return sizes;
+    };
+    expect(squareSizes()).toContain(168);
+
+    fireEvent(screen.getByTestId('usage-donut-skeleton-box'), 'layout', {
+      nativeEvent: { layout: { width: 600, height: 400, x: 0, y: 0 } },
+    });
+    await waitFor(() => expect(squareSizes()).toContain(240));
+  });
 });
 
 describe('loading announcements name the metric actually loading', () => {
@@ -2105,8 +2557,10 @@ describe('unreported spend is not a measured zero', () => {
   it('shows no All-$0 caption, no free claim and no re-valued ranking when spend was never reported', async () => {
     // No fixture row carries `total_usage`: `buildRanked` folds the absent
     // column to $0.00, which must not read as a measured all-zero window —
-    // no "ranked by" caption, no re-valuation onto tokens/requests, and
-    // the donut says spend is missing rather than calling the window free.
+    // no "All $0" caption, no re-valuation onto tokens/requests, and the
+    // donut says spend is missing rather than calling the window free.
+    // (Each bars section instead captions "Spend not reported — ranked
+    // by …" in place, asserted below.)
     givenRowsByDimension(
       {
         model: [
@@ -2125,8 +2579,12 @@ describe('unreported spend is not a measured zero', () => {
     expect(screen.getByText(/No spend figure to split by model/)).toBeTruthy();
     expect(screen.queryByText(/All \$0 · ranked by/)).toBeNull();
     expect(screen.queryByText('All usage free in this window')).toBeNull();
-    // The bars still render (folded $0 figures, tie-break order) — only the
-    // claims built on them are withheld.
+    // The bars still render (folded $0 figures, tie-break order), and each
+    // section now captions that honestly in place (Overview's wording):
+    // spend was not reported, so the order is the tie-break's — without a
+    // local qualifier eight $0.00 rows would pose as a spend ranking.
+    expect(screen.getAllByText('Spend not reported — ranked by tokens')).toHaveLength(2);
+    expect(screen.getByText('Spend not reported — ranked by requests')).toBeTruthy();
     expect(screen.getAllByText('vendor/a').length).toBeGreaterThan(0);
   });
 });
@@ -2261,6 +2719,313 @@ describe('a failed range switch keeps the previous window', () => {
     } finally {
       announceSpy.mockRestore();
     }
+  });
+
+  it('surfaces a breakdown own failed switch with a gated retry while the hero succeeds', async () => {
+    givenRowsByDimension(
+      { model: [{ model: 'openai/gpt-5', total_usage: 5, request_count: 10 }] },
+      [{ total_usage: 5, request_count: 10, tokens_prompt: 100, tokens_completion: 50 }]
+    );
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getAllByText('openai/gpt-5').length).toBeGreaterThan(0));
+
+    // The hero answers on the new window; the model read fails inside its
+    // server-named Retry-After wait.
+    let modelCalls = 0;
+    const failure = new ApiError({
+      kind: 'rate_limited',
+      message: 'OpenRouter is rate limiting this key.',
+      retryAfterUntil: Date.now() + 60_000,
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (!body.dimensions) {
+          return {
+            data: {
+              data: [
+                projectRow(
+                  {
+                    date__day: body.timeRange!.start,
+                    total_usage: 5,
+                    request_count: 10,
+                    tokens_prompt: 100,
+                    tokens_completion: 50,
+                  },
+                  body
+                ),
+              ],
+              metadata: { query_time_ms: 1, row_count: 1, truncated: false },
+            },
+          };
+        }
+        if (body.dimensions[0] === 'model') {
+          modelCalls += 1;
+          throw failure;
+        }
+        return emptyResponse();
+      }
+    );
+    await fireEvent.press(screen.getByText('7D'));
+
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText('Retry loading the model breakdown for the requested window')
+      ).toBeTruthy()
+    );
+    // Retained frozen rows stay on screen under their Previous-window
+    // scope, and the failure flips the freshness line (the frozen pair
+    // counts as data-present for the stale-failure read).
+    expect(screen.getAllByText('openai/gpt-5').length).toBeGreaterThan(0);
+    expect(screen.getByLabelText('Cost share by model, Previous window')).toBeTruthy();
+    expect(screen.queryAllByText(/Couldn't refresh/).length).toBeGreaterThan(0);
+
+    // The retry is gated by the breakdown's own Retry-After wait: pressing
+    // it inside the window must not re-fire and earn a fresh deadline.
+    const before = modelCalls;
+    await fireEvent.press(
+      screen.getByLabelText('Retry loading the model breakdown for the requested window')
+    );
+    await act(async () => {});
+    expect(modelCalls).toBe(before);
+  });
+});
+
+describe('freshness while a switch is pending', () => {
+  it('stamps the frozen previous window, not a breakdown that settled on the new window', async () => {
+    // The sibling-success leak: the 200-row model ranking settles on the
+    // new window while the 2,000-row series is still pending (placeholder
+    // rows on screen). The freshness line must keep stamping the frozen
+    // window's read — taking the max over all query stamps re-dated the
+    // previous window's figures "just now".
+    let nowValue = Date.now();
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => nowValue);
+    let switching = false;
+    let newModelCalls = 0;
+    try {
+      (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+        async (body: AnalyticsBodyShape) => {
+          if (!body.dimensions) {
+            if (switching) return new Promise<never>(() => undefined);
+            return {
+              data: {
+                data: [
+                  projectRow(
+                    {
+                      date__day: body.timeRange!.start,
+                      total_usage: 5,
+                      request_count: 10,
+                      tokens_prompt: 100,
+                      tokens_completion: 50,
+                    },
+                    body
+                  ),
+                ],
+                metadata: { query_time_ms: 1, row_count: 1, truncated: false },
+              },
+            };
+          }
+          if (switching && body.dimensions[0] === 'model') newModelCalls += 1;
+          const rows =
+            body.dimensions[0] === 'model'
+              ? [{ model: 'openai/gpt-5', total_usage: 99, request_count: 10 }]
+              : [];
+          return {
+            data: {
+              data: rows.map((row) => projectRow(row, body)),
+              metadata: { query_time_ms: 1, row_count: rows.length, truncated: false },
+            },
+          };
+        }
+      );
+
+      await renderScreen(<UsageScreen />);
+      await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+      await waitFor(() => expect(screen.getAllByText('openai/gpt-5').length).toBeGreaterThan(0));
+
+      // The frozen window was read *then*; the new-window breakdown will
+      // settle at the jumped clock, ten minutes later.
+      nowValue += 10 * 60_000;
+      switching = true;
+      await fireEvent.press(screen.getByText('7D'));
+      await waitFor(() => expect(newModelCalls).toBeGreaterThan(0));
+      await act(async () => {});
+      await act(async () => {});
+      await waitFor(() =>
+        expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0)
+      );
+
+      // Snap the freshness line's internal clock to the jumped now via a
+      // blur→focus edge (the screen's own re-render pattern above; paired
+      // with `error`, a slice the root subscribes to — `isRevalidating`
+      // is read only by the checking-gate leaf now).
+      setIsFocused(false);
+      await act(async () => {
+        useCredentialStore.setState({
+          error: new ApiError({ kind: 'unknown', message: 'Blur probe.' }),
+        });
+      });
+      setIsFocused(true);
+      await act(async () => {
+        useCredentialStore.setState({ error: null });
+      });
+
+      await waitFor(() => expect(screen.getByText(/Updated 10 min/)).toBeTruthy(), {
+        timeout: 5_000,
+      });
+      expect(screen.queryByText(/Updated just now/)).toBeNull();
+      // The figures on screen are still the frozen previous window's.
+      expect(screen.getByText('$5.00')).toBeTruthy();
+    } finally {
+      nowSpy.mockRestore();
+      setIsFocused(true);
+    }
+  });
+});
+
+describe('the truncation notice reads the displayed window', () => {
+  it('keeps the notice after a failed switch when the frozen window was capped', async () => {
+    // Every new-window read fails (`data === undefined`), so requested-
+    // window flags would vanish the notice — while the totals on screen
+    // are the frozen previous window's, which *were* capped.
+    let failAll = false;
+    const failure = new ApiError({
+      kind: 'server',
+      message: 'OpenRouter returned a server error.',
+    });
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (failAll) throw failure;
+        if (!body.dimensions) {
+          return {
+            data: {
+              data: [
+                projectRow(
+                  {
+                    date__day: body.timeRange!.start,
+                    total_usage: 10,
+                    request_count: 100,
+                    tokens_prompt: 1_000,
+                    tokens_completion: 500,
+                  },
+                  body
+                ),
+              ],
+              metadata: { query_time_ms: 1, row_count: 1, truncated: true },
+            },
+          };
+        }
+        const dimension = body.dimensions[0] ?? '';
+        const rows =
+          dimension === 'model'
+            ? [{ model: 'openai/gpt-5', total_usage: 6, request_count: 60 }]
+            : dimension === 'provider'
+              ? [{ provider: 'provider-zed', total_usage: 4, request_count: 40 }]
+              : [
+                  {
+                    api_key_id: 'k1',
+                    api_key_id_label: 'key-one',
+                    total_usage: 4,
+                    request_count: 40,
+                  },
+                ];
+        return {
+          data: {
+            data: rows.map((row) => projectRow(row, body)),
+            metadata: { query_time_ms: 1, row_count: rows.length, truncated: true },
+          },
+        };
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          /partial result set for the trend, the model breakdown, the provider breakdown, the per-key breakdown/
+        )
+      ).toBeTruthy()
+    );
+    await waitFor(() => expect(screen.getAllByText('provider-zed').length).toBeGreaterThan(0));
+
+    failAll = true;
+    await fireEvent.press(screen.getByText('7D'));
+    await waitFor(() =>
+      expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0)
+    );
+
+    // The retained frozen window was capped in all four reads: the notice
+    // survives the failed switch instead of reading the dead new queries.
+    expect(
+      screen.getByText(
+        /partial result set for the trend, the model breakdown, the provider breakdown, the per-key breakdown/
+      )
+    ).toBeTruthy();
+    expect(screen.getAllByText('provider-zed').length).toBeGreaterThan(0);
+  });
+
+  it('does not borrow a new-window breakdown cap for previous-window rows held on screen', async () => {
+    // Converse: the series is pending (previous window held), the model
+    // breakdown settles on the *new* window capped — its flag must not
+    // contribute to a notice about the previous-window rows on screen.
+    let switching = false;
+    let newModelCalls = 0;
+    (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+      async (body: AnalyticsBodyShape) => {
+        if (!body.dimensions) {
+          if (switching) return new Promise<never>(() => undefined);
+          return {
+            data: {
+              data: [
+                projectRow(
+                  {
+                    date__day: body.timeRange!.start,
+                    total_usage: 5,
+                    request_count: 10,
+                    tokens_prompt: 100,
+                    tokens_completion: 50,
+                  },
+                  body
+                ),
+              ],
+              metadata: { query_time_ms: 1, row_count: 1, truncated: false },
+            },
+          };
+        }
+        if (switching && body.dimensions[0] === 'model') newModelCalls += 1;
+        const rows =
+          body.dimensions[0] === 'model'
+            ? [{ model: 'openai/gpt-5', total_usage: 9, request_count: 10 }]
+            : [];
+        return {
+          data: {
+            data: rows.map((row) => projectRow(row, body)),
+            metadata: {
+              query_time_ms: 1,
+              row_count: rows.length,
+              truncated: switching && body.dimensions[0] === 'model',
+            },
+          },
+        };
+      }
+    );
+
+    await renderScreen(<UsageScreen />);
+    await waitFor(() => expect(screen.getByText('$5.00')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('openai/gpt-5').length).toBeGreaterThan(0));
+    expect(screen.queryByText('Results were capped')).toBeNull();
+
+    switching = true;
+    await fireEvent.press(screen.getByText('7D'));
+    await waitFor(() => expect(newModelCalls).toBeGreaterThan(0));
+    await act(async () => {});
+    await act(async () => {});
+    await act(async () => {});
+
+    await waitFor(() =>
+      expect(screen.getAllByText('Showing previous window').length).toBeGreaterThan(0)
+    );
+    expect(screen.queryByText('Results were capped')).toBeNull();
+    expect(screen.getByText('$5.00')).toBeTruthy();
   });
 });
 

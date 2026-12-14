@@ -20,6 +20,10 @@ import {
   setQueryClient,
 } from '../credential';
 import { useAppVisibilityStore } from '../appVisibility';
+import {
+  currentCredentialWriteRevocation,
+  isCredentialWriteRevocationCurrent,
+} from '../../hooks/credentialWriteRevocation';
 import { queryKeys } from '../../hooks/queryKeys';
 import { KEYS_URL, MANAGEMENT_KEYS_URL } from '../../lib/api/capabilities';
 import { setAppVisibility } from '../../lib/api/client';
@@ -27,7 +31,10 @@ import { ApiError, UNAUTHORIZED_REMEDY_BOTH_PAGES } from '../../lib/api/errors';
 import * as Clipboard from 'expo-clipboard';
 
 import { clearAllLocalData } from '../../lib/storage/clearAll';
-import { resetClipboardSecretRegistry } from '../../lib/storage/clipboardSecret';
+import {
+  rememberCopiedSecretSecondary,
+  resetClipboardSecretRegistry,
+} from '../../lib/storage/clipboardSecret';
 import { claimCredentialSupersession } from '../../lib/storage/credentialSupersession';
 import * as SecureStore from 'expo-secure-store';
 import {
@@ -699,7 +706,7 @@ describe('the key probe has a deadline', () => {
     expect(error.retryAfterMs).toBe(60_000);
     expect(error.retryAfterUntil).toBeGreaterThanOrEqual(before + 60_000);
     expect(error.retryAfterUntil).toBeLessThanOrEqual(after + 60_000);
-    expect(error.remedy).toContain('60 seconds');
+    expect(error.remedy).toContain('Wait 1m before trying again.');
     expect(await loadCredential()).toBeNull();
   });
 });
@@ -1151,6 +1158,62 @@ describe('disconnect: a failed keychain delete is not a clean disconnect', () =>
     expect(state.error?.message).toMatch(/could not be removed from this device/);
     expect(state.error?.remedy).toMatch(/Delete all local data/);
     expect(state.error?.retryable).toBe(true);
+  });
+
+  it('settles false at the enqueue deadline when a wedged write ahead blocks the clear', async () => {
+    // Disconnect-level pin of the vault's #0 contract (vault.test.ts pins it
+    // at the vault boundary): a SecureStore write wedged ahead in the queue
+    // must bound `disconnect()` — `clearCredential()` resolves false at its
+    // enqueue deadline instead of rejecting or hanging — and the sign-out
+    // surfaces the retryable could-not-be-removed error, session retained.
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    // Restore the setup delete behaviour (the previous test left it rejecting).
+    (SecureStore.deleteItemAsync as jest.Mock).mockImplementation(async (k: string) => {
+      secure.__store.delete(k);
+    });
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+
+    const write = defer<void>();
+    (SecureStore.setItemAsync as jest.Mock).mockImplementationOnce(() =>
+      write.promise.then(() => {
+        secure.__store.set('or.credential.v1', KEY_B);
+      })
+    );
+    jest.useFakeTimers();
+    try {
+      // The wedged save ahead of the disconnect's clears: its caller times
+      // out at the vault deadline, its slot keeps holding the queue.
+      void saveCredential(KEY_B, PROFILE_B).catch(() => undefined);
+      const disconnecting = useCredentialStore.getState().disconnect();
+      const assertion = expect(disconnecting).resolves.toBe(false);
+      // Capture attempts (2 × 5s bounded reads) plus both clear attempts
+      // (2 × 5s enqueue deadlines) run sequentially under fake time.
+      for (let i = 0; i < 8; i += 1) {
+        await jest.advanceTimersByTimeAsync(5_000);
+      }
+      await assertion;
+      // Neither clear's slot ever started while the write was wedged.
+      expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
+
+      const state = useCredentialStore.getState();
+      expect(state.status).toBe('connected');
+      expect(state.profile?.userId).toBe('user-a');
+      expect(state.error?.message).toMatch(/could not be removed from this device/);
+      expect(state.error?.retryable).toBe(true);
+    } finally {
+      jest.useRealTimers();
+      write.resolve();
+      // Drain the queue: the wedged write lands, then the abandoned clear
+      // slots apply in order behind it. Later tests start from the suite's
+      // own cleared vault regardless.
+      for (let i = 0; i < 10; i += 1) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      (SecureStore.setItemAsync as jest.Mock).mockImplementation(async (k: string, v: string) => {
+        secure.__store.set(k, v);
+      });
+    }
   });
 
   it('aborts when a connect claimed after disconnect started (cache-teardown window)', async () => {
@@ -1885,6 +1948,31 @@ describe('disconnect: a prior-process copy of the connected key is swept via the
     expect(clipboardState.current).toBe(KEY_B);
     resetClipboardSecretRegistry();
   });
+
+  it('ANDs the pre-capture sweep into the verdict: a failed first sweep is not clean even when the capture sweep clears', async () => {
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+    // A pasted-BYOK secret (KEY_B) is the live secondary-slot owner and the
+    // clipboard still holds it. The disconnect's pre-capture sweep is the
+    // one that compares against that owner; the capture registration then
+    // evicts it (retained as a compare candidate) and the second sweep
+    // clears it. The first clipboard read fails, so the pre-capture sweep
+    // never compared — the AND verdict must report not-cleared even though
+    // the second sweep leaves the clipboard empty.
+    clipboardState.current = KEY_B;
+    rememberCopiedSecretSecondary(KEY_B);
+    (Clipboard.getStringAsync as jest.Mock).mockRejectedValueOnce(new Error('clipboard busy'));
+
+    await expect(useCredentialStore.getState().disconnect()).resolves.toBe(true);
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('disconnected');
+    expect(state.error?.message).toBe(CLIPBOARD_CLEAR_ERROR_MESSAGE);
+    // The capture sweep did clear the retained pasted secret; only the
+    // verdict is honest-failed (a retry trivially succeeds from here).
+    expect(clipboardState.current).toBe('');
+    resetClipboardSecretRegistry();
+  });
 });
 
 describe('visibility: a settled disconnect/rejection resets the previous account’s hidden choice', () => {
@@ -1968,6 +2056,115 @@ describe('visibility: a settled disconnect/rejection resets the previous account
     expect(useAppVisibilityStore.getState().hidden).toBe(true);
     expect(useCredentialStore.getState().profile?.userId).toBe('user-b');
     expect(await loadCredential()).toBe(KEY_B);
+  });
+
+  it('disconnect resets with origin reset: it does not arm hasToggled', async () => {
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+    // Primed directly (not via the user toggle, which would arm the flag
+    // itself): the programmatic reset must leave hasToggled false so a
+    // reset-origin save failure never reserves/announces like a user choice.
+    useAppVisibilityStore.setState({ hidden: true, hasToggled: false, saveFailedOrigin: null });
+
+    await expect(useCredentialStore.getState().disconnect()).resolves.toBe(true);
+
+    const visibility = useAppVisibilityStore.getState();
+    expect(visibility.hidden).toBe(false);
+    expect(visibility.hasToggled).toBe(false);
+  });
+
+  it('a verify rejection resets with origin reset: it does not arm hasToggled', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+    useAppVisibilityStore.setState({ hidden: true, hasToggled: false, saveFailedOrigin: null });
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((probe) => probe.rejectWith401());
+    await verifying;
+
+    expect(useCredentialStore.getState().status).toBe('invalid');
+    const visibility = useAppVisibilityStore.getState();
+    expect(visibility.hidden).toBe(false);
+    expect(visibility.hasToggled).toBe(false);
+  });
+});
+
+describe('revocation: disconnect/auth-failure claim and settle the write revocation', () => {
+  beforeEach(() => {
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    (SecureStore.deleteItemAsync as jest.Mock).mockImplementation(async (k: string) => {
+      secure.__store.delete(k);
+    });
+  });
+
+  it('disconnect claims at entry (active while in flight) and settles on exit', async () => {
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+    const gate = defer<void>();
+    let cancelCalls = 0;
+    setQueryClient({
+      cancelQueries: async () => {
+        cancelCalls += 1;
+        if (cancelCalls === 1) await gate.promise;
+        return 0;
+      },
+      clear: () => undefined,
+    });
+
+    const disconnecting = useCredentialStore.getState().disconnect();
+    // Let the disconnect run to the cache-teardown gate: the revocation was
+    // claimed synchronously before the capture await and is still active.
+    for (let i = 0; i < 20 && cancelCalls === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect(cancelCalls).toBe(1);
+    const generation = currentCredentialWriteRevocation();
+    expect(isCredentialWriteRevocationCurrent(generation)).toBe(false);
+
+    gate.resolve();
+    await expect(disconnecting).resolves.toBe(true);
+
+    // Settled, not stuck active: a missed settle would abort every later
+    // credential write for the rest of the session.
+    expect(currentCredentialWriteRevocation()).toBe(generation);
+    expect(isCredentialWriteRevocationCurrent(generation)).toBe(true);
+  });
+
+  it('an ordinary successful verify does not claim a revocation', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+    const before = currentCredentialWriteRevocation();
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await expect(verifying).resolves.toBe('verified');
+
+    expect(currentCredentialWriteRevocation()).toBe(before);
+  });
+
+  it('an auth-failure verify claims and settles a revocation', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+    const before = currentCredentialWriteRevocation();
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((probe) => probe.rejectWith401());
+    await expect(verifying).resolves.toBe('failed');
+
+    expect(useCredentialStore.getState().status).toBe('invalid');
+    const generation = currentCredentialWriteRevocation();
+    expect(generation).toBeGreaterThan(before);
+    expect(isCredentialWriteRevocationCurrent(generation)).toBe(true);
   });
 });
 
@@ -2163,6 +2360,84 @@ describe('labels: a blank fresh label never persists', () => {
     await verifying;
 
     expect(useCredentialStore.getState().profile?.label).toBe(maskSecret(KEY_A));
+  });
+
+  const RAW_HASH_LABEL = '0123456789abcdef'.repeat(4); // 64 hex chars, ends `cdef`
+
+  it('connect masks a label that is the raw key hash instead of persisting it', async () => {
+    const route = stubKeyRoute();
+
+    const connecting = useCredentialStore.getState().connect(KEY_A);
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: RAW_HASH_LABEL, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await connecting;
+
+    expect(useCredentialStore.getState().profile?.label).toBe('Key ••••cdef');
+    expect((await loadProfile())?.label).toBe('Key ••••cdef');
+  });
+
+  it('connect passes a safe server label through unchanged', async () => {
+    const route = stubKeyRoute();
+
+    const connecting = useCredentialStore.getState().connect(KEY_A);
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: 'My main key', is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await connecting;
+
+    expect(useCredentialStore.getState().profile?.label).toBe('My main key');
+    expect((await loadProfile())?.label).toBe('My main key');
+  });
+
+  it('verify masks a fresh label that is the raw key hash', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: { label: PROFILE_A.label, tier: 'regular', userId: 'user-a' },
+    });
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: RAW_HASH_LABEL, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await verifying;
+
+    expect(useCredentialStore.getState().profile?.label).toBe('Key ••••cdef');
+    expect((await loadProfile())?.label).toBe('Key ••••cdef');
+  });
+
+  it('verify masks a kept-previous raw-hash label when the fresh label is blank', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    // A pre-fix persisted profile whose label is the raw hash: the
+    // keep-previous branch must not let it survive a blank fresh label.
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: { label: RAW_HASH_LABEL, tier: 'regular', userId: 'user-a' },
+    });
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: '  ', is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await verifying;
+
+    expect(useCredentialStore.getState().profile?.label).toBe('Key ••••cdef');
+    expect((await loadProfile())?.label).toBe('Key ••••cdef');
   });
 });
 
@@ -2432,6 +2707,7 @@ describe('external clear (web sibling tab): the store settles disconnected witho
       BroadcastChannel: globals.BroadcastChannel,
       localStorage: globals.localStorage,
       addEventListener: globals.addEventListener,
+      document: globals.document,
     };
     const storageMap = new Map<string, string>();
     globals.BroadcastChannel = FakeChannel;
@@ -2449,6 +2725,11 @@ describe('external clear (web sibling tab): the store settles disconnected witho
     let originalOS = '';
     let freshCredential: typeof import('../credential') | null = null;
     let freshVault: typeof import('../../lib/storage/vault') | null = null;
+    let freshVisibility: typeof import('../appVisibility') | null = null;
+    let freshSuppression: typeof import('../../lib/storage/storageWriteSuppression') | null = null;
+    let freshAccessibility: {
+      announceForAccessibility: (message: string) => unknown;
+    } | null = null;
     try {
       jest.isolateModules(() => {
         platform = (require('react-native') as { Platform: { OS: string } }).Platform;
@@ -2456,6 +2737,14 @@ describe('external clear (web sibling tab): the store settles disconnected witho
         jest.replaceProperty(platform, 'OS', 'web');
         freshCredential = require('../credential') as typeof import('../credential');
         freshVault = require('../../lib/storage/vault') as typeof import('../../lib/storage/vault');
+        freshVisibility = require('../appVisibility') as typeof import('../appVisibility');
+        freshSuppression =
+          require('../../lib/storage/storageWriteSuppression') as typeof import('../../lib/storage/storageWriteSuppression');
+        freshAccessibility = (
+          require('react-native') as {
+            AccessibilityInfo: { announceForAccessibility: (message: string) => unknown };
+          }
+        ).AccessibilityInfo;
       });
       // Assigned inside the isolate callback, so TS cannot see the writes:
       // read them back through explicit casts rather than narrowing.
@@ -2479,6 +2768,35 @@ describe('external clear (web sibling tab): the store settles disconnected witho
         epoch: 3,
         lastVerifiedAt: 123,
       });
+      // The vault-side settle mirrors the app-level receipt (fix #1/#5):
+      // marketplace visibility reset, app-storage writes suppressed, and
+      // the wholesale screen swap announced on the web live region — a
+      // fake `document` captures what `announce()` writes there.
+      const visibilityStore = (freshVisibility as unknown as typeof import('../appVisibility'))
+        .useAppVisibilityStore;
+      visibilityStore.getState().setHidden(true);
+      const announceNode = {
+        textContent: '',
+        style: {} as Record<string, string>,
+        setAttribute: jest.fn(),
+      };
+      globals.document = {
+        hidden: false,
+        createElement: () => announceNode,
+        body: { contains: () => true, appendChild: jest.fn() },
+        documentElement: { appendChild: jest.fn() },
+        addEventListener: jest.fn(),
+      };
+      // The isolate's `Platform.OS` stub is restored when the isolate
+      // callback returns, so at broadcast time `announce()` may take the
+      // native path instead of the web live region. Capture both surfaces
+      // and assert on whichever spoke.
+      const accessibility = freshAccessibility as unknown as {
+        announceForAccessibility: (message: string) => unknown;
+      };
+      const announceSpy = jest.fn((_message: string) => undefined);
+      const originalAnnounce = accessibility.announceForAccessibility;
+      accessibility.announceForAccessibility = announceSpy;
 
       // A verify in flight when the sibling tab wipes: its late success
       // must not republish the wiped session.
@@ -2501,6 +2819,20 @@ describe('external clear (web sibling tab): the store settles disconnected witho
       expect(settled.isRevalidating).toBe(false);
       expect(settled.epoch).toBe(4);
       expect(settled.lastVerifiedAt).toBeNull();
+      // The vault-path settle did the app-level receipt's side-effects
+      // itself (that receipt now hits its already-disconnected guard):
+      // visibility reset, writes suppressed, and the swap announced.
+      expect(visibilityStore.getState().hidden).toBe(false);
+      expect(
+        (
+          freshSuppression as unknown as typeof import('../../lib/storage/storageWriteSuppression')
+        ).isAppStorageWriteSuppressed()
+      ).toBe(true);
+      const announced =
+        announceNode.textContent +
+        announceSpy.mock.calls.map((call: string[]) => call.join(' ')).join(' ');
+      expect(announced).toContain('another tab');
+      accessibility.announceForAccessibility = originalAnnounce;
       // The vault mirror went with the broadcast — no secret to resurrect.
       expect(await vault.loadCredential()).toBeNull();
 
@@ -2524,6 +2856,131 @@ describe('external clear (web sibling tab): the store settles disconnected witho
       globals.BroadcastChannel = previous.BroadcastChannel;
       globals.localStorage = previous.localStorage;
       globals.addEventListener = previous.addEventListener;
+      globals.document = previous.document;
     }
+  });
+});
+
+describe('disconnect in flight: verify yields instead of superseding it', () => {
+  it('forced and foreground verify skip without probing, and the disconnect still reports true', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: PROFILE_A,
+      hydrated: true,
+      lastVerifiedAt: Date.now() - 60_000,
+    });
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    // Hold the keychain delete open so the disconnect is genuinely between
+    // its claim and its settle — the window a foreground sweep or a forced
+    // auth-failure probe used to land in and claim the token over it.
+    const gate = defer<void>();
+    (SecureStore.deleteItemAsync as jest.Mock).mockImplementationOnce(async (k: string) => {
+      await gate.promise;
+      secure.__store.delete(k);
+    });
+    const disconnecting = useCredentialStore.getState().disconnect();
+    await route.settle();
+
+    await expect(useCredentialStore.getState().verify({ force: true })).resolves.toBe('skipped');
+    await expect(useCredentialStore.getState().verify({ source: 'foreground' })).resolves.toBe(
+      'skipped'
+    );
+    expect(route.peek()).toHaveLength(0);
+
+    gate.resolve();
+    await expect(disconnecting).resolves.toBe(true);
+    (SecureStore.deleteItemAsync as jest.Mock).mockImplementation(async (k: string) => {
+      secure.__store.delete(k);
+    });
+    expect(useCredentialStore.getState().status).toBe('disconnected');
+    expect(useCredentialStore.getState().profile).toBeNull();
+    expect(await loadCredential()).toBeNull();
+  });
+});
+
+describe('verify recency: a future lastVerifiedAt is stale, not fresh', () => {
+  it('probes on the foreground path after the device clock stepped backward', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    // Stamped a day in the future — the in-session rollback shape: the
+    // negative age satisfied `< 30s` forever and every foreground verify
+    // was skipped until real time caught up.
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: PROFILE_A,
+      hydrated: true,
+      lastVerifiedAt: Date.now() + 86_400_000,
+    });
+
+    const verifying = useCredentialStore.getState().verify({ source: 'foreground' });
+    await route.settle();
+    expect(route.peek()).toHaveLength(1);
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: PROFILE_A.label, is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await expect(verifying).resolves.toBe('verified');
+    expect(useCredentialStore.getState().lastVerifiedAt).toBeLessThanOrEqual(Date.now());
+  });
+});
+
+describe('connect: a vault write failure after a good probe is a secure-store error', () => {
+  it('maps a rejecting keychain write to Secure store unavailable, not the generic unknown', async () => {
+    const route = stubKeyRoute();
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    (SecureStore.setItemAsync as jest.Mock).mockRejectedValueOnce(
+      new Error('keychain unavailable')
+    );
+
+    const connecting = useCredentialStore.getState().connect(KEY_B);
+    await route.settle();
+    expect(route.peek()).toHaveLength(1);
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: PROFILE_B.label, is_management_key: true, creator_user_id: 'user-b' },
+      })
+    );
+
+    await expect(connecting).rejects.toMatchObject({ message: 'Secure store unavailable.' });
+    (SecureStore.setItemAsync as jest.Mock).mockImplementation(async (k: string, v: string) => {
+      secure.__store.set(k, v);
+    });
+  });
+});
+
+describe('disconnect: a failed secret capture is unverified, not a clean clipboard', () => {
+  it('surfaces the clipboard error when the capture read keeps failing', async () => {
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    (SecureStore.deleteItemAsync as jest.Mock).mockImplementation(async (k: string) => {
+      secure.__store.delete(k);
+    });
+    // A prior-process copy: the keychain holds A with no in-memory mirror
+    // (the suite setup cleared it) and no live clipboard registration, so
+    // the captured secret is the only compare the sweep could run — and
+    // the read that would capture it keeps failing.
+    secure.__store.set('or.credential.v1', KEY_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+    clipboardState.current = KEY_A;
+    (SecureStore.getItemAsync as jest.Mock).mockRejectedValue(new Error('keystore wedged'));
+
+    try {
+      await expect(useCredentialStore.getState().disconnect()).resolves.toBe(true);
+    } finally {
+      (SecureStore.getItemAsync as jest.Mock).mockImplementation(
+        async (k: string) => secure.__store.get(k) ?? null
+      );
+    }
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('disconnected');
+    // Before the capture-failure flag, the empty-registry sweep returned
+    // true ("nothing to compare") and this settled as a clean disconnect
+    // over a clipboard still holding the deleted key.
+    expect(state.error?.message).toBe(CLIPBOARD_CLEAR_ERROR_MESSAGE);
+    expect(clipboardState.current).toBe(KEY_A);
+    resetClipboardSecretRegistry();
   });
 });

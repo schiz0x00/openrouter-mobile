@@ -1,4 +1,4 @@
-import React, { forwardRef, useEffect } from 'react';
+import React, { forwardRef, useContext, useEffect } from 'react';
 import {
   ActivityIndicator,
   Platform,
@@ -19,6 +19,7 @@ import Animated, {
 import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Icon, type IconProps } from './Icon';
+import { SurfaceLevelContext } from './Surface';
 import { Text } from './Text';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'destructive';
@@ -31,12 +32,6 @@ export interface ButtonProps {
   size?: ButtonSize;
   disabled?: boolean;
   loading?: boolean;
-  /**
-   * Toggle-button selected state (e.g. the spend-cap mode choice), announced
-   * in `accessibilityState.selected` and shown with the accent-tinted fill.
-   * Selection must never be colour-only with no state behind it.
-   */
-  selected?: boolean;
   /**
    * Disclosure state (e.g. a "Show what this governs" toggle): forwarded as
    * `accessibilityState.expanded` when set, so a screen reader announces the
@@ -199,7 +194,6 @@ function ButtonSurface({
   size = 'md',
   disabled = false,
   loading = false,
-  selected = false,
   expanded,
   filledDanger = false,
   block = false,
@@ -240,15 +234,13 @@ function ButtonSurface({
     ? { bg: theme.colors.surfacePressed, fg: theme.colors.textDisabled, border: undefined }
     : filledDanger
       ? { bg: theme.colors.danger, fg: theme.colors.surface, border: undefined }
-      : selected
-        ? { bg: theme.colors.accentSubtle, fg: theme.colors.accent, border: theme.colors.accent }
-        : baseColors;
+      : baseColors;
 
   // A leading `Icon` with neither an explicit `color` nor an explicit
   // non-default `tone` inherits `Icon`'s default `tone="secondary"`
   // (textSecondary) — invisible-to-weak on a primary button's accent fill,
   // and wrong on every palette (destructive ink, filledDanger's surface
-  // ink, selected's accent ink, disabled ink). Re-tone exactly those glyphs
+  // ink, disabled ink). Re-tone exactly those glyphs
   // to this button's resolved foreground (`colors.fg`: onAccent on an
   // enabled primary, textDisabled when disabled), mirroring `IconButton`'s
   // disabled cloning below. An explicit caller colour/tone (e.g.
@@ -300,18 +292,20 @@ function ButtonSurface({
   // — the `Chip` neutral precedent (`Display.tsx`) steps one token beyond
   // the resting fill for exactly this reason. Secondary therefore steps to
   // `track` (one step beyond `surfacePressed` in both themes; the `text`
-  // ink clears AA on it by a wide margin) — except when `selected`, whose
-  // resting fill is `accentSubtle` with accent ink that fails AA on
-  // `track` in light, and except when disabled (no wash is applied then
-  // anyway; the guard keeps the token choice honest if that ever changes).
-  // Ghost/destructive rest transparent, so `surfacePressed` *is* a visible
-  // wash for them and stays.
+  // ink clears AA on it by a wide margin). `filledDanger` rests on
+  // `danger`, so it likewise steps one token deeper (`dangerPressed`,
+  // whose surface ink stays ≥4.5:1 — pinned in `tokens.test.ts`); washing
+  // it with `danger` itself left every destructive confirm with no fill
+  // change under Reduce Motion or web hover. Ghost/destructive rest
+  // transparent, so `surfacePressed` *is* a visible wash for them and
+  // stays. Disabled gets no wash (guarded here so the token choice stays
+  // honest if that ever changes).
   const pressedFill =
     filledDanger && !isDisabled
-      ? theme.colors.danger
-      : variant === 'primary' && !isDisabled && !selected
+      ? theme.colors.dangerPressed
+      : variant === 'primary' && !isDisabled
         ? theme.colors.accentPressed
-        : variant === 'secondary' && !selected && !isDisabled
+        : variant === 'secondary' && !isDisabled
           ? theme.colors.track
           : theme.colors.surfacePressed;
 
@@ -334,13 +328,11 @@ function ButtonSurface({
       accessibilityState={{
         disabled: isDisabled,
         busy: loading,
-        selected,
         ...(expanded !== undefined ? { expanded } : {}),
       }}
       {...(Platform.OS === 'web'
         ? ({
             'aria-busy': loading || undefined,
-            ...(selected ? { 'aria-pressed': true } : null),
             ...(expanded !== undefined ? { 'aria-expanded': expanded } : null),
           } as Record<string, unknown>)
         : null)}
@@ -466,6 +458,15 @@ export const IconButton = forwardRef<View, IconButtonProps>(function IconButton(
   ref
 ) {
   const theme = useTheme();
+  // The enclosing surface level picks the pressed fill (the `ListRow`
+  // precedent in `Controls.tsx`): an IconButton resting on a sunken well —
+  // the TextField eye/clear toggles — pressing to `surfacePressed` was
+  // ~1.04:1 against `surfaceSunken` in light, i.e. invisible, so only the
+  // resulting reveal/clear proved the tap had landed. On sunken ground it
+  // steps to `surfacePressedSunken` instead.
+  const surfaceLevel = useContext(SurfaceLevelContext);
+  const pressedFill =
+    surfaceLevel === 'sunken' ? theme.colors.surfacePressedSunken : theme.colors.surfacePressed;
   // Disabled glyphs re-tone to `textDisabled` instead of the old blanket
   // 0.4 container opacity (which blended the glyph to ~1.9:1, under the
   // non-text floor the tokens pin). `Icon` children take the disabled tone
@@ -504,8 +505,8 @@ export const IconButton = forwardRef<View, IconButtonProps>(function IconButton(
           justifyContent: 'center',
           borderRadius: theme.radius.sm,
         },
-        pressed && !disabled ? { backgroundColor: theme.colors.surfacePressed } : null,
-        hovered && !disabled && !pressed ? { backgroundColor: theme.colors.surfacePressed } : null,
+        pressed && !disabled ? { backgroundColor: pressedFill } : null,
+        hovered && !disabled && !pressed ? { backgroundColor: pressedFill } : null,
         focused && !disabled
           ? {
               outlineColor: theme.colors.accent,

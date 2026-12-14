@@ -121,7 +121,14 @@
  *     and a cleanup landing before engagement resolves releases the
  *     moment the hold arrives instead of leaking it. A failed engage
  *     still remounts (harmless) and lets the caller's own
- *     blocked/unblocked copy carry the disclosure.
+ *     blocked/unblocked copy carry the disclosure. Engagement *resolving*
+ *     is likewise not proof of full coverage — `acquire…` resolves a noop
+ *     on web and resolves with only the recents blur missing after an iOS
+ *     app-switcher failure — so the primitive reports the settled gap
+ *     through `onSecureChange` (and re-exports `hasCaptureProtectionGap` /
+ *     `captureProtectionGaps`) for callers that reconcile their own
+ *     blocked/unblocked copy, exactly as connect/BYOK/keys do after their
+ *     own awaited acquires.
  *
  * Web focus-trap note: RNW's `ModalFocusTrap` `focus()`s the FIRST element
  * in DOM order that accepts programmatic focus — `tabIndex={-1}` elements
@@ -149,11 +156,16 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { acquireScreenCaptureProtection } from '../../lib/screenCapture';
+import {
+  acquireScreenCaptureProtection,
+  captureProtectionGaps,
+  hasCaptureProtectionGap,
+  type CaptureProtectionGaps,
+} from '../../lib/screenCapture';
 import { useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Spacing, type Theme } from '../../theme/tokens';
 import { IconButton } from './Button';
-import { Icon } from './Icon';
+import { RowClose } from './Icon';
 import { announce } from './States';
 import { Text } from './Text';
 
@@ -167,6 +179,29 @@ import { Text } from './Text';
  * `Spacing.lg` in the keys screen.
  */
 export const SHEET_PANEL_PADDING_X = Spacing.lg;
+
+/**
+ * Re-exported so a `secure`-sheet consumer reconciling its own copy only
+ * imports from this primitive (`../Sheet`) — the same entry points
+ * connect/BYOK/keys use directly from `lib/screenCapture`.
+ */
+export { captureProtectionGaps, hasCaptureProtectionGap };
+export type { CaptureProtectionGaps };
+
+/**
+ * Settle outcome of a `secure` sheet's capture-protection engagement,
+ * delivered via `onSecureChange`. `engaged` means the gate lifted (the
+ * body may render) — it does NOT mean coverage is complete: `hasGap` is
+ * the reconciled verdict (`false` only when both screenshot and
+ * app-switcher surfaces are blocked). Web always settles with a gap (the
+ * acquire resolves a noop — no native flag exists there), as does iOS
+ * when the app-switcher engage fails under an engaged `prevent…`.
+ */
+export interface SheetSecureState {
+  engaged: boolean;
+  hasGap: boolean;
+  gaps: CaptureProtectionGaps;
+}
 
 export interface SheetProps {
   visible: boolean;
@@ -234,6 +269,19 @@ export interface SheetProps {
    * focus/announce move.
    */
   secure?: boolean;
+  /**
+   * Fired once per `secure` engagement, after it settles (resolve *or*
+   * reject — a failed engage still lifts the gate and remounts), with
+   * the reconciled capture gap at that moment. This is how a caller that
+   * relies on the primitive's own engage (rather than awaiting its own
+   * `acquireScreenCaptureProtection()` first, as connect/BYOK/keys do)
+   * learns to warn: web settles with `hasGap: true` (noop acquire), and
+   * iOS settles with a gap when only the app-switcher blur failed.
+   * Not fired for non-secure sheets, nor on disengage/unmount — the
+   * caller owns `secure`/`visible` and clears its state with them. A
+   * cleanup landing before the settle suppresses the call entirely.
+   */
+  onSecureChange?: (state: SheetSecureState) => void;
 }
 
 /**
@@ -247,6 +295,8 @@ export interface SheetProps {
  * otherwise stay silent — speaks via the live region too.
  */
 const BLOCKED_BACK_MESSAGE = 'Still finishing — wait for it to complete';
+/** The Close button's blocked `accessibilityHint` is this same sentence —
+ *  one wording for one state, not a synonym the user hears back-to-back. */
 /** Minimum gap between repeated blocked-back announcements. */
 const BLOCKED_BACK_ANNOUNCE_THROTTLE_MS = 2_000;
 
@@ -273,6 +323,7 @@ export function Sheet({
   testID,
   resetKey,
   secure = false,
+  onSecureChange,
 }: SheetProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
@@ -303,6 +354,15 @@ export function Sheet({
     if (!secure || !visible) setSecureEngaged(false);
   }
 
+  // Latest `onSecureChange` for the settle notification below: read
+  // through a ref (refreshed every commit) so a caller passing a fresh
+  // closure per render neither re-engages protection (it is not an
+  // effect dependency) nor misses the settle call with a stale handler.
+  const onSecureChangeRef = useRef(onSecureChange);
+  useEffect(() => {
+    onSecureChangeRef.current = onSecureChange;
+  });
+
   useEffect(() => {
     if (!secure || !visible) return;
     let cancelled = false;
@@ -312,8 +372,8 @@ export function Sheet({
         release = await acquireScreenCaptureProtection();
       } catch {
         release = null;
-        // Protection unavailable: still remount (harmless) and let the
-        // caller's own blocked/unblocked copy carry the disclosure.
+        // Protection unavailable: still remount (harmless) and report the
+        // gap below so the caller's own copy carries the disclosure.
       }
       if (cancelled) {
         // Cleanup landed while the engage was in flight: hand the hold
@@ -329,6 +389,16 @@ export function Sheet({
       // app-switcher call here to pair — or to leak.
       setSecureEpoch((epoch) => epoch + 1);
       setSecureEngaged(true);
+      // Reconcile the gap at settle time (module note): a resolved
+      // acquire is not full coverage — web's noop and an iOS
+      // app-switcher failure both resolve, and a rejected engage lands
+      // here too with nothing blocked. Snapshot both verdicts in this
+      // same tick (no await between) and hand them to the caller.
+      onSecureChangeRef.current?.({
+        engaged: true,
+        hasGap: hasCaptureProtectionGap(),
+        gaps: captureProtectionGaps(),
+      });
     })();
     return () => {
       cancelled = true;
@@ -562,13 +632,18 @@ export function Sheet({
                   a truly disabled button receives no press at all, so the
                   tap would be silent and indistinguishable from a hang.
                   The trade is the disabled look/state — the hint carries
-                  the explanation assistive tech would have read from it. */}
+                  the explanation assistive tech would have read from it. The
+                  glyph is the static `RowClose` stroke, not a SymbolView
+                  `close`: a Modal suppresses native mounting while invisible,
+                  so a font-loaded glyph would pop in late on the first open
+                  (worst on low-end Android) — the static stroke paints
+                  immediately on every presentation. */}
               <IconButton
                 label="Close"
-                accessibilityHint={!dismissible ? 'Still in progress — please wait' : undefined}
+                accessibilityHint={!dismissible ? BLOCKED_BACK_MESSAGE : undefined}
                 onPress={!dismissible ? handleBlockedBack : onRequestClose}
               >
-                <Icon name="close" size={18} />
+                <RowClose size={18} tone="secondary" />
               </IconButton>
             </View>
             <ScrollView
@@ -635,7 +710,7 @@ const styles = StyleSheet.create({
   // keeps the panel painted/tappable above the later-rendered scrim.
   host: { maxHeight: '92%', width: '100%', alignItems: 'center', zIndex: 1 },
   sheet: { borderBottomWidth: 0, flexShrink: 1, width: '100%', maxWidth: 640, alignSelf: 'center' },
-  header: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between' },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   title: { flex: 1 },
   // Grows to its content and shrinks under the 92 % cap, which is what makes
   // a short confirm sheet short and a long form scrollable.

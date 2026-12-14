@@ -40,6 +40,7 @@ import {
   formatRangeLabel,
   formatRelative,
   formatTimestamp,
+  formatWaitDuration,
   granularityToMs,
   nextLimitReset,
   startOfUtcDay,
@@ -580,6 +581,30 @@ describe('formatCountdown', () => {
   });
 });
 
+describe('formatWaitDuration', () => {
+  it('spells exact ceiling seconds under a minute', () => {
+    expect(formatWaitDuration(1_000)).toBe('1 second');
+    expect(formatWaitDuration(45_000)).toBe('45 seconds');
+    // Exact, not floored: a part-second remainder still counts as waiting
+    // that second, so 45.001s is 46 seconds.
+    expect(formatWaitDuration(45_001)).toBe('46 seconds');
+  });
+
+  it('ceils to whole minutes at/above a minute instead of flooring like formatCountdown', () => {
+    expect(formatWaitDuration(60_000)).toBe('1m');
+    // 90s floored would read "1m" and invite a retry 30s early; the wait
+    // dialect rounds up to the next whole minute ("2m").
+    expect(formatWaitDuration(90_000)).toBe('2m');
+    expect(formatWaitDuration(61_000)).toBe('2m');
+  });
+
+  it('keeps the compact countdown dialect (no leading "in") at every scale', () => {
+    expect(formatWaitDuration(3_600_000)).toBe('1h');
+    expect(formatWaitDuration(5_400_000)).toBe('1h 30m');
+    expect(formatWaitDuration(DAY_MS)).toBe('1d');
+  });
+});
+
 /**
  * Round-then-promote boundaries for `formatRelative`, on the native
  * `Intl.RelativeTimeFormat` engine (the Hermes fallback pins the same
@@ -817,17 +842,74 @@ describe('formatBucketReadout', () => {
     expect(a).not.toBe(b);
     expect(a).toContain('Sep 28');
     expect(b).toContain('Sep 29');
-    // Day readouts keep the UTC bucket label.
-    expect(formatBucketReadout(new Date('2026-09-28T00:00:00.000Z'), 'day')).toBe('Sep 28');
+    // Day readouts keep the UTC bucket label, yearless inside the current
+    // UTC year. The bucket year is derived from the clock so the pin holds
+    // in whatever year the suite runs.
+    const utcYear = new Date().getUTCFullYear();
+    expect(formatBucketReadout(new Date(`${utcYear}-09-28T00:00:00.000Z`), 'day')).toBe('Sep 28');
   });
 
   it('names a week readout as the week it totals, not as one day', () => {
     // The 90D scrub readout/announce presented a 7-day total over a bare
     // bucket-start date (`Sep 28` over $1,234), reading as one day's figure.
     // The peak captions already said `week of Sep 28`; the readout agrees.
-    expect(formatBucketReadout(new Date('2026-09-28T00:00:00.000Z'), 'week')).toBe(
+    const utcYear = new Date().getUTCFullYear();
+    expect(formatBucketReadout(new Date(`${utcYear}-09-28T00:00:00.000Z`), 'week')).toBe(
       'week of Sep 28'
     );
+  });
+
+  it('adds the year to day/week readouts outside the current UTC year, and not inside it', () => {
+    // A January 30D/90D window contains prior-December buckets: yearless,
+    // `Dec 30` reads as the *coming* December. The single-bucket readout
+    // (and the peak captions routed through it) must name the year, while
+    // the axis label (`formatBucketLabel`) stays yearless for width.
+    const utcYear = new Date().getUTCFullYear();
+    const priorDecember = new Date(`${utcYear - 1}-12-30T00:00:00.000Z`);
+    expect(formatBucketReadout(priorDecember, 'day')).toBe(`Dec 30, ${utcYear - 1}`);
+    expect(formatBucketReadout(new Date(`${utcYear - 1}-12-28T00:00:00.000Z`), 'week')).toBe(
+      `week of Dec 28, ${utcYear - 1}`
+    );
+    // Inside the current UTC year nothing changes.
+    expect(formatBucketReadout(new Date(`${utcYear}-12-30T00:00:00.000Z`), 'day')).toBe('Dec 30');
+    // The axis label for the same prior-year bucket is unchanged.
+    expect(formatBucketLabel(priorDecember, 'day')).toBe('Dec 30');
+  });
+
+  it('tracks the UTC year across Jan 1 (UTC) instead of freezing the first year seen', () => {
+    // The current-UTC-year cache must expire at UTC Jan 1, like the
+    // local-year cache `formatTimestamp` uses must expire at local Jan 1:
+    // a readout first computed in 2026 must not keep omitting the year for
+    // a Dec 2026 bucket once 2027 (UTC) has arrived. `isolateModules`
+    // gives this test its own module-scoped cache, so the mocked clock
+    // cannot poison the shared import for later suites.
+    const holder: { module?: typeof import('../dates') } = {};
+    jest.isolateModules(() => {
+      holder.module = require('../dates') as typeof import('../dates');
+    });
+    if (!holder.module) throw new Error('the dates module did not load');
+    const fresh = holder.module;
+
+    const nowSpy = jest.spyOn(Date, 'now');
+    try {
+      nowSpy.mockReturnValue(Date.UTC(2026, 5, 15, 12));
+      expect(fresh.formatBucketReadout(new Date(Date.UTC(2026, 11, 30)), 'day')).toBe('Dec 30');
+      expect(fresh.formatBucketReadout(new Date(Date.UTC(2025, 11, 30)), 'day')).toBe(
+        'Dec 30, 2025'
+      );
+
+      // Exactly at the expiry — Jan 1, 2027 UTC — the year is recomputed.
+      // 00:30 UTC is still Dec 31, 2026 in the pinned test zone
+      // (Pacific/Midway, UTC-11), so a *local*-year comparison would still
+      // omit the year here; the UTC comparison must not.
+      nowSpy.mockReturnValue(Date.UTC(2027, 0, 1, 0, 30));
+      expect(fresh.formatBucketReadout(new Date(Date.UTC(2026, 11, 31)), 'day')).toBe(
+        'Dec 31, 2026'
+      );
+      expect(fresh.formatBucketReadout(new Date(Date.UTC(2027, 0, 1)), 'day')).toBe('Jan 1');
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('carries the UTC offset so the repeated fall-back hour announces distinctly', () => {

@@ -1,7 +1,6 @@
 import {
   LOADED_URIS,
   buildProviderIconMap,
-  clearLoadedLogoUris,
   clearVendorLogoCaches,
   evictLoaded,
   initialsForVendor,
@@ -445,6 +444,28 @@ describe('icon URL hardening', () => {
     ).toEqual([]);
   });
 
+  it('rejects empty-label respellings of denied hosts', () => {
+    // A resolver treating stray dots as root-relative FQDN markers reads
+    // each of these as the denied host in the existing single-label /
+    // metadata test, even though every label check misses the respelling.
+    for (const bad of [
+      'https://.metadata.google/icon.png',
+      'https://metadata..google/icon.png',
+      'https://.localhost/icon.png',
+      'https://localhost../icon.png',
+      'https://foo.local../icon.png',
+      'https://svc.internal../icon.png',
+      'https://.instance-data.example.com/icon.png',
+      'https://newlab..ai/icon.png',
+    ]) {
+      expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
+    }
+    // A single legal trailing dot is not an empty label: still accepted.
+    expect(
+      vendorLogoCandidates('new-lab', { newlab: 'https://newlab.ai./icon.png' }, 'provider')
+    ).not.toEqual([]);
+  });
+
   it('validates the nested target of an image-proxy URL', () => {
     const evilInner = encodeURIComponent('http://169.254.169.254/latest/meta-data');
     expect(
@@ -531,14 +552,5 @@ describe('loaded-mark cache and clearVendorLogoCaches', () => {
     const freshCandidates = vendorLogoCandidates('clear-lab', icons);
     expect(freshCandidates).not.toBe(candidates);
     expect(freshCandidates).toEqual(candidates);
-  });
-
-  it('aliases the clear under the loaded-set name', () => {
-    expect(clearLoadedLogoUris).toBe(clearVendorLogoCaches);
-    markLoaded('https://openrouter.ai/images/icons/C.svg');
-    const epochBefore = loadedEpoch();
-    clearLoadedLogoUris();
-    expect(LOADED_URIS.size).toBe(0);
-    expect(loadedEpoch()).toBe(epochBefore + 1);
   });
 });

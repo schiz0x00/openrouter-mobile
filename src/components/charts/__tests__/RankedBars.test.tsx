@@ -10,9 +10,10 @@
  *     `__other__#name` group keeps full strength;
  *   - every bar takes the one accent fill (no per-rank colouring);
  *   - the value column is the fixed 84pt right-aligned column on every row;
- *   - negative values encode their magnitude in tertiary ink (never an
- *     empty track pixel-identical to zero, never a collapsed
- *     all-negative window), the label is capped at 1.3x like the value
+ *   - negative values encode their magnitude in the series colour at
+ *     reduced opacity (never an empty track pixel-identical to zero,
+ *     never a collapsed all-negative window, and never the flat tertiary
+ *     ink reserved for the folded/unknown rows), the label is capped at 1.3x like the value
  *     with its two-line height reserved on every row, a settled fill is
  *     a plain `View` (no permanent `Animated.View`), the font scale
  *     comes from one shared parent subscription (width-only dimension
@@ -504,8 +505,11 @@ describe('RankedBars colour and columns', () => {
 
       // The second row's visible detail is just '12 tok'; both value columns
       // reserve value+detail minHeight (18 + 14 at 1x, scaled with Dynamic
-      // Type) so tracks align.
-      const expectedMinHeight = Math.round(32 * Math.min(2, Math.max(1, mockedFontScale)));
+      // Type up to the same 1.3 glyph cap as the column width — at 2.0x
+      // that is 42pt, not the uncapped 64pt that left a phantom blank
+      // under every detail row) so tracks align.
+      const expectedMinHeight = Math.round(32 * Math.min(1.3, mockedFontScale));
+      expect(expectedMinHeight).toBe(42);
       const reserved = allHosts(result).filter(
         (node) => flattenStyle(node.props.style).minHeight === expectedMinHeight
       );
@@ -886,11 +890,132 @@ describe('RankedBars generated summary', () => {
     );
 
     const summary = result.getByRole('image').props.accessibilityLabel as string;
-    expect(summary).toContain('5 entries');
+    expect(summary).toContain('5 entries by spend');
     for (const label of ['a/model', 'b/model', 'c/model', 'd/model', 'e/model']) {
       expect(summary).toContain(label);
     }
     expect(summary).toContain(formatMoney(10));
+  });
+
+  it('names the re-valued metric from `rankedBy` instead of the old metric-free "by value"', async () => {
+    const items = [item('a/model', 'a/model', 5000), item('b/model', 'b/model', 3000)];
+
+    const tokens = await renderScreen(
+      <RankedBars items={items} formatValue={(v) => formatTokens(v)} rankedBy="tokens" />
+    );
+    const tokensSummary = tokens.getByRole('image').props.accessibilityLabel as string;
+    expect(tokensSummary).toContain('2 entries by tokens');
+    expect(tokensSummary).not.toContain('by value');
+    expect(tokensSummary).not.toContain('by spend');
+
+    const requests = await renderScreen(
+      <RankedBars items={items} formatValue={(v) => `${v}`} rankedBy="requests" />
+    );
+    const requestsSummary = requests.getByRole('image').props.accessibilityLabel as string;
+    expect(requestsSummary).toContain('2 entries by requests');
+    expect(requestsSummary).not.toContain('by value');
+  });
+
+  it('excludes the folded tail from the entry count and names it separately', async () => {
+    const result = await renderScreen(
+      <RankedBars
+        items={[
+          item('a/model', 'a/model', 50),
+          item('b/model', 'b/model', 40),
+          item('__other__', 'Other · 6 more', 10),
+        ]}
+        formatValue={(v) => formatMoney(v)}
+      />
+    );
+
+    const summary = result.getByRole('image').props.accessibilityLabel as string;
+    // Six named models + a fold read here as 2 entries plus Other — not
+    // "3 entries" (the aggregate counted as an entity) in the headline.
+    expect(summary).toContain('2 entries by spend plus Other (6 more)');
+    expect(summary).not.toContain('3 entries');
+    // …but the fold's own row and value are still announced in the list.
+    expect(summary).toContain('Other · 6 more');
+    expect(summary).toContain(formatMoney(10));
+  });
+
+  it('announces a fold-only chart without a phantom entry count', async () => {
+    const result = await renderScreen(
+      <RankedBars
+        items={[item('__other__', 'Other · 3 more', 10)]}
+        formatValue={(v) => formatMoney(v)}
+      />
+    );
+
+    const summary = result.getByRole('image').props.accessibilityLabel as string;
+    expect(summary).toContain('Ranked chart, Other (3 more) by spend');
+    expect(summary).not.toContain('1 entry');
+  });
+
+  it("still counts the 'unknown' sentinel as an entry, like the donut's neutral slices", async () => {
+    const result = await renderScreen(
+      <RankedBars
+        items={[item('a/model', 'a/model', 50), item('unknown', 'Unknown (not reported)', 5)]}
+        formatValue={(v) => formatMoney(v)}
+      />
+    );
+
+    const summary = result.getByRole('image').props.accessibilityLabel as string;
+    expect(summary).toContain('2 entries by spend');
+    expect(summary).not.toContain('plus Other');
+  });
+
+  it('formats each row value once, shared by the summary and the rows', async () => {
+    const formatValue = jest.fn((v: number) => formatMoney(v));
+    await renderScreen(
+      <RankedBars
+        items={[
+          item('a/model', 'a/model', 30),
+          item('b/model', 'b/model', 20),
+          item('c/model', 'c/model', 10),
+        ]}
+        formatValue={formatValue}
+      />
+    );
+
+    // Pre-fix the summary memo and each row's visible text + accessibility
+    // label each re-ran the Intl formatter (2–3× per row per landing).
+    expect(formatValue).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('RankedBars empty state', () => {
+  it('renders a visible caption in the grouped branch, speaking the same words as the summary', async () => {
+    const result = await renderScreen(
+      <RankedBars items={[]} formatValue={(v) => formatMoney(v)} />
+    );
+
+    expect(result.getByText('No data to rank')).toBeTruthy();
+    expect(result.getByRole('image').props.accessibilityLabel).toBe('No data to rank');
+  });
+
+  it('renders a visible caption in the interactive branch instead of a zero-height blank', async () => {
+    const result = await renderScreen(
+      <RankedBars items={[]} formatValue={(v) => formatMoney(v)} onPressItem={jest.fn()} />
+    );
+
+    expect(result.getByText('No data to rank')).toBeTruthy();
+    expect(result.queryAllByRole('button')).toHaveLength(0);
+  });
+
+  it('uses a caller `emptyLabel` for the caption and the spoken summary alike', async () => {
+    const result = await renderScreen(
+      <RankedBars
+        items={[]}
+        formatValue={(v) => formatMoney(v)}
+        accessibilityLabel="Spend by provider"
+        emptyLabel="No provider recorded spend"
+      />
+    );
+
+    expect(result.getByText('No provider recorded spend')).toBeTruthy();
+    expect(result.getByRole('image').props.accessibilityLabel).toBe(
+      'Spend by provider: no provider recorded spend'
+    );
   });
 });
 
@@ -901,7 +1026,7 @@ describe('RankedBars negative values', () => {
   const fillStyles = (result: RenderResult) =>
     barStyles(result).filter((s) => s.backgroundColor !== undefined && s.transform !== undefined);
 
-  it('fills a negative row by magnitude in tertiary ink — never the empty track a true zero draws', async () => {
+  it('fills a negative row by magnitude in the series colour at reduced opacity — never the empty track a true zero draws', async () => {
     const result = await renderScreen(
       <RankedBars
         items={[
@@ -914,13 +1039,18 @@ describe('RankedBars negative values', () => {
     );
 
     // Three tracks (an empty track per row, zero included); two fills:
-    // the positive in the series colour, the negative in tertiary ink.
-    // The zero row's track stays empty — visibly distinct from -$50.
+    // both in the series colour, the negative at reduced opacity. Flat
+    // tertiary ink is reserved for folded/unknown rows, so a refund can
+    // no longer read as the aggregate. The zero row's track stays empty —
+    // visibly distinct from -$50.
     expect(barStyles(result)).toHaveLength(5);
     const fills = fillStyles(result);
     expect(fills).toHaveLength(2);
     expect(seriesFills).toContain(fills[0]?.backgroundColor);
-    expect(tertiaryFills).toContain(fills[1]?.backgroundColor);
+    expect(fills[0]?.opacity).toBeUndefined();
+    expect(seriesFills).toContain(fills[1]?.backgroundColor);
+    expect(tertiaryFills).not.toContain(fills[1]?.backgroundColor);
+    expect(fills[1]?.opacity).toBe(0.45);
     expect(result.getByText('-$50.00')).toBeTruthy();
   });
 
@@ -935,14 +1065,38 @@ describe('RankedBars negative values', () => {
       />
     );
 
-    // Two tracks + two tertiary fills — pre-fix the scale seeded at 0,
-    // `showTrack` was false, and the whole list lost its bars.
+    // Two tracks + two reduced-opacity series fills — pre-fix the scale
+    // seeded at 0, `showTrack` was false, and the whole list lost its bars.
     expect(barStyles(result)).toHaveLength(4);
     const fills = fillStyles(result);
     expect(fills).toHaveLength(2);
-    for (const fill of fills) expect(tertiaryFills).toContain(fill.backgroundColor);
+    for (const fill of fills) {
+      expect(seriesFills).toContain(fill.backgroundColor);
+      expect(fill.opacity).toBe(0.45);
+    }
     const summary = result.getByRole('image').props.accessibilityLabel as string;
     expect(summary).toContain('2 entries');
+  });
+
+  it('keeps a negative folded tail in flat tertiary — the aggregate meaning negatives no longer borrow', async () => {
+    const result = await renderScreen(
+      <RankedBars
+        items={[
+          item('refund/model', 'refund/model', -50, { hasShare: false }),
+          item('__other__', 'Other · 6 more', -10, { hasShare: false }),
+        ]}
+        formatValue={(v) => formatMoney(v)}
+      />
+    );
+
+    const fills = fillStyles(result);
+    expect(fills).toHaveLength(2);
+    // Named refund: series hue, dimmed. Folded tail: flat tertiary, full
+    // strength — the two meanings stay visually distinct in one chart.
+    expect(seriesFills).toContain(fills[0]?.backgroundColor);
+    expect(fills[0]?.opacity).toBe(0.45);
+    expect(tertiaryFills).toContain(fills[1]?.backgroundColor);
+    expect(fills[1]?.opacity).toBeUndefined();
   });
 });
 

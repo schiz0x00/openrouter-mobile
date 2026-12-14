@@ -15,19 +15,52 @@ import * as Haptics from 'expo-haptics';
 import { themes } from '@/theme/tokens';
 import { ThemeProvider } from '@/theme/ThemeProvider';
 
+import { RowGroup } from '../GroupedList';
+import { Surface } from '../Surface';
 import { ToggleRow } from '../ToggleRow';
 
 function renderInTheme(element: React.ReactElement) {
   return render(<ThemeProvider>{element}</ThemeProvider>);
 }
 
-function flatten(node: { props: { style?: unknown } }): Record<string, unknown> {
+function flatten(
+  node: { props: { style?: unknown } },
+  state: { pressed: boolean } = { pressed: false }
+): Record<string, unknown> {
   const style = node.props.style;
   const resolved =
-    typeof style === 'function'
-      ? (style as (s: Record<string, unknown>) => unknown)({ pressed: false })
-      : style;
+    typeof style === 'function' ? (style as (s: { pressed: boolean }) => unknown)(state) : style;
   return (StyleSheet.flatten(resolved as never) ?? {}) as Record<string, unknown>;
+}
+
+/**
+ * Flatten the composite `Pressable`'s style callback for `host` at a given
+ * press/hover state (the `Button.test.tsx` pattern): RNTL's host style
+ * arrives pre-resolved at idle, so walk the fiber chain to the nearest
+ * `Pressable` fiber carrying the function style and invoke it directly.
+ */
+function flatPressableStyle(
+  host: unknown,
+  state: { pressed: boolean; hovered?: boolean; focused?: boolean }
+): Record<string, unknown> {
+  type Fiber = {
+    type?: unknown;
+    memoizedProps?: Record<string, unknown>;
+    return?: Fiber | null;
+  };
+  let fiber = (host as { unstable_fiber?: Fiber }).unstable_fiber;
+  while (fiber) {
+    if (
+      typeof fiber.type === 'function' &&
+      (fiber.type as { name?: string }).name === 'Pressable' &&
+      typeof fiber.memoizedProps?.style === 'function'
+    ) {
+      const styleFn = fiber.memoizedProps.style as (s: typeof state) => unknown;
+      return (StyleSheet.flatten(styleFn(state) as never) ?? {}) as Record<string, unknown>;
+    }
+    fiber = fiber.return ?? undefined;
+  }
+  throw new Error('no Pressable fiber found for host');
 }
 
 const eitherDanger = [themes.light.colors.danger, themes.dark.colors.danger];
@@ -110,6 +143,50 @@ describe('ToggleRow', () => {
     expect(eitherRadius).toContain(insetStyle.borderRadius);
     const plainStyle = flatten(screen.getByTestId('plain-toggle'));
     expect(plainStyle.borderRadius).toBeUndefined();
+  });
+
+  it('presses to surfacePressedSunken inset, in a RowGroup, and on a sunken surface', async () => {
+    // `surfacePressed` (#EFEFF2) on a light `surface`/`surfaceSunken`
+    // ground is ~1.1:1 — an invisible press. Inset rows, RowGroup rows
+    // (which carry no `inset` prop — key detail) and sunken-surface rows
+    // must take the further-stepped `surfacePressedSunken`; a plain row
+    // on the page ground keeps `surfacePressed`.
+    await renderInTheme(
+      <>
+        <ToggleRow label="Plain" value={false} onToggle={jest.fn()} testID="plain-toggle" />
+        <ToggleRow label="Inset" inset value={false} onToggle={jest.fn()} testID="inset-toggle" />
+        <RowGroup>
+          <ToggleRow label="Grouped" value={false} onToggle={jest.fn()} testID="grouped-toggle" />
+        </RowGroup>
+        <Surface level="sunken">
+          <ToggleRow label="Sunken" value={false} onToggle={jest.fn()} testID="sunken-toggle" />
+        </Surface>
+      </>
+    );
+    const eitherPressed = [themes.light.colors.surfacePressed, themes.dark.colors.surfacePressed];
+    const eitherPressedSunken = [
+      themes.light.colors.surfacePressedSunken,
+      themes.dark.colors.surfacePressedSunken,
+    ];
+    const pressed = { pressed: true };
+    expect(eitherPressed).toContain(
+      flatPressableStyle(screen.getByTestId('plain-toggle'), pressed).backgroundColor
+    );
+    for (const id of ['inset-toggle', 'grouped-toggle', 'sunken-toggle']) {
+      expect(eitherPressedSunken).toContain(
+        flatPressableStyle(screen.getByTestId(id), pressed).backgroundColor
+      );
+      // Hover shares the one pressed-fill expression, so it takes the
+      // same stronger token in these contexts.
+      expect(eitherPressedSunken).toContain(
+        flatPressableStyle(screen.getByTestId(id), { pressed: false, hovered: true })
+          .backgroundColor
+      );
+    }
+    // Unpressed rows stay transparent in every context.
+    expect(
+      flatPressableStyle(screen.getByTestId('grouped-toggle'), { pressed: false }).backgroundColor
+    ).toBe('transparent');
   });
 
   it('toggles with a selection haptic fired inside the primitive', async () => {
@@ -211,6 +288,29 @@ describe('ToggleRow', () => {
     expect(trackStyle).not.toBeNull();
     const eitherHairline = [themes.light.hairline, themes.dark.hairline];
     expect(eitherHairline).toContain(trackStyle?.borderWidth);
+  });
+
+  it('centres the thumb vertically in the track', async () => {
+    // Track is 46×28 with a 22dp thumb and horizontal padding only; with
+    // `justifyContent: 'flex-start'` the thumb sat at y=0..22 touching the
+    // top border (6dp below) instead of centred (~3dp each side).
+    await renderInTheme(<ToggleRow label="Flag" value={false} onToggle={jest.fn()} />);
+    const row = screen.getByRole('switch');
+    const stack: { props: { style?: unknown }; children?: unknown[] }[] = [row as never];
+    let trackStyle: Record<string, unknown> | null = null;
+    while (stack.length > 0) {
+      const node = stack.pop() as { props: { style?: unknown }; children?: unknown[] };
+      if (!node || typeof node !== 'object' || !node.props) continue;
+      const style = flatten(node);
+      if (style.width === 46 && style.height === 28) trackStyle = style;
+      (node.children ?? []).forEach((c) =>
+        stack.push(c as { props: { style?: unknown }; children?: unknown[] })
+      );
+    }
+    expect(trackStyle).not.toBeNull();
+    expect(trackStyle?.justifyContent).toBe('center');
+    // Horizontal travel derivation is unchanged by the vertical centring.
+    expect(trackStyle?.paddingHorizontal).toBe(2);
   });
 
   /**

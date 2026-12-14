@@ -184,7 +184,14 @@ export function FreshnessNote({
   // accessible name is the string actually on screen (label-in-name, the
   // `MoneyDisplay` rule in `Display.tsx`): naming the hidden opposite form
   // made the visible words unmatchable by voice control. The action rides
-  // in the hint instead.
+  // in the hint instead — in plain words ("Show the exact time" / "Show how
+  // long ago"), not the relative/absolute jargon. On web RNW drops the hint,
+  // so the action folds into the label after the visible text (the
+  // `MoneyDisplay` web exception), keeping the visible words as its prefix.
+  // Activation also announces the newly-shown form (`announce` below): the
+  // label swap alone fires nothing on either native screen reader, so a
+  // VoiceOver/TalkBack user double-tapped and heard no change — unlike
+  // `MoneyDisplay`'s toggle, which announces the figure it is about to show.
   const prefix =
     state.kind === 'offline'
       ? 'Offline · showing data from'
@@ -219,10 +226,25 @@ export function FreshnessNote({
         Platform.OS === 'web' ? { minHeight: 44, justifyContent: 'center' as const } : null,
         style ?? null,
       ]}
-      onPress={() => setShowAbsolute((value) => !value)}
+      onPress={() => {
+        // Announce the form about to be on screen (computed from the
+        // pre-toggle state), matching `MoneyDisplay`'s toggle idiom.
+        announce(showAbsolute ? relativeText : absoluteText);
+        setShowAbsolute((value) => !value);
+      }}
       accessibilityRole="button"
-      accessibilityLabel={visibleText}
-      accessibilityHint={`Show ${showAbsolute ? 'relative' : 'absolute'} time`}
+      accessibilityLabel={
+        Platform.OS === 'web'
+          ? `${visibleText}, show ${showAbsolute ? 'how long ago' : 'exact time'}`
+          : visibleText
+      }
+      accessibilityHint={
+        Platform.OS === 'web'
+          ? undefined
+          : showAbsolute
+            ? 'Show how long ago'
+            : 'Show the exact time'
+      }
       // On native the 13pt hitSlop lifts the 18pt line box to the 44pt house
       // minimum, the same arithmetic as `InlineLink` — a toggle nobody can
       // reliably tap otherwise. On web `hitSlop` does not expand the DOM hit

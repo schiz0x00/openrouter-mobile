@@ -23,8 +23,24 @@ import { useCallback, useEffect, useRef } from 'react';
 import { create } from 'zustand';
 
 import { announce } from '../components/ui/States';
+import { useIsAppActive, useTabFocused } from '../hooks/useTabWarm';
 import { setAppVisibility } from '../lib/api/client';
 import { loadAppVisibility, saveAppVisibility } from '../lib/storage/preferences';
+
+/**
+ * Who initiated a `setHidden` call. `'user'` is a toggle the person made in
+ * Settings; `'reset'` is a programmatic clear (credential rejected, signed
+ * out, deleted in another tab) that happens *to* the preference rather than
+ * by a choice made in this context. The distinction only drives the
+ * save-failure announcement (see `useAppVisibilitySection`): a failed save
+ * of a choice nobody just made must not speak an error about "this choice"
+ * over the rejection/disconnect announcement that actually owns the moment.
+ */
+export type AppVisibilitySaveOrigin = 'user' | 'reset';
+
+export interface AppVisibilitySetHiddenOptions {
+  origin?: AppVisibilitySaveOrigin;
+}
 
 interface AppVisibilityState {
   /** The user's choice, as persisted. */
@@ -43,6 +59,26 @@ interface AppVisibilityState {
    */
   saveFailed: boolean;
   /**
+   * Who caused the current `saveFailed: true` — see
+   * `AppVisibilitySaveOrigin`. `null` whenever `saveFailed` is false (and at
+   * startup). Set by the verification step in `setHidden`, never by the
+   * synchronous apply, so it always describes the flip that actually failed.
+   */
+  saveFailedOrigin: AppVisibilitySaveOrigin | null;
+  /**
+   * True once the user has toggled the preference in this session (a
+   * user-origin `setHidden`); programmatic resets do not set it. Settings
+   * gates its save-failure caption slot reservation on this: once the user
+   * has toggled, the slot is held open from the tap on, so a failure that
+   * only confirms seconds later (the write + read-back under their 5s
+   * deadlines) fills reserved space instead of mounting a new line and
+   * shoving everything below it down. Before the first toggle there is
+   * nothing to reserve for — `saveFailed` cannot flip without a
+   * `setHidden`, and a remount that finds it already true renders the
+   * caption at first paint, with no shift either way.
+   */
+  hasToggled: boolean;
+  /**
    * True when the persisted value could not be read at hydrate time (and no
    * later read/toggle has superseded it). Distinct from `hydrated: false`
    * alone — which is also the pre-first-read state — so the UI can show the
@@ -53,13 +89,23 @@ interface AppVisibilityState {
    */
   readFailed: boolean;
   hydrate: () => Promise<void>;
-  setHidden: (hidden: boolean) => void;
+  /**
+   * Applies a new choice synchronously (store + client header), then
+   * confirms it reached disk asynchronously and flags `saveFailed` (with
+   * `saveFailedOrigin`) if it did not. `options.origin` defaults to
+   * `'user'` — the Settings toggle passes one argument — and programmatic
+   * resets (credential rejection/disconnect paths) pass `'reset'` so their
+   * save failures stay silent (see `AppVisibilitySaveOrigin`).
+   */
+  setHidden: (hidden: boolean, options?: AppVisibilitySetHiddenOptions) => void;
 }
 
 export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
   hidden: false,
   hydrated: false,
   saveFailed: false,
+  saveFailedOrigin: null,
+  hasToggled: false,
   readFailed: false,
 
   hydrate: async () => {
@@ -84,10 +130,17 @@ export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
       return;
     }
     setAppVisibility(hidden);
-    set({ hidden, hydrated: true, saveFailed: false, readFailed: false });
+    set({
+      hidden,
+      hydrated: true,
+      saveFailed: false,
+      saveFailedOrigin: null,
+      readFailed: false,
+    });
   },
 
-  setHidden: (hidden) => {
+  setHidden: (hidden, options) => {
+    const origin: AppVisibilitySaveOrigin = options?.origin ?? 'user';
     // Synchronous and unconditional. The Settings toggle must take effect on
     // the very next request even if the storage write is slow or fails; the
     // reverse ordering would leave a control the user just flipped governing
@@ -98,14 +151,27 @@ export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
     // afterwards from publishing the value the user just replaced. The store
     // and the client are therefore always set together, which is the property
     // the module exists to keep.
-    set({ hidden, hydrated: true, saveFailed: false, readFailed: false });
+    set({
+      hidden,
+      hydrated: true,
+      saveFailed: false,
+      saveFailedOrigin: null,
+      readFailed: false,
+      // Recorded synchronously with the toggle it belongs to: from this
+      // moment Settings holds the failure-caption slot open, so the
+      // saveFailed flip below — which can land seconds later, after the
+      // write and its deadline-bounded read-back — fills reserved space
+      // instead of pushing the disclosure below it down. Resets never arm
+      // the reservation (a reset is not a choice made in this section).
+      ...(origin === 'user' ? { hasToggled: true } : null),
+    });
     void (async () => {
       try {
         await saveAppVisibility(hidden);
       } catch {
         // `saveAppVisibility` currently swallows write errors itself; handle
         // a rejection anyway so this stays correct if that ever changes.
-        if (get().hidden === hidden) set({ saveFailed: true });
+        if (get().hidden === hidden) set({ saveFailed: true, saveFailedOrigin: origin });
         return;
       }
       // A swallowed write failure still has to be surfaced, so confirm by
@@ -117,7 +183,8 @@ export const useAppVisibilityStore = create<AppVisibilityState>((set, get) => ({
       // read-back supersede this older verification.
       const persisted = await loadAppVisibility();
       if (get().hidden !== hidden) return;
-      set({ saveFailed: persisted !== hidden });
+      const failed = persisted !== hidden;
+      set({ saveFailed: failed, saveFailedOrigin: failed ? origin : null });
     })();
   },
 }));
@@ -160,6 +227,19 @@ export interface AppVisibilitySectionState {
   hydrated: boolean;
   /** The latest toggle could not be confirmed on disk. */
   saveFailed: boolean;
+  /**
+   * Who caused the current `saveFailed` — `'user'` for a Settings toggle,
+   * `'reset'` for a programmatic clear. The caption renders either way;
+   * only the announcement differs (user flips announce, reset flips are
+   * consumed silently — see `useAppVisibilitySection`).
+   */
+  saveFailedOrigin: AppVisibilitySaveOrigin | null;
+  /**
+   * The user has toggled at least once this session. Settings reserves the
+   * save-failure caption / Try-again slot height once this is true (see the
+   * store field), so the late `saveFailed` flip cannot shift the layout.
+   */
+  hasToggled: boolean;
   /** The persisted value could not be read at hydrate time. */
   readFailed: boolean;
   /**
@@ -168,7 +248,7 @@ export interface AppVisibilitySectionState {
    * failed launch read — no pull-to-refresh needs to happen first.
    */
   readFailedUnknown: boolean;
-  setHidden: (hidden: boolean) => void;
+  setHidden: (hidden: boolean, options?: AppVisibilitySetHiddenOptions) => void;
   /**
    * Re-runs `hydrate()`. A no-op once hydrated; while `readFailedUnknown`
    * it retries the storage read in place, so recovery never depends on
@@ -193,21 +273,47 @@ export interface AppVisibilitySectionState {
  *    the edge announcement that late flip is a caption a screen-reader
  *    user never hears. Mount is seeded, not announced: a stale failure
  *    rendered on entry is visible truth, not news.
+ *
+ *    The edge is gated like `FreshnessNote`/`ErrorState`: focused tab +
+ *    app-active, and while inactive the previous-value ref is NOT
+ *    advanced — a write that settles after the user switched tabs (or
+ *    backgrounded) announces exactly once on return instead of speaking
+ *    over the other tab and being consumed unseen. Focus/activity are
+ *    effect deps so the return re-runs it. Reset-origin flips (credential
+ *    rejection/disconnect clears, `saveFailedOrigin: 'reset'`) never
+ *    announce — the caption still renders in Settings, but the message
+ *    ("Could not save *this choice*") refers to a choice nobody made in
+ *    this context, and speaking it would race the rejection/disconnect
+ *    announcement that owns the moment. Their edge is consumed (the ref
+ *    advances) so a later origin change cannot resurrect it.
+ *  - `hasToggled` arms Settings' reserved caption slot (see the store
+ *    field): the reservation appears with the tap that causes it, not
+ *    seconds later with the async confirmation.
  */
 export function useAppVisibilitySection(): AppVisibilitySectionState {
   const hidden = useAppVisibilityStore((s) => s.hidden);
   const hydrated = useAppVisibilityStore((s) => s.hydrated);
   const saveFailed = useAppVisibilityStore((s) => s.saveFailed);
+  const saveFailedOrigin = useAppVisibilityStore((s) => s.saveFailedOrigin);
+  const hasToggled = useAppVisibilityStore((s) => s.hasToggled);
   const readFailed = useAppVisibilityStore((s) => s.readFailed);
   const setHidden = useAppVisibilityStore((s) => s.setHidden);
   const hydrate = useAppVisibilityStore((s) => s.hydrate);
+  const focused = useTabFocused();
+  const appActive = useIsAppActive();
 
   const prevSaveFailedRef = useRef(saveFailed);
   useEffect(() => {
+    // Blurred/backgrounded: do not advance the ref and do not speak. The
+    // deps below re-run this on return, when the still-unconsumed edge
+    // announces once, here, where the caption is on screen.
+    if (!focused || !appActive) return;
     const prevSaveFailed = prevSaveFailedRef.current;
     prevSaveFailedRef.current = saveFailed;
-    if (!prevSaveFailed && saveFailed) announce(APP_VISIBILITY_SAVE_FAILED_MESSAGE);
-  }, [saveFailed]);
+    if (!prevSaveFailed && saveFailed && saveFailedOrigin === 'user') {
+      announce(APP_VISIBILITY_SAVE_FAILED_MESSAGE);
+    }
+  }, [saveFailed, saveFailedOrigin, focused, appActive]);
 
   const retryHydrate = useCallback(() => hydrate(), [hydrate]);
 
@@ -215,6 +321,8 @@ export function useAppVisibilitySection(): AppVisibilitySectionState {
     hidden,
     hydrated,
     saveFailed,
+    saveFailedOrigin,
+    hasToggled,
     readFailed,
     readFailedUnknown: !hydrated && readFailed,
     setHidden,

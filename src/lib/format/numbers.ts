@@ -566,14 +566,31 @@ export function formatMoneyAxis(value: number | null | undefined, domainMax?: nu
  *
  * Latency axes must never go through `compactNumber`, which renders 1000 ms
  * as `1K` — a label that reads as a count on an axis whose unit is time.
- * Whole milliseconds under a second, one decimal of a second below a minute
+ * Fractional milliseconds to two decimals under a second (trimmed: `250ms`,
+ * `0.5ms`), one decimal of a second below a minute
  * (trimmed: `2s`, not `2.0s`), then minutes, then hours. Non-finite is `—`.
+ *
+ * The sub-second band keeps its fraction on purpose: rounding it to whole
+ * milliseconds labelled a real 0.4 ms measurement `0ms` (conflating it with
+ * exact zero) and collapsed fractional axis steps into duplicate labels
+ * (`0ms|1ms|1ms|2ms|2ms`) — the duplicate-tick failure the money axis
+ * guards against, left behind here when `formatDuration` gained its
+ * `<1 ms` bound. Two decimals keep half-millisecond steps distinct while
+ * trimming keeps whole milliseconds integer-shaped. A value whose 2 dp
+ * rendering reaches 1000 falls through to the seconds branch below, so
+ * `999.999ms` still prints `1s`, never `1000ms`.
  */
 export function formatDurationAxis(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
   const sign = ms < 0 ? '-' : '';
-  const roundedMs = Math.round(Math.abs(ms));
-  if (roundedMs < 1000) return `${sign}${roundedMs}ms`;
+  const absMs = Math.abs(ms);
+  if (absMs < 1000) {
+    const twoDp = absMs.toFixed(2);
+    if (Number(twoDp) < 1000) return `${sign}${trimTrailingZeros(twoDp)}ms`;
+    // Rounds up to 1000 at 2 dp: fall through so the seconds branch
+    // prints `1s` (via the whole-ms rounding below) instead of `1000ms`.
+  }
+  const roundedMs = Math.round(absMs);
   // Round to display precision (1 decimal) *first*, then promote: checking
   // the unrounded value against 60 let 59,950ms print "60s" (and ~3,599,500ms
   // print "60m") while the next millisecond printed "1m"/"1h".

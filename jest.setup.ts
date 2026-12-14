@@ -287,6 +287,10 @@ jest.mock('react-native-reanimated', () => {
     FadeIn: { duration: () => ({}) },
     FadeOut: { duration: () => ({}) },
     useSharedValue,
+    // `States.tsx`'s module-level shared skeleton pulse is created outside a
+    // component (one refcounted mutable for every outermost pulse), so the
+    // mock needs the same factory the real runtime exports.
+    makeMutable: (initial: unknown) => ({ value: initial }),
     useAnimatedProps: (factory: () => Record<string, unknown>) => factory(),
     useAnimatedStyle: (factory: () => Record<string, unknown>) => factory(),
     useAnimatedRef: () => React.createRef(),

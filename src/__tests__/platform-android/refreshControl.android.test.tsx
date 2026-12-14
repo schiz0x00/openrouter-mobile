@@ -90,22 +90,49 @@ describe('models tab pull-to-refresh on android (platform-android)', () => {
     await waitFor(() => expect(result.getByText(/2 models in the catalog/)).toBeTruthy());
 
     const list = result.getByTestId('models-list');
-    const refreshControl = list.props.refreshControl as React.ReactElement<{
+    const wrapper = list.props.refreshControl as React.ReactElement<{
       refreshing?: boolean;
       onRefresh?: () => void;
     }>;
-    // Presence is the contract: the element on the FlatList IS the platform
-    // RefreshControl (identity, not a lookalike), wired to refetch.
-    expect(refreshControl).toBeTruthy();
-    expect(refreshControl.type).toBe(RefreshControl);
-    expect(typeof refreshControl.props.onRefresh).toBe('function');
-    expect(typeof refreshControl.props.refreshing).toBe('boolean');
+    // The FlatList element is the memoized `ModelsRefreshControl`
+    // descendant (it reads the Screen-published Retry-After gate from
+    // inside `Screen`, which the screen root cannot); it forwards
+    // refreshing/onRefresh to the platform control it renders. Presence
+    // is the contract: the rendered control IS the platform
+    // RefreshControl (identity, not a lookalike), wired to refetch —
+    // found by walking the list's fiber subtree (RNTL 14 exposes no
+    // by-type query; the colocated models suite uses the same walk).
+    expect(wrapper).toBeTruthy();
+    type FiberLike = {
+      type?: unknown;
+      child?: FiberLike | null;
+      sibling?: FiberLike | null;
+      memoizedProps?: Record<string, unknown> | null;
+    };
+    let controlProps: Record<string, unknown> | null = null;
+    const listFiber = list.unstable_fiber as unknown as FiberLike | null;
+    const stack: FiberLike[] = listFiber ? [listFiber] : [];
+    while (stack.length > 0) {
+      const fiber = stack.pop() as FiberLike;
+      if (fiber.type === RefreshControl) {
+        controlProps = fiber.memoizedProps ?? null;
+        break;
+      }
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if (fiber.child) stack.push(fiber.child);
+    }
+    expect(controlProps).toBeTruthy();
+    const control = controlProps as { refreshing?: boolean; onRefresh?: () => void };
+    expect(typeof control.onRefresh).toBe('function');
+    expect(typeof control.refreshing).toBe('boolean');
+    expect(control.refreshing).toBe(wrapper.props.refreshing);
+    expect(control.onRefresh).toBe(wrapper.props.onRefresh);
 
     // Android has no web fallback: no ghost Refresh button replaces the pull.
     expect(result.queryByTestId('screen-web-refresh')).toBeNull();
 
     (mockedOpenrouter.fetchModels as jest.Mock).mockClear();
-    refreshControl.props.onRefresh?.();
+    control.onRefresh?.();
     await waitFor(() => expect(mockedOpenrouter.fetchModels).toHaveBeenCalled());
   });
 

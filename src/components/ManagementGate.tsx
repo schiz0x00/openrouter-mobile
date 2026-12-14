@@ -64,10 +64,17 @@
  *     `false`); the gate turns that into a `Notice` naming the address to
  *     type instead of a tap that silently does nothing on a browser-less
  *     device. A pending guard drops taps while an open is in flight (a
- *     double-tap must not stack browser intents/choosers), and a settlement
- *     token ensures only the latest press may set that Notice — a slow
- *     failure settling after a later success must not resurrect a stale
- *     "Couldn't open that page".
+ *     double-tap must not stack browser intents/choosers) — and the flight
+ *     is *visible* while it runs (Create takes its loading spinner, the
+ *     docs link its disabled tone), so a dropped tap neither feels nor
+ *     looks like a successful one. The guard is owned by the shared
+ *     `useSingleFlightExternalOpen` hook (`lib/external`): no later press
+ *     can start until the in-flight open settles and clears it, and its
+ *     settlement token drops a settlement landing after unmount. A failure
+ *     also announces on native
+ *     (where the Notice's `alert` role is inert and a fresh mount never
+ *     speaks); on web the alert region already speaks, so the gate stays
+ *     silent there rather than double-speak.
  *
  * The gate is also memoized (`areManagementGatePropsEqual` below): Overview
  * re-renders on every 30–60s poll while a regular-key user stares at this
@@ -77,17 +84,18 @@
  */
 
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
 import {
+  Dimensions,
   Platform,
-  useWindowDimensions,
   View,
   type LayoutChangeEvent,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
 
-import { Button, InlineLink, NoKeyState, Notice, Text } from './ui';
+import { Button, InlineLink, NoKeyState, Notice, Text, announce } from './ui';
+import { useDisplayFontScale } from './ui/useDisplayFontScale';
 import { Icon } from './ui/Icon';
 import { useTheme } from '../theme/ThemeProvider';
 import {
@@ -97,7 +105,7 @@ import {
   MANAGEMENT_REQUIRED_STATE,
   type GatedCapability,
 } from '../lib/api/capabilities';
-import { openExternal } from '../lib/external';
+import { useSingleFlightExternalOpen } from '../lib/external';
 
 export interface ManagementGateProps {
   /**
@@ -119,8 +127,12 @@ export interface ManagementGateProps {
  * would re-render the card on every parent poll. `style` has no such
  * string form to compare, so it compares by reference: a caller passing a
  * fresh style object each render opts out of the memo, same as any memo.
- * Theme and window changes still reach the gate — both arrive via hooks
- * (`useTheme`, `useWindowDimensions`), which memo does not block.
+ * Theme and font-scale changes still reach the gate — both arrive via hooks
+ * (`useTheme`, `useDisplayFontScale`), which memo does not block. Window
+ * *size* changes deliberately do not: the measured inner width (below) is
+ * authoritative after first layout, and the pre-measure fallback is a
+ * one-time read, so a keyboard/split-screen resize neither re-renders this
+ * card past its memo nor is needed to — `onLayout` reports the new width.
  */
 export function areManagementGatePropsEqual(
   prev: ManagementGateProps,
@@ -160,8 +172,25 @@ const SCREEN_CONTENT_MAX_WIDTH = 640;
 function ManagementGateInner({ capability, style }: ManagementGateProps) {
   const router = useRouter();
   const theme = useTheme();
-  const { width, fontScale } = useWindowDimensions();
-  const [externalFailure, setExternalFailure] = useState<string | null>(null);
+  // Font scale from the shared refcounted subscription, not
+  // `useWindowDimensions`: that hook handed this instance its own listener
+  // and a fresh dimensions object on *every* window change (keyboard
+  // resize, split-screen drag, web tick), re-rendering the whole card past
+  // its memo — in blurred Overview, and as the entire blurred Usage screen
+  // for a regular key — even though only `fontScale` feeds the pair
+  // threshold and it had not moved. `useDisplayFontScale` suppresses
+  // notifications while the scale is unchanged.
+  const fontScale = useDisplayFontScale();
+  // Window width is only the pre-measurement fallback estimate (below):
+  // after the first `onLayout` the measured inner width is authoritative,
+  // and any later real resize arrives through `onLayout` again. So the
+  // fallback is a one-time read seeded in state, not a live subscription.
+  const [fallbackWindowWidth] = useState(() => Dimensions.get('window').width);
+  // The external flight's failure destination and pending flag are owned by
+  // `useSingleFlightExternalOpen` below (`externalFailure` /
+  // `externalPending`): the hook's pending ref drops the taps, its pending
+  // state shows the flight (Create's spinner, the docs link's disabled
+  // tone) so a dropped tap does not read as a successful one.
   // Measured card-inner width of the primary-action view, once `onLayout`
   // reports it. Null until the first layout (and in layout-less test
   // renders): the capped window estimate below stands in, which is stacked
@@ -213,45 +242,43 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
     router.push({ pathname: '/connect', params: { intent: 'management' } });
   }, [router]);
 
-  // Single-flight external opens, with a settlement token. The pending ref
-  // is armed synchronously at handler entry — before the first `await` —
-  // so a double-tap (or Create-then-docs in quick succession) cannot fire
-  // a second `openURL` stacking browser intents/choosers while the first
-  // is still in flight; it is cleared in `finally`. The token is the
-  // second half: only the latest press may settle the failure Notice, so a
-  // slow failure resolving after a later success cannot resurrect a stale
-  // "Couldn't open that page" (and vice versa). Unmount bumps the token
-  // to invalidate a settlement that lands after the card is gone.
-  const externalPendingRef = useRef(false);
-  const externalTokenRef = useRef(0);
-  useEffect(
-    () => () => {
-      externalTokenRef.current += 1;
-    },
-    []
-  );
-
+  // Single-flight external opens, from the shared hook (`lib/external`):
+  // its pending ref is armed synchronously at press entry — before the
+  // first `await` — so a double-tap (or Create-then-docs in quick
+  // succession) cannot fire a second `openURL` stacking browser
+  // intents/choosers while the first is still in flight, and its settlement
+  // token (bumped on unmount too) ensures only the latest press settles the
+  // failure Notice below. `trackPending` mirrors the flight into state for
+  // Create's spinner and the docs link's disabled tone.
+  //
   // `openExternal` resolves `false` on every failure shape — including a web
   // `window.open` resolving `false` for a blocked popup rather than
-  // rejecting. Treat that like any other failure: name the address in a
-  // Notice instead of leaving a tap that does literally nothing. The
-  // Notice title says "that page", never "your browser": on web the app
+  // rejecting. The hook turns that into `externalFailure`, and the Notice
+  // names the address instead of leaving a tap that does literally nothing.
+  // The Notice title says "that page", never "your browser": on web the app
   // already runs in a browser, so a blocked popup misdiagnosed as a
   // browser failure sends the reader hunting for a culprit that is open.
-  const handleOpenExternal = useCallback(async (url: string, destination: string) => {
-    if (externalPendingRef.current) return;
-    externalPendingRef.current = true;
-    const token = (externalTokenRef.current += 1);
-    try {
-      const opened = await openExternal(url);
-      if (token !== externalTokenRef.current) return;
-      setExternalFailure(opened ? null : destination);
-    } finally {
-      if (token === externalTokenRef.current) {
-        externalPendingRef.current = false;
-      }
+  //
+  // The Notice alone is not the whole failure feedback on native: its
+  // `alert` role is inert there, and a Notice mounting with this failure
+  // already present is seeded with its mount text, so it never announces
+  // the arrival (it only speaks *changes* to an already-mounted notice —
+  // which is why the Notice below is keyed by destination: a changed
+  // destination remounts it seeded-silent instead of double-speaking the
+  // change this announce already spoke). So the failure announce is the
+  // hook's `onFailure`, gated off web where the alert region already
+  // speaks the mount. `Platform.OS` is read inside the callback — at
+  // failure time, not render time.
+  const announceExternalFailure = useCallback((destination: string) => {
+    if (Platform.OS !== 'web') {
+      announce(`Couldn't open that page. Go to ${destination} yourself.`);
     }
   }, []);
+  const {
+    open: handleOpenExternal,
+    failedDest: externalFailure,
+    pending: externalPending,
+  } = useSingleFlightExternalOpen({ onFailure: announceExternalFailure, trackPending: true });
 
   // Stack on phones, row on tablet/web widths — decided against the width
   // the pair actually gets. The measured width (from `onLayout` on the
@@ -274,12 +301,22 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
   const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
   const pairMinInnerWidth =
     (isWeb ? PRIMARY_PAIR_MIN_INNER_WIDTH_WEB : PRIMARY_PAIR_MIN_INNER_WIDTH_NATIVE) * scale;
-  const fallbackInnerWidth = Math.min(width, SCREEN_CONTENT_MAX_WIDTH) - theme.spacing.lg * 4;
+  const fallbackInnerWidth =
+    Math.min(fallbackWindowWidth, SCREEN_CONTENT_MAX_WIDTH) - theme.spacing.lg * 4;
   const innerWidth = measuredInnerWidth ?? fallbackInnerWidth;
   const stacked = innerWidth < pairMinInnerWidth;
-  const handlePrimaryLayout = useCallback((event: LayoutChangeEvent) => {
-    setMeasuredInnerWidth(event.nativeEvent.layout.width);
-  }, []);
+  // Inequality-guarded like the Usage donut's measured-width leaf: a
+  // same-width `onLayout` (pure y-shift, keyboard inset settle) must not
+  // `setState` at all, let alone re-render the card for a width it already
+  // holds. The dependency is the point — the guard reads the width this
+  // render holds, so the callback is recreated only when that width moves.
+  const handlePrimaryLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const width = event.nativeEvent.layout.width;
+      if (width > 0 && width !== measuredInnerWidth) setMeasuredInnerWidth(width);
+    },
+    [measuredInnerWidth]
+  );
 
   if (copies.length === 0) return null;
 
@@ -302,6 +339,11 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
         label={MANAGEMENT_REQUIRED_STATE.actions.createManagementKey}
         size={actionSize}
         block={stacked}
+        // The flight is visible on both external controls: `loading`
+        // disables the button (no haptic/press-scale for a dropped tap —
+        // `Button` fires both only for a press it will actually deliver)
+        // and swaps the external glyph for the spinner in the same slot.
+        loading={externalPending}
         // The external glyph is the sighted affordance the hint only speaks:
         // Create leaves for openrouter.ai while Paste stays in-app, and
         // identically-dressed buttons hid that. `onAccent` matches the
@@ -337,7 +379,12 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
   const secondaryAction = (
     <View style={{ gap: theme.spacing.md }}>
       {externalFailure ? (
+        // Keyed by destination: `Notice` announces a *change* to its text
+        // while mounted on native, and the gate already announced this
+        // failure itself — remounting per destination makes this a fresh
+        // (seeded-silent) notice instead of double-speaking the change.
         <Notice
+          key={externalFailure}
           tone="warning"
           title="Couldn't open that page"
           body={`Go to ${externalFailure} yourself.`}
@@ -347,6 +394,10 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
       <InlineLink
         role="link"
         label="How Management keys work"
+        // Shares the single flight with Create: disabled (and announced
+        // as such) while an open is in flight, so its pressed underline
+        // never decorates a tap the guard is about to drop.
+        disabled={externalPending}
         onPress={() =>
           void handleOpenExternal(
             MANAGEMENT_KEYS_DOCS_URL,
@@ -405,7 +456,8 @@ function ManagementGateInner({ capability, style }: ManagementGateProps) {
  * Memoized on capability *values* (see `areManagementGatePropsEqual`), so a
  * parent re-render handing a fresh-but-equal capability array — Overview on
  * every poll — does not rebuild the card. Internal state (the external-
- * failure Notice, the Paste guard) and hook-driven changes (theme, window)
- * still re-render it.
+ * failure Notice and its pending flight, the Paste guard) and hook-driven
+ * changes (theme, font scale) still re-render it; window-size changes do
+ * not, by design (see the fallback-width note in the component).
  */
 export const ManagementGate = memo(ManagementGateInner, areManagementGatePropsEqual);
